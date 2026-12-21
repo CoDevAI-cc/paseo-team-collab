@@ -516,16 +516,30 @@ export function BotInboxSheet({
                     item.target,
                   );
                   let kindTag = t("bots.inboxEvolutionTagSoul");
-                  if (item.target === "agents") {
-                    kindTag = t("bots.inboxEvolutionTagAgents");
-                  } else if (item.target === "knowledge") {
-                    kindTag = t("bots.inboxEvolutionTagKnowledge", {
-                      path: item.targetPath ?? "knowledge/",
-                    });
-                  } else if (item.target === "private_skill") {
-                    kindTag = t("bots.inboxEvolutionTagSkill", {
-                      skillId: item.skillId ?? "skill",
-                    });
+                  switch (item.target) {
+                    case "soul":
+                      kindTag = t("bots.inboxEvolutionTagSoul");
+                      break;
+                    case "agents":
+                      kindTag = t("bots.inboxEvolutionTagAgents");
+                      break;
+                    case "user_override":
+                      kindTag = t("bots.inboxEvolutionTagUserOverride");
+                      break;
+                    case "knowledge":
+                      kindTag = t("bots.inboxEvolutionTagKnowledge", {
+                        path: item.targetPath ?? "knowledge/",
+                      });
+                      break;
+                    case "private_skill":
+                      kindTag = t("bots.inboxEvolutionTagSkill", {
+                        skillId: item.skillId ?? "skill",
+                      });
+                      break;
+                    default: {
+                      const _exhaustive: never = item.target;
+                      void _exhaustive;
+                    }
                   }
                   return (
                     <Pressable

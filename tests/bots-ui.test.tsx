@@ -2225,7 +2225,17 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       getBotInbox: async () => ({
         hostId: "m4",
         needsInput: [],
-        pendingEvolution: [],
+        pendingEvolution: [
+          {
+            proposalId: "evo_inbox_user_1",
+            botId: "conductor-1",
+            botName: "Conductor",
+            target: "user_override",
+            skillId: null,
+            title: "Bot-local summary note",
+            createdAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
         activities: [
           {
             id: "act_fb",
@@ -2325,6 +2335,9 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
               n.parent?.props?.testID !== "bot-inbox-activity-fallback-act_fb",
           );
           expect(inboxFallbackBadges).toHaveLength(1);
+          expect(collectTextContent(inboxRenderer!.root)).toContain(
+            "bots.inboxEvolutionTagUserOverride",
+          );
           expect(
             inboxRenderer!.root.findAll(
               (n) => n.props?.testID === "bot-inbox-activity-fallback-act_ded",

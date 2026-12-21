@@ -2941,12 +2941,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
   if (botStore && memoryStore) {
     const proposeEvolutionTool = defineAgentTool({
       name: "bot_propose_evolution",
-      title: "Propose SOUL, AGENTS, Skill, or Knowledge Evolution",
+      title: "Propose SOUL, AGENTS, USER Override, Skill, or Knowledge Evolution",
       description:
-        "Submit a complete replacement improvement to one of the 4 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc).",
+        "Submit a complete replacement improvement to one of the 5 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), user_override (USER.md: bot-private supplement/override to the inherited shared profile ONLY — never duplicate shared profile facts), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc). Shared profiles (profiles/members|teams) are human-owned and forbidden.",
       input: z.object({
         target: BotEvolutionTargetSchema.describe(
-          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc).",
+          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'user_override' (bot-private USER.md supplement/override to shared profile ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc). Shared profiles/ are human-owned — never propose them.",
         ),
         skillId: BotIdSchema.optional(),
         targetPath: z
@@ -2958,7 +2958,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             "Optional relative path for target='knowledge' (e.g. 'knowledge/runbook.md') or target='private_skill' (e.g. 'references/guide.md'). scripts/ and profiles/ are forbidden.",
           ),
         title: z.string().trim().min(1).max(120),
-        rationale: z.string().trim().min(1).max(2000),
+        rationale: z
+          .string()
+          .trim()
+          .min(1)
+          .max(2000)
+          .describe(
+            "Why this improvement belongs in the chosen layer. For target='user_override', state why it is specific to this bot rather than the shared profile and confirm it does not duplicate facts already in the shared profile.",
+          ),
         proposedMarkdown: z
           .string()
           .trim()
@@ -3029,29 +3036,49 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
         let currentContent = "";
         let matchesDefaultTemplate = false;
-        if (input.target === "soul") {
-          currentContent = botStore.readSoul(liveBot.id);
-        } else if (input.target === "agents") {
-          const agentsFile = botStore.readAgents(liveBot.id);
-          currentContent = agentsFile.exists ? agentsFile.content : "";
-          if (!agentsFile.exists) {
-            const defaultEn = normalizeEvolutionMarkdown(
-              getDefaultAgentsMarkdown(liveBot.templateId, "en"),
-            );
-            const defaultZh = normalizeEvolutionMarkdown(
-              getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
-            );
-            matchesDefaultTemplate =
-              proposedNormalized === defaultEn || proposedNormalized === defaultZh;
+        switch (input.target) {
+          case "soul":
+            currentContent = botStore.readSoul(liveBot.id);
+            break;
+          case "agents": {
+            const agentsFile = botStore.readAgents(liveBot.id);
+            currentContent = agentsFile.exists ? agentsFile.content : "";
+            if (!agentsFile.exists) {
+              const defaultEn = normalizeEvolutionMarkdown(
+                getDefaultAgentsMarkdown(liveBot.templateId, "en"),
+              );
+              const defaultZh = normalizeEvolutionMarkdown(
+                getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
+              );
+              matchesDefaultTemplate =
+                proposedNormalized === defaultEn || proposedNormalized === defaultZh;
+            }
+            break;
           }
-        } else if (input.target === "knowledge" && resolvedTargetPath) {
-          currentContent =
-            botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
-        } else if (input.target === "private_skill" && input.skillId) {
-          currentContent = resolvedTargetPath
-            ? (botStore.readPrivateSkillReference(liveBot.id, input.skillId, resolvedTargetPath) ??
-              "")
-            : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
+          case "user_override":
+            currentContent = botStore.readUserOverride(liveBot.id);
+            break;
+          case "knowledge":
+            if (resolvedTargetPath) {
+              currentContent =
+                botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
+            }
+            break;
+          case "private_skill":
+            if (input.skillId) {
+              currentContent = resolvedTargetPath
+                ? (botStore.readPrivateSkillReference(
+                    liveBot.id,
+                    input.skillId,
+                    resolvedTargetPath,
+                  ) ?? "")
+                : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
+            }
+            break;
+          default: {
+            const _exhaustive: never = input.target;
+            void _exhaustive;
+          }
         }
         const currentNormalized = normalizeEvolutionMarkdown(currentContent);
         if (

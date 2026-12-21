@@ -103,7 +103,7 @@ function PreviewModalRoot({
         <View
           style={{
             width: "100%",
-            maxWidth: 420,
+            maxWidth: 560,
             maxHeight: "85%",
             borderRadius: 12,
             borderWidth: 1,
@@ -159,7 +159,10 @@ function PreviewModalContent({
 }) {
   if (scrollable) {
     return (
-      <RNScrollView style={style as never} contentContainerStyle={contentContainerStyle as never}>
+      <RNScrollView
+        style={style as never}
+        contentContainerStyle={[{ padding: 16, gap: 12 }, contentContainerStyle as never]}
+      >
         {children}
       </RNScrollView>
     );

@@ -1188,6 +1188,12 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
       "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
     ].join("\n");
+    const legacyV3Prompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Legacy V3' (legacy-v3).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
+      "   - target='agents' (AGENTS.md): boot routines.",
+    ].join("\n");
     const customPrompt = "Custom review prompt: list open Gitea PRs only.";
 
     const createdA = await runtime.createBot(
@@ -1231,6 +1237,27 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       },
       mockPaseo,
     );
+    const createdV3 = await runtime.createBot(
+      {
+        name: "Bot V3",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Learning V3",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: legacyV3Prompt,
+          },
+        ],
+      },
+      mockPaseo,
+    );
     const createdC = await runtime.createBot(
       {
         name: "Bot C",
@@ -1254,6 +1281,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
 
     const botAId = createdA.summary.bot.id;
     const botBId = createdB.summary.bot.id;
+    const botV3Id = createdV3.summary.bot.id;
     const botCId = createdC.summary.bot.id;
 
     // triggerManualRun upgrades Bot A's v2 prompt
@@ -1267,12 +1295,30 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(botStore.getBot(botAId)?.schedules[0]?.cronExpr).toBe("30 22 * * 1-5");
     expect(sentPrompts[0]).toContain(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`);
 
+    // triggerManualRun upgrades Bot V3's v3 prompt to v4
+    await scheduler.triggerManualRun(
+      { botId: botV3Id, scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID, actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botV3Id)?.schedules[0]?.prompt).toContain(
+      `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+    );
+    expect(
+      sentPrompts.some(
+        (p) => p.includes("Learning V3") && p.includes(`(v${BOT_LEARNING_PROMPT_VERSION})`),
+      ),
+    ).toBe(true);
+
     // tick() upgrades Bot B's v1 interval prompt
     await scheduler.tick(mockPaseo, Date.now());
     expect(botStore.getBot(botBId)?.schedules[0]?.prompt).toContain(
       `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
     );
-    expect(sentPrompts.some((p) => p.includes("Learning V1") && p.includes("(v3)"))).toBe(true);
+    expect(
+      sentPrompts.some(
+        (p) => p.includes("Learning V1") && p.includes(`(v${BOT_LEARNING_PROMPT_VERSION})`),
+      ),
+    ).toBe(true);
 
     // Custom prompt on Bot C stays untouched
     await scheduler.triggerManualRun(

@@ -55,6 +55,7 @@ import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BOT_WORKBENCH_DRAFT_MAX_ENTRIES,
+  BotEvolutionTargetSchema,
   classifyMemoryRelPath,
   normalizeBotInspectorTab,
   resolveEvolutionInspectorTab,
@@ -1340,10 +1341,19 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     expect(normalizeBotInspectorTab("unknown")).toBeNull();
     expect(normalizeBotInspectorTab(undefined)).toBeNull();
 
-    expect(resolveEvolutionInspectorTab("soul")).toBe("setup");
-    expect(resolveEvolutionInspectorTab("agents")).toBe("setup");
-    expect(resolveEvolutionInspectorTab("private_skill")).toBe("capabilities");
-    expect(resolveEvolutionInspectorTab("knowledge")).toBe("knowledge");
+    const expectedTabByTarget = {
+      soul: "setup",
+      agents: "setup",
+      user_override: "setup",
+      private_skill: "capabilities",
+      knowledge: "knowledge",
+    } as const;
+    for (const target of BotEvolutionTargetSchema.options) {
+      expect(resolveEvolutionInspectorTab(target)).toBe(expectedTabByTarget[target]);
+    }
+    expect(Object.keys(expectedTabByTarget).sort()).toEqual(
+      [...BotEvolutionTargetSchema.options].sort(),
+    );
 
     expect(classifyMemoryRelPath("MEMORY.md")).toEqual({ scope: "core", ownerMemberId: null });
     expect(classifyMemoryRelPath("memory/daily/2026-12-17.md")).toEqual({
@@ -2250,6 +2260,20 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
                 createdAt: "2026-12-18T00:00:00.000Z",
                 decidedAt: null,
               },
+              {
+                proposalId: "evo_user_1",
+                botId: botWithLegacySched.id,
+                target: "user_override",
+                skillId: null,
+                title: "Bot-Specific Output Format",
+                rationale: "Applies only to this bot, not shared member profile.",
+                proposedMarkdown: "# USER Override\nAlways output a 3-line summary first.",
+                status: "pending",
+                decisionNote: null,
+                decidedByMemberId: null,
+                createdAt: "2026-12-21T00:00:00.000Z",
+                decidedAt: null,
+              },
             ],
             onRefreshBrain: async () => {},
           }),
@@ -2263,10 +2287,13 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       });
       expect(collectLocalText(renderer!.root)).toContain("bots.evolutionCollapseAction");
 
-      // Switch to Profile sub-tab -> differentiate shared member vs bot USER.md
+      // Switch to Profile sub-tab -> verify user_override count badge + proposal card + shared vs bot USER.md optimizer
+      expect(collectLocalText(renderer!.root)).toContain("bots.setupSegProfile (1)");
       await act(async () => {
         findAllBtns(renderer!.root, "bots.setupSegProfile")[0]!.props.onPress();
       });
+      expect(collectLocalText(renderer!.root)).toContain("bots.evolutionTargetUserOverride");
+      expect(collectLocalText(renderer!.root)).toContain("Bot-Specific Output Format");
       const profileOptBtns = findAllBtns(renderer!.root, "bots.aiOptimizeAction");
       expect(profileOptBtns).toHaveLength(2);
       await act(async () => {

@@ -459,7 +459,7 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
       },
     };
 
-    const cleanup = contribute(fakeServer);
+    const cleanup = contribute(fakeServer, { dataDir });
     const signal = new AbortController().signal;
 
     const callRpc = async <TOut>(
@@ -2162,7 +2162,7 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
       },
     };
 
-    const cleanup = contribute(fakeServer);
+    const cleanup = contribute(fakeServer, { dataDir });
     const signal = new AbortController().signal;
     const callRpc = async <TOut>(
       contract: {

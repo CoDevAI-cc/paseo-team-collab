@@ -175,6 +175,10 @@ export function BotEditorModal({
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [agentsMarkdown, setAgentsMarkdown] = useState("");
   const [showAgentsEditor, setShowAgentsEditor] = useState(false);
+  const [oneLinePrompt, setOneLinePrompt] = useState("");
+  const [oneLineGenerating, setOneLineGenerating] = useState(false);
+  const [soulAiDraft, setSoulAiDraft] = useState(false);
+  const [agentsAiDraft, setAgentsAiDraft] = useState(false);
   const [mcpTemplates, setMcpTemplates] = useState<BotMcpServerEntry[]>([]);
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([]);
   const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
@@ -201,6 +205,8 @@ export function BotEditorModal({
   const prevHostForSessionRef = useRef<string | null>(null);
   const attemptedOnDemandProvidersRef = useRef<Set<string>>(new Set());
   const autoSelectModelForProviderRef = useRef<string | null>(null);
+  const oneLineReqSeqRef = useRef(0);
+  const oneLineImeRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -214,10 +220,15 @@ export function BotEditorModal({
       initializedSessionKeyRef.current = null;
       prevHostForSessionRef.current = null;
       autoSelectModelForProviderRef.current = null;
+      oneLineReqSeqRef.current += 1;
       setRefreshingProviders(false);
       setProviderCatalogError(null);
       setSameHostBots([]);
       setShowAgentsEditor(false);
+      setOneLinePrompt("");
+      setOneLineGenerating(false);
+      setSoulAiDraft(false);
+      setAgentsAiDraft(false);
       return;
     }
     const sessionKey = editingSummary
@@ -238,11 +249,16 @@ export function BotEditorModal({
     initializedSessionKeyRef.current = sessionKey;
     attemptedOnDemandProvidersRef.current.clear();
     autoSelectModelForProviderRef.current = null;
+    oneLineReqSeqRef.current += 1;
     setModelSearchQuery("");
     setShowLegacyModels(false);
     setShowUnavailableProviders(false);
     setShowManualModelInput(false);
     setShowAgentsEditor(false);
+    setOneLinePrompt("");
+    setOneLineGenerating(false);
+    setSoulAiDraft(false);
+    setAgentsAiDraft(false);
     setProviderModelsError(null);
     setProviderCatalogError(null);
     setLoadingProviderModels(null);
@@ -350,6 +366,8 @@ export function BotEditorModal({
     prevHostForSessionRef.current = selectedHostId;
 
     if (hostSwitched) {
+      oneLineReqSeqRef.current += 1;
+      setOneLineGenerating(false);
       setMcpTemplates([]);
       setHostProviders([]);
     }
@@ -803,8 +821,90 @@ export function BotEditorModal({
     setHidden(preset.hidden);
     setSelectedToolGroups([...preset.recommendedToolGroups]);
     setSelectedEventPresetIds([]);
+    oneLineReqSeqRef.current += 1;
+    setOneLineGenerating(false);
+    setSoulAiDraft(false);
+    setAgentsAiDraft(false);
     setSoulMarkdown(isZh ? preset.defaultSoulMarkdownZh : preset.defaultSoulMarkdown);
     setAgentsMarkdown(isZh ? preset.defaultAgentsMarkdownZh : preset.defaultAgentsMarkdown);
+  };
+
+  const handleOneLineGenerate = async () => {
+    const optimizeFn = targetHostEntry?.optimizeText;
+    if (isEditing || !optimizeFn || oneLineGenerating) return;
+    const instruction = oneLinePrompt.trim();
+    if (!instruction) return;
+    const seq = ++oneLineReqSeqRef.current;
+    setOneLineGenerating(true);
+    const contextHints = {
+      botName: name.trim(),
+      templateId: starterPresetId,
+      scope,
+    };
+    const resolvedLocale = isZh ? "zh-CN" : "en";
+    const extractDraft = (
+      result: PromiseSettledResult<{
+        ok: boolean;
+        optimizedText: string;
+        error?: string | null;
+      }>,
+    ): { ok: true; text: string } | { ok: false; error: string } => {
+      if (result.status === "rejected") {
+        const msg = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        return { ok: false, error: msg || t("bots.aiOptimizeFailed") };
+      }
+      const value = result.value;
+      if (!value.ok || value.optimizedText.trim().length === 0) {
+        return { ok: false, error: value.error?.trim() || t("bots.aiOptimizeFailed") };
+      }
+      return { ok: true, text: value.optimizedText };
+    };
+    try {
+      const [soulRes, agentsRes] = await Promise.allSettled([
+        optimizeFn({
+          fieldKind: "bot_soul",
+          currentText: "",
+          instruction,
+          locale: resolvedLocale,
+          ...(actorMemberId ? { actorMemberId } : {}),
+          contextHints,
+        }),
+        optimizeFn({
+          fieldKind: "bot_agents",
+          currentText: "",
+          instruction,
+          locale: resolvedLocale,
+          ...(actorMemberId ? { actorMemberId } : {}),
+          contextHints,
+        }),
+      ]);
+      if (!mountedRef.current || !openRef.current || seq !== oneLineReqSeqRef.current) {
+        return;
+      }
+      const soulDraft = extractDraft(soulRes);
+      const agentsDraft = extractDraft(agentsRes);
+      const failures: string[] = [];
+      if (soulDraft.ok) {
+        setSoulMarkdown(soulDraft.text);
+        setSoulAiDraft(true);
+      } else {
+        failures.push(t("bots.oneLineCreateSoulFailed", { error: soulDraft.error }));
+      }
+      if (agentsDraft.ok) {
+        setAgentsMarkdown(agentsDraft.text);
+        setAgentsAiDraft(true);
+        setShowAgentsEditor(true);
+      } else {
+        failures.push(t("bots.oneLineCreateAgentsFailed", { error: agentsDraft.error }));
+      }
+      if (failures.length > 0) {
+        toast.error(failures.join(" · "));
+      }
+    } finally {
+      if (mountedRef.current && seq === oneLineReqSeqRef.current) {
+        setOneLineGenerating(false);
+      }
+    }
   };
 
   const handleToggleToolGroup = (group: BotBuiltinToolGroup) => {
@@ -2477,6 +2577,96 @@ export function BotEditorModal({
 
           {!isEditing ? (
             <>
+              {targetHostEntry?.optimizeText ? (
+                <View
+                  style={[
+                    styles.oneLineCard,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.oneLineHeader}>
+                    <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                    <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
+                      {t("bots.oneLineCreateLabel")}
+                    </Text>
+                  </View>
+                  <View style={styles.oneLineInputRow}>
+                    <TextInput
+                      testID="bot-editor-one-line-input"
+                      value={oneLinePrompt}
+                      onChangeText={setOneLinePrompt}
+                      editable={!oneLineGenerating && !submitting}
+                      placeholder={t("bots.oneLineCreatePlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      onSubmitEditing={() => {
+                        if (
+                          !oneLineImeRef.current &&
+                          !oneLineGenerating &&
+                          !submitting &&
+                          oneLinePrompt.trim()
+                        ) {
+                          void handleOneLineGenerate();
+                        }
+                      }}
+                      {...(Platform.OS === "web"
+                        ? ({
+                            onCompositionStart: () => {
+                              oneLineImeRef.current = true;
+                            },
+                            onCompositionEnd: () => {
+                              oneLineImeRef.current = false;
+                            },
+                          } as object)
+                        : {})}
+                      style={[
+                        styles.input,
+                        styles.oneLineInput,
+                        {
+                          color: theme.colors.foreground,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]}
+                    />
+                    <Pressable
+                      testID="bot-editor-one-line-generate"
+                      accessibilityRole="button"
+                      disabled={oneLineGenerating || submitting || !oneLinePrompt.trim()}
+                      onPress={() => void handleOneLineGenerate()}
+                      style={[
+                        styles.oneLineBtn,
+                        {
+                          backgroundColor: theme.colors.accent,
+                          opacity:
+                            oneLineGenerating || submitting || !oneLinePrompt.trim() ? 0.55 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                        {oneLineGenerating
+                          ? t("bots.oneLineCreateRunning")
+                          : t("bots.oneLineCreateAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+              {soulAiDraft ? (
+                <View
+                  testID="bot-editor-soul-ai-draft-badge"
+                  style={[
+                    styles.inlineTag,
+                    { borderColor: theme.colors.accent, alignSelf: "flex-start" },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                    {t("bots.oneLineAiDraftBadge")}
+                  </Text>
+                </View>
+              ) : null}
               <AgentTextAssist
                 theme={theme}
                 fieldKind="bot_soul"
@@ -2528,6 +2718,19 @@ export function BotEditorModal({
               </Pressable>
               {showAgentsEditor ? (
                 <>
+                  {agentsAiDraft ? (
+                    <View
+                      testID="bot-editor-agents-ai-draft-badge"
+                      style={[
+                        styles.inlineTag,
+                        { borderColor: theme.colors.accent, alignSelf: "flex-start" },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                        {t("bots.oneLineAiDraftBadge")}
+                      </Text>
+                    </View>
+                  ) : null}
                   <AgentTextAssist
                     theme={theme}
                     fieldKind="bot_agents"
@@ -2729,6 +2932,32 @@ const styles = StyleSheet.create({
     minHeight: 88,
     fontSize: 12,
     textAlignVertical: "top",
+  },
+  oneLineCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 8,
+    gap: 6,
+  },
+  oneLineHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  oneLineInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  oneLineInput: {
+    flex: 1,
+    paddingVertical: 6,
+    fontSize: 12,
+  },
+  oneLineBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 6,
   },
   footerRow: {
     flexDirection: "row",
