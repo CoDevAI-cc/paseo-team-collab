@@ -535,6 +535,7 @@ export class BotScheduler {
     }
     const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
     const wokenBotIds = new Set<string>();
+    const wokenThreadIds = new Set<string>();
     for (const run of results) {
       if (run.status === "queued") {
         wokenBotIds.add(run.botId);
@@ -652,7 +653,11 @@ export class BotScheduler {
             strictThreadId: true,
             alreadyPersisted: true,
           });
-          wokenBotIds.add(bot.id);
+          if (sent.threadId) {
+            wokenThreadIds.add(sent.threadId);
+          } else {
+            wokenBotIds.add(bot.id);
+          }
           const finalDelivery = sent.delivery ?? resolvedDelivery;
           const finalFallbackReason = sent.fallbackReason ?? resolvedFallbackReason;
           if (
@@ -756,6 +761,7 @@ export class BotScheduler {
       try {
         const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs, {
           skipBotIds: wokenBotIds,
+          skipThreadIds: wokenThreadIds,
         });
         results.push(...reconcileRuns);
       } catch (err) {
@@ -769,7 +775,7 @@ export class BotScheduler {
   async reconcilePendingConfirmTasks(
     paseo: PaseoApi | null,
     nowMs: number = Date.now(),
-    options?: { skipBotIds?: ReadonlySet<string> },
+    options?: { skipBotIds?: ReadonlySet<string>; skipThreadIds?: ReadonlySet<string> },
   ): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo || !this.botTaskService) {
       return [];
@@ -778,6 +784,7 @@ export class BotScheduler {
       paseo,
       nowMs,
       ...(options?.skipBotIds ? { skipBotIds: options.skipBotIds } : {}),
+      ...(options?.skipThreadIds ? { skipThreadIds: options.skipThreadIds } : {}),
     });
     if (batches.length === 0) {
       return [];
@@ -786,7 +793,10 @@ export class BotScheduler {
     const nowIso = new Date(nowMs).toISOString();
     const runs: BotTriggerRunRecord[] = [];
     for (const batch of batches) {
-      if (options?.skipBotIds?.has(batch.bot.id)) {
+      if (
+        options?.skipBotIds?.has(batch.bot.id) ||
+        options?.skipThreadIds?.has(batch.targetThreadId)
+      ) {
         continue;
       }
       const lockKey = `reconcile:${batch.bot.id}:${batch.targetThreadId}`;
@@ -817,16 +827,32 @@ export class BotScheduler {
           continue;
         }
 
-        const lines = [
-          "[Task Reconciliation Reminder]",
-          "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
-          ...claimed.map((task) => {
-            const linksText =
-              task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
-            return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
-          }),
-          'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
-        ];
+        const hasNeedsReview = claimed.some((task) => task.driftState === "needs_review");
+        const lines = hasNeedsReview
+          ? [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below reached a terminal state (including failure/closure requiring review) and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                const stateTag =
+                  task.driftState === "needs_review"
+                    ? "[needs_review: failed/closed]"
+                    : "[pending_confirm]";
+                return `- ${stateTag} ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please inspect the failure/closure cause and deliverables, then retry or settle each task with bot_task_update(taskId="...", status="blocked" | "waiting" | "cancelled" | "done").',
+            ]
+          : [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
+            ];
 
         try {
           await this.botRuntime.sendAutomatedMessage(batch.bot.id, lines.join("\n"), paseo, {
@@ -841,6 +867,7 @@ export class BotScheduler {
               actorId: "bot-scheduler",
               summary: "Sent idle reconciliation reminder",
               detailJson: JSON.stringify({
+                driftState: task.driftState,
                 fingerprint: task.terminalFingerprint,
                 targetThreadId: batch.targetThreadId,
                 lastTerminalAt: task.lastTerminalAt,

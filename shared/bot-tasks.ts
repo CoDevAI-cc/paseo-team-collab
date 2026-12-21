@@ -16,6 +16,7 @@ export const BOT_TASK_DRIFT_RUNNING_GRACE_MS = 60_000 as const;
 export const BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES = 10 as const;
 export const BOT_TASK_RECONCILE_MAX_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 export const BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE = 5 as const;
+export const BOT_TASK_RECONCILE_MAX_THREADS_PER_BOT_PER_TICK = 3 as const;
 
 export const BotTaskIdSchema = z
   .string()
