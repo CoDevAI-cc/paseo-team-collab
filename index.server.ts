@@ -171,7 +171,62 @@ import {
   isPersistentPermissionAction,
   type PermissionRequestLike,
 } from "./shared/permission-view.js";
-import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
+import {
+  classifyTurnStop,
+  extractTurnArtifacts,
+  hasTurnIdInTimeline,
+  readTimelineEntries,
+} from "./shared/turn-classifier.js";
+
+const TIMELINE_TURN_FALLBACK_LIMITS = [20, 50] as const;
+
+async function fetchTimelineForTurn(
+  handle: {
+    timeline?: {
+      refetch?: (opts: {
+        direction: "tail";
+        limit: number;
+        wholeTurns: boolean;
+      }) => Promise<unknown>;
+    };
+  },
+  turnId: string | null | undefined,
+  fallbackLimits: readonly number[] = TIMELINE_TURN_FALLBACK_LIMITS,
+): Promise<unknown> {
+  if (typeof handle.timeline?.refetch !== "function") {
+    return null;
+  }
+  const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
+  let page = await handle.timeline
+    .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+    .catch(() => null);
+  if (!cleanTurnId || hasTurnIdInTimeline(page, cleanTurnId)) {
+    return page;
+  }
+  let prevCount = readTimelineEntries(page).length;
+  const hasMore = Boolean((page as { pageInfo?: { hasMore?: boolean } } | null)?.pageInfo?.hasMore);
+  if (prevCount === 0 && !hasMore) {
+    return page;
+  }
+  for (const limit of fallbackLimits) {
+    const nextPage = await handle.timeline
+      .refetch({ direction: "tail", limit, wholeTurns: true })
+      .catch(() => null);
+    if (!nextPage) {
+      break;
+    }
+    page = nextPage;
+    if (hasTurnIdInTimeline(page, cleanTurnId)) {
+      return page;
+    }
+    const nextCount = readTimelineEntries(page).length;
+    if (nextCount <= prevCount) {
+      break;
+    }
+    prevCount = nextCount;
+  }
+  return page;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -355,12 +410,19 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
   });
+  const daemonStartedAtMs = Date.now();
+  let botDelegationRef: BotDelegationCoordinator | null = null;
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (!paseo) return;
     const wasMissing = !latestPaseo;
     latestPaseo = paseo;
     if (wasMissing && botScheduler) {
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
+    }
+    if (wasMissing && botDelegationRef) {
+      void botDelegationRef.sweepActiveDelegations(paseo).catch((err) => {
+        console.warn("[TeamCollab] Startup delegation sweep failed:", err);
+      });
     }
   };
   let serverDisposed = false;
@@ -961,6 +1023,16 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
+      try {
+        await botDelegation.retryPendingCallbacks(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation callback retry failed:", err);
+      }
+      try {
+        await botDelegation.sweepActiveDelegations(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation active sweep failed:", err);
+      }
       if (
         lastStaleSweepMs === 0 ||
         nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS
@@ -999,11 +1071,29 @@ export default function contribute(
     usageLedger,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
+  botDelegationRef = botDelegation;
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
+  });
+  botRuntime.setDispatchWakeupHooks({
+    onQueued: (threadId, dispatchId, nowIso) => {
+      botDelegation.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+    },
+    onCleared: (threadId, dispatchId) => {
+      botDelegation.clearDispatchWakeupQueued(threadId, dispatchId);
+    },
+    onUnavailable: (dispatch, reason, paseo, nowIso) =>
+      botDelegation.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+  });
+  botTaskService.setDelegationTaskTransitionHook(async (params) => {
+    await botDelegation.handleDelegatedTaskStatusChanged({
+      ...params,
+      paseo: params.paseo as PluginHookContext["paseo"] | null | undefined,
+    });
   });
   botTaskService.setDispatchSender(
     ({ botId, threadId, actorMemberId, message, paseo, allowArchivedFallback }) =>
@@ -3384,6 +3474,7 @@ export default function contribute(
         null;
       const isAutomatedSend = botRuntime.consumeRecentAutomatedSend(agent.id);
       if (managedBot && activeThreadId && !isChildSubagent) {
+        botDelegation.handleBotTurnBefore(activeThreadId);
         try {
           const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
           if (
@@ -3439,9 +3530,7 @@ export default function contribute(
       void (async () => {
         try {
           const handle = context.paseo.agents.ref(agent.id);
-          const tl = await handle.timeline
-            ?.refetch?.({ direction: "tail", limit: 1, wholeTurns: true })
-            .catch(() => null);
+          const tl = await fetchTimelineForTurn(handle, turnId);
           const turnArtifacts = extractTurnArtifacts(tl, turnId, agent.cwd);
           if (turnArtifacts.promptPreview) {
             namingManager.handleAgentTurnPrompt({
@@ -3513,11 +3602,7 @@ export default function contribute(
         const handle = context.paseo.agents.ref(agent.id);
         const [refreshed, fetchedTimeline] = await Promise.all([
           handle.refresh().catch(() => null),
-          handle.timeline?.refetch
-            ? handle.timeline
-                .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-                .catch(() => null)
-            : Promise.resolve(null),
+          fetchTimelineForTurn(handle, turnId),
         ]);
         const snap = refreshed?.agent ?? handle.current?.() ?? null;
         currentUsage = snap?.lastUsage ?? undefined;
@@ -3601,6 +3686,12 @@ export default function contribute(
     }
 
     const artifacts = extractTurnArtifacts(timelinePage, turnId, effectiveCwd);
+    const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
+    if (timelineMissing) {
+      console.warn(
+        `[TeamCollab] Timeline turn '${turnId}' not found for agent '${agent.id}' after tail window expansion; skipping silent fallback.`,
+      );
+    }
     const outcomeKind = outcome?.kind ?? "completed";
     const outcomeErrorMessage =
       outcome && outcome.kind === "failed"
@@ -3612,6 +3703,7 @@ export default function contribute(
       assistantText: artifacts.assistantText,
       toolCallCount: artifacts.toolCallCount,
       hasAssistantMessage: artifacts.hasAssistantMessage,
+      timelineMissing,
       userInterrupted,
     });
 
@@ -3924,7 +4016,7 @@ export default function contribute(
     attributionGuard.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
-    botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+    botDelegation.releaseAgentRuntimeState(agent.id);
     void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
       .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
@@ -3944,7 +4036,7 @@ export default function contribute(
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
-      botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+      botDelegation.handleAgentArchived(agent.id, ctx?.paseo ?? latestPaseo);
       void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
       void botRuntime
         .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)

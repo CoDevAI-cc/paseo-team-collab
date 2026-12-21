@@ -44,6 +44,8 @@ import {
   type BotDelegationStatus,
   type BotDelegationThreadMode,
   type BotReviewVerdict,
+  type BotTaskRecord,
+  type BotTaskStatus,
   type TeamCollabAgentBotsGetInput,
   type TeamCollabAgentBotsGetOutput,
   type TeamCollabAgentBotsSetInput,
@@ -53,7 +55,7 @@ import {
 import type { PermissionRequestLike } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
-import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
@@ -73,6 +75,7 @@ export interface BotDelegationCoordinatorOptions {
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
   planGateTimeoutMs?: number;
+  daemonStartedAtMs?: number;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
 }
@@ -105,6 +108,43 @@ const MAX_RESULT_SUMMARY_CHARS = 6000;
 const PLAN_GATE_MAX_REVISES = 2;
 const DEFAULT_PLAN_GATE_TIMEOUT_MS = 120_000;
 const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
+const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
+const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
+const PERMANENT_CALLBACK_ERROR_RE =
+  /\b(?:(?:unknown|invalid)\s+agent(?:\s+id)?|agent_not_found|(?:agent|thread)(?:\s+(?:['"`][^\s'"`]+['"`]|(?=[a-z0-9_.:-]*[\d_-])[a-z0-9_.:-]+))?\s+(?:(?:is|was|has\s+been)\s+)?(?:not\s+found|does\s+not\s+exist|archived|deleted))\b/i;
+const PERMANENT_ERROR_PREFIX = "[permanent] ";
+const DELEGATION_SUSPEND_STALL_TTL_MS = 45 * 60_000;
+const DELEGATION_MAX_LIFETIME_MS = 2 * 60 * 60_000;
+const DELEGATION_MILESTONE_STATUSES = new Set<string>(["waiting", "blocked", "done"]);
+
+function isIsoBeforeMs(rawIso: string | null | undefined, refMs: number): boolean {
+  if (!rawIso) return false;
+  const parsed = Date.parse(rawIso);
+  return Number.isFinite(parsed) && parsed < refMs;
+}
+
+interface SweepLiveAgentInfo {
+  id: string;
+  status: string;
+  archivedAt: string | null;
+  lastActivityAt: string | null;
+  pendingPermissions: number;
+  waitingOn: number;
+  localWaitingOn: number;
+}
+
+function isLiveAgentActive(live: SweepLiveAgentInfo | undefined): boolean {
+  if (!live || live.archivedAt || live.status === "closed") {
+    return false;
+  }
+  return (
+    live.status === "initializing" ||
+    live.status === "running" ||
+    live.pendingPermissions > 0 ||
+    live.waitingOn > 0 ||
+    live.localWaitingOn > 0
+  );
+}
 
 function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -185,6 +225,10 @@ export class BotDelegationCoordinator {
   >();
   private readonly respondedPlanGateRequestIds = new Set<string>();
   private readonly planGateReviseCountByAgent = new Map<string, number>();
+  private readonly inFlightCallbackDeliveries = new Set<string>();
+  private readonly pendingWakeupDispatchIdsByThread = new Map<string, Set<string>>();
+  private readonly daemonStartedAtMs: number;
+  private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
     this.botStore = options.botStore;
@@ -199,6 +243,7 @@ export class BotDelegationCoordinator {
       20,
       options.planGateTimeoutMs ?? DEFAULT_PLAN_GATE_TIMEOUT_MS,
     );
+    this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
   }
@@ -478,43 +523,182 @@ export class BotDelegationCoordinator {
     return !callerThread || Boolean(callerThread.archivedAt);
   }
 
-  private async deliverCallbackToCaller(
+  private async deliverTerminalDelegationCallback(
     record: BotDelegationRecord,
-    text: string,
+    status: BotDelegationStatus,
+    verdict: BotReviewVerdict | null,
+    resultSummary: string | null,
     nowIso: string,
     paseo: PaseoApi | null | undefined,
     visited?: Set<string>,
   ): Promise<boolean> {
-    const delivered = this.isArchivedCallerBotThread(record.callerBotId, record.callerAgentId)
-      ? false
-      : await this.sendMessageToCallerAgent(record.callerAgentId, text, paseo);
-    if (!delivered && record.callerBotId) {
-      await this.failDeferredParentOnCallbackFailure(record, nowIso, paseo, visited);
+    if (this.inFlightCallbackDeliveries.has(record.delegationId)) {
+      return false;
     }
-    return delivered;
+    this.inFlightCallbackDeliveries.add(record.delegationId);
+    try {
+      if (!this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
+        return false;
+      }
+      const latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
+      const nextAttempts = (latest.callbackAttempts ?? 0) + 1;
+      const text = this.buildDelegationCallbackMessage(latest, status, verdict, resultSummary);
+      const sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
+        ? ({
+            ok: false,
+            reason: "Caller bot thread is archived or missing",
+            retryable: false,
+          } as const)
+        : await this.sendMessageToCallerAgent(latest.callerAgentId, text, paseo);
+
+      if (sendRes.ok) {
+        this.memoryStore.recordDelegationDeliverySuccess(latest.delegationId, {
+          attempts: nextAttempts,
+          updatedAt: nowIso,
+        });
+        return true;
+      }
+
+      const errorReason = sendRes.reason.slice(0, 500);
+      const persistedError = sendRes.retryable
+        ? errorReason
+        : `${PERMANENT_ERROR_PREFIX}${errorReason}`.slice(0, 500);
+      console.warn(
+        `[TeamCollab] Delegation callback delivery failed (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable}): ${errorReason}`,
+      );
+      const bot = this.botStore.getBot(latest.botId);
+      if (bot) {
+        this.recordDelegationAudit({
+          bot,
+          callerAgentId: latest.callerAgentId,
+          actorMemberId: latest.actorMemberId,
+          actorSource: "system",
+          action: "bot.delegation.callback_failed",
+          riskLevel: "medium",
+          summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
+          detail: persistedError,
+        });
+      } else {
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "handoff",
+            action: "bot.delegation.callback_failed",
+            riskLevel: "medium",
+            actorSource: "system",
+            actorId: latest.actorMemberId ?? latest.callerAgentId,
+            targetOwnerId: `bot:${latest.botId}`,
+            targetOwnerName: latest.botName,
+            agentId: latest.callerAgentId,
+            summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
+            detail: persistedError,
+          });
+        } catch {
+          // Ignore ledger audit failure
+        }
+      }
+
+      this.memoryStore.releaseDelegationDeliveryForRetry(latest.delegationId, {
+        attempts: nextAttempts,
+        lastError: persistedError,
+        updatedAt: nowIso,
+      });
+      if (
+        (!sendRes.retryable || nextAttempts >= MAX_CALLBACK_DELIVERY_ATTEMPTS) &&
+        latest.callerBotId
+      ) {
+        await this.failDeferredParentOnCallbackFailure(latest, nowIso, paseo, visited);
+      }
+      return false;
+    } finally {
+      this.inFlightCallbackDeliveries.delete(record.delegationId);
+    }
   }
 
   private async sendMessageToCallerAgent(
     callerAgentId: string,
     text: string,
     paseo: PaseoApi | null | undefined,
-  ): Promise<boolean> {
-    if (!paseo?.agents?.ref) return false;
+  ): Promise<{ ok: true } | { ok: false; reason: string; retryable: boolean }> {
+    if (!paseo?.agents?.ref) {
+      return { ok: false, reason: "Paseo agents API unavailable", retryable: true };
+    }
     const ref = paseo.agents.ref(callerAgentId);
     try {
       await ref.send(text, { activeTurnBehavior: "queue" } as never);
-      return true;
+      return { ok: true };
     } catch (err) {
       if (isUnsupportedActiveTurnBehaviorError(err)) {
         try {
           await ref.send(text);
-          return true;
-        } catch {
-          return false;
+          return { ok: true };
+        } catch (fallbackErr) {
+          const reason = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          return {
+            ok: false,
+            reason: reason || "Unknown send error",
+            retryable: !PERMANENT_CALLBACK_ERROR_RE.test(reason),
+          };
         }
       }
-      return false;
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        reason: reason || "Unknown send error",
+        retryable: !PERMANENT_CALLBACK_ERROR_RE.test(reason),
+      };
     }
+  }
+
+  async retryPendingCallbacks(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+  ): Promise<{ retried: number; delivered: number }> {
+    if (!paseo?.agents?.ref) {
+      return { retried: 0, delivered: 0 };
+    }
+    const candidates = this.memoryStore.listUndeliveredTerminalDelegations({
+      maxAttempts: MAX_CALLBACK_DELIVERY_ATTEMPTS,
+      limit: 100,
+    });
+    let retried = 0;
+    let delivered = 0;
+    const nowIso = new Date(nowMs).toISOString();
+    for (const del of candidates) {
+      if (del.delegationId.startsWith("del_pg_")) {
+        continue;
+      }
+      if (this.inFlightCallbackDeliveries.has(del.delegationId)) {
+        continue;
+      }
+      if (del.callbackLastError?.startsWith(PERMANENT_ERROR_PREFIX)) {
+        continue;
+      }
+      const attempts = del.callbackAttempts ?? 0;
+      if (attempts >= MAX_CALLBACK_DELIVERY_ATTEMPTS) {
+        continue;
+      }
+      const delayMs =
+        attempts === 0
+          ? 0
+          : CALLBACK_RETRY_BACKOFF_MS[Math.min(attempts - 1, CALLBACK_RETRY_BACKOFF_MS.length - 1)];
+      const lastAttemptMs = Date.parse(del.updatedAt);
+      if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < delayMs) {
+        continue;
+      }
+      retried += 1;
+      const ok = await this.deliverTerminalDelegationCallback(
+        del,
+        del.status,
+        del.verdict ?? null,
+        del.resultSummary,
+        nowIso,
+        paseo,
+      );
+      if (ok) {
+        delivered += 1;
+      }
+    }
+    return { retried, delivered };
   }
 
   private recordTriggerAudit(params: {
@@ -661,7 +845,10 @@ export class BotDelegationCoordinator {
       return;
     }
     visited.add(parentDel.delegationId);
-    if (this.memoryStore.listActiveDelegationsByCallerAgentId(parentDel.botAgentId).length > 0) {
+    if (
+      this.memoryStore.listActiveDelegationsByCallerAgentId(parentDel.botAgentId).length > 0 ||
+      this.hasPendingDispatchesForThread(parentDel.botThreadId)
+    ) {
       return;
     }
     const failNote = `Failed to deliver child bot '${childDel.botId}' callback to parent bot '${parentDel.botId}'.`;
@@ -686,10 +873,15 @@ export class BotDelegationCoordinator {
       });
       return;
     }
-    if (this.memoryStore.claimDelegationDelivery(parentDel.delegationId, nowIso)) {
-      const msg = this.buildDelegationCallbackMessage(parentDel, "failed", null, failNote);
-      await this.deliverCallbackToCaller(parentDel, msg, nowIso, paseo, visited);
-    }
+    await this.deliverTerminalDelegationCallback(
+      parentDel,
+      "failed",
+      null,
+      failNote,
+      nowIso,
+      paseo,
+      visited,
+    );
   }
 
   private listPermittedDownstreamBots(params: {
@@ -1938,6 +2130,475 @@ export class BotDelegationCoordinator {
     };
   }
 
+  private hasPendingDispatchesForThread(threadId: string): boolean {
+    if (!threadId.trim()) return false;
+    return (
+      this.memoryStore.listRunningDispatchesBySourceThreadId(threadId, {
+        notifyOnCompleteOnly: true,
+      }).length > 0 || (this.pendingWakeupDispatchIdsByThread.get(threadId)?.size ?? 0) > 0
+    );
+  }
+
+  private stampSettledTaskStatusIfMilestone(del: BotDelegationRecord): void {
+    if (!del.taskId) return;
+    const task = this.memoryStore.getTask(del.taskId);
+    if (task && DELEGATION_MILESTONE_STATUSES.has(task.status)) {
+      this.memoryStore.setDelegationLastNotifiedTaskStatus(del.delegationId, task.status);
+    }
+  }
+
+  handleBotTurnBefore(threadId: string | null | undefined): void {
+    const clean = threadId?.trim();
+    if (!clean) return;
+    this.pendingWakeupDispatchIdsByThread.delete(clean);
+  }
+
+  notifyDispatchWakeupQueued(threadId: string, dispatchId: string, nowIso: string): void {
+    const cleanThread = threadId.trim();
+    const cleanDispatch = dispatchId.trim();
+    if (!cleanThread || !cleanDispatch) return;
+    let bucket = this.pendingWakeupDispatchIdsByThread.get(cleanThread);
+    if (!bucket) {
+      bucket = new Set<string>();
+      this.pendingWakeupDispatchIdsByThread.set(cleanThread, bucket);
+    }
+    bucket.add(cleanDispatch);
+    this.memoryStore.touchActiveDelegationUpdatedAtByThread(cleanThread, nowIso);
+  }
+
+  clearDispatchWakeupQueued(threadId: string, dispatchId: string): void {
+    const cleanThread = threadId.trim();
+    const bucket = this.pendingWakeupDispatchIdsByThread.get(cleanThread);
+    if (!bucket) return;
+    bucket.delete(dispatchId.trim());
+    if (bucket.size === 0) {
+      this.pendingWakeupDispatchIdsByThread.delete(cleanThread);
+    }
+  }
+
+  async handleDispatchWakeupUnavailable(
+    dispatch: BotDispatchRecord,
+    reason: string,
+    paseo: PaseoApi | null | undefined,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<void> {
+    const sourceThreadId = dispatch.sourceThreadId?.trim();
+    if (!sourceThreadId) return;
+    const thread = this.memoryStore.getThread(sourceThreadId);
+    if (!thread) return;
+    const del = this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
+    if (!del || del.status !== "running") return;
+    if (
+      this.memoryStore.listActiveDelegationsByCallerAgentId(del.botAgentId).length > 0 ||
+      this.hasPendingDispatchesForThread(del.botThreadId)
+    ) {
+      this.memoryStore.touchActiveDelegationUpdatedAtByThread(del.botThreadId, nowIso);
+      return;
+    }
+    const failParts = [
+      `Dispatch '${dispatch.dispatchId}' ended (${dispatch.status}) but failed to wake bot thread: ${reason}`,
+    ];
+    if (del.resultSummary?.trim()) {
+      failParts.push(`Last progress:\n${del.resultSummary.trim()}`);
+    }
+    const failSummary = sanitizeSummary(failParts.join("\n\n")) || failParts[0];
+    this.memoryStore.updateDelegationStatus(del.delegationId, {
+      status: "failed",
+      verdict: null,
+      resultSummary: failSummary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    this.stampSettledTaskStatusIfMilestone(del);
+    this.botTaskService?.notifyDelegationUpdated({ ...del, status: "failed" }, nowIso);
+    this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
+    this.resumeAncestorsIfUnblocked(del, nowIso);
+    const waiter = this.syncWaiters.get(del.delegationId);
+    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(del.delegationId);
+      waiter.resolve({
+        kind: "terminal",
+        status: "failed",
+        verdict: null,
+        resultSummary: failSummary,
+      });
+      return;
+    }
+    await this.deliverTerminalDelegationCallback(del, "failed", null, failSummary, nowIso, paseo);
+  }
+
+  private async listLiveAgentsForSweep(
+    paseo: PaseoApi,
+  ): Promise<Map<string, SweepLiveAgentInfo> | null> {
+    if (!paseo?.agents?.list) {
+      return null;
+    }
+    const out = new Map<string, SweepLiveAgentInfo>();
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < 20; page += 1) {
+        const res = await paseo.agents.list(
+          cursor
+            ? ({ page: { limit: 200, cursor } } as never)
+            : ({ page: { limit: 200 } } as never),
+        );
+        const entries = (res as { entries?: unknown[] })?.entries ?? [];
+        for (const raw of entries) {
+          if (!raw || typeof raw !== "object") continue;
+          const unwrapped = (raw as { agent?: unknown }).agent;
+          const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
+            id?: unknown;
+            status?: unknown;
+            archivedAt?: unknown;
+            lastActivityAt?: unknown;
+            pendingPermissions?: unknown;
+            waitingOn?: unknown;
+            localWaitingOn?: unknown;
+          };
+          if (typeof ag.id !== "string" || !ag.id.trim()) continue;
+          out.set(ag.id, {
+            id: ag.id,
+            status: typeof ag.status === "string" ? ag.status.toLowerCase() : "unknown",
+            archivedAt: typeof ag.archivedAt === "string" ? ag.archivedAt : null,
+            lastActivityAt: typeof ag.lastActivityAt === "string" ? ag.lastActivityAt : null,
+            pendingPermissions: Array.isArray(ag.pendingPermissions)
+              ? ag.pendingPermissions.length
+              : Number(ag.pendingPermissions ?? 0),
+            waitingOn: Number(ag.waitingOn ?? 0),
+            localWaitingOn: Number(ag.localWaitingOn ?? 0),
+          });
+        }
+        const pageInfo = (
+          res as {
+            pageInfo?: {
+              hasMore?: boolean;
+              nextCursor?: string | null;
+              hasNextPage?: boolean;
+              endCursor?: string | null;
+            };
+          }
+        )?.pageInfo;
+        const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
+        const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
+        if (!hasMore || !nextCursor || nextCursor === cursor) {
+          break;
+        }
+        cursor = nextCursor;
+      }
+      return out;
+    } catch (err) {
+      console.warn(
+        "[TeamCollab] Delegation sweep skipped because agents.list failed:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    }
+  }
+
+  private async settleDelegationFromSweep(
+    del: BotDelegationRecord,
+    status: "completed" | "failed",
+    summary: string,
+    nowIso: string,
+    paseo: PaseoApi,
+  ): Promise<void> {
+    this.memoryStore.updateDelegationStatus(del.delegationId, {
+      status,
+      verdict: null,
+      resultSummary: summary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    this.stampSettledTaskStatusIfMilestone(del);
+    this.botTaskService?.notifyDelegationUpdated({ ...del, status }, nowIso);
+    this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
+    this.resumeAncestorsIfUnblocked(del, nowIso);
+    const waiter = this.syncWaiters.get(del.delegationId);
+    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(del.delegationId);
+      waiter.resolve({
+        kind: "terminal",
+        status,
+        verdict: null,
+        resultSummary: summary,
+      });
+      return;
+    }
+    await this.deliverTerminalDelegationCallback(del, status, null, summary, nowIso, paseo);
+  }
+
+  async sweepActiveDelegations(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+  ): Promise<{ swept: number; settled: number; recoveredDispatches: number }> {
+    if (this.delegationSweepInFlight || !paseo?.agents?.list) {
+      return { swept: 0, settled: 0, recoveredDispatches: 0 };
+    }
+    const activePlanGateIds = new Set(
+      Array.from(this.activePlanGatesByRequestId.values()).map((g) => g.delegationId),
+    );
+    const runningDelegations = this.memoryStore
+      .listAllActiveDelegations(200)
+      .filter((d) => d.status === "running" && !activePlanGateIds.has(d.delegationId));
+    if (runningDelegations.length === 0) {
+      return { swept: 0, settled: 0, recoveredDispatches: 0 };
+    }
+
+    this.delegationSweepInFlight = true;
+    try {
+      const liveMap = await this.listLiveAgentsForSweep(paseo);
+      if (!liveMap) {
+        return { swept: 0, settled: 0, recoveredDispatches: 0 };
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      let recoveredDispatches = 0;
+      let settled = 0;
+      const seenDispatchIds = new Set<string>();
+
+      // Step A: Recover dead/closed or pre-restart idle worker dispatches (strictly 2 branches)
+      for (const del of runningDelegations) {
+        const dispatches = this.memoryStore.listRunningDispatchesBySourceThreadId(del.botThreadId, {
+          notifyOnCompleteOnly: true,
+        });
+        for (const dsp of dispatches) {
+          if (seenDispatchIds.has(dsp.dispatchId)) continue;
+          seenDispatchIds.add(dsp.dispatchId);
+          const liveTarget = liveMap.get(dsp.targetAgentId);
+          if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
+            recoveredDispatches += 1;
+            await this.botRuntime.handleDispatchedAgentClosedOrArchived(
+              dsp.targetAgentId,
+              paseo,
+              nowMs,
+            );
+          } else if (
+            liveTarget.status === "idle" &&
+            !isLiveAgentActive(liveTarget) &&
+            isIsoBeforeMs(dsp.createdAt, this.daemonStartedAtMs) &&
+            isIsoBeforeMs(liveTarget.lastActivityAt, this.daemonStartedAtMs)
+          ) {
+            recoveredDispatches += 1;
+            await this.botRuntime.handleDispatchedAgentTurnAfter({
+              agentId: dsp.targetAgentId,
+              workspaceId: dsp.workspaceId,
+              outcomeKind: "completed",
+              stopKind: "completed",
+              asksUser: false,
+              resultSummary:
+                "Dispatched agent finished prior to daemon restart; inspect workspace/thread for full output.",
+              paseo,
+              nowMs,
+            });
+          }
+        }
+      }
+
+      // Step B: Settle bounded timeouts, missing bot threads, or pre-restart idle orphans
+      for (const orig of runningDelegations) {
+        const del = this.memoryStore.getDelegation(orig.delegationId);
+        if (!del || del.status !== "running") continue;
+
+        const activeChildDels = this.memoryStore.listActiveDelegationsByCallerAgentId(
+          del.botAgentId,
+        );
+        const runningDispatches = this.memoryStore.listRunningDispatchesBySourceThreadId(
+          del.botThreadId,
+          { notifyOnCompleteOnly: true },
+        );
+        const hasQueuedWakeup =
+          (this.pendingWakeupDispatchIdsByThread.get(del.botThreadId)?.size ?? 0) > 0;
+        const liveBot = liveMap.get(del.botAgentId);
+        const botMissingOrArchived = !liveBot || Boolean(liveBot.archivedAt);
+        const botIsIdle = Boolean(
+          liveBot &&
+          !liveBot.archivedAt &&
+          liveBot.status === "idle" &&
+          !isLiveAgentActive(liveBot),
+        );
+        const botIsIdleOrClosed = Boolean(
+          liveBot &&
+          !liveBot.archivedAt &&
+          (liveBot.status === "idle" || liveBot.status === "closed") &&
+          !isLiveAgentActive(liveBot),
+        );
+        const hasAliveActiveDispatch = runningDispatches.some((d) =>
+          isLiveAgentActive(liveMap.get(d.targetAgentId)),
+        );
+        const createdMs = Date.parse(del.createdAt);
+        const updatedMs = Date.parse(del.updatedAt);
+
+        if (botMissingOrArchived) {
+          const summary = sanitizeSummary(
+            del.resultSummary?.trim()
+              ? `Delegated bot thread was archived or missing during sweep.\n\nLast progress:\n${del.resultSummary.trim()}`
+              : "Delegated bot thread was archived or missing during sweep.",
+          );
+          await this.settleDelegationFromSweep(del, "failed", summary, nowIso, paseo);
+          settled += 1;
+          continue;
+        }
+
+        if (Number.isFinite(createdMs) && nowMs - createdMs >= DELEGATION_MAX_LIFETIME_MS) {
+          const lines = [
+            "TIMEOUT: still in progress",
+            `Task ID: ${del.taskId ?? "(none)"}`,
+            "Delegation exceeded the 2-hour max wait window while work may still be running.",
+            "后续 waiting/blocked/done 进展将以 [Bot Task Update] 回传。",
+          ];
+          if (del.resultSummary?.trim()) {
+            lines.push("", `Last progress:\n${del.resultSummary.trim()}`);
+          }
+          await this.settleDelegationFromSweep(
+            del,
+            "completed",
+            sanitizeSummary(lines.join("\n")),
+            nowIso,
+            paseo,
+          );
+          settled += 1;
+          continue;
+        }
+
+        if (
+          Number.isFinite(updatedMs) &&
+          nowMs - updatedMs >= DELEGATION_SUSPEND_STALL_TTL_MS &&
+          activeChildDels.length === 0 &&
+          !hasAliveActiveDispatch &&
+          !hasQueuedWakeup &&
+          botIsIdleOrClosed
+        ) {
+          const lines = [
+            "Delegation stalled with no active workers, child delegations, or queued wakeups for over 45 minutes.",
+          ];
+          if (runningDispatches.length > 0) {
+            lines.push(`Idle dispatches: ${runningDispatches.map((d) => d.dispatchId).join(", ")}`);
+          }
+          if (del.resultSummary?.trim()) {
+            lines.push("", `Last progress:\n${del.resultSummary.trim()}`);
+          }
+          await this.settleDelegationFromSweep(
+            del,
+            "failed",
+            sanitizeSummary(lines.join("\n")),
+            nowIso,
+            paseo,
+          );
+          settled += 1;
+          continue;
+        }
+
+        if (
+          activeChildDels.length === 0 &&
+          runningDispatches.length === 0 &&
+          !hasQueuedWakeup &&
+          botIsIdle &&
+          isIsoBeforeMs(del.updatedAt, this.daemonStartedAtMs) &&
+          (!liveBot?.lastActivityAt ||
+            isIsoBeforeMs(liveBot.lastActivityAt, this.daemonStartedAtMs))
+        ) {
+          const summary =
+            del.resultSummary?.trim() ||
+            "Delegated bot thread was already idle prior to daemon restart; inspect thread for full output.";
+          await this.settleDelegationFromSweep(del, "completed", summary, nowIso, paseo);
+          settled += 1;
+        }
+      }
+
+      return { swept: runningDelegations.length, settled, recoveredDispatches };
+    } finally {
+      this.delegationSweepInFlight = false;
+    }
+  }
+
+  async handleDelegatedTaskStatusChanged(params: {
+    task: BotTaskRecord;
+    previousStatus: BotTaskStatus;
+    actorKind: "bot" | "member";
+    actorId: string;
+    paseo?: PaseoApi | null;
+  }): Promise<boolean> {
+    const { task, previousStatus } = params;
+    if (previousStatus === task.status || !DELEGATION_MILESTONE_STATUSES.has(task.status)) {
+      return false;
+    }
+    if (this.memoryStore.hasActiveDelegationForTask(task.taskId)) {
+      return false;
+    }
+    const latestDel = this.memoryStore.getLatestSettledDelegationForTask(task.taskId);
+    if (!latestDel) {
+      return false;
+    }
+    if (
+      latestDel.callerAgentId === latestDel.botAgentId ||
+      (latestDel.callerBotId && latestDel.callerBotId === latestDel.botId) ||
+      (params.actorKind === "bot" &&
+        latestDel.callerBotId &&
+        params.actorId === latestDel.callerBotId) ||
+      this.isArchivedCallerBotThread(latestDel.callerBotId, latestDel.callerAgentId)
+    ) {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    // shortcut: state-transition dedup (last_notified_task_status) is sufficient; add a hard per-delegation counter cap only if ping-pong loops appear in production
+    if (
+      !this.memoryStore.claimDelegationTaskMilestoneNotification(
+        latestDel.delegationId,
+        task.status,
+        nowIso,
+      )
+    ) {
+      return false;
+    }
+    const lines = [
+      `[Bot Task Update · ${latestDel.botName} (${latestDel.botId})]`,
+      `Delegation ID: ${latestDel.delegationId}`,
+      `Task ID: ${task.taskId}`,
+      `Thread ID: ${latestDel.botThreadId}`,
+      `Status: ${previousStatus} -> ${task.status}`,
+      `Title: ${task.title}`,
+    ];
+    if (task.blockedReason?.trim()) {
+      lines.push(`Blocked Reason: ${sanitizeSummary(task.blockedReason)}`);
+    }
+    const prDeliverable = task.deliverables?.find((d) => d.kind === "pr");
+    if (prDeliverable?.ref?.trim()) {
+      lines.push(`PR: ${prDeliverable.ref.trim()}`);
+    }
+    if (task.summary?.trim()) {
+      lines.push("", "Summary:", sanitizeSummary(task.summary));
+    }
+    const sendRes = await this.sendMessageToCallerAgent(
+      latestDel.callerAgentId,
+      lines.join("\n"),
+      params.paseo,
+    );
+    if (!sendRes.ok) {
+      console.warn(
+        `[TeamCollab] Task milestone callback failed (delegationId=${latestDel.delegationId}, taskId=${task.taskId}, callerAgentId=${latestDel.callerAgentId}, status=${task.status}): ${sendRes.reason}`,
+      );
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "handoff",
+          action: "bot.delegation.task_update_failed",
+          riskLevel: "medium",
+          actorSource: "system",
+          actorId: latestDel.actorMemberId ?? latestDel.callerAgentId,
+          targetOwnerId: `bot:${latestDel.botId}`,
+          targetOwnerName: latestDel.botName,
+          agentId: latestDel.callerAgentId,
+          summary: `Failed to deliver [Bot Task Update] for task ${task.taskId} (${previousStatus} -> ${task.status})`,
+          detail: sendRes.reason.slice(0, 500),
+        });
+      } catch {
+        // Ignore ledger audit failure
+      }
+      return false;
+    }
+    return true;
+  }
+
   private markThreadSettledIfIdle(
     botThreadId: string,
     botAgentId: string,
@@ -2050,15 +2711,25 @@ export class BotDelegationCoordinator {
     }
     if (nextStatus === "completed") {
       const activeChildren = this.memoryStore.listActiveDelegationsByCallerAgentId(del.botAgentId);
-      if (activeChildren.length > 0) {
+      const hasPendingDispatches = this.hasPendingDispatchesForThread(del.botThreadId);
+      if (activeChildren.length > 0 || hasPendingDispatches) {
         const pausedChild = activeChildren.find(
           (child) => child.status === "waiting_permission" || child.status === "needs_input",
         );
-        if (pausedChild && del.status === "running") {
-          this.memoryStore.updateDelegationStatus(del.delegationId, {
-            status: pausedChild.status,
-            updatedAt: nowIso,
-          });
+        const partialSummary = sanitizeSummary(params.resultText) || del.resultSummary;
+        let nextPendingStatus: BotDelegationStatus = del.status;
+        if (pausedChild) {
+          nextPendingStatus = pausedChild.status;
+        } else if (del.status === "needs_input") {
+          nextPendingStatus = "running";
+        }
+        this.memoryStore.updateDelegationStatus(del.delegationId, {
+          status: nextPendingStatus,
+          resultSummary: partialSummary,
+          updatedAt: nowIso,
+        });
+        if (!pausedChild && del.status === "needs_input") {
+          this.resumeAncestorsIfUnblocked(del, nowIso);
         }
         return;
       }
@@ -2090,6 +2761,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.stampSettledTaskStatusIfMilestone(del);
     this.botTaskService?.notifyDelegationUpdated({ ...del, status: nextStatus }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
@@ -2125,10 +2797,14 @@ export class BotDelegationCoordinator {
       return;
     }
 
-    if (this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
-      const msg = this.buildDelegationCallbackMessage(del, nextStatus, verdict, summary);
-      await this.deliverCallbackToCaller(del, msg, nowIso, params.paseo);
-    }
+    await this.deliverTerminalDelegationCallback(
+      del,
+      nextStatus,
+      verdict,
+      summary,
+      nowIso,
+      params.paseo,
+    );
   }
 
   async handleCallerTurnAfter(
@@ -2228,9 +2904,15 @@ export class BotDelegationCoordinator {
       });
       return;
     }
-    if (paseo && this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
-      const msg = this.buildDelegationCallbackMessage(record, "canceled", null, cancelSummary);
-      void this.deliverCallbackToCaller(record, msg, nowIso, paseo).catch(() => {});
+    if (paseo) {
+      void this.deliverTerminalDelegationCallback(
+        record,
+        "canceled",
+        null,
+        cancelSummary,
+        nowIso,
+        paseo,
+      ).catch(() => {});
     }
   }
 
@@ -2741,10 +3423,14 @@ export class BotDelegationCoordinator {
     }
   }
 
-  handleAgentClosedOrArchived(agentId: string, paseo?: PaseoApi | null): void {
+  releaseAgentRuntimeState(agentId: string): void {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
+  }
+
+  handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
+    this.releaseAgentRuntimeState(agentId);
     for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
       if (gate.callerAgentId === agentId) {
         this.handleCallerPermissionResolved(reqId);
@@ -2760,7 +3446,7 @@ export class BotDelegationCoordinator {
       }
       this.cancelDelegationRecord(
         callerDel,
-        "Caller agent closed or archived before completion.",
+        "Caller agent archived before completion.",
         paseo,
         true,
       );
@@ -2769,7 +3455,7 @@ export class BotDelegationCoordinator {
     for (const active of activeByBotAgent) {
       this.cancelDelegationRecord(
         active,
-        "Delegated bot thread was closed or archived before completion.",
+        "Delegated bot thread was archived before completion.",
         paseo,
       );
     }
@@ -2786,6 +3472,8 @@ export class BotDelegationCoordinator {
     this.activePlanGatesByRequestId.clear();
     this.respondedPlanGateRequestIds.clear();
     this.planGateReviseCountByAgent.clear();
+    this.inFlightCallbackDeliveries.clear();
+    this.pendingWakeupDispatchIdsByThread.clear();
   }
 
   async getAgentBots(

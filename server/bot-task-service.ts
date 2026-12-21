@@ -250,6 +250,15 @@ export class BotTaskService {
   private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
   private onTaskChange: ((event: BotTaskChangeEvent) => void) | null = null;
+  private delegationTaskTransitionHook:
+    | ((params: {
+        task: BotTaskRecord;
+        previousStatus: BotTaskStatus;
+        actorKind: "bot" | "member";
+        actorId: string;
+        paseo?: PaseoApi | null;
+      }) => Promise<void> | void)
+    | null = null;
   private revision = 0;
 
   constructor(deps: {
@@ -274,6 +283,52 @@ export class BotTaskService {
 
   setThreadReopener(reopener: TaskThreadReopener | null): void {
     this.threadReopener = reopener;
+  }
+
+  setDelegationTaskTransitionHook(
+    hook:
+      | ((params: {
+          task: BotTaskRecord;
+          previousStatus: BotTaskStatus;
+          actorKind: "bot" | "member";
+          actorId: string;
+          paseo?: PaseoApi | null;
+        }) => Promise<void> | void)
+      | null,
+  ): void {
+    this.delegationTaskTransitionHook = hook;
+  }
+
+  private async notifyDelegationTaskTransitionIfNeeded(params: {
+    task: BotTaskRecord;
+    previousStatus: BotTaskStatus;
+    statusChanged: boolean;
+    actorKind: "bot" | "member";
+    actorId: string;
+    paseo?: PaseoApi | null;
+  }): Promise<void> {
+    if (
+      !params.statusChanged ||
+      (params.task.status !== "waiting" &&
+        params.task.status !== "blocked" &&
+        params.task.status !== "done")
+    ) {
+      return;
+    }
+    try {
+      await this.delegationTaskTransitionHook?.({
+        task: params.task,
+        previousStatus: params.previousStatus,
+        actorKind: params.actorKind,
+        actorId: params.actorId,
+        paseo: params.paseo,
+      });
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Delegation task milestone hook failed (taskId=${params.task.taskId}, status=${params.task.status}):`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   private getEffectiveHostTaskAutoArchiveHours(): number {
@@ -2778,6 +2833,14 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
+    await this.notifyDelegationTaskTransitionIfNeeded({
+      task: task!,
+      previousStatus: updated.previousStatus,
+      statusChanged: updated.statusChanged,
+      actorKind: "member",
+      actorId: actor,
+      paseo: params.paseo,
+    });
     const enteredTerminal =
       !isBotTaskTerminalStatus(updated.previousStatus) &&
       (updated.task.status === "done" || updated.task.status === "cancelled");
@@ -3514,6 +3577,14 @@ export class BotTaskService {
       taskId: task!.taskId,
       eventKind,
       updatedAt: task!.updatedAt,
+    });
+    await this.notifyDelegationTaskTransitionIfNeeded({
+      task: task!,
+      previousStatus: updated.previousStatus,
+      statusChanged: updated.statusChanged,
+      actorKind: "bot",
+      actorId: params.callerBot.id,
+      paseo: params.paseo,
     });
     const enteredTerminal =
       !isBotTaskTerminalStatus(updated.previousStatus) &&
