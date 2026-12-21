@@ -14,6 +14,7 @@ Consult this checklist during code review, after automated checks (`npm run lint
 3. **Explicit Failure, Pagination & Retry Completeness**
    - Never return `{ ok: true }` or trigger success toasts when the requested operation was skipped or unsupported (e.g. missing host capability or rejected provider modes); fail loudly or return an explicit status branch.
    - Every Paseo agent/workspace list scan must handle `pageInfo.hasNextPage` / `endCursor` pagination; deferred retries and reload queues must preserve retry state on failure and honor `backgroundWork` guards.
+   - Client `add*` UI contribution IDs must match `/^[a-z][a-z0-9-]*$/` (no dots or underscores, unlike RPC names `/^[a-z][a-z0-9._-]*$/`; only `addAction`/`addKeybinding` allow dotted bare IDs) — any violation rolls back the entire client plugin UI registration silently. Client entry tests must use `createStrictPluginClientContext` rather than loose `vi.fn()` stubs.
 
 4. **Preserve User State & Explicit Field Clears**
    - Never silently downgrade or overwrite user-chosen settings (manually elevated session `full-access`/`bypass_permissions`, `plan` mode, attachment `approver` role, or custom/legacy model configs) during policy sync or host/mode transitions.
