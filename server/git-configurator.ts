@@ -300,10 +300,28 @@ interface CachedGitInspection {
   inspection: GitDirectoryInspection;
 }
 
+interface CachedRemoteUrls {
+  commonConfigPath: string;
+  commonStatKey: string | null;
+  worktreeConfigPath: string | null;
+  worktreeStatKey: string | null;
+  urls: string[];
+}
+
 function readMtimeMs(filePath: string | null): number | null {
   if (!filePath) return null;
   try {
     return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function readFileStatKey(filePath: string | null): string | null {
+  if (!filePath) return null;
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.mtimeMs}:${stat.size}`;
   } catch {
     return null;
   }
@@ -317,6 +335,8 @@ export class GitConfigurator {
   private readonly explicitRealTeaBin?: string;
   private readonly inspectCache = new Map<string, CachedGitInspection>();
   private readonly inFlightInspections = new Map<string, Promise<GitDirectoryInspection>>();
+  private readonly remoteUrlsCache = new Map<string, CachedRemoteUrls>();
+  private readonly inFlightRemoteUrls = new Map<string, Promise<string[]>>();
   private globalInspectGen = 0;
   private inspectKeyGenSeq = 0;
   private readonly inspectGenByKey = new Map<string, number>();
@@ -344,12 +364,17 @@ export class GitConfigurator {
       this.inspectCache.clear();
       this.inspectGenByKey.clear();
       this.inFlightInspections.clear();
+      this.remoteUrlsCache.clear();
+      this.inFlightRemoteUrls.clear();
       return;
     }
     const resolved = safeRealpath(cwd);
     this.inspectCache.delete(cwd);
     this.inspectCache.delete(resolved);
     this.inFlightInspections.delete(resolved);
+    this.remoteUrlsCache.delete(cwd);
+    this.remoteUrlsCache.delete(resolved);
+    this.inFlightRemoteUrls.delete(resolved);
     this.inspectKeyGenSeq += 1;
     this.inspectGenByKey.set(resolved, this.inspectKeyGenSeq);
   }
@@ -490,6 +515,81 @@ export class GitConfigurator {
       return null;
     }
     return inferServerHintFromRemoteUrl(originRes.stdout);
+  }
+
+  async listRemoteUrls(cwd: string): Promise<string[]> {
+    if (!cwd) return [];
+    const info = await this.inspectGitDirectory(cwd);
+    if (!info.isGitRepo || !info.gitCommonDir) {
+      return [];
+    }
+    const cacheKey = safeRealpath(cwd);
+    const commonConfigPath = path.join(info.gitCommonDir, "config");
+    const worktreeConfigPath =
+      info.isWorktree && info.gitDir ? path.join(info.gitDir, "config.worktree") : null;
+    const commonStatKey = readFileStatKey(commonConfigPath);
+    const worktreeStatKey = readFileStatKey(worktreeConfigPath);
+
+    const cached = this.remoteUrlsCache.get(cacheKey);
+    if (
+      cached &&
+      cached.commonConfigPath === commonConfigPath &&
+      cached.commonStatKey === commonStatKey &&
+      cached.worktreeConfigPath === worktreeConfigPath &&
+      cached.worktreeStatKey === worktreeStatKey
+    ) {
+      return [...cached.urls];
+    }
+
+    const inFlight = this.inFlightRemoteUrls.get(cacheKey);
+    if (inFlight) {
+      return inFlight.then((urls) => [...urls]);
+    }
+
+    const startGlobalGen = this.globalInspectGen;
+    const startKeyGen = this.inspectGenByKey.get(cacheKey) ?? 0;
+
+    const run = this.runGit(cwd, ["config", "--get-regexp", "^remote\\..+\\.(url|pushurl)$"]).then(
+      (res) => {
+        const seen = new Set<string>();
+        const urls: string[] = [];
+        if (res.ok && res.stdout) {
+          for (const line of res.stdout.split(/\r?\n/)) {
+            const match = /^\S+\s+(.+)$/.exec(line.trim());
+            const url = match?.[1]?.trim();
+            if (url && !seen.has(url)) {
+              seen.add(url);
+              urls.push(url);
+            }
+          }
+        }
+        const currentKeyGen = this.inspectGenByKey.get(cacheKey) ?? 0;
+        if (this.globalInspectGen === startGlobalGen && currentKeyGen === startKeyGen) {
+          if (this.remoteUrlsCache.size >= MAX_GIT_INSPECT_CACHE_SIZE) {
+            const oldestKey = this.remoteUrlsCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.remoteUrlsCache.delete(oldestKey);
+            }
+          }
+          this.remoteUrlsCache.set(cacheKey, {
+            commonConfigPath,
+            commonStatKey,
+            worktreeConfigPath,
+            worktreeStatKey,
+            urls,
+          });
+        }
+        return urls;
+      },
+    );
+
+    const tracked = run.finally(() => {
+      if (this.inFlightRemoteUrls.get(cacheKey) === tracked) {
+        this.inFlightRemoteUrls.delete(cacheKey);
+      }
+    });
+    this.inFlightRemoteUrls.set(cacheKey, tracked);
+    return tracked.then((urls) => [...urls]);
   }
 
   async resolveRepoOriginHost(cwd: string): Promise<string | null> {

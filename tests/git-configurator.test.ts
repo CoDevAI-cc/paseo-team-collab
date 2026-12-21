@@ -1157,4 +1157,43 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(gitlabShims.cliShimDir).toBeNull();
     expect(gitlabShims.teaShimDir).toBeNull();
   });
+
+  it("lists all configured remote URLs across main checkout and linked worktree with mtime/size-based caching", async () => {
+    const configurator = new GitConfigurator({ secretStore: store });
+
+    // Non-git directory returns []
+    const nonGit = path.join(tempRoot, "no-git");
+    fs.mkdirSync(nonGit, { recursive: true });
+    expect(await configurator.listRemoteUrls(nonGit)).toEqual([]);
+
+    // Initially only origin exists in both main checkout and linked worktree
+    expect(await configurator.listRemoteUrls(mainRepoDir)).toEqual([
+      "git@git.corp.example.com:team/demo.git",
+    ]);
+    expect(await configurator.listRemoteUrls(worktreeDir)).toEqual([
+      "git@git.corp.example.com:team/demo.git",
+    ]);
+
+    // Spy on runGit to confirm cache hit on repeated call
+    const runGitSpy = vi.spyOn(
+      configurator as unknown as { runGit: (cwd: string, args: string[]) => Promise<unknown> },
+      "runGit",
+    );
+    expect(await configurator.listRemoteUrls(worktreeDir)).toEqual([
+      "git@git.corp.example.com:team/demo.git",
+    ]);
+    expect(runGitSpy).not.toHaveBeenCalled();
+    runGitSpy.mockRestore();
+
+    // Adding upstream mutates .git/config -> cache automatically invalidates
+    git(mainRepoDir, ["remote", "add", "upstream", "https://github.com/CoDevAI-cc/demo.git"]);
+    expect(await configurator.listRemoteUrls(mainRepoDir)).toEqual([
+      "git@git.corp.example.com:team/demo.git",
+      "https://github.com/CoDevAI-cc/demo.git",
+    ]);
+    expect(await configurator.listRemoteUrls(worktreeDir)).toEqual([
+      "git@git.corp.example.com:team/demo.git",
+      "https://github.com/CoDevAI-cc/demo.git",
+    ]);
+  });
 });

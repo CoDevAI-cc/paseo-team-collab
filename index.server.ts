@@ -3690,13 +3690,23 @@ export default function contribute(
 
     const effectiveCwd = cwd || agent.cwd;
     let branch: string | null = null;
+    let workspaceRemoteUrls: string[] = [];
     if (effectiveCwd && !isManagedBotAfter) {
       usageLedger.registerRepoDirectory(effectiveCwd);
-      const gitInfo = await gitConfigurator.inspectGitDirectory(effectiveCwd);
+      const [gitInfo, remotes] = await Promise.all([
+        gitConfigurator.inspectGitDirectory(effectiveCwd),
+        gitConfigurator.listRemoteUrls(effectiveCwd).catch(() => []),
+      ]);
       branch = gitInfo.currentBranch;
+      workspaceRemoteUrls = remotes;
     }
 
-    const artifacts = extractTurnArtifacts(timelinePage, turnId, effectiveCwd);
+    const artifacts = extractTurnArtifacts(
+      timelinePage,
+      turnId,
+      effectiveCwd,
+      workspaceRemoteUrls.length > 0 ? { workspaceRemoteUrls } : undefined,
+    );
     const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
     if (timelineMissing) {
       console.warn(
@@ -3945,26 +3955,42 @@ export default function contribute(
             context.paseo,
           )
           .catch(() => {});
-      } else if (artifacts.prUrl) {
-        void botScheduler
-          .handlePluginEvent(
-            {
-              kind: "turn.pr_created",
-              hostId: cachedHostId ?? "local",
-              projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
-              projectName: eventProjectName,
-              workspaceId: effectiveWorkspaceId ?? null,
-              workspaceName: eventWorkspaceName,
-              workspaceDir: eventWorkspaceDir,
-              agentId: agent.id,
-              memberId: effectiveOwner?.id ?? null,
-              summary: `Created PR: ${artifacts.prUrl}`,
-              prUrl: artifacts.prUrl,
-              isBotOrigin: false,
-            },
-            context.paseo,
-          )
-          .catch(() => {});
+      } else if (artifacts.createdPrUrl && artifacts.createdPrKey) {
+        let claimed = false;
+        try {
+          claimed = botMemoryStore.claimEmittedPrEvent({
+            prKey: artifacts.createdPrKey,
+            canonicalUrl: artifacts.createdPrUrl,
+            workspaceId: effectiveWorkspaceId ?? null,
+            agentId: agent.id,
+            turnId: turnId ?? null,
+          });
+        } catch (error) {
+          console.error("[TeamCollab] Failed to claim emitted PR event:", error);
+          claimed = false;
+        }
+        if (claimed) {
+          void botScheduler
+            .handlePluginEvent(
+              {
+                kind: "turn.pr_created",
+                hostId: cachedHostId ?? "local",
+                projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
+                projectName: eventProjectName,
+                workspaceId: effectiveWorkspaceId ?? null,
+                workspaceName: eventWorkspaceName,
+                workspaceDir: eventWorkspaceDir,
+                agentId: agent.id,
+                memberId: effectiveOwner?.id ?? null,
+                summary: `Created PR: ${artifacts.createdPrUrl}`,
+                prUrl: artifacts.createdPrUrl,
+                entityKey: artifacts.createdPrKey,
+                isBotOrigin: false,
+              },
+              context.paseo,
+            )
+            .catch(() => {});
+        }
       }
 
       await botRuntime.handleDispatchedAgentTurnAfter({

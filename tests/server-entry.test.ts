@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1742,5 +1743,290 @@ describe("index.server.ts entry point", () => {
     verifyAfterNew.close();
     expect(sentToCaller).toHaveLength(1);
     expect(sentToCaller[0]).toContain("New delegated reply");
+  });
+
+  it("gates turn.pr_created on real PR creation, workspace remote match, and cross-restart SQLite idempotency", async () => {
+    const repoDir = path.join(tmpDir, "repo-pr-gate");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", "git@git.team.local:codevai/app.git"], {
+      cwd: repoDir,
+    });
+
+    const seedBotStore = new BotStore({ dataDir: tmpDir });
+    seedBotStore.upsertBot(
+      makeBotDefinition({
+        id: "pr-watch-bot",
+        name: "PR Watch Bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_pr_watch_bot",
+        eventSubscriptions: [
+          {
+            id: "sub-pr-created",
+            eventKind: "turn.pr_created",
+            promptTemplate: "Review {summary}",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+    );
+    const seedMem = new BotMemoryStore(seedBotStore);
+    const ts = "2026-12-21T00:00:00.000Z";
+    seedMem.upsertThread({
+      threadId: "thr_pr_watch_pri",
+      botId: "pr-watch-bot",
+      agentId: "ag_pr_watch_bot",
+      title: "Primary",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    seedMem.close();
+
+    const sentToBot: string[] = [];
+    const makeCtx = (turnId: string, entries: unknown[]) => ({
+      paseo: {
+        agents: {
+          ref: (id: string) => ({
+            id,
+            current: () => ({
+              id,
+              cwd: id === "ag_pr_watch_bot" ? path.join(tmpDir, "bots", "pr-watch-bot") : repoDir,
+              provider: "codex",
+              metadata:
+                id === "ag_pr_watch_bot"
+                  ? {
+                      [TEAM_COLLAB_BOT_ID_META_KEY]: "pr-watch-bot",
+                      [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_pr_watch_pri",
+                    }
+                  : {},
+            }),
+            refresh: async () => ({
+              agent: {
+                id,
+                cwd: id === "ag_pr_watch_bot" ? path.join(tmpDir, "bots", "pr-watch-bot") : repoDir,
+                provider: "codex",
+                metadata:
+                  id === "ag_pr_watch_bot"
+                    ? {
+                        [TEAM_COLLAB_BOT_ID_META_KEY]: "pr-watch-bot",
+                        [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_pr_watch_pri",
+                      }
+                    : {},
+              },
+            }),
+            send: async (text: string) => {
+              if (id === "ag_pr_watch_bot") {
+                sentToBot.push(text);
+              }
+            },
+            timeline: {
+              refetch: async () => ({ entries: entries.map((item) => ({ turnId, item })) }),
+            },
+          }),
+        },
+        workspaces: {
+          ref: () => ({
+            refresh: async () => ({
+              id: "ws-pr-gate",
+              name: "PR Gate",
+              projectName: "app",
+              workspaceDirectory: repoDir,
+              metadata: {},
+            }),
+          }),
+        },
+      },
+      signal: new AbortController().signal,
+    });
+
+    const devAgent = {
+      id: "ag_dev_pr_gate",
+      title: "Dev",
+      workspaceId: "ws-pr-gate",
+      parentAgentId: null,
+      provider: "codex",
+      cwd: repoDir,
+      background: false,
+      metadata: {},
+    };
+
+    const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 40));
+
+    let mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+    let turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    if (!turnAfterHook) throw new Error("missing agent.turn.after hook");
+
+    // 1. Historical PR #88 in git log + assistant prose -> 0 triggers
+    await turnAfterHook(
+      { agent: devAgent, turnId: "t_hist", outcome: { kind: "completed" } },
+      makeCtx("t_hist", [
+        {
+          type: "tool_call",
+          callId: "c1",
+          name: "bash",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "git log -n 3 --oneline",
+            output: "abc Merge PR #88 https://git.team.local/codevai/app/pulls/88",
+            exitCode: 0,
+          },
+        },
+        {
+          type: "assistant_message",
+          text: "Checked historical PR #88 (https://git.team.local/codevai/app/pulls/88).",
+        },
+      ]),
+    );
+    await flushAsync();
+    expect(sentToBot).toHaveLength(0);
+
+    // 2. Real PR creation pointing to an unrelated repo remote -> 0 triggers
+    await turnAfterHook(
+      { agent: devAgent, turnId: "t_other_repo", outcome: { kind: "completed" } },
+      makeCtx("t_other_repo", [
+        {
+          type: "tool_call",
+          callId: "c2",
+          name: "bash",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gt pr create --fill",
+            output: "Created https://git.team.local/unrelated/other/pulls/99",
+            exitCode: 0,
+          },
+        },
+      ]),
+    );
+    await flushAsync();
+    expect(sentToBot).toHaveLength(0);
+
+    // 3. Failed turn even with create tool -> 0 triggers
+    await turnAfterHook(
+      {
+        agent: devAgent,
+        turnId: "t_failed_turn",
+        outcome: { kind: "failed", error: { message: "aborted" } },
+      },
+      makeCtx("t_failed_turn", [
+        {
+          type: "tool_call",
+          callId: "c3",
+          name: "bash",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gt pr create --fill",
+            output: "Created https://git.team.local/codevai/app/pulls/120",
+            exitCode: 0,
+          },
+        },
+      ]),
+    );
+    await flushAsync();
+    expect(sentToBot).toHaveLength(0);
+
+    // 4. First real PR creation matching workspace remote -> triggers exactly once
+    await turnAfterHook(
+      { agent: devAgent, turnId: "t_create_ok", outcome: { kind: "completed" } },
+      makeCtx("t_create_ok", [
+        {
+          type: "tool_call",
+          callId: "c4",
+          name: "bash",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gt pr create --fill",
+            output: "Created https://git.team.local/CoDevAI/app/pulls/120/files",
+            exitCode: 0,
+          },
+        },
+      ]),
+    );
+    await flushAsync();
+    expect(sentToBot).toHaveLength(1);
+    expect(sentToBot[0]).toContain("Created PR: https://git.team.local/CoDevAI/app/pulls/120");
+
+    // 5. Follow-up push / edit / view / API duplicate on the same PR -> 0 extra triggers
+    for (const [turnId, command, output] of [
+      ["t_push", "git push origin feat/x", "https://git.team.local/CoDevAI/app/pulls/120"],
+      ["t_edit", "gh pr edit 120 --title upd", "https://git.team.local/CoDevAI/app/pulls/120"],
+      ["t_view", "gh pr view 120", "https://git.team.local/CoDevAI/app/pulls/120"],
+      [
+        "t_api_dup",
+        "curl -X POST https://git.team.local/api/v1/repos/CoDevAI/app/pulls",
+        JSON.stringify({
+          html_url: "https://git.team.local/api/v1/repos/CoDevAI/app/pulls/120",
+        }),
+      ],
+    ] as const) {
+      await turnAfterHook(
+        { agent: devAgent, turnId, outcome: { kind: "completed" } },
+        makeCtx(turnId, [
+          {
+            type: "tool_call",
+            callId: `c_${turnId}`,
+            name: "bash",
+            status: "completed",
+            error: null,
+            detail: { type: "shell", command, output, exitCode: 0 },
+          },
+        ]),
+      );
+      await flushAsync();
+    }
+    expect(sentToBot).toHaveLength(1);
+
+    // 6. Simulate plugin reload / daemon restart: teardown and re-contribute on same SQLite DB
+    await teardown();
+    teardown = undefined;
+    mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+    turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    if (!turnAfterHook) throw new Error("missing agent.turn.after hook after reload");
+
+    await turnAfterHook(
+      { agent: devAgent, turnId: "t_after_restart", outcome: { kind: "completed" } },
+      makeCtx("t_after_restart", [
+        {
+          type: "tool_call",
+          callId: "c_restart",
+          name: "bash",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gt pr create --fill",
+            output: "Created https://git.team.local/api/v1/repos/codevai/app/pulls/120",
+            exitCode: 0,
+          },
+        },
+      ]),
+    );
+    await flushAsync();
+    expect(sentToBot).toHaveLength(1);
   });
 });
