@@ -2395,6 +2395,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "Inspect SQLite index bloat",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(delThread.kind).toBe("delegation");
@@ -2476,6 +2477,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Blocked Agent",
       taskSummary: "Needs permission",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     memoryStore.touchThreadActivity(delPerm.threadId, eightDaysAgo);
@@ -2492,6 +2494,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Recent Agent",
       taskSummary: "Settled yesterday",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     memoryStore.touchThreadActivity(delRecent.threadId, oneDayAgo);
@@ -2512,6 +2515,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "Verify revived channel",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(revivedDel.threadId).toBe(delThread.threadId);
@@ -2544,6 +2548,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "New session after user archive",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(freshAfterUserArchive.threadId).not.toBe(revivedDel.threadId);
@@ -4270,6 +4275,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Caller",
       taskSummary: "Task",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     const schedThread = await runtime.ensureDedicatedScheduleThread(

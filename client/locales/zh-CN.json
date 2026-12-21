@@ -2084,6 +2084,8 @@
     "openTriggersAction": "查看触发与预算",
     "scheduleThreadDedicated": "独立定时话题",
     "scheduleThreadPrimary": "共用主话题",
+    "eventThreadDedicated": "独立事件话题",
+    "eventThreadPrimary": "共用主话题",
     "scheduleNotifyMembersLabel": "运行结束通知成员",
     "scheduleNotifyMembersEmpty": "暂无可选团队成员（留空则不自动通知）",
     "scheduleNotifySeverityLabel": "通知级别",

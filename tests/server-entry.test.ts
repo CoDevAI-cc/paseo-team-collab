@@ -1767,6 +1767,7 @@ describe("index.server.ts entry point", () => {
             id: "sub-pr-created",
             eventKind: "turn.pr_created",
             promptTemplate: "Review {summary}",
+            threadMode: "primary",
             enabled: true,
           },
         ],

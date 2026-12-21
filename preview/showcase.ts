@@ -2102,6 +2102,7 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
           id: "handoff-watch",
           eventKind: "handoff.returned",
           promptTemplate: "Review returned handoff in {workspace} ({member}): {summary}",
+          threadMode: "dedicated",
           enabled: true,
         },
       ],
