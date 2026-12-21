@@ -3453,6 +3453,37 @@ export class BotMemoryStore {
     return typeof row?.created_at === "string" ? row.created_at : null;
   }
 
+  listPendingEvolutionProposalsForBots(
+    botIds: readonly string[],
+    options?: { target?: BotEvolutionTarget; limit?: number },
+  ): BotEvolutionProposal[] {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 500)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const rows = options?.target
+      ? (this.db
+          .prepare(
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
+                    status, decision_note, decided_by_member_id, created_at, decided_at
+             FROM bot_evolution_proposals
+             WHERE status = 'pending' AND bot_id IN (${placeholders}) AND target = ?
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(...botIds, options.target, bounded) as unknown as BotEvolutionRow[])
+      : (this.db
+          .prepare(
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
+                    status, decision_note, decided_by_member_id, created_at, decided_at
+             FROM bot_evolution_proposals
+             WHERE status = 'pending' AND bot_id IN (${placeholders})
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(...botIds, bounded) as unknown as BotEvolutionRow[]);
+    return rows.map(mapEvolutionRow);
+  }
+
   listPendingEvolutionSummariesForBots(
     botIds: readonly string[],
     limit = 200,

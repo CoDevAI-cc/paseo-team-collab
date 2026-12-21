@@ -17,6 +17,7 @@ export const TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY = "team-collab.attached-bot
 export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const;
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
+export const TEAM_BOT_LEARNING_SCREEN_ID = "team-collab.bots.learning" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
 export const BOT_LEARNING_PROMPT_VERSION = 4 as const;
 
@@ -751,6 +752,229 @@ export const BotInboxEvolutionItemSchema = z.object({
   createdAt: z.string(),
 });
 export type BotInboxEvolutionItem = z.infer<typeof BotInboxEvolutionItemSchema>;
+
+export const BotEvolutionRiskTierSchema = z.enum(["low", "medium", "high"]);
+export type BotEvolutionRiskTier = z.infer<typeof BotEvolutionRiskTierSchema>;
+
+export function resolveEvolutionRiskTier(target: BotEvolutionTarget): BotEvolutionRiskTier {
+  switch (target) {
+    case "knowledge":
+      return "low";
+    case "private_skill":
+      return "medium";
+    case "user_override":
+    case "agents":
+    case "soul":
+      return "high";
+    default: {
+      const _exhaustive: never = target;
+      return _exhaustive;
+    }
+  }
+}
+
+export function evolutionRiskTierRank(tier: BotEvolutionRiskTier): number {
+  switch (tier) {
+    case "low":
+      return 0;
+    case "medium":
+      return 1;
+    case "high":
+      return 2;
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
+}
+
+export function resolveEvolutionProposalRelPath(
+  proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+): string {
+  switch (proposal.target) {
+    case "soul":
+      return "SOUL.md";
+    case "agents":
+      return "AGENTS.md";
+    case "user_override":
+      return "USER.md";
+    case "knowledge":
+      return proposal.targetPath?.trim() || "knowledge/evolved-note.md";
+    case "private_skill": {
+      const skillId = proposal.skillId ?? "skill";
+      const targetPath = proposal.targetPath?.trim();
+      if (targetPath && targetPath !== "SKILL.md") {
+        return `skills/${skillId}/${targetPath}`;
+      }
+      return `skills/${skillId}/SKILL.md`;
+    }
+    default: {
+      const _exhaustive: never = proposal.target;
+      return _exhaustive;
+    }
+  }
+}
+
+export const BotEvolutionPendingItemSchema = z.object({
+  proposalId: z.string().trim().min(1).max(64),
+  botId: BotIdSchema,
+  botName: z.string(),
+  target: BotEvolutionTargetSchema,
+  skillId: BotIdSchema.nullable().default(null),
+  targetPath: z.string().trim().max(200).nullable().optional(),
+  relPath: z.string(),
+  title: z.string().trim().min(1).max(120),
+  rationale: z.string(),
+  createdAt: z.string(),
+  riskTier: BotEvolutionRiskTierSchema,
+  currentMarkdown: z.string(),
+  proposedMarkdown: z.string(),
+  canEdit: z.boolean().default(true),
+});
+export type BotEvolutionPendingItem = z.infer<typeof BotEvolutionPendingItemSchema>;
+
+export function sortPendingEvolutionItems<
+  T extends Pick<BotEvolutionPendingItem, "riskTier" | "createdAt" | "proposalId">,
+>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => {
+    const tierDiff = evolutionRiskTierRank(a.riskTier) - evolutionRiskTierRank(b.riskTier);
+    if (tierDiff !== 0) return tierDiff;
+    const timeDiff = b.createdAt.localeCompare(a.createdAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.proposalId.localeCompare(b.proposalId);
+  });
+}
+
+export type ProposalDiffLine =
+  | { kind: "context"; text: string }
+  | { kind: "add"; text: string }
+  | { kind: "remove"; text: string }
+  | { kind: "ellipsis"; hiddenCount: number };
+
+const MAX_LCS_DIFF_CELLS = 120_000;
+
+function collapseProposalDiffContext(raw: readonly ProposalDiffLine[]): ProposalDiffLine[] {
+  const out: ProposalDiffLine[] = [];
+  let idx = 0;
+  while (idx < raw.length) {
+    if (raw[idx]!.kind !== "context") {
+      out.push(raw[idx]!);
+      idx += 1;
+      continue;
+    }
+    let end = idx;
+    while (end < raw.length && raw[end]!.kind === "context") {
+      end += 1;
+    }
+    const runLen = end - idx;
+    if (runLen > 4) {
+      out.push(raw[idx]!, raw[idx + 1]!);
+      out.push({ kind: "ellipsis", hiddenCount: runLen - 4 });
+      out.push(raw[end - 2]!, raw[end - 1]!);
+    } else {
+      for (let k = idx; k < end; k += 1) {
+        out.push(raw[k]!);
+      }
+    }
+    idx = end;
+  }
+  return out;
+}
+
+export function computeProposalLineDiff(
+  currentMarkdown: string,
+  proposedMarkdown: string,
+): ProposalDiffLine[] {
+  const normCurrent = currentMarkdown.replace(/\r\n/g, "\n");
+  const normProposed = proposedMarkdown.replace(/\r\n/g, "\n");
+  if (normCurrent.length === 0) {
+    const addLines = normProposed.length === 0 ? [] : normProposed.split("\n");
+    return addLines.map((text) => ({ kind: "add", text }));
+  }
+  if (normCurrent === normProposed) {
+    return collapseProposalDiffContext(
+      normCurrent.split("\n").map((text) => ({ kind: "context", text })),
+    );
+  }
+
+  const oldLines = normCurrent.split("\n");
+  const newLines = normProposed.length === 0 ? [] : normProposed.split("\n");
+
+  if (oldLines.length * newLines.length > MAX_LCS_DIFF_CELLS) {
+    let prefix = 0;
+    while (
+      prefix < oldLines.length &&
+      prefix < newLines.length &&
+      oldLines[prefix] === newLines[prefix]
+    ) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (
+      suffix < oldLines.length - prefix &&
+      suffix < newLines.length - prefix &&
+      oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+    const raw: ProposalDiffLine[] = [];
+    for (let i = 0; i < prefix; i += 1) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+    }
+    for (let i = prefix; i < oldLines.length - suffix; i += 1) {
+      raw.push({ kind: "remove", text: oldLines[i]! });
+    }
+    for (let i = prefix; i < newLines.length - suffix; i += 1) {
+      raw.push({ kind: "add", text: newLines[i]! });
+    }
+    for (let i = oldLines.length - suffix; i < oldLines.length; i += 1) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+    }
+    return collapseProposalDiffContext(raw);
+  }
+
+  const m = oldLines.length;
+  const n = newLines.length;
+  const cols = n + 1;
+  const dp = new Int32Array((m + 1) * cols);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (oldLines[i] === newLines[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+      } else {
+        const down = dp[(i + 1) * cols + j]!;
+        const right = dp[i * cols + (j + 1)]!;
+        dp[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const raw: ProposalDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+      raw.push({ kind: "remove", text: oldLines[i]! });
+      i += 1;
+    } else {
+      raw.push({ kind: "add", text: newLines[j]! });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    raw.push({ kind: "remove", text: oldLines[i]! });
+    i += 1;
+  }
+  while (j < n) {
+    raw.push({ kind: "add", text: newLines[j]! });
+    j += 1;
+  }
+  return collapseProposalDiffContext(raw);
+}
 
 export const BotInboxNeedsInputStatusSchema = z.enum([
   "waiting_permission",
@@ -3232,6 +3456,15 @@ export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined)
     trimmed.includes("instead of editing SOUL.md directly") ||
     trimmed.includes("OR a rule improvement for AGENTS.md / SOUL.md / knowledge/")
   );
+}
+
+export function detectLegacyLearningPromptVersion(prompt: string | null | undefined): string {
+  const trimmed = typeof prompt === "string" ? prompt.trim() : "";
+  const match = /^Run a focused periodic learning cycle \(v(\d+)\) for bot '/.exec(trimmed);
+  if (match?.[1]) {
+    return `v${match[1]}`;
+  }
+  return "v1";
 }
 
 export function refreshLegacyLearningSchedule(

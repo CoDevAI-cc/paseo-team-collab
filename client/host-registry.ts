@@ -28,8 +28,13 @@ import type {
   TeamCollabBotsDeleteOutput,
   TeamCollabBotsEnsurePrimaryInput,
   TeamCollabBotsEnsurePrimaryOutput,
+  TeamCollabBotsEvolutionBatchAcceptInput,
+  TeamCollabBotsEvolutionBatchAcceptOutput,
+  TeamCollabBotsEvolutionListPendingInput,
+  TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabBotsEvolutionResolveInput,
   TeamCollabBotsEvolutionResolveOutput,
+  BotEvolutionTarget,
   TeamCollabBotsGetInput,
   TeamCollabBotsGetOutput,
   TeamCollabBotsGuardrailResetInput,
@@ -370,6 +375,12 @@ export interface TeamCollabHostEntry {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  listPendingBotEvolutions?(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  batchAcceptBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -389,6 +400,11 @@ export interface TeamCollabHostEntry {
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
+  }): void;
+  openBotLearning?(params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: BotEvolutionTarget;
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
@@ -586,6 +602,12 @@ export interface RegisterTeamCollabHostInput {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  listPendingBotEvolutions?(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  batchAcceptBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -605,6 +627,11 @@ export interface RegisterTeamCollabHostInput {
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
+  }): void;
+  openBotLearning?(params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: BotEvolutionTarget;
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
@@ -972,12 +999,19 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
       ? { batchArchiveBotThreads: entry.batchArchiveBotThreads }
       : {}),
     ...(entry.resolveBotEvolution ? { resolveBotEvolution: entry.resolveBotEvolution } : {}),
+    ...(entry.listPendingBotEvolutions
+      ? { listPendingBotEvolutions: entry.listPendingBotEvolutions }
+      : {}),
+    ...(entry.batchAcceptBotEvolutions
+      ? { batchAcceptBotEvolutions: entry.batchAcceptBotEvolutions }
+      : {}),
     ...(entry.optimizeText ? { optimizeText: entry.optimizeText } : {}),
     ...(entry.listProviders ? { listProviders: entry.listProviders } : {}),
     ...(entry.listProviderModels ? { listProviderModels: entry.listProviderModels } : {}),
     ...(entry.refreshProviders ? { refreshProviders: entry.refreshProviders } : {}),
     ...(entry.openBotWorkbench ? { openBotWorkbench: entry.openBotWorkbench } : {}),
     ...(entry.openBotGraph ? { openBotGraph: entry.openBotGraph } : {}),
+    ...(entry.openBotLearning ? { openBotLearning: entry.openBotLearning } : {}),
     ...(entry.getBotTopology ? { getBotTopology: entry.getBotTopology } : {}),
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
@@ -1434,6 +1468,12 @@ export function registerTeamCollabHost(
     ...(input.resolveBotEvolution
       ? { resolveBotEvolution: (i) => input.resolveBotEvolution!(i) }
       : {}),
+    ...(input.listPendingBotEvolutions
+      ? { listPendingBotEvolutions: (i) => input.listPendingBotEvolutions!(i) }
+      : {}),
+    ...(input.batchAcceptBotEvolutions
+      ? { batchAcceptBotEvolutions: (i) => input.batchAcceptBotEvolutions!(i) }
+      : {}),
     ...(input.optimizeText ? { optimizeText: (i) => input.optimizeText!(i) } : {}),
     ...(input.listProviders ? { listProviders: () => input.listProviders!() } : {}),
     ...(input.listProviderModels
@@ -1442,6 +1482,7 @@ export function registerTeamCollabHost(
     ...(input.refreshProviders ? { refreshProviders: () => input.refreshProviders!() } : {}),
     ...(input.openBotWorkbench ? { openBotWorkbench: (p) => input.openBotWorkbench!(p) } : {}),
     ...(input.openBotGraph ? { openBotGraph: (p) => input.openBotGraph!(p) } : {}),
+    ...(input.openBotLearning ? { openBotLearning: (p) => input.openBotLearning!(p) } : {}),
     ...(input.getBotTopology ? { getBotTopology: (i) => input.getBotTopology!(i) } : {}),
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
@@ -2316,6 +2357,26 @@ export function openHostBotGraph(params: {
     return false;
   }
   fallback.openBotGraph(params);
+  return true;
+}
+
+export function openHostBotLearning(params?: {
+  hostId?: string | null;
+  actorMemberId?: string | null;
+  target?: BotEvolutionTarget;
+}): boolean {
+  const entry = params?.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
+  if (entry?.openBotLearning) {
+    entry.openBotLearning(params);
+    return true;
+  }
+  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function");
+  if (!fallback?.openBotLearning) {
+    return false;
+  }
+  fallback.openBotLearning(params);
   return true;
 }
 

@@ -39,6 +39,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
@@ -133,6 +135,7 @@ import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
+import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
 import {
   HandoffFilePanelHost,
@@ -161,6 +164,7 @@ import {
 import {
   messages,
   TEAM_BOT_GRAPH_SCREEN_ID,
+  TEAM_BOT_LEARNING_SCREEN_ID,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
@@ -290,6 +294,25 @@ export default function contribute(client: PluginClientContext) {
         ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
       },
+    });
+  };
+
+  const openBotLearning = (params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: string;
+  }) => {
+    client.openScreen?.({
+      screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+      ...(params
+        ? {
+            params: {
+              ...(params.hostId ? { hostId: params.hostId } : {}),
+              ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+              ...(params.target ? { target: params.target } : {}),
+            },
+          }
+        : {}),
     });
   };
 
@@ -677,6 +700,9 @@ export default function contribute(client: PluginClientContext) {
     updateBotThread: (input) => client.rpc(teamCollabBotsThreadUpdateRpc, input),
     batchArchiveBotThreads: (input) => client.rpc(teamCollabBotsThreadsBatchArchiveRpc, input),
     resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
+    listPendingBotEvolutions: (input) =>
+      client.rpc(teamCollabBotsEvolutionListPendingRpc, input ?? {}),
+    batchAcceptBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchAcceptRpc, input),
     optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
     listBotTasks: (input) => client.rpc(teamCollabBotsTasksListRpc, input ?? {}),
     getBotTask: (input) => client.rpc(teamCollabBotsTaskGetRpc, input),
@@ -687,6 +713,7 @@ export default function contribute(client: PluginClientContext) {
     getBotTopology: (input) => client.rpc(teamCollabBotsTopologyRpc, input ?? {}),
     getBotTaskFlow: (input) => client.rpc(teamCollabBotsTaskFlowRpc, input),
     openBotGraph,
+    openBotLearning,
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
@@ -820,6 +847,13 @@ export default function contribute(client: PluginClientContext) {
         id: TEAM_BOT_GRAPH_SCREEN_ID,
         title: messages.message("botGraph.screenTitle"),
         Component: (props) => <BotGraphScreen {...props} />,
+      }),
+    );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_BOT_LEARNING_SCREEN_ID,
+        title: messages.message("bots.learningTabTitle"),
+        Component: (props) => <BotLearningTab {...props} />,
       }),
     );
   }
@@ -1270,6 +1304,33 @@ export default function contribute(client: PluginClientContext) {
               tab: "topology",
               ...(actorMemberId ? { actorMemberId } : {}),
             },
+          });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-bot-learning",
+        title: messages.message("command.openBotLearning"),
+        icon: "Sparkles",
+        context: "global",
+        keywords: [
+          "bot",
+          "bots",
+          "learning",
+          "evolution",
+          "proposal",
+          "proposals",
+          "review",
+          "学习",
+          "提案",
+          "进化",
+        ],
+        onSelect({ openScreen }) {
+          const actorMemberId = getDefaultMemberId();
+          openScreen({
+            screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+            ...(actorMemberId ? { params: { actorMemberId } } : {}),
           });
         },
       }),
