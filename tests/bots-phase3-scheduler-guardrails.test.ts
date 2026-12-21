@@ -15,7 +15,11 @@ import {
   formatScheduleFallbackReason,
   parseLeadingTriggerPromptTag,
 } from "../server/bot-runtime.js";
-import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
+import {
+  BotScheduler,
+  matchesSimpleCronParts,
+  resolveEventCooldownEntityKey,
+} from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { assertValidScheduleNotifyMemberIds, createBotBuiltinTools } from "../server/bot-tools.js";
@@ -532,6 +536,89 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(allRuns.every((r) => r.triggerId === "pr-watch" || r.triggerId === "fail-watch")).toBe(
       true,
     );
+
+    // 9. Canonical Web & API PR URLs across Gitea, GitHub, and GitLab share identical cooldown keys
+    const giteaWebKey = resolveEventCooldownEntityKey({
+      kind: "turn.pr_created",
+      hostId: "m4",
+      prUrl: "https://git.team.local/CoDevAI/app/pulls/62/files",
+      summary: "Opened PR #62",
+    });
+    const giteaApiKey = resolveEventCooldownEntityKey({
+      kind: "turn.pr_created",
+      hostId: "m4",
+      prUrl: "https://git.team.local/api/v1/repos/CoDevAI/app/pulls/62",
+      summary: "API PR #62",
+    });
+    const giteaEntityKey = resolveEventCooldownEntityKey({
+      kind: "turn.pr_created",
+      hostId: "m4",
+      entityKey: "git.team.local:codevai/app#62",
+      summary: "Canonical entityKey",
+    });
+    expect(giteaWebKey).toBe("pr:git.team.local:codevai/app#62");
+    expect(giteaApiKey).toBe(giteaWebKey);
+    expect(giteaEntityKey).toBe(giteaWebKey);
+
+    expect(
+      resolveEventCooldownEntityKey({
+        kind: "turn.pr_created",
+        hostId: "m4",
+        prUrl: "https://api.github.com/repos/CoDevAI-cc/paseo-team-collab/pulls/63",
+        summary: "GH API",
+      }),
+    ).toBe(
+      resolveEventCooldownEntityKey({
+        kind: "turn.pr_created",
+        hostId: "m4",
+        prUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/63",
+        summary: "GH Web",
+      }),
+    );
+
+    expect(
+      resolveEventCooldownEntityKey({
+        kind: "turn.pr_created",
+        hostId: "m4",
+        prUrl: "https://gitlab.internal:8443/api/v4/projects/group%2Fsub%2Fapp/merge_requests/22",
+        summary: "GL API",
+      }),
+    ).toBe(
+      resolveEventCooldownEntityKey({
+        kind: "turn.pr_created",
+        hostId: "m4",
+        prUrl: "https://gitlab.internal:8443/group/sub/app/-/merge_requests/22",
+        summary: "GL Web",
+      }),
+    );
+
+    // Same Gitea PR via Web then API within cooldown hits skipped_cooldown
+    const g1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_g1",
+        prUrl: "https://git.team.local/CoDevAI/app/pulls/62",
+        summary: "Web create",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    const g2 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_g2",
+        prUrl: "https://git.team.local/api/v1/repos/CoDevAI/app/pulls/62",
+        summary: "API duplicate",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 10_000,
+    );
+    expect(g1[0]?.status).toBe("queued");
+    expect(g2[0]?.status).toBe("skipped_cooldown");
   });
 
   it("enforces daily USD budget and hourly auto-run circuit breakers with manual resume", async () => {

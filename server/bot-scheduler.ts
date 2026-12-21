@@ -27,6 +27,7 @@ import {
 } from "../shared/contracts.js";
 
 export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
+import { parseCanonicalPrUrl } from "../shared/forge-links.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
@@ -89,18 +90,25 @@ function normalizeCooldownPrUrl(rawUrl: string): string | null {
 
 export function resolveEventCooldownEntityKey(event: BotPluginEventInput): string | null {
   const explicit = event.entityKey?.trim();
-  if (explicit) {
-    return compactCooldownKey("entity", explicit);
-  }
   if (event.kind === "turn.pr_created") {
+    if (explicit) {
+      const parsedExplicit = parseCanonicalPrUrl(explicit)?.canonicalKey;
+      const stripped = explicit.startsWith("pr:") ? explicit.slice(3).trim() : explicit;
+      const resolved =
+        parsedExplicit ?? (stripped ? stripped.toLowerCase() : explicit.toLowerCase());
+      return compactCooldownKey("pr", resolved);
+    }
     const rawCandidate =
       event.prUrl?.trim() || event.summary.match(/https?:\/\/[^\s)>\]"']+/)?.[0] || "";
     if (rawCandidate) {
-      const normalized = normalizeCooldownPrUrl(rawCandidate);
+      const normalized =
+        parseCanonicalPrUrl(rawCandidate)?.canonicalKey ?? normalizeCooldownPrUrl(rawCandidate);
       if (normalized) {
         return compactCooldownKey("pr", normalized);
       }
     }
+  } else if (explicit) {
+    return compactCooldownKey("entity", explicit);
   }
   const workspaceId = event.workspaceId?.trim();
   if (workspaceId) {
