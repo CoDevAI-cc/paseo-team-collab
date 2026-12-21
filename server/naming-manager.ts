@@ -11,6 +11,7 @@ import type {
   PluginHookResult,
 } from "@getpaseo/plugin/server";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
 import {
   buildFallbackSemanticSlots,
   buildNamingExtractionPrompt,
@@ -877,14 +878,9 @@ export class NamingManager {
 
     // Only archive a transient background workspace created for this naming call; NEVER archive sourceWorkspaceId.
     if (createdWorkspaceId && createdWorkspaceId !== params.sourceWorkspaceId) {
-      if (typeof params.paseo.workspaces?.archive === "function") {
-        await params.paseo.workspaces.archive(createdWorkspaceId).catch(() => {});
-      } else if (typeof params.paseo.workspaces?.ref === "function") {
-        const wsRef = params.paseo.workspaces.ref(createdWorkspaceId) as
-          | { archive?: () => Promise<unknown> }
-          | undefined;
-        await wsRef?.archive?.().catch(() => {});
-      }
+      await archiveWorkspaceWithOptions(params.paseo.workspaces, createdWorkspaceId, {
+        force: true,
+      }).catch(() => {});
     }
   }
 

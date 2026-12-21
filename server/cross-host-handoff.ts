@@ -76,6 +76,10 @@ import {
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import {
+  archiveWorkspaceWithOptions,
+  verifyWorkspaceArchiveResult,
+} from "../shared/batch-archive.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
   extractMessageText,
@@ -2385,8 +2389,10 @@ export class CrossHostHandoffCoordinator {
       createdCloneDir: string | null;
     },
   ): Promise<void> {
-    if (params.createdWorkspaceId && paseo?.workspaces?.archive) {
-      await paseo.workspaces.archive(params.createdWorkspaceId).catch(() => {});
+    if (params.createdWorkspaceId) {
+      await archiveWorkspaceWithOptions(paseo?.workspaces, params.createdWorkspaceId, {
+        force: true,
+      }).catch(() => {});
     }
     await rollbackGitLanding({
       repoRoot: params.repoRoot,
@@ -3383,6 +3389,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: existingCommit.workspaceId,
         transferId: existingCommit.transferId,
         archived: existingCommit.archived,
+        archiveWarnings: [],
         migratedTo: existingCommit.migratedTo,
         event: existingCommit.event,
         errorCode: null,
@@ -3397,6 +3404,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: "not_git_repository",
@@ -3411,6 +3419,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: existingMigratedTo,
         event: null,
         errorCode: "already_migrated",
@@ -3426,6 +3435,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: eligibility.errorCode,
@@ -3447,6 +3457,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: lockedExistingCommit.workspaceId,
             transferId: lockedExistingCommit.transferId,
             archived: lockedExistingCommit.archived,
+            archiveWarnings: [],
             migratedTo: lockedExistingCommit.migratedTo,
             event: lockedExistingCommit.event,
             errorCode: null,
@@ -3462,6 +3473,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: latestMigratedTo,
             event: null,
             errorCode: "already_migrated",
@@ -3476,6 +3488,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: null,
             event: null,
             errorCode: currentDigest.errorCode,
@@ -3492,6 +3505,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: null,
             event: null,
             errorCode: "source_modified_during_transfer",
@@ -3612,9 +3626,18 @@ export class CrossHostHandoffCoordinator {
         }
 
         let archived = false;
-        if (input.archiveSource && paseo?.workspaces?.archive) {
-          await paseo.workspaces.archive(input.workspaceId);
-          archived = true;
+        let archiveWarnings: string[] = [];
+        if (input.archiveSource && typeof paseo?.workspaces?.archive === "function") {
+          const archiveRes = await archiveWorkspaceWithOptions(paseo.workspaces, input.workspaceId);
+          const verification = verifyWorkspaceArchiveResult(archiveRes);
+          if (verification.ok) {
+            archived = true;
+          } else {
+            archived = false;
+            archiveWarnings = verification.warnings?.length
+              ? verification.warnings
+              : [verification.error];
+          }
         }
 
         this.usageLedger.saveCrossHostSourceCommit({
@@ -3632,6 +3655,7 @@ export class CrossHostHandoffCoordinator {
           workspaceId: input.workspaceId,
           transferId: input.transferId,
           archived,
+          archiveWarnings,
           migratedTo,
           event,
           errorCode: null,
@@ -4259,6 +4283,9 @@ export class CrossHostHandoffCoordinator {
         branchResolution: importResult.branchResolution,
         sourceCommitted: true,
         sourceArchived: commitRes.archived,
+        ...(commitRes.archiveWarnings.length > 0
+          ? { archiveWarnings: commitRes.archiveWarnings }
+          : {}),
         migratedTo: commitRes.migratedTo,
         ...(importResult.launchedAgentIds
           ? { launchedAgentIds: importResult.launchedAgentIds }

@@ -4137,4 +4137,296 @@ describe("CrossHostHandoffCoordinator", () => {
     ledgerA.close();
     ledgerB.close();
   }, 15_000);
+
+  it("treats soft-blocked source archive warnings as unarchived without force and passes force: true on failure rollback", async () => {
+    const bare = path.join(tempRoot, "sb-origin.git");
+    fs.mkdirSync(bare, { recursive: true });
+    git(bare, ["init", "--bare", "-b", "main"]);
+
+    const repoA = path.join(tempRoot, "sb-repo-a");
+    git(tempRoot, ["clone", bare, "sb-repo-a"]);
+    fs.writeFileSync(path.join(repoA, "app.ts"), "export const v = 1;\n");
+    git(repoA, ["add", "app.ts"]);
+    git(repoA, ["commit", "-m", "init"]);
+    const c1 = git(repoA, ["rev-parse", "HEAD"]);
+    git(repoA, ["push", "-u", "origin", "main"]);
+
+    const wtA = path.join(tempRoot, "sb-wt-a");
+    git(repoA, ["worktree", "add", "-b", "feat/soft-block", wtA, c1]);
+    fs.writeFileSync(path.join(wtA, "app.ts"), "export const v = 2;\n");
+    git(wtA, ["add", "app.ts"]);
+    git(wtA, ["commit", "-m", "feat"]);
+    const c2 = git(repoA, ["rev-parse", "HEAD"]);
+
+    const repoB = path.join(tempRoot, "sb-repo-b");
+    git(tempRoot, ["clone", bare, "sb-repo-b"]);
+
+    const dataDirA = path.join(tempRoot, "sb-data-a");
+    const dataDirB = path.join(tempRoot, "sb-data-b");
+    const storeA = new SecretStore({ dataDir: dataDirA });
+    const storeB = new SecretStore({ dataDir: dataDirB });
+    const policies: TeamCollabPolicies = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+    const ledgerA = new UsageLedger({ dataDir: dataDirA });
+    const ledgerB = new UsageLedger({ dataDir: dataDirB });
+    const guardA = new AttributionGuard({
+      secretStore: storeA,
+      gitConfigurator: new GitConfigurator({ secretStore: storeA }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const guardB = new AttributionGuard({
+      secretStore: storeB,
+      gitConfigurator: new GitConfigurator({ secretStore: storeB }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const coordA = new CrossHostHandoffCoordinator({
+      secretStore: storeA,
+      usageLedger: ledgerA,
+      attributionGuard: guardA,
+      triageMonitor: new TriageMonitor({
+        usageLedger: ledgerA,
+        cacheWarmth: new CacheWarmthInspector(),
+        getPolicies: () => policies,
+      }),
+      getPolicies: () => policies,
+      getRosterMembers: () => [],
+      resolveHostIdentity: async () => ({
+        hostId: "host_a",
+        hostLabel: "Host A",
+        connectedHostIds: ["host_b"],
+      }),
+      jobPollIntervalMs: 10,
+    });
+    const coordB = new CrossHostHandoffCoordinator({
+      secretStore: storeB,
+      usageLedger: ledgerB,
+      attributionGuard: guardB,
+      triageMonitor: new TriageMonitor({
+        usageLedger: ledgerB,
+        cacheWarmth: new CacheWarmthInspector(),
+        getPolicies: () => policies,
+      }),
+      getPolicies: () => policies,
+      getRosterMembers: () => [],
+      resolveHostIdentity: async () => ({
+        hostId: "host_b",
+        hostLabel: "Host B",
+        connectedHostIds: ["host_a"],
+      }),
+      jobPollIntervalMs: 10,
+    });
+
+    const wsAMeta: Record<string, unknown> = {
+      [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_sb",
+    };
+    const sourceArchiveSpy = vi.fn(async (wsId: string) => ({
+      requestId: "r1",
+      workspaceId: wsId,
+      archivedAt: null,
+      error: null,
+      warnings: [{ message: "Unpushed commits on branch" }],
+    }));
+    const paseoA = {
+      workspaces: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: (id: string) => ({
+          id,
+          current: () => ({
+            id,
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: wtA,
+            projectRootPath: wtA,
+            metadata: wsAMeta,
+          }),
+          refresh: async () => ({
+            id,
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: wtA,
+            projectRootPath: wtA,
+            metadata: wsAMeta,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete wsAMeta[k];
+              else wsAMeta[k] = v;
+            }
+          },
+          setLabel: async () => ({ labels: [] }),
+        }),
+        archive: sourceArchiveSpy,
+      },
+      agents: { list: async () => ({ entries: [] }) },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["startExport"]>[1];
+
+    const expA = await coordA.startExport(
+      {
+        workspaceId: "ws_soft_block",
+        transferId: "xfr_soft_block",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+      },
+      paseoA,
+    );
+    expect(expA.ok).toBe(true);
+    let expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
+    for (let i = 0; i < 40 && expJobA.status !== "succeeded"; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+      expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
+    }
+    const manifest = expJobA.manifest!;
+
+    const commitRes = await coordA.commitSource(
+      {
+        workspaceId: "ws_soft_block",
+        transferId: "xfr_soft_block",
+        lineageId: "lin_sb",
+        expectedSourceDigest: manifest.sourceDigest,
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetWorkspaceId: "ws_b",
+        targetBranch: "feat/soft-block",
+        targetCommitSha: c2,
+        archiveSource: true,
+      },
+      paseoA,
+    );
+
+    expect(commitRes.ok).toBe(true);
+    expect(commitRes.archived).toBe(false);
+    expect(commitRes.archiveWarnings).toEqual(["Unpushed commits on branch"]);
+    expect(ledgerA.getCrossHostSourceCommit("xfr_soft_block")?.archived).toBe(false);
+    expect(sourceArchiveSpy).toHaveBeenCalledTimes(1);
+    expect(sourceArchiveSpy.mock.calls[0]).toEqual(["ws_soft_block"]);
+
+    // Failure rollback MUST call workspaces.archive with { force: true }
+    for (let i = 0; i < manifest.totalChunks; i += 1) {
+      const frame = await coordA.pullArchiveChunkBin({
+        exportId: manifest.exportId,
+        transferId: "xfr_rb_force",
+        chunkIndex: i,
+      });
+      await coordB.stageArchiveChunkBin(frame);
+    }
+
+    const rollbackArchiveSpy = vi.fn(async (wsId: string, _opts?: { force?: boolean }) => ({
+      requestId: "rb1",
+      workspaceId: wsId,
+      archivedAt: new Date().toISOString(),
+      error: null,
+    }));
+    const wtCreatedB = path.join(tempRoot, "sb-wt-b-rb");
+    const wsMetaB: Record<string, unknown> = {};
+    const paseoB = {
+      projects: {
+        list: async () => ({
+          requestId: "p1",
+          projects: [
+            {
+              projectId: "proj_b",
+              projectDisplayName: "Repo B",
+              projectRootPath: repoB,
+              projectKind: "git",
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        create: async (opts: {
+          source: { cwd: string; refName?: string };
+          metadata?: Record<string, unknown>;
+        }) => {
+          git(opts.source.cwd, ["worktree", "add", wtCreatedB, opts.source.refName!]);
+          Object.assign(wsMetaB, opts.metadata);
+          return {
+            id: "ws_created_rb",
+            projectId: "proj_b",
+            directory: wtCreatedB,
+            current: () => ({
+              id: "ws_created_rb",
+              projectId: "proj_b",
+              workspaceDirectory: wtCreatedB,
+              projectRootPath: repoB,
+              branch: opts.source.refName,
+              metadata: wsMetaB,
+            }),
+            refresh: async () => ({
+              id: "ws_created_rb",
+              projectId: "proj_b",
+              workspaceDirectory: wtCreatedB,
+              projectRootPath: repoB,
+              branch: opts.source.refName,
+              metadata: wsMetaB,
+            }),
+          };
+        },
+        ref: (id: string) => ({
+          id,
+          current: () => ({
+            id,
+            projectId: "proj_b",
+            workspaceDirectory: wtCreatedB,
+            projectRootPath: repoB,
+            metadata: wsMetaB,
+          }),
+          refresh: async () => ({
+            id,
+            projectId: "proj_b",
+            workspaceDirectory: wtCreatedB,
+            projectRootPath: repoB,
+            metadata: wsMetaB,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(wsMetaB, patch);
+          },
+          setLabel: async () => ({ labels: [] }),
+        }),
+        archive: rollbackArchiveSpy,
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      terminals: { list: async () => ({ entries: [] }) },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["startImport"]>[1];
+
+    const mergeSpy = vi
+      .spyOn(ledgerB, "mergeCrossHostHandoffContext")
+      .mockImplementationOnce(() => {
+        throw new Error("Simulated finalize failure");
+      });
+
+    const impRes = await coordB.startImport(
+      {
+        transferId: "xfr_rb_force",
+        manifest: { ...manifest, transferId: "xfr_rb_force" },
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        collaboration: {
+          lineageId: "lin_sb",
+          sourceHostId: "host_a",
+          sourceWorkspaceId: "ws_soft_block",
+          checklist: [],
+          targetKind: "member",
+          targetMemberId: "bob",
+          events: [],
+          annotations: [],
+        },
+      },
+      paseoB,
+    );
+    expect(impRes.ok).toBe(true);
+    let impJob = await coordB.getJobStatus({ jobId: impRes.jobId! });
+    for (let i = 0; i < 40 && (impJob.status === "queued" || impJob.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+      impJob = await coordB.getJobStatus({ jobId: impRes.jobId! });
+    }
+    mergeSpy.mockRestore();
+
+    expect(impJob.status).toBe("failed");
+    expect(rollbackArchiveSpy).toHaveBeenCalledWith("ws_created_rb", { force: true });
+
+    ledgerA.close();
+    ledgerB.close();
+  });
 });
