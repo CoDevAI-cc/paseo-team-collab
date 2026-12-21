@@ -76,4 +76,4 @@ The system SHALL derive each `human` thread's completion state from directly lin
 #### Scenario: Dead or paseo_archived underlying agent refuses reopen
 
 - **WHEN** a reopen trigger targets a thread whose `archivedReason` is `"paseo_archived"` or whose underlying agent is found archived/deleted on refresh
-- **THEN** the thread is kept as `"paseo_archived"` and explicit user actions fail loudly telling the user to open a new thread (while implicit `dispatchTaskToBot` fallback from a `paseo_archived` `sourceThreadId` routes to the active primary thread)
+- **THEN** the thread is kept as `"paseo_archived"` and explicit user actions fail loudly telling the user to open a new thread (while implicit `dispatchTaskToBot` fallback from an archived/un-reopenable `sourceThreadId` creates a new non-primary replacement thread titled after the task per PR #65, syncing `sourceThreadId` and the `origin` link, and fails loudly if creation fails without falling back to primary)

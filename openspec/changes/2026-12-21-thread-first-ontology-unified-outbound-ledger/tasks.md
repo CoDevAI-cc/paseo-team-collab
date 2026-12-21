@@ -1,27 +1,31 @@
 # 实施任务清单（8 批次：Batch 1–3、3b、4–7）
 
-> 每批次可独立开发、测试与审查。前置分支（PR #49 `ee9a8b4`、PR #51 `607d6dc`、PR #52 `4df93d4`、PR #56、PR #57 `e1338c4`、PR #58 `9096670`、PR #59 `c0ff353`、PR #60 `660c960`、PR #62 `f78e621`）均已合入 `main@f78e621`（`BOT_MEMORY_SCHEMA_VERSION = 11`）；本变更直接基于 `main@f78e621` 实施（目标 `v12`），无前置合并依赖，唯一顺序约束为 `Batch 1 → 2 → 3 → 3b → 4/5/6 → 7`。
+> 每批次可独立开发、测试与审查。前置分支（PR #49 `ee9a8b4`、PR #51 `607d6dc`、PR #52 `4df93d4`、PR #56、PR #57 `e1338c4`、PR #58 `9096670`、PR #59 `c0ff353`、PR #60 `660c960`、PR #62、PR #63 `219f311`、PR #64 `63dfa99`、PR #65 `1a75efc`、PR #66 `467f584`）均已合入 `main@467f584`（PR #64 已占 `v12`，`BOT_MEMORY_SCHEMA_VERSION = 12`）；本变更直接基于 `main@467f584` 实施（目标 `v13`），无前置合并依赖，唯一顺序约束为 `Batch 1 → 2 → 3 → 3b → 4/5/6 → 7`。
 
 ## 交付拆分（Step 4a / Step 4b）与前置基线保留
 
-- **Step 4a（当前 PR，分支 `feat/step4a-unified-outbound-ledger-and-progress`）**：Step 1 OpenSpec 基线重锚（`main@f78e621`、`v11 → v12`）+ **Batch 1 / Batch 2 / Batch 3 / Batch 3b**；**本 PR 不执行 `openspec archive`**，保留变更目录供 Step 4b 续接。
+- **Step 4a（当前 PR，分支 `feat/step4a-unified-outbound-ledger-and-progress`）**：Step 1 OpenSpec 基线重锚（`main@467f584`、`v12 → v13`）+ **Batch 1 / Batch 2 / Batch 3 / Batch 3b**；**本 PR 不执行 `openspec archive`**，保留变更目录供 Step 4b 续接。
 - **Step 4b（后续 PR）**：**Batch 4 / Batch 5 / Batch 6 / Batch 7**（三层 Task List UI、多根任务推进图、全局协同拓扑、脱敏截图/文档同步与最终 `openspec archive`）。
-- **须完整保留叠加的前置 PR（已合入 `main@f78e621`）**：
+- **须完整保留叠加的前置 PR（已合入 `main@467f584`）**：
   - **PR #60（`660c960`）**：`bot_dispatches.turn_id` / `queued_behind_turn_id`、统一 `bot_dispatch_agent(create)` 前台化与原生子 Agent 感知（`paseo.parent-agent-id`）、FIFO `send` 回合结算。
-  - **PR #62（`f78e621`）**：`bot_trigger_runs.cooldown_key` + `idx_bot_trigger_runs_cooldown`（schema `v11`）、`idx_bot_dispatches_running`、全表孤儿 running `bot_dispatches` 扫尾（`sweepOrphanRunningDispatches`）、按线程空闲对账（含 `needs_review`、`maxThreadsPerBot`、`skipThreadIds`）、派发回调与每小时自动运行熔断解耦。
-  - PR #57（`e1338c4`）/#58（`9096670`）/#59（`c0ff353`）已在 `main@f78e621` 基线内，无需重复实现。
+  - **PR #62**：`bot_trigger_runs.cooldown_key` + `idx_bot_trigger_runs_cooldown`（schema `v11`）、`idx_bot_dispatches_running`、全表孤儿 running `bot_dispatches` 扫尾（`sweepOrphanRunningDispatches`）、按线程空闲对账（含 `needs_review`、`maxThreadsPerBot`、`skipThreadIds`）、派发回调与每小时自动运行熔断解耦。
+  - **PR #63（`219f311`）**：Paseo PR 模板与标题校验工作流。
+  - **PR #64（`63dfa99`）**：`turn.pr_created` 真实创建判定与 `bot_emitted_pr_events` + `idx_bot_emitted_pr_events_created_at`（schema `v12`）。
+  - **PR #65（`1a75efc`）**：`eventSubscriptions.threadMode` 专属 `thr_evt_` 线程隔离与封堵静默 `primary` 回退（`ensureDelegationThread` 显式必传 `threadMode`、`dispatchTaskToBot` `fallbackThreadTitle`、`collectIdleReconcileCandidates` 改查活跃 `origin` 链接否则跳过）。
+  - **PR #66（`467f584`）**：Phase 1.5 Hub blueprint 三路合并预览/应用与 Skill PR-only promote。
+  - PR #57（`e1338c4`）/#58（`9096670`）/#59（`c0ff353`）已在 `main@467f584` 基线内，无需重复实现。
 
 ## Batch 1: 数据层、契约扩展与 SQLite 迁移回填
 
-- **依赖**：无（直接基于 `main@f78e621` 的 `v11` 基线开工）
+- **依赖**：无（直接基于 `main@467f584` 的 `v12` 基线开工）
 - **涉及文件**：`shared/bot-tasks.ts`、`shared/bots.ts`、`server/bot-memory.ts`、`tests/bots-store-memory.test.ts`
-- **叠加面**：**高** — 叠加在已合入 PR #52 / #60 / #62 的 `server/bot-memory.ts`（`:485,:611-613,:794-804,:824-836,:876-888`）、`shared/bots.ts`（`:346-348`）之上，直接复用既有回调、里程碑、`turn_id`/`queued_behind_turn_id` 与 `cooldown_key` 列及索引
+- **叠加面**：**高** — 叠加在已合入 PR #52 / #60 / #62 / #64 的 `server/bot-memory.ts`、`shared/bots.ts` 之上，直接复用既有回调、里程碑、`turn_id`/`queued_behind_turn_id`、`cooldown_key` 与 `bot_emitted_pr_events` 表及索引
 - [ ] 1.1 在 `shared/bot-tasks.ts` 扩展 `BotTaskAutoCreateSourceSchema`（新增 `"delegation_caller_backfill"`），新增 `BotTaskExecutorKindSchema`、`BotTaskDelegationRunSchema` 与纯函数 `deriveBotTaskExecutorKind`（优先级 `member > bot > agent > self`，区分入向/出向委派与混合执行），并在 `BotTaskRecordSchema` / `BotTaskDetailSchema` 增加可选兼容字段（`.catch().default()` / `.optional()`）
 - [ ] 1.2 在 `shared/bots.ts` 的 `BotDelegationRecordSchema`（`:322`）补充可选 `callerThreadId`、`callerTaskId`（直接保留并复用 `:346-348` 既有的 `callbackAttempts`、`callbackLastError`、`lastNotifiedTaskStatus`）
-- [ ] 1.3 在 `server/bot-memory.ts` 将 `BOT_MEMORY_SCHEMA_VERSION`（`:485`）从 `11` 推进至 `12`，沿用 `PRAGMA table_info` + `ALTER TABLE` 幂等追加 `bot_delegations.caller_thread_id` 与 `bot_delegations.caller_task_id`，创建 5 个查询索引（`idx_bot_tasks_requester_status`、`idx_bot_task_links_relation_target_bot`、`idx_bot_delegations_task_created`、`idx_bot_delegations_caller_task`、`idx_bot_delegations_caller_bot_orphan`）
-- [ ] 1.4 实现启动一次性幂等存量孤儿回填：补齐 `caller_thread_id` / 已知 `caller_task_id`；对 Class O2 仅在唯一活跃候选时自动挂载并级联 `root_task_id`，0 候选活跃任务补建 `delegation_caller_backfill`，歧义或 Class O1（`task_id IS NULL`）保留原状不猜测
+- [ ] 1.3 在 `server/bot-memory.ts` 将 `BOT_MEMORY_SCHEMA_VERSION` 从 `12`（PR #64）推进至 `13`，沿用 `PRAGMA table_info` + `ALTER TABLE` 幂等追加 `bot_delegations.caller_thread_id` 与 `bot_delegations.caller_task_id`，创建 5 个查询索引（`idx_bot_tasks_requester_status`、`idx_bot_task_links_relation_target_bot`、`idx_bot_delegations_task_created`、`idx_bot_delegations_caller_task`、`idx_bot_delegations_caller_bot_orphan`）
+- [ ] 1.4 实现启动一次性幂等存量孤儿回填（触发条件 `addedCallerCols || currentUserVersion < BOT_MEMORY_SCHEMA_VERSION`）：补齐 `caller_thread_id` / 已知 `caller_task_id`；对 Class O2 仅在唯一活跃候选时自动挂载并级联 `root_task_id`，0 候选活跃任务补建 `delegation_caller_backfill`，歧义或 Class O1（`task_id IS NULL`）保留原状不猜测
 - [ ] 1.5 在 `server/bot-memory.ts` 补充按 `task_id` / `caller_task_id` 查委派明细、按 `caller_bot_id` 查 `task_id IS NULL` 未挂载委派、查 `bot_threads(agent_id)` 最新已结案委派记录等查询方法
-- **验收标准**：`v4`/`v5`/`v10`/`v11` 升至 `v12` 幂等无数据丢失；唯一候选 O2 自动挂载、多候选 O2 与 O1 不误挂；`deriveBotTaskExecutorKind` 7 类边界单测全绿
+- **验收标准**：`v4`/`v5`/`v10`/`v11`/`v12` 升至 `v13` 幂等无数据丢失（含已有 `bot_emitted_pr_events` 存量行保留与重复打开两次幂等）；唯一候选 O2 自动挂载、多候选 O2 与 O1 不误挂；`deriveBotTaskExecutorKind` 7 类边界单测全绿
 - **验证命令**：`npm run test:agent -- tests/bots-store-memory.test.ts tests/bot-tasks-service.test.ts`
 
 ## Batch 2: 运行时自动补挂、消歧与防环加固
@@ -58,7 +62,7 @@
 - [ ] 3b.1 在 `shared/bot-tasks.ts` 新增 `BotTaskAcceptanceCriterionSchema`（Zod union 兼容旧 `string[]`，上限 20）、`BotTaskProgressSchema`、`BotTaskCompletedItemSchema`、纯函数 `formatAcceptanceCriteriaForPrompt()`（输出 `- [x] <text>` / `- [ ] <text>`，兼容对象与旧字符串）；同步更新 `shared/bot-contracts.ts:991/:1018` 与 `server/bot-task-tools.ts:138/153/185/205` 输入契约为 `string | { id?, text, done? }`（旧字符串等价 `{ text, done: false }`，服务端统一归一为 `{ id, text, done, doneAt, doneBy }`）；扩展 `BotTaskEventKindSchema` 与 `BotTaskTimelineCardActionSchema` 新增 `"progress_note"`；扩展 `BotTaskDriftReasonSchema` 新增 `"subtree_finished_unconfirmed"`；新增零 IO 纯函数 `computeTaskProgress()`（仅沿 `parent_task_id`、`visited` + 深度 `<= 6`、双泳道不重复计数、`cancelled` 排除出分母）；为 `validateTaskParentReparenting` 的子树高度 BFS（`shared/bot-tasks.ts:500-515`）补充 `maxVisited` 上限
 - [ ] 3b.2 编写单测 `tests/bot-task-progress.test.ts`，覆盖父任务仅有 3 个 `done` 子任务、零 exec link → `pending_confirm` + `subtree_finished_unconfirmed`（不自动 `done`）、`cancelled` 分母排除与全取消不触发 `subtree_finished_unconfirmed`、混合下级双泳道不重复计数、`reopen` 保留完成项并标「上次交付」、`formatAcceptanceCriteriaForPrompt()` 渲染对象项无 `[object Object]`、`progress.subtree.blockedReasons` 私有子任务 fail-closed 脱敏、环与深度 `> 6` 守卫、500 节点上限 `truncated: true` 降级
 - [ ] 3b.3 在 `server/bot-memory.ts`、`server/bot-task-service.ts`、`server/bot-task-tools.ts` 实现 `acceptance_criteria_json` union 读取与对象数组落盘（勾选写 `updated` + `{ kind: "acceptance", id, done }`）；修复 `server/bot-task-service.ts:3022` 等提示词/摘要渲染点改调 `formatAcceptanceCriteriaForPrompt()`（`c.text` + `[x]/[ ]`），实施前 grep 全仓 `acceptanceCriteria` 的 `${c}` / `.join` / `.map` 渲染点；为 `updateTaskForMember` / `updateTaskForBotTool` 接入可选 `progressNote`（写 `progress_note` 事件与 timeline card）；补齐 `parentTaskId.trim()` 归一化与前置 `validateTaskParentReparenting` 校验，阻断把父任务设为自身或自身后代
-- [ ] 3b.4 实现 `hydrateProgressForTree(rootIds)`（每根 1 次树查询 + 1 次 links/delegations 批量 + 请求级 Map 记忆化）与列表 `progress_note` 单 SQL 窗口批量查询；实现三源并集 `completedItems`（`bot_task_deliverables` + completed `bot_delegations` + 去重 `openspec_ref`，fail-closed 脱敏 + `isPriorAttempt` 派生）；在 `hydrateTaskRecords` 漂移推导中将 `subtree_finished_unconfirmed` 作为独立于 `execLinkSummaries.length > 0 && terminalCount > 0`（`server/bot-task-service.ts:1594`）的并列条件实现并复用 PR #62 按线程空闲对账提醒
+- [ ] 3b.4 实现 `hydrateProgressForTree(rootIds)`（每根 1 次树查询 + 1 次 links/delegations 批量 + 请求级 Map 记忆化）与列表 `progress_note` 单 SQL 窗口批量查询；实现三源并集 `completedItems`（`bot_task_deliverables` + completed `bot_delegations` + 去重 `openspec_ref`，fail-closed 脱敏 + `isPriorAttempt` 派生）；在 `hydrateTaskRecords` 漂移推导中将 `subtree_finished_unconfirmed` 作为独立于 `execLinkSummaries.length > 0 && terminalCount > 0`（`server/bot-task-service.ts:1594`）的并列条件实现并复用 PR #62 按线程空闲对账提醒（遵守 PR #65 无 `primaryThread` 回退规则，仅查 `sourceThreadId` 或活跃 `origin` 线程链接，否则跳过）
 - [ ] 3b.5 在 `shared/bot-contracts.ts`、`shared/bot-graph-model.ts`、`listTasksForMember` / `listTasksForBotTool`（`limit <= 200`；全量 `self`/`execution` + 根/父节点 `subtree`）、`getTaskForMember`（`completedItems`）与 `BotGraphService`（`BotGraphTaskFlowNode.progress` 与 `BotGraphRootTaskChoice.progress` 替换原手写计数循环）接入统一进展口径
 - **验收标准**：`computeTaskProgress` 全边界单测通过；`BotGraphRootTaskChoice` 与 `tasks_list` 计数完全一致；私密 Bot 阻塞原因与完成项严格脱敏；零新增 SQLite 表与物化计数列
 - **验证命令**：`npm run test:agent -- tests/bot-task-progress.test.ts tests/bot-tasks-service.test.ts tests/bot-graph-service.test.ts tests/bots-store-memory.test.ts`

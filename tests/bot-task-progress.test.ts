@@ -69,7 +69,7 @@ describe("Batch 3b: three-part task progress model and unified rollup", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("keeps schema version at 12 and formats structured/legacy acceptance criteria without [object Object]", async () => {
+  it("keeps schema version at 13 and formats structured/legacy acceptance criteria without [object Object]", async () => {
     const schemaVer = (
       memoryStore as unknown as {
         db: { prepare: (sql: string) => { get: () => { user_version: number } } };
@@ -77,7 +77,7 @@ describe("Batch 3b: three-part task progress model and unified rollup", () => {
     ).db
       .prepare("PRAGMA user_version")
       .get().user_version;
-    expect(schemaVer).toBe(12);
+    expect(schemaVer).toBe(13);
     expect(
       formatAcceptanceCriteriaForPrompt([
         "Legacy plain item",

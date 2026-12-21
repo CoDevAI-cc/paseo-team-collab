@@ -53,11 +53,15 @@
 ## Impact
 
 - **受影响模块**：`shared/bot-tasks.ts`、`shared/bots.ts`、`shared/bot-contracts.ts`、`shared/bot-graph-model.ts`、`shared/settings.ts`、`server/bot-memory.ts`、`server/bot-delegation.ts`、`server/bot-task-service.ts`、`server/bot-task-tools.ts`、`server/bot-graph-service.ts`、`index.server.ts`、`client/bot-tasks-panel.tsx`、`client/bot-task-timeline-card.tsx`、`client/bot-task-editor-modal.tsx`、`client/bot-graph-screen.tsx`、`client/bot-topology-view.tsx`、`client/bot-task-flow-view.tsx`、`client/bot-graph-detail-drawer.tsx`、`client/bot-inspector-panels.tsx`、`client/host-registry.ts`、`client/web.ts`、`client/locales/{zh-CN,en}.json`、`preview/showcase.ts`、`scripts/capture-screenshots.mjs`、`docs/*`、`README*.md`、`OVERVIEW*.md`。
-- **兼容性**：`teamCollabSettings` 与 `sidebarDevicePreferencesSettings` 保持 `version: 1`；`package.json` 不改版本号；SQLite 沿用 `PRAGMA table_info` + `CREATE INDEX IF NOT EXISTS` 幂等迁移（基线 `main@f78e621` 已合入 PR #49/#51/#52/#56/#57/#58/#59/#60/#62，`server/bot-memory.ts:485` `BOT_MEMORY_SCHEMA_VERSION = 11` → 目标 `v12`，无损兼容存量 `v4`/`v5`/`v10`/`v11`）；无新增第三方运行时依赖。
-- **前置基线保留（`main@f78e621`）**：
+- **兼容性**：`teamCollabSettings` 与 `sidebarDevicePreferencesSettings` 保持 `version: 1`；`package.json` 不改版本号；SQLite 沿用 `PRAGMA table_info` + `CREATE INDEX IF NOT EXISTS` 幂等迁移（基线 `main@467f584` 已合入 PR #49/#51/#52/#56/#57/#58/#59/#60/#62/#63/#64/#65/#66，`server/bot-memory.ts` `BOT_MEMORY_SCHEMA_VERSION = 12`（PR #64）→ 目标 `v13`，无损兼容存量 `v4`/`v5`/`v10`/`v11`/`v12`）；无新增第三方运行时依赖。
+- **前置基线保留（`main@467f584`）**：
   - **PR #60（`660c960`）**：`bot_dispatches.turn_id` / `queued_behind_turn_id`、统一 `bot_dispatch_agent(create)` 前台化与原生子 Agent 感知（`paseo.parent-agent-id`）、FIFO `send` 回合结算。
-  - **PR #62（`f78e621`）**：`bot_trigger_runs.cooldown_key` + `idx_bot_trigger_runs_cooldown`（schema `v11`）、`idx_bot_dispatches_running`、全表孤儿 running `bot_dispatches` 扫尾（`sweepOrphanRunningDispatches`）、按线程空闲对账（含 `needs_review`、`maxThreadsPerBot`、`skipThreadIds`）、派发回调与每小时自动运行熔断解耦。
-  - PR #57（`e1338c4`）/#58（`9096670`）/#59（`c0ff353`）已在 `main@f78e621` 基线内，无需重复实现。
+  - **PR #62**：`bot_trigger_runs.cooldown_key` + `idx_bot_trigger_runs_cooldown`（schema `v11`）、`idx_bot_dispatches_running`、全表孤儿 running `bot_dispatches` 扫尾（`sweepOrphanRunningDispatches`）、按线程空闲对账（含 `needs_review`、`maxThreadsPerBot`、`skipThreadIds`）、派发回调与每小时自动运行熔断解耦。
+  - **PR #63（`219f311`）**：Paseo PR 模板与标题校验工作流。
+  - **PR #64（`63dfa99`）**：`turn.pr_created` 真实创建判定、canonical Forge URLs 与 `bot_emitted_pr_events` + `idx_bot_emitted_pr_events_created_at`（schema `v12`）。
+  - **PR #65（`1a75efc`）**：`eventSubscriptions.threadMode` 专属 `thr_evt_` 线程隔离与封堵静默 `primary` 回退（`ensureDelegationThread` 显式必传 `threadMode`、`dispatchTaskToBot` 归档回退新建非主替代线程、`collectIdleReconcileCandidates` 改查活跃 `origin` 链接否则跳过）。
+  - **PR #66（`467f584`）**：Phase 1.5 Hub blueprint 三路合并预览/应用与 Skill PR-only promote。
+  - PR #57（`e1338c4`）/#58（`9096670`）/#59（`c0ff353`）已在 `main@467f584` 基线内，无需重复实现。
 - **不做清单**：
   - 不新建独立 attempt 表、进展表或完成项表（追问/重试进 `bot_delegations`，任务重开与 `progress_note` 进 `bot_task_events`，完成项读取期并集三源）。
   - 不物化子树进展计数列（全量请求期实时派生）。
