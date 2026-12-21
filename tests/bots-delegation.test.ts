@@ -5680,4 +5680,554 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       gateCoordinator.dispose();
     }
   });
+
+  it("does not let an earlier running turn hijack a newly queued delegation and settles on the bound turn", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "race-guard-bot",
+        name: "Race Guard Bot",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot("race-guard-bot")!;
+    const callerAgent: MockAgentState = {
+      id: "ag_race_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Caller",
+      status: "idle",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "open",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((t) => t.name === "team_bot_delegate")!;
+
+    const dispatchSpy = vi.spyOn(runtime, "dispatchDelegatedTurn").mockResolvedValue(undefined);
+    try {
+      const dispatchRes = await delegateTool.execute(
+        { botId: bot.id, task: "Inspect flaky job", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(dispatchRes.isError).not.toBe(true);
+      const delegationId = (dispatchRes.structuredContent as { delegationId: string }).delegationId;
+      const del = memoryStore.getDelegation(delegationId)!;
+      expect(del.status).toBe("running");
+      expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+      const createdAtMs = Date.parse(del.createdAt);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: del.botAgentId,
+        turnId: "old-turn",
+        turnStartedAtMs: createdAtMs - 5_000,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Stale old turn summary",
+        paseo: harness.paseo,
+      });
+
+      const afterOld = memoryStore.getDelegation(delegationId)!;
+      expect(afterOld.status).toBe("running");
+      expect(afterOld.resultSummary).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(0);
+
+      coordinator.bindTurnToPendingDelegation(del.botAgentId, "new-turn", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: del.botAgentId,
+        turnId: "new-turn",
+        turnStartedAtMs: createdAtMs + 500,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Fresh delegated result",
+        paseo: harness.paseo,
+      });
+
+      const afterNew = memoryStore.getDelegation(delegationId)!;
+      expect(afterNew.status).toBe("completed");
+      expect(afterNew.resultSummary).toBe("Fresh delegated result");
+      const callbacks = harness.sentMessages.filter((m) => m.agentId === callerAgent.id);
+      expect(callbacks).toHaveLength(1);
+      expect(callbacks[0]!.text).toContain("Fresh delegated result");
+      expect(callbacks[0]!.text).not.toContain("Stale old turn summary");
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+  });
+
+  it("rejects delegation with bot_busy(agent_running) when target agent is live running or waitingOn with no active DB delegation", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "busy-guard-bot",
+        name: "Busy Guard Bot",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot("busy-guard-bot")!;
+    const callerAgent: MockAgentState = {
+      id: "ag_busy_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Busy Caller",
+      status: "idle",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const thr = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: callerAgent.id,
+      callerTitle: callerAgent.title,
+      taskSummary: "Preexisting thread",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.listActiveDelegationsByBotAgentId(thr.agentId)).toHaveLength(0);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "open",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((t) => t.name === "team_bot_delegate")!;
+
+    harness.agents.get(thr.agentId)!.status = "running";
+    const runningRes = await delegateTool.execute(
+      { botId: bot.id, task: "Should be rejected while running", mode: "async" },
+      makeToolContext(callerAgent, harness.paseo) as never,
+    );
+    expect(runningRes.isError).toBe(true);
+    expect(runningRes.structuredContent).toEqual({
+      errorCode: "bot_busy",
+      botId: bot.id,
+      threadId: thr.threadId,
+      activeDelegationId: null,
+      reason: "agent_running",
+    });
+    expect(memoryStore.listActiveDelegationsByBotAgentId(thr.agentId)).toHaveLength(0);
+    expect(memoryStore.listDelegationsForCaller(callerAgent.id, 10)).toHaveLength(0);
+    expect(harness.sentMessages.filter((m) => m.agentId === thr.agentId)).toHaveLength(0);
+
+    harness.agents.get(thr.agentId)!.status = "idle";
+    harness.agents.get(thr.agentId)!.waitingOn = 1;
+    const waitingRes = await delegateTool.execute(
+      { botId: bot.id, task: "Should be rejected while waitingOn", mode: "async" },
+      makeToolContext(callerAgent, harness.paseo) as never,
+    );
+    expect(waitingRes.isError).toBe(true);
+    expect(waitingRes.structuredContent).toEqual({
+      errorCode: "bot_busy",
+      botId: bot.id,
+      threadId: thr.threadId,
+      activeDelegationId: null,
+      reason: "agent_running",
+    });
+    expect(memoryStore.listActiveDelegationsByBotAgentId(thr.agentId)).toHaveLength(0);
+    expect(memoryStore.listDelegationsForCaller(callerAgent.id, 10)).toHaveLength(0);
+    expect(harness.sentMessages.filter((m) => m.agentId === thr.agentId)).toHaveLength(0);
+  });
+
+  it("preserves multi-turn deferred delegation settlement and ignores non-delegation turns bound before dispatch", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "multiturn-guard-bot",
+        name: "Multi-Turn Guard Bot",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot("multiturn-guard-bot")!;
+    const callerAgent: MockAgentState = {
+      id: "ag_mt_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "MT Caller",
+      status: "idle",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const thr = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: callerAgent.id,
+      callerTitle: callerAgent.title,
+      taskSummary: "Multi-turn",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: harness.paseo,
+    });
+
+    // Bind a non-delegation turn while DB has no active delegation.
+    coordinator.bindTurnToPendingDelegation(thr.agentId, "pre-del-turn", false);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "open",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const dispatchSpy = vi.spyOn(runtime, "dispatchDelegatedTurn").mockResolvedValue(undefined);
+    try {
+      const dispatchRes = await delegateTool.execute(
+        { botId: bot.id, task: "Run worker then report", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(dispatchRes.isError).not.toBe(true);
+      const delegationId = (dispatchRes.structuredContent as { delegationId: string }).delegationId;
+
+      // Ending the pre-existing non-delegation turn must not settle the new delegation.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: thr.agentId,
+        turnId: "pre-del-turn",
+        turnStartedAtMs: Date.now() + 5_000,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Non-delegation reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(delegationId)?.status).toBe("running");
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(0);
+
+      // Turn 1 consumes pending and defers because of an active wakeup dispatch.
+      coordinator.bindTurnToPendingDelegation(thr.agentId, "turn-1", true);
+      coordinator.notifyDispatchWakeupQueued(thr.threadId, "dsp_mt_1", new Date().toISOString());
+      await coordinator.handleBotTurnAfter({
+        botAgentId: thr.agentId,
+        turnId: "turn-1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Dispatched worker, waiting",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(delegationId)?.status).toBe("running");
+
+      // Turn 2 (automated wakeup continuation, no pending entry) binds to the active delegation and settles.
+      coordinator.handleBotTurnBefore(thr.threadId);
+      coordinator.bindTurnToPendingDelegation(thr.agentId, "turn-2", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: thr.agentId,
+        turnId: "turn-2",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Worker finished cleanly",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(delegationId)?.status).toBe("completed");
+      expect(memoryStore.getDelegation(delegationId)?.resultSummary).toBe(
+        "Worker finished cleanly",
+      );
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(1);
+
+      // Also confirm a non-automated follow-up (e.g. human reply after needs_input) binds to the active delegation.
+      const followUpIso = new Date().toISOString();
+      memoryStore.createDelegation({
+        delegationId: "del_mt_human_resume",
+        callerAgentId: callerAgent.id,
+        callerWorkspaceId: "ws_app",
+        callerTitle: "MT Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thr.threadId,
+        botAgentId: thr.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Needs human clarification",
+        intent: "task",
+        mode: "async",
+        status: "needs_input",
+        verdict: null,
+        resultSummary: "Need clarification",
+        callbackDelivered: false,
+        createdAt: followUpIso,
+        updatedAt: followUpIso,
+        completedAt: null,
+      });
+      coordinator.bindTurnToPendingDelegation(thr.agentId, "turn-3-human", false);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: thr.agentId,
+        turnId: "turn-3-human",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Resolved with user input",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_mt_human_resume")?.status).toBe("completed");
+      expect(memoryStore.getDelegation("del_mt_human_resume")?.resultSummary).toBe(
+        "Resolved with user input",
+      );
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+  });
+
+  it("does not settle a newer delegation when the turn owner belonged to a canceled delegation (both public cancel and stale-owner paths)", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "canceled-owner-bot",
+        name: "Canceled Owner Bot",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot("canceled-owner-bot")!;
+    const callerAgent: MockAgentState = {
+      id: "ag_canceled_owner_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Canceled Owner Caller",
+      status: "idle",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "open",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const dispatchSpy = vi.spyOn(runtime, "dispatchDelegatedTurn").mockResolvedValue(undefined);
+    try {
+      // Part A: public cancel path (clearTurnOwnershipForDelegation preserves t_old as non-delegation owner)
+      const oldRes = await delegateTool.execute(
+        { botId: bot.id, task: "Old delegation to cancel", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(oldRes.isError).not.toBe(true);
+      const oldDelId = (oldRes.structuredContent as { delegationId: string }).delegationId;
+      const oldDel = memoryStore.getDelegation(oldDelId)!;
+      coordinator.bindTurnToPendingDelegation(oldDel.botAgentId, "t_old", true);
+
+      coordinator.cancelDelegationsForBot(bot.id, harness.paseo);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(memoryStore.getDelegation(oldDelId)?.status).toBe("canceled");
+      const beforeNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      ).length;
+
+      const newRes = await delegateTool.execute(
+        { botId: bot.id, task: "New delegation after cancel", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(newRes.isError).not.toBe(true);
+      const newDelId = (newRes.structuredContent as { delegationId: string }).delegationId;
+      const newDel = memoryStore.getDelegation(newDelId)!;
+      expect(newDel.botAgentId).toBe(oldDel.botAgentId);
+
+      // Omit turnStartedAtMs to guarantee ownership resolution uses the owner branch, not timestamp anchor.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: oldDel.botAgentId,
+        turnId: "t_old",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Stale canceled turn reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(newDelId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(newDelId)?.resultSummary).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(
+        beforeNewCallbacks,
+      );
+
+      coordinator.bindTurnToPendingDelegation(newDel.botAgentId, "t_new", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: newDel.botAgentId,
+        turnId: "t_new",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Fresh D_new reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(newDelId)?.status).toBe("completed");
+      expect(memoryStore.getDelegation(newDelId)?.resultSummary).toBe("Fresh D_new reply");
+      const afterNewCallbacks = harness.sentMessages.filter((m) => m.agentId === callerAgent.id);
+      expect(afterNewCallbacks).toHaveLength(beforeNewCallbacks + 1);
+      expect(afterNewCallbacks[afterNewCallbacks.length - 1]!.text).toContain("Fresh D_new reply");
+      expect(afterNewCallbacks[afterNewCallbacks.length - 1]!.text).not.toContain(
+        "Stale canceled turn reply",
+      );
+
+      // Part B: symmetric stale-owner path (owner still points at an inactive/canceled delegation)
+      const staleOldRes = await delegateTool.execute(
+        { botId: bot.id, task: "Stale owner old delegation", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(staleOldRes.isError).not.toBe(true);
+      const staleOldId = (staleOldRes.structuredContent as { delegationId: string }).delegationId;
+      const staleOld = memoryStore.getDelegation(staleOldId)!;
+      coordinator.bindTurnToPendingDelegation(staleOld.botAgentId, "t_stale_old", true);
+
+      // Mark canceled directly in DB so turnOwnerByAgentId retains { turnId: "t_stale_old", delegationId: staleOldId }.
+      const cancelIso = new Date().toISOString();
+      memoryStore.updateDelegationStatus(staleOldId, {
+        status: "canceled",
+        completedAt: cancelIso,
+        updatedAt: cancelIso,
+      });
+      const beforeStaleNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      ).length;
+
+      const staleNewRes = await delegateTool.execute(
+        { botId: bot.id, task: "Stale owner new delegation", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(staleNewRes.isError).not.toBe(true);
+      const staleNewId = (staleNewRes.structuredContent as { delegationId: string }).delegationId;
+      const staleNew = memoryStore.getDelegation(staleNewId)!;
+      expect(staleNew.botAgentId).toBe(staleOld.botAgentId);
+
+      // Omit turnStartedAtMs to verify the inactive owned delegation branch drops t_stale_old.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: staleOld.botAgentId,
+        turnId: "t_stale_old",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Should be dropped by inactive owner",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(staleNewId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(staleNewId)?.resultSummary).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(
+        beforeStaleNewCallbacks,
+      );
+
+      coordinator.bindTurnToPendingDelegation(staleNew.botAgentId, "t_stale_new", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: staleNew.botAgentId,
+        turnId: "t_stale_new",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Settled D_stale_new reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(staleNewId)?.status).toBe("completed");
+      expect(memoryStore.getDelegation(staleNewId)?.resultSummary).toBe(
+        "Settled D_stale_new reply",
+      );
+      const afterStaleNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      );
+      expect(afterStaleNewCallbacks).toHaveLength(beforeStaleNewCallbacks + 1);
+      expect(afterStaleNewCallbacks[afterStaleNewCallbacks.length - 1]!.text).toContain(
+        "Settled D_stale_new reply",
+      );
+      expect(afterStaleNewCallbacks[afterStaleNewCallbacks.length - 1]!.text).not.toContain(
+        "Should be dropped by inactive owner",
+      );
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+  });
 });

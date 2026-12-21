@@ -227,6 +227,14 @@ export class BotDelegationCoordinator {
   private readonly planGateReviseCountByAgent = new Map<string, number>();
   private readonly inFlightCallbackDeliveries = new Set<string>();
   private readonly pendingWakeupDispatchIdsByThread = new Map<string, Set<string>>();
+  private readonly pendingDispatchByAgentId = new Map<
+    string,
+    { delegationId: string; dispatchedAtMs: number }
+  >();
+  private readonly turnOwnerByAgentId = new Map<
+    string,
+    { turnId: string | null; delegationId: string | null }
+  >();
   private readonly daemonStartedAtMs: number;
   private delegationSweepInFlight = false;
 
@@ -858,6 +866,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.clearTurnOwnershipForDelegation(parentDel.botAgentId, parentDel.delegationId);
     this.markThreadSettledIfIdle(parentDel.botThreadId, parentDel.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(parentDel, nowIso);
 
@@ -1493,28 +1502,59 @@ export class BotDelegationCoordinator {
             },
           });
 
-          const existingActive = this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId);
-          const blockedPending = existingActive.find(
-            (item) => item.status === "waiting_permission" || item.status === "needs_input",
-          );
-          if (blockedPending) {
-            return {
-              text: `Bot '${bot.id}' thread '${thread.title}' already has pending delegation ${blockedPending.delegationId} (${blockedPending.status}). Ask the user to respond in the Bots panel or Bot workbench before sending another task to this bot.`,
-              isError: true,
-            };
+          const checkActiveConflict = () => {
+            const existingActive = this.memoryStore.listActiveDelegationsByBotAgentId(
+              thread.agentId,
+            );
+            const blockedPending = existingActive.find(
+              (item) => item.status === "waiting_permission" || item.status === "needs_input",
+            );
+            if (blockedPending) {
+              return {
+                text: `Bot '${bot.id}' thread '${thread.title}' already has pending delegation ${blockedPending.delegationId} (${blockedPending.status}). Ask the user to respond in the Bots panel or Bot workbench before sending another task to this bot.`,
+                isError: true,
+              };
+            }
+            const runningConflict = existingActive.find((item) => item.status === "running");
+            if (runningConflict) {
+              return {
+                text: `Bot '${bot.id}' thread '${thread.title}' is busy with active delegation ${runningConflict.delegationId}. Wait for it to finish before sending another task to this bot.`,
+                isError: true,
+                structuredContent: {
+                  errorCode: "bot_busy",
+                  botId: bot.id,
+                  threadId: thread.threadId,
+                  activeDelegationId: runningConflict.delegationId,
+                },
+              };
+            }
+            return null;
+          };
+
+          const initialConflict = checkActiveConflict();
+          if (initialConflict) {
+            return initialConflict;
           }
-          const runningConflict = existingActive.find((item) => item.status === "running");
-          if (runningConflict) {
+          const liveBusy = await this.botRuntime.inspectLiveAgentBusyState(
+            thread.agentId,
+            context.paseo,
+          );
+          if (liveBusy.busy) {
             return {
-              text: `Bot '${bot.id}' thread '${thread.title}' is busy with active delegation ${runningConflict.delegationId}. Wait for it to finish before sending another task to this bot.`,
+              text: `Bot '${bot.id}' thread '${thread.title}' is currently busy running a turn. Wait for it to finish before sending another task to this bot.`,
               isError: true,
               structuredContent: {
                 errorCode: "bot_busy",
                 botId: bot.id,
                 threadId: thread.threadId,
-                activeDelegationId: runningConflict.delegationId,
+                activeDelegationId: null,
+                reason: "agent_running",
               },
             };
+          }
+          const postAwaitConflict = checkActiveConflict();
+          if (postAwaitConflict) {
+            return postAwaitConflict;
           }
 
           intent = rawInput.intent ?? (botRole === "approver" ? "review_plan" : "task");
@@ -1693,6 +1733,10 @@ export class BotDelegationCoordinator {
           contextSummary: rawInput.contextSummary,
         });
 
+        this.pendingDispatchByAgentId.set(thread.agentId, {
+          delegationId,
+          dispatchedAtMs: Date.now(),
+        });
         try {
           await this.botRuntime.dispatchDelegatedTurn({
             bot,
@@ -1724,6 +1768,7 @@ export class BotDelegationCoordinator {
             }),
           });
         } catch (err) {
+          this.clearPendingIfMatches(thread.agentId, delegationId);
           const entry = this.syncWaiters.get(delegationId);
           if (entry) {
             clearTimeout(entry.timer);
@@ -2147,10 +2192,74 @@ export class BotDelegationCoordinator {
     }
   }
 
+  private isActiveDelegationStatus(status: BotDelegationStatus): boolean {
+    return status === "running" || status === "waiting_permission" || status === "needs_input";
+  }
+
+  private clearPendingIfMatches(agentId: string, delegationId: string): void {
+    const pending = this.pendingDispatchByAgentId.get(agentId);
+    if (pending?.delegationId === delegationId) {
+      this.pendingDispatchByAgentId.delete(agentId);
+    }
+  }
+
+  private clearTurnOwnershipForDelegation(agentId: string, delegationId: string): void {
+    this.clearPendingIfMatches(agentId, delegationId);
+    const owner = this.turnOwnerByAgentId.get(agentId);
+    if (owner?.delegationId === delegationId) {
+      if (owner.turnId !== null) {
+        this.turnOwnerByAgentId.set(agentId, {
+          turnId: owner.turnId,
+          delegationId: null,
+        });
+      } else {
+        this.turnOwnerByAgentId.delete(agentId);
+      }
+    }
+  }
+
   handleBotTurnBefore(threadId: string | null | undefined): void {
     const clean = threadId?.trim();
     if (!clean) return;
     this.pendingWakeupDispatchIdsByThread.delete(clean);
+  }
+
+  bindTurnToPendingDelegation(
+    agentId: string,
+    turnId: string | null,
+    isAutomatedSend: boolean,
+  ): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return;
+    const normalizedTurnId = turnId?.trim() || null;
+    const pending = this.pendingDispatchByAgentId.get(cleanAgentId);
+    if (pending) {
+      const pendingDel = this.memoryStore.getDelegation(pending.delegationId);
+      if (!pendingDel || !this.isActiveDelegationStatus(pendingDel.status)) {
+        this.pendingDispatchByAgentId.delete(cleanAgentId);
+      } else if (isAutomatedSend === true) {
+        this.pendingDispatchByAgentId.delete(cleanAgentId);
+        this.turnOwnerByAgentId.set(cleanAgentId, {
+          turnId: normalizedTurnId,
+          delegationId: pending.delegationId,
+        });
+        return;
+      } else {
+        // shortcut: automated-send marker TTL is 30s (server/bot-runtime.ts AUTOMATED_SEND_MARKER_TTL_MS);
+        // if a delegated turn's before hook arrives >30s after dispatch, it is treated as non-automated
+        // and degrades to sweep/timeout, which is acceptable.
+        this.turnOwnerByAgentId.set(cleanAgentId, {
+          turnId: normalizedTurnId,
+          delegationId: null,
+        });
+        return;
+      }
+    }
+    const activeDelegation = this.memoryStore.getOldestActiveDelegationByBotAgentId(cleanAgentId);
+    this.turnOwnerByAgentId.set(cleanAgentId, {
+      turnId: normalizedTurnId,
+      delegationId: activeDelegation ? activeDelegation.delegationId : null,
+    });
   }
 
   notifyDispatchWakeupQueued(threadId: string, dispatchId: string, nowIso: string): void {
@@ -2209,6 +2318,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.clearTurnOwnershipForDelegation(del.botAgentId, del.delegationId);
     this.stampSettledTaskStatusIfMilestone(del);
     this.botTaskService?.notifyDelegationUpdated({ ...del, status: "failed" }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
@@ -2310,6 +2420,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.clearTurnOwnershipForDelegation(del.botAgentId, del.delegationId);
     this.stampSettledTaskStatusIfMilestone(del);
     this.botTaskService?.notifyDelegationUpdated({ ...del, status }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
@@ -2663,10 +2774,45 @@ export class BotDelegationCoordinator {
     asksUser: boolean;
     resultText: string | null | undefined;
     errorMessage?: string | null;
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
     paseo: PaseoApi | null | undefined;
   }): Promise<void> {
-    const del = this.memoryStore.getOldestActiveDelegationByBotAgentId(params.botAgentId);
-    if (!del) return;
+    const normalizedTurnId = params.turnId?.trim() || null;
+    const owner = this.turnOwnerByAgentId.get(params.botAgentId);
+    let del: BotDelegationRecord | null = null;
+
+    if (owner && (owner.turnId === null || owner.turnId === normalizedTurnId)) {
+      this.turnOwnerByAgentId.delete(params.botAgentId);
+      if (!owner.delegationId) {
+        return;
+      }
+      const owned = this.memoryStore.getDelegation(owner.delegationId);
+      if (!owned || !this.isActiveDelegationStatus(owned.status)) {
+        return;
+      }
+      del = owned;
+    } else {
+      const oldest = this.memoryStore.getOldestActiveDelegationByBotAgentId(params.botAgentId);
+      if (!oldest) return;
+      if (owner && owner.turnId !== null && owner.delegationId === oldest.delegationId) {
+        // Another turn (owner.turnId) already owns this active delegation (e.g. a queued
+        // delegation turn started while an older turn's agent.turn.after was awaiting).
+        return;
+      }
+      if (typeof params.turnStartedAtMs === "number" && Number.isFinite(params.turnStartedAtMs)) {
+        const createdAtMs = Date.parse(oldest.createdAt);
+        if (Number.isFinite(createdAtMs) && params.turnStartedAtMs < createdAtMs) {
+          return;
+        }
+      } else {
+        // shortcut: after a plugin reload without turnOwner or turnStartedAtMs, fall back to
+        // oldestActive; the pre-dispatch live running guard (B) prevents new delegations from
+        // queuing behind an already-running turn.
+      }
+      del = oldest;
+    }
+    this.clearPendingIfMatches(params.botAgentId, del.delegationId);
 
     const bot = this.botStore.getBot(del.botId);
     const nowIso = new Date().toISOString();
@@ -2875,6 +3021,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.clearTurnOwnershipForDelegation(record.botAgentId, record.delegationId);
     this.botTaskService?.notifyDelegationUpdated({ ...record, status: "canceled" }, nowIso);
     this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(record, nowIso);
@@ -3227,6 +3374,10 @@ export class BotDelegationCoordinator {
       task: planBodyParts.join("\n"),
     });
 
+    this.pendingDispatchByAgentId.set(thread.agentId, {
+      delegationId,
+      dispatchedAtMs: Date.now(),
+    });
     try {
       await this.botRuntime.dispatchDelegatedTurn({
         bot: approverBot,
@@ -3241,6 +3392,7 @@ export class BotDelegationCoordinator {
         summary: `Plan gate review dispatched for request ${requestId}`,
       });
     } catch (err) {
+      this.clearPendingIfMatches(thread.agentId, delegationId);
       const waiter = this.syncWaiters.get(delegationId);
       if (waiter) {
         clearTimeout(waiter.timer);
@@ -3423,6 +3575,9 @@ export class BotDelegationCoordinator {
     }
   }
 
+  // Intentionally keep pendingDispatchByAgentId and turnOwnerByAgentId across idle runtime close:
+  // active delegations survive idle close (PR #52), bindTurnToPendingDelegation re-checks pending
+  // liveness and overwrites owner on the next turn, and handleAgentArchived clears both.
   releaseAgentRuntimeState(agentId: string): void {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
@@ -3431,6 +3586,8 @@ export class BotDelegationCoordinator {
 
   handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
     this.releaseAgentRuntimeState(agentId);
+    this.pendingDispatchByAgentId.delete(agentId);
+    this.turnOwnerByAgentId.delete(agentId);
     for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
       if (gate.callerAgentId === agentId) {
         this.handleCallerPermissionResolved(reqId);
@@ -3474,6 +3631,8 @@ export class BotDelegationCoordinator {
     this.planGateReviseCountByAgent.clear();
     this.inFlightCallbackDeliveries.clear();
     this.pendingWakeupDispatchIdsByThread.clear();
+    this.pendingDispatchByAgentId.clear();
+    this.turnOwnerByAgentId.clear();
   }
 
   async getAgentBots(

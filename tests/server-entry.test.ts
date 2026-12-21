@@ -1595,4 +1595,152 @@ describe("index.server.ts entry point", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(permissionCalls.some((c) => c.requestId === "perm_hook_gate_archive")).toBe(false);
   });
+
+  it("wires agent.turn.before ownership binding and agent.turn.after turnId/turnStartedAtMs so an old turn cannot settle a newly queued delegation", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "race-hook-bot",
+        name: "Race Hook Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_race_hook_pri",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    seedMemory.upsertThread({
+      threadId: "thr_del_race_hook",
+      botId: "race-hook-bot",
+      agentId: "ag_del_race_hook",
+      title: "Delegate · Race Hook",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      lastActivityAt: "2026-12-21T00:00:00.000Z",
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const turnBeforeHook = mock.registeredHooks.get("agent.turn.before")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(turnBeforeHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
+
+    const sentToCaller: string[] = [];
+    const repliesByTurnId: Record<string, string> = {
+      t_old: "Old turn reply",
+      t_new: "New delegated reply",
+    };
+
+    const botAgentPayload = {
+      id: "ag_del_race_hook",
+      cwd: path.join(tmpDir, "bots", "race-hook-bot"),
+      provider: "codex",
+      metadata: {
+        [TEAM_COLLAB_BOT_ID_META_KEY]: "race-hook-bot",
+        [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_race_hook",
+      },
+    };
+
+    const makeCtx = (turnId: string) => ({
+      paseo: {
+        agents: {
+          ref: (id: string) => ({
+            id,
+            current: () => ({
+              id,
+              cwd: botAgentPayload.cwd,
+              provider: "codex",
+              metadata: botAgentPayload.metadata,
+            }),
+            refresh: async () => ({
+              agent: {
+                id,
+                cwd: botAgentPayload.cwd,
+                provider: "codex",
+                metadata: botAgentPayload.metadata,
+              },
+            }),
+            send: async (text: string) => {
+              if (id === "ag_caller_race_hook") {
+                sentToCaller.push(text);
+              }
+            },
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  { turnId, item: { type: "user_message", text: `Prompt ${turnId}` } },
+                  {
+                    turnId,
+                    item: { type: "assistant_message", text: repliesByTurnId[turnId] ?? "" },
+                  },
+                ],
+              }),
+            },
+          }),
+        },
+      },
+      signal: new AbortController().signal,
+    });
+
+    // Old turn starts with no active delegation in DB.
+    await turnBeforeHook!({ agent: botAgentPayload, turnId: "t_old" }, makeCtx("t_old"));
+
+    // A new delegation arrives while t_old is still running.
+    const lateSeedMemory = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    const createdAtIso = new Date(Date.now() + 50).toISOString();
+    lateSeedMemory.createDelegation({
+      delegationId: "del_race_hook",
+      callerAgentId: "ag_caller_race_hook",
+      callerWorkspaceId: "ws-race",
+      callerTitle: "Caller",
+      botId: "race-hook-bot",
+      botName: "Race Hook Bot",
+      botThreadId: "thr_del_race_hook",
+      botAgentId: "ag_del_race_hook",
+      actorMemberId: "alice",
+      taskSummary: "Handle queued delegation",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: createdAtIso,
+      updatedAt: createdAtIso,
+      completedAt: null,
+    });
+    lateSeedMemory.close();
+
+    // Old turn finishes: must not settle del_race_hook or send callback.
+    await turnAfterHook!(
+      { agent: botAgentPayload, turnId: "t_old", outcome: { kind: "completed" } },
+      makeCtx("t_old"),
+    );
+    const verifyAfterOld = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(verifyAfterOld.getDelegation("del_race_hook")?.status).toBe("running");
+    expect(verifyAfterOld.getDelegation("del_race_hook")?.resultSummary).toBeNull();
+    verifyAfterOld.close();
+    expect(sentToCaller).toHaveLength(0);
+
+    // New delegated turn starts and finishes: binds to active del_race_hook and settles it.
+    await turnBeforeHook!({ agent: botAgentPayload, turnId: "t_new" }, makeCtx("t_new"));
+    await turnAfterHook!(
+      { agent: botAgentPayload, turnId: "t_new", outcome: { kind: "completed" } },
+      makeCtx("t_new"),
+    );
+    const verifyAfterNew = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(verifyAfterNew.getDelegation("del_race_hook")?.status).toBe("completed");
+    expect(verifyAfterNew.getDelegation("del_race_hook")?.resultSummary).toBe(
+      "New delegated reply",
+    );
+    verifyAfterNew.close();
+    expect(sentToCaller).toHaveLength(1);
+    expect(sentToCaller[0]).toContain("New delegated reply");
+  });
 });
