@@ -51,8 +51,74 @@ export interface BotPluginEventInput {
   agentId?: string | null;
   memberId?: string | null;
   summary: string;
+  prUrl?: string | null;
+  entityKey?: string | null;
   isBotOrigin?: boolean;
   originBotId?: string | null;
+}
+
+const MAX_COOLDOWN_KEY_LEN = 200;
+
+function compactCooldownKey(prefix: string, rawValue: string): string {
+  const key = `${prefix}:${rawValue}`;
+  if (key.length <= MAX_COOLDOWN_KEY_LEN) {
+    return key;
+  }
+  const digest = crypto.createHash("sha256").update(rawValue).digest("hex").slice(0, 24);
+  return `${prefix}:sha256:${digest}`;
+}
+
+function normalizeCooldownPrUrl(rawUrl: string): string | null {
+  const cleaned = rawUrl.trim().replace(/[.,;)]+$/, "");
+  if (!cleaned) {
+    return null;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${protocol}//${host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEventCooldownEntityKey(event: BotPluginEventInput): string | null {
+  const explicit = event.entityKey?.trim();
+  if (explicit) {
+    return compactCooldownKey("entity", explicit);
+  }
+  if (event.kind === "turn.pr_created") {
+    const rawCandidate =
+      event.prUrl?.trim() || event.summary.match(/https?:\/\/[^\s)>\]"']+/)?.[0] || "";
+    if (rawCandidate) {
+      const normalized = normalizeCooldownPrUrl(rawCandidate);
+      if (normalized) {
+        return compactCooldownKey("pr", normalized);
+      }
+    }
+  }
+  const workspaceId = event.workspaceId?.trim();
+  if (workspaceId) {
+    return compactCooldownKey("ws", workspaceId);
+  }
+  const agentId = event.agentId?.trim();
+  if (agentId) {
+    return compactCooldownKey("agent", agentId);
+  }
+  const memberId = event.memberId?.trim();
+  if (memberId) {
+    return compactCooldownKey("member", memberId);
+  }
+  const projectKey = event.projectKey?.trim();
+  if (projectKey) {
+    return compactCooldownKey("project", projectKey);
+  }
+  return null;
 }
 
 const MAX_BUFFERED_EVENTS = 50;
@@ -976,14 +1042,19 @@ export class BotScheduler {
         if (!this.matchesEventSubscription(bot, sub, event)) {
           continue;
         }
-        const lockKey = `${bot.id}:${sub.id}`;
+        const cooldownKey = resolveEventCooldownEntityKey(event);
+        const lockKey = cooldownKey ? `${bot.id}:${sub.id}:${cooldownKey}` : `${bot.id}:${sub.id}`;
         if (this.inFlightTriggerKeys.has(lockKey)) {
           continue;
         }
 
         const cooldownSec = bot.guardrails.eventCooldownSec;
         if (cooldownSec > 0) {
-          const lastIso = this.memoryStore.getLastTriggerRunAt(bot.id, sub.id);
+          const lastIso = this.memoryStore.getLastTriggerRunAtForCooldown(
+            bot.id,
+            sub.id,
+            cooldownKey,
+          );
           if (lastIso) {
             const lastMs = Date.parse(lastIso);
             if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownSec * 1000) {
@@ -996,7 +1067,7 @@ export class BotScheduler {
                 summary: `Skipped ${event.kind} due to ${cooldownSec}s cooldown`,
                 createdAt: nowIso,
               };
-              this.memoryStore.recordTriggerRun(skipped);
+              this.memoryStore.recordTriggerRun(skipped, { cooldownKey });
               results.push(skipped);
               continue;
             }
@@ -1028,7 +1099,7 @@ export class BotScheduler {
             summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
           results.push(rec);
         } catch (err) {
           const rec: BotTriggerRunRecord = {
@@ -1040,7 +1111,7 @@ export class BotScheduler {
             summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
           results.push(rec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);

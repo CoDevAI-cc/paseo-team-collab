@@ -314,6 +314,223 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(sentPrompts).toHaveLength(2);
   });
 
+  it("deduplicates eventCooldownSec per event entity (PR URL normalization, workspace/agent/null fallback, >200 char compaction) without splitting triggerId", async () => {
+    const sentPrompts: string[] = [];
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cd_entity" }),
+        ref: () => ({
+          send: async (text: string) => {
+            sentPrompts.push(text);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botId = "entity-cooldown-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Entity Cooldown Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 120,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        eventSubscriptions: [
+          {
+            id: "pr-watch",
+            eventKind: "turn.pr_created",
+            promptTemplate: "Review {summary}",
+            enabled: true,
+          },
+          {
+            id: "fail-watch",
+            eventKind: "turn.failed",
+            promptTemplate: "Investigate {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const t0 = Date.parse("2026-12-21T12:00:00.000Z");
+
+    // 1. Distinct PR URLs within 120s (via prUrl and summary-only) both queue
+    const pr1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        prUrl: "https://git.acme.example/team/repo/pulls/101",
+        summary: "Created PR #101",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    const pr2 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        summary: "Opened https://git.acme.example/team/repo/pulls/102).",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 5_000,
+    );
+    expect(pr1[0]?.status).toBe("queued");
+    expect(pr2[0]?.status).toBe("queued");
+
+    // 2. Same PR URL variants (uppercase host, trailing slash, ?query/#hash, trailing punct) hit cooldown
+    const pr1Variant = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr_other",
+        summary: "Dup https://GIT.ACME.EXAMPLE/team/repo/pulls/101/?tab=files#diff;",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 30_000,
+    );
+    expect(pr1Variant[0]?.status).toBe("skipped_cooldown");
+
+    // 3. Same PR URL after 120s queues again
+    const pr1After = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        prUrl: "https://git.acme.example/team/repo/pulls/101",
+        summary: "Re-opened PR #101",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 125_000,
+    );
+    expect(pr1After[0]?.status).toBe("queued");
+
+    // 4. turn.failed: distinct workspaceIds do not block; same workspaceId (omitting agentId) hits cooldown
+    const fWsA1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_a",
+        agentId: "ag_1",
+        summary: "Fail A1",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    const fWsB1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_b",
+        agentId: "ag_2",
+        summary: "Fail B1",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 1_000,
+    );
+    const fWsA2 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_a",
+        summary: "Fail A2 without agentId",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fWsA1[0]?.status).toBe("queued");
+    expect(fWsB1[0]?.status).toBe("queued");
+    expect(fWsA2[0]?.status).toBe("skipped_cooldown");
+
+    // 5. Without workspaceId -> deduplicates by agentId
+    const fAg1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_only", summary: "Ag 1" },
+      mockPaseo,
+      t0,
+    );
+    const fAg2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_other", summary: "Ag other" },
+      mockPaseo,
+      t0 + 1_000,
+    );
+    const fAg1Dup = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_only", summary: "Ag 1 dup" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fAg1[0]?.status).toBe("queued");
+    expect(fAg2[0]?.status).toBe("queued");
+    expect(fAg1Dup[0]?.status).toBe("skipped_cooldown");
+
+    // 6. No entity fields -> subscription-level cooldown (cooldown_key IS NULL)
+    const fNull1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Bare 1" },
+      mockPaseo,
+      t0,
+    );
+    const fNull2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Bare 2" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fNull1[0]?.status).toBe("queued");
+    expect(fNull2[0]?.status).toBe("skipped_cooldown");
+
+    // 7. Over 200-char entity key compacts deterministically via :sha256:
+    const longId = "x".repeat(250);
+    const fLong1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: longId, summary: "Long 1" },
+      mockPaseo,
+      t0,
+    );
+    const fLong2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: longId, summary: "Long 2" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    const fLongDiff = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: `${longId}y`, summary: "Long diff" },
+      mockPaseo,
+      t0 + 3_000,
+    );
+    expect(fLong1[0]?.status).toBe("queued");
+    expect(fLong2[0]?.status).toBe("skipped_cooldown");
+    expect(fLongDiff[0]?.status).toBe("queued");
+
+    // 8. triggerId remains strictly sub.id so Bot Graph nodes never split
+    const allRuns = memoryStore.listTriggerRuns(botId, 50);
+    expect(allRuns.every((r) => r.triggerId === "pr-watch" || r.triggerId === "fail-watch")).toBe(
+      true,
+    );
+  });
+
   it("enforces daily USD budget and hourly auto-run circuit breakers with manual resume", async () => {
     await runtime.createBot(
       {
