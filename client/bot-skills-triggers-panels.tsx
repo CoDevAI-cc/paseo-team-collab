@@ -2145,7 +2145,10 @@ export function BotSkillsTriggersPanels({
                       onPress={() => void handleToggleEventSubThreadMode(sub.id, nextThreadMode)}
                       style={[
                         styles.chipBtn,
-                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
                       ]}
                     >
                       <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>

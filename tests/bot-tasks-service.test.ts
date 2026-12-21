@@ -4625,7 +4625,15 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       });
     }
     taskService.setDispatchSender(
-      ({ botId, threadId, actorMemberId, message, paseo, allowArchivedFallback, fallbackThreadTitle }) =>
+      ({
+        botId,
+        threadId,
+        actorMemberId,
+        message,
+        paseo,
+        allowArchivedFallback,
+        fallbackThreadTitle,
+      }) =>
         runtime.sendMessage(
           {
             botId,
@@ -4667,7 +4675,9 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       expect(
         memoryStore
           .listTaskLinks(task.task.taskId)
-          .some((l) => l.kind === "thread" && l.relation === "origin" && l.targetId === newThreadId),
+          .some(
+            (l) => l.kind === "thread" && l.relation === "origin" && l.targetId === newThreadId,
+          ),
       ).toBe(true);
       expect(sentByAgent.get("ag_disp_pri")).toBeUndefined();
     }

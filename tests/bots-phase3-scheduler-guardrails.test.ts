@@ -4267,7 +4267,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(primaryTickRun.status).toBe("queued");
       expect(primaryTickRun.delivery).toBe("primary");
       expect(primaryTickRun.fallbackReason).toBeUndefined();
-      expect(sentByAgent.get(primaryAgentId)).toEqual(["[Scheduled: Primary Sync] Sync in primary"]);
+      expect(sentByAgent.get(primaryAgentId)).toEqual([
+        "[Scheduled: Primary Sync] Sync in primary",
+      ]);
 
       // 3. Normal dedicated path (both tick and manual trigger)
       dedicatedErrSpy.mockRestore();
@@ -5088,7 +5090,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         archivedAt: oldIso,
         archivedReason: "user",
       });
-      const sweepPrimaryId = memoryStore.listThreads("sweep-bot").find((t) => t.isPrimary)?.threadId;
+      const sweepPrimaryId = memoryStore
+        .listThreads("sweep-bot")
+        .find((t) => t.isPrimary)?.threadId;
       const implRes = await sweepRuntime.sendMessage(
         {
           botId: "sweep-bot",
@@ -5464,7 +5468,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(priRuns[0]?.status).toBe("queued");
       expect(priRuns[0]?.delivery).toBe("primary");
       expect(priRuns[0]?.threadId).toBe(primaryThread.threadId);
-      expect(sentByAgent.get(primaryThread.agentId)).toEqual(["[Event: handoff.claim] Pri Claimed"]);
+      expect(sentByAgent.get(primaryThread.agentId)).toEqual([
+        "[Event: handoff.claim] Pri Claimed",
+      ]);
 
       // 3. Dedicated event failure preserves cooldownKey, emits in-app warning, never hits primary
       const rawSpy = vi
@@ -5588,9 +5594,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         t0 + 25 * 60_000,
       );
       const tickRes = await evtScheduler.tick(evtPaseo, t0 + 26 * 60_000);
-      expect(tickRes.some((r) => r.triggerId === "sub-ded" && r.threadId === expectedEvtThreadId)).toBe(
-        true,
-      );
+      expect(
+        tickRes.some((r) => r.triggerId === "sub-ded" && r.threadId === expectedEvtThreadId),
+      ).toBe(true);
       expect(
         sentByAgent.get("ag_evt_other_idle")?.some((msg) => msg.includes(recTask.taskId)),
       ).toBe(true);
@@ -5776,7 +5782,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(
         memoryStore
           .listTriggerRuns(botId, 20)
-          .some((r) => r.triggerId === `dispatch:${dspMissTurn.dispatchId}` && r.status === "failed"),
+          .some(
+            (r) => r.triggerId === `dispatch:${dspMissTurn.dispatchId}` && r.status === "failed",
+          ),
       ).toBe(true);
       expect(
         memoryStore
@@ -5918,7 +5926,11 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       backgroundWork: { count: 0 },
     });
 
-    const addDoneWorkerTask = (opts: { title: string; agentId: string; originLinks?: string[] }) => {
+    const addDoneWorkerTask = (opts: {
+      title: string;
+      agentId: string;
+      originLinks?: string[];
+    }) => {
       const task = memoryStore.createTask({
         title: opts.title,
         status: "in_progress",

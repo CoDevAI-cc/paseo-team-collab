@@ -4930,9 +4930,7 @@ export class BotTaskService {
         nowMs,
       });
 
-      const missingSourceTaskIds = hydrated
-        .filter((t) => !t.sourceThreadId)
-        .map((t) => t.taskId);
+      const missingSourceTaskIds = hydrated.filter((t) => !t.sourceThreadId).map((t) => t.taskId);
       const linksByTaskId =
         missingSourceTaskIds.length > 0
           ? this.memoryStore.listTaskLinksForTasks(missingSourceTaskIds)

@@ -7247,10 +7247,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         localCoord as unknown as {
           createAgentDelegationTools(): Array<{
             name: string;
-            execute(
-              input: unknown,
-              ctx: unknown,
-            ): Promise<{ text: string; isError?: boolean }>;
+            execute(input: unknown, ctx: unknown): Promise<{ text: string; isError?: boolean }>;
           }>;
         }
       ).createAgentDelegationTools();

@@ -575,10 +575,7 @@ export class BotScheduler {
         ...(params.threadId ? { threadId: params.threadId } : {}),
       });
     } catch (notifyErr) {
-      console.warn(
-        `[TeamCollab] Failed to notify owner for ${params.contextLabel}:`,
-        notifyErr,
-      );
+      console.warn(`[TeamCollab] Failed to notify owner for ${params.contextLabel}:`, notifyErr);
     }
   }
 
@@ -1099,7 +1096,10 @@ export class BotScheduler {
         try {
           const rendered = interpolateEventTemplate(sub.promptTemplate, event);
           const messageText = `[Event: ${event.kind}] ${rendered}`;
-          let target: { thread: { threadId: string; title?: string; agentId: string }; delivery: "dedicated" | "primary" };
+          let target: {
+            thread: { threadId: string; title?: string; agentId: string };
+            delivery: "dedicated" | "primary";
+          };
           try {
             target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo);
           } catch (resolveErr) {

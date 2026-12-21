@@ -5581,7 +5581,11 @@ export class BotRuntime {
           .getBot(candidate.botId)
           ?.schedules.find((s) => s.id === candidate.triggerId);
         let name = schedule?.name?.trim() ?? "";
-        if (!name && candidate.source === "manual" && candidate.threadTitle?.startsWith("Auto · ")) {
+        if (
+          !name &&
+          candidate.source === "manual" &&
+          candidate.threadTitle?.startsWith("Auto · ")
+        ) {
           name = candidate.threadTitle.slice("Auto · ".length).trim();
         }
         if (name && name === tag.name) {

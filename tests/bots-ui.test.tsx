@@ -2917,8 +2917,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         (n) =>
           typeof n.props?.onPress === "function" &&
           n.findAll(
-            (c) =>
-              Array.isArray(c.children) && c.children.includes("bots.learningRunNowAction"),
+            (c) => Array.isArray(c.children) && c.children.includes("bots.learningRunNowAction"),
           ).length > 0,
       )[0]!;
       expect(runBtn).toBeDefined();
