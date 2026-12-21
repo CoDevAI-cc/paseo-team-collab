@@ -10,6 +10,7 @@ import type {
 import logoSvgUrl from "../assets/logo.svg";
 import { BotEditorModal } from "../client/bot-editor-modal";
 import { BotGraphScreen } from "../client/bot-graph-screen";
+import { BotLearningTab } from "../client/bot-learning-tab";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
 import { setActiveTeamCollabBot } from "../client/host-registry";
@@ -38,6 +39,7 @@ const ALLOWED_VIEWS = new Set([
   "sidebar",
   "bots",
   "bot-editor",
+  "bot-learning",
   "bot-graph",
   "handoff",
   "board",
@@ -143,6 +145,20 @@ function SingleView({
           actorMemberId="alice"
           defaultHostId="mac-studio-01"
           initialTemplateId="custom"
+        />
+      </View>
+    );
+  }
+
+  if (activeView === "bot-learning") {
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotLearningTab
+          theme={activeTheme}
+          layout={desktopLayout}
+          host={macHost}
+          params={{ actorMemberId: "alice" }}
+          navigation={hostNavigation}
         />
       </View>
     );
@@ -297,6 +313,7 @@ const DEMO_TABS = [
   { id: "sidebar", label: "Team Sidebar" },
   { id: "bots", label: "Team Bots" },
   { id: "bot-editor", label: "Create Bot" },
+  { id: "bot-learning", label: "Learning Proposals" },
   { id: "bot-graph", label: "Bot Graph" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },

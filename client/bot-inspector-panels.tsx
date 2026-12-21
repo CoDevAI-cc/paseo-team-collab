@@ -1499,6 +1499,7 @@ export function BotInspectorPanels({
                 proposals={pendingSoulProposals}
                 canEdit={canEdit}
                 busy={saving}
+                getCurrentMarkdown={() => soulMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
               />
 
@@ -1558,6 +1559,7 @@ export function BotInspectorPanels({
                 proposals={pendingAgentsProposals}
                 canEdit={canEdit}
                 busy={saving}
+                getCurrentMarkdown={() => agentsMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
               />
 
@@ -1630,6 +1632,7 @@ export function BotInspectorPanels({
                 proposals={pendingUserOverrideProposals}
                 canEdit={canEdit}
                 busy={saving}
+                getCurrentMarkdown={() => userMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
               />
 

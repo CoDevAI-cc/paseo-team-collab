@@ -1,23 +1,326 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
+  computeProposalLineDiff,
   isLegacyDefaultLearningPrompt,
   refreshLegacyLearningSchedule,
+  resolveEvolutionRiskTier,
   type BotDefinition,
   type BotEvolutionProposal,
+  type BotEvolutionRiskTier,
   type BotSchedule,
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+
+export type EvolutionProposalItemModel = Pick<
+  BotEvolutionProposal,
+  | "proposalId"
+  | "botId"
+  | "target"
+  | "skillId"
+  | "targetPath"
+  | "title"
+  | "rationale"
+  | "proposedMarkdown"
+> & {
+  createdAt?: string;
+  riskTier?: BotEvolutionRiskTier;
+  relPath?: string;
+};
+
+export interface EvolutionProposalItemProps {
+  theme: PluginTheme;
+  proposal: EvolutionProposalItemModel;
+  currentMarkdown?: string;
+  canEdit: boolean;
+  busy: boolean;
+  showRiskBadge?: boolean;
+  requireDiffBeforeAccept?: boolean;
+  expandLabelKey?: "bots.evolutionExpandAction" | "bots.evolutionExpandDiffAction";
+  onResolve: (proposal: EvolutionProposalItemModel, decision: "accept" | "reject") => void;
+}
+
+export function EvolutionProposalItem({
+  theme,
+  proposal,
+  currentMarkdown,
+  canEdit,
+  busy,
+  showRiskBadge = false,
+  requireDiffBeforeAccept = false,
+  expandLabelKey = "bots.evolutionExpandAction",
+  onResolve,
+}: EvolutionProposalItemProps) {
+  const { t } = useTeamCollabTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const [hasExpandedDiff, setHasExpandedDiff] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+    setHasExpandedDiff(false);
+  }, [proposal.proposalId, proposal.proposedMarkdown]);
+
+  let targetLabel = t("bots.evolutionTargetSoul");
+  switch (proposal.target) {
+    case "soul":
+      targetLabel = t("bots.evolutionTargetSoul");
+      break;
+    case "agents":
+      targetLabel = t("bots.evolutionTargetAgents");
+      break;
+    case "user_override":
+      targetLabel = t("bots.evolutionTargetUserOverride");
+      break;
+    case "knowledge":
+      targetLabel = t("bots.evolutionTargetKnowledge", {
+        path: proposal.targetPath ?? "knowledge/note.md",
+      });
+      break;
+    case "private_skill": {
+      const suffix =
+        proposal.targetPath && proposal.targetPath !== "SKILL.md"
+          ? `${proposal.skillId ?? "skill"}/${proposal.targetPath}`
+          : (proposal.skillId ?? "skill");
+      targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
+      break;
+    }
+    default: {
+      const _exhaustive: never = proposal.target;
+      void _exhaustive;
+    }
+  }
+
+  const riskTier = proposal.riskTier ?? resolveEvolutionRiskTier(proposal.target);
+  let riskLabel = t("bots.learningRiskHigh");
+  let riskColor = theme.colors.statusDanger;
+  if (riskTier === "low") {
+    riskLabel = t("bots.learningRiskLow");
+    riskColor = theme.colors.accent;
+  } else if (riskTier === "medium") {
+    riskLabel = t("bots.learningRiskMedium");
+    riskColor = theme.colors.statusWarning;
+  }
+
+  const hasCurrentMarkdown = currentMarkdown !== undefined;
+  const isLongMarkdown =
+    proposal.proposedMarkdown.length > 180 || proposal.proposedMarkdown.split("\n").length > 6;
+  const showExpandButton = hasCurrentMarkdown || isLongMarkdown || requireDiffBeforeAccept;
+
+  const diffLines = useMemo(() => {
+    if (!expanded || !hasCurrentMarkdown) {
+      return [];
+    }
+    return computeProposalLineDiff(currentMarkdown, proposal.proposedMarkdown);
+  }, [expanded, hasCurrentMarkdown, currentMarkdown, proposal.proposedMarkdown]);
+
+  const acceptDisabled = busy || (requireDiffBeforeAccept && !hasExpandedDiff);
+
+  const handleToggleExpand = () => {
+    setExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        setHasExpandedDiff(true);
+      }
+      return next;
+    });
+  };
+
+  let bodyContent: React.ReactNode;
+  if (hasCurrentMarkdown) {
+    if (expanded) {
+      bodyContent = (
+        <View
+          testID={`evolution-diff-body-${proposal.proposalId}`}
+          style={[
+            styles.diffBox,
+            {
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            },
+          ]}
+        >
+          {currentMarkdown.length === 0 ? (
+            <Text style={[styles.diffHint, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.learningNewFileHint")}
+            </Text>
+          ) : null}
+          {diffLines.map((line, idx) => {
+            if (line.kind === "ellipsis") {
+              return (
+                <Text
+                  key={`el-${idx}`}
+                  style={[styles.diffEllipsis, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("bots.learningDiffHiddenLines", { count: line.hiddenCount })}
+                </Text>
+              );
+            }
+            let prefix = " ";
+            let color = theme.colors.foregroundMuted;
+            let bg: string | undefined;
+            if (line.kind === "add") {
+              prefix = "+";
+              color = theme.colors.accent;
+              bg = theme.colors.surface2;
+            } else if (line.kind === "remove") {
+              prefix = "-";
+              color = theme.colors.statusDanger;
+              bg = theme.colors.surface2;
+            }
+            return (
+              <Text
+                key={`${line.kind}-${idx}`}
+                selectable
+                style={[styles.diffLine, { color, ...(bg ? { backgroundColor: bg } : {}) }]}
+              >
+                {`${prefix} ${line.text}`}
+              </Text>
+            );
+          })}
+        </View>
+      );
+    } else {
+      bodyContent = (
+        <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {currentMarkdown.length === 0
+            ? t("bots.learningDiffCurrentEmpty")
+            : proposal.proposedMarkdown}
+        </Text>
+      );
+    }
+  } else if (expanded || !isLongMarkdown) {
+    bodyContent = (
+      <Text
+        testID={expanded ? `evolution-diff-body-${proposal.proposalId}` : undefined}
+        selectable
+        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+      >
+        {proposal.proposedMarkdown}
+      </Text>
+    );
+  } else {
+    bodyContent = (
+      <Text numberOfLines={6} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+        {proposal.proposedMarkdown}
+      </Text>
+    );
+  }
+
+  return (
+    <View
+      testID={`evolution-item-${proposal.proposalId}`}
+      style={[
+        styles.itemCard,
+        { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+      ]}
+    >
+      <View style={styles.headerRow}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 12,
+            fontWeight: "600",
+            flex: 1,
+          }}
+        >
+          {proposal.title}
+        </Text>
+        <View style={styles.badgesRow}>
+          {showRiskBadge ? (
+            <View
+              testID={`evolution-risk-${proposal.proposalId}`}
+              style={[styles.riskBadge, { borderColor: riskColor }]}
+            >
+              <Text style={{ color: riskColor, fontSize: 10, fontWeight: "600" }}>{riskLabel}</Text>
+            </View>
+          ) : null}
+          <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+            {targetLabel}
+          </Text>
+        </View>
+      </View>
+
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+        {proposal.rationale}
+      </Text>
+
+      {bodyContent}
+
+      {showExpandButton ? (
+        <Pressable
+          testID={`evolution-diff-toggle-${proposal.proposalId}`}
+          accessibilityRole="button"
+          onPress={handleToggleExpand}
+          style={styles.expandBtn}
+        >
+          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+            {expanded ? t("bots.evolutionCollapseAction") : t(expandLabelKey)}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {canEdit ? (
+        <View style={styles.actionsWrap}>
+          <View style={styles.actionsRow}>
+            <Pressable
+              testID={`evolution-reject-${proposal.proposalId}`}
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => {
+                if (busy) return;
+                onResolve(proposal, "reject");
+              }}
+              style={[styles.rejectBtn, { borderColor: theme.colors.border }]}
+            >
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                {t("bots.evolutionRejectAction")}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID={`evolution-accept-${proposal.proposalId}`}
+              accessibilityRole="button"
+              disabled={acceptDisabled}
+              accessibilityState={{ disabled: acceptDisabled }}
+              onPress={() => {
+                if (acceptDisabled) return;
+                onResolve(proposal, "accept");
+              }}
+              style={[
+                styles.acceptBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  borderColor: theme.colors.accent,
+                  opacity: acceptDisabled ? 0.45 : 1,
+                },
+              ]}
+            >
+              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                {t("bots.evolutionAcceptAction")}
+              </Text>
+            </Pressable>
+          </View>
+          {requireDiffBeforeAccept && !hasExpandedDiff ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.learningExpandDiffRequiredHint")}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 export interface BotEvolutionProposalsCardProps {
   theme: PluginTheme;
   proposals: readonly BotEvolutionProposal[];
   canEdit: boolean;
   busy: boolean;
+  getCurrentMarkdown?: (proposal: BotEvolutionProposal) => string | undefined;
   onResolve: (proposal: BotEvolutionProposal, decision: "accept" | "reject") => void;
 }
 
@@ -26,10 +329,10 @@ export function BotEvolutionProposalsCard({
   proposals,
   canEdit,
   busy,
+  getCurrentMarkdown,
   onResolve,
 }: BotEvolutionProposalsCardProps) {
   const { t } = useTeamCollabTranslation();
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   if (proposals.length === 0) {
     return null;
   }
@@ -44,122 +347,17 @@ export function BotEvolutionProposalsCard({
       <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
         {t("bots.evolutionSectionTitle", { count: proposals.length })}
       </Text>
-      {proposals.map((proposal) => {
-        let targetLabel = t("bots.evolutionTargetSoul");
-        switch (proposal.target) {
-          case "soul":
-            targetLabel = t("bots.evolutionTargetSoul");
-            break;
-          case "agents":
-            targetLabel = t("bots.evolutionTargetAgents");
-            break;
-          case "user_override":
-            targetLabel = t("bots.evolutionTargetUserOverride");
-            break;
-          case "knowledge":
-            targetLabel = t("bots.evolutionTargetKnowledge", {
-              path: proposal.targetPath ?? "knowledge/note.md",
-            });
-            break;
-          case "private_skill": {
-            const suffix =
-              proposal.targetPath && proposal.targetPath !== "SKILL.md"
-                ? `${proposal.skillId ?? "skill"}/${proposal.targetPath}`
-                : (proposal.skillId ?? "skill");
-            targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
-            break;
-          }
-          default: {
-            const _exhaustive: never = proposal.target;
-            void _exhaustive;
-          }
-        }
-        const isLongMarkdown =
-          proposal.proposedMarkdown.length > 180 ||
-          proposal.proposedMarkdown.split("\n").length > 6;
-        const expanded = Boolean(expandedIds[proposal.proposalId]);
-        return (
-          <View
-            key={proposal.proposalId}
-            style={[
-              styles.itemCard,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-            ]}
-          >
-            <View style={styles.headerRow}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: 12,
-                  fontWeight: "600",
-                  flex: 1,
-                }}
-              >
-                {proposal.title}
-              </Text>
-              <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                {targetLabel}
-              </Text>
-            </View>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {proposal.rationale}
-            </Text>
-            {expanded || !isLongMarkdown ? (
-              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {proposal.proposedMarkdown}
-              </Text>
-            ) : (
-              <Text numberOfLines={6} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {proposal.proposedMarkdown}
-              </Text>
-            )}
-            {isLongMarkdown ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  setExpandedIds((prev) => ({
-                    ...prev,
-                    [proposal.proposalId]: !expanded,
-                  }))
-                }
-                style={styles.expandBtn}
-              >
-                <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
-                  {expanded ? t("bots.evolutionCollapseAction") : t("bots.evolutionExpandAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-            {canEdit ? (
-              <View style={styles.actionsRow}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
-                  onPress={() => onResolve(proposal, "reject")}
-                  style={[styles.rejectBtn, { borderColor: theme.colors.border }]}
-                >
-                  <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                    {t("bots.evolutionRejectAction")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
-                  onPress={() => onResolve(proposal, "accept")}
-                  style={[
-                    styles.acceptBtn,
-                    { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
-                  ]}
-                >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-                    {t("bots.evolutionAcceptAction")}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
-          </View>
-        );
-      })}
+      {proposals.map((proposal) => (
+        <EvolutionProposalItem
+          key={proposal.proposalId}
+          theme={theme}
+          proposal={proposal}
+          currentMarkdown={getCurrentMarkdown?.(proposal)}
+          canEdit={canEdit}
+          busy={busy}
+          onResolve={(_item, decision) => onResolve(proposal, decision)}
+        />
+      ))}
     </View>
   );
 }
@@ -243,6 +441,42 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  badgesRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  riskBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  diffBox: {
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 6,
+    gap: 2,
+  },
+  diffHint: {
+    fontSize: 10,
+    fontStyle: "italic",
+    marginBottom: 2,
+  },
+  diffEllipsis: {
+    fontSize: 10,
+    paddingVertical: 2,
+  },
+  diffLine: {
+    fontSize: 11,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 2,
+  },
+  actionsWrap: {
+    gap: 4,
   },
   actionsRow: {
     flexDirection: "row",

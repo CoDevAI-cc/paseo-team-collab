@@ -191,6 +191,10 @@ sequenceDiagram
 - **进化提案全量契约与防噪门禁（`server/bot-tools.ts`、`client/bot-evolution-proposals.tsx`）**：
   - `bot_propose_evolution` 要求 `proposedMarkdown` 为完整替换文本，支持 `user_override` 读写 `<bot>/USER.md` 并硬拒 `scripts/` 与共享 `profiles/`；执行阶段对行尾与空白归一化后拦截空改动（含 `target='agents'` 且文件尚未落盘时与中英文默认模板一致的情况），并对同 `target` / `skillId` / `targetPath` / `proposedMarkdown` 的待审提案返回 `{ ok: true, deduplicated: true }` 避免重复堆积。
   - `BotEvolutionProposalsCard` 对超过 180 字符或 6 行的提案正文提供「展开全文 / 收起」切换，方便人工完整审阅后再采纳或拒绝；`user_override` 提案归属工作台 `Setup` -> `Profile` 子 tab 审批。
+- **跨 Bot 学习提案聚合、批量采纳边界与创建开关（`shared/bots.ts`、`shared/bot-contracts.ts`、`server/bot-runtime.ts`、`client/bot-learning-tab.tsx`、`client/bot-evolution-hooks.ts`）**：
+  - `team_collab.bots.evolution_list_pending.request` 跨可见 Bot 聚合全部 pending 提案（支持可选 `target` 过滤），服务端现读磁盘 `currentMarkdown`（文件不存在则返回空串，`AGENTS.md` 缺失也不回退默认模板），按 `riskTier` 升序（`knowledge` = `low`、`private_skill` = `medium`、`user_override` / `agents` / `soul` = `high`）与 `createdAt` 降序排列。
+  - `team_collab.bots.evolution_batch_accept.request` 在执行任何文件或数据库写入前先完成权限与全量原子预检（归属、pending 状态、路径合法性），任一条 `target !== "knowledge"` 即整批拒绝并报错；`BotLearningTab`（注册为 `team-collab.bots.learning`，多 host 拉取复用 `client/bot-evolution-hooks.ts`）按 Bot 分组并在同组内按风险升序展示，仅 `knowledge` 子组提供「全部同意」且用 `useRef` 锁防止同 tick 双触发，中/高风险提案无批量入口且强制展开 `current` vs `proposed` diff 后才启用单条同意。单条 `evolution_resolve` 语义不变。
+  - `TeamCollabBotsCreateInputSchema` 新增可选 `enablePeriodicLearning`（update schema 不加），`createBot` 在生成 `botId` 后复用 `buildDefaultLearningSchedule`（默认不勾选）；`refreshLegacyLearningSchedules` 与 `resolveUpToDateSchedule` 仅在实际改写某 Bot 的旧版默认学习提示词时写 1 条 `bot.schedule.auto_refresh` 审计事件（`actorSource: "system"`，`actorId: "system"`，`summary` 含 `botId` 与 `from -> to` 版本）。
 
 ---
 

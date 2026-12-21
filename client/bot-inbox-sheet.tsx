@@ -19,7 +19,9 @@ import {
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
+import { fetchAcrossTeamCollabHosts } from "./bot-evolution-hooks.js";
 import {
+  openHostBotLearning,
   requestFocusBotTask,
   useTeamCollabHosts,
   type ActiveTeamCollabBot,
@@ -52,6 +54,7 @@ export interface BotInboxSheetProps {
   onMoveBot(item: BotRuntimeSummary, delta: -1 | 1): void;
   onOpenMenu(item: BotRuntimeSummary): void;
   onCreateBot(): void;
+  onOpenLearningTab?: () => void;
   focusInterventionKey?: string | null;
 }
 
@@ -119,6 +122,7 @@ export function BotInboxSheet({
   onMoveBot,
   onOpenMenu,
   onCreateBot,
+  onOpenLearningTab,
   focusInterventionKey,
 }: BotInboxSheetProps) {
   const { t } = useTeamCollabTranslation();
@@ -164,91 +168,91 @@ export function BotInboxSheet({
     }
     setLoadingInbox(true);
     try {
-      const results = await Promise.all(
-        currentHosts.map(async (host) => {
-          const hostId = host.hostId ?? "";
-          const driftTasksPromise: Promise<HostInboxDriftTaskItem[]> =
-            typeof host.listBotTasks === "function"
-              ? host
-                  .listBotTasks({
-                    actorMemberId: actorMemberId ?? undefined,
-                    onlyDriftAlert: true,
-                    limit: 50,
-                  })
-                  .then((res) =>
-                    (res.tasks ?? []).map((task) => ({
-                      hostId: res.hostId || hostId,
-                      task,
-                    })),
-                  )
-                  .catch(() => [])
-              : Promise.resolve([]);
-
-          if (typeof host.getBotInbox === "function") {
-            try {
-              const [res, driftTasks] = await Promise.all([
-                host.getBotInbox({
+      const rawResults = await fetchAcrossTeamCollabHosts(currentHosts, async (host, hostId) => {
+        const driftTasksPromise: Promise<HostInboxDriftTaskItem[]> =
+          typeof host.listBotTasks === "function"
+            ? host
+                .listBotTasks({
                   actorMemberId: actorMemberId ?? undefined,
-                  sinceHours: 24,
-                }),
-                driftTasksPromise,
-              ]);
-              const resolvedHostId = res.hostId || hostId;
-              return {
-                needsInput: (res.needsInput ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                pendingEvolution: (res.pendingEvolution ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                activities: (res.activities ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                driftTasks: driftTasks.map((entry) => ({
-                  hostId: entry.hostId || resolvedHostId,
-                  task: entry.task,
-                })),
-              };
-            } catch {
-              // Fall back to summary-derived interventions below
-            }
-          }
+                  onlyDriftAlert: true,
+                  limit: 50,
+                })
+                .then((res) =>
+                  (res.tasks ?? []).map((task) => ({
+                    hostId: res.hostId || hostId,
+                    task,
+                  })),
+                )
+                .catch(() => [])
+            : Promise.resolve([]);
 
-          const driftTasks = await driftTasksPromise;
-          const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
-          for (const summary of summariesRef.current) {
-            if (summary.hostId !== hostId) continue;
-            for (const thr of summary.threads) {
-              if (
-                !thr.archivedAt &&
-                (thr.liveStatus === "waiting_permission" ||
-                  thr.liveStatus === "needs_input" ||
-                  thr.liveStatus === "error")
-              ) {
-                fallbackNeedsInput.push({
-                  hostId,
-                  botId: summary.bot.id,
-                  botName: summary.bot.name,
-                  threadId: thr.threadId,
-                  threadTitle: thr.title,
-                  status: thr.liveStatus,
-                  pendingPermissions: thr.pendingPermissions ?? 0,
-                  lastActivityAt: thr.lastActivityAt,
-                });
-              }
+        if (typeof host.getBotInbox === "function") {
+          try {
+            const [res, driftTasks] = await Promise.all([
+              host.getBotInbox({
+                actorMemberId: actorMemberId ?? undefined,
+                sinceHours: 24,
+              }),
+              driftTasksPromise,
+            ]);
+            const resolvedHostId = res.hostId || hostId;
+            return {
+              needsInput: (res.needsInput ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              pendingEvolution: (res.pendingEvolution ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              activities: (res.activities ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              driftTasks: driftTasks.map((entry) => ({
+                hostId: entry.hostId || resolvedHostId,
+                task: entry.task,
+              })),
+            };
+          } catch {
+            // Fall back to summary-derived interventions below
+          }
+        }
+
+        const driftTasks = await driftTasksPromise;
+        const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
+        for (const summary of summariesRef.current) {
+          if (summary.hostId !== hostId) continue;
+          for (const thr of summary.threads) {
+            if (
+              !thr.archivedAt &&
+              (thr.liveStatus === "waiting_permission" ||
+                thr.liveStatus === "needs_input" ||
+                thr.liveStatus === "error")
+            ) {
+              fallbackNeedsInput.push({
+                hostId,
+                botId: summary.bot.id,
+                botName: summary.bot.name,
+                threadId: thr.threadId,
+                threadTitle: thr.title,
+                status: thr.liveStatus,
+                pendingPermissions: thr.pendingPermissions ?? 0,
+                lastActivityAt: thr.lastActivityAt,
+              });
             }
           }
-          return {
-            needsInput: fallbackNeedsInput,
-            pendingEvolution: [] as HostInboxEvolutionItem[],
-            activities: [] as HostInboxActivityItem[],
-            driftTasks,
-          };
-        }),
-      );
+        }
+        return {
+          needsInput: fallbackNeedsInput,
+          pendingEvolution: [] as HostInboxEvolutionItem[],
+          activities: [] as HostInboxActivityItem[],
+          driftTasks,
+        };
+      });
+      const results = rawResults
+        .map((entry) => entry.value)
+        .filter((val): val is NonNullable<typeof val> => Boolean(val));
 
       if (!mountedRef.current || seq !== fetchSeqRef.current) {
         return;
@@ -445,7 +449,28 @@ export function BotInboxSheet({
               <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
                 {t("bots.inboxNeedsAttentionTitle", { count: attentionCount })}
               </Text>
-              {loadingInbox ? <Loading /> : null}
+              <View style={styles.sectionHeaderRight}>
+                {evolutionItems.length === 0 && !loadingInbox ? (
+                  <Pressable
+                    testID="bot-inbox-evolution-view-all"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      onOpenChange(false);
+                      if (onOpenLearningTab) {
+                        onOpenLearningTab();
+                      } else {
+                        openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                      }
+                    }}
+                    style={styles.viewAllBtn}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+                      {t("bots.inboxEvolutionViewAllAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {loadingInbox ? <Loading /> : null}
+              </View>
             </View>
 
             {attentionCount === 0 ? (
@@ -510,6 +535,31 @@ export function BotInboxSheet({
                     </Pressable>
                   );
                 })}
+
+                {evolutionItems.length > 0 ? (
+                  <View style={styles.sectionHeader}>
+                    <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
+                      {t("bots.inboxEvolutionSectionTitle", { count: evolutionItems.length })}
+                    </Text>
+                    <Pressable
+                      testID="bot-inbox-evolution-view-all"
+                      accessibilityRole="button"
+                      onPress={() => {
+                        onOpenChange(false);
+                        if (onOpenLearningTab) {
+                          onOpenLearningTab();
+                        } else {
+                          openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                        }
+                      }}
+                      style={styles.viewAllBtn}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+                        {t("bots.inboxEvolutionViewAllAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
 
                 {evolutionItems.map((item) => {
                   const targetTab: BotWorkbenchInspectorTab = resolveEvolutionInspectorTab(
@@ -1025,6 +1075,16 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
+  },
+  sectionHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  viewAllBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
   },
   sectionTitle: {
     fontSize: 11,

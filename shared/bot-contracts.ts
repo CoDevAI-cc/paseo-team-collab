@@ -22,7 +22,9 @@ import {
   BotDefinitionSchema,
   BotDelegationRecordSchema,
   BotEventSubscriptionSchema,
+  BotEvolutionPendingItemSchema,
   BotEvolutionProposalSchema,
+  BotEvolutionTargetSchema,
   BotGuardrailStatusSchema,
   BotGuardrailsSchema,
   BotIdSchema,
@@ -104,48 +106,51 @@ export const teamCollabBotsGetRpc = defineRpc({
 export type TeamCollabBotsGetInput = z.infer<typeof teamCollabBotsGetRpc.input>;
 export type TeamCollabBotsGetOutput = z.infer<typeof teamCollabBotsGetRpc.output>;
 
+export const TeamCollabBotsCreateInputSchema = z.object({
+  id: BotIdSchema.optional(),
+  name: z.string().trim().min(1).max(80),
+  shortName: z.string().trim().min(1).max(24).optional(),
+  description: z.string().trim().max(400).optional(),
+  templateId: BotTemplateIdSchema.default("conductor"),
+  avatar: BotAvatarSchema.optional(),
+  avatarDataUri: z
+    .string()
+    .max(512 * 1024)
+    .nullable()
+    .optional(),
+  scope: BotScopeSchema.default("personal"),
+  actorMemberId: z.string().trim().min(1).max(64),
+  teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
+  maintainerMemberIds: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+  provider: z.string().trim().min(1).max(120).optional(),
+  model: z.string().trim().min(1).max(160).optional(),
+  thinkingOptionId: z.string().trim().min(1).max(64).optional(),
+  soulMarkdown: z.string().max(65536).optional(),
+  agentsMarkdown: z.string().max(65536).optional(),
+  userMarkdown: z.string().max(32768).optional(),
+  coreMemoryMarkdown: z.string().max(65536).optional(),
+  memoryPolicy: BotMemoryPolicySchema.optional(),
+  knowledgePolicy: BotKnowledgePolicySchema.optional(),
+  mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
+  enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+  enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
+  webhooks: z.array(BotWebhookChannelSchema).max(20).optional(),
+  schedules: z.array(BotScheduleSchema).max(20).optional(),
+  enablePeriodicLearning: z.boolean().optional(),
+  eventSubscriptions: z.array(BotEventSubscriptionSchema).max(20).optional(),
+  guardrails: BotGuardrailsSchema.optional(),
+  autoAttachToAgents: BotAutoAttachModeSchema.optional(),
+  defaultAttachmentRole: BotAttachmentRoleSchema.optional(),
+  planGateEnabled: z.boolean().optional(),
+  hidden: z.boolean().optional(),
+  isPrimaryPersonalBot: z.boolean().optional(),
+  allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
+  inlineSecretValues: SecretValuesMapInput,
+});
+
 export const teamCollabBotsCreateRpc = defineRpc({
   name: "team_collab.bots.create.request",
-  input: z.object({
-    id: BotIdSchema.optional(),
-    name: z.string().trim().min(1).max(80),
-    shortName: z.string().trim().min(1).max(24).optional(),
-    description: z.string().trim().max(400).optional(),
-    templateId: BotTemplateIdSchema.default("conductor"),
-    avatar: BotAvatarSchema.optional(),
-    avatarDataUri: z
-      .string()
-      .max(512 * 1024)
-      .nullable()
-      .optional(),
-    scope: BotScopeSchema.default("personal"),
-    actorMemberId: z.string().trim().min(1).max(64),
-    teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
-    maintainerMemberIds: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
-    provider: z.string().trim().min(1).max(120).optional(),
-    model: z.string().trim().min(1).max(160).optional(),
-    thinkingOptionId: z.string().trim().min(1).max(64).optional(),
-    soulMarkdown: z.string().max(65536).optional(),
-    agentsMarkdown: z.string().max(65536).optional(),
-    userMarkdown: z.string().max(32768).optional(),
-    coreMemoryMarkdown: z.string().max(65536).optional(),
-    memoryPolicy: BotMemoryPolicySchema.optional(),
-    knowledgePolicy: BotKnowledgePolicySchema.optional(),
-    mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
-    enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
-    enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
-    webhooks: z.array(BotWebhookChannelSchema).max(20).optional(),
-    schedules: z.array(BotScheduleSchema).max(20).optional(),
-    eventSubscriptions: z.array(BotEventSubscriptionSchema).max(20).optional(),
-    guardrails: BotGuardrailsSchema.optional(),
-    autoAttachToAgents: BotAutoAttachModeSchema.optional(),
-    defaultAttachmentRole: BotAttachmentRoleSchema.optional(),
-    planGateEnabled: z.boolean().optional(),
-    hidden: z.boolean().optional(),
-    isPrimaryPersonalBot: z.boolean().optional(),
-    allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
-    inlineSecretValues: SecretValuesMapInput,
-  }),
+  input: TeamCollabBotsCreateInputSchema,
   output: z.object({
     ok: z.boolean(),
     summary: BotRuntimeSummarySchema,
@@ -606,6 +611,48 @@ export type TeamCollabBotsEvolutionResolveInput = z.infer<
 >;
 export type TeamCollabBotsEvolutionResolveOutput = z.infer<
   typeof teamCollabBotsEvolutionResolveRpc.output
+>;
+
+export const teamCollabBotsEvolutionListPendingRpc = defineRpc({
+  name: "team_collab.bots.evolution_list_pending.request",
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      target: BotEvolutionTargetSchema.optional(),
+    })
+    .optional()
+    .default({}),
+  output: z.object({
+    hostId: z.string(),
+    items: z.array(BotEvolutionPendingItemSchema),
+  }),
+});
+export type TeamCollabBotsEvolutionListPendingInput = z.infer<
+  typeof teamCollabBotsEvolutionListPendingRpc.input
+>;
+export type TeamCollabBotsEvolutionListPendingOutput = z.infer<
+  typeof teamCollabBotsEvolutionListPendingRpc.output
+>;
+
+export const teamCollabBotsEvolutionBatchAcceptRpc = defineRpc({
+  name: "team_collab.bots.evolution_batch_accept.request",
+  input: z.object({
+    botId: BotIdSchema,
+    proposalIds: z.array(z.string().trim().min(1).max(64)).min(1).max(100),
+    actorMemberId: z.string().trim().min(1).max(64),
+    decisionNote: z.string().trim().max(500).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    accepted: z.array(BotEvolutionProposalSchema),
+    proposals: z.array(BotEvolutionProposalSchema),
+  }),
+});
+export type TeamCollabBotsEvolutionBatchAcceptInput = z.infer<
+  typeof teamCollabBotsEvolutionBatchAcceptRpc.input
+>;
+export type TeamCollabBotsEvolutionBatchAcceptOutput = z.infer<
+  typeof teamCollabBotsEvolutionBatchAcceptRpc.output
 >;
 
 export const teamCollabTextOptimizeRpc = defineRpc({

@@ -58,7 +58,7 @@ import {
   publishSharedBotSummaries,
   resetTeamCollabHostRegistry,
 } from "../client/host-registry.js";
-import { TEAM_BOT_WORKBENCH_SCREEN_ID } from "../client/messages.js";
+import { TEAM_BOT_LEARNING_SCREEN_ID, TEAM_BOT_WORKBENCH_SCREEN_ID } from "../client/messages.js";
 import { TASKS_HEADER_BUTTON_ID } from "../client/tasks-header-badge.js";
 import { resetSidebarPreferencesForTests, updateSidebarPreferences } from "../client/web.js";
 import {
@@ -503,6 +503,81 @@ describe("index.client.tsx entry wiring", () => {
       expect(cmdOpenSpy).toHaveBeenCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
         params: { hostId: "srv_test", botId: "hidden-bg" },
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("registers team-collab.bots.learning screen and command center entry", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const capturedScreens = new Map<string, { id: string; title: unknown }>();
+    const capturedCommands = new Map<
+      string,
+      {
+        id: string;
+        keywords?: string[];
+        onSelect: (ctx: { openScreen: ReturnType<typeof vi.fn> }) => void;
+      }
+    >();
+
+    const mockClient = {
+      rpc: vi.fn(async (contract: { name?: string }) => {
+        if (contract.name === teamCollabSidebarSnapshotRpc.name) {
+          return {
+            hostId: "srv_test",
+            members: [],
+            policies: {
+              enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
+              blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
+              allowSharedLocalCheckoutCommit:
+                DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
+              retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+            },
+            memberToday: [],
+            workspaceUsage: [],
+            workspaceGuards: [],
+            labelColors: [],
+            savedViews: [],
+          };
+        }
+        if (contract.name?.startsWith("settings.")) {
+          return { status: "missing" };
+        }
+        return {};
+      }),
+      openScreen: vi.fn(),
+      openSettings: vi.fn(),
+      openPanel: vi.fn(),
+      addScreen: vi.fn((screen: { id: string; title: unknown }) => {
+        capturedScreens.set(screen.id, screen);
+        return () => {};
+      }),
+      addCommandCenterItem: vi.fn((cmd: { id: string; keywords?: string[]; onSelect: never }) => {
+        capturedCommands.set(cmd.id, cmd);
+        return () => {};
+      }),
+    } as unknown as PluginClientContext;
+
+    const cleanup = contributeClient(mockClient);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      expect(TEAM_BOT_LEARNING_SCREEN_ID).toBe("team-collab.bots.learning");
+      expect(capturedScreens.has(TEAM_BOT_LEARNING_SCREEN_ID)).toBe(true);
+      const learningCmd = capturedCommands.get("team-collab-open-bot-learning");
+      expect(learningCmd).toBeDefined();
+      expect(learningCmd?.keywords).toEqual(
+        expect.arrayContaining(["learning", "evolution", "学习", "提案"]),
+      );
+      const openScreenSpy = vi.fn();
+      learningCmd!.onSelect({ openScreen: openScreenSpy });
+      expect(openScreenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_LEARNING_SCREEN_ID,
       });
     } finally {
       cleanup();

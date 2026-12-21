@@ -70,6 +70,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
@@ -2432,6 +2434,17 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
     return botRuntime.batchArchiveThreads(input, paseo);
+  });
+  server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    return botRuntime.listPendingEvolutionProposals(input);
+  });
+  server.handle(teamCollabBotsEvolutionBatchAcceptRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.batchAcceptEvolutionProposals(input);
   });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;

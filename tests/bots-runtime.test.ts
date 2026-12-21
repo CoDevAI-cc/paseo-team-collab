@@ -14,6 +14,7 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -48,11 +49,15 @@ import {
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveDefaultBotThreadId,
+  resolveEvolutionProposalRelPath,
+  resolveEvolutionRiskTier,
   resolveMcpSecretHeader,
   sanitizeMcpEndpointHint,
   sortBotsByUrgency,
   sortBotsForDock,
   splitBotProviderSpec,
+  TeamCollabBotsCreateInputSchema,
+  teamCollabBotsUpdateRpc,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
@@ -4016,6 +4021,48 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
       ],
     });
+    const parsed = TeamCollabBotsCreateInputSchema.safeParse({
+      name: "Opt-In Learner",
+      templateId: "custom",
+      scope: "personal",
+      actorMemberId: "jerry",
+      enablePeriodicLearning: true,
+    });
+    expect(parsed.success).toBe(true);
+    expect("enablePeriodicLearning" in teamCollabBotsUpdateRpc.input.shape).toBe(false);
+
+    const optInCreated = await runtime.createBot(
+      {
+        name: "Opt-In Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: true,
+      },
+      mockPaseo,
+    );
+    expect(optInCreated.summary.bot.schedules).toHaveLength(1);
+    const createdLearning = optInCreated.summary.bot.schedules[0]!;
+    expect(createdLearning.id).toBe(BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+    expect(createdLearning.kind).toBe("cron");
+    expect(createdLearning.cronExpr).toBe("0 23 * * 1-5");
+    expect(createdLearning.threadMode).toBe("dedicated");
+    expect(createdLearning.enabled).toBe(true);
+    expect(createdLearning.prompt).toContain("cycle (v4)");
+    expect(createdLearning.prompt).toContain(optInCreated.summary.bot.id);
+
+    const optOutCreated = await runtime.createBot(
+      {
+        name: "Opt-Out Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: false,
+      },
+      mockPaseo,
+    );
+    expect(optOutCreated.summary.bot.schedules).toEqual([]);
+
     const emptySchedBot = (
       await runtime.createBot(
         {
@@ -5453,5 +5500,397 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     );
     expect(inbox.pendingEvolution.some((p) => p.botId === "harness-bg")).toBe(true);
     expect(inbox.needsInput.some((n) => n.botId === "harness-bg")).toBe(true);
+  });
+
+  it("lists pending evolution proposals cross-bot with live currentMarkdown, riskTier sorting, and atomic knowledge-only batch accept", async () => {
+    const mockPaseo = {
+      agents: {
+        create: async () => ({ id: "ag_evo_unused" }),
+        list: async () => ({ entries: [] }),
+        ref: () => ({ send: async () => {}, refresh: async () => ({ agent: null }) }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "team-evo",
+          name: "Team Evo",
+          templateId: "conductor",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const privBot = (
+      await runtime.createBot(
+        {
+          id: "bob-priv-evo",
+          name: "Bob Private Evo",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "bob",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    botStore.writeSoul(teamBot.id, "# Live Soul v1");
+    botStore.writeKnowledgeDoc(
+      "bot",
+      "knowledge/existing.md",
+      "---\ntitle: Existing\nwhen_to_use: Always\n---\nold body\n",
+      teamBot.id,
+    );
+    // Ensure AGENTS.md and USER.md are absent to verify live read returns "" (not default template)
+    const agentsPath = path.join(botStore.resolveBotDir(teamBot.id), "AGENTS.md");
+    if (fs.existsSync(agentsPath)) fs.unlinkSync(agentsPath);
+
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_soul_hi",
+      botId: teamBot.id,
+      target: "soul",
+      skillId: null,
+      title: "Soul Update",
+      rationale: "Update role",
+      proposedMarkdown: "# Live Soul v2",
+      createdAt: "2026-12-21T03:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_agents_hi",
+      botId: teamBot.id,
+      target: "agents",
+      skillId: null,
+      title: "Agents Update",
+      rationale: "Add gate",
+      proposedMarkdown: "# Custom Agents",
+      createdAt: "2026-12-21T04:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_user_hi",
+      botId: teamBot.id,
+      target: "user_override",
+      skillId: null,
+      title: "User Override Update",
+      rationale: "Local override",
+      proposedMarkdown: "# Local User Override",
+      createdAt: "2026-12-21T02:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_skill_med",
+      botId: teamBot.id,
+      target: "private_skill",
+      skillId: "triage-sop",
+      targetPath: "SKILL.md",
+      title: "Skill SOP Update",
+      rationale: "Repeatable steps",
+      proposedMarkdown: "---\nname: Triage\ndescription: SOP\n---\nbody",
+      createdAt: "2026-12-21T01:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_know_old",
+      botId: teamBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/existing.md",
+      title: "Knowledge Existing",
+      rationale: "Updated fact",
+      proposedMarkdown: "---\ntitle: Existing\nwhen_to_use: Always\n---\nnew body\n",
+      createdAt: "2026-12-20T10:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_know_new",
+      botId: teamBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/new-fact.md",
+      title: "Knowledge New",
+      rationale: "New stable fact",
+      proposedMarkdown: "---\ntitle: New Fact\nwhen_to_use: Lookup\n---\nfact body\n",
+      createdAt: "2026-12-21T05:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_bob_hidden",
+      botId: privBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/secret.md",
+      title: "Bob Secret Knowledge",
+      rationale: "Private",
+      proposedMarkdown: "secret",
+      createdAt: "2026-12-21T06:00:00.000Z",
+    });
+
+    // Alice (team viewer, cannot edit jerry's team bot) sees team-evo only with canEdit=false
+    const aliceList = runtime.listPendingEvolutionProposals({ actorMemberId: "alice" });
+    expect(aliceList.hostId).toBe("m4");
+    expect(aliceList.items.map((i) => i.proposalId)).toEqual([
+      "evo_know_new",
+      "evo_know_old",
+      "evo_skill_med",
+      "evo_agents_hi",
+      "evo_soul_hi",
+      "evo_user_hi",
+    ]);
+    expect(aliceList.items.every((i) => !i.canEdit)).toBe(true);
+    expect(aliceList.items.some((i) => i.proposalId === "evo_bob_hidden")).toBe(false);
+
+    // Risk tier mapping & relPath & live currentMarkdown checks
+    const byId = new Map(aliceList.items.map((i) => [i.proposalId, i]));
+    expect(resolveEvolutionRiskTier("knowledge")).toBe("low");
+    expect(resolveEvolutionRiskTier("private_skill")).toBe("medium");
+    expect(resolveEvolutionRiskTier("user_override")).toBe("high");
+    expect(resolveEvolutionRiskTier("agents")).toBe("high");
+    expect(resolveEvolutionRiskTier("soul")).toBe("high");
+    expect(byId.get("evo_know_old")!.currentMarkdown).toContain("old body");
+    expect(byId.get("evo_know_new")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_soul_hi")!.currentMarkdown).toBe("# Live Soul v1");
+    expect(byId.get("evo_agents_hi")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_user_hi")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_skill_med")!.currentMarkdown).toBe("");
+    expect(resolveEvolutionProposalRelPath(byId.get("evo_skill_med")!)).toBe(
+      "skills/triage-sop/SKILL.md",
+    );
+
+    // Target filtering
+    const onlyKnowledge = runtime.listPendingEvolutionProposals({
+      actorMemberId: "jerry",
+      target: "knowledge",
+    });
+    expect(onlyKnowledge.items.map((i) => i.proposalId)).toEqual(["evo_know_new", "evo_know_old"]);
+    expect(onlyKnowledge.items.every((i) => i.canEdit)).toBe(true);
+
+    // Unauthorized actor rejected before any write
+    expect(() =>
+      runtime.batchAcceptEvolutionProposals({
+        botId: teamBot.id,
+        proposalIds: ["evo_know_old", "evo_know_new"],
+        actorMemberId: "alice",
+      }),
+    ).toThrow();
+    expect(memoryStore.getEvolutionProposal("evo_know_old")?.status).toBe("pending");
+
+    // Mixed batch with non-knowledge rejects entire batch atomically (no partial writes)
+    expect(() =>
+      runtime.batchAcceptEvolutionProposals({
+        botId: teamBot.id,
+        proposalIds: ["evo_know_old", "evo_soul_hi"],
+        actorMemberId: "jerry",
+      }),
+    ).toThrow(/only supports 'knowledge'/i);
+    expect(memoryStore.getEvolutionProposal("evo_know_old")?.status).toBe("pending");
+    expect(memoryStore.getEvolutionProposal("evo_soul_hi")?.status).toBe("pending");
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/existing.md", teamBot.id)?.content,
+    ).toContain("old body");
+    expect(botStore.readSoul(teamBot.id)).toBe("# Live Soul v1");
+
+    // Pure knowledge batch succeeds atomically and writes both files
+    const batchRes = runtime.batchAcceptEvolutionProposals({
+      botId: teamBot.id,
+      proposalIds: ["evo_know_old", "evo_know_new"],
+      actorMemberId: "jerry",
+    });
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.accepted.map((p) => p.proposalId).sort()).toEqual([
+      "evo_know_new",
+      "evo_know_old",
+    ]);
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/existing.md", teamBot.id)?.content,
+    ).toContain("new body");
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/new-fact.md", teamBot.id)?.content,
+    ).toContain("fact body");
+
+    // Single resolve semantics unchanged for non-knowledge proposals
+    const singleSoul = runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: "evo_soul_hi",
+      actorMemberId: "jerry",
+      decision: "accept",
+    });
+    expect(singleSoul.ok).toBe(true);
+    expect(singleSoul.proposal.status).toBe("accepted");
+    expect(botStore.readSoul(teamBot.id)).toBe("# Live Soul v2");
+  });
+
+  it("writes bot.schedule.auto_refresh system audit events only when refreshLegacyLearningSchedules rewrites a bot", async () => {
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      const auditedRuntime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      const mockPaseo = {
+        agents: {
+          create: async () => ({ id: "ag_aud_unused" }),
+          list: async () => ({ entries: [] }),
+          ref: () => ({ send: async () => {}, refresh: async () => ({ agent: null }) }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const v3Prompt = [
+        "Run a focused periodic learning cycle (v3) for bot 'Legacy V3' (legacy-v3).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "5. route it to the single right layer via bot_propose_evolution target='agents' (AGENTS.md)",
+      ].join("\n");
+      const v1Prompt = [
+        "Run a focused periodic learning cycle for bot 'Legacy V1' (legacy-v1).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "Save digest to memory/digest-<YYYY-MM-DD>.md",
+      ].join("\n");
+
+      const v3Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v3",
+            name: "Legacy V3",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v3Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: v3Prompt,
+          },
+        ],
+      });
+
+      const v1Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v1",
+            name: "Legacy V1",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v1Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: false,
+            prompt: v1Prompt,
+          },
+        ],
+      });
+
+      const v4Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "current-v4",
+            name: "Current V4",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+            enablePeriodicLearning: true,
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      expect(v4Bot.schedules).toHaveLength(1);
+
+      const customBot = (
+        await auditedRuntime.createBot(
+          {
+            id: "custom-prompt",
+            name: "Custom Prompt",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...customBot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Custom",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 20 * * *",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: "My completely custom learning prompt.",
+          },
+        ],
+      });
+
+      await auditedRuntime.createBot(
+        {
+          id: "no-sched",
+          name: "No Sched",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      );
+
+      const firstCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(firstCount).toBe(2);
+
+      const eventsAfterFirst = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterFirst).toHaveLength(2);
+      for (const ev of eventsAfterFirst) {
+        expect(ev.action).toBe("bot.schedule.auto_refresh");
+        expect(ev.actorSource).toBe("system");
+        expect(ev.actorId).toBe("system");
+      }
+      const v3Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v3"));
+      const v1Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v1"));
+      expect(v3Ev?.summary).toContain("v3 -> v4");
+      expect(v1Ev?.summary).toContain("v1 -> v4");
+
+      // Re-running with nothing to rewrite must not emit extra audit events
+      const secondCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(secondCount).toBe(0);
+      const eventsAfterSecond = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterSecond).toHaveLength(2);
+    } finally {
+      ledger.close();
+    }
   });
 });
