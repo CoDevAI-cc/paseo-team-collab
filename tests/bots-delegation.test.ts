@@ -7016,16 +7016,14 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         agents: {
           ...harness.paseo.agents,
           list: async (input?: unknown) => {
-            const base = (await harness.paseo.agents.list(input as never)) as {
-              entries: Array<{ id: string }>;
+            const base = (await harness.paseo.agents.list(input as never)) as unknown as {
+              entries: Array<{ agent?: { id?: string }; id?: string }>;
               pageInfo: unknown;
             };
             return {
               ...base,
               entries: base.entries.filter(
-                (e) =>
-                  ((e as unknown as { agent?: { id?: string } }).agent?.id ?? e.id) !==
-                  srcUncertainHuman.agentId,
+                (e) => (e.agent?.id ?? e.id) !== srcUncertainHuman.agentId,
               ),
             };
           },

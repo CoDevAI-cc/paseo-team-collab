@@ -2904,7 +2904,12 @@ export class BotDelegationCoordinator {
         }
       }
 
-      return { swept: runningDelegations.length, settled, recoveredDispatches };
+      return {
+        swept: runningDelegations.length,
+        settled,
+        recoveredDispatches,
+        recoveredOrphanDispatches: orphanRes.recovered,
+      };
     } finally {
       this.delegationSweepInFlight = false;
     }
