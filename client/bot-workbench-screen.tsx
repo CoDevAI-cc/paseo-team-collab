@@ -1233,7 +1233,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const urgentTaskAlertCount = driftAlertTaskCount + waitingPermissionTaskCount;
   const evolutionProposals = brain.evolutionProposals ?? [];
   const pendingSetupCount = evolutionProposals.filter(
-    (p) => p.status === "pending" && (p.target === "soul" || p.target === "agents"),
+    (p) =>
+      p.status === "pending" &&
+      (p.target === "soul" || p.target === "agents" || p.target === "user_override"),
   ).length;
   const pendingKnowledgeCount = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "knowledge",

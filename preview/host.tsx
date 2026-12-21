@@ -64,6 +64,7 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
+  SHOWCASE_ONE_LINE_BOT_CREATE,
   SHOWCASE_PROJECTS,
   SHOWCASE_ROSTER_MEMBERS,
   SHOWCASE_WORKSPACES,
@@ -1906,6 +1907,33 @@ export function initShowcaseHostRegistry(): void {
       getBotTopology: async (input) =>
         buildShowcaseBotTopology(hostId, { includeHistory30d: input?.includeHistory30d }),
       getBotTaskFlow: async (input) => buildShowcaseBotTaskFlow(hostId, input.rootTaskId),
+      optimizeText: async (input) => {
+        if (input.fieldKind === "bot_soul") {
+          return {
+            ok: true,
+            optimizedText: SHOWCASE_ONE_LINE_BOT_CREATE.soulMarkdown,
+            summary: "Drafted SOUL.md from one-line brief",
+            providerUsed: "anthropic",
+            error: null,
+          };
+        }
+        if (input.fieldKind === "bot_agents") {
+          return {
+            ok: true,
+            optimizedText: SHOWCASE_ONE_LINE_BOT_CREATE.agentsMarkdown,
+            summary: "Drafted AGENTS.md from one-line brief",
+            providerUsed: "anthropic",
+            error: null,
+          };
+        }
+        return {
+          ok: true,
+          optimizedText: input.currentText || "# Draft\n- Concise Acme Corp note.",
+          summary: "Polished via Acme preview optimizer",
+          providerUsed: "anthropic",
+          error: null,
+        };
+      },
       openBotGraph: (params) => {
         const targetHost = params.hostId || hostId;
         previewBotGraphNavigationHandler?.({

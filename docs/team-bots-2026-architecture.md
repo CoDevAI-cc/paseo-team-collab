@@ -1,6 +1,6 @@
 # Team Bots 2026 认知资产架构与三项目融合方案
 
-> **结论先行**：`Team Bots` 从早期的“单 `SOUL.md` + 单层 `MEMORY.md`”升级为**五层正交认知资产**（人设、规程与画像、只读知识、分层记忆、渐进式技能包）；同时与 `codevai-hub`、`acktap` 坚持**各自零强依赖、可独立运行**，整合时走**枢纽收口模式**——宿主机不落盘长效 `Agent Key`，由 `paseo-team-collab` 在唤醒瞬间向 `codevai-hub` 申请内存态短期 Lease，高危提权或代领个人私有凭据时由 Hub 经 `acktap` 唤醒手机生物识别放行。
+> **结论先行**：`Team Bots` 从早期的“单 `SOUL.md` + 单层 `MEMORY.md`”升级为**七层正交认知资产**（共享画像、`USER.md` 局部画像补充、分层记忆、`SOUL.md`、`AGENTS.md`、私有技能包、只读知识库）；同时与 `codevai-hub`、`acktap` 坚持**各自零强依赖、可独立运行**，整合时走**枢纽收口模式**——宿主机不落盘长效 `Agent Key`，由 `paseo-team-collab` 在唤醒瞬间向 `codevai-hub` 申请内存态短期 Lease，高危提权或代领个人私有凭据时由 Hub 经 `acktap` 唤醒手机生物识别放行。
 
 早期基础版设计与 Phase 1–3 验收基准见 [team-bots-design.md](team-bots-design.md)；精确 Schema、RPC 与目录契约见 [OpenSpec 提案](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/proposal.md) 及 [技术设计](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/design.md)。
 
@@ -52,17 +52,20 @@ dataDir/
         └── avatar.*
 ```
 
-### 2.2 资产读写权限矩阵
+### 2.2 七层分界与资产读写权限矩阵
 
-| 资产层                                           | 人类维护       | Bot 直接写入   | Bot 进化提案                                  | 共享主会话注入                         |
-| :----------------------------------------------- | :------------- | :------------- | :-------------------------------------------- | :------------------------------------- |
-| **`SOUL.md` / `AGENTS.md`**                      | 支持           | 禁止           | `soul` / `agents` 提案，审批后落盘            | 按需注入                               |
-| **共享成员 / 团队画像**                          | 支持           | 禁止           | 禁止自动改，人工在设定区编辑                  | 个人继承本人；团队继承团队图谱         |
-| **本地 `knowledge/`**                            | 支持           | 禁止           | `knowledge` 建议提案，审批后写入              | 仅注入 `when_to_use` 索引              |
-| **`MEMORY.md` / `daily` / `topics`**             | 支持           | 支持           | 无需走提案                                    | 注入热守则 + 近 1–2 天摘要             |
-| **团队 Bot `memory/private/<member>`**           | 所属成员可读写 | 仅个人线程可写 | 禁止                                          | **绝对禁止**进共享主会话               |
-| **私有 `skills/<id>/SKILL.md` 与 `references/`** | 支持           | 禁止直接写     | `private_skill` 提案，审批后落盘并可推 Hub PR | 仅注入索引（可选 `always_load`）       |
-| **私有 `skills/<id>/scripts/`**                  | 支持           | **严格禁止**   | **严格禁止**                                  | 执行受 `writePolicy` 与 Paseo 审批拦截 |
+| 层                                           | 存储                                                                  | 作用域                           | 谁能改                                                    | 自动优化 | 存什么（正例）                                                                              | 反例（不放这里）                                     |
+| :------------------------------------------- | :-------------------------------------------------------------------- | :------------------------------- | :-------------------------------------------------------- | :------- | :------------------------------------------------------------------------------------------ | :--------------------------------------------------- |
+| **`shared profile` (member/team)**           | `profiles/members/<id>.md`、`profiles/teams/<slug>.md`                | 跨 Bot（成员/团队所有 Bot 共享） | 仅本人/团队成员在 UI 手动                                 | 禁止提案 | owner 身份、时区、语言、决策与协作偏好、展示/交付基线                                       | Bot 人设、操作规程、会话事实                         |
+| **`USER.md` (`user_override`)**              | `<bot>/USER.md`                                                       | 单 Bot 私有                      | 本人手动 + `bot_propose_evolution target='user_override'` | 新增支持 | 仅「本 Bot 对共享 profile 的私有覆写/补充」（专用输出偏好、特定项目上下文）                 | 重复共享 profile 已有事实；Bot 自身规程              |
+| **`MEMORY.md` (+ `memory/daily`, `topics`)** | `<bot>/MEMORY.md`、`memory/*.md`（含隔离 `private/<id>`）             | 单 Bot（`private` 按成员隔离）   | 本人手动 + `bot_memory_write` 直写（免审批）              | 自动直写 | 活跃上下文、项目快照、偏好去重合并；`daily` 日志；`topics` 专题                             | 静态规则（升 soul/agents）；稳定参考（升 knowledge） |
+| **`SOUL.md` (`soul`)**                       | `<bot>/SOUL.md`                                                       | 单 Bot                           | 手动 + `target='soul'`                                    | 已支持   | 角色身份、沟通风格、价值观、判断立场、红线                                                  | 启动例程、工具清单、SOP、会话事实、owner 事实        |
+| **`AGENTS.md` (`agents`)**                   | `<bot>/AGENTS.md`                                                     | 单 Bot                           | 手动 + `target='agents'`                                  | 已支持   | 启动例程、协作/委派协议、工具用法约定、验证门禁、输出格式                                   | 人设、owner 事实、静态参考、单类任务 SOP             |
+| **`private_skill`**                          | `<bot>/skills/<id>/SKILL.md` + `references/*.md`（`scripts/` 仅人写） | 单 Bot                           | 手动 + `target='private_skill'`                           | 已支持   | 可复用多步 SOP / playbook（frontmatter `name`/`description`）                               | 一次性任务步骤；全局政策；静态事实                   |
+| **`knowledge`**                              | `<bot>/knowledge/<slug>.md`                                           | 单 Bot（按需加载）               | 手动 + `target='knowledge'`                               | 打通触发 | 稳定只读参考：架构事实、运行手册、表结构/命令/路径速查（frontmatter `title`/`when_to_use`） | 易变日志（`memory/`）；人设/规程                     |
+
+- **路由判定顺序**：① owner/team 事实 -> `shared profile`（人写，禁提案） ② 本 Bot 对 owner 的私有补充 -> `user_override` ③ 易变上下文/日志/偏好 -> `MEMORY.md` / `memory/` ④ 「我是谁 / 怎么说话 / 什么不能做」 -> `soul` ⑤ 「每回合怎么干 / 用什么工具 / 什么门禁」 -> `agents` ⑥ 「某类任务多步操作手册」 -> `private_skill` ⑦ 「查得到、少变的参考事实」 -> `knowledge`。
+- **隔离红线**：`memory/private/<memberId>/` 禁止注入共享主会话；`skills/<id>/scripts/` 与共享 `profiles/` 严禁 Bot 直接写入或发起提案。
 
 ### 2.3 工作台右侧 Tab 结构（默认 `Tasks` + 5 大正交 Tab）
 
@@ -180,12 +183,14 @@ sequenceDiagram
   - `BotTextOptimizer.optimize()` 为目标 Bot 加载全套五层基线上下文：`SOUL.md`、`AGENTS.md`（不存在时回退 `getDefaultAgentsMarkdown(bot.templateId, locale)`）、继承的共享成员/团队画像、局部 `USER.md`、`MEMORY.md`、本地可用 `knowledge/` 索引（至多 12 条，含 `when_to_use` / `title`）及私有/宿主机 `skills` 索引（各至多 10 条）。
   - `buildOptimizationPrompt()` 按 `fieldKind` 精确裁剪注入切片并显式声明正交防重复约束（例如优化 `bot_soul` 时注入 `AGENTS.md` 防止把作业规程写进 `SOUL.md`；优化 `bot_agents` 时注入 `SOUL.md`、`MEMORY.md`、合并画像、`knowledge/` 索引与 `skills` 索引；优化 `bot_profile` 且 `contextHints.profileTarget === "bot_user_override"` 时注入继承共享画像防止 `USER.md` 重复）。
   - 客户端同步在 `client/bot-inspector-panels.tsx` 传入 `profileTarget`（`shared_team` / `shared_member` / `bot_user_override`）与 `profileId`，并在 `client/bot-editor-modal.tsx` 新增可折叠的「作业规程 (`AGENTS.md`)」编辑与 `bot_agents` 优化区。
-- **定期复盘 v3 与旧模板自动刷新（`shared/bots.ts`、`server/bot-runtime.ts`、`server/bot-scheduler.ts`、`index.server.ts`）**：
-  - 将默认定期学习模板升级至 `BOT_LEARNING_PROMPT_VERSION = 3`，要求按五层基线先对照 `[Bot Soul]`、`[Bot Operating Manual]`、`[Skills Index]` 与 `bot_knowledge_list()`，再把可复用结构化改进通过 `bot_propose_evolution` 路由到单一正确目标层并提交完整 Markdown。
-  - 新增 `isLegacyDefaultLearningPrompt()` 与 `refreshLegacyLearningSchedule()`：仅匹配未修改的旧版默认学习模板（自定义 prompt 保持原样），在插件启动、注册表初始化（`botRuntime.refreshLegacyLearningSchedules()`）及调度器定时/手动触发（`resolveUpToDateSchedule()`）时自动刷新；并在工作台「记忆」面板（`client/bot-inspector-panels.tsx` + `client/bot-evolution-proposals.tsx`）提供旧模板提醒与一键「升级进化模板」按钮。
+- **定期复盘 v4 与旧模板自动刷新（`shared/bots.ts`、`server/bot-runtime.ts`、`server/bot-scheduler.ts`、`index.server.ts`）**：
+  - 将默认定期学习模板升级至 `BOT_LEARNING_PROMPT_VERSION = 4`，要求先按七步路由判定顺序与七层一行定义分流，并写入 3 条 `knowledge` 正向触发规则（同周期 >=2 次重复查证稳定事实、`bot_recent_work_digest` 中的稳定环境事实、`memory/daily|topics` 中被 >=2 次引用且 30 天未变的段落升级并在原处留指针），再通过 `bot_propose_evolution` 将完整替换 Markdown 路由至单一受保护层（`soul` / `agents` / `user_override` / `private_skill` / `knowledge`）。
+  - `isLegacyDefaultLearningPrompt()` 覆盖未修改的 v1/v2/v3 默认学习模板（自定义 prompt 保持原样），在插件启动、注册表初始化（`botRuntime.refreshLegacyLearningSchedules()`）及调度器定时/手动触发（`resolveUpToDateSchedule()`）时自动刷新且保留 `enabled` / `cronExpr` / `quietHours` / `threadMode` / `name`；工作台「记忆」面板同步提供旧模板提醒与一键「升级进化模板」按钮。
+- **一句话建 Bot MVP（`client/bot-editor-modal.tsx`）**：
+  - 创建模式在 `SOUL.md` 上方提供一句话描述输入与生成按钮，通过 `Promise.allSettled` 并发调用 `optimizeText`（`bot_soul` 与 `bot_agents`，`currentText: ""`），成功后写入对应草稿、自动展开 `AGENTS.md` 并显示「AI 草稿」徽标；失败项保留原值并弹错误 toast。该入口仅生成草稿，不自动创建，不修改 provider/model、MCP 或 `USER.md`。
 - **进化提案全量契约与防噪门禁（`server/bot-tools.ts`、`client/bot-evolution-proposals.tsx`）**：
-  - `bot_propose_evolution` 要求 `proposedMarkdown` 为完整替换文本，执行阶段对行尾与空白归一化后拦截空改动（含 `target='agents'` 且文件尚未落盘时与中英文默认模板一致的情况），并对同 `target` / `skillId` / `targetPath` / `proposedMarkdown` 的待审提案返回 `{ ok: true, deduplicated: true }` 避免重复堆积。
-  - `BotEvolutionProposalsCard` 对超过 180 字符或 6 行的提案正文提供「展开全文 / 收起」切换，方便人工完整审阅后再采纳或拒绝。
+  - `bot_propose_evolution` 要求 `proposedMarkdown` 为完整替换文本，支持 `user_override` 读写 `<bot>/USER.md` 并硬拒 `scripts/` 与共享 `profiles/`；执行阶段对行尾与空白归一化后拦截空改动（含 `target='agents'` 且文件尚未落盘时与中英文默认模板一致的情况），并对同 `target` / `skillId` / `targetPath` / `proposedMarkdown` 的待审提案返回 `{ ok: true, deduplicated: true }` 避免重复堆积。
+  - `BotEvolutionProposalsCard` 对超过 180 字符或 6 行的提案正文提供「展开全文 / 收起」切换，方便人工完整审阅后再采纳或拒绝；`user_override` 提案归属工作台 `Setup` -> `Profile` 子 tab 审批。
 
 ---
 

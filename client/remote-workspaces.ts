@@ -3764,7 +3764,8 @@ export function useAggregatedSidebarWorkspaces(
       return;
     }
     let cancelled = false;
-    for (const hostId of candidateHostIds) {
+    // Hermes disables ES6BlockScoping by default; use .forEach so deferred async callbacks get per-iteration closure slots.
+    candidateHostIds.forEach((hostId) => {
       void ensureHostNotificationFilterStatus(hostId).then((result) => {
         if (cancelled || result.status !== "unsupported") {
           return;
@@ -3778,7 +3779,7 @@ export function useAggregatedSidebarWorkspaces(
           return next;
         });
       });
-    }
+    });
     return () => {
       cancelled = true;
     };

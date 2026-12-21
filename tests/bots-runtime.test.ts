@@ -3472,7 +3472,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(blockedEvo.isError).toBe(true);
     }
 
-    // 7. All 4 BotEvolutionTarget (soul, agents, private_skill reference, knowledge) + reject anti-pref
+    // 7. All 5 BotEvolutionTarget (soul, agents, user_override, private_skill reference, knowledge) + reject anti-pref
     const evoPayloads = [
       {
         target: "soul" as const,
@@ -3485,6 +3485,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         title: "Agents v2",
         rationale: "Check lint",
         proposedMarkdown: "# AGENTS v2\nRun check:agent.",
+      },
+      {
+        target: "user_override" as const,
+        title: "User Override v2",
+        rationale: "Bot-specific concise summary preference; does not duplicate shared profile.",
+        proposedMarkdown: "# USER Override\nAlways summarize PR risk in 3 bullets.",
       },
       {
         target: "private_skill" as const,
@@ -3507,6 +3513,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(queued.isError).toBeUndefined();
       const proposalId = (queued.structuredContent as { proposal: { proposalId: string } }).proposal
         .proposalId;
+      // Confirm SQLite round-trip preserves exact target (including user_override)
+      expect(memoryStore.getEvolutionProposal(proposalId)?.target).toBe(payload.target);
       runtime.resolveEvolutionProposal({
         botId: teamBot.id,
         proposalId,
@@ -3516,12 +3524,86 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     }
     expect(botStore.readSoul(teamBot.id)).toContain("Stay brief.");
     expect(botStore.readAgents(teamBot.id).content).toContain("Run check:agent.");
+    expect(botStore.readUserOverride(teamBot.id)).toContain(
+      "Always summarize PR risk in 3 bullets.",
+    );
     expect(
       botStore.readPrivateSkillReference(teamBot.id, "deploy-check", "references/checklist.md"),
     ).toContain("Keep rollback tag.");
     expect(
       botStore.readKnowledgeDoc("bot", "knowledge/evolved-runbook.md", teamBot.id)?.content,
     ).toContain("Run diagnose.");
+
+    // user_override: shared profile path refusal, no-op, dedupe, and reject anti-pref
+    const blockedProfileOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        targetPath: "profiles/members/jerry.md",
+        title: "Shared profile blocked",
+        rationale: "Must be refused",
+        proposedMarkdown: "# Shared\nBlocked.",
+      },
+      toolCtx,
+    );
+    expect(blockedProfileOverride.isError).toBe(true);
+
+    const noopUserOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "No-op User Override",
+        rationale: "Matches current USER.md",
+        proposedMarkdown: "# USER Override\r\nAlways summarize PR risk in 3 bullets.\n",
+      },
+      toolCtx,
+    );
+    expect(noopUserOverride.isError).toBe(true);
+    expect(noopUserOverride.text).toContain("No-op proposal");
+
+    const dupUserOverrideA = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3",
+        rationale: "Bot-specific preference only",
+        proposedMarkdown: "# USER Override\nUse UTC timestamps in deploy alerts.",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideA.isError).toBeUndefined();
+    const dupUserOverrideAId = (
+      dupUserOverrideA.structuredContent as { proposal: { proposalId: string } }
+    ).proposal.proposalId;
+    const dupUserOverrideB = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3 retry",
+        rationale: "Duplicate check",
+        proposedMarkdown: "# USER Override\r\nUse UTC timestamps in deploy alerts.\n",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideB.isError).toBeUndefined();
+    expect(
+      (
+        dupUserOverrideB.structuredContent as {
+          deduplicated?: boolean;
+          proposal: { proposalId: string };
+        }
+      ).deduplicated,
+    ).toBe(true);
+    expect(
+      (dupUserOverrideB.structuredContent as { proposal: { proposalId: string } }).proposal
+        .proposalId,
+    ).toBe(dupUserOverrideAId);
+    runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: dupUserOverrideAId,
+      decision: "reject",
+      decisionNote: "Prefer Asia/Shanghai",
+      actorMemberId: "jerry",
+    });
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/anti-preferences.md")?.content).toContain(
+      'Avoid user_override proposal "User Override v3"',
+    );
 
     const rejectQueued = await primaryTools.get("bot_propose_evolution")!.execute(
       {
@@ -3831,7 +3913,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).toBe(firstId);
     expect(memoryStore.listEvolutionProposals(botId, { status: "pending" })).toHaveLength(1);
 
-    // Learning schedule v3 & legacy upgrade helpers
+    // Learning schedule v4 & legacy upgrade helpers
+    expect(BOT_LEARNING_PROMPT_VERSION).toBe(4);
     const defaultSched = buildDefaultLearningSchedule({
       id: botId,
       name: "Context Bot",
@@ -3840,8 +3923,25 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(defaultSched.prompt).toContain(
       `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
     );
+    expect(defaultSched.prompt).toContain("Routing order:");
+    expect(defaultSched.prompt).toContain("shared profile");
+    expect(defaultSched.prompt).toContain("target='user_override' (USER.md)");
+    expect(defaultSched.prompt).toContain("MEMORY.md");
+    expect(defaultSched.prompt).toContain("target='soul' (SOUL.md)");
     expect(defaultSched.prompt).toContain("target='agents' (AGENTS.md)");
+    expect(defaultSched.prompt).toContain("target='private_skill'");
+    expect(defaultSched.prompt).toContain("target='knowledge'");
+    expect(defaultSched.prompt).toContain("Positive triggers for target='knowledge'");
+    expect(defaultSched.prompt).toContain("(a) >=2 sessions");
+    expect(defaultSched.prompt).toContain("(b) stable environment facts");
+    expect(defaultSched.prompt).toContain("(c) a section in memory/daily or memory/topics");
     expect(isLegacyDefaultLearningPrompt(defaultSched.prompt)).toBe(false);
+
+    // Guardrail prompt includes exact 7-layer / user_override / shared-profile protection wording
+    const openedPrompt = (opened?.appendSystemPrompt ?? []).join("\n");
+    expect(openedPrompt).toContain(
+      "NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
+    );
 
     const v1LegacyPrompt = [
       "Run a focused periodic learning cycle for bot 'Context Bot' (context-bot).",
@@ -3854,9 +3954,22 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
       "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
     ].join("\n");
+    const v3LegacyPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
+      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
+      "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols.",
+    ].join("\n");
+    const customV3HeaderPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. Custom owner directive: report only deployment failures.",
+    ].join("\n");
     const customPrompt = "Custom nightly prompt: summarize only backend errors.";
     expect(isLegacyDefaultLearningPrompt(v1LegacyPrompt)).toBe(true);
     expect(isLegacyDefaultLearningPrompt(v2LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(v3LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(customV3HeaderPrompt)).toBe(false);
     expect(isLegacyDefaultLearningPrompt(customPrompt)).toBe(false);
 
     const legacyBot = botStore.getBot(botId)!;
@@ -3873,7 +3986,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           quietHoursEnd: "07:00",
           threadMode: "primary",
           enabled: false,
-          prompt: v2LegacyPrompt,
+          prompt: v3LegacyPrompt,
         },
       ],
     });
@@ -3903,6 +4016,18 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
       ],
     });
+    const emptySchedBot = (
+      await runtime.createBot(
+        {
+          name: "No Schedule Bot",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
 
     const refreshedCount = runtime.refreshLegacyLearningSchedules();
     expect(refreshedCount).toBe(1);
@@ -3916,7 +4041,29 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(updatedLegacy.enabled).toBe(false);
     expect(updatedLegacy.name).toBe("My Digest");
     expect(botStore.getBot(customBot.id)!.schedules[0]!.prompt).toBe(customPrompt);
+    // refreshLegacyLearningSchedules never injects periodic-learning into bots without it
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
     expect(refreshLegacyLearningSchedule(botStore.getBot(botId)!).refreshed).toBe(false);
+
+    // updateBot omitting schedules preserves enabled=false and enabled=true states
+    await runtime.updateBot(
+      {
+        botId,
+        actorMemberId: "jerry",
+        description: "Updated desc without touching schedules",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botId)!.schedules[0]!.enabled).toBe(false);
+    await runtime.updateBot(
+      {
+        botId: customBot.id,
+        actorMemberId: "jerry",
+        description: "Updated custom bot desc",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(customBot.id)!.schedules[0]!.enabled).toBe(true);
   });
 
   it("enforces manual Primary thread permissions, atomic switch, archive/delete fallback, inbound routing, and dispatch callback isolation", async () => {

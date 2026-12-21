@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import contributeServer from "../index.server.js";
@@ -66,7 +69,12 @@ describe("team-collab notification filter contracts & server fallback", () => {
       },
     };
 
-    const cleanup = contributeServer(mockServer);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-notif-filter-"));
+    const cleanup = contributeServer(mockServer, {
+      dataDir: tmpDir,
+      paseoHome: tmpDir,
+      hostDiscovery: { homeDir: tmpDir, hostTeaConfigPaths: [] },
+    });
     try {
       const getHandler = handlers.get(CLIENT_NOTIFICATION_FILTER_GET_RPC);
       const setHandler = handlers.get(CLIENT_NOTIFICATION_FILTER_SET_RPC);
@@ -87,6 +95,7 @@ describe("team-collab notification filter contracts & server fallback", () => {
       if (typeof cleanup === "function") {
         await cleanup();
       }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

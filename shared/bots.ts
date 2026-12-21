@@ -18,7 +18,7 @@ export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
-export const BOT_LEARNING_PROMPT_VERSION = 3 as const;
+export const BOT_LEARNING_PROMPT_VERSION = 4 as const;
 
 export const BOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
@@ -695,7 +695,13 @@ export const BotThreadSummarySchema = z.object({
 });
 export type BotThreadSummary = z.infer<typeof BotThreadSummarySchema>;
 
-export const BotEvolutionTargetSchema = z.enum(["soul", "agents", "private_skill", "knowledge"]);
+export const BotEvolutionTargetSchema = z.enum([
+  "soul",
+  "agents",
+  "user_override",
+  "private_skill",
+  "knowledge",
+]);
 export type BotEvolutionTarget = z.infer<typeof BotEvolutionTargetSchema>;
 
 export const BotEvolutionStatusSchema = z.enum(["pending", "accepted", "rejected"]);
@@ -875,9 +881,18 @@ export function normalizeBotInspectorTab(
 export function resolveEvolutionInspectorTab(
   target: BotEvolutionTarget | string | null | undefined,
 ): BotCanonicalInspectorTab {
-  if (target === "knowledge") return "knowledge";
-  if (target === "private_skill") return "capabilities";
-  return "setup";
+  switch (target) {
+    case "knowledge":
+      return "knowledge";
+    case "private_skill":
+      return "capabilities";
+    case "soul":
+    case "agents":
+    case "user_override":
+      return "setup";
+    default:
+      return "setup";
+  }
 }
 
 export const TeamBotsSettingsSchema = z.object({
@@ -1220,7 +1235,7 @@ const CUSTOM_DEFAULT_AGENTS_MD = [
   "",
   "## Boundaries",
   "- Confirm before destructive operations or modifying external shared assets.",
-  "- Submit rule or skill improvements via `bot_propose_evolution` instead of direct edits.",
+  "- Submit improvements to SOUL.md (soul), AGENTS.md (agents), bot-private USER.md (user_override), repeatable SOPs (private_skill), or stable reference docs (knowledge) via `bot_propose_evolution` instead of direct edits. Never propose edits to shared profiles/.",
 ].join("\n");
 
 const CUSTOM_DEFAULT_AGENTS_MD_ZH = [
@@ -1232,7 +1247,7 @@ const CUSTOM_DEFAULT_AGENTS_MD_ZH = [
   "",
   "## 协作红线",
   "- 破坏性变更或高风险动作前先请求确认。",
-  "- 规程、人设、私有技能或知识补充统一通过 `bot_propose_evolution` 提交审批。",
+  "- 人设（soul）、规程（agents）、本 Bot 私有画像补充（user_override）、可复用技能（private_skill）或稳定参考知识（knowledge）统一通过 `bot_propose_evolution` 提交审批，禁止直接改写受保护文件，也禁止提案修改共享画像（profiles/）。",
 ].join("\n");
 
 export function getDefaultAgentsMarkdown(
@@ -3166,15 +3181,24 @@ export function buildDefaultLearningSchedule(
     prompt: [
       `Run a focused periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION}) for bot '${bot.name}' (${bot.id}).`,
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
-      "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), and [Skills Index].",
+      "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), [User / Team Profile] (shared profile + USER.md), and [Skills Index].",
       "3. Summarize project details and session takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/<slug>.md) via bot_memory_write(target='archive').",
       "4. Auto-merge & deduplicate durable user preferences and active working context into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning stale items and avoiding rules already defined in SOUL.md or AGENTS.md to stay within coreMemoryMaxBytes.",
-      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
-      "   - target='soul' (SOUL.md): role identity, communication tone, values, judgment stance, or behavioral boundaries ONLY.",
+      "5. If a durable structural improvement or knowledge promotion emerges (and does not conflict with memory/anti-preferences.md), apply this routing order and submit COMPLETE updated Markdown via bot_propose_evolution (never edit protected files directly):",
+      "   Routing order: (1) owner/team facts -> shared profile (human-only, NEVER propose) -> (2) bot-private supplement/override to owner profile -> user_override -> (3) volatile context/logs/preferences -> MEMORY.md / memory/ (direct bot_memory_write) -> (4) who I am / tone / red lines -> soul -> (5) per-turn routines / tools / gates -> agents -> (6) multi-step playbook for a task class -> private_skill -> (7) stable read-only reference facts -> knowledge.",
+      "   7-layer definitions:",
+      "   - shared profile (profiles/members/<id>.md, profiles/teams/<slug>.md): cross-bot owner/team facts — human-only, NEVER propose.",
+      "   - target='user_override' (USER.md): ONLY this bot's private supplement/override to the inherited shared profile (do NOT duplicate shared profile facts).",
+      "   - MEMORY.md (+ memory/daily, memory/topics): volatile active context, project snapshots, preference merges (use bot_memory_write, no proposal).",
+      "   - target='soul' (SOUL.md): role identity, communication tone, values, judgment stance, or behavioral red lines ONLY.",
       "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols, tool usage conventions, verification gates, or output format rules ONLY.",
-      "   - target='private_skill' (skills/<skillId>/SKILL.md or references/*.md): repeatable multi-step SOPs or specialized playbooks (must set skillId).",
-      "   - target='knowledge' (knowledge/<slug>.md): stable read-only reference docs, architecture facts, or runbooks (include title and when_to_use frontmatter).",
-      "6. Skip bot_propose_evolution if no genuinely durable, non-duplicate improvement emerged.",
+      "   - target='private_skill' (skills/<skillId>/SKILL.md or references/*.md): repeatable multi-step SOPs or specialized playbooks (must set skillId; frontmatter name/description).",
+      "   - target='knowledge' (knowledge/<slug>.md): stable read-only reference docs, architecture facts, runbooks, schemas/commands/paths (frontmatter title/when_to_use).",
+      "   Positive triggers for target='knowledge' (propose whenever ANY holds):",
+      "   - (a) >=2 sessions this cycle repeatedly looked up the same stable fact (path, port, table schema, or CLI command);",
+      "   - (b) stable environment facts appeared in bot_recent_work_digest (hosts, repos, directory layout, runtime versions);",
+      "   - (c) a section in memory/daily or memory/topics was referenced >=2 times and unchanged for 30 days -> promote to knowledge/<slug>.md and leave a one-line pointer in the original memory doc.",
+      "6. Skip bot_propose_evolution only if no routing rule or knowledge trigger above yielded a durable, non-duplicate improvement.",
     ].join("\n"),
   };
 }
@@ -3184,16 +3208,26 @@ export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined)
   if (!trimmed) {
     return false;
   }
-  if (
-    trimmed.includes(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`) ||
-    trimmed.includes("target='agents' (AGENTS.md)")
-  ) {
+  if (trimmed.includes(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`)) {
     return false;
   }
-  if (
-    !trimmed.startsWith("Run a focused periodic learning cycle for bot '") ||
-    !trimmed.includes("bot_recent_work_digest(days=7)")
-  ) {
+  if (!trimmed.includes("bot_recent_work_digest(days=7)")) {
+    return false;
+  }
+  const versionedMatch = /^Run a focused periodic learning cycle \(v(\d+)\) for bot '/.exec(
+    trimmed,
+  );
+  if (versionedMatch) {
+    const version = Number.parseInt(versionedMatch[1] ?? "", 10);
+    if (!Number.isFinite(version) || version >= BOT_LEARNING_PROMPT_VERSION) {
+      return false;
+    }
+    return (
+      trimmed.includes("route it to the single right layer via bot_propose_evolution") &&
+      trimmed.includes("target='agents' (AGENTS.md)")
+    );
+  }
+  if (!trimmed.startsWith("Run a focused periodic learning cycle for bot '")) {
     return false;
   }
   return (

@@ -4091,3 +4091,25 @@ export function buildShowcaseBotTaskFlow(
     lanes,
   };
 }
+
+export const SHOWCASE_ONE_LINE_BOT_CREATE = {
+  prompt:
+    "Review Acme TypeScript PRs for async race conditions, auth guards, and concise rollback notes.",
+  soulMarkdown: [
+    "# SOUL.md: Acme PR Reviewer",
+    "",
+    "- Role: pragmatic TypeScript reviewer focused on correctness over style nitpicks.",
+    "- Tone: direct, evidence-first, and brief; cite file paths and concrete failure modes.",
+    "- Red lines: never approve unverified auth bypasses or silent catch blocks.",
+  ].join("\n"),
+  agentsMarkdown: [
+    "# AGENTS.md: Operating Manual",
+    "",
+    "## Review Routine",
+    "- Check async request sequence guards, cancellation paths, and partial-write rollback safety.",
+    "- Verify permission checks run before every persisted mutation on shared Acme services.",
+    "",
+    "## Verification Gate",
+    "- Confirm targeted Vitest suites, `typecheck`, and `lint` pass before approving.",
+  ].join("\n"),
+} as const;

@@ -3025,8 +3025,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         cursorY += 68;
       }
 
-      for (let idx = 0; idx < topGroups.length; idx += 1) {
-        const topNode = topGroups[idx]!;
+      // Use .forEach so Hermes allocates a per-iteration closure environment for JSX callbacks in raw eval bundles.
+      topGroups.forEach((topNode, idx) => {
         const topCollapseId = groupCollapseId(topNode.group.id);
         const isTopCollapsed = !isSearchOrFilterActive && collapsedSet.has(topCollapseId);
         const topDirectKeys = topNode.directProjects.map((p) => p.projectKey);
@@ -3221,11 +3221,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ),
           });
         }
-      }
+      });
 
       const ungroupedKeys = ungroupedProjects.map((p) => p.projectKey);
-      for (let idx = 0; idx < ungroupedProjects.length; idx += 1) {
-        const proj = ungroupedProjects[idx]!;
+      // Use .forEach so Hermes allocates a per-iteration closure environment for JSX callbacks in raw eval bundles.
+      ungroupedProjects.forEach((proj, idx) => {
         const projCollapseId = projectCollapseId(proj.projectKey);
         const isProjCollapsed = !isSearchOrFilterActive && collapsedSet.has(projCollapseId);
         const projectRef = resolveProjectRefForBucket(proj);
@@ -3372,7 +3372,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ),
           });
         }
-      }
+      });
 
       if (
         isProjectDragMode &&
@@ -3420,8 +3420,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       return entries;
     }
 
-    for (let idx = 0; idx < sections.length; idx += 1) {
-      const sec = sections[idx]!;
+    // Use .forEach so Hermes allocates a per-iteration closure environment for JSX callbacks in raw eval bundles.
+    sections.forEach((sec, idx) => {
       const showHeader = prefs.groupBy !== "none" || hasPinnedSection;
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
       const dropEnabled =
@@ -3575,7 +3575,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           ),
         });
       }
-    }
+    });
 
     rowPositionMapRef.current = nextRowPositions;
     return entries;
