@@ -5,9 +5,12 @@ import {
 } from "../../client/host-registry.js";
 import type {
   BotDefinition,
+  BotEvolutionProposal,
+  BotHubBinding,
   BotRuntimeSummary,
   BotThreadSummary,
   TeamCollabBotsBrainReadOutput,
+  TeamCollabBotsHubBlueprintPreviewOutput,
 } from "../../shared/contracts.js";
 
 const DEFAULT_TIMESTAMP = "2026-12-15T10:00:00.000Z";
@@ -192,4 +195,111 @@ export function makeBotHostRegistration(
     markBotRead: async () => ({ ok: true, summary: defaultSummary }),
     ...overrides,
   });
+}
+
+export function makeHubBinding(overrides: Partial<BotHubBinding> = {}): BotHubBinding {
+  return {
+    hubUrl: "https://hub.acme.example",
+    envId: 12,
+    envSlug: "acme-studio-01",
+    blueprintId: "bp-release-conductor",
+    state: "attached",
+    lastSyncedDigest: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    lastSyncedDetailDigest: "d4e5f60718293a4b5c6d7e8f90a1b2c3",
+    lastSyncedAt: DEFAULT_TIMESTAMP,
+    lastSeenDigest: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    lastSeenAt: DEFAULT_TIMESTAMP,
+    ...overrides,
+  };
+}
+
+export function makeEvolutionProposal(
+  overrides: Partial<BotEvolutionProposal> = {},
+): BotEvolutionProposal {
+  return {
+    proposalId: "evo-fixture-1",
+    botId: "ops-fixture-1",
+    target: "private_skill",
+    skillId: "handoff-brief",
+    targetPath: "SKILL.md",
+    title: "Add rollback note to skill",
+    rationale: "Keeps handoffs actionable.",
+    proposedMarkdown: "# Handoff Brief\n\nInclude rollback note.\n",
+    status: "accepted",
+    decisionNote: null,
+    decidedByMemberId: "alex",
+    createdAt: DEFAULT_TIMESTAMP,
+    decidedAt: DEFAULT_TIMESTAMP,
+    ...overrides,
+  };
+}
+
+export function makeHubBlueprintPreviewOk(
+  overrides: Partial<Extract<TeamCollabBotsHubBlueprintPreviewOutput, { status: "ok" }>> = {},
+): Extract<TeamCollabBotsHubBlueprintPreviewOutput, { status: "ok" }> {
+  return {
+    status: "ok",
+    notModified: false,
+    httpStatus: 200,
+    blueprintId: "bp-release-conductor",
+    resolvedBlueprintId: 108,
+    blueprintSlug: "release-conductor",
+    blueprintName: "Acme Release Conductor",
+    expectedDetailDigest: "99f8e7d6c5b4a39281706f5e4d3c2b1a",
+    blueprintContentSha256: "99f8e7d6c5b4a39281706f5e4d3c2b1a",
+    styleContentSha256: "f0e1d2c3b4a59687",
+    hasBaseSnapshot: true,
+    localChangedFromBase: false,
+    hasConflicts: false,
+    soul: {
+      status: "clean",
+      merged: "# Soul\nUpdated line",
+      changedFromLocal: true,
+      hasConflicts: false,
+      conflicts: [],
+      diffFromLocal: [
+        { kind: "context", text: "# Soul" },
+        { kind: "add", text: "Updated line" },
+      ],
+    },
+    agents: {
+      status: "unchanged",
+      merged: "# Agents",
+      changedFromLocal: false,
+      hasConflicts: false,
+      conflicts: [],
+      diffFromLocal: [],
+    },
+    skills: {
+      added: [],
+      removed: [],
+      changed: [],
+      remote: [],
+    },
+    knowledgeLoadout: {
+      changed: false,
+      base: {
+        code_graph_ids: [],
+        wiki_ids: [],
+        auto_mount_mcp: false,
+        inject_index_summary: false,
+      },
+      remote: {
+        code_graph_ids: [],
+        wiki_ids: [],
+        auto_mount_mcp: false,
+        inject_index_summary: false,
+      },
+    },
+    style: {
+      changed: false,
+      baseStyleSha256: "f0e1d2c3b4a59687",
+      remoteStyleSha256: "f0e1d2c3b4a59687",
+      name: "Crisp Ops",
+      slug: "crisp-ops",
+    },
+    memoryPolicy: null,
+    capabilityIntent: null,
+    ...overrides,
+  };
 }

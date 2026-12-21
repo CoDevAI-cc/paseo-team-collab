@@ -31,6 +31,7 @@ import {
   enableBotPeriodicLearning,
   refreshBotPeriodicLearningPrompt,
 } from "./bot-evolution-proposals.js";
+import { BotHubBlueprintPanel } from "./bot-hub-blueprint-panel.js";
 import { BotKnowledgePanel } from "./bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "./bot-skills-triggers-panels.js";
 import { BotTasksPanel } from "./bot-tasks-panel.js";
@@ -1455,6 +1456,14 @@ export function BotInspectorPanels({
 
       {resolvedTab === "setup" ? (
         <View style={styles.section}>
+          <BotHubBlueprintPanel
+            theme={theme}
+            hostEntry={hostEntry}
+            bot={bot}
+            actorMemberId={actorMemberId}
+            canEdit={canEdit}
+            onRefreshBrain={onRefreshBrain}
+          />
           <View style={styles.chipRow}>
             {(["soul", "agents", "profile"] as const).map((sub) => {
               const active = setupSubTab === sub;
@@ -1771,6 +1780,7 @@ export function BotInspectorPanels({
           knowledgeDocs={knowledgeDocs}
           mcpTemplates={mcpTemplates}
           evolutionProposals={evolutionProposals}
+          skills={skills}
           onRefreshBrain={onRefreshBrain}
           onResolveEvolution={handleResolveEvolution}
         />
