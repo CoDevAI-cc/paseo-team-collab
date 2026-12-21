@@ -8,10 +8,10 @@
 
 ## 2. 变更范围
 
-- **凭据加载（`server/hub-credentials.ts`）**：惰性读取 `CDAH_ENV_CREDENTIAL` 或 `~/.cdah/env-credential.json`，支持 `CDAH_HUB_URL` 覆盖，严格校验前缀/ID/slug/URL；无缓存、无模块级副作用、不打印凭据。
-- **绑定契约（`shared/bots.ts`、`server/bot-store.ts`）**：`BotDefinitionSchema` 新增可选字段 `hubBinding`（`BotHubBindingSchema` 默认剥离未知键）；`BotStore` 新增 `patchBot` 支持并发安全的局部更新。
-- **摘要客户端（`server/hub-baseline-client.ts`）**：实现 `fetchTeamBotsBaseline`（`Authorization: Bearer <envCredential>`、`?memberId=`、超时取消、结构化错误且不带请求头）与 `syncBaselineForBot`（按 `id` 后 `slug` 匹配蓝图摘要，仅更新 `lastSeenDigest` 与 `lastSeenAt`）。
-- **Bot 工具（`server/bot-tools.ts`、`server/bot-memory.ts`）**：新增 `bot_hub_status`、`bot_hub_attach`、`bot_hub_detach`、`bot_sync_baseline`（限操作自身 Bot；变更受 `writePolicy: "confirm"` 门控；`memberId` 缺省回落 `bot.ownerMemberId`）。
+- **凭据加载（`server/hub-credentials.ts`）**：惰性读取 `CDAH_ENV_CREDENTIAL` 或 `~/.cdah/env-credential.json`，支持 `CDAH_HUB_URL` 覆盖，严格校验前缀/ID/slug/URL；无缓存、无模块级副作用、不打印凭据（`invalid_json` 亦涵盖非缺失类读文件错误，如 `EACCES`/`EISDIR`）。
+- **绑定契约（`shared/bots.ts`、`server/bot-store.ts`）**：`BotDefinitionSchema` 新增可选字段 `hubBinding`（`.optional().catch(undefined)`，`BotHubBindingSchema` 默认剥离未知键）；`BotStore` 新增 `patchBot` 支持并发安全的局部更新。
+- **摘要客户端（`server/hub-baseline-client.ts`）**：实现 `fetchTeamBotsBaseline`（`Authorization: Bearer <envCredential>`、`redirect: "error"`、前向透传 `?memberId=`——注：Hub 当前实现尚未读取该参数、仍按 `env.owner_user_id` 裁剪、超时取消、结构化错误且不带请求头）与 `syncBaselineForBot`（按 `id` 后 `slug` 匹配蓝图摘要，仅返回标识与 digest 字段并仅更新 `lastSeenDigest` 与 `lastSeenAt`）。
+- **Bot 工具（`server/bot-tools.ts`、`server/bot-memory.ts`）**：新增 `bot_hub_status`、`bot_hub_attach`、`bot_hub_detach`、`bot_sync_baseline`（均通过闭包绑定当前 Bot，无 `botId` 入参；`attach`/`detach` 受 `writePolicy: "confirm"` 门控，`bot_sync_baseline` 刻意无 `confirmed` 门禁且 `memberId` 缺省回落 `bot.ownerMemberId`）。
 
 ## 3. 不做清单
 

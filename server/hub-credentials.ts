@@ -70,6 +70,7 @@ export function loadHubCredentials(): HubCredentialsLoadResult {
     if (code === "ENOENT" || code === "ENOTDIR") {
       return { ok: false, reason: "file_missing" };
     }
+    // Non-missing read errors (e.g. EACCES/EISDIR) share invalid_json to keep the error enum unchanged.
     return { ok: false, reason: "invalid_json" };
   }
 

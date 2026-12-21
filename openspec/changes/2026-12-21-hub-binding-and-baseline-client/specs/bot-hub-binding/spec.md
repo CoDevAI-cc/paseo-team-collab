@@ -22,12 +22,17 @@ The daemon SHALL load Hub environment credentials lazily on each call from `CDAH
 
 ### Requirement: Credential-Free BotHubBinding Schema
 
-`BotDefinitionSchema` SHALL include optional `hubBinding` using `BotHubBindingSchema`, storing only non-secret binding metadata (`hubUrl`, `envId`, `envSlug`, `blueprintId`, `state`, `lastSyncedDigest`, `lastSeenDigest`, `lastSeenAt`) and stripping unknown keys by default.
+`BotDefinitionSchema` SHALL include optional `hubBinding` using `BotHubBindingSchema.optional().catch(undefined)`, storing only non-secret binding metadata (`hubUrl`, `envId`, `envSlug`, `blueprintId`, `state`, `lastSyncedDigest`, `lastSeenDigest`, `lastSeenAt`) and stripping unknown keys by default.
 
 #### Scenario: Legacy bot record parses without hubBinding
 
 - **WHEN** a persisted `bots-registry.json` entry lacks `hubBinding`
 - **THEN** `BotDefinitionSchema.parse` succeeds with `"hubBinding" in parsed === false`
+
+#### Scenario: Corrupted hubBinding does not drop the bot
+
+- **WHEN** a persisted `bots-registry.json` entry contains an invalid `hubBinding` (such as non-numeric `envId` or malformed `hubUrl`)
+- **THEN** `BotStore.readRegistry()` preserves the bot and its other fields with `hubBinding` cleared to `undefined`, and `bot_hub_status` reports `standalone` with `no_binding`
 
 #### Scenario: Accidental credential spread is stripped on attach
 
@@ -36,7 +41,7 @@ The daemon SHALL load Hub environment credentials lazily on each call from `CDAH
 
 ### Requirement: Read-Only Baseline Summary Client
 
-`fetchTeamBotsBaseline` SHALL send `GET {hubUrl}/api/agent-hub/env-daemon/team-bots/baseline` with `Authorization: Bearer <envCredential>` and URL-encoded `memberId`, enforce timeout cancellation, and return discriminated results without exposing request headers or credentials.
+`fetchTeamBotsBaseline` SHALL send `GET {hubUrl}/api/agent-hub/env-daemon/team-bots/baseline` with `Authorization: Bearer <envCredential>`, `redirect: "error"`, and URL-encoded `memberId` (forwarded for future Hub compatibility; current Hub ignores it and scopes by `env.owner_user_id`), enforce timeout cancellation, and return discriminated results without exposing headers or credentials.
 
 #### Scenario: Credential-bearing error codes are omitted
 
@@ -64,9 +69,9 @@ The daemon SHALL load Hub environment credentials lazily on each call from `CDAH
 
 ### Requirement: Bot Hub Binding Tools
 
-`createBotBuiltinTools` SHALL expose `bot_hub_status`, `bot_hub_attach`, `bot_hub_detach`, and `bot_sync_baseline` scoped to the current bot, with `writePolicy: "confirm"` gating `bot_hub_attach` and `bot_hub_detach`, and `bot_sync_baseline` falling back to `bot.ownerMemberId` when `memberId` is omitted.
+`createBotBuiltinTools` SHALL expose `bot_hub_status`, `bot_hub_attach`, `bot_hub_detach`, and `bot_sync_baseline` closure-bound to the current bot (no `botId` parameter), with `writePolicy: "confirm"` gating `bot_hub_attach` and `bot_hub_detach`, while `bot_sync_baseline` intentionally omits a `confirmed` gate and falls back to `bot.ownerMemberId` when `memberId` is omitted.
 
-#### Scenario: Cross-bot access is refused
+#### Scenario: Confirm policy gates mutations but allows read-only baseline sync
 
-- **WHEN** any Hub binding tool is called with a `botId` different from the current bot
-- **THEN** the tool returns `isError: true` without reading credentials or mutating state
+- **WHEN** `writePolicy` is `"confirm"` and `confirmed` is omitted or `false`
+- **THEN** `bot_hub_attach` and `bot_hub_detach` return `{ confirmationRequired: true }`, whereas `bot_hub_status` and `bot_sync_baseline` proceed without requiring confirmation

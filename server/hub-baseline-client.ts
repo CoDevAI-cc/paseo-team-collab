@@ -60,12 +60,8 @@ export interface SyncedBlueprintSummary {
   id: number | string;
   slug: string;
   name: string;
-  roleDescription: string | null;
-  styleId: number | string | null;
   contentSha256: string;
   updatedAt: string | null;
-  skillNames: string[];
-  knowledgeLoadout: Record<string, unknown> | null;
 }
 
 export type SyncBaselineStandaloneReason =
@@ -187,6 +183,7 @@ export async function fetchTeamBotsBaseline(
         Authorization: `Bearer ${hub.envCredential}`,
         Accept: "application/json",
       },
+      redirect: "error",
       signal: controller.signal,
     });
 
@@ -328,6 +325,7 @@ export async function syncBaselineForBot(
     syncState = "update_available";
   }
 
+  // Last-writer-wins across concurrent syncs is acceptable: an earlier, slower fetch may overwrite lastSeen* with an older digest.
   botStore.patchBot(bot.id, (current) => {
     const currentBinding = current.hubBinding;
     if (
@@ -361,12 +359,8 @@ export async function syncBaselineForBot(
       id: matchedBlueprint.id,
       slug: matchedBlueprint.slug,
       name: matchedBlueprint.name,
-      roleDescription: matchedBlueprint.role_description ?? null,
-      styleId: matchedBlueprint.style_id ?? null,
       contentSha256: matchedBlueprint.content_sha256,
       updatedAt: matchedBlueprint.updated_at ?? null,
-      skillNames: matchedBlueprint.skill_names,
-      knowledgeLoadout: matchedBlueprint.knowledge_loadout ?? null,
     },
   };
 }

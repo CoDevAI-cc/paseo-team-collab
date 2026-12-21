@@ -653,29 +653,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
     tools.push(manageScheduleTool);
 
-    const rejectCrossBotHubAccess = (requestedBotId?: string) => {
-      if (requestedBotId && requestedBotId !== bot.id) {
-        return {
-          text: `Refused: bot '${bot.id}' can only operate on its own Hub binding (got '${requestedBotId}').`,
-          isError: true,
-        };
-      }
-      return null;
-    };
-
     const hubStatusTool = defineAgentTool({
       name: "bot_hub_status",
       title: "Inspect Bot Hub Binding Status",
       description:
         "Inspect this bot's local Hub binding state and lazy credential availability without making any network requests or exposing credentials.",
-      input: z.object({
-        botId: BotIdSchema.optional(),
-      }),
-      execute: async (input) => {
-        const crossErr = rejectCrossBotHubAccess(input.botId);
-        if (crossErr) {
-          return crossErr;
-        }
+      input: z.object({}),
+      execute: async () => {
         const liveBot = botStore.getBot(bot.id) ?? bot;
         const binding = liveBot.hubBinding ?? null;
         const cred = loadHubCredentials();
@@ -745,15 +729,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       description:
         "Attach this bot's local metadata to a Hub blueprint ID using the locally configured environment credential. Local metadata write only; makes no network request and never stores credentials.",
       input: z.object({
-        botId: BotIdSchema.optional(),
         blueprintId: z.string().trim().min(1).max(128),
         confirmed: z.boolean().default(false),
       }),
       execute: async (input) => {
-        const crossErr = rejectCrossBotHubAccess(input.botId);
-        if (crossErr) {
-          return crossErr;
-        }
         const liveBot = botStore.getBot(bot.id);
         if (!liveBot) {
           return {
@@ -764,13 +743,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const gateErr = getConfirmGateError(liveBot, input.confirmed === true, botStore);
         if (gateErr) {
           return gateErr;
-        }
-        const blueprintId = typeof input.blueprintId === "string" ? input.blueprintId.trim() : "";
-        if (!blueprintId || blueprintId.length > 128) {
-          return {
-            text: "blueprintId must be a non-empty string up to 128 characters.",
-            isError: true,
-          };
         }
         const cred = loadHubCredentials();
         if (!cred.ok) {
@@ -785,7 +757,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           hubUrl: cred.hub.hubUrl,
           envId: cred.hub.envId,
           envSlug: cred.hub.envSlug,
-          blueprintId,
+          blueprintId: input.blueprintId,
           state: "attached",
           lastSyncedDigest: null,
           lastSeenDigest: null,
@@ -828,14 +800,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       description:
         "Detach this bot's Hub binding metadata without deleting or overwriting local SOUL.md, AGENTS.md, skills, knowledge, or memory files. Idempotent.",
       input: z.object({
-        botId: BotIdSchema.optional(),
         confirmed: z.boolean().default(false),
       }),
       execute: async (input) => {
-        const crossErr = rejectCrossBotHubAccess(input.botId);
-        if (crossErr) {
-          return crossErr;
-        }
         const liveBot = botStore.getBot(bot.id);
         if (!liveBot) {
           return {
@@ -916,16 +883,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_sync_baseline",
       title: "Check Hub Blueprint Baseline Digest",
       description:
-        "Fetch read-only Hub baseline summary digests for this bot's attached blueprint and update lastSeenDigest/lastSeenAt only. Never modifies SOUL.md, AGENTS.md, skills, knowledge, memory, or lastSyncedDigest.",
+        "Fetch read-only Hub baseline summary digests for this bot's attached blueprint and update lastSeenDigest/lastSeenAt only. Intentionally does not require writePolicy confirmation (read-only fetch plus lastSeen* metadata write); never modifies SOUL.md, AGENTS.md, skills, knowledge, memory, or lastSyncedDigest.",
       input: z.object({
-        botId: BotIdSchema.optional(),
         memberId: z.string().trim().min(1).max(64).optional(),
       }),
       execute: async (input, context) => {
-        const crossErr = rejectCrossBotHubAccess(input.botId);
-        if (crossErr) {
-          return crossErr;
-        }
         const liveBot = botStore.getBot(bot.id);
         if (!liveBot) {
           return {

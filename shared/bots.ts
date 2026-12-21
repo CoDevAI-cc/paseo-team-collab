@@ -548,7 +548,7 @@ export const BotDefinitionSchema = z.object({
     .max(MAX_ALLOWED_DELEGATE_BOT_IDS)
     .catch(() => [])
     .optional(),
-  hubBinding: BotHubBindingSchema.optional(),
+  hubBinding: BotHubBindingSchema.optional().catch(undefined),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });

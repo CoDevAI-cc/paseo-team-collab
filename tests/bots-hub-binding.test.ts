@@ -106,6 +106,57 @@ describe("Bot Hub binding tools and state machine", () => {
     expect("hubBinding" in loaded!).toBe(false);
   });
 
+  it("loads bot with corrupted hubBinding as unbound instead of dropping it from registry", async () => {
+    const rawBot = {
+      ...makeBotDefinition({
+        id: "corrupt-binding-bot",
+        name: "Keep Me",
+        ownerMemberId: "jerry",
+      }),
+      hubBinding: {
+        hubUrl: "not-a-url",
+        envId: "abc",
+        envSlug: "dev-mac",
+        blueprintId: "42",
+        state: "attached",
+      },
+    };
+    fs.writeFileSync(
+      botStore.registryPath,
+      JSON.stringify({ version: 1, bots: [rawBot], mcpTemplates: [] }, null, 2),
+      "utf8",
+    );
+
+    const freshStore = new BotStore({ dataDir: tmpDir });
+    const loaded = freshStore.getBot("corrupt-binding-bot");
+    expect(loaded).not.toBeNull();
+    expect(loaded?.name).toBe("Keep Me");
+    expect(loaded?.ownerMemberId).toBe("jerry");
+    expect(loaded?.hubBinding).toBeUndefined();
+
+    writeCredFile();
+    const tools = createBotBuiltinTools({
+      bot: loaded!,
+      hostId: "test-host",
+      botStore: freshStore,
+      usageLedger,
+    });
+    const statusTool = tools.find((t) => t.name === "bot_hub_status")!;
+    const statusRes = await statusTool.execute({}, makeToolCtx());
+    expect(statusRes.structuredContent).toEqual({
+      mode: "standalone",
+      reason: "no_binding",
+      hub: { hubUrl: "https://hub.example.test", envId: 9, envSlug: "mac-m4" },
+      binding: null,
+    });
+
+    // Subsequent registry write must preserve the original bot on disk
+    freshStore.upsertBot(makeBotDefinition({ id: "sibling-bot", name: "Sibling" }));
+    const reloaded = new BotStore({ dataDir: tmpDir }).getBot("corrupt-binding-bot");
+    expect(reloaded?.name).toBe("Keep Me");
+    expect(reloaded?.hubBinding).toBeUndefined();
+  });
+
   it("runs full attach -> sync(never_synced/in_sync/update_available/blueprint_missing) -> detach state machine without touching local files", async () => {
     const bot = botStore.upsertBot(
       makeBotDefinition({
@@ -137,7 +188,7 @@ describe("Bot Hub binding tools and state machine", () => {
     const ctx = makeToolCtx();
 
     // 1. No credentials -> standalone/no_credentials
-    const statusNoCred = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusNoCred = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect(statusNoCred.structuredContent).toEqual({
       mode: "standalone",
       reason: "no_credentials",
@@ -146,19 +197,17 @@ describe("Bot Hub binding tools and state machine", () => {
     });
     const attachNoCred = await tools
       .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "42", confirmed: true }, ctx);
+      .execute({ blueprintId: "42", confirmed: true }, ctx);
     expect(attachNoCred.isError).toBe(true);
     expect(attachNoCred.structuredContent).toEqual({ ok: false, reason: "no_credentials" });
-    const syncNoCred = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncNoCred = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncNoCred.structuredContent).toEqual({
       status: "standalone",
       reason: "no_credentials",
     });
 
     // 2. Detach with no binding is idempotent
-    const detachNoBinding = await tools
-      .get("bot_hub_detach")!
-      .execute({ botId: bot.id, confirmed: true }, ctx);
+    const detachNoBinding = await tools.get("bot_hub_detach")!.execute({ confirmed: true }, ctx);
     expect(detachNoBinding.structuredContent).toEqual({
       ok: true,
       detached: false,
@@ -167,14 +216,14 @@ describe("Bot Hub binding tools and state machine", () => {
 
     // 3. Valid credentials, no binding
     writeCredFile();
-    const statusNoBinding = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusNoBinding = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect(statusNoBinding.structuredContent).toEqual({
       mode: "standalone",
       reason: "no_binding",
       hub: { hubUrl: "https://hub.example.test", envId: 9, envSlug: "mac-m4" },
       binding: null,
     });
-    const syncNoBinding = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncNoBinding = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncNoBinding.structuredContent).toEqual({
       status: "standalone",
       reason: "no_binding",
@@ -184,7 +233,7 @@ describe("Bot Hub binding tools and state machine", () => {
     // 4. Attach (pure local metadata write, zero network)
     const attachRes = await tools
       .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "42", confirmed: true }, ctx);
+      .execute({ blueprintId: "42", confirmed: true }, ctx);
     expect(attachRes.isError).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
     expect((attachRes.structuredContent as { binding: Record<string, unknown> }).binding).toEqual({
@@ -198,7 +247,7 @@ describe("Bot Hub binding tools and state machine", () => {
       lastSeenAt: null,
     });
 
-    const statusAttached = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusAttached = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect((statusAttached.structuredContent as { mode: string }).mode).toBe("attached");
 
     // 5. Sync -> never_synced (matches numeric id "42")
@@ -221,14 +270,30 @@ describe("Bot Hub binding tools and state machine", () => {
         ],
       }),
     );
-    const syncNever = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncNever = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncNever.structuredContent).toMatchObject({
       status: "ok",
       syncState: "never_synced",
       blueprintId: "42",
       remoteDigest: "sha_v1",
       localDigest: null,
+      blueprint: {
+        id: 42,
+        slug: "ops-bp",
+        name: "Ops BP",
+        contentSha256: "sha_v1",
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      },
     });
+    const bpSummary = (syncNever.structuredContent as { blueprint: Record<string, unknown> })
+      .blueprint;
+    expect(Object.keys(bpSummary).sort()).toEqual([
+      "contentSha256",
+      "id",
+      "name",
+      "slug",
+      "updatedAt",
+    ]);
     const afterNever = botStore.getBot(bot.id)!;
     expect(afterNever.hubBinding?.lastSyncedDigest).toBeNull();
     expect(afterNever.hubBinding?.lastSeenDigest).toBe("sha_v1");
@@ -254,7 +319,7 @@ describe("Bot Hub binding tools and state machine", () => {
         ],
       }),
     );
-    const syncInSync = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncInSync = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncInSync.structuredContent).toMatchObject({
       status: "ok",
       syncState: "in_sync",
@@ -275,7 +340,7 @@ describe("Bot Hub binding tools and state machine", () => {
         ],
       }),
     );
-    const syncUpdate = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncUpdate = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncUpdate.structuredContent).toMatchObject({
       status: "ok",
       syncState: "update_available",
@@ -287,9 +352,7 @@ describe("Bot Hub binding tools and state machine", () => {
     expect(afterUpdate.hubBinding?.lastSeenDigest).toBe("sha_v2");
 
     // 8. Slug matching works too
-    await tools
-      .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "ops-bp", confirmed: true }, ctx);
+    await tools.get("bot_hub_attach")!.execute({ blueprintId: "ops-bp", confirmed: true }, ctx);
     fetchMock.mockResolvedValueOnce(
       jsonResponse({
         blueprints: [
@@ -302,7 +365,7 @@ describe("Bot Hub binding tools and state machine", () => {
         ],
       }),
     );
-    const syncSlug = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncSlug = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncSlug.structuredContent).toMatchObject({
       status: "ok",
       syncState: "never_synced",
@@ -312,7 +375,7 @@ describe("Bot Hub binding tools and state machine", () => {
 
     // 9. Missing blueprint -> blueprint_missing
     fetchMock.mockResolvedValueOnce(jsonResponse({ blueprints: [] }));
-    const syncMissing = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncMissing = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncMissing.structuredContent).toMatchObject({
       status: "ok",
       syncState: "blueprint_missing",
@@ -323,27 +386,23 @@ describe("Bot Hub binding tools and state machine", () => {
 
     // 10. Detach -> status=detached, sync=standalone/detached without fetch, re-detach idempotent
     const callsBeforeDetach = fetchMock.mock.calls.length;
-    const detachRes = await tools
-      .get("bot_hub_detach")!
-      .execute({ botId: bot.id, confirmed: true }, ctx);
+    const detachRes = await tools.get("bot_hub_detach")!.execute({ confirmed: true }, ctx);
     expect(detachRes.structuredContent).toMatchObject({
       ok: true,
       detached: true,
       alreadyDetached: false,
       binding: { state: "detached" },
     });
-    const detachAgain = await tools
-      .get("bot_hub_detach")!
-      .execute({ botId: bot.id, confirmed: true }, ctx);
+    const detachAgain = await tools.get("bot_hub_detach")!.execute({ confirmed: true }, ctx);
     expect(detachAgain.structuredContent).toMatchObject({
       ok: true,
       detached: true,
       alreadyDetached: true,
       binding: { state: "detached" },
     });
-    const statusDetached = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusDetached = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect((statusDetached.structuredContent as { mode: string }).mode).toBe("detached");
-    const syncDetached = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncDetached = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncDetached.structuredContent).toEqual({
       status: "standalone",
       reason: "detached",
@@ -378,20 +437,18 @@ describe("Bot Hub binding tools and state machine", () => {
     const tools = getHubTools(bot.id);
     const ctx = makeToolCtx();
 
-    await tools
-      .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "bp-1", confirmed: true }, ctx);
+    await tools.get("bot_hub_attach")!.execute({ blueprintId: "bp-1", confirmed: true }, ctx);
 
     // Change envSlug in credential file
     writeCredFile({ envId: 9, envSlug: "linux-box", hubUrl: "https://hub.example.test" });
-    const statusRes = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusRes = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect(statusRes.structuredContent).toMatchObject({
       mode: "standalone",
       reason: "binding_mismatch",
       hub: { hubUrl: "https://hub.example.test", envId: 9, envSlug: "linux-box" },
       binding: { envSlug: "mac-m4", state: "attached" },
     });
-    const syncRes = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const syncRes = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     expect(syncRes.structuredContent).toEqual({
       status: "standalone",
       reason: "binding_mismatch",
@@ -400,7 +457,7 @@ describe("Bot Hub binding tools and state machine", () => {
     expect(botStore.getBot(bot.id)?.hubBinding?.envSlug).toBe("mac-m4");
   });
 
-  it("enforces confirm gate for mutations and blocks cross-bot botId access", async () => {
+  it("enforces confirm gate for attach/detach while keeping status and sync_baseline ungated", async () => {
     const bot = botStore.upsertBot(
       makeBotDefinition({
         id: "confirm-bot",
@@ -422,19 +479,21 @@ describe("Bot Hub binding tools and state machine", () => {
 
     const attachBlocked = await tools
       .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "bp-1", confirmed: false }, ctx);
+      .execute({ blueprintId: "bp-1", confirmed: false }, ctx);
     expect(attachBlocked.structuredContent).toEqual({ confirmationRequired: true });
 
-    const detachBlocked = await tools
-      .get("bot_hub_detach")!
-      .execute({ botId: bot.id, confirmed: false }, ctx);
+    const detachBlocked = await tools.get("bot_hub_detach")!.execute({ confirmed: false }, ctx);
     expect(detachBlocked.structuredContent).toEqual({ confirmationRequired: true });
 
-    const statusAllowed = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
+    const statusAllowed = await tools.get("bot_hub_status")!.execute({}, ctx);
     expect(statusAllowed.isError).toBeUndefined();
 
-    const crossBot = await tools.get("bot_hub_status")!.execute({ botId: "other-bot" }, ctx);
-    expect(crossBot.isError).toBe(true);
+    const syncAllowed = await tools.get("bot_sync_baseline")!.execute({}, ctx);
+    expect(syncAllowed.isError).toBeUndefined();
+    expect(syncAllowed.structuredContent).toEqual({
+      status: "standalone",
+      reason: "no_binding",
+    });
   });
 
   it("preserves concurrent bot edits when bot_sync_baseline patches lastSeenDigest", async () => {
@@ -457,9 +516,7 @@ describe("Bot Hub binding tools and state machine", () => {
     writeCredFile();
     const tools = getHubTools(bot.id);
     const ctx = makeToolCtx();
-    await tools
-      .get("bot_hub_attach")!
-      .execute({ botId: bot.id, blueprintId: "bp-race", confirmed: true }, ctx);
+    await tools.get("bot_hub_attach")!.execute({ blueprintId: "bp-race", confirmed: true }, ctx);
 
     let resolveFetch!: (res: Response) => void;
     vi.stubGlobal(
@@ -472,7 +529,7 @@ describe("Bot Hub binding tools and state machine", () => {
       ),
     );
 
-    const pending = tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const pending = tools.get("bot_sync_baseline")!.execute({}, ctx);
     botStore.patchBot(bot.id, (current) => ({ ...current, name: "After Concurrent Edit" }));
     resolveFetch(
       jsonResponse({
@@ -521,19 +578,16 @@ describe("Bot Hub binding tools and state machine", () => {
     // Intentionally spread full credential object into attach input
     const attachInput = {
       ...creds,
-      botId: bot.id,
       blueprintId: "bp-1",
       confirmed: true,
     };
     const attachRes = await tools.get("bot_hub_attach")!.execute(attachInput, ctx);
-    const statusRes = await tools.get("bot_hub_status")!.execute({ botId: bot.id }, ctx);
-    const syncDefaultMember = await tools.get("bot_sync_baseline")!.execute({ botId: bot.id }, ctx);
+    const statusRes = await tools.get("bot_hub_status")!.execute({}, ctx);
+    const syncDefaultMember = await tools.get("bot_sync_baseline")!.execute({}, ctx);
     const syncExplicitMember = await tools
       .get("bot_sync_baseline")!
-      .execute({ botId: bot.id, memberId: "alice" }, ctx);
-    const detachRes = await tools
-      .get("bot_hub_detach")!
-      .execute({ botId: bot.id, confirmed: true }, ctx);
+      .execute({ memberId: "alice" }, ctx);
+    const detachRes = await tools.get("bot_hub_detach")!.execute({ confirmed: true }, ctx);
 
     expect(fetchMock.mock.calls[0]?.[0]).toContain("?memberId=owner-jerry");
     expect(fetchMock.mock.calls[1]?.[0]).toContain("?memberId=alice");

@@ -108,6 +108,7 @@ describe("hub-baseline-client", () => {
       "https://hub.example.test/api/agent-hub/env-daemon/team-bots/baseline?memberId=jerry%2Bops%40team",
     );
     expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${FAKE_SECRET}`);
+    expect(init?.redirect).toBe("error");
     expect(res.kind).toBe("ok");
     if (res.kind === "ok") {
       expect(res.body.blueprints).toHaveLength(1);
