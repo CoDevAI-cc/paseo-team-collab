@@ -6476,4 +6476,295 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       dispatchSpy.mockRestore();
     }
   });
+
+  it("suspends delegation on active native create_agent children, avoids 45m stall, handles waiting_permission, and converges abnormal exits after 15s grace", async () => {
+    const harness = createMockPaseoHarness();
+    const daemonStartMs = Date.parse("2026-12-20T10:00:00.000Z");
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      daemonStartedAtMs: daemonStartMs,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "native-child-bot",
+          name: "Native Child Bot",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const bot = botStore.getBot("native-child-bot")!;
+      const callerId = "ag_native_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "Native Caller",
+        status: "idle",
+        labels: {},
+        metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+        pendingPermissions: [],
+      });
+
+      // Case A: parent bot has live waitingOn > 0 with no direct children yet
+      const thrWait = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "Native Caller",
+        taskSummary: "Wait via waitingOn",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      harness.agents.get(thrWait.agentId)!.waitingOn = 1;
+      const t0 = "2026-12-20T11:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_native_wait",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_app",
+        callerTitle: "Native Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrWait.threadId,
+        botAgentId: thrWait.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Wait via waitingOn",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: t0,
+        updatedAt: t0,
+        completedAt: null,
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thrWait.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Spawned native child, awaiting completion",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_native_wait")?.status).toBe("running");
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(0);
+
+      // Case B: native child linked via bot_task_links (kind='agent') and parentAgentId
+      const thrChild = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "Native Caller",
+        taskSummary: "Native child task",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      const taskRow = memoryStore.createTask({
+        taskId: "tsk_native_child_1",
+        title: "Native child task",
+        ownerBotId: bot.id,
+        sourceThreadId: thrChild.threadId,
+        status: "in_progress",
+      });
+      memoryStore.addTaskLink({
+        taskId: taskRow.taskId,
+        kind: "agent",
+        targetId: "ag_native_worker_1",
+        relation: "executes",
+      });
+      harness.registerAgent({
+        id: "ag_native_worker_1",
+        workspaceId: "ws_app",
+        parentAgentId: thrChild.agentId,
+        cwd: "/repos/paseo-app",
+        title: "Native Worker 1",
+        status: "running",
+        labels: { "paseo.parent-agent-id": thrChild.agentId },
+        metadata: {},
+        pendingPermissions: [],
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_native_child",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_app",
+        callerTitle: "Native Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrChild.threadId,
+        botAgentId: thrChild.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Native child task",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        taskId: taskRow.taskId,
+        createdAt: t0,
+        updatedAt: t0,
+        completedAt: null,
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thrChild.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Started native worker",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_native_child")?.status).toBe("running");
+
+      // handleDispatchWakeupUnavailable must NOT fail parent delegation while native child is running
+      const failedDsp = memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: thrChild.threadId,
+        targetAgentId: "ag_unrelated_dsp",
+        workspaceId: "ws_app",
+        action: "send",
+        notifyOnComplete: true,
+        promptPreview: "Side check",
+      });
+      memoryStore.updateBotDispatchStatus(failedDsp.dispatchId, {
+        status: "failed",
+        completedAt: t0,
+        updatedAt: t0,
+      });
+      await localCoord.handleDispatchWakeupUnavailable(
+        memoryStore.getBotDispatch(failedDsp.dispatchId)!,
+        "guardrail paused",
+        harness.paseo,
+        t0,
+      );
+      expect(memoryStore.getDelegation("del_native_child")?.status).toBe("running");
+
+      // Sweep past 45m (+50m) MUST NOT mark stalled while native child is still running
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T11:50:00.000Z"),
+      );
+      expect(memoryStore.getDelegation("del_native_child")?.status).toBe("running");
+
+      // Native child awaiting permission promotes parent delegation to waiting_permission
+      harness.agents.get("ag_native_worker_1")!.status = "idle";
+      harness.agents.get("ag_native_worker_1")!.pendingPermissions = [{ id: "perm_native_1" }];
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thrChild.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Worker needs permission",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_native_child")?.status).toBe("waiting_permission");
+
+      // Once native child finishes (idle, no permissions) and bot turn 2 ends -> completed + callback
+      harness.agents.get("ag_native_worker_1")!.pendingPermissions = [];
+      harness.agents.get("ag_native_worker_1")!.status = "idle";
+      localCoord.handleBotTurnBefore(thrChild.threadId);
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thrChild.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Native worker completed cleanly",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_native_child")?.status).toBe("completed");
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(1);
+      expect(harness.sentMessages.find((m) => m.agentId === callerId)?.text).toContain(
+        "Native worker completed cleanly",
+      );
+
+      // Case C: abnormal native child close/missing converges to failed after 15s grace period
+      const thrAbn = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "Native Caller",
+        taskSummary: "Abnormal child exit",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      harness.agents.get(thrAbn.agentId)!.status = "idle";
+      harness.registerAgent({
+        id: "ag_native_crash",
+        workspaceId: "ws_app",
+        parentAgentId: thrAbn.agentId,
+        cwd: "/repos/paseo-app",
+        title: "Crash Child",
+        status: "running",
+        labels: { "paseo.parent-agent-id": thrAbn.agentId },
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const abnStart = "2026-12-20T12:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_native_abnormal",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_app",
+        callerTitle: "Native Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrAbn.threadId,
+        botAgentId: thrAbn.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Abnormal child exit",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: abnStart,
+        updatedAt: abnStart,
+        completedAt: null,
+      });
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(abnStart));
+        await localCoord.handleBotTurnAfter({
+          botAgentId: thrAbn.agentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: "Waiting for crash child",
+          paseo: harness.paseo,
+        });
+        expect(memoryStore.getDelegation("del_native_abnormal")?.status).toBe("running");
+
+        // Child closes abnormally without waking parent
+        harness.agents.get("ag_native_crash")!.status = "closed";
+
+        // Within 15s grace (+10s) -> stays running
+        await localCoord.sweepActiveDelegations(
+          harness.paseo,
+          Date.parse("2026-12-20T12:00:10.000Z"),
+        );
+        expect(memoryStore.getDelegation("del_native_abnormal")?.status).toBe("running");
+
+        // After 15s grace (+20s) -> converges immediately to failed (no 45m wait)
+        await localCoord.sweepActiveDelegations(
+          harness.paseo,
+          Date.parse("2026-12-20T12:00:20.000Z"),
+        );
+        const abnSettled = memoryStore.getDelegation("del_native_abnormal")!;
+        expect(abnSettled.status).toBe("failed");
+        expect(abnSettled.resultSummary).toContain("ag_native_crash");
+        expect(abnSettled.resultSummary).toContain("without waking the parent bot thread");
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

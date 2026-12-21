@@ -3502,6 +3502,9 @@ export default function contribute(
     } else {
       triageMonitor.markAgentLive(agent.id);
       triageMonitor.clearLiveIssueForAgent(agent.id);
+      if (typeof turnId === "string" && turnId.trim()) {
+        botMemoryStore.bindNextActiveDispatchToTurn(agent.id, turnId.trim());
+      }
     }
     if (agent.cwd) {
       usageLedger.registerRepoDirectory(agent.cwd);
@@ -3972,6 +3975,8 @@ export default function contribute(
         errorMessage: outcomeErrorMessage,
         prUrl: artifacts.prUrl,
         changedFiles: artifacts.changedFiles?.files ?? [],
+        turnId: turnId ?? null,
+        turnStartedAtMs: recordedStartMs ?? null,
         paseo: context.paseo,
       });
       invalidateSnapshotCache();

@@ -144,6 +144,8 @@ export interface BotDispatchRecord {
   promptPreview: string;
   resultSummary: string | null;
   taskId: string | null;
+  turnId: string | null;
+  queuedBehindTurnId: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -627,6 +629,8 @@ export class BotMemoryStore {
         callback_delivered INTEGER NOT NULL DEFAULT 0,
         prompt_preview TEXT NOT NULL DEFAULT '',
         result_summary TEXT,
+        turn_id TEXT,
+        queued_behind_turn_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -811,6 +815,12 @@ export class BotMemoryStore {
     }
     if (!existingDispatchCols.has("source_thread_id")) {
       this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN source_thread_id TEXT`);
+    }
+    if (!existingDispatchCols.has("turn_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN turn_id TEXT`);
+    }
+    if (!existingDispatchCols.has("queued_behind_turn_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN queued_behind_turn_id TEXT`);
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
@@ -2459,6 +2469,11 @@ export class BotMemoryStore {
       promptPreview: typeof row.prompt_preview === "string" ? row.prompt_preview : "",
       resultSummary: typeof row.result_summary === "string" ? row.result_summary : null,
       taskId: typeof row.task_id === "string" && row.task_id.trim() ? row.task_id.trim() : null,
+      turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
+      queuedBehindTurnId:
+        typeof row.queued_behind_turn_id === "string" && row.queued_behind_turn_id.trim()
+          ? row.queued_behind_turn_id.trim()
+          : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
@@ -2475,6 +2490,8 @@ export class BotMemoryStore {
     notifyOnComplete?: boolean;
     promptPreview?: string;
     taskId?: string | null;
+    turnId?: string | null;
+    queuedBehindTurnId?: string | null;
     createdAt?: string;
   }): BotDispatchRecord {
     const nowIso = input.createdAt?.trim() || new Date().toISOString();
@@ -2482,6 +2499,8 @@ export class BotMemoryStore {
       input.dispatchId?.trim() ||
       `dsp_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const taskId = input.taskId?.trim() || null;
+    const turnId = input.turnId?.trim() || null;
+    const queuedBehindTurnId = input.queuedBehindTurnId?.trim() || null;
     const record: BotDispatchRecord = {
       dispatchId,
       sourceBotId: input.sourceBotId,
@@ -2495,6 +2514,8 @@ export class BotMemoryStore {
       promptPreview: (input.promptPreview ?? "").trim().slice(0, 240),
       resultSummary: null,
       taskId,
+      turnId,
+      queuedBehindTurnId,
       createdAt: nowIso,
       updatedAt: nowIso,
       completedAt: null,
@@ -2507,8 +2528,9 @@ export class BotMemoryStore {
         `INSERT INTO bot_dispatches (
            dispatch_id, source_bot_id, source_thread_id, target_agent_id,
            workspace_id, action, status, notify_on_complete, callback_delivered,
-           prompt_preview, result_summary, task_id, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, NULL)`,
+           prompt_preview, result_summary, task_id, turn_id, queued_behind_turn_id,
+           created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.dispatchId,
@@ -2521,6 +2543,8 @@ export class BotMemoryStore {
         record.notifyOnComplete ? 1 : 0,
         record.promptPreview,
         record.taskId,
+        record.turnId,
+        record.queuedBehindTurnId,
         record.createdAt,
         record.updatedAt,
       );
@@ -2586,10 +2610,52 @@ export class BotMemoryStore {
       .prepare(
         `SELECT * FROM bot_dispatches
          WHERE target_agent_id = ? AND status = 'running'
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC, rowid ASC`,
       )
       .all(targetAgentId.trim()) as Record<string, unknown>[];
     return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  bindNextActiveDispatchToTurn(targetAgentId: string, turnId: string): BotDispatchRecord | null {
+    const cleanAgentId = targetAgentId.trim();
+    const cleanTurnId = turnId.trim();
+    if (this.closed || !cleanAgentId || !cleanTurnId) return null;
+    return this.withImmediateTx(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM bot_dispatches
+           WHERE target_agent_id = ? AND status = 'running' AND turn_id = ?
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(cleanAgentId, cleanTurnId) as Record<string, unknown> | undefined;
+      if (existing) {
+        return this.mapBotDispatchRow(existing);
+      }
+      const next = this.db
+        .prepare(
+          `SELECT dispatch_id FROM bot_dispatches
+           WHERE target_agent_id = ?
+             AND status = 'running'
+             AND turn_id IS NULL
+             AND (queued_behind_turn_id IS NULL OR queued_behind_turn_id != ?)
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(cleanAgentId, cleanTurnId) as { dispatch_id: string } | undefined;
+      if (!next?.dispatch_id) {
+        return null;
+      }
+      const updatedAt = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE bot_dispatches
+           SET turn_id = ?, updated_at = ?
+           WHERE dispatch_id = ? AND status = 'running' AND turn_id IS NULL`,
+        )
+        .run(cleanTurnId, updatedAt, next.dispatch_id);
+      return this.getBotDispatch(next.dispatch_id);
+    });
   }
 
   listRunningDispatchesBySourceThreadId(
@@ -2602,14 +2668,14 @@ export class BotMemoryStore {
           .prepare(
             `SELECT * FROM bot_dispatches
              WHERE source_thread_id = ? AND status = 'running' AND notify_on_complete = 1
-             ORDER BY created_at ASC`,
+             ORDER BY created_at ASC, rowid ASC`,
           )
           .all(threadId.trim()) as Record<string, unknown>[])
       : (this.db
           .prepare(
             `SELECT * FROM bot_dispatches
              WHERE source_thread_id = ? AND status = 'running'
-             ORDER BY created_at ASC`,
+             ORDER BY created_at ASC, rowid ASC`,
           )
           .all(threadId.trim()) as Record<string, unknown>[]);
     return rows.map((row) => this.mapBotDispatchRow(row));
@@ -5833,7 +5899,7 @@ export function buildBotPromptInstructions(params: {
     [
       "[Bot Tooling Conventions]",
       "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
-      '- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels["team-collab.task-id"] = "<taskId>" (if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (set labels["team-collab.allow-interactive-mode"] = "true").',
+      '- Dispatching agents: Prefer bot_dispatch_agent for workspace dispatches — it runs in the foreground (background=false), supports provider, modeId, thinkingOptionId, systemPrompt, and labels, stamps paseo.parent-agent-id automatically, and auto-creates/links taskId within allowedProjectKeys. Only fall back to Paseo native create_agent when cross-server placement (serverId) or attached subagent archive-cascade is explicitly needed; when doing so, call bot_task_create first and pass labels as a plain JSON object { "team-collab.task-id": "<taskId>" } (never embed literal quotes inside key names; if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (pass allowInteractiveMode: true on bot_dispatch_agent, or labels: { "team-collab.allow-interactive-mode": "true" } on create_agent).',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",

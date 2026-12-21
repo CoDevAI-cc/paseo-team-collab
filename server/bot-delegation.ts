@@ -15,6 +15,7 @@ import {
   BotTaskIdSchema,
   canBotDelegateToTarget,
   canMemberViewBot,
+  isBotTaskActiveStatus,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isPrimaryPersonalBotDefaultDelegateScope,
@@ -35,6 +36,7 @@ import {
   TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   type AuditActorSource,
   type BotAttachmentRole,
   type BotDefinition,
@@ -123,8 +125,17 @@ function isIsoBeforeMs(rawIso: string | null | undefined, refMs: number): boolea
   return Number.isFinite(parsed) && parsed < refMs;
 }
 
+function hasDispatchedByBotMetadata(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return false;
+  }
+  const raw = (metadata as Record<string, unknown>)[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY];
+  return typeof raw === "string" && raw.trim().length > 0;
+}
+
 interface SweepLiveAgentInfo {
   id: string;
+  parentAgentId: string | null;
   status: string;
   archivedAt: string | null;
   lastActivityAt: string | null;
@@ -157,6 +168,8 @@ function parseSweepLiveAgentInfo(raw: unknown): SweepLiveAgentInfo | null {
   const unwrapped = (raw as { agent?: unknown }).agent;
   const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
     id?: unknown;
+    parentAgentId?: unknown;
+    labels?: Record<string, unknown> | null;
     status?: unknown;
     archivedAt?: unknown;
     lastActivityAt?: unknown;
@@ -165,8 +178,18 @@ function parseSweepLiveAgentInfo(raw: unknown): SweepLiveAgentInfo | null {
     localWaitingOn?: unknown;
   };
   if (typeof ag.id !== "string" || !ag.id.trim()) return null;
+  let rawParentId: string | null = null;
+  if (typeof ag.parentAgentId === "string" && ag.parentAgentId.trim()) {
+    rawParentId = ag.parentAgentId.trim();
+  } else if (
+    typeof ag.labels?.["paseo.parent-agent-id"] === "string" &&
+    ag.labels["paseo.parent-agent-id"].trim()
+  ) {
+    rawParentId = ag.labels["paseo.parent-agent-id"].trim();
+  }
   return {
     id: ag.id,
+    parentAgentId: rawParentId,
     status: typeof ag.status === "string" ? ag.status.toLowerCase() : "unknown",
     archivedAt: typeof ag.archivedAt === "string" && ag.archivedAt.trim() ? ag.archivedAt : null,
     lastActivityAt: typeof ag.lastActivityAt === "string" ? ag.lastActivityAt : null,
@@ -272,6 +295,7 @@ export class BotDelegationCoordinator {
   private readonly planGateReviseCountByAgent = new Map<string, number>();
   private readonly inFlightCallbackDeliveries = new Set<string>();
   private readonly pendingWakeupDispatchIdsByThread = new Map<string, Set<string>>();
+  private readonly suspendedNativeChildrenByDelegation = new Map<string, Set<string>>();
   private readonly pendingDispatchByAgentId = new Map<
     string,
     { delegationId: string; dispatchedAtMs: number }
@@ -1992,10 +2016,20 @@ export class BotDelegationCoordinator {
       reqRec.labels && typeof reqRec.labels === "object"
         ? (reqRec.labels as Record<string, unknown>)
         : null;
+    const configRec = req.config as unknown as Record<string, unknown> | undefined;
+    const configLabels =
+      configRec?.labels && typeof configRec.labels === "object"
+        ? (configRec.labels as Record<string, unknown>)
+        : null;
+    const explicitAttached = parseAttachedBotIdsMetadata(req.metadata);
     const isChildSubagent = Boolean(
       (typeof reqRec.parentAgentId === "string" && reqRec.parentAgentId.trim()) ||
+      (typeof reqRec.callerAgentId === "string" && reqRec.callerAgentId.trim()) ||
       (typeof reqLabels?.["paseo.parent-agent-id"] === "string" &&
-        String(reqLabels["paseo.parent-agent-id"]).trim()),
+        String(reqLabels["paseo.parent-agent-id"]).trim()) ||
+      (typeof configLabels?.["paseo.parent-agent-id"] === "string" &&
+        String(configLabels["paseo.parent-agent-id"]).trim()) ||
+      (explicitAttached === null && hasDispatchedByBotMetadata(req.metadata)),
     );
     if (
       reqRec.background === true ||
@@ -2006,7 +2040,6 @@ export class BotDelegationCoordinator {
       return;
     }
 
-    const explicitAttached = parseAttachedBotIdsMetadata(req.metadata);
     const actorMemberId = await this.resolveCallerMemberId(
       {
         workspaceId: req.workspaceId ?? null,
@@ -2084,8 +2117,14 @@ export class BotDelegationCoordinator {
     context: PluginHookContext,
   ): Promise<PluginHookResult<"agent.open.before"> | void> {
     const { request } = payload;
-    const isInternal = (request as { internal?: unknown }).internal === true;
-    const isChildSubagent = Boolean(request.labels?.["paseo.parent-agent-id"]?.trim());
+    const reqRec = request as unknown as Record<string, unknown>;
+    const isInternal = reqRec.internal === true;
+    const explicitAttached = parseAttachedBotIdsMetadata(request.metadata);
+    const isChildSubagent = Boolean(
+      (typeof reqRec.parentAgentId === "string" && reqRec.parentAgentId.trim()) ||
+      request.labels?.["paseo.parent-agent-id"]?.trim() ||
+      (explicitAttached === null && hasDispatchedByBotMetadata(request.metadata)),
+    );
     if (
       request.background === true ||
       request.purpose === "history" ||
@@ -2097,7 +2136,7 @@ export class BotDelegationCoordinator {
       return;
     }
 
-    const attachedIds = parseAttachedBotIdsMetadata(request.metadata) ?? [];
+    const attachedIds = explicitAttached ?? [];
     if (attachedIds.length === 0) {
       this.openedSignatureByAgent.delete(request.agentId);
       return;
@@ -2229,6 +2268,194 @@ export class BotDelegationCoordinator {
     );
   }
 
+  private recordSuspendedNativeChildren(delegationId: string, childIds: readonly string[]): void {
+    const cleanDelId = delegationId.trim();
+    if (!cleanDelId || childIds.length === 0) return;
+    let bucket = this.suspendedNativeChildrenByDelegation.get(cleanDelId);
+    if (!bucket) {
+      bucket = new Set<string>();
+      this.suspendedNativeChildrenByDelegation.set(cleanDelId, bucket);
+    }
+    for (const rawId of childIds) {
+      const cleanId = rawId.trim();
+      if (cleanId) {
+        bucket.add(cleanId);
+      }
+    }
+  }
+
+  private async inspectActiveNativeChildrenForDelegation(
+    del: BotDelegationRecord,
+    paseo: PaseoApi | null | undefined,
+    preloadedLiveMap?: Map<string, SweepLiveAgentInfo> | null,
+  ): Promise<{
+    hasActive: boolean;
+    hasWaitingPermissionChild: boolean;
+    activeAgentIds: string[];
+    trackedCount: number;
+    allTrackedClosedOrDead: boolean;
+  }> {
+    const excludedIds = new Set<string>([del.botAgentId, del.callerAgentId]);
+    for (const dsp of this.memoryStore.listRunningDispatchesBySourceThreadId(del.botThreadId)) {
+      if (dsp.targetAgentId.trim()) {
+        excludedIds.add(dsp.targetAgentId.trim());
+      }
+    }
+
+    const candidateTaskIds = new Set<string>();
+    if (del.taskId?.trim()) {
+      candidateTaskIds.add(del.taskId.trim());
+      for (const childTask of this.memoryStore.listChildTasks(del.taskId.trim())) {
+        if (childTask.ownerBotId === del.botId && isBotTaskActiveStatus(childTask.status)) {
+          candidateTaskIds.add(childTask.taskId);
+        }
+      }
+    }
+    for (const linkedTaskId of this.memoryStore.findTaskIdsByLink("thread", del.botThreadId)) {
+      if (linkedTaskId.trim()) {
+        candidateTaskIds.add(linkedTaskId.trim());
+      }
+    }
+
+    const candidateChildIds = new Set<string>();
+    const directParentChildIds = new Set<string>();
+    if (candidateTaskIds.size > 0) {
+      const linksByTask = this.memoryStore.listTaskLinksForTasks(Array.from(candidateTaskIds));
+      for (const links of linksByTask.values()) {
+        for (const link of links) {
+          const targetId = link.targetId.trim();
+          if (link.kind === "agent" && targetId && !excludedIds.has(targetId)) {
+            candidateChildIds.add(targetId);
+          }
+        }
+      }
+    }
+
+    const recordedSuspended = this.suspendedNativeChildrenByDelegation.get(del.delegationId);
+    if (recordedSuspended) {
+      for (const childId of recordedSuspended) {
+        const cleanId = childId.trim();
+        if (cleanId && !excludedIds.has(cleanId)) {
+          candidateChildIds.add(cleanId);
+        }
+      }
+    }
+
+    let liveMap: Map<string, SweepLiveAgentInfo> | null = null;
+    if (preloadedLiveMap !== undefined) {
+      liveMap = preloadedLiveMap;
+    } else if (paseo) {
+      liveMap = await this.listLiveAgentsForSweep(paseo);
+    }
+
+    if (liveMap) {
+      for (const ag of liveMap.values()) {
+        if (ag.parentAgentId === del.botAgentId && !excludedIds.has(ag.id)) {
+          candidateChildIds.add(ag.id);
+          directParentChildIds.add(ag.id);
+        }
+      }
+    }
+
+    const activeAgentIds: string[] = [];
+    const closedOrDeadIds = new Set<string>();
+    const abnormalOrDeadIds = new Set<string>();
+    let hasWaitingPermissionChild = false;
+
+    for (const childId of candidateChildIds) {
+      let liveChild = liveMap?.get(childId);
+      let confirmedDead = false;
+      if (!liveChild && paseo) {
+        const confirmed = await this.confirmMissingAgentForSweep(childId, paseo);
+        if (confirmed.kind === "alive") {
+          liveChild = confirmed.info;
+          liveMap?.set(childId, confirmed.info);
+        } else if (confirmed.kind === "dead") {
+          confirmedDead = true;
+        } else {
+          const cur = parseSweepLiveAgentInfo(paseo.agents?.ref?.(childId)?.current?.());
+          if (cur) {
+            liveChild = cur;
+          }
+        }
+      }
+      if (liveChild?.parentAgentId === del.botAgentId) {
+        directParentChildIds.add(childId);
+      }
+      if (isLiveAgentActive(liveChild)) {
+        activeAgentIds.push(childId);
+        if (liveChild!.pendingPermissions > 0) {
+          hasWaitingPermissionChild = true;
+        }
+      }
+      if (
+        confirmedDead ||
+        Boolean(liveChild && (liveChild.archivedAt || liveChild.status === "closed"))
+      ) {
+        closedOrDeadIds.add(childId);
+      }
+      if (
+        confirmedDead ||
+        Boolean(
+          liveChild &&
+          (liveChild.archivedAt ||
+            liveChild.status === "closed" ||
+            liveChild.status === "failed" ||
+            liveChild.status === "error"),
+        )
+      ) {
+        abnormalOrDeadIds.add(childId);
+      }
+    }
+
+    const trackedCount = candidateChildIds.size;
+    const allTrackedClosedOrDead = trackedCount > 0 && closedOrDeadIds.size === trackedCount;
+    const allDirectParentChildrenClosedOrDead =
+      directParentChildIds.size > 0 &&
+      Array.from(directParentChildIds).every((id) => closedOrDeadIds.has(id));
+    const allRecordedSuspendedTerminal = Boolean(
+      recordedSuspended &&
+      recordedSuspended.size > 0 &&
+      Array.from(recordedSuspended).every((id) => abnormalOrDeadIds.has(id)),
+    );
+
+    const botRef = paseo?.agents?.ref?.(del.botAgentId);
+    let liveBot: SweepLiveAgentInfo | undefined;
+    if (preloadedLiveMap !== undefined) {
+      liveBot = liveMap?.get(del.botAgentId);
+    } else if (botRef) {
+      const refreshed = await (botRef as { refresh?: () => Promise<unknown> })
+        .refresh?.()
+        .catch(() => null);
+      liveBot =
+        parseSweepLiveAgentInfo(refreshed) ??
+        parseSweepLiveAgentInfo(botRef.current?.()) ??
+        liveMap?.get(del.botAgentId);
+    } else {
+      liveBot = liveMap?.get(del.botAgentId);
+    }
+
+    const botHasActiveNativeWork =
+      Boolean(
+        liveBot &&
+        !liveBot.archivedAt &&
+        liveBot.status !== "closed" &&
+        (liveBot.waitingOn > 0 ||
+          liveBot.localWaitingOn > 0 ||
+          (await this.hasActiveBackgroundWork(botRef, liveBot))),
+      ) &&
+      !allDirectParentChildrenClosedOrDead &&
+      !allRecordedSuspendedTerminal;
+
+    return {
+      hasActive: activeAgentIds.length > 0 || botHasActiveNativeWork,
+      hasWaitingPermissionChild,
+      activeAgentIds,
+      trackedCount,
+      allTrackedClosedOrDead,
+    };
+  }
+
   private stampSettledTaskStatusIfMilestone(del: BotDelegationRecord): void {
     if (!del.taskId) return;
     const task = this.memoryStore.getTask(del.taskId);
@@ -2249,6 +2476,7 @@ export class BotDelegationCoordinator {
   }
 
   private clearTurnOwnershipForDelegation(agentId: string, delegationId: string): void {
+    this.suspendedNativeChildrenByDelegation.delete(delegationId);
     this.clearPendingIfMatches(agentId, delegationId);
     const owner = this.turnOwnerByAgentId.get(agentId);
     if (owner?.delegationId === delegationId) {
@@ -2267,6 +2495,12 @@ export class BotDelegationCoordinator {
     const clean = threadId?.trim();
     if (!clean) return;
     this.pendingWakeupDispatchIdsByThread.delete(clean);
+    const thread = this.memoryStore.getThread(clean);
+    if (thread) {
+      for (const del of this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId)) {
+        this.suspendedNativeChildrenByDelegation.delete(del.delegationId);
+      }
+    }
   }
 
   bindTurnToPendingDelegation(
@@ -2284,6 +2518,7 @@ export class BotDelegationCoordinator {
         this.pendingDispatchByAgentId.delete(cleanAgentId);
       } else if (isAutomatedSend === true) {
         this.pendingDispatchByAgentId.delete(cleanAgentId);
+        this.suspendedNativeChildrenByDelegation.delete(pending.delegationId);
         this.turnOwnerByAgentId.set(cleanAgentId, {
           turnId: normalizedTurnId,
           delegationId: pending.delegationId,
@@ -2301,6 +2536,9 @@ export class BotDelegationCoordinator {
       }
     }
     const activeDelegation = this.memoryStore.getOldestActiveDelegationByBotAgentId(cleanAgentId);
+    if (activeDelegation) {
+      this.suspendedNativeChildrenByDelegation.delete(activeDelegation.delegationId);
+    }
     this.turnOwnerByAgentId.set(cleanAgentId, {
       turnId: normalizedTurnId,
       delegationId: activeDelegation ? activeDelegation.delegationId : null,
@@ -2342,10 +2580,15 @@ export class BotDelegationCoordinator {
     if (!thread) return;
     const del = this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
     if (!del || del.status !== "running") return;
+    const nativeChildren = await this.inspectActiveNativeChildrenForDelegation(del, paseo);
     if (
       this.memoryStore.listActiveDelegationsByCallerAgentId(del.botAgentId).length > 0 ||
-      this.hasPendingDispatchesForThread(del.botThreadId)
+      this.hasPendingDispatchesForThread(del.botThreadId) ||
+      nativeChildren.hasActive
     ) {
+      if (nativeChildren.activeAgentIds.length > 0) {
+        this.recordSuspendedNativeChildren(del.delegationId, nativeChildren.activeAgentIds);
+      }
       this.memoryStore.touchActiveDelegationUpdatedAtByThread(del.botThreadId, nowIso);
       return;
     }
@@ -2572,6 +2815,7 @@ export class BotDelegationCoordinator {
             recoveredDispatches += 1;
             await this.botRuntime.handleDispatchedAgentTurnAfter({
               agentId: dsp.targetAgentId,
+              dispatchId: dsp.dispatchId,
               workspaceId: dsp.workspaceId,
               outcomeKind: "completed",
               stopKind: "completed",
@@ -2663,11 +2907,89 @@ export class BotDelegationCoordinator {
           continue;
         }
 
+        const nativeChildren = await this.inspectActiveNativeChildrenForDelegation(
+          del,
+          paseo,
+          liveMap,
+        );
+        const hasAliveActiveNativeChild = nativeChildren.hasActive;
+        const suspendedNativeIds = this.suspendedNativeChildrenByDelegation.get(del.delegationId);
+        const botReadyForAbnormalChildConvergence =
+          botIsIdleOrClosed ||
+          Boolean(
+            liveBot &&
+            !liveBot.archivedAt &&
+            liveBot.status === "idle" &&
+            liveBot.pendingPermissions === 0 &&
+            nativeChildren.trackedCount > 0 &&
+            nativeChildren.allTrackedClosedOrDead,
+          );
+
+        if (
+          suspendedNativeIds &&
+          suspendedNativeIds.size > 0 &&
+          !hasAliveActiveNativeChild &&
+          activeChildDels.length === 0 &&
+          runningDispatches.length === 0 &&
+          !hasQueuedWakeup &&
+          botReadyForAbnormalChildConvergence &&
+          (liveBot?.status === "closed" ||
+            !Number.isFinite(updatedMs) ||
+            nowMs - updatedMs >= 15_000)
+        ) {
+          let hasUncertain = false;
+          let allAbnormal = true;
+          const abnormalIds: string[] = [];
+          for (const childId of suspendedNativeIds) {
+            let liveChild = liveMap.get(childId);
+            if (!liveChild) {
+              const confirmed = await this.confirmMissingAgentForSweep(childId, paseo);
+              if (confirmed.kind === "uncertain") {
+                hasUncertain = true;
+                break;
+              }
+              if (confirmed.kind === "alive") {
+                liveChild = confirmed.info;
+                liveMap.set(childId, confirmed.info);
+              }
+            }
+            const isAbnormal =
+              !liveChild ||
+              Boolean(liveChild.archivedAt) ||
+              liveChild.status === "closed" ||
+              liveChild.status === "failed" ||
+              liveChild.status === "error";
+            if (!isAbnormal) {
+              allAbnormal = false;
+              break;
+            }
+            abnormalIds.push(childId);
+          }
+          if (!hasUncertain && allAbnormal && abnormalIds.length > 0) {
+            const lines = [
+              `Native child agent(s) (${abnormalIds.join(", ")}) closed, failed, or went missing without waking the parent bot thread.`,
+            ];
+            if (del.resultSummary?.trim()) {
+              lines.push("", `Last progress:\n${del.resultSummary.trim()}`);
+            }
+            await this.settleDelegationFromSweep(
+              del,
+              "failed",
+              sanitizeSummary(lines.join("\n")),
+              nowIso,
+              paseo,
+            );
+            settled += 1;
+            continue;
+          }
+        }
+
         if (
           Number.isFinite(updatedMs) &&
           nowMs - updatedMs >= DELEGATION_SUSPEND_STALL_TTL_MS &&
           activeChildDels.length === 0 &&
           !hasAliveActiveDispatch &&
+          !hasAliveActiveNativeChild &&
           !hasQueuedWakeup &&
           botIsIdleOrClosed
         ) {
@@ -2694,6 +3016,7 @@ export class BotDelegationCoordinator {
         if (
           activeChildDels.length === 0 &&
           runningDispatches.length === 0 &&
+          !hasAliveActiveNativeChild &&
           !hasQueuedWakeup &&
           botIsIdle &&
           isIsoBeforeMs(del.updatedAt, this.daemonStartedAtMs) &&
@@ -2949,7 +3272,8 @@ export class BotDelegationCoordinator {
     if (nextStatus === "completed") {
       const activeChildren = this.memoryStore.listActiveDelegationsByCallerAgentId(del.botAgentId);
       const hasPendingDispatches = this.hasPendingDispatchesForThread(del.botThreadId);
-      if (activeChildren.length > 0 || hasPendingDispatches) {
+      const nativeChildren = await this.inspectActiveNativeChildrenForDelegation(del, params.paseo);
+      if (activeChildren.length > 0 || hasPendingDispatches || nativeChildren.hasActive) {
         const pausedChild = activeChildren.find(
           (child) => child.status === "waiting_permission" || child.status === "needs_input",
         );
@@ -2957,15 +3281,24 @@ export class BotDelegationCoordinator {
         let nextPendingStatus: BotDelegationStatus = del.status;
         if (pausedChild) {
           nextPendingStatus = pausedChild.status;
-        } else if (del.status === "needs_input") {
+        } else if (nativeChildren.hasWaitingPermissionChild) {
+          nextPendingStatus = "waiting_permission";
+        } else if (del.status === "needs_input" || del.status === "waiting_permission") {
           nextPendingStatus = "running";
+        }
+        if (nativeChildren.activeAgentIds.length > 0) {
+          this.recordSuspendedNativeChildren(del.delegationId, nativeChildren.activeAgentIds);
         }
         this.memoryStore.updateDelegationStatus(del.delegationId, {
           status: nextPendingStatus,
           resultSummary: partialSummary,
           updatedAt: nowIso,
         });
-        if (!pausedChild && del.status === "needs_input") {
+        if (
+          !pausedChild &&
+          !nativeChildren.hasWaitingPermissionChild &&
+          (del.status === "needs_input" || del.status === "waiting_permission")
+        ) {
           this.resumeAncestorsIfUnblocked(del, nowIso);
         }
         return;
@@ -2977,6 +3310,7 @@ export class BotDelegationCoordinator {
         params.paseo,
       );
     }
+    this.suspendedNativeChildrenByDelegation.delete(del.delegationId);
     const rawSummary = params.resultText?.trim() ? params.resultText : params.errorMessage;
     const summary = sanitizeSummary(rawSummary) || null;
     const callerSnap = params.paseo?.agents?.ref?.(del.callerAgentId)?.current?.() as
@@ -3722,6 +4056,7 @@ export class BotDelegationCoordinator {
     this.planGateReviseCountByAgent.clear();
     this.inFlightCallbackDeliveries.clear();
     this.pendingWakeupDispatchIdsByThread.clear();
+    this.suspendedNativeChildrenByDelegation.clear();
     this.pendingDispatchByAgentId.clear();
     this.turnOwnerByAgentId.clear();
   }

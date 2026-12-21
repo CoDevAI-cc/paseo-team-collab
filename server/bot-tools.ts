@@ -43,7 +43,7 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { AttributionGuard } from "./attribution-guard.js";
-import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
   normalizeKnowledgeRelPath,
@@ -1090,6 +1090,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         title: z.string().trim().min(1).max(120).optional(),
         provider: z.string().trim().min(1).max(120).optional(),
         modeId: z.string().trim().min(1).max(64).optional(),
+        thinkingOptionId: z.string().trim().min(1).max(120).optional(),
+        systemPrompt: z.string().trim().min(1).max(16384).optional(),
+        labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
         allowInteractiveMode: z.boolean().optional(),
         taskId: BotTaskIdSchema.optional(),
         taskTitle: z.string().trim().min(1).max(160).optional(),
@@ -1139,24 +1142,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
-          const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
-          try {
-            await ref.send(attributedPrompt, { activeTurnBehavior: "queue" } as never);
-          } catch (err) {
-            if (isUnsupportedActiveTurnBehaviorError(err)) {
-              await ref.send(attributedPrompt);
-            } else {
-              throw err;
-            }
+          const rawActiveTurn = (
+            ag as { activeTurn?: { turnId?: unknown; id?: unknown } | null } | null
+          )?.activeTurn;
+          let preexistingTurnId: string | null = null;
+          if (typeof rawActiveTurn?.turnId === "string" && rawActiveTurn.turnId.trim()) {
+            preexistingTurnId = rawActiveTurn.turnId.trim();
+          } else if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
+            preexistingTurnId = rawActiveTurn.id.trim();
           }
-          recordBotAudit(usageLedger, liveBot, {
-            category: "workspace_lifecycle",
-            action: "bot.dispatch_agent.send",
-            riskLevel: "medium",
-            workspaceId: ag?.workspaceId ?? null,
-            agentId: input.agentId,
-            summary: `Bot '${liveBot.id}' sent task to agent ${input.agentId}`,
-          });
           const dispatch = memoryStore?.createBotDispatch({
             sourceBotId: liveBot.id,
             sourceThreadId: sourceThreadId ?? null,
@@ -1166,6 +1160,39 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             notifyOnComplete: input.notifyOnComplete,
             promptPreview: input.prompt,
             taskId: input.taskId ?? null,
+            queuedBehindTurnId: preexistingTurnId,
+          });
+          const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
+          try {
+            try {
+              await ref.send(attributedPrompt, { activeTurnBehavior: "queue" } as never);
+            } catch (err) {
+              if (isUnsupportedActiveTurnBehaviorError(err)) {
+                await ref.send(attributedPrompt);
+              } else {
+                throw err;
+              }
+            }
+          } catch (err) {
+            if (dispatch) {
+              const failedAt = new Date().toISOString();
+              const errMsg = err instanceof Error ? err.message : String(err);
+              memoryStore?.updateBotDispatchStatus(dispatch.dispatchId, {
+                status: "failed",
+                resultSummary: errMsg.slice(0, 2000),
+                completedAt: failedAt,
+                updatedAt: failedAt,
+              });
+            }
+            throw err;
+          }
+          recordBotAudit(usageLedger, liveBot, {
+            category: "workspace_lifecycle",
+            action: "bot.dispatch_agent.send",
+            riskLevel: "medium",
+            workspaceId: ag?.workspaceId ?? null,
+            agentId: input.agentId,
+            summary: `Bot '${liveBot.id}' sent task to agent ${input.agentId}`,
           });
           const taskRes =
             botTaskService && dispatch
@@ -1245,8 +1272,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 undefined,
               ]
             : [input.modeId?.trim() || undefined];
+        const parentAgentId =
+          context.agent?.id?.trim() ||
+          (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+          liveBot.primaryAgentId?.trim() ||
+          null;
+        const mergedLabels: Record<string, string> = {
+          ...input.labels,
+          ...(parentAgentId ? { "paseo.parent-agent-id": parentAgentId } : {}),
+        };
         botTaskService?.beginPluginDispatchCreate(input.workspaceId);
         let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
+        let dispatch: BotDispatchRecord | undefined;
         let appliedMode: string | undefined;
         try {
           let created: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>> | null = null;
@@ -1292,9 +1329,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 config: {
                   provider: providerSpec,
                   ...(candidateMode ? { modeId: candidateMode } : {}),
+                  ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+                  ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
                 },
                 prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
                 background: false,
+                ...(Object.keys(mergedLabels).length > 0 ? { labels: mergedLabels } : {}),
                 metadata: attemptMetadata,
                 ...(input.title ? { title: input.title } : {}),
               });
@@ -1317,6 +1357,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               : new Error("Failed to create dispatched agent");
           }
           handle = created;
+          dispatch = memoryStore?.createBotDispatch({
+            sourceBotId: liveBot.id,
+            sourceThreadId: sourceThreadId ?? null,
+            targetAgentId: handle.id,
+            workspaceId: input.workspaceId,
+            action: "create",
+            notifyOnComplete: input.notifyOnComplete,
+            promptPreview: input.prompt,
+            taskId: input.taskId ?? null,
+          });
         } finally {
           botTaskService?.endPluginDispatchCreate(input.workspaceId);
         }
@@ -1348,16 +1398,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           workspaceId: input.workspaceId,
           agentId: handle.id,
           summary: `Bot '${liveBot.id}' started new agent ${handle.id} in workspace ${input.workspaceId}`,
-        });
-        const dispatch = memoryStore?.createBotDispatch({
-          sourceBotId: liveBot.id,
-          sourceThreadId: sourceThreadId ?? null,
-          targetAgentId: handle.id,
-          workspaceId: input.workspaceId,
-          action: "create",
-          notifyOnComplete: input.notifyOnComplete,
-          promptPreview: input.prompt,
-          taskId: input.taskId ?? null,
         });
         const taskRes =
           botTaskService && dispatch

@@ -6,6 +6,7 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AttributionGuard } from "../server/attribution-guard.js";
+import { BotDelegationCoordinator } from "../server/bot-delegation.js";
 import { BotMemoryStore, buildBotPromptInstructions } from "../server/bot-memory.js";
 import { BotNotifier, formatWebhookPayload, validateWebhookUrl } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
@@ -30,7 +31,9 @@ import {
   extractDurablePreferenceCandidate,
   parseBotSlashArgs,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
+  TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   parseWorkspaceDispatchedBotMetadata,
@@ -3782,5 +3785,634 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         (e) => e.agentId === "ag_fallback_ok" && e.action === "bot.child_mode_guard.coerced",
       ),
     ).toBe(false);
+  });
+
+  it("forwards labels, thinkingOptionId, systemPrompt, forces parent-agent-id, and deduplicates handleNativeCreateAgentAfter in bot_dispatch_agent(create)", async () => {
+    const bot = botStore.upsertBot({
+      id: "dispatch-unified-bot",
+      name: "Dispatch Unified",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_bot_primary_fallback",
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 60,
+        writePolicy: "auto",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const botThread = {
+      threadId: "thr_dispatch_unified_1",
+      botId: bot.id,
+      title: "Unified Dispatch Thread",
+      agentId: "ag_bot_thread_src",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      lastActivityAt: "2026-12-15T00:00:00.000Z",
+    };
+    memoryStore.upsertThread(botThread);
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const createCalls: Array<{
+      config?: {
+        provider?: string;
+        modeId?: string;
+        thinkingOptionId?: string;
+        systemPrompt?: string;
+      };
+      background?: boolean;
+      labels?: Record<string, string>;
+      metadata?: Record<string, unknown>;
+    }> = [];
+    let captureDuringCreate: { captured: boolean; taskId: string | null } | null = null;
+    let createPromiseResolve: (() => void) | null = null;
+    let hookSettled!: Promise<void>;
+
+    const paseoStub = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "claude",
+              enabled: true,
+              status: "ready",
+              modes: [{ id: "bypassPermissions", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: (typeof createCalls)[number]) => {
+              createCalls.push(opts);
+              const createdId = `ag_uni_${createCalls.length}`;
+              // Simulate async agent.create.after firing right as agents.create resolves
+              // while beginPluginDispatchCreate is still active (before finally runs).
+              hookSettled = new Promise<void>((resolve) => {
+                createPromiseResolve = resolve;
+              });
+              queueMicrotask(async () => {
+                try {
+                  captureDuringCreate = await taskService.handleNativeCreateAgentAfter(
+                    {
+                      id: createdId,
+                      title: "Worker",
+                      workspaceId: "storefront",
+                      parentAgentId: opts.labels?.["paseo.parent-agent-id"] ?? null,
+                      background: opts.background ?? false,
+                      metadata: (opts.metadata ?? {}) as Record<string, unknown>,
+                      labels: opts.labels ?? {},
+                    },
+                    paseoStub,
+                  );
+                } finally {
+                  createPromiseResolve?.();
+                }
+              });
+              return { id: createdId };
+            },
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, workspaceId: "storefront", status: "idle" } }),
+          current: () => ({ id, workspaceId: "storefront", status: "idle" }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      botTaskService: taskService,
+      usageLedger,
+      sourceThreadId: botThread.threadId,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const res = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Implement feature",
+        provider: "claude",
+        thinkingOptionId: "high",
+        systemPrompt: "Be concise.",
+        labels: {
+          role: "backend",
+          "paseo.parent-agent-id": "",
+        },
+        confirmed: true,
+      },
+      opsToolCtx("ag_ctx_caller", paseoStub),
+    );
+    await hookSettled;
+    expect(res.isError).toBeUndefined();
+    expect(createCalls[0]?.background).toBe(false);
+    expect(createCalls[0]?.config?.thinkingOptionId).toBe("high");
+    expect(createCalls[0]?.config?.systemPrompt).toBe("Be concise.");
+    expect(createCalls[0]?.labels).toEqual({
+      role: "backend",
+      "paseo.parent-agent-id": "ag_ctx_caller",
+    });
+    expect(captureDuringCreate).toEqual({
+      captured: false,
+      taskId: null,
+      autoCreated: false,
+    });
+    const allTasks = memoryStore.listTasks({ ownerBotIds: [bot.id], includeClosed: true }).rows;
+    expect(allTasks).toHaveLength(1);
+    const createdDispatch = memoryStore.getBotDispatch(
+      (res.structuredContent as { dispatchId: string }).dispatchId,
+    );
+    expect(createdDispatch?.taskId).toBe(allTasks[0]!.taskId);
+
+    // Also verify forged non-empty parent-agent-id is overridden using sourceThread agentId fallback
+    const res2 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Second task",
+        provider: "claude",
+        labels: { "paseo.parent-agent-id": "ag_forged" },
+        confirmed: true,
+      },
+      { agent: {} as never, paseo: paseoStub, signal: new AbortController().signal },
+    );
+    await hookSettled;
+    expect(res2.isError).toBeUndefined();
+    expect(createCalls[1]?.labels?.["paseo.parent-agent-id"]).toBe("ag_bot_thread_src");
+
+    // And fallback to primaryAgentId when neither context.agent.id nor sourceThreadId is set
+    const toolsNoThread = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchNoThread = toolsNoThread.find((t) => t.name === "bot_dispatch_agent")!;
+    await dispatchNoThread.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Fallback primary",
+        provider: "claude",
+        confirmed: true,
+      },
+      { agent: {} as never, paseo: paseoStub, signal: new AbortController().signal },
+    );
+    await hookSettled;
+    expect(createCalls[2]?.labels?.["paseo.parent-agent-id"]).toBe("ag_bot_primary_fallback");
+  });
+
+  it("skips auto-attaching bots in handleAgentCreateBefore and handleAgentOpenBefore for bot-dispatched workers", async () => {
+    botStore.upsertBot({
+      id: "auto-attach-ops",
+      name: "OPS",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      autoAttachToAgents: "all",
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => null,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const paseoStub = {
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_1",
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]: {
+                id: "jerry",
+                name: "Jerry",
+                email: "jerry@acme.example",
+                kind: "member",
+                assignedAt: "2026-12-15T00:00:00.000Z",
+              },
+            },
+          }),
+          current: () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const baseMeta = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "member",
+        assignedAt: "2026-12-15T00:00:00.000Z",
+      },
+    };
+    try {
+      // 1. Metadata TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY with NO labels in agent.create.before
+      const byMetaRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: { cwd: "/tmp/ws_1", provider: "claude" },
+            metadata: { ...baseMeta, [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "cto" },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(byMetaRes).toBeUndefined();
+
+      // 2. config.labels["paseo.parent-agent-id"]
+      const byConfigLabelRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: {
+              cwd: "/tmp/ws_1",
+              provider: "claude",
+              labels: { "paseo.parent-agent-id": "ag_parent_bot" },
+            },
+            metadata: { ...baseMeta },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(byConfigLabelRes).toBeUndefined();
+
+      // 3. Top-level parentAgentId / callerAgentId / labels
+      for (const reqPatch of [
+        { parentAgentId: "ag_parent_bot" },
+        { callerAgentId: "ag_caller_bot" },
+        { labels: { "paseo.parent-agent-id": "ag_label_bot" } },
+      ]) {
+        const res = await coordinator.handleAgentCreateBefore(
+          {
+            request: {
+              workspaceId: "ws_1",
+              config: { cwd: "/tmp/ws_1", provider: "claude" },
+              metadata: { ...baseMeta },
+              ...reqPatch,
+            },
+          } as never,
+          { paseo: paseoStub } as never,
+        );
+        expect(res).toBeUndefined();
+      }
+
+      // 4. Control: regular human top-level session DOES still get auto-attached OPS bot
+      const humanRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: { cwd: "/tmp/ws_1", provider: "claude" },
+            metadata: { ...baseMeta },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(humanRes?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual(["auto-attach-ops"]);
+
+      // 5. handleAgentOpenBefore skips worker carrying dispatched-by-bot without explicit attached bots
+      const openSkip = await coordinator.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_worker_open_skip",
+            workspaceId: "ws_1",
+            cwd: "/tmp/ws_1",
+            purpose: "interactive",
+            background: false,
+            labels: {},
+            metadata: { ...baseMeta, [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "cto" },
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(openSkip).toBeUndefined();
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("settles bot_dispatch_agent(send) strictly one per turn via FIFO and turnId binding, avoiding preexisting turn collapse and failed-send orphans", async () => {
+    const bot = botStore.upsertBot({
+      id: "queue-fifo-bot",
+      name: "Queue FIFO",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        writePolicy: "auto",
+        allowedProjectKeys: ["storefront"],
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const srcThread = {
+      threadId: "thr_queue_fifo",
+      botId: bot.id,
+      title: "Queue Thread",
+      agentId: "ag_queue_bot_thr",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      lastActivityAt: "2026-12-15T00:00:00.000Z",
+    };
+    memoryStore.upsertThread(srcThread);
+    const sentCallbacks: string[] = [];
+    let shouldFailSend = false;
+    let activeTurn: { turnId?: string; id?: string } | null = null;
+    const paseoStub = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "storefront",
+              cwd: "/tmp/storefront",
+              status: activeTurn ? "running" : "idle",
+              ...(activeTurn ? { activeTurn } : {}),
+              metadata: {},
+            },
+          }),
+          current: () => ({
+            id,
+            workspaceId: "storefront",
+            cwd: "/tmp/storefront",
+            status: activeTurn ? "running" : "idle",
+            ...(activeTurn ? { activeTurn } : {}),
+            metadata: {},
+          }),
+          send: async (text: string) => {
+            if (id === srcThread.agentId) {
+              sentCallbacks.push(text);
+              return;
+            }
+            if (shouldFailSend) {
+              throw new Error("Target agent unavailable");
+            }
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      sourceThreadId: srcThread.threadId,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+
+    // 1. Two consecutive sends with IDENTICAL millisecond createdAt settle strictly FIFO, 1 per turn
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-20T10:00:00.123Z"));
+      const r1 = await dispatchTool.execute(
+        { action: "send", agentId: "ag_fifo_target", prompt: "First task", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      );
+      const r2 = await dispatchTool.execute(
+        { action: "send", agentId: "ag_fifo_target", prompt: "Second task", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      );
+      const d1 = (r1.structuredContent as { dispatchId: string }).dispatchId;
+      const d2 = (r2.structuredContent as { dispatchId: string }).dispatchId;
+      expect(memoryStore.getBotDispatch(d1)?.createdAt).toBe(
+        memoryStore.getBotDispatch(d2)?.createdAt,
+      );
+
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_fifo_target",
+        workspaceId: "storefront",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "First done",
+        paseo: paseoStub,
+      });
+      expect(memoryStore.getBotDispatch(d1)?.status).toBe("completed");
+      expect(memoryStore.getBotDispatch(d2)?.status).toBe("running");
+      expect(sentCallbacks).toHaveLength(1);
+      expect(sentCallbacks[0]).toContain(d1);
+
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_fifo_target",
+        workspaceId: "storefront",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Second done",
+        paseo: paseoStub,
+      });
+      expect(memoryStore.getBotDispatch(d2)?.status).toBe("completed");
+      expect(sentCallbacks).toHaveLength(2);
+      expect(sentCallbacks[1]).toContain(d2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Preexisting activeTurn ({ turnId } from @getpaseo/client and legacy { id }) does NOT settle newly queued send; turn_1 binds & settles it
+    activeTurn = { turnId: "turn_0" };
+    const rQueued = await dispatchTool.execute(
+      { action: "send", agentId: "ag_busy_target", prompt: "Queued work", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", paseoStub),
+    );
+    const dQueued = (rQueued.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(dQueued)?.queuedBehindTurnId).toBe("turn_0");
+
+    // turn_0 ending must NOT settle dQueued
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_busy_target",
+      workspaceId: "storefront",
+      turnId: "turn_0",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Old turn done",
+      paseo: paseoStub,
+    });
+    expect(memoryStore.getBotDispatch(dQueued)?.status).toBe("running");
+    expect(sentCallbacks).toHaveLength(2);
+
+    // turn_1 starts (binds FIFO head), then finishes -> settles dQueued
+    const bound = memoryStore.bindNextActiveDispatchToTurn("ag_busy_target", "turn_1");
+    expect(bound?.dispatchId).toBe(dQueued);
+    expect(bound?.turnId).toBe("turn_1");
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_busy_target",
+      workspaceId: "storefront",
+      turnId: "turn_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Queued work done",
+      paseo: paseoStub,
+    });
+    expect(memoryStore.getBotDispatch(dQueued)?.status).toBe("completed");
+    expect(sentCallbacks).toHaveLength(3);
+    expect(sentCallbacks[2]).toContain(dQueued);
+
+    // Legacy activeTurn.id shape is also supported
+    activeTurn = { id: "turn_legacy_0" };
+    const rLegacyQueued = await dispatchTool.execute(
+      { action: "send", agentId: "ag_legacy_target", prompt: "Legacy queued", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", paseoStub),
+    );
+    const dLegacyQueued = (rLegacyQueued.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(dLegacyQueued)?.queuedBehindTurnId).toBe("turn_legacy_0");
+
+    // 3. ref.send throwing marks the newly created dispatch as failed (no orphan running row)
+    activeTurn = null;
+    shouldFailSend = true;
+    await expect(
+      dispatchTool.execute(
+        { action: "send", agentId: "ag_fail_target", prompt: "Will fail", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      ),
+    ).rejects.toThrow("Target agent unavailable");
+    const failedRows = memoryStore.listDispatchesByTargetAgentId("ag_fail_target", 5);
+    expect(failedRows).toHaveLength(1);
+    expect(failedRows[0]?.status).toBe("failed");
+    expect(failedRows[0]?.completedAt).toBeTruthy();
+    expect(memoryStore.listActiveDispatchesByTargetAgentId("ag_fail_target")).toHaveLength(0);
+  });
+
+  it("renders updated bot_dispatch_agent-first guidance and JSON labels example in [Bot Tooling Conventions]", () => {
+    const bot = botStore.upsertBot({
+      id: "prompt-conv-bot",
+      name: "Prompt Conv",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const prompt = buildBotPromptInstructions({
+      bot,
+      soulMarkdown: "# Ops",
+      coreMemoryMarkdown: "",
+      externalMemoryMcpNames: [],
+    });
+    expect(prompt).toContain("Prefer bot_dispatch_agent");
+    expect(prompt).toContain('{ "team-collab.task-id": "<taskId>" }');
+    expect(prompt).toContain("thinkingOptionId, systemPrompt, and labels");
+    expect(prompt).not.toContain('labels["team-collab.task-id"]');
+    expect(prompt).not.toContain("explicit foreground background=false");
   });
 });
