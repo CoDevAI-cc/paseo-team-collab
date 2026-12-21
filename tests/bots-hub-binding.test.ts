@@ -243,6 +243,8 @@ describe("Bot Hub binding tools and state machine", () => {
       blueprintId: "42",
       state: "attached",
       lastSyncedDigest: null,
+      lastSyncedDetailDigest: null,
+      lastSyncedAt: null,
       lastSeenDigest: null,
       lastSeenAt: null,
     });

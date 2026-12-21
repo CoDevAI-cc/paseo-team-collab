@@ -474,6 +474,16 @@ export const BotHubBindingSchema = z.object({
   blueprintId: z.string().trim().min(1).max(128),
   state: BotHubBindingStateSchema.catch("attached").default("attached"),
   lastSyncedDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSyncedDetailDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSyncedAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => !Number.isNaN(Date.parse(val)), "Invalid ISO timestamp")
+    .nullable()
+    .catch(null)
+    .default(null),
   lastSeenDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
   lastSeenAt: z
     .string()

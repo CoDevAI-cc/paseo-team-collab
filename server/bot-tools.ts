@@ -760,6 +760,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           blueprintId: input.blueprintId,
           state: "attached",
           lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
           lastSeenDigest: null,
           lastSeenAt: null,
         });
