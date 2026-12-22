@@ -203,8 +203,10 @@ import {
   formatBotTeamAttributedMessage,
   getBotStarterTemplate,
   getRecommendedHostSkillIdsForTemplate,
+  isDecisionProxyDirectory,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
@@ -218,6 +220,7 @@ import {
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   teamBotsSettings,
   TeamBotsSettingsSchema,
@@ -252,6 +255,9 @@ import {
   type TeamMcpRegistrySettings,
   type TextOptimizeFieldKind,
 } from "./bots.js";
+import { cloneDefaultDecisionProxyPolicy, DecisionProxyPolicySchema } from "./decision-proxy.js";
+
+export * from "./decision-proxy.js";
 
 export {
   BOT_AVATAR_MAX_BYTES,
@@ -298,8 +304,10 @@ export {
   formatBotTeamAttributedMessage,
   getBotStarterTemplate,
   getRecommendedHostSkillIdsForTemplate,
+  isDecisionProxyDirectory,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
@@ -313,6 +321,7 @@ export {
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   teamBotsSettings,
   TeamBotsSettingsSchema,
@@ -646,6 +655,7 @@ export const TeamCollabPoliciesSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).optional(),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
+  decisionProxy: DecisionProxyPolicySchema.optional(),
   botThreadTaskAutoArchiveHours: z
     .number()
     .int()
@@ -676,6 +686,9 @@ export const TeamCollabSettingsSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
+  decisionProxy: DecisionProxyPolicySchema.catch(() => cloneDefaultDecisionProxyPolicy()).default(
+    () => cloneDefaultDecisionProxyPolicy(),
+  ),
   soundAlerts: HostSoundAlertSettingsSchema.catch(() =>
     cloneDefaultHostSoundAlertSettings(),
   ).default(() => cloneDefaultHostSoundAlertSettings()),
@@ -719,6 +732,7 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   auditRetentionDays: 180,
   dailyMemberBudgetUsd: 0,
   dailyWorkspaceBudgetUsd: 0,
+  decisionProxy: cloneDefaultDecisionProxyPolicy(),
   soundAlerts: cloneDefaultHostSoundAlertSettings(),
   naming: cloneDefaultHostNamingSettings(),
   modelsDevEnabled: true,

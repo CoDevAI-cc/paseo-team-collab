@@ -1363,6 +1363,7 @@ export const AuditCategorySchema = z.enum([
   "workspace_lifecycle",
   "handoff",
   "budget_alert",
+  "decision_proxy",
 ]);
 export type AuditCategory = z.infer<typeof AuditCategorySchema>;
 
@@ -3186,6 +3187,7 @@ export type TeamCollabUsageBackfillCostOutput = z.infer<
 
 export * from "./bots.js";
 export * from "./bot-tasks.js";
+export * from "./decision-proxy.js";
 export * from "./bot-graph-model.js";
 export * from "./bot-contracts.js";
 export * from "./member-prefs.js";

@@ -5,6 +5,7 @@ import {
   BotReviewVerdictSchema,
   BotTaskThreadBriefSchema,
 } from "./bots.js";
+import { BotTaskAutoDecisionSummarySchema, BotTaskDecisionSchema } from "./decision-proxy.js";
 
 export const TEAM_COLLAB_TASK_ID_META_KEY = "team-collab.task-id" as const;
 export const TEAM_COLLAB_BOT_TASK_TIMELINE_KIND = "team-collab-bot-task-card" as const;
@@ -306,6 +307,8 @@ export const BotTaskEventKindSchema = z.enum([
   "dispatched_to_bot",
   "updated",
   "progress_note",
+  "decision_recorded",
+  "decision_overridden",
 ]);
 export type BotTaskEventKind = z.infer<typeof BotTaskEventKindSchema>;
 
@@ -507,6 +510,7 @@ export const BotTaskRecordSchema = z.object({
   outboundGroupKind: BotTaskOutboundGroupKindSchema.catch("root").optional(),
   rootTaskTitle: z.string().trim().max(160).nullable().catch(null).optional(),
   progress: BotTaskProgressSchema.optional(),
+  autoDecisionSummary: BotTaskAutoDecisionSummarySchema.optional(),
 });
 export type BotTaskRecord = z.infer<typeof BotTaskRecordSchema>;
 
@@ -527,6 +531,7 @@ export const BotTaskDetailSchema = z.object({
   delegations: z.array(BotTaskDelegationRunSchema).optional(),
   outboundDelegations: z.array(BotTaskDelegationRunSchema).optional(),
   completedItems: z.array(BotTaskCompletedItemSchema).optional(),
+  decisions: z.array(BotTaskDecisionSchema).default([]).optional(),
 });
 export type BotTaskDetail = z.infer<typeof BotTaskDetailSchema>;
 

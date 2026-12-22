@@ -77,6 +77,7 @@ import {
   type BotTaskService,
   type CallerTaskResolution,
 } from "./bot-task-service.js";
+import type { DecisionProxyService } from "./decision-proxy.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -86,6 +87,7 @@ export interface BotDelegationCoordinatorOptions {
   memoryStore: BotMemoryStore;
   botRuntime: BotRuntime;
   botTaskService?: BotTaskService;
+  decisionProxy?: DecisionProxyService;
   getScheduler: () => BotScheduler | null;
   usageLedger?: UsageLedger;
   attributionGuard?: AttributionGuard;
@@ -199,6 +201,7 @@ export class BotDelegationCoordinator {
   private readonly memoryStore: BotMemoryStore;
   private readonly botRuntime: BotRuntime;
   private readonly botTaskService?: BotTaskService;
+  private readonly decisionProxy?: DecisionProxyService;
   private readonly getScheduler: () => BotScheduler | null;
   private readonly usageLedger?: UsageLedger;
   private readonly attributionGuard?: AttributionGuard;
@@ -244,6 +247,7 @@ export class BotDelegationCoordinator {
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
     this.botTaskService = options.botTaskService;
+    this.decisionProxy = options.decisionProxy;
     this.getScheduler = options.getScheduler;
     this.usageLedger = options.usageLedger;
     this.attributionGuard = options.attributionGuard;
@@ -3534,6 +3538,39 @@ export class BotDelegationCoordinator {
     const isManagedByPlanGate = Array.from(this.activePlanGatesByRequestId.values()).some(
       (gate) => gate.delegationId === del.delegationId,
     );
+    if (
+      this.decisionProxy &&
+      nextStatus === "completed" &&
+      !isManagedByPlanGate &&
+      (verdict === "escalate_to_user" || (del.intent === "decision" && verdict === null))
+    ) {
+      const effectiveTaskId =
+        del.taskId?.trim() ||
+        this.memoryStore.findTaskIdsByLink("delegation", del.delegationId)[0] ||
+        null;
+      try {
+        const proxyRes = await this.decisionProxy.evaluateDelegationEscalation(
+          {
+            delegation: { ...del, taskId: effectiveTaskId },
+            bot,
+            summary,
+            verdict,
+          },
+          params.paseo,
+        );
+        if (proxyRes.decision?.taskId) {
+          this.botTaskService?.notifyDecisionUpdated(
+            proxyRes.decision.taskId,
+            del.botId,
+            "decision_recorded",
+            proxyRes.decision.createdAt,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[TeamCollab] Decision proxy evaluation failed (${del.delegationId}): ${msg}`);
+      }
+    }
     if (verdict === "escalate_to_user" && !isManagedByPlanGate) {
       void this.botNotifier
         ?.sendInAppNotification({
