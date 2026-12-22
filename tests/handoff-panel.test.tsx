@@ -461,7 +461,7 @@ describe("handoff-panel helpers and HandoffPanel interactions", () => {
     ]);
 
     // 2. Dual-mode Agent dispatch
-    const currentBtn = findPressableByText(renderer.root, "Send annotations to current session");
+    const currentBtn = findPressableByText(renderer.root, "Send to current session");
     await act(async () => {
       await currentBtn.props.onPress();
     });
@@ -469,12 +469,33 @@ describe("handoff-panel helpers and HandoffPanel interactions", () => {
     expect(currentSessionPrompts[0]).toContain(".paseo/HANDOFF.md");
     expect(currentSessionPrompts[0]).toContain("Handle expired state nonce without throwing");
 
-    const newBtn = findPressableByText(renderer.root, "Start new session for annotations");
+    const newBtn = findPressableByText(renderer.root, "New session");
     await act(async () => {
       await newBtn.props.onPress();
     });
     expect(newSessionPrompts).toHaveLength(1);
     expect(newSessionPrompts[0]).toContain(".paseo/HANDOFF.md");
+
+    // Layout centering (maxWidth 880) & soft tinted annotation card (neutral border)
+    const innerContainer = renderer.root.find(
+      (node) => node.props?.testID === "handoff-panel-inner",
+    );
+    const innerFlatStyle = Array.isArray(innerContainer.props.style)
+      ? Object.assign({}, ...innerContainer.props.style.filter(Boolean))
+      : innerContainer.props.style;
+    expect(innerFlatStyle).toMatchObject({
+      width: "100%",
+      maxWidth: 880,
+      alignSelf: "center",
+    });
+    const openActionCard = renderer.root.find(
+      (node) => node.props?.testID === "handoff-annotation-card-ann_open_1",
+    );
+    const annCardStyle = Array.isArray(openActionCard.props.style)
+      ? Object.assign({}, ...openActionCard.props.style.filter(Boolean))
+      : openActionCard.props.style;
+    expect(annCardStyle.borderColor).toBe(MOCK_THEME.colors.border);
+    expect(String(annCardStyle.backgroundColor)).toMatch(/^rgba\(/);
 
     // 3. Add anchored annotation on a section
     const addButtons = renderer.root.findAll(

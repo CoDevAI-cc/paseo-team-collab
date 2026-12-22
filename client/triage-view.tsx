@@ -2,7 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginHostNavigationActions, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTeamWorkspaceLabel,
   normalizeTeamSlug,
@@ -22,7 +22,7 @@ import {
   type FederatedTriageResult,
   type FederatedWorkspaceHandoff,
 } from "./federated-observability.js";
-import { HandoffBriefCard } from "./handoff-card.js";
+import { formatHandoffBriefText } from "./handoff-card.js";
 import {
   callHostHandoffClaim,
   openHostHandoffPanel,
@@ -529,17 +529,13 @@ export const TriageView = memo(function TriageView({
         ) : null}
 
         {handoff ? (
-          <HandoffBriefCard
+          <TriageRightBrief
             brief={handoff}
             hostLabel={showHostBadge ? item.hostLabel : null}
             workspaceTitle={item.title}
-            compact={layout.compact}
+            mono={mono}
             theme={theme}
             layout={layout}
-            canClaim={canClaimItem}
-            claimBusy={isClaimBusy}
-            onClaim={canClaimItem ? () => void handleClaimItem(item) : undefined}
-            onOpenHandoff={item.workspaceId ? () => handleOpenHandoffForItem(item) : undefined}
           />
         ) : null}
       </View>
@@ -575,8 +571,8 @@ export const TriageView = memo(function TriageView({
       ) : null}
 
       {/* Filter Capsules */}
-      <View style={styles.filterRow}>
-        {filterOptions.map((opt) => {
+      {(() => {
+        const filterPillNodes = filterOptions.map((opt) => {
           const selected = filter === opt.id;
           return (
             <Pressable
@@ -624,8 +620,22 @@ export const TriageView = memo(function TriageView({
               </Text>
             </Pressable>
           );
-        })}
-      </View>
+        });
+        if (layout.compact) {
+          return (
+            <ScrollView
+              testID="triage-filter-scroll"
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.filterScrollCompact}
+              contentContainerStyle={styles.filterRowCompact}
+            >
+              {filterPillNodes}
+            </ScrollView>
+          );
+        }
+        return <View style={styles.filterRow}>{filterPillNodes}</View>;
+      })()}
 
       {/* Main Content Area: Error / Refreshing / Initial Loading / Empty / Data */}
       {error ? (
@@ -724,15 +734,6 @@ export const TriageView = memo(function TriageView({
                   layout={layout}
                   onSelect={() => setSelectedKey((prev) => (prev === key ? null : key))}
                   onMarkRead={(action) => void handleMarkRead(item, action)}
-                  onOpenAgent={
-                    navigation?.openAgent
-                      ? () =>
-                          navigation.openAgent({
-                            agentId: item.agentId,
-                            serverId: item.hostId,
-                          })
-                      : undefined
-                  }
                 />
                 {isExpanded ? renderDetailContent(item) : null}
               </View>
@@ -759,15 +760,6 @@ export const TriageView = memo(function TriageView({
                   layout={layout}
                   onSelect={() => setSelectedKey(key)}
                   onMarkRead={(action) => void handleMarkRead(item, action)}
-                  onOpenAgent={
-                    navigation?.openAgent
-                      ? () =>
-                          navigation.openAgent({
-                            agentId: item.agentId,
-                            serverId: item.hostId,
-                          })
-                      : undefined
-                  }
                 />
               );
             })}
@@ -826,6 +818,184 @@ export const CacheWarmthPill = memo(function CacheWarmthPill({
   );
 });
 
+const TriageRightBrief = memo(function TriageRightBrief({
+  brief,
+  hostLabel,
+  workspaceTitle,
+  mono,
+  theme,
+  layout,
+}: {
+  brief: FederatedWorkspaceHandoff;
+  hostLabel: string | null;
+  workspaceTitle: string | null;
+  mono: string;
+  theme: PluginTheme;
+  layout: PluginHostProps["layout"];
+}) {
+  const { t } = useTeamCollabTranslation();
+  const toast = useToast();
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    const text = formatHandoffBriefText(brief, {
+      hostLabel,
+      workspaceTitle,
+      t: (key, params) => t(key, params),
+    });
+    if (!text) return;
+    void copyText(text).then(
+      () => {
+        setCopied(true);
+        toast.show(t("handoff.toastCopied"), { variant: "success" });
+        if (copiedTimerRef.current !== null) {
+          clearTimeout(copiedTimerRef.current);
+        }
+        copiedTimerRef.current = setTimeout(() => {
+          copiedTimerRef.current = null;
+          setCopied(false);
+        }, 1800);
+      },
+      () => {
+        toast.error(t("handoff.toastCopyFailed"));
+      },
+    );
+  }, [brief, hostLabel, t, toast, workspaceTitle]);
+
+  const toDisplay =
+    brief.currentOwnerName ??
+    (brief.pendingTeamId ? t("handoff.pendingTeamTag", { team: brief.pendingTeamId }) : null);
+  let ownerFlowText: string | null = null;
+  if (brief.previousOwnerName && toDisplay) {
+    ownerFlowText = t("handoff.ownerTransition", {
+      from: brief.previousOwnerName,
+      to: toDisplay,
+    });
+  } else if (brief.previousOwnerName) {
+    ownerFlowText = t("handoff.previousOwnerOnly", { from: brief.previousOwnerName });
+  } else if (brief.lastTurnOwnerName) {
+    ownerFlowText = t("handoff.lastContributor", { name: brief.lastTurnOwnerName });
+  }
+
+  let branchSegment: string | null = brief.branch ?? null;
+  if (branchSegment && brief.isDirty === true) {
+    const suffix =
+      brief.dirtyFileCount && brief.dirtyFileCount > 0
+        ? t("handoff.dirtyFilesCount", { count: brief.dirtyFileCount })
+        : t("handoff.dirtyTag");
+    branchSegment = `${branchSegment} (${suffix})`;
+  } else if (branchSegment && brief.isDirty === false) {
+    branchSegment = `${branchSegment} (${t("handoff.cleanTag")})`;
+  }
+
+  const hopCount = Math.max(0, brief.hopCount ?? 0);
+  const openAnnotationCount = Math.max(0, brief.openAnnotationCount ?? 0);
+  const changedFilesList = brief.changedFiles?.files ?? [];
+  const totalChangedFiles = brief.changedFiles
+    ? Math.max(brief.changedFiles.totalFiles, changedFilesList.length)
+    : 0;
+
+  const briefParts = [
+    ownerFlowText,
+    hostLabel,
+    branchSegment,
+    hopCount > 1 ? t("handoff.hopCountTag", { count: hopCount }) : null,
+    openAnnotationCount > 0
+      ? t("handoff.openAnnotationsTag", { count: openAnnotationCount })
+      : null,
+    totalChangedFiles > 0 ? t("triage.changedFilesShort", { count: totalChangedFiles }) : null,
+  ].filter((part): part is string => Boolean(part && part.trim()));
+
+  return (
+    <View
+      testID="triage-right-brief"
+      style={[
+        styles.briefCard,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+        },
+      ]}
+    >
+      <View style={styles.briefHeaderRow}>
+        <View style={styles.briefHeaderLeft}>
+          <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
+          <Text numberOfLines={1} style={[styles.briefTitle, { color: theme.colors.foreground }]}>
+            {t("handoff.title")}
+          </Text>
+          {brief.lastTurnAt ? (
+            <Text
+              numberOfLines={1}
+              style={[styles.cardTime, { color: theme.colors.foregroundMuted, fontFamily: mono }]}
+            >
+              {formatShortTimestamp(brief.lastTurnAt)}
+            </Text>
+          ) : null}
+        </View>
+        <ActionButton
+          label={copied ? t("handoff.copiedAction") : t("handoff.copyAction")}
+          icon={copied ? "Check" : "Copy"}
+          variant="outline"
+          compactSize
+          theme={theme}
+          compactLayout={layout.compact}
+          onPress={handleCopy}
+        />
+      </View>
+
+      {briefParts.length > 0 ? (
+        <Text
+          testID="triage-right-brief-line"
+          numberOfLines={1}
+          style={[styles.briefMetaLine, { color: theme.colors.foregroundMuted, fontFamily: mono }]}
+        >
+          {briefParts.join(" · ")}
+        </Text>
+      ) : null}
+
+      {brief.blockingSummary ? (
+        <Text style={[styles.briefText, { color: theme.colors.statusWarning }]}>
+          {brief.blockingSummary}
+        </Text>
+      ) : null}
+
+      {brief.note ? (
+        <Text numberOfLines={4} style={[styles.briefText, { color: theme.colors.foreground }]}>
+          {brief.note}
+        </Text>
+      ) : null}
+
+      {brief.resultSummary ? (
+        <Text
+          numberOfLines={layout.compact ? 3 : 6}
+          style={[styles.briefText, { color: theme.colors.foregroundMuted }]}
+        >
+          {brief.resultSummary}
+        </Text>
+      ) : null}
+
+      {!brief.resultSummary && brief.promptPreview ? (
+        <Text
+          numberOfLines={layout.compact ? 2 : 4}
+          style={[styles.briefText, { color: theme.colors.foregroundMuted }]}
+        >
+          {brief.promptPreview}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
+
 const TriageItemCard = memo(function TriageItemCard({
   item,
   selected,
@@ -837,7 +1007,6 @@ const TriageItemCard = memo(function TriageItemCard({
   layout,
   onSelect,
   onMarkRead,
-  onOpenAgent,
 }: {
   item: FederatedTriageItem;
   selected: boolean;
@@ -849,7 +1018,6 @@ const TriageItemCard = memo(function TriageItemCard({
   layout: PluginHostProps["layout"];
   onSelect(): void;
   onMarkRead(action: TriageMarkReadAction): void;
-  onOpenAgent?: () => void;
 }) {
   const { t } = useTeamCollabTranslation();
 
@@ -1112,55 +1280,46 @@ const TriageItemCard = memo(function TriageItemCard({
       </Pressable>
 
       {/* Sibling #2: Card Quick Actions Bar */}
-      <View style={[styles.cardFooterRow, { borderTopColor: theme.colors.border }]}>
-        {canMarkRead ? (
-          <ActionButton
-            label={t("triage.markReadAction")}
-            icon="Check"
-            variant="ghost"
-            compactSize
-            disabled={busyMarkKey === `${baseKey}:read`}
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => onMarkRead("read")}
-          />
-        ) : null}
-        {canAck ? (
-          <ActionButton
-            label={t("triage.acknowledgeAction")}
-            icon="Check"
-            variant="ghost"
-            compactSize
-            disabled={busyMarkKey === `${baseKey}:ack`}
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => onMarkRead("ack")}
-          />
-        ) : null}
-        {canSnooze ? (
-          <ActionButton
-            label={t("triage.snooze1hAction")}
-            icon="Clock"
-            variant="ghost"
-            compactSize
-            disabled={busyMarkKey === `${baseKey}:snooze_1h`}
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => onMarkRead("snooze_1h")}
-          />
-        ) : null}
-        {onOpenAgent ? (
-          <ActionButton
-            label={t("triage.openAgentAction")}
-            icon="ExternalLink"
-            variant="ghost"
-            compactSize
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={onOpenAgent}
-          />
-        ) : null}
-      </View>
+      {canMarkRead || canAck || canSnooze ? (
+        <View style={[styles.cardFooterRow, { borderTopColor: theme.colors.border }]}>
+          {canMarkRead ? (
+            <ActionButton
+              label={t("triage.markReadAction")}
+              icon="Check"
+              variant="ghost"
+              compactSize
+              disabled={busyMarkKey === `${baseKey}:read`}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => onMarkRead("read")}
+            />
+          ) : null}
+          {canAck ? (
+            <ActionButton
+              label={t("triage.acknowledgeAction")}
+              icon="Check"
+              variant="ghost"
+              compactSize
+              disabled={busyMarkKey === `${baseKey}:ack`}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => onMarkRead("ack")}
+            />
+          ) : null}
+          {canSnooze ? (
+            <ActionButton
+              label={t("triage.snooze1hAction")}
+              icon="Clock"
+              variant="ghost"
+              compactSize
+              disabled={busyMarkKey === `${baseKey}:snooze_1h`}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => onMarkRead("snooze_1h")}
+            />
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -1187,6 +1346,48 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8,
+  },
+  filterScrollCompact: {
+    flexGrow: 0,
+  },
+  filterRowCompact: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  briefCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  briefHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  briefHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  briefTitle: {
+    fontSize: 13,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  briefMetaLine: {
+    fontSize: 11,
+    lineHeight: 16,
+    fontVariant: ["tabular-nums"],
+  },
+  briefText: {
+    fontSize: 12,
+    lineHeight: 18,
   },
   filterPill: {
     flexDirection: "row",

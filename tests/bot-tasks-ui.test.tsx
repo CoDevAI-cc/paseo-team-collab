@@ -4090,6 +4090,17 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     ).toHaveLength(0);
     expect(collectText(rootCard)).not.toContain(privateSecretText);
 
+    // Single unified Tasks progress bar + plain-text Runs subtitle
+    expect(findAllByTestIdUnique(rootCard, "bot-task-progress-bar-tsk_prog_root")).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(rootCard, "bot-task-progress-tasks-label-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(rootCard, "bot-task-progress-runs-subtitle-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksProgressRunsSubtitle");
+
     // Child row Self + Subtree chips
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-progress-child-tsk_prog_child"),
@@ -4098,22 +4109,13 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       findAllByTestIdUnique(panelRenderer.root, "bot-task-child-subtree-chip-tsk_prog_child"),
     ).toHaveLength(1);
 
-    // Expand root completed preview -> displays Prior delivery
-    await act(async () => {
-      panelRenderer.root
-        .find(
-          (n) =>
-            n.type === Pressable &&
-            n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
-        )
-        .props.onPress();
-    });
-    await flushUi();
+    // 3-level nested Completed Items toggle and Auto-backfilled jargon are hidden in collapsed state
     expect(
-      collectText(
-        findAllByTestIdUnique(panelRenderer.root, "bot-task-root-completed-list-tsk_prog_root")[0]!,
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
       ),
-    ).toContain("bots.tasksPriorDeliveryBadge");
+    ).toHaveLength(0);
+    expect(collectText(rootCard)).not.toContain("bots.tasksAutoBackfillBadge");
 
     // Expand full 3-section detail view
     await act(async () => {
@@ -4133,6 +4135,11 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root"),
     ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksPriorDeliveryBadge");
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
     ).toHaveLength(1);

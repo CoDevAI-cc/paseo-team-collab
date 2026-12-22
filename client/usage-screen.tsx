@@ -1451,6 +1451,10 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     triggerRefresh,
   ]);
 
+  const backfillCostLabel = backfillingCost
+    ? t("usage.backfillingCostButton")
+    : t("usage.backfillCostButton");
+
   return (
     <ScrollView
       style={[styles.scrollRoot, { backgroundColor: theme.colors.surface0 }]}
@@ -2055,11 +2059,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                 <Pressable
                   testID="usage-more-option-backfill"
                   accessibilityRole="button"
-                  accessibilityLabel={
-                    backfillingCost
-                      ? t("usage.backfillingCostButton")
-                      : t("usage.backfillCostButton")
-                  }
+                  accessibilityLabel={backfillCostLabel}
                   disabled={backfillingCost}
                   onPress={() => {
                     setMoreMenuOpen(false);
@@ -2077,9 +2077,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                   <View style={styles.pickerRowLeft}>
                     <Icon name="RefreshCw" size={14} color={theme.colors.foregroundMuted} />
                     <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
-                      {backfillingCost
-                        ? t("usage.backfillingCostButton")
-                        : t("usage.backfillCostButton")}
+                      {backfillCostLabel}
                     </Text>
                   </View>
                 </Pressable>

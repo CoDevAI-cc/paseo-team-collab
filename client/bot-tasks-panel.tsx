@@ -499,9 +499,6 @@ export function BotTasksPanel({
   const [collapsedGroupIds, setCollapsedGroupIds] = useState<Record<string, boolean>>({});
   const [legacyGroupExpanded, setLegacyGroupExpanded] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
-  const [expandedCompletedTaskIds, setExpandedCompletedTaskIds] = useState<Record<string, boolean>>(
-    {},
-  );
   const [taskDetailById, setTaskDetailById] = useState<Record<string, BotTaskDetail>>({});
   const [detailLoadingTaskId, setDetailLoadingTaskId] = useState<string | null>(null);
   const [detailErrorByTaskId, setDetailErrorByTaskId] = useState<Record<string, string>>({});
@@ -569,7 +566,6 @@ export function BotTasksPanel({
       setCollapsedGroupIds({});
       setLegacyGroupExpanded(false);
       setExpandedTaskId(null);
-      setExpandedCompletedTaskIds({});
       setTaskDetailById({});
       setDetailLoadingTaskId(null);
       setDetailErrorByTaskId({});
@@ -919,7 +915,7 @@ export function BotTasksPanel({
       }
       emitChanged();
       await loadTasks({ silent: true });
-      if (expandedTaskId === task.taskId || expandedCompletedTaskIds[task.taskId]) {
+      if (expandedTaskId === task.taskId) {
         void loadTaskDetail(task.taskId, { force: true });
       }
     } catch (error) {
@@ -1265,17 +1261,6 @@ export function BotTasksPanel({
     [expandedTaskId, loadTaskDetail],
   );
 
-  const toggleRootCompleted = useCallback(
-    (taskId: string) => {
-      const nextExpanded = !expandedCompletedTaskIds[taskId];
-      setExpandedCompletedTaskIds((prev) => ({ ...prev, [taskId]: nextExpanded }));
-      if (nextExpanded && !taskDetailById[taskId]) {
-        void loadTaskDetail(taskId);
-      }
-    },
-    [expandedCompletedTaskIds, loadTaskDetail, taskDetailById],
-  );
-
   const urgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
   const totalReviewCount = urgentReviewCount + (counts.pendingConfirm ?? 0);
   const receivedActiveCount = counts.receivedActive ?? counts.active;
@@ -1511,13 +1496,6 @@ export function BotTasksPanel({
           !subtree?.stuck &&
           subtree.done > 0),
       );
-    const rootCompletedExpanded = Boolean(expandedCompletedTaskIds[task.taskId]);
-    const hasPossibleCompletedItems =
-      task.deliverables.length > 0 ||
-      Boolean(task.openspecRef) ||
-      delegationRunCount > 0 ||
-      (detail?.completedItems?.length ?? 0) > 0;
-
     const callerBotId = resolveCallerBotId(task, bot.id);
     const outboundTarget = resolveOutboundTarget(task, bot.id, detail);
     const showAttachRootBtn =
@@ -1724,19 +1702,6 @@ export function BotTasksPanel({
               </View>
             );
           })}
-
-          {task.autoCreateSource === "delegation_caller_backfill" ? (
-            <View
-              style={[
-                styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {t("bots.tasksAutoBackfillBadge")}
-              </Text>
-            </View>
-          ) : null}
 
           {depthLimitReached ? (
             <View
@@ -1976,42 +1941,39 @@ export function BotTasksPanel({
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
             ]}
           >
-            <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
-              {t("bots.tasksProgressSummary", {
+            <Text
+              testID={`bot-task-progress-tasks-label-${task.taskId}`}
+              style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}
+            >
+              {t("bots.tasksProgressTasksLine", {
                 done: subtree.done,
                 total: subtree.effectiveTotal,
-                execDone: execTotals.done,
-                execTotal: execTotals.total,
               })}
             </Text>
-            <View style={styles.dualLaneTracks}>
-              <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    {
-                      width: `${getRatioPct(subtree.done, subtree.effectiveTotal)}%`,
-                      backgroundColor:
-                        subtree.blocked > 0
-                          ? theme.colors.statusDanger
-                          : theme.colors.statusSuccess,
-                    },
-                  ]}
-                />
-              </View>
-              <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    {
-                      width: `${getRatioPct(execTotals.done, execTotals.total)}%`,
-                      backgroundColor:
-                        execTotals.failed > 0 ? theme.colors.statusDanger : theme.colors.accent,
-                    },
-                  ]}
-                />
-              </View>
+            <View
+              testID={`bot-task-progress-bar-${task.taskId}`}
+              style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}
+            >
+              <View
+                style={[
+                  styles.progressFill,
+                  {
+                    width: `${getRatioPct(subtree.done, subtree.effectiveTotal)}%`,
+                    backgroundColor:
+                      subtree.blocked > 0 ? theme.colors.statusDanger : theme.colors.statusSuccess,
+                  },
+                ]}
+              />
             </View>
+            <Text
+              testID={`bot-task-progress-runs-subtitle-${task.taskId}`}
+              style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+            >
+              {t("bots.tasksProgressRunsSubtitle", {
+                done: execTotals.done,
+                total: execTotals.total,
+              })}
+            </Text>
             <View style={styles.chipLineRow}>
               {subtree.blockedReasons.length > 0 ? (
                 <View
@@ -2072,56 +2034,6 @@ export function BotTasksPanel({
                 </Text>
               ) : null}
             </View>
-
-            {hasPossibleCompletedItems ? (
-              <>
-                <Pressable
-                  testID={`bot-task-root-completed-toggle-${task.taskId}`}
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: rootCompletedExpanded }}
-                  onPress={() => toggleRootCompleted(task.taskId)}
-                  style={styles.inlineToggleBtn}
-                >
-                  <Icon
-                    name={rootCompletedExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={11}
-                    color={theme.colors.accent}
-                  />
-                  <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.accent }}>
-                    {t("bots.tasksCompletedItemsSection", {
-                      count: detail?.completedItems?.length ?? task.deliverables.length,
-                    })}
-                  </Text>
-                </Pressable>
-                {rootCompletedExpanded ? (
-                  <View
-                    testID={`bot-task-root-completed-list-${task.taskId}`}
-                    style={styles.detailListGap}
-                  >
-                    {(() => {
-                      if (detailLoading && !detail) {
-                        return <Loading />;
-                      }
-                      if (detailError && !detail) {
-                        return (
-                          <Text style={{ fontSize: 10, color: theme.colors.statusDanger }}>
-                            {detailError}
-                          </Text>
-                        );
-                      }
-                      if (completedItems.length > 0) {
-                        return completedItems.map(renderCompletedItemRow);
-                      }
-                      return (
-                        <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                          {t("bots.tasksDetailEmptyCompleted")}
-                        </Text>
-                      );
-                    })()}
-                  </View>
-                ) : null}
-              </>
-            ) : null}
           </View>
         ) : null}
 
@@ -2640,6 +2552,22 @@ export function BotTasksPanel({
             {detailLoading && !detail ? <Loading /> : null}
             {detailError && !detail ? (
               <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>{detailError}</Text>
+            ) : null}
+
+            {task.autoCreateSource === "delegation_caller_backfill" ? (
+              <View style={styles.chipLineRow}>
+                <View
+                  testID={`bot-task-auto-backfill-${task.taskId}`}
+                  style={[
+                    styles.metaChip,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {t("bots.tasksAutoBackfillBadge")}
+                  </Text>
+                </View>
+              </View>
             ) : null}
 
             {resolvedThreads.length > 1 ? (
@@ -4357,9 +4285,6 @@ const styles = StyleSheet.create({
     padding: 8,
     gap: 6,
   },
-  dualLaneTracks: {
-    gap: 4,
-  },
   progressTrack: {
     height: 4,
     borderRadius: 999,
@@ -4368,12 +4293,6 @@ const styles = StyleSheet.create({
   progressFill: {
     height: 4,
     borderRadius: 999,
-  },
-  inlineToggleBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    alignSelf: "flex-start",
   },
   moreBtn: {
     width: 24,

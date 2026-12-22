@@ -477,6 +477,20 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
 
     // 2. Restart rollover notice renders and clicking action triggers onRolloverThread
     expect(collectText(mcpRenderer.root)).toContain("bots.mcpRestartNotice");
+    const legacyMcpSwitch = mcpRenderer.root.find(
+      (n) => n.props?.testID === "bot-mcp-binding-switch-legacy-mcp",
+    );
+    expect(legacyMcpSwitch.props.value).toBe(false);
+    expect(collectText(mcpRenderer.root)).not.toMatch(/\b(ON|OFF)\b/);
+    await act(async () => {
+      await legacyMcpSwitch.props.onValueChange(true);
+    });
+    expect(updateCalls[updateCalls.length - 1]).toEqual(
+      expect.objectContaining({
+        botId: "conductor-1",
+        mcpBindings: expect.arrayContaining([{ templateId: "legacy-mcp", enabled: true }]),
+      }),
+    );
     await act(async () => {
       await mcpRenderer.root
         .findAll((n) => typeof n.props?.onPress === "function")
