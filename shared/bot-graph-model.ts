@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   BotAvatarSchema,
   BotIdSchema,
+  BotReviewVerdictSchema,
   BotRuntimeStatusSchema,
   BotScopeSchema,
   BotTaskThreadBriefSchema,
@@ -14,10 +15,12 @@ import {
   BotTaskDriftReasonSchema,
   BotTaskDriftStateSchema,
   BotTaskExecutionSummarySchema,
+  BotTaskExecutorKindSchema,
   BotTaskIdSchema,
   BotTaskLinkRuntimeStatusSchema,
   BotTaskLinkSchema,
   BotTaskPrioritySchema,
+  BotTaskProgressSchema,
   BotTaskStatusSchema,
   BotTaskUnmetDependencySchema,
 } from "./bot-tasks.js";
@@ -25,6 +28,16 @@ import { TriagePermissionSummarySchema } from "./permission-view.js";
 
 export const BOT_GRAPH_HISTORY_WINDOW_DAYS = 30 as const;
 export const BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT = 5 as const;
+
+export const BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT = 3 as const;
+export const BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS = 24 as const;
+export const BOT_GRAPH_TOPOLOGY_MAX_TASKS_PER_THREAD = 3 as const;
+export const BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS = 40 as const;
+export const BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_EDGES = 120 as const;
+
+export const BOT_GRAPH_TASK_FLOW_MAX_ROOTS = 6 as const;
+export const BOT_GRAPH_TASK_FLOW_MAX_NODES = 180 as const;
+export const BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS = 3 as const;
 
 export const BotGraphSeveritySchema = z.enum(["normal", "warning", "danger"]);
 export type BotGraphSeverity = z.infer<typeof BotGraphSeveritySchema>;
@@ -250,6 +263,15 @@ export const BotGraphTopologyWorkspaceGroupSchema = z.object({
 export type BotGraphTopologyWorkspaceGroup = z.infer<typeof BotGraphTopologyWorkspaceGroupSchema>;
 
 export const BotGraphEdgeKindSchema = z.enum([
+  "member_thread",
+  "trigger_thread",
+  "thread_task",
+  "delegation",
+  "cross_bot_task",
+  "task_event",
+  "agent_dispatch",
+  "workspace_link",
+  "handoff",
   "member_bot",
   "trigger_bot",
   "bot_bot_active",
@@ -258,6 +280,129 @@ export const BotGraphEdgeKindSchema = z.enum([
   "bot_agent",
 ]);
 export type BotGraphEdgeKind = z.infer<typeof BotGraphEdgeKindSchema>;
+
+export const BotGraphEdgeLayerSchema = z.enum(["active", "history_30d"]);
+export type BotGraphEdgeLayer = z.infer<typeof BotGraphEdgeLayerSchema>;
+
+export const BotGraphTopologyEdgeFilterSchema = z.enum([
+  "all",
+  "delegation",
+  "cross_bot_task",
+  "agent_dispatch",
+  "handoff",
+  "trigger",
+  "task_event",
+]);
+export type BotGraphTopologyEdgeFilter = z.infer<typeof BotGraphTopologyEdgeFilterSchema>;
+
+export const BotGraphTopologyThreadTriggerSourceSchema = z.enum([
+  "member",
+  "delegation",
+  "schedule",
+  "event",
+  "system",
+]);
+export type BotGraphTopologyThreadTriggerSource = z.infer<
+  typeof BotGraphTopologyThreadTriggerSourceSchema
+>;
+
+export const BotGraphTopologyThreadNodeSchema = z.object({
+  nodeKey: z.string().min(1),
+  threadId: z.string().min(1),
+  botId: z.string().min(1),
+  agentId: z.string().min(1),
+  title: z.string().min(1),
+  kind: BotThreadKindSchema.catch("human").default("human"),
+  triggerSource: BotGraphTopologyThreadTriggerSourceSchema.catch("member").default("member"),
+  lifecycleState: BotTaskThreadLifecycleStateSchema.catch("active").default("active"),
+  runtimeStatus: BotRuntimeStatusSchema.catch("idle").default("idle"),
+  isPrimary: z.boolean().default(false),
+  needsReply: z.boolean().default(false),
+  waitingSince: z.string().nullable().default(null),
+  waitingDurationMs: z.number().nonnegative().nullable().default(null),
+  lastActivityAt: z.string().min(1),
+  taskCount: z.number().int().nonnegative().default(0),
+  outboundCount: z.number().int().nonnegative().default(0),
+  foldedTaskCount: z.number().int().nonnegative().default(0),
+  isExpanded: z.boolean().default(true),
+  relatedRootTaskIds: z.array(z.string()).default([]),
+});
+export type BotGraphTopologyThreadNode = z.infer<typeof BotGraphTopologyThreadNodeSchema>;
+
+export const BotGraphTopologyTaskNodeSchema = z.object({
+  nodeKey: z.string().min(1),
+  taskId: BotTaskIdSchema,
+  rootTaskId: BotTaskIdSchema,
+  threadId: z.string().nullable().default(null),
+  ownerBotId: z.string().min(1),
+  title: z.string().min(1),
+  status: BotTaskStatusSchema,
+  driftState: BotTaskDriftStateSchema.catch("none").default("none"),
+  executorKind: BotTaskExecutorKindSchema.catch("self").default("self"),
+  executorKinds: z.array(BotTaskExecutorKindSchema).optional(),
+  delegationDepth: z.number().int().min(0).max(8).catch(0).default(0),
+  delegationDepthLimitReached: z.boolean().catch(false).default(false),
+  delegationRunCount: z.number().int().nonnegative().catch(0).default(0),
+  reopenCount: z.number().int().nonnegative().catch(0).default(0),
+  isExpanded: z.boolean().default(true),
+});
+export type BotGraphTopologyTaskNode = z.infer<typeof BotGraphTopologyTaskNodeSchema>;
+
+export const BotGraphTopologyHandoffTargetNodeSchema = z.object({
+  nodeKey: z.string().min(1),
+  targetKind: z.enum(["member", "team"]),
+  targetId: z.string().min(1),
+  label: z.string().min(1),
+  activeCount: z.number().int().nonnegative().default(0),
+  relatedTaskIds: z.array(z.string()).default([]),
+  relatedRootTaskIds: z.array(z.string()).default([]),
+});
+export type BotGraphTopologyHandoffTargetNode = z.infer<
+  typeof BotGraphTopologyHandoffTargetNodeSchema
+>;
+
+function topologyThreadUrgencyRank(thread: BotGraphTopologyThreadNode): number {
+  if (thread.runtimeStatus === "waiting_permission") return 0;
+  if (thread.needsReply || thread.runtimeStatus === "needs_input") return 1;
+  if (thread.runtimeStatus === "error") return 2;
+  if (thread.outboundCount > 0) return 3;
+  if (thread.runtimeStatus === "running") return 4;
+  if (thread.lifecycleState === "ready_to_archive") return 6;
+  return 5;
+}
+
+export function sortBotGraphTopologyThreads(
+  threads: readonly BotGraphTopologyThreadNode[],
+): BotGraphTopologyThreadNode[] {
+  return [...threads].sort((a, b) => {
+    const rankA = topologyThreadUrgencyRank(a);
+    const rankB = topologyThreadUrgencyRank(b);
+    if (rankA !== rankB) return rankA - rankB;
+
+    if (rankA <= 1) {
+      const waitA = a.waitingSince ? Date.parse(a.waitingSince) : Number.NaN;
+      const waitB = b.waitingSince ? Date.parse(b.waitingSince) : Number.NaN;
+      const validA = Number.isFinite(waitA);
+      const validB = Number.isFinite(waitB);
+      if (validA && validB && waitA !== waitB) {
+        return waitA - waitB;
+      }
+      if (validA !== validB) {
+        return validA ? -1 : 1;
+      }
+      const actCmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+      if (actCmp !== 0) return actCmp;
+      return a.threadId.localeCompare(b.threadId);
+    }
+
+    const actCmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+    if (actCmp !== 0) return actCmp;
+    if (a.isPrimary !== b.isPrimary) {
+      return a.isPrimary ? -1 : 1;
+    }
+    return a.threadId.localeCompare(b.threadId);
+  });
+}
 
 export const BotGraphEdgeItemSummarySchema = z.object({
   kind: z.enum(["task", "delegation", "event", "handoff"]),
@@ -272,6 +417,7 @@ export type BotGraphEdgeItemSummary = z.infer<typeof BotGraphEdgeItemSummarySche
 export const BotGraphTopologyEdgeSchema = z.object({
   edgeKey: z.string().min(1),
   kind: BotGraphEdgeKindSchema,
+  layer: BotGraphEdgeLayerSchema.catch("active").optional(),
   fromNodeKey: z.string().min(1),
   toNodeKey: z.string().min(1),
   count: z.number().int().positive().default(1),
@@ -294,6 +440,7 @@ export const BotGraphRootTaskChoiceSchema = z.object({
   driftAlertTasks: z.number().int().nonnegative().default(0),
   pendingConfirmTasks: z.number().int().nonnegative().catch(0).optional(),
   updatedAt: z.string(),
+  progress: BotTaskProgressSchema.optional(),
 });
 export type BotGraphRootTaskChoice = z.infer<typeof BotGraphRootTaskChoiceSchema>;
 
@@ -306,6 +453,13 @@ export const BotGraphTopologyPayloadSchema = z.object({
   workspaceGroups: z.array(BotGraphTopologyWorkspaceGroupSchema).default([]),
   edges: z.array(BotGraphTopologyEdgeSchema).default([]),
   rootTaskChoices: z.array(BotGraphRootTaskChoiceSchema).default([]),
+  threads: z.array(BotGraphTopologyThreadNodeSchema).catch([]).optional(),
+  tasks: z.array(BotGraphTopologyTaskNodeSchema).catch([]).optional(),
+  handoffTargets: z.array(BotGraphTopologyHandoffTargetNodeSchema).catch([]).optional(),
+  autoFolded: z.boolean().catch(false).optional(),
+  hiddenHistoryEdgeCount: z.number().int().nonnegative().catch(0).optional(),
+  foldedThreadCount: z.number().int().nonnegative().catch(0).optional(),
+  foldedTaskCount: z.number().int().nonnegative().catch(0).optional(),
 });
 export type BotGraphTopologyPayload = z.infer<typeof BotGraphTopologyPayloadSchema>;
 
@@ -353,6 +507,15 @@ export const BotGraphTaskFlowNodeSchema = z.object({
   mountedAgents: z.array(BotGraphTopologyAgentSummarySchema).default([]),
   sourceThreadId: z.string().trim().max(128).nullable().optional(),
   linkedThreads: z.array(BotTaskThreadBriefSchema).optional(),
+  executorKind: BotTaskExecutorKindSchema.catch("self").optional(),
+  executorKinds: z.array(BotTaskExecutorKindSchema).optional(),
+  executorTargetLabel: z.string().trim().max(160).nullable().catch(null).optional(),
+  delegationRunCount: z.number().int().nonnegative().catch(0).optional(),
+  latestDelegationVerdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
+  delegationDepth: z.number().int().min(0).max(8).catch(0).optional(),
+  delegationDepthLimitReached: z.boolean().catch(false).optional(),
+  reopenCount: z.number().int().nonnegative().catch(0).optional(),
+  progress: BotTaskProgressSchema.optional(),
 });
 export type BotGraphTaskFlowNode = z.infer<typeof BotGraphTaskFlowNodeSchema>;
 
@@ -369,6 +532,15 @@ export const BotGraphTaskFlowEdgeSchema = z.object({
 });
 export type BotGraphTaskFlowEdge = z.infer<typeof BotGraphTaskFlowEdgeSchema>;
 
+export const BotGraphTaskFlowRootGroupSchema = z.object({
+  rootTaskId: BotTaskIdSchema,
+  rootTask: BotGraphTaskFlowNodeSchema.nullable().default(null),
+  tasks: z.array(BotGraphTaskFlowNodeSchema).default([]),
+  lanes: z.array(BotGraphTaskFlowLaneSchema).default([]),
+  edges: z.array(BotGraphTaskFlowEdgeSchema).default([]),
+});
+export type BotGraphTaskFlowRootGroup = z.infer<typeof BotGraphTaskFlowRootGroupSchema>;
+
 export const BotGraphTaskFlowPayloadSchema = z.object({
   hostId: z.string(),
   generatedAt: z.string(),
@@ -377,6 +549,10 @@ export const BotGraphTaskFlowPayloadSchema = z.object({
   tasks: z.array(BotGraphTaskFlowNodeSchema).default([]),
   edges: z.array(BotGraphTaskFlowEdgeSchema).default([]),
   lanes: z.array(BotGraphTaskFlowLaneSchema).default([]),
+  rootTaskIds: z.array(BotTaskIdSchema).catch([]).optional(),
+  rootGroups: z.array(BotGraphTaskFlowRootGroupSchema).catch([]).optional(),
+  crossRootEdges: z.array(BotGraphTaskFlowEdgeSchema).catch([]).optional(),
+  truncatedTaskCount: z.number().int().nonnegative().catch(0).optional(),
 });
 export type BotGraphTaskFlowPayload = z.infer<typeof BotGraphTaskFlowPayloadSchema>;
 
@@ -565,6 +741,7 @@ export function mergeDynamicBotToBotEdges(
     edges.push({
       edgeKey,
       kind: bucket.kind,
+      layer: bucket.kind === "bot_bot_history_30d" ? "history_30d" : "active",
       fromNodeKey: bucket.fromNodeKey,
       toNodeKey: bucket.toNodeKey,
       count: items.length,
@@ -583,6 +760,103 @@ export function mergeDynamicBotToBotEdges(
   return edges;
 }
 
+export interface BotGraphSemanticEdgeSignal {
+  readonly kind: BotGraphEdgeKind;
+  readonly layer: BotGraphEdgeLayer;
+  readonly fromNodeKey: string;
+  readonly toNodeKey: string;
+  readonly severity?: BotGraphSeverity;
+  readonly rootTaskId?: string | null;
+  readonly item?: BotGraphEdgeItemSummary;
+}
+
+export function buildSplitTopologyEdges(
+  signals: readonly BotGraphSemanticEdgeSignal[],
+): BotGraphTopologyEdge[] {
+  const buckets = new Map<
+    string,
+    {
+      kind: BotGraphEdgeKind;
+      layer: BotGraphEdgeLayer;
+      fromNodeKey: string;
+      toNodeKey: string;
+      severity: BotGraphSeverity;
+      rootTaskIds: Set<string>;
+      itemsByKey: Map<string, BotGraphEdgeItemSummary>;
+    }
+  >();
+
+  for (let i = 0; i < signals.length; i += 1) {
+    const sig = signals[i]!;
+    if (!sig.fromNodeKey || !sig.toNodeKey || sig.fromNodeKey === sig.toNodeKey) {
+      continue;
+    }
+    const layer: BotGraphEdgeLayer =
+      sig.layer === "history_30d" || sig.kind === "bot_bot_history_30d" ? "history_30d" : "active";
+    const edgeKey = `${sig.kind}:${layer}:${sig.fromNodeKey}->${sig.toNodeKey}`;
+    let bucket = buckets.get(edgeKey);
+    if (!bucket) {
+      bucket = {
+        kind: sig.kind,
+        layer,
+        fromNodeKey: sig.fromNodeKey,
+        toNodeKey: sig.toNodeKey,
+        severity: layer === "active" ? (sig.severity ?? "normal") : "normal",
+        rootTaskIds: new Set<string>(),
+        itemsByKey: new Map<string, BotGraphEdgeItemSummary>(),
+      };
+      buckets.set(edgeKey, bucket);
+    }
+    if (
+      layer === "active" &&
+      sig.severity &&
+      severityRank(sig.severity) > severityRank(bucket.severity)
+    ) {
+      bucket.severity = sig.severity;
+    }
+    if (sig.rootTaskId) {
+      bucket.rootTaskIds.add(sig.rootTaskId);
+    }
+    if (sig.item) {
+      if (sig.item.rootTaskId) {
+        bucket.rootTaskIds.add(sig.item.rootTaskId);
+      }
+      const itemKey = `${sig.item.kind}:${sig.item.id}`;
+      if (!bucket.itemsByKey.has(itemKey)) {
+        bucket.itemsByKey.set(itemKey, sig.item);
+      }
+    }
+  }
+
+  const edges: BotGraphTopologyEdge[] = [];
+  for (const [edgeKey, bucket] of buckets.entries()) {
+    const items = Array.from(bucket.itemsByKey.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
+    edges.push({
+      edgeKey,
+      kind: bucket.kind,
+      layer: bucket.layer,
+      fromNodeKey: bucket.fromNodeKey,
+      toNodeKey: bucket.toNodeKey,
+      count: Math.max(1, items.length),
+      severity: bucket.severity,
+      rootTaskIds: Array.from(bucket.rootTaskIds),
+      items,
+    });
+  }
+
+  edges.sort((a, b) => {
+    const layerA = a.layer ?? (a.kind === "bot_bot_history_30d" ? "history_30d" : "active");
+    const layerB = b.layer ?? (b.kind === "bot_bot_history_30d" ? "history_30d" : "active");
+    if (layerA !== layerB) {
+      return layerA === "active" ? -1 : 1;
+    }
+    return a.edgeKey.localeCompare(b.edgeKey);
+  });
+  return edges;
+}
+
 export function filterTopologyEdgesByHistoryToggle(
   edges: readonly BotGraphTopologyEdge[],
   showHistory30d: boolean,
@@ -590,7 +864,20 @@ export function filterTopologyEdgesByHistoryToggle(
   if (showHistory30d) {
     return [...edges];
   }
-  return edges.filter((e) => e.kind !== "bot_bot_history_30d");
+  return edges.filter((e) => e.layer !== "history_30d" && e.kind !== "bot_bot_history_30d");
+}
+
+export function filterTopologyEdgesByKind(
+  edges: readonly BotGraphTopologyEdge[],
+  filter: BotGraphTopologyEdgeFilter,
+): BotGraphTopologyEdge[] {
+  if (filter === "all") {
+    return [...edges];
+  }
+  if (filter === "trigger") {
+    return edges.filter((e) => e.kind === "trigger_thread" || e.kind === "trigger_bot");
+  }
+  return edges.filter((e) => e.kind === filter);
 }
 
 export interface TopologyHighlightResult {
@@ -601,11 +888,25 @@ export interface TopologyHighlightResult {
 
 export function computeTopologyHighlightSubgraph(
   payload: BotGraphTopologyPayload,
-  params: { focusRootTaskId?: string | null; focusNodeKey?: string | null },
+  params: {
+    focusRootTaskId?: string | null;
+    focusRootTaskIds?: readonly string[] | null;
+    focusNodeKey?: string | null;
+  },
 ): TopologyHighlightResult {
-  const focusRoot = params.focusRootTaskId?.trim() || null;
+  const focusRootSet = new Set<string>();
+  const singleRoot = params.focusRootTaskId?.trim();
+  if (singleRoot) {
+    focusRootSet.add(singleRoot);
+  }
+  if (params.focusRootTaskIds) {
+    for (let i = 0; i < params.focusRootTaskIds.length; i += 1) {
+      const clean = params.focusRootTaskIds[i]?.trim();
+      if (clean) focusRootSet.add(clean);
+    }
+  }
   const focusNode = params.focusNodeKey?.trim() || null;
-  if (!focusRoot && !focusNode) {
+  if (focusRootSet.size === 0 && !focusNode) {
     return {
       active: false,
       highlightedNodeKeys: new Set<string>(),
@@ -615,49 +916,109 @@ export function computeTopologyHighlightSubgraph(
 
   const nodeKeys = new Set<string>();
   const edgeKeys = new Set<string>();
+  const threadByKey = new Map<string, BotGraphTopologyThreadNode>();
+  for (const thr of payload.threads ?? []) {
+    threadByKey.set(thr.nodeKey, thr);
+  }
+  const taskByKey = new Map<string, BotGraphTopologyTaskNode>();
+  for (const t of payload.tasks ?? []) {
+    taskByKey.set(t.nodeKey, t);
+  }
+
+  const addNodeWithOwners = (key: string) => {
+    nodeKeys.add(key);
+    const thr = threadByKey.get(key);
+    if (thr) {
+      nodeKeys.add(`bot:${thr.botId}`);
+    }
+    const task = taskByKey.get(key);
+    if (task) {
+      nodeKeys.add(`bot:${task.ownerBotId}`);
+      if (task.threadId) {
+        nodeKeys.add(`thread:${task.threadId}`);
+      }
+    }
+  };
 
   if (focusNode) {
-    nodeKeys.add(focusNode);
+    addNodeWithOwners(focusNode);
     for (const edge of payload.edges) {
       if (edge.fromNodeKey === focusNode || edge.toNodeKey === focusNode) {
         edgeKeys.add(edge.edgeKey);
-        nodeKeys.add(edge.fromNodeKey);
-        nodeKeys.add(edge.toNodeKey);
+        addNodeWithOwners(edge.fromNodeKey);
+        addNodeWithOwners(edge.toNodeKey);
       }
     }
   }
 
-  if (focusRoot) {
+  if (focusRootSet.size > 0) {
     for (const edge of payload.edges) {
-      if (edge.rootTaskIds.includes(focusRoot)) {
+      let matches = false;
+      for (let i = 0; i < edge.rootTaskIds.length; i += 1) {
+        if (focusRootSet.has(edge.rootTaskIds[i]!)) {
+          matches = true;
+          break;
+        }
+      }
+      if (matches) {
         edgeKeys.add(edge.edgeKey);
-        nodeKeys.add(edge.fromNodeKey);
-        nodeKeys.add(edge.toNodeKey);
+        addNodeWithOwners(edge.fromNodeKey);
+        addNodeWithOwners(edge.toNodeKey);
       }
     }
     const visibleBotKeySet = new Set(payload.bots.map((b) => b.nodeKey));
     for (const bot of payload.bots) {
-      if (bot.relatedTaskIds.includes(focusRoot)) {
-        nodeKeys.add(bot.nodeKey);
+      for (let i = 0; i < bot.relatedTaskIds.length; i += 1) {
+        if (focusRootSet.has(bot.relatedTaskIds[i]!)) {
+          nodeKeys.add(bot.nodeKey);
+          break;
+        }
       }
     }
     for (const choice of payload.rootTaskChoices) {
-      if (choice.rootTaskId === focusRoot) {
+      if (focusRootSet.has(choice.rootTaskId)) {
         const botKey = `bot:${choice.ownerBotId}`;
         if (visibleBotKeySet.has(botKey)) {
           nodeKeys.add(botKey);
         }
       }
     }
+    for (const thr of payload.threads ?? []) {
+      for (let i = 0; i < thr.relatedRootTaskIds.length; i += 1) {
+        if (focusRootSet.has(thr.relatedRootTaskIds[i]!)) {
+          addNodeWithOwners(thr.nodeKey);
+          break;
+        }
+      }
+    }
+    for (const task of payload.tasks ?? []) {
+      if (focusRootSet.has(task.rootTaskId) || focusRootSet.has(task.taskId)) {
+        addNodeWithOwners(task.nodeKey);
+      }
+    }
+    for (const ht of payload.handoffTargets ?? []) {
+      for (let i = 0; i < ht.relatedRootTaskIds.length; i += 1) {
+        if (focusRootSet.has(ht.relatedRootTaskIds[i]!)) {
+          nodeKeys.add(ht.nodeKey);
+          break;
+        }
+      }
+    }
     for (const wg of payload.workspaceGroups) {
       for (const ag of wg.activeAgents) {
-        if (ag.relatedTaskIds.includes(focusRoot)) {
-          nodeKeys.add(ag.nodeKey);
+        for (let i = 0; i < ag.relatedTaskIds.length; i += 1) {
+          if (focusRootSet.has(ag.relatedTaskIds[i]!)) {
+            nodeKeys.add(ag.nodeKey);
+            break;
+          }
         }
       }
       for (const ag of wg.archivedAgents) {
-        if (ag.relatedTaskIds.includes(focusRoot)) {
-          nodeKeys.add(wg.nodeKey);
+        for (let i = 0; i < ag.relatedTaskIds.length; i += 1) {
+          if (focusRootSet.has(ag.relatedTaskIds[i]!)) {
+            nodeKeys.add(wg.nodeKey);
+            break;
+          }
         }
       }
     }
@@ -670,11 +1031,11 @@ export function computeTopologyHighlightSubgraph(
   };
 }
 
-// ======================== Topology 3-Tier Deterministic Layout ========================
+// ======================== Topology 3/4-Stage Deterministic Layout ========================
 
 export interface TopologyNodeRect {
   readonly nodeKey: string;
-  readonly tier: 0 | 1 | 2;
+  readonly tier: 0 | 1 | 2 | 3;
   readonly x: number;
   readonly y: number;
   readonly width: number;
@@ -706,12 +1067,16 @@ export interface TopologyCanvasEdgePath {
 export interface TopologyCanvasLayout {
   readonly width: number;
   readonly height: number;
-  readonly tierHeaders: ReadonlyArray<{ tier: 0 | 1 | 2; x: number; width: number }>;
+  readonly tierHeaders: ReadonlyArray<{ tier: 0 | 1 | 2 | 3; x: number; width: number }>;
   readonly memberRects: readonly TopologyNodeRect[];
   readonly triggerRects: readonly TopologyNodeRect[];
   readonly botRects: readonly TopologyNodeRect[];
+  readonly threadRects: readonly TopologyNodeRect[];
+  readonly taskRects: readonly TopologyNodeRect[];
+  readonly handoffTargetRects: readonly TopologyNodeRect[];
   readonly workspaceLayouts: readonly TopologyGroupLayout[];
   readonly edgePaths: readonly TopologyCanvasEdgePath[];
+  readonly autoFolded: boolean;
 }
 
 function buildArrowPoints(tipX: number, tipY: number, fromX: number, fromY: number): string {
@@ -741,25 +1106,87 @@ export function computeTopologyCanvasLayout(
     expandedBotKeys?: ReadonlySet<string>;
   },
 ): TopologyCanvasLayout {
-  const totalWidth = Math.max(920, Math.round(options.width ?? 1040));
+  const visibleEdges = filterTopologyEdgesByHistoryToggle(payload.edges, options.showHistory30d);
+  const allThreads = payload.threads ?? [];
+  const allTasks = payload.tasks ?? [];
+  const allHandoffTargets = payload.handoffTargets ?? [];
+  const expandedThreads = allThreads.filter((thr) => thr.isExpanded);
+  const expandedTasks = allTasks.filter((t) => t.isExpanded);
+
+  const autoFolded =
+    Boolean(payload.autoFolded) ||
+    expandedThreads.length > BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS ||
+    expandedTasks.length > BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS ||
+    visibleEdges.length > BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_EDGES;
+
+  const useFourColumn = !autoFolded && expandedTasks.length > 0;
   const padX = 18;
   const topY = 44;
-  const gap01 = 100;
-  const gap12 = 176;
-  const usable = totalWidth - padX * 2 - gap01 - gap12;
-  const tier0W = Math.max(196, Math.round(usable * 0.26));
-  const tier1W = Math.max(224, Math.round(usable * 0.34));
-  const tier2W = Math.max(236, usable - tier0W - tier1W);
 
-  const tier0X = padX;
-  const tier1X = tier0X + tier0W + gap01;
-  const tier2X = tier1X + tier1W + gap12;
+  let totalWidth: number;
+  let tier0X: number;
+  let tier0W: number;
+  let tier1X: number;
+  let tier1W: number;
+  let taskX = 0;
+  let taskW = 0;
+  let targetX: number;
+  let targetW: number;
+  let targetTier: 2 | 3;
+
+  if (useFourColumn) {
+    totalWidth = Math.max(1180, Math.round(options.width ?? 1280));
+    const gap01 = 68;
+    const gap12 = 72;
+    const gap23 = 96;
+    const usable = totalWidth - padX * 2 - gap01 - gap12 - gap23;
+    tier0W = Math.max(180, Math.round(usable * 0.2));
+    tier1W = Math.max(228, Math.round(usable * 0.28));
+    taskW = Math.max(216, Math.round(usable * 0.25));
+    targetW = Math.max(220, usable - tier0W - tier1W - taskW);
+    tier0X = padX;
+    tier1X = tier0X + tier0W + gap01;
+    taskX = tier1X + tier1W + gap12;
+    targetX = taskX + taskW + gap23;
+    targetTier = 3;
+  } else {
+    totalWidth = Math.max(920, Math.round(options.width ?? 1040));
+    const gap01 = 100;
+    const gap12 = 176;
+    const usable = totalWidth - padX * 2 - gap01 - gap12;
+    tier0W = Math.max(196, Math.round(usable * 0.26));
+    tier1W = Math.max(224, Math.round(usable * 0.34));
+    targetW = Math.max(236, usable - tier0W - tier1W);
+    tier0X = padX;
+    tier1X = tier0X + tier0W + gap01;
+    targetX = tier1X + tier1W + gap12;
+    targetTier = 2;
+  }
 
   const rectByKey = new Map<string, TopologyNodeRect>();
+  const ownerBotKeyByNodeKey = new Map<string, string>();
   const memberRects: TopologyNodeRect[] = [];
   const triggerRects: TopologyNodeRect[] = [];
   const botRects: TopologyNodeRect[] = [];
+  const threadRects: TopologyNodeRect[] = [];
+  const taskRects: TopologyNodeRect[] = [];
+  const handoffTargetRects: TopologyNodeRect[] = [];
   const workspaceLayouts: TopologyGroupLayout[] = [];
+
+  for (const thr of allThreads) {
+    ownerBotKeyByNodeKey.set(thr.nodeKey, `bot:${thr.botId}`);
+  }
+  for (const task of allTasks) {
+    ownerBotKeyByNodeKey.set(task.nodeKey, `bot:${task.ownerBotId}`);
+  }
+  for (const bot of payload.bots) {
+    for (const s of bot.threadSummaries ?? []) {
+      ownerBotKeyByNodeKey.set(`thread:${s.threadId}`, bot.nodeKey);
+    }
+    for (const s of bot.extraThreads ?? []) {
+      ownerBotKeyByNodeKey.set(`thread:${s.threadId}`, bot.nodeKey);
+    }
+  }
 
   // Tier 0: Members + Triggers
   let y0 = topY;
@@ -793,9 +1220,26 @@ export function computeTopologyCanvasLayout(
     y0 += rect.height + 12;
   }
 
-  // Tier 1: Bots
+  // Tier 1: Bots (and nested expanded first-class Thread nodes)
+  const expandedThreadsByBot = new Map<string, BotGraphTopologyThreadNode[]>();
+  if (!autoFolded) {
+    for (const thr of expandedThreads) {
+      const list = expandedThreadsByBot.get(thr.botId) ?? [];
+      list.push(thr);
+      expandedThreadsByBot.set(thr.botId, list);
+    }
+  }
+
   let y1 = topY;
+  const threadRowH = 44;
+  const threadRowGap = 6;
   for (const bot of payload.bots) {
+    const botFirstClassThreads = expandedThreadsByBot.get(bot.botId) ?? [];
+    const shouldExpandFirstClass =
+      !autoFolded &&
+      botFirstClassThreads.length > 0 &&
+      (useFourColumn || Boolean(options.expandedBotKeys?.has(bot.nodeKey)));
+
     const visibleThreads = bot.threadSummaries ?? [];
     const extraThreads = bot.extraThreads ?? [];
     const totalThreads = Math.max(
@@ -803,14 +1247,30 @@ export function computeTopologyCanvasLayout(
       visibleThreads.length + extraThreads.length,
     );
     const overflowCount = Math.max(0, totalThreads - visibleThreads.length);
-    const isExpanded =
-      Boolean(options.expandedBotKeys?.has(bot.nodeKey)) && visibleThreads.length > 0;
-    const height = isExpanded
-      ? BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT +
+    const legacyExpanded =
+      !shouldExpandFirstClass &&
+      Boolean(options.expandedBotKeys?.has(bot.nodeKey)) &&
+      visibleThreads.length > 0;
+
+    let height: number = BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT;
+    if (shouldExpandFirstClass) {
+      const foldedExtra = Math.max(
+        0,
+        allThreads.filter((t) => t.botId === bot.botId && !t.isExpanded).length,
+      );
+      height =
+        BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT +
+        10 +
+        botFirstClassThreads.length * (threadRowH + threadRowGap) +
+        (foldedExtra > 0 ? 28 : 4);
+    } else if (legacyExpanded) {
+      height =
+        BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT +
         10 +
         visibleThreads.length * 44 +
-        (overflowCount > 0 ? 30 : 0)
-      : BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT;
+        (overflowCount > 0 ? 30 : 0);
+    }
+
     const rect: TopologyNodeRect = {
       nodeKey: bot.nodeKey,
       tier: 1,
@@ -821,25 +1281,80 @@ export function computeTopologyCanvasLayout(
     };
     botRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);
+
+    if (shouldExpandFirstClass) {
+      let thrY = y1 + BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT + 4;
+      for (const thr of botFirstClassThreads) {
+        const thrRect: TopologyNodeRect = {
+          nodeKey: thr.nodeKey,
+          tier: 1,
+          x: tier1X + 10,
+          y: thrY,
+          width: tier1W - 20,
+          height: threadRowH,
+        };
+        threadRects.push(thrRect);
+        rectByKey.set(thrRect.nodeKey, thrRect);
+        thrY += threadRowH + threadRowGap;
+      }
+    }
+
     y1 += rect.height + 16;
   }
 
-  // Tier 2: Workspace Groups & nested active agents + folded archived footer
-  let y2 = topY;
+  // Tier 2 (4-column mode only): First-class Task nodes aligned near owning Thread/Bot
+  let yTask = topY;
+  if (useFourColumn) {
+    const taskCardH = 58;
+    const taskGap = 10;
+    const orderedTasks = [...expandedTasks].sort((a, b) => {
+      const aAnchor =
+        (a.threadId ? rectByKey.get(`thread:${a.threadId}`)?.y : undefined) ??
+        rectByKey.get(`bot:${a.ownerBotId}`)?.y ??
+        0;
+      const bAnchor =
+        (b.threadId ? rectByKey.get(`thread:${b.threadId}`)?.y : undefined) ??
+        rectByKey.get(`bot:${b.ownerBotId}`)?.y ??
+        0;
+      if (aAnchor !== bAnchor) return aAnchor - bAnchor;
+      return a.taskId.localeCompare(b.taskId);
+    });
+    for (const task of orderedTasks) {
+      const anchorRect =
+        (task.threadId ? rectByKey.get(`thread:${task.threadId}`) : undefined) ??
+        rectByKey.get(`bot:${task.ownerBotId}`);
+      const desiredY = anchorRect ? anchorRect.y : yTask;
+      const nextY = Math.max(yTask, desiredY);
+      const tRect: TopologyNodeRect = {
+        nodeKey: task.nodeKey,
+        tier: 2,
+        x: taskX,
+        y: nextY,
+        width: taskW,
+        height: taskCardH,
+      };
+      taskRects.push(tRect);
+      rectByKey.set(tRect.nodeKey, tRect);
+      yTask = nextY + taskCardH + taskGap;
+    }
+  }
+
+  // Outbound Target Column (tier 2 in 3-col mode, tier 3 in 4-col mode): Workspace Groups + Handoff Targets
+  let yTarget = topY;
   const wsHeaderH = 44;
   const agentRowH = 46;
   const agentGap = 8;
   const archivedFooterH = 30;
   for (const ws of payload.workspaceGroups) {
     const agentRects: TopologyNodeRect[] = [];
-    let innerY = y2 + wsHeaderH;
+    let innerY = yTarget + wsHeaderH;
     for (const ag of ws.activeAgents) {
       const agRect: TopologyNodeRect = {
         nodeKey: ag.nodeKey,
-        tier: 2,
-        x: tier2X + 10,
+        tier: targetTier,
+        x: targetX + 10,
         y: innerY,
-        width: tier2W - 20,
+        width: targetW - 20,
         height: agentRowH,
       };
       agentRects.push(agRect);
@@ -849,53 +1364,79 @@ export function computeTopologyCanvasLayout(
     if (ws.archivedCount > 0) {
       innerY += archivedFooterH;
     }
-    const groupHeight = Math.max(66, innerY - y2 + 10);
+    const groupHeight = Math.max(66, innerY - yTarget + 10);
     const wsGroupRect: TopologyNodeRect = {
       nodeKey: ws.nodeKey,
-      tier: 2,
-      x: tier2X,
-      y: y2,
-      width: tier2W,
+      tier: targetTier,
+      x: targetX,
+      y: yTarget,
+      width: targetW,
       height: groupHeight,
     };
     rectByKey.set(ws.nodeKey, wsGroupRect);
     workspaceLayouts.push({
       workspaceGroup: ws,
-      x: tier2X,
-      y: y2,
-      width: tier2W,
+      x: targetX,
+      y: yTarget,
+      width: targetW,
       height: groupHeight,
       agentRects,
     });
-    y2 += groupHeight + 16;
+    yTarget += groupHeight + 16;
   }
 
-  // Edges
-  const visibleEdges = filterTopologyEdgesByHistoryToggle(payload.edges, options.showHistory30d);
+  for (const ht of allHandoffTargets) {
+    const htRect: TopologyNodeRect = {
+      nodeKey: ht.nodeKey,
+      tier: targetTier,
+      x: targetX,
+      y: yTarget,
+      width: targetW,
+      height: 54,
+    };
+    handoffTargetRects.push(htRect);
+    rectByKey.set(htRect.nodeKey, htRect);
+    yTarget += htRect.height + 12;
+  }
+
+  // Edges (with clean anchor fallback from folded thread/task nodes to owning bot card)
+  const resolveRectWithFallback = (nodeKey: string): TopologyNodeRect | undefined => {
+    const direct = rectByKey.get(nodeKey);
+    if (direct) return direct;
+    const ownerBotKey = ownerBotKeyByNodeKey.get(nodeKey);
+    if (ownerBotKey) {
+      return rectByKey.get(ownerBotKey);
+    }
+    return undefined;
+  };
+
   const edgePaths: TopologyCanvasEdgePath[] = [];
   let botArcIndex = 0;
 
   const getAnchorY = (rect: TopologyNodeRect): number =>
-    rect.tier === 1
+    rect.tier === 1 && rect.nodeKey.startsWith("bot:")
       ? rect.y + Math.min(rect.height / 2, BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT / 2)
       : rect.y + rect.height / 2;
 
   for (const edge of visibleEdges) {
-    const fromRect = rectByKey.get(edge.fromNodeKey);
-    const toRect = rectByKey.get(edge.toNodeKey);
-    if (!fromRect || !toRect) continue;
+    const fromRect = resolveRectWithFallback(edge.fromNodeKey);
+    const toRect = resolveRectWithFallback(edge.toNodeKey);
+    if (!fromRect || !toRect || fromRect.nodeKey === toRect.nodeKey) continue;
 
-    const isBotToBot = edge.kind === "bot_bot_active" || edge.kind === "bot_bot_history_30d";
-    const isDashed = edge.kind === "bot_bot_history_30d";
+    const isDashed = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+    const isSameTierArc =
+      fromRect.tier === toRect.tier ||
+      edge.kind === "bot_bot_active" ||
+      edge.kind === "bot_bot_history_30d";
 
-    if (isBotToBot) {
+    if (isSameTierArc) {
       const slot = botArcIndex;
       botArcIndex += 1;
       const laneOffset = 34 + (slot % 4) * 26;
       const startX = fromRect.x + fromRect.width;
-      const startY = getAnchorY(fromRect) + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
+      const startY = getAnchorY(fromRect) + (isDashed ? 8 : -8);
       const endX = toRect.x + toRect.width;
-      const endY = getAnchorY(toRect) + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
+      const endY = getAnchorY(toRect) + (isDashed ? 8 : -8);
       const ctrlX = Math.max(startX, endX) + laneOffset;
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
       const midX = 0.125 * startX + 0.75 * ctrlX + 0.125 * endX;
@@ -915,16 +1456,18 @@ export function computeTopologyCanvasLayout(
       continue;
     }
 
-    const startX = fromRect.x + fromRect.width;
+    const forward = fromRect.x < toRect.x;
+    const startX = forward ? fromRect.x + fromRect.width : fromRect.x;
     const startY = getAnchorY(fromRect);
-    const endX = toRect.x;
+    const endX = forward ? toRect.x : toRect.x + toRect.width;
     const endY = getAnchorY(toRect);
     const dx = Math.abs(endX - startX);
-    let c1x = startX + Math.max(36, dx * 0.45);
-    let c2x = endX - Math.max(36, dx * 0.45);
+    const dir = forward ? 1 : -1;
+    let c1x = startX + dir * Math.max(36, dx * 0.45);
+    let c2x = endX - dir * Math.max(36, dx * 0.45);
     let midX = (startX + endX) / 2;
     let midY = (startY + endY) / 2;
-    if (toRect.tier === 2) {
+    if (toRect.tier === targetTier && forward) {
       c1x = startX + Math.max(54, dx * 0.56);
       c2x = endX - Math.max(32, dx * 0.28);
       midX = startX + (endX - startX) * 0.78;
@@ -945,20 +1488,33 @@ export function computeTopologyCanvasLayout(
     });
   }
 
-  const maxY = Math.max(y0, y1, y2, topY + 120);
+  const maxY = Math.max(y0, y1, yTask, yTarget, topY + 120);
+  const tierHeaders: Array<{ tier: 0 | 1 | 2 | 3; x: number; width: number }> = useFourColumn
+    ? [
+        { tier: 0, x: tier0X, width: tier0W },
+        { tier: 1, x: tier1X, width: tier1W },
+        { tier: 2, x: taskX, width: taskW },
+        { tier: 3, x: targetX, width: targetW },
+      ]
+    : [
+        { tier: 0, x: tier0X, width: tier0W },
+        { tier: 1, x: tier1X, width: tier1W },
+        { tier: 2, x: targetX, width: targetW },
+      ];
+
   return {
     width: totalWidth,
     height: maxY + 24,
-    tierHeaders: [
-      { tier: 0, x: tier0X, width: tier0W },
-      { tier: 1, x: tier1X, width: tier1W },
-      { tier: 2, x: tier2X, width: tier2W },
-    ],
+    tierHeaders,
     memberRects,
     triggerRects,
     botRects,
+    threadRects,
+    taskRects,
+    handoffTargetRects,
     workspaceLayouts,
     edgePaths,
+    autoFolded,
   };
 }
 
@@ -1124,6 +1680,15 @@ export interface TaskFlowEdgePath {
   readonly isDashed: boolean;
 }
 
+export interface TaskFlowRootBlockLayout {
+  readonly rootTaskId: string;
+  readonly rootTask: BotGraphTaskFlowNode | null;
+  readonly y: number;
+  readonly headerHeight: number;
+  readonly height: number;
+  readonly columnCount: number;
+}
+
 export interface TaskFlowCanvasLayout {
   readonly width: number;
   readonly height: number;
@@ -1133,6 +1698,61 @@ export interface TaskFlowCanvasLayout {
   readonly swimlanes: readonly TaskFlowSwimlaneBand[];
   readonly nodeRects: readonly TaskFlowNodeRect[];
   readonly edgePaths: readonly TaskFlowEdgePath[];
+  readonly rootBlocks?: readonly TaskFlowRootBlockLayout[];
+}
+
+function buildTaskFlowEdgePath(
+  edge: BotGraphTaskFlowEdge,
+  fromRect: TaskFlowNodeRect,
+  toRect: TaskFlowNodeRect,
+): TaskFlowEdgePath {
+  const isDashed = edge.kind === "depends_on" && edge.satisfied !== true;
+  let verticalOffset = 0;
+  if (edge.kind === "depends_on") {
+    verticalOffset = -10;
+  } else if (edge.kind === "handoff") {
+    verticalOffset = 10;
+  }
+
+  if (fromRect.x < toRect.x) {
+    const sx = fromRect.x + fromRect.width;
+    const sy = fromRect.y + fromRect.height / 2 + verticalOffset;
+    const ex = toRect.x;
+    const ey = toRect.y + toRect.height / 2 + verticalOffset;
+    const dx = Math.max(28, (ex - sx) * 0.48);
+    const c1x = sx + dx;
+    const c2x = ex - dx;
+    return {
+      edge,
+      d: `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ey}, ${ex} ${ey}`,
+      startX: sx,
+      startY: sy,
+      endX: ex,
+      endY: ey,
+      midX: (sx + ex) / 2,
+      midY: (sy + ey) / 2,
+      arrowPoints: buildArrowPoints(ex, ey, c2x, ey),
+      isDashed,
+    };
+  }
+
+  const sx = fromRect.x + fromRect.width / 2;
+  const sy = fromRect.y < toRect.y ? fromRect.y + fromRect.height : fromRect.y;
+  const ex = toRect.x + toRect.width / 2;
+  const ey = fromRect.y < toRect.y ? toRect.y : toRect.y + toRect.height;
+  const ctrlX = Math.max(sx, ex) + 32;
+  return {
+    edge,
+    d: `M ${sx} ${sy} C ${ctrlX} ${sy}, ${ctrlX} ${ey}, ${ex} ${ey}`,
+    startX: sx,
+    startY: sy,
+    endX: ex,
+    endY: ey,
+    midX: 0.125 * sx + 0.75 * ctrlX + 0.125 * ex,
+    midY: (sy + ey) / 2,
+    arrowPoints: buildArrowPoints(ex, ey, ctrlX, ey),
+    isDashed,
+  };
 }
 
 export function computeTaskFlowCanvasLayout(
@@ -1149,119 +1769,125 @@ export function computeTaskFlowCanvasLayout(
   const laneHeaderWidth = mode === "swimlane" ? 168 : 20;
   const startX = laneHeaderWidth + 24;
 
-  let maxCol = 0;
-  for (const task of payload.tasks) {
-    if (task.columnIndex > maxCol) {
-      maxCol = task.columnIndex;
-    }
-  }
-  const columnCount = payload.tasks.length > 0 ? maxCol + 1 : 1;
+  const isMultiRoot = Boolean(payload.rootGroups && payload.rootGroups.length > 1);
+  const groups: BotGraphTaskFlowRootGroup[] = isMultiRoot
+    ? payload.rootGroups!
+    : [
+        {
+          rootTaskId: payload.rootTaskId,
+          rootTask: payload.rootTask,
+          tasks: payload.tasks,
+          lanes: payload.lanes,
+          edges: payload.edges,
+        },
+      ];
 
+  const blockHeaderH = isMultiRoot ? 44 : 0;
+  const blockGap = isMultiRoot ? 24 : 0;
+
+  let maxCol = 0;
   const nodeRects: TaskFlowNodeRect[] = [];
   const swimlanes: TaskFlowSwimlaneBand[] = [];
+  const edgePaths: TaskFlowEdgePath[] = [];
+  const rootBlocks: TaskFlowRootBlockLayout[] = [];
   const rectByTaskId = new Map<string, TaskFlowNodeRect>();
 
   let curY = topPad;
-  if (mode === "swimlane") {
-    const laneTasksByIndex = new Map<number, BotGraphTaskFlowNode[]>();
-    for (const t of payload.tasks) {
-      const list = laneTasksByIndex.get(t.laneIndex) ?? [];
-      list.push(t);
-      laneTasksByIndex.set(t.laneIndex, list);
+  for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
+    const group = groups[gIdx]!;
+    const blockStartY = curY;
+    let groupMaxCol = 0;
+    for (const task of group.tasks) {
+      if (task.columnIndex > groupMaxCol) {
+        groupMaxCol = task.columnIndex;
+      }
+      if (task.columnIndex > maxCol) {
+        maxCol = task.columnIndex;
+      }
+    }
+    const groupColumnCount = group.tasks.length > 0 ? groupMaxCol + 1 : 1;
+
+    if (blockHeaderH > 0) {
+      curY += blockHeaderH;
     }
 
-    for (const lane of payload.lanes) {
-      const tasksInLane = [...(laneTasksByIndex.get(lane.laneIndex) ?? [])].sort((a, b) => {
-        if (a.columnIndex !== b.columnIndex) return a.columnIndex - b.columnIndex;
-        return a.treeRowIndex - b.treeRowIndex;
-      });
-      const colSlotCount = new Map<number, number>();
-      let maxSlotsInLane = 1;
-      for (const task of tasksInLane) {
-        const slot = colSlotCount.get(task.columnIndex) ?? 0;
-        colSlotCount.set(task.columnIndex, slot + 1);
-        if (slot + 1 > maxSlotsInLane) {
-          maxSlotsInLane = slot + 1;
+    if (mode === "swimlane") {
+      const laneTasksByIndex = new Map<number, BotGraphTaskFlowNode[]>();
+      for (const t of group.tasks) {
+        const list = laneTasksByIndex.get(t.laneIndex) ?? [];
+        list.push(t);
+        laneTasksByIndex.set(t.laneIndex, list);
+      }
+
+      for (const lane of group.lanes) {
+        const tasksInLane = [...(laneTasksByIndex.get(lane.laneIndex) ?? [])].sort((a, b) => {
+          if (a.columnIndex !== b.columnIndex) return a.columnIndex - b.columnIndex;
+          return a.treeRowIndex - b.treeRowIndex;
+        });
+        const colSlotCount = new Map<number, number>();
+        let maxSlotsInLane = 1;
+        for (const task of tasksInLane) {
+          const slot = colSlotCount.get(task.columnIndex) ?? 0;
+          colSlotCount.set(task.columnIndex, slot + 1);
+          if (slot + 1 > maxSlotsInLane) {
+            maxSlotsInLane = slot + 1;
+          }
+          const x = startX + task.columnIndex * (cardW + colGap);
+          const y = curY + lanePadY + slot * (cardH + rowGap);
+          const rect: TaskFlowNodeRect = { node: task, x, y, width: cardW, height: cardH };
+          nodeRects.push(rect);
+          rectByTaskId.set(task.taskId, rect);
         }
+        const laneHeight = lanePadY * 2 + maxSlotsInLane * cardH + (maxSlotsInLane - 1) * rowGap;
+        swimlanes.push({ lane, y: curY, height: laneHeight });
+        curY += laneHeight + 14;
+      }
+    } else {
+      const ordered = [...group.tasks].sort((a, b) => a.treeRowIndex - b.treeRowIndex);
+      const treeStartY = curY;
+      for (let idx = 0; idx < ordered.length; idx += 1) {
+        const task = ordered[idx]!;
         const x = startX + task.columnIndex * (cardW + colGap);
-        const y = curY + lanePadY + slot * (cardH + rowGap);
+        const y = treeStartY + idx * (cardH + rowGap);
         const rect: TaskFlowNodeRect = { node: task, x, y, width: cardW, height: cardH };
         nodeRects.push(rect);
         rectByTaskId.set(task.taskId, rect);
+        curY = Math.max(curY, y + cardH + rowGap);
       }
-      const laneHeight = lanePadY * 2 + maxSlotsInLane * cardH + (maxSlotsInLane - 1) * rowGap;
-      swimlanes.push({ lane, y: curY, height: laneHeight });
-      curY += laneHeight + 14;
+      if (ordered.length === 0) {
+        curY += 120;
+      }
     }
-  } else {
-    const ordered = [...payload.tasks].sort((a, b) => a.treeRowIndex - b.treeRowIndex);
-    for (let idx = 0; idx < ordered.length; idx += 1) {
-      const task = ordered[idx]!;
-      const x = startX + task.columnIndex * (cardW + colGap);
-      const y = topPad + idx * (cardH + rowGap);
-      const rect: TaskFlowNodeRect = { node: task, x, y, width: cardW, height: cardH };
-      nodeRects.push(rect);
-      rectByTaskId.set(task.taskId, rect);
-      curY = Math.max(curY, y + cardH + rowGap);
+
+    for (const edge of group.edges) {
+      const fromRect = rectByTaskId.get(edge.fromTaskId);
+      const toRect = rectByTaskId.get(edge.toTaskId);
+      if (!fromRect || !toRect) continue;
+      edgePaths.push(buildTaskFlowEdgePath(edge, fromRect, toRect));
+    }
+
+    rootBlocks.push({
+      rootTaskId: group.rootTaskId,
+      rootTask: group.rootTask,
+      y: blockStartY,
+      headerHeight: blockHeaderH,
+      height: Math.max(blockHeaderH, curY - blockStartY),
+      columnCount: groupColumnCount,
+    });
+
+    if (gIdx < groups.length - 1) {
+      curY += blockGap;
     }
   }
 
-  const edgePaths: TaskFlowEdgePath[] = [];
-  for (const edge of payload.edges) {
+  for (const edge of payload.crossRootEdges ?? []) {
     const fromRect = rectByTaskId.get(edge.fromTaskId);
     const toRect = rectByTaskId.get(edge.toTaskId);
     if (!fromRect || !toRect) continue;
-
-    const isDashed = edge.kind === "depends_on" && edge.satisfied !== true;
-    let verticalOffset = 0;
-    if (edge.kind === "depends_on") {
-      verticalOffset = -10;
-    } else if (edge.kind === "handoff") {
-      verticalOffset = 10;
-    }
-
-    if (fromRect.x < toRect.x) {
-      const sx = fromRect.x + fromRect.width;
-      const sy = fromRect.y + fromRect.height / 2 + verticalOffset;
-      const ex = toRect.x;
-      const ey = toRect.y + toRect.height / 2 + verticalOffset;
-      const dx = Math.max(28, (ex - sx) * 0.48);
-      const c1x = sx + dx;
-      const c2x = ex - dx;
-      edgePaths.push({
-        edge,
-        d: `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ey}, ${ex} ${ey}`,
-        startX: sx,
-        startY: sy,
-        endX: ex,
-        endY: ey,
-        midX: (sx + ex) / 2,
-        midY: (sy + ey) / 2,
-        arrowPoints: buildArrowPoints(ex, ey, c2x, ey),
-        isDashed,
-      });
-    } else {
-      const sx = fromRect.x + fromRect.width / 2;
-      const sy = fromRect.y < toRect.y ? fromRect.y + fromRect.height : fromRect.y;
-      const ex = toRect.x + toRect.width / 2;
-      const ey = fromRect.y < toRect.y ? toRect.y : toRect.y + toRect.height;
-      const ctrlX = Math.max(sx, ex) + 32;
-      const d = `M ${sx} ${sy} C ${ctrlX} ${sy}, ${ctrlX} ${ey}, ${ex} ${ey}`;
-      edgePaths.push({
-        edge,
-        d,
-        startX: sx,
-        startY: sy,
-        endX: ex,
-        endY: ey,
-        midX: 0.125 * sx + 0.75 * ctrlX + 0.125 * ex,
-        midY: (sy + ey) / 2,
-        arrowPoints: buildArrowPoints(ex, ey, ctrlX, ey),
-        isDashed,
-      });
-    }
+    edgePaths.push(buildTaskFlowEdgePath(edge, fromRect, toRect));
   }
 
+  const columnCount = payload.tasks.length > 0 ? maxCol + 1 : 1;
   const width = Math.max(
     640,
     startX + columnCount * cardW + Math.max(0, columnCount - 1) * colGap + 48,
@@ -1276,6 +1902,7 @@ export function computeTaskFlowCanvasLayout(
     swimlanes,
     nodeRects,
     edgePaths,
+    rootBlocks,
   };
 }
 

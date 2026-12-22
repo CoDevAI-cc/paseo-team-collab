@@ -7,6 +7,8 @@ import {
   isBotTaskTerminalStatus,
   resolveBotThreadKind,
   type BotDefinition,
+  type BotTaskAcceptanceCriterion,
+  type BotTaskAcceptanceCriterionInput,
   type BotTaskDeliverable,
   type BotTaskDeliverableInput,
   type BotTaskDeliverableKind,
@@ -51,14 +53,57 @@ interface InitialAdvancedDraft {
   blockedReason: string;
   openspecRef: string;
   acceptanceCriteria: string[];
+  initialCriteriaItems: BotTaskAcceptanceCriterion[];
 }
 
 function normalizeTokenList(values: readonly string[]): string[] {
   return Array.from(new Set(values.map((s) => s.trim()).filter(Boolean)));
 }
 
-function normalizeLineList(values: readonly string[]): string[] {
-  return values.map((s) => s.trim()).filter(Boolean);
+function extractCriterionTextList(
+  values: readonly (BotTaskAcceptanceCriterion | string)[],
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const entry = values[i];
+    const text = typeof entry === "string" ? entry.trim() : (entry?.text ?? "").trim();
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+function mapCriterionLinesPreservingState(
+  lines: readonly string[],
+  existing: readonly BotTaskAcceptanceCriterion[],
+): BotTaskAcceptanceCriterionInput[] {
+  const usedIndices = new Set<number>();
+  const out: BotTaskAcceptanceCriterionInput[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const text = lines[i]!.trim();
+    if (!text) continue;
+    let matched: BotTaskAcceptanceCriterion | null = null;
+    for (let j = 0; j < existing.length; j += 1) {
+      if (usedIndices.has(j)) continue;
+      const cand = existing[j]!;
+      if (cand.text.trim() === text) {
+        usedIndices.add(j);
+        matched = cand;
+        break;
+      }
+    }
+    if (matched) {
+      out.push({
+        id: matched.id,
+        text,
+        done: matched.done,
+        doneAt: matched.doneAt,
+        doneBy: matched.doneBy,
+      });
+    } else {
+      out.push({ text, done: false });
+    }
+  }
+  return out;
 }
 
 function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -178,7 +223,34 @@ export function BotTaskEditorModal({
       const cleanBlocked = (editingTask.blockedReason ?? "").trim();
       const cleanSpec = (editingTask.openspecRef ?? "").trim();
       const normDeps = normalizeTokenList(editingTask.dependsOn);
-      const normCriteria = normalizeLineList(editingTask.acceptanceCriteria);
+      const normCriteria = extractCriterionTextList(editingTask.acceptanceCriteria);
+      const initialCriteriaItems: BotTaskAcceptanceCriterion[] = [];
+      for (let i = 0; i < editingTask.acceptanceCriteria.length; i += 1) {
+        const entry = editingTask.acceptanceCriteria[i] as
+          | BotTaskAcceptanceCriterion
+          | string
+          | undefined;
+        if (typeof entry === "string") {
+          const text = entry.trim();
+          if (text) {
+            initialCriteriaItems.push({
+              id: `ac_${i}`,
+              text,
+              done: false,
+              doneAt: null,
+              doneBy: null,
+            });
+          }
+        } else if (entry && entry.text.trim()) {
+          initialCriteriaItems.push({
+            id: entry.id,
+            text: entry.text.trim(),
+            done: Boolean(entry.done),
+            doneAt: entry.doneAt ?? null,
+            doneBy: entry.doneBy ?? null,
+          });
+        }
+      }
       const initThreadId = editingTask.sourceThreadId ?? null;
       initialDraftRef.current = {
         status: editingTask.status,
@@ -190,6 +262,7 @@ export function BotTaskEditorModal({
         blockedReason: cleanBlocked,
         openspecRef: cleanSpec,
         acceptanceCriteria: normCriteria,
+        initialCriteriaItems,
       };
       setTitle(editingTask.title);
       setSummary(editingTask.summary);
@@ -201,7 +274,7 @@ export function BotTaskEditorModal({
       setDependsOnText(editingTask.dependsOn.join(", "));
       setBlockedReason(editingTask.blockedReason ?? "");
       setOpenspecRef(editingTask.openspecRef ?? "");
-      setCriteriaText(editingTask.acceptanceCriteria.join("\n"));
+      setCriteriaText(normCriteria.join("\n"));
       setExistingDeliverables(editingTask.deliverables);
     } else {
       const initThreadId = sourceThreadId ?? null;
@@ -215,6 +288,7 @@ export function BotTaskEditorModal({
         blockedReason: "",
         openspecRef: "",
         acceptanceCriteria: [],
+        initialCriteriaItems: [],
       };
       setTitle("");
       setSummary("");
@@ -431,7 +505,10 @@ export function BotTaskEditorModal({
           patch.openspecRef = cleanSpec ? cleanSpec : null;
         }
         if (init && !stringArraysEqual(parsedCriteria, init.acceptanceCriteria)) {
-          patch.acceptanceCriteria = parsedCriteria;
+          patch.acceptanceCriteria = mapCriterionLinesPreservingState(
+            parsedCriteria,
+            init.initialCriteriaItems,
+          );
         }
         if (pendingDeliverables.length > 0) {
           patch.deliverablesAdd = pendingDeliverables;
@@ -472,7 +549,14 @@ export function BotTaskEditorModal({
           ...(parsedDependsOn.length > 0 ? { dependsOn: parsedDependsOn } : {}),
           ...(openspecRef.trim() ? { openspecRef: openspecRef.trim() } : {}),
           ...(blockedReason.trim() ? { blockedReason: blockedReason.trim() } : {}),
-          ...(parsedCriteria.length > 0 ? { acceptanceCriteria: parsedCriteria } : {}),
+          ...(parsedCriteria.length > 0
+            ? {
+                acceptanceCriteria: parsedCriteria.map((text) => ({
+                  text,
+                  done: false,
+                })),
+              }
+            : {}),
           ...(selectedThreadId ? { sourceThreadId: selectedThreadId } : {}),
         });
         let finalTask = res.task;

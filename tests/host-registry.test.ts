@@ -666,7 +666,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
       showTasksHeaderButton: false,
       languageOverride: "auto",
     });
@@ -1169,7 +1170,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
       showTasksHeaderButton: false,
       languageOverride: "auto",
     };
@@ -3415,12 +3417,36 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       getBotTaskFlow: async (input) => ({
         hostId: "srv_bot_reg",
         generatedAt: "2026-12-18T12:00:00.000Z",
-        rootTaskId: input.rootTaskId,
+        rootTaskId: input.rootTaskId ?? input.rootTaskIds?.[0] ?? "",
         rootTask: null,
         tasks: [],
         edges: [],
         lanes: [],
+        rootTaskIds: input.rootTaskIds ?? (input.rootTaskId ? [input.rootTaskId] : []),
       }),
+      listBotTasks: async (input) => {
+        openCalls.push({ kind: "listTasks", ...input });
+        return {
+          hostId: "srv_bot_reg",
+          tasks: [],
+          counts: {
+            total: 0,
+            active: 0,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+            receivedActive: 0,
+            outboundActive: 0,
+          },
+          legacyUnlinkedDelegations: [],
+        };
+      },
       openBotGraph: (params) => {
         openCalls.push({ kind: "graph", ...params });
       },
@@ -3456,6 +3482,8 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         threadId: "thr_main",
         actorMemberId: "jerry",
         inspectorTab: "soul",
+        tasksDirection: "outbound",
+        focusTaskId: "tsk_1",
       });
       expect(opened).toBe(true);
       expect(openCalls).toEqual([
@@ -3465,6 +3493,8 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
           threadId: "thr_main",
           actorMemberId: "jerry",
           inspectorTab: "soul",
+          tasksDirection: "outbound",
+          focusTaskId: "tsk_1",
         },
       ]);
 
@@ -3475,18 +3505,34 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         rootTaskId: "tsk_root",
       });
       expect(graphFlow?.rootTaskId).toBe("tsk_root");
+      const multiFlow = await entry!.getBotTaskFlow?.({
+        actorMemberId: "jerry",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
+      });
+      expect(multiFlow?.rootTaskIds).toEqual(["tsk_r1", "tsk_r2"]);
+      await entry!.listBotTasks?.({
+        actorMemberId: "jerry",
+        direction: "outbound",
+      });
+      expect(openCalls[1]).toEqual({
+        kind: "listTasks",
+        actorMemberId: "jerry",
+        direction: "outbound",
+      });
       const openedGraph = openHostBotGraph({
         hostId: "srv_bot_reg",
         tab: "task_flow",
         rootTaskId: "tsk_root",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
       expect(openedGraph).toBe(true);
-      expect(openCalls[1]).toEqual({
+      expect(openCalls[2]).toEqual({
         kind: "graph",
         hostId: "srv_bot_reg",
         tab: "task_flow",
         rootTaskId: "tsk_root",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
     } finally {

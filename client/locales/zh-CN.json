@@ -2481,6 +2481,7 @@
     "taskCardActionReassigned": "转派",
     "taskCardActionDeliverableAdded": "交付物",
     "taskCardActionDispatched": "已派发",
+    "taskCardActionProgressNote": "进展",
     "openGraphAction": "协作拓扑图",
     "tasksOpenFlowAction": "查看推进图"
   },

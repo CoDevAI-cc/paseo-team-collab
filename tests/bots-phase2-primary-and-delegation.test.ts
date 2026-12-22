@@ -1785,4 +1785,138 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
       ),
     ).toBe(true);
   });
+
+  it("inherits depth=2 and delegationChain from settled delegation thread history and blocks 3rd hop on follow-up", async () => {
+    const harness = createPhase2Harness();
+    await runtime.createBot(
+      {
+        id: "d2-leaf",
+        name: "D2 Leaf",
+        templateId: "ops",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "d2-mid",
+        name: "D2 Mid",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["d2-leaf"],
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "d2-root",
+        name: "D2 Root",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["d2-mid"],
+      },
+      harness.paseo,
+    );
+
+    const midDelThread = "thr_del_settled_d2";
+    const midDelAgentId = "ag_settled_d2";
+    memoryStore.upsertThread({
+      threadId: midDelThread,
+      botId: "d2-mid",
+      agentId: midDelAgentId,
+      title: "Delegate · D2 settled",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      kind: "delegation",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      lastActivityAt: "2026-12-21T00:10:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_settled_d2",
+      callerAgentId: "ag_root_src",
+      callerWorkspaceId: null,
+      callerTitle: "Root",
+      callerBotId: "d2-root",
+      depth: 2,
+      delegationChain: ["d2-root", "d2-mid"],
+      botId: "d2-mid",
+      botName: "D2 Mid",
+      botThreadId: midDelThread,
+      botAgentId: midDelAgentId,
+      actorMemberId: "jerry",
+      taskSummary: "Already settled depth 2 work",
+      intent: "task",
+      mode: "async",
+      status: "completed",
+      resultSummary: "Completed earlier",
+      callbackDelivered: true,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:10:00.000Z",
+      completedAt: "2026-12-21T00:10:00.000Z",
+    });
+
+    const midAgent = {
+      id: midDelAgentId,
+      cwd: "",
+      title: "Delegate · D2 settled",
+      metadata: {
+        "team-collab.bot-id": "d2-mid",
+        "team-collab.bot-thread-id": midDelThread,
+      },
+      labels: {},
+    };
+    const openMid = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midAgent.id,
+          cwd: midAgent.cwd,
+          purpose: "interactive",
+          tools: [],
+          metadata: midAgent.metadata,
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    // Settled depth=2 thread inherits depth=2 so open.before withholds delegation tools
+    const midTools =
+      (openMid as { tools?: Array<{ name: string; execute: Function }> })?.tools ?? [];
+    expect(midTools.find((t) => t.name === "team_bot_delegate")).toBeUndefined();
+
+    // Even if team_bot_delegate is invoked directly from that settled depth=2 thread,
+    // runtime execution still hard-blocks hop 3 with depth_limit_exceeded.
+    const rootThread = memoryStore.listThreads("d2-root")[0]!;
+    const rootAgent = harness.agents.get(rootThread.agentId)!;
+    const openRoot = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: rootAgent.id,
+          cwd: rootAgent.cwd,
+          purpose: "interactive",
+          tools: [],
+          metadata: rootAgent.metadata,
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const rootTools =
+      (openRoot as { tools?: Array<{ name: string; execute: Function }> })?.tools ?? [];
+    const delegateTool = rootTools.find((t) => t.name === "team_bot_delegate");
+    expect(delegateTool).toBeDefined();
+    const hop3Res = (await delegateTool!.execute(
+      { botId: "d2-leaf", task: "Attempt 3rd hop after settlement", mode: "async" },
+      makeToolCtx(midAgent as never, harness.paseo) as never,
+    )) as { isError?: boolean; structuredContent?: { errorCode?: string; currentDepth?: number } };
+    expect(hop3Res.isError).toBe(true);
+    expect(hop3Res.structuredContent?.errorCode).toBe("depth_limit_exceeded");
+    expect(hop3Res.structuredContent?.currentDepth).toBe(2);
+  });
 });

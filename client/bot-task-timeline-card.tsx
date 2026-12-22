@@ -142,6 +142,7 @@ function getActionLabelKey(action: BotTaskTimelineCardAction) {
   if (action === "reassigned") return "bots.taskCardActionReassigned" as const;
   if (action === "deliverable_added") return "bots.taskCardActionDeliverableAdded" as const;
   if (action === "dispatched_to_bot") return "bots.taskCardActionDispatched" as const;
+  if (action === "progress_note") return "bots.taskCardActionProgressNote" as const;
   return "bots.taskCardActionCreated" as const;
 }
 

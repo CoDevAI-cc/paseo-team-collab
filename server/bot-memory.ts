@@ -12,6 +12,7 @@ import {
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
   isThreadTaskCooldownElapsed,
+  normalizeAcceptanceCriteria,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   validateTaskParentReparenting,
@@ -30,6 +31,8 @@ import {
   type BotMemoryScope,
   type BotReviewVerdict,
   type BotScope,
+  type BotTaskAcceptanceCriterion,
+  type BotTaskAcceptanceCriterionInput,
   type BotTaskActorKind,
   type BotTaskAutoCreateSource,
   type BotTaskDeliverable,
@@ -42,7 +45,9 @@ import {
   type BotTaskLinkRelation,
   type BotTaskListCounts,
   type BotTaskPriority,
+  type BotTaskProgressLastNote,
   type BotTaskRequesterKind,
+  type ValidateTaskReparentResult,
   type BotTaskStatus,
   type BotThreadArchivedReason,
   type BotThreadKind,
@@ -60,6 +65,8 @@ type BotDelegationRow = {
   caller_workspace_id: string | null;
   caller_title: string | null;
   caller_bot_id: string | null;
+  caller_thread_id: string | null;
+  caller_task_id: string | null;
   depth: number | null;
   delegation_chain: string | null;
   bot_id: string;
@@ -84,7 +91,7 @@ type BotDelegationRow = {
 };
 
 const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace_id, caller_title,
-                caller_bot_id, depth, delegation_chain,
+                caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
                 bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
                 task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
                 callback_attempts, callback_last_error, last_notified_task_status,
@@ -215,7 +222,7 @@ export interface BotTaskDbRow {
   sourceTriggerRunId: string | null;
   openspecRef: string | null;
   blockedReason: string | null;
-  acceptanceCriteria: string[];
+  acceptanceCriteria: BotTaskAcceptanceCriterion[];
   autoCreated: boolean;
   autoCreateSource: BotTaskAutoCreateSource | null;
   startedAt: string | null;
@@ -242,7 +249,7 @@ export interface BotTaskCreateDbInput {
   sourceTriggerRunId?: string | null;
   openspecRef?: string | null;
   blockedReason?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   autoCreated?: boolean;
   autoCreateSource?: BotTaskAutoCreateSource | null;
   dependsOn?: readonly string[];
@@ -258,6 +265,7 @@ export interface BotTaskCreateDbInput {
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
 }
 
@@ -284,13 +292,15 @@ export interface BotTaskUpdateDbPatch {
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
+  progressNote?: string;
   deliverablesAdd?: ReadonlyArray<BotTaskDeliverableInput & { createdBy?: string | null }>;
   deliverablesRemoveIds?: readonly string[];
   eventKind?: BotTaskEventKind;
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
 }
 
@@ -492,7 +502,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 12;
+const BOT_MEMORY_SCHEMA_VERSION = 13;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -604,6 +614,8 @@ export class BotMemoryStore {
         caller_workspace_id TEXT,
         caller_title TEXT,
         caller_bot_id TEXT,
+        caller_thread_id TEXT,
+        caller_task_id TEXT,
         depth INTEGER NOT NULL DEFAULT 0,
         delegation_chain TEXT NOT NULL DEFAULT '[]',
         bot_id TEXT NOT NULL,
@@ -621,6 +633,7 @@ export class BotMemoryStore {
         callback_attempts INTEGER NOT NULL DEFAULT 0,
         callback_last_error TEXT,
         last_notified_task_status TEXT,
+        task_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -812,11 +825,26 @@ export class BotMemoryStore {
     if (!existingDelegationCols.has("last_notified_task_status")) {
       this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN last_notified_task_status TEXT`);
     }
+    let addedCallerCols = false;
+    if (!existingDelegationCols.has("caller_thread_id")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_thread_id TEXT`);
+      addedCallerCols = true;
+    }
+    if (!existingDelegationCols.has("caller_task_id")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_task_id TEXT`);
+      addedCallerCols = true;
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_id
         ON bot_delegations(task_id) WHERE task_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_bot_pair
         ON bot_delegations(caller_bot_id, bot_id, created_at DESC) WHERE caller_bot_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_created
+        ON bot_delegations(task_id, created_at ASC) WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_caller_task
+        ON bot_delegations(caller_task_id, created_at ASC) WHERE caller_task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_caller_bot_orphan
+        ON bot_delegations(caller_bot_id, created_at DESC) WHERE caller_bot_id IS NOT NULL AND task_id IS NULL;
     `);
 
     const existingDispatchCols = new Set(
@@ -1013,6 +1041,12 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_task_links ADD COLUMN last_terminal_at TEXT`);
       addedReconcileCols = true;
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_tasks_requester_status
+        ON bot_tasks(requester_id, status, updated_at DESC) WHERE requester_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_links_relation_target_bot
+        ON bot_task_links(relation, target_bot_id, task_id) WHERE target_bot_id IS NOT NULL;
+    `);
 
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
       | { user_version?: number }
@@ -1026,6 +1060,7 @@ export class BotMemoryStore {
       addedReconcileCols ||
       addedScheduleSettlementCols ||
       addedCooldownCol ||
+      addedCallerCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -1118,6 +1153,10 @@ export class BotMemoryStore {
             ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
         `);
 
+        if (addedCallerCols || currentUserVersion < BOT_MEMORY_SCHEMA_VERSION) {
+          this.backfillLegacyOrphanDelegationsInner();
+        }
+
         this.db.exec(`PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION};`);
         this.db.exec("COMMIT");
       } catch (error) {
@@ -1138,6 +1177,299 @@ export class BotMemoryStore {
       this.ftsEnabled = true;
     } catch {
       this.ftsEnabled = false;
+    }
+  }
+
+  private backfillLegacyOrphanDelegationsInner(): void {
+    // Step A: Backfill missing caller_thread_id from bot_threads matching caller_agent_id.
+    this.db.exec(`
+      UPDATE bot_delegations
+      SET caller_thread_id = (
+        SELECT t.thread_id
+        FROM bot_threads t
+        WHERE t.agent_id = bot_delegations.caller_agent_id
+          AND (bot_delegations.caller_bot_id IS NULL OR t.bot_id = bot_delegations.caller_bot_id)
+        ORDER BY (t.archived_at IS NULL) DESC, t.last_activity_at DESC, t.created_at DESC, t.thread_id ASC
+        LIMIT 1
+      )
+      WHERE caller_thread_id IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM bot_threads t
+          WHERE t.agent_id = bot_delegations.caller_agent_id
+            AND (bot_delegations.caller_bot_id IS NULL OR t.bot_id = bot_delegations.caller_bot_id)
+        );
+    `);
+
+    // Step B: Backfill caller_task_id when child task already has a parent owned by caller_bot_id.
+    this.db.exec(`
+      UPDATE bot_delegations
+      SET caller_task_id = (
+        SELECT c.parent_task_id
+        FROM bot_tasks c
+        JOIN bot_tasks p ON p.task_id = c.parent_task_id
+        WHERE c.task_id = bot_delegations.task_id
+          AND c.parent_task_id IS NOT NULL
+          AND p.owner_bot_id = bot_delegations.caller_bot_id
+      )
+      WHERE caller_task_id IS NULL
+        AND caller_bot_id IS NOT NULL
+        AND task_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM bot_tasks c
+          JOIN bot_tasks p ON p.task_id = c.parent_task_id
+          WHERE c.task_id = bot_delegations.task_id
+            AND c.parent_task_id IS NOT NULL
+            AND p.owner_bot_id = bot_delegations.caller_bot_id
+        );
+    `);
+
+    // Step C: Conservative Class O2 backfill (never guess ambiguous O2 or fabricate for terminal O2 / Class O1).
+    const orphanO2Rows = this.db
+      .prepare(
+        `SELECT d.delegation_id, d.caller_agent_id, d.caller_bot_id, d.caller_thread_id,
+                d.bot_id, d.bot_name, d.actor_member_id, d.task_summary, d.task_id, d.created_at
+         FROM bot_delegations d
+         JOIN bot_tasks c ON c.task_id = d.task_id
+         WHERE d.caller_bot_id IS NOT NULL
+           AND d.task_id IS NOT NULL
+           AND d.caller_task_id IS NULL
+           AND c.parent_task_id IS NULL
+         ORDER BY d.created_at ASC, d.delegation_id ASC`,
+      )
+      .all() as Array<{
+      delegation_id: string;
+      caller_agent_id: string;
+      caller_bot_id: string;
+      caller_thread_id: string | null;
+      bot_id: string;
+      bot_name: string;
+      actor_member_id: string | null;
+      task_summary: string;
+      task_id: string;
+      created_at: string;
+    }>;
+    if (orphanO2Rows.length === 0) return;
+
+    const findCandidatesStmt = this.db.prepare(
+      `SELECT task_id, root_task_id
+       FROM bot_tasks
+       WHERE owner_bot_id = ?
+         AND source_thread_id = ?
+         AND task_id != ?
+         AND created_at <= ?
+         AND (
+           (completed_at IS NULL AND status IN ('pending', 'in_progress', 'waiting', 'blocked'))
+           OR (completed_at IS NOT NULL AND completed_at >= ?)
+         )
+       ORDER BY created_at ASC, task_id ASC`,
+    );
+    const reparentChildStmt = this.db.prepare(
+      `UPDATE bot_tasks SET parent_task_id = ?, root_task_id = ?, updated_at = ? WHERE task_id = ?`,
+    );
+    const cascadeRootStmt = this.db.prepare(
+      `UPDATE bot_tasks SET root_task_id = ?, updated_at = ? WHERE task_id = ?`,
+    );
+    const setCallerTaskStmt = this.db.prepare(
+      `UPDATE bot_delegations SET caller_task_id = ? WHERE delegation_id = ? AND caller_task_id IS NULL`,
+    );
+    const getCallerThreadStmt = this.db.prepare(
+      `SELECT thread_id, title, kind, created_by_member_id FROM bot_threads WHERE thread_id = ?`,
+    );
+    const insertBackfillTaskStmt = this.db.prepare(
+      `INSERT INTO bot_tasks (
+         task_id, root_task_id, parent_task_id, title, summary, status, priority,
+         owner_bot_id, requester_kind, requester_id, source_thread_id, source_agent_id,
+         openspec_ref, blocked_reason,
+         acceptance_criteria_json, auto_created, auto_create_source,
+         started_at, completed_at, created_at, updated_at
+       ) VALUES (?, ?, NULL, ?, ?, 'in_progress', 'normal', ?, ?, ?, ?, ?, NULL, NULL, '[]', 1, 'delegation_caller_backfill', ?, NULL, ?, ?)`,
+    );
+
+    const DEFAULT_THREAD_TITLES = new Set([
+      "general",
+      "primary",
+      "main",
+      "default",
+      "new thread",
+      "新线程",
+      "新对话",
+    ]);
+
+    for (const del of orphanO2Rows) {
+      const childTask = this.getTaskInner(del.task_id);
+      if (!childTask) continue;
+
+      if (childTask.parentTaskId) {
+        const existingParent = this.getTaskInner(childTask.parentTaskId);
+        if (existingParent && existingParent.ownerBotId === del.caller_bot_id) {
+          this.addTaskLinkInner({
+            taskId: existingParent.taskId,
+            kind: "delegation",
+            targetId: del.delegation_id,
+            targetBotId: del.bot_id,
+            relation: "delegates",
+            label: del.bot_name,
+            createdAt: del.created_at,
+          });
+          setCallerTaskStmt.run(existingParent.taskId, del.delegation_id);
+        }
+        continue;
+      }
+
+      const callerThreadId = del.caller_thread_id?.trim() || null;
+      if (!callerThreadId) continue;
+
+      const candidates = findCandidatesStmt.all(
+        del.caller_bot_id,
+        callerThreadId,
+        childTask.taskId,
+        del.created_at,
+        del.created_at,
+      ) as Array<{ task_id: string; root_task_id: string }>;
+
+      if (candidates.length === 1) {
+        const candidate = candidates[0]!;
+        const reparentCheck = validateTaskParentReparenting({
+          taskId: childTask.taskId,
+          newParentTaskId: candidate.task_id,
+          getParentId: this.getParentIdInner,
+          getChildIds: this.getChildIdsInner,
+          maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+        });
+        if (!reparentCheck.ok || !reparentCheck.newRootTaskId) continue;
+
+        reparentChildStmt.run(
+          candidate.task_id,
+          reparentCheck.newRootTaskId,
+          del.created_at,
+          childTask.taskId,
+        );
+        const subtreeIds = collectTaskSubtreeIds(childTask.taskId, this.getChildIdsInner);
+        for (const nodeId of subtreeIds) {
+          if (nodeId === childTask.taskId) continue;
+          cascadeRootStmt.run(reparentCheck.newRootTaskId, del.created_at, nodeId);
+        }
+        this.addTaskLinkInner({
+          taskId: candidate.task_id,
+          kind: "delegation",
+          targetId: del.delegation_id,
+          targetBotId: del.bot_id,
+          relation: "delegates",
+          label: del.bot_name,
+          createdAt: del.created_at,
+        });
+        setCallerTaskStmt.run(candidate.task_id, del.delegation_id);
+        continue;
+      }
+
+      if (candidates.length === 0 && isBotTaskActiveStatus(childTask.status)) {
+        const heightCheck = validateTaskParentReparenting({
+          taskId: childTask.taskId,
+          newParentTaskId: null,
+          getParentId: this.getParentIdInner,
+          getChildIds: this.getChildIdsInner,
+          maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+        });
+        if (!heightCheck.ok || (heightCheck.subtreeHeight ?? 1) + 1 > BOT_TASK_MAX_TREE_DEPTH) {
+          continue;
+        }
+
+        const threadRow = getCallerThreadStmt.get(callerThreadId) as
+          | {
+              thread_id: string;
+              title: string;
+              kind: string | null;
+              created_by_member_id: string | null;
+            }
+          | undefined;
+        const threadKind = threadRow?.kind ?? "human";
+        let requesterKind: BotTaskRequesterKind = "system";
+        let requesterId: string | null = `bot:${del.caller_bot_id}`;
+        if (threadKind === "schedule") {
+          requesterKind = "schedule";
+          requesterId = callerThreadId;
+        } else if (threadKind === "delegation") {
+          requesterKind = "bot";
+          requesterId = `bot:${del.caller_bot_id}`;
+        } else {
+          const memberId =
+            del.actor_member_id?.trim() || threadRow?.created_by_member_id?.trim() || null;
+          if (memberId) {
+            requesterKind = "member";
+            requesterId = memberId;
+          }
+        }
+
+        const rawThreadTitle = threadRow?.title?.trim() ?? "";
+        const isDefaultTitle =
+          !rawThreadTitle ||
+          DEFAULT_THREAD_TITLES.has(rawThreadTitle.toLowerCase()) ||
+          rawThreadTitle.startsWith("Delegate ·") ||
+          rawThreadTitle.startsWith("Auto ·");
+        const fallbackTitle = (del.task_summary || childTask.title || "Delegated task").trim();
+        const backfillTitle = (isDefaultTitle ? fallbackTitle : rawThreadTitle).slice(0, 100);
+        const backfillTaskId = `tsk_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+
+        insertBackfillTaskStmt.run(
+          backfillTaskId,
+          backfillTaskId,
+          backfillTitle,
+          (del.task_summary || "").slice(0, 4000),
+          del.caller_bot_id,
+          requesterKind,
+          requesterId,
+          callerThreadId,
+          del.caller_agent_id,
+          del.created_at,
+          del.created_at,
+          del.created_at,
+        );
+        this.addTaskLinkInner({
+          taskId: backfillTaskId,
+          kind: "thread",
+          targetId: callerThreadId,
+          targetBotId: del.caller_bot_id,
+          relation: "origin",
+          label: rawThreadTitle || null,
+          createdAt: del.created_at,
+        });
+        this.addTaskLinkInner({
+          taskId: backfillTaskId,
+          kind: "delegation",
+          targetId: del.delegation_id,
+          targetBotId: del.bot_id,
+          relation: "delegates",
+          label: del.bot_name,
+          createdAt: del.created_at,
+        });
+        this.insertTaskEventInner({
+          taskId: backfillTaskId,
+          eventKind: "auto_created",
+          actorKind: "system",
+          actorId: del.caller_bot_id,
+          fromStatus: null,
+          toStatus: "in_progress",
+          fromBotId: null,
+          toBotId: del.caller_bot_id,
+          summary: `Auto-backfilled caller task: ${backfillTitle}`,
+          detailJson: JSON.stringify({
+            origin: "delegation_caller_backfill",
+            triggerDelegationId: del.delegation_id,
+            callerTaskResolution: "migration_backfill",
+          }),
+          createdAt: del.created_at,
+        });
+
+        reparentChildStmt.run(backfillTaskId, backfillTaskId, del.created_at, childTask.taskId);
+        const subtreeIds = collectTaskSubtreeIds(childTask.taskId, this.getChildIdsInner);
+        for (const nodeId of subtreeIds) {
+          if (nodeId === childTask.taskId) continue;
+          cascadeRootStmt.run(backfillTaskId, del.created_at, nodeId);
+        }
+        setCallerTaskStmt.run(backfillTaskId, del.delegation_id);
+      }
     }
   }
 
@@ -3394,6 +3726,8 @@ export class BotMemoryStore {
       callerWorkspaceId: row.caller_workspace_id,
       callerTitle: row.caller_title,
       callerBotId: row.caller_bot_id ?? null,
+      callerThreadId: row.caller_thread_id ?? null,
+      callerTaskId: row.caller_task_id ?? null,
       depth,
       delegationChain,
       botId: row.bot_id,
@@ -3426,11 +3760,11 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_delegations (
            delegation_id, caller_agent_id, caller_workspace_id, caller_title,
-           caller_bot_id, depth, delegation_chain,
+           caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
            bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
            task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
            task_id, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.delegationId,
@@ -3438,6 +3772,8 @@ export class BotMemoryStore {
         record.callerWorkspaceId ?? null,
         record.callerTitle ?? null,
         record.callerBotId ?? null,
+        record.callerThreadId?.trim() || null,
+        record.callerTaskId?.trim() || null,
         Math.max(0, Math.floor(record.depth ?? 0)),
         JSON.stringify(record.delegationChain ?? []),
         record.botId,
@@ -3465,6 +3801,137 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_delegations SET task_id = ?, updated_at = ? WHERE delegation_id = ?`)
       .run(taskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+  }
+
+  setDelegationCallerTaskId(delegationId: string, callerTaskId: string | null): void {
+    if (this.closed || !delegationId.trim()) return;
+    this.db
+      .prepare(
+        `UPDATE bot_delegations SET caller_task_id = ?, updated_at = ? WHERE delegation_id = ?`,
+      )
+      .run(callerTaskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+  }
+
+  listDelegationsByTaskIds(taskIds: readonly string[]): Map<string, BotDelegationRecord[]> {
+    const out = new Map<string, BotDelegationRecord[]>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE task_id IN (${placeholders})
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        if (!mapped.taskId) continue;
+        const bucket = out.get(mapped.taskId);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          out.set(mapped.taskId, [mapped]);
+        }
+      }
+    }
+    return out;
+  }
+
+  listDelegationsByTaskId(taskId: string): BotDelegationRecord[] {
+    const clean = taskId.trim();
+    if (!clean) return [];
+    return this.listDelegationsByTaskIds([clean]).get(clean) ?? [];
+  }
+
+  listDelegationsByCallerTaskIds(
+    callerTaskIds: readonly string[],
+  ): Map<string, BotDelegationRecord[]> {
+    const out = new Map<string, BotDelegationRecord[]>();
+    if (this.closed || callerTaskIds.length === 0) return out;
+    const unique = Array.from(new Set(callerTaskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE caller_task_id IN (${placeholders})
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        if (!mapped.callerTaskId) continue;
+        const bucket = out.get(mapped.callerTaskId);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          out.set(mapped.callerTaskId, [mapped]);
+        }
+      }
+    }
+    return out;
+  }
+
+  listDelegationsByCallerTaskId(callerTaskId: string): BotDelegationRecord[] {
+    const clean = callerTaskId.trim();
+    if (!clean) return [];
+    return this.listDelegationsByCallerTaskIds([clean]).get(clean) ?? [];
+  }
+
+  listOrphanDelegationsByCallerBotId(callerBotId: string, limit = 100): BotDelegationRecord[] {
+    const clean = callerBotId.trim();
+    if (this.closed || !clean) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE caller_bot_id = ? AND task_id IS NULL
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(clean, bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  getLatestDelegationByBotThreadId(botThreadId: string): BotDelegationRecord | null {
+    const clean = botThreadId.trim();
+    if (this.closed || !clean) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE bot_thread_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(clean) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
+  }
+
+  getLatestDelegationByBotAgentId(botAgentId: string): BotDelegationRecord | null {
+    const clean = botAgentId.trim();
+    if (this.closed || !clean) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE bot_agent_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(clean) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
   }
 
   getLatestDelegationsByBotAgentIds(
@@ -4362,13 +4829,13 @@ export class BotMemoryStore {
   }
 
   private mapBotTaskRow(row: Record<string, unknown>): BotTaskDbRow {
-    let acceptanceCriteria: string[] = [];
+    let acceptanceCriteria: BotTaskAcceptanceCriterion[] = [];
     if (typeof row.acceptance_criteria_json === "string" && row.acceptance_criteria_json.trim()) {
       try {
         const parsed = JSON.parse(row.acceptance_criteria_json) as unknown;
         if (Array.isArray(parsed)) {
-          acceptanceCriteria = parsed.filter(
-            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          acceptanceCriteria = normalizeAcceptanceCriteria(
+            parsed as BotTaskAcceptanceCriterionInput[],
           );
         }
       } catch {
@@ -4399,6 +4866,7 @@ export class BotMemoryStore {
     const autoCreateSource: BotTaskAutoCreateSource | null =
       rawSource === "dispatch" ||
       rawSource === "delegation" ||
+      rawSource === "delegation_caller_backfill" ||
       rawSource === "handoff" ||
       rawSource === "native_create_agent_hook" ||
       rawSource === "schedule"
@@ -4752,10 +5220,10 @@ export class BotMemoryStore {
       const completedAt = isBotTaskTerminalStatus(status) ? nowIso : null;
       const title = input.title.trim().slice(0, 160);
       const summary = (input.summary ?? "").slice(0, 4000);
-      const criteria = (input.acceptanceCriteria ?? [])
-        .map((c) => c.trim())
-        .filter(Boolean)
-        .slice(0, 20);
+      const criteria = normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+        actorId: input.eventActorId ?? input.requesterId ?? null,
+        nowIso,
+      });
 
       this.db
         .prepare(
@@ -4830,6 +5298,7 @@ export class BotMemoryStore {
         summary:
           input.eventSummary ??
           (input.autoCreated ? `Auto-created task: ${title}` : `Created task: ${title}`),
+        detailJson: input.eventDetailJson ?? null,
         createdAt: nowIso,
       });
 
@@ -5066,6 +5535,27 @@ export class BotMemoryStore {
     return counts;
   }
 
+  validateTaskReparent(taskId: string, newParentTaskId: string | null): ValidateTaskReparentResult {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const cleanTaskId = taskId.trim();
+    const cleanParentId = newParentTaskId === null ? null : newParentTaskId.trim() || null;
+    if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
+      return {
+        ok: false,
+        error: `Parent task '${cleanParentId}' not found`,
+      };
+    }
+    return validateTaskParentReparenting({
+      taskId: cleanTaskId,
+      newParentTaskId: cleanParentId,
+      getParentId: this.getParentIdInner,
+      getChildIds: this.getChildIdsInner,
+      maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+    });
+  }
+
   updateTask(
     taskId: string,
     patch: BotTaskUpdateDbPatch,
@@ -5098,9 +5588,13 @@ export class BotMemoryStore {
       let nextParentTaskId = existing.parentTaskId;
       let reparentedSubtreeCount = 0;
 
-      if (patch.parentTaskId !== undefined && patch.parentTaskId !== existing.parentTaskId) {
-        const cleanParentId =
+      let normalizedPatchParent: string | null | undefined;
+      if (patch.parentTaskId !== undefined) {
+        normalizedPatchParent =
           patch.parentTaskId === null ? null : patch.parentTaskId.trim() || null;
+      }
+      if (normalizedPatchParent !== undefined && normalizedPatchParent !== existing.parentTaskId) {
+        const cleanParentId = normalizedPatchParent;
         if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
           throw new Error(`Parent task '${cleanParentId}' not found`);
         }
@@ -5173,11 +5667,29 @@ export class BotMemoryStore {
       }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
-          ? patch.acceptanceCriteria
-              .map((c) => c.trim())
-              .filter(Boolean)
-              .slice(0, 20)
+          ? normalizeAcceptanceCriteria(patch.acceptanceCriteria, {
+              existing: existing.acceptanceCriteria,
+              actorId: patch.eventActorId ?? null,
+              nowIso,
+            })
           : existing.acceptanceCriteria;
+      const toggledCriteria: Array<{ id: string; done: boolean }> = [];
+      if (patch.acceptanceCriteria !== undefined) {
+        const prevDoneById = new Map<string, boolean>();
+        for (const prevItem of existing.acceptanceCriteria) {
+          prevDoneById.set(prevItem.id, prevItem.done);
+        }
+        for (const nextItem of nextCriteria) {
+          const prevDone = prevDoneById.get(nextItem.id);
+          if (prevDone !== undefined && prevDone !== nextItem.done) {
+            toggledCriteria.push({ id: nextItem.id, done: nextItem.done });
+          }
+        }
+      }
+      const cleanProgressNote =
+        typeof patch.progressNote === "string" && patch.progressNote.trim()
+          ? patch.progressNote.trim().slice(0, 2000)
+          : null;
 
       const nextStartedAt = existing.startedAt ?? (nextStatus === "in_progress" ? nowIso : null);
       let nextCompletedAt: string | null = null;
@@ -5287,6 +5799,21 @@ export class BotMemoryStore {
       } else if (addedDeliverables > 0) {
         defaultEventKind = "deliverable_added";
       }
+      const hasOtherChanges =
+        statusChanged ||
+        reassigned ||
+        sourceThreadChanged ||
+        reparentedSubtreeCount > 0 ||
+        nextParentTaskId !== existing.parentTaskId ||
+        addedDeliverables > 0 ||
+        (patch.deliverablesRemoveIds?.length ?? 0) > 0 ||
+        patch.title !== undefined ||
+        patch.summary !== undefined ||
+        patch.priority !== undefined ||
+        patch.dependsOn !== undefined ||
+        patch.blockedReason !== undefined ||
+        patch.openspecRef !== undefined ||
+        patch.acceptanceCriteria !== undefined;
       const summaryParts: string[] = [];
       if (statusChanged) {
         summaryParts.push(`status ${existing.status} -> ${nextStatus}`);
@@ -5309,18 +5836,104 @@ export class BotMemoryStore {
           ? `Updated task: ${summaryParts.join(", ")}`
           : `Updated task '${nextTitle}'`);
 
-      this.insertTaskEventInner({
-        taskId,
-        eventKind: defaultEventKind,
-        actorKind: patch.eventActorKind ?? "system",
-        actorId: patch.eventActorId ?? null,
-        fromStatus: existing.status,
-        toStatus: nextStatus,
-        fromBotId: existing.ownerBotId,
-        toBotId: nextOwnerBotId,
-        summary: eventSummary,
-        createdAt: nowIso,
-      });
+      if (cleanProgressNote && !hasOtherChanges && !patch.eventKind) {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: "progress_note",
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: cleanProgressNote.slice(0, 500),
+          detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+          createdAt: nowIso,
+        });
+      } else if (toggledCriteria.length > 0 && !patch.eventKind && summaryParts.length === 0) {
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: existing.status,
+            toStatus: nextStatus,
+            fromBotId: existing.ownerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      } else {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: defaultEventKind,
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: eventSummary,
+          detailJson: patch.eventDetailJson ?? null,
+          createdAt: nowIso,
+        });
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      }
 
       return {
         task: this.getTaskInner(taskId)!,
@@ -5585,6 +6198,85 @@ export class BotMemoryStore {
       )
       .all(taskId.trim(), bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
+  }
+
+  listLatestProgressNotesForTasks(
+    taskIds: readonly string[],
+  ): Map<string, BotTaskProgressLastNote> {
+    const out = new Map<string, BotTaskProgressLastNote>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, actor_id, summary, detail_json, created_at
+           FROM (
+             SELECT task_id, actor_id, summary, detail_json, created_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY task_id
+                      ORDER BY created_at DESC, rowid DESC
+                    ) AS rn
+             FROM bot_task_events
+             WHERE task_id IN (${placeholders}) AND event_kind = 'progress_note'
+           )
+           WHERE rn = 1`,
+        )
+        .all(...chunk) as Array<{
+        task_id: string;
+        actor_id: string | null;
+        summary: string;
+        detail_json: string | null;
+        created_at: string;
+      }>;
+      for (const row of rows) {
+        let text = row.summary;
+        if (row.detail_json) {
+          try {
+            const parsed = JSON.parse(row.detail_json) as { text?: unknown };
+            if (typeof parsed.text === "string" && parsed.text.trim()) {
+              text = parsed.text.trim();
+            }
+          } catch {
+            // Fall back to summary text
+          }
+        }
+        out.set(row.task_id, {
+          at: row.created_at,
+          by: row.actor_id ?? null,
+          text,
+        });
+      }
+    }
+    return out;
+  }
+
+  listLatestReopenAtForTasks(taskIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, MAX(created_at) AS reopened_at
+           FROM bot_task_events
+           WHERE task_id IN (${placeholders})
+             AND event_kind = 'status_changed'
+             AND from_status IN ('done', 'cancelled')
+             AND to_status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           GROUP BY task_id`,
+        )
+        .all(...chunk) as Array<{ task_id: string; reopened_at: string | null }>;
+      for (const row of rows) {
+        if (typeof row.reopened_at === "string" && row.reopened_at.trim()) {
+          out.set(row.task_id, row.reopened_at);
+        }
+      }
+    }
+    return out;
   }
 
   listTasksByRootTaskId(rootTaskId: string, limit = 500): BotTaskDbRow[] {
