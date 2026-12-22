@@ -9,6 +9,7 @@ import type {
   TeamCollabBotsHubBlueprintPreviewOutput,
 } from "../shared/contracts.js";
 import { hasUnresolvedConflictMarkers } from "../shared/hub-three-way-merge.js";
+import { pickReadableForeground } from "./appearance.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages.js";
 
@@ -130,6 +131,8 @@ export function BotHubBlueprintPanel({
   onRefreshBrain,
 }: BotHubBlueprintPanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const toast = useToast();
 
   const [diffModalOpen, setDiffModalOpen] = useState(false);
@@ -667,7 +670,7 @@ export function BotHubBlueprintPanel({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                 {applying ? t("bots.hubApplyingAction") : t("bots.hubConfirmApplyAction")}
               </Text>
             </Pressable>
@@ -693,7 +696,9 @@ export function BotHubBlueprintPanel({
             },
           ]}
         >
-          <Text style={styles.primaryBtnText}>{t("bots.hubApplyMergeAction")}</Text>
+          <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+            {t("bots.hubApplyMergeAction")}
+          </Text>
         </Pressable>
       );
     }
@@ -855,7 +860,7 @@ export function BotHubBlueprintPanel({
                   { backgroundColor: theme.colors.statusDanger, opacity: detaching ? 0.6 : 1 },
                 ]}
               >
-                <Text style={styles.primaryBtnText}>
+                <Text style={[styles.primaryBtnText, { color: dangerFg }]}>
                   {detaching ? t("bots.hubDetachingAction") : t("bots.hubDetachConfirmAction")}
                 </Text>
               </Pressable>
@@ -1204,7 +1209,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

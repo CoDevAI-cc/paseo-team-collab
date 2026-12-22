@@ -14,6 +14,7 @@ import {
   type BotEvolutionRiskTier,
   type BotSchedule,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -94,6 +95,7 @@ export function EvolutionProposalItem({
   onPromoteToHub,
 }: EvolutionProposalItemProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const [expanded, setExpanded] = useState(false);
   const [hasExpandedDiff, setHasExpandedDiff] = useState(false);
 
@@ -350,7 +352,7 @@ export function EvolutionProposalItem({
                     },
                   ]}
                 >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.evolutionAcceptAction")}
                   </Text>
                 </Pressable>

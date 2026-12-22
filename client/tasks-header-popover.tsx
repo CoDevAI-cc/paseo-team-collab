@@ -9,6 +9,7 @@ import {
   type BotTaskRecord,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
+import { pickReadableForeground } from "./appearance.js";
 import {
   getCachedBotName,
   openHostBotGraph,
@@ -84,7 +85,14 @@ export function TasksHeaderBadgeIconView({
           },
         ]}
       >
-        <Text style={styles.iconBadgeText}>{badgeLabel}</Text>
+        <Text
+          style={[
+            styles.iconBadgeText,
+            { color: pickReadableForeground(theme.colors.statusDanger) },
+          ]}
+        >
+          {badgeLabel}
+        </Text>
       </View>
     </View>
   );
@@ -376,7 +384,12 @@ export function TasksHeaderPopover({
                 },
               ]}
             >
-              <Text style={styles.headerCountText}>
+              <Text
+                style={[
+                  styles.headerCountText,
+                  { color: pickReadableForeground(theme.colors.statusDanger) },
+                ]}
+              >
                 {formatTasksHeaderBadgeLabel(sliced.totalCount)}
               </Text>
             </View>
@@ -555,7 +568,6 @@ const styles = StyleSheet.create({
     fontSize: 10,
     lineHeight: 11,
     fontWeight: "700",
-    color: "#ffffff",
   },
   root: {
     flex: 1,
@@ -593,7 +605,6 @@ const styles = StyleSheet.create({
     fontSize: 10,
     lineHeight: 12,
     fontWeight: "700",
-    color: "#ffffff",
   },
   bodyScroll: {
     flex: 1,

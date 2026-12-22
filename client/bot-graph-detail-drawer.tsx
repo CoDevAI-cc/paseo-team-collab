@@ -33,6 +33,7 @@ import {
   type TriagePermissionSummary,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   buildMemberLifecycleSegments,
@@ -155,6 +156,7 @@ export function BotGraphDetailDrawer({
   onPermissionCompleted,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
 
   const [taskDetail, setTaskDetail] = useState<BotTaskDetail | null>(null);
@@ -1048,8 +1050,8 @@ export function BotGraphDetailDrawer({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="ExternalLink" size={12} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="ExternalLink" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("botGraph.openThreadAction")}
               </Text>
             </Pressable>
@@ -1353,8 +1355,8 @@ export function BotGraphDetailDrawer({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="Terminal" size={12} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="Terminal" size={12} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("botGraph.openAgentAction")}
                 </Text>
               </Pressable>
@@ -1418,8 +1420,8 @@ export function BotGraphDetailDrawer({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="ExternalLink" size={12} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="ExternalLink" size={12} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("botGraph.openWorkspaceAction")}
                 </Text>
               </Pressable>
@@ -1634,8 +1636,8 @@ export function BotGraphDetailDrawer({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="ExternalLink" size={12} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="ExternalLink" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("botGraph.openThreadAction")}
               </Text>
             </Pressable>
@@ -1916,8 +1918,8 @@ export function BotGraphDetailDrawer({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="GitBranch" size={12} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="GitBranch" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("botGraph.viewTaskFlowAction")}
               </Text>
             </Pressable>
@@ -2578,8 +2580,8 @@ export function BotGraphDetailDrawer({
               { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
             ]}
           >
-            <Icon name="GitMerge" size={12} color="#ffffff" />
-            <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+            <Icon name="GitMerge" size={12} color={accentFg} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
               {t("botGraph.locateInTopologyAction")}
             </Text>
           </Pressable>

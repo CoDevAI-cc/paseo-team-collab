@@ -23,6 +23,7 @@ import {
   type BotTaskThreadBrief,
   type BotThreadSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotTaskEditorModal } from "./bot-task-editor-modal.js";
 import {
   getAnyBotOrTaskStatusLabelKey,
@@ -466,6 +467,10 @@ export function BotTasksPanel({
   onActiveTaskCountChange,
 }: BotTasksPanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
+  const successFg = pickReadableForeground(theme.colors.statusSuccess);
+  const warningFg = pickReadableForeground(theme.colors.statusWarning);
   const toast = useToast();
   const webNoOutlineStyle: ViewStyle | undefined =
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
@@ -1568,8 +1573,8 @@ export function BotTasksPanel({
                 },
               ]}
             >
-              <Icon name="Play" size={11} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="Play" size={11} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("bots.tasksDispatchNowAction")}
               </Text>
             </Pressable>
@@ -2362,8 +2367,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="ExternalLink" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="ExternalLink" size={11} color={dangerFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: dangerFg }}>
                     {t("bots.tasksOpenThreadAction")}
                   </Text>
                 </Pressable>
@@ -2431,8 +2436,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="Check" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="Check" size={11} color={successFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: successFg }}>
                     {t("bots.tasksMarkDoneAction")}
                   </Text>
                 </Pressable>
@@ -2506,8 +2511,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="Check" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="Check" size={11} color={accentFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                     {t("bots.tasksMarkDoneAction")}
                   </Text>
                 </Pressable>
@@ -2568,7 +2573,7 @@ export function BotTasksPanel({
                   },
                 ]}
               >
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Text style={{ fontSize: 11, fontWeight: "600", color: warningFg }}>
                   {t("bots.tasksConfirmForceDispatchAction")}
                 </Text>
               </Pressable>
@@ -2804,8 +2809,8 @@ export function BotTasksPanel({
                       },
                     ]}
                   >
-                    <Icon name="Send" size={10} color="#ffffff" />
-                    <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
+                    <Icon name="Send" size={10} color={accentFg} />
+                    <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
                       {t("bots.tasksProgressNoteAction")}
                     </Text>
                   </Pressable>
@@ -3106,8 +3111,8 @@ export function BotTasksPanel({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="Plus" size={11} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="Plus" size={11} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("bots.tasksNewAction")}
               </Text>
             </Pressable>
@@ -3410,8 +3415,8 @@ export function BotTasksPanel({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="Plus" size={11} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="Plus" size={11} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("bots.tasksEmptyAddAction")}
                 </Text>
               </Pressable>
@@ -3961,7 +3966,7 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                     {t("bots.tasksAttachRootConfirmAction")}
                   </Text>
                 </Pressable>

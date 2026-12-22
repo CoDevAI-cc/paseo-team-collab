@@ -8,6 +8,7 @@ import {
   type BotRuntimeStatus,
   type BotThreadSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
 export interface ThreadPickerBodyProps {
@@ -107,6 +108,7 @@ export function ThreadPickerBody({
   onOpenArchived,
 }: ThreadPickerBodyProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const [query, setQuery] = useState("");
   const [multiSelect, setMultiSelect] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -226,7 +228,7 @@ export function ThreadPickerBody({
                 },
               ]}
             >
-              {isChecked ? <Icon name="Check" size={11} color="#ffffff" /> : null}
+              {isChecked ? <Icon name="Check" size={11} color={accentFg} /> : null}
             </Pressable>
           ) : null}
 
@@ -622,7 +624,7 @@ export function ThreadPickerBody({
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
               {t("bots.threadPickerArchiveSelected", { count: selectableSelectedIds.length })}
             </Text>
           </Pressable>

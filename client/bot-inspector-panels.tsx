@@ -25,6 +25,7 @@ import {
   type BotWorkbenchInspectorTab,
   type TeamCollabMcpRegistryTestOutput,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import {
   BotEvolutionProposalsCard,
@@ -120,6 +121,7 @@ export function BotInspectorPanels({
   onActiveTaskCountChange,
 }: BotInspectorPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "tasks";
 
@@ -972,7 +974,7 @@ export function BotInspectorPanels({
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
               {t("bots.mcpRolloverNowAction")}
             </Text>
           </Pressable>
@@ -1087,7 +1089,7 @@ export function BotInspectorPanels({
                       >
                         <Text
                           style={{
-                            color: isBound ? "#ffffff" : theme.colors.foreground,
+                            color: isBound ? accentFg : theme.colors.foreground,
                             fontSize: 11,
                           }}
                         >
@@ -1416,7 +1418,7 @@ export function BotInspectorPanels({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                 {editingMcpId ? t("bots.mcpUpdateAction") : t("bots.mcpAddAction")}
               </Text>
             </Pressable>
@@ -1569,7 +1571,7 @@ export function BotInspectorPanels({
                     { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
                   ]}
                 >
-                  <Text style={styles.primaryBtnText}>
+                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                     {saving ? t("bots.savingAction") : t("bots.saveAction")}
                   </Text>
                 </Pressable>
@@ -1642,7 +1644,7 @@ export function BotInspectorPanels({
                     { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
                   ]}
                 >
-                  <Text style={styles.primaryBtnText}>
+                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                     {saving ? t("bots.savingAction") : t("bots.saveAction")}
                   </Text>
                 </Pressable>
@@ -1724,7 +1726,9 @@ export function BotInspectorPanels({
                       { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
                     ]}
                   >
-                    <Text style={styles.primaryBtnText}>{t("bots.saveSharedProfileAction")}</Text>
+                    <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                      {t("bots.saveSharedProfileAction")}
+                    </Text>
                   </Pressable>
                 ) : null}
               </View>
@@ -1771,7 +1775,9 @@ export function BotInspectorPanels({
                     { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
                   ]}
                 >
-                  <Text style={styles.primaryBtnText}>{t("bots.saveUserOverrideAction")}</Text>
+                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                    {t("bots.saveUserOverrideAction")}
+                  </Text>
                 </Pressable>
               ) : null}
             </>
@@ -1912,7 +1918,7 @@ export function BotInspectorPanels({
                       { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                     ]}
                   >
-                    <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                    <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                       {t("bots.learningEnableAction")}
                     </Text>
                   </Pressable>
@@ -2025,7 +2031,7 @@ export function BotInspectorPanels({
                 { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                 {saving ? t("bots.savingAction") : t("bots.saveAction")}
               </Text>
             </Pressable>
@@ -2204,7 +2210,9 @@ export function BotInspectorPanels({
                   },
                 ]}
               >
-                <Text style={styles.primaryBtnText}>{t("bots.addNoteAction")}</Text>
+                <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                  {t("bots.addNoteAction")}
+                </Text>
               </Pressable>
             </View>
           ) : null}
@@ -2333,7 +2341,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

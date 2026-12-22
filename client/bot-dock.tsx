@@ -22,6 +22,7 @@ import {
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
@@ -372,6 +373,7 @@ function BotDockTile({
 
 export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: BotDockProps) {
   const { t } = useTeamCollabTranslation();
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const activeBot = useActiveTeamCollabBot();
@@ -975,7 +977,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               },
             ]}
           >
-            <Text style={[styles.alertPillText, { color: "#ffffff" }]}>
+            <Text style={[styles.alertPillText, { color: dangerFg }]}>
               {alertSummary.unreadMessageCount > 9 ? "9+" : alertSummary.unreadMessageCount}
             </Text>
           </Pressable>
@@ -1620,7 +1622,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: dangerFg, fontSize: 13, fontWeight: "600" }}>
                   {t("bots.deleteAction")}
                 </Text>
               </Pressable>
@@ -1835,7 +1837,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                     <View
                       style={[styles.compactStatusPill, { backgroundColor: statusMeta.pillBg }]}
                     >
-                      <Text style={styles.compactStatusPillText}>{statusMeta.pillText}</Text>
+                      <Text
+                        style={[
+                          styles.compactStatusPillText,
+                          { color: pickReadableForeground(statusMeta.pillBg) },
+                        ]}
+                      >
+                        {statusMeta.pillText}
+                      </Text>
                     </View>
                   ) : null}
                   {!statusMeta.pillText && statusMeta.dotColor ? (
@@ -2162,7 +2171,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   compactStatusPillText: {
-    color: "#ffffff",
     fontSize: 10,
     fontWeight: "700",
     lineHeight: 12,

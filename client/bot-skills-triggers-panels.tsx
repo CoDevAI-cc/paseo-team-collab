@@ -23,6 +23,7 @@ import {
   type BotWebhookProvider,
   type BotWritePolicy,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import {
   BotEvolutionProposalsCard,
@@ -135,6 +136,7 @@ export function BotSkillsTriggersPanels({
   onRefreshBrain,
 }: BotSkillsTriggersPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
@@ -982,7 +984,7 @@ export function BotSkillsTriggersPanels({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                 {t("bots.enableRecommendedSkillsAction", { count: missingRecommendedIds.length })}
               </Text>
             </Pressable>
@@ -1045,7 +1047,7 @@ export function BotSkillsTriggersPanels({
                   >
                     <Text
                       style={{
-                        color: sk.enabled ? "#ffffff" : theme.colors.foreground,
+                        color: sk.enabled ? accentFg : theme.colors.foreground,
                         fontSize: 11,
                       }}
                     >
@@ -1256,7 +1258,7 @@ export function BotSkillsTriggersPanels({
                               },
                             ]}
                           >
-                            <Text style={styles.primaryBtnText}>
+                            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                               {t("bots.skillRefSaveAction")}
                             </Text>
                           </Pressable>
@@ -1333,7 +1335,9 @@ export function BotSkillsTriggersPanels({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>{t("bots.saveSkillAction")}</Text>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                {t("bots.saveSkillAction")}
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -1506,7 +1510,9 @@ export function BotSkillsTriggersPanels({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>{t("bots.addWebhookAction")}</Text>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                {t("bots.addWebhookAction")}
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -1560,7 +1566,7 @@ export function BotSkillsTriggersPanels({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                   {t("bots.guardrailResumeAction")}
                 </Text>
               </Pressable>
@@ -1765,7 +1771,9 @@ export function BotSkillsTriggersPanels({
             onPress={() => void handleSaveGuardrails()}
             style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.saveGuardrailsAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.saveGuardrailsAction")}
+            </Text>
           </Pressable>
         ) : null}
       </View>
@@ -2150,7 +2158,9 @@ export function BotSkillsTriggersPanels({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.addScheduleAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.addScheduleAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -2358,7 +2368,9 @@ export function BotSkillsTriggersPanels({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.addEventAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.addEventAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -2539,7 +2551,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

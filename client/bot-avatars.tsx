@@ -14,6 +14,7 @@ import {
   resolveIdentityForeground,
   resolveIdentityTint,
 } from "../shared/identity-palette.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useReduceMotion, useSharedLoop } from "./motion.js";
 
 export const BOT_PRESET_SVGS: Readonly<Record<BotAvatarPresetId, string>> = Object.freeze({
@@ -132,20 +133,24 @@ export const BotAvatar = memo(function BotAvatar({
   let statusPillText: string | null = null;
   let statusPillBg: string | null = null;
   let statusPillBorder: string = theme.colors.surface0;
-  let statusPillTextColor = "#ffffff";
+  let statusPillTextColor: string = theme.colors.foreground;
   if (status === "waiting_permission") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusWarning;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (status === "needs_input") {
     statusPillText = "?";
     statusPillBg = theme.colors.statusWarning;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (status === "error") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusDanger;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (effectiveUnreadMessages > 0 || (status === "unread" && effectiveEvolution === 0)) {
     const effectiveUnread = Math.max(1, effectiveUnreadMessages);
     statusPillText = effectiveUnread > 9 ? "9+" : String(effectiveUnread);
     statusPillBg = theme.colors.statusDanger;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (effectiveEvolution > 0) {
     statusPillText = "✦";
     statusPillBg = theme.colors.surface1;

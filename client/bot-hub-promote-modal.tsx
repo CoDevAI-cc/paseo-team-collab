@@ -9,6 +9,7 @@ import type {
   BotSkillSummary,
   TeamCollabBotsHubPromoteSkillOutput,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { isEvolutionProposalPromotableToHub } from "./bot-evolution-proposals.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages.js";
@@ -159,6 +160,7 @@ export function BotHubPromoteModal({
   onClose,
 }: BotHubPromoteModalProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
 
   const [skillSlugDraft, setSkillSlugDraft] = useState("");
@@ -682,7 +684,7 @@ export function BotHubPromoteModal({
                   },
                 ]}
               >
-                <Text style={styles.primaryBtnText}>
+                <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                   {submitting
                     ? t("bots.hubPromoteSubmittingAction")
                     : t("bots.hubPromoteSubmitAction")}
@@ -811,7 +813,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

@@ -20,6 +20,7 @@ import {
   resolveWorkspaceLabelColors,
   type IdentityColorName,
 } from "../shared/identity-palette.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useReduceMotion, useSharedLoop } from "./motion.js";
 
 export type DateRangePreset = "today" | "7d" | "30d" | "90d" | "all";
@@ -293,7 +294,7 @@ export const ActionButton = memo(function ActionButton({
           bg: theme.colors.accent,
           hoverBg: theme.colors.accent,
           border: theme.colors.accent,
-          fg: theme.colors.accentForeground,
+          fg: pickReadableForeground(theme.colors.accent, theme.colors.accentForeground),
           hasBorder: true,
         };
       case "danger":
@@ -301,7 +302,7 @@ export const ActionButton = memo(function ActionButton({
           bg: theme.colors.statusDanger,
           hoverBg: theme.colors.statusDanger,
           border: theme.colors.statusDanger,
-          fg: theme.colors.accentForeground,
+          fg: pickReadableForeground(theme.colors.statusDanger),
           hasBorder: true,
         };
       case "outline":

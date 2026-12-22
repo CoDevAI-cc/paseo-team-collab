@@ -7,6 +7,7 @@ import {
   sortPendingEvolutionItems,
   type BotEvolutionTarget,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import {
   useCrossHostPendingEvolutions,
   type HostBotEvolutionPendingItem,
@@ -52,6 +53,7 @@ interface BotLearningGroup {
 
 export function BotLearningTab({ theme, params }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const [defaultMemberId] = useDefaultMemberId();
 
@@ -500,8 +502,8 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
                           },
                         ]}
                       >
-                        <Icon name="Check" size={11} color="#ffffff" />
-                        <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                        <Icon name="Check" size={11} color={accentFg} />
+                        <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                           {groupBatchBusy
                             ? t("bots.savingAction")
                             : t("bots.learningBatchAcceptKnowledge", {

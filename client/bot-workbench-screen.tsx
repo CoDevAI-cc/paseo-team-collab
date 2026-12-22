@@ -38,6 +38,7 @@ import {
 import { detectBotThreadModeDrift, splitBotProviderSpec } from "../shared/bots.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
@@ -154,6 +155,7 @@ function getAutoArchivePauseReasonLabelKey(reason: BotThreadAutoArchivePauseReas
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -1858,7 +1860,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Text numberOfLines={1} style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+              <Text numberOfLines={1} style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                 {t("bots.restoreThreadAction")}
               </Text>
             </Pressable>
@@ -2105,7 +2107,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                   ]}
                 >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.restoreThreadAction")}
                   </Text>
                 </Pressable>
@@ -2186,7 +2188,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                   {t("bots.threadModelDriftApply")}
                 </Text>
               </Pressable>
@@ -2226,7 +2228,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     },
                   ]}
                 >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.threadModeDriftSync")}
                   </Text>
                 </Pressable>
@@ -2329,7 +2331,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+            <Text style={{ color: accentFg, fontSize: 12, fontWeight: "600" }}>
               {t("bots.sendAction")}
             </Text>
           </Pressable>
@@ -3198,7 +3200,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 { backgroundColor: theme.colors.accent, opacity: threadBusy ? 0.6 : 1 },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 13, fontWeight: "600" }}>
                 {threadBusy ? t("bots.creatingThreadAction") : t("bots.createThreadAction")}
               </Text>
             </Pressable>
@@ -3306,7 +3308,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 13, fontWeight: "600" }}>
                 {t("bots.renameThreadSave")}
               </Text>
             </Pressable>
@@ -3915,7 +3917,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                             },
                           ]}
                         >
-                          <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                          <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                             {t("bots.restoreThreadAction")}
                           </Text>
                         </Pressable>
