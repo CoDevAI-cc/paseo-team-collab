@@ -201,7 +201,14 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
   }
 
   return (
-    <View style={styles.quickBarWrap}>
+    <ScrollView
+      testID="sidebar-saved-views-quick-bar"
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      style={styles.quickBarScroll}
+      contentContainerStyle={styles.quickBarWrap}
+    >
       {savedViews.map((view) => {
         const selected = activeSavedViewId === view.id;
         return (
@@ -234,7 +241,7 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
             />
           ))
         : null}
-    </View>
+    </ScrollView>
   );
 });
 
@@ -725,8 +732,10 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
   return (
     <View
       ref={sheetRef}
+      testID="sidebar-filter-sheet"
       style={[
         styles.sheetContainer,
+        !isCompactOrTouch && styles.sheetContainerDesktop,
         {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
@@ -761,6 +770,8 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
       </View>
 
       <ScrollView
+        testID="sidebar-filter-sheet-scroll"
+        showsVerticalScrollIndicator={true}
         keyboardShouldPersistTaps="handled"
         style={[
           styles.sheetScroll,
@@ -1281,9 +1292,12 @@ const SavedViewRowItem = memo(function SavedViewRowItem({
 export { EMPTY_SIDEBAR_FACET_FILTERS };
 
 const styles = StyleSheet.create({
+  quickBarScroll: {
+    flexGrow: 0,
+  },
   quickBarWrap: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     alignItems: "center",
     gap: 4,
     paddingTop: 2,
@@ -1303,7 +1317,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   sheetContainer: {
-    marginHorizontal: 8,
+    width: "100%",
     marginTop: 4,
     borderRadius: 8,
     borderWidth: 1,
@@ -1311,6 +1325,11 @@ const styles = StyleSheet.create({
     minHeight: 0,
     overflow: "hidden",
     zIndex: 45,
+  },
+  sheetContainerDesktop: {
+    width: 480,
+    maxWidth: "100%",
+    alignSelf: "flex-start",
   },
   sheetHeader: {
     flexDirection: "row",

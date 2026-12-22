@@ -5,6 +5,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import { WorkspaceHandoffBriefSchema } from "../shared/contracts.js";
+import { DEFAULT_SIDEBAR_CUSTOM_FIELDS } from "../shared/settings.js";
 import {
   makeWorkspaceKey,
   type SidebarGroupBy,
@@ -888,5 +889,59 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
       pendingRowCb!(8, 420, 264, 48);
     });
     expect(events).toEqual([]);
+  });
+
+  it("caps visible business labels at 2 with inline +N overflow even when labelLimit is all or 3", () => {
+    const item = makeRowItem({
+      labels: ["fe", "urgent", "release:v2", "billing"],
+    });
+    for (const labelLimit of ["all", "3"] as const) {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        renderer = TestRenderer.create(
+          React.createElement(SidebarWorkspaceRow, {
+            item,
+            densityMode: "custom",
+            customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+            labelLimit,
+            active: false,
+            isMenuOpen: false,
+            actingMemberId: "jerry",
+            hostMembers: [],
+            showHostBadge: false,
+            titleLines: 1,
+            dragEnabled: false,
+            nowMs: 1_700_000_010_000,
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            onToggleMenu: () => {},
+            onOpenWorkspace: () => {},
+            onOpenSettings: () => {},
+          } as Parameters<typeof SidebarWorkspaceRow>[0]),
+        );
+      });
+      const inlineGroups = renderer.root.findAll(
+        (n) =>
+          n.props?.testID === "sidebar-row-labels-inline" &&
+          n.parent?.props?.testID !== "sidebar-row-labels-inline",
+      );
+      expect(inlineGroups).toHaveLength(1);
+      expect(flattenStyle(inlineGroups[0]!.props.style).flexWrap).toBe("nowrap");
+      const overflowNodes = inlineGroups[0]!.findAll(
+        (n) =>
+          n.props?.testID === "sidebar-row-labels-overflow" &&
+          n.parent?.props?.testID !== "sidebar-row-labels-overflow",
+      );
+      expect(overflowNodes).toHaveLength(1);
+      const collectText = (node: ReactTestInstance): string =>
+        node.children.map((c) => (typeof c === "string" ? c : collectText(c))).join("");
+      const inlineText = collectText(inlineGroups[0]!);
+      expect(inlineText).toContain("fe");
+      expect(inlineText).toContain("urgent");
+      expect(inlineText).not.toContain("release:v2");
+      expect(inlineText).not.toContain("billing");
+      expect(collectText(overflowNodes[0]!)).toBe("+2");
+      act(() => renderer.unmount());
+    }
   });
 });

@@ -117,6 +117,7 @@ import {
 } from "./web.js";
 
 const ARCHIVE_CONFIRM_TIMEOUT_MS = 5_000;
+export const MAX_SIDEBAR_ROW_VISIBLE_LABELS = 2;
 
 const COLOR_LABEL_KEYS = Object.freeze({
   violet: "sidebarRow.colorViolet",
@@ -2022,10 +2023,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     if (filteredLabels.length === 0) {
       return { visibleLabels: [] as readonly string[], overflowLabelCount: 0 };
     }
-    if (!Number.isFinite(effectiveFields.maxVisibleLabels)) {
-      return { visibleLabels: filteredLabels, overflowLabelCount: 0 };
-    }
-    const sliced = filteredLabels.slice(0, effectiveFields.maxVisibleLabels);
+    const maxVisible = Number.isFinite(effectiveFields.maxVisibleLabels)
+      ? Math.min(effectiveFields.maxVisibleLabels, MAX_SIDEBAR_ROW_VISIBLE_LABELS)
+      : MAX_SIDEBAR_ROW_VISIBLE_LABELS;
+    const sliced = filteredLabels.slice(0, maxVisible);
     return {
       visibleLabels: sliced,
       overflowLabelCount: Math.max(0, filteredLabels.length - sliced.length),
@@ -2499,42 +2500,44 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       nonLinkNodes.push(<React.Fragment key="model">{modelAndModeNode}</React.Fragment>);
     }
     if (placements.labels === targetLine && visibleLabels.length > 0) {
-      for (const lbl of visibleLabels) {
-        nonLinkNodes.push(
-          <WorkspaceLabelPill
-            key={`lbl:${lbl}`}
-            label={lbl}
-            catalog={labelColorsForHost}
-            isDark={isDark}
-            theme={theme}
-          />,
-        );
-      }
-      if (overflowLabelCount > 0) {
-        nonLinkNodes.push(
-          <View
-            key="lbl:overflow"
-            style={[
-              styles.inlinePillBadge,
-              {
-                backgroundColor: theme.colors.surface2,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
+      nonLinkNodes.push(
+        <View key="lbl:group" testID="sidebar-row-labels-inline" style={styles.inlineLabelsGroup}>
+          {visibleLabels.map((lbl) => (
+            <WorkspaceLabelPill
+              key={`lbl:${lbl}`}
+              label={lbl}
+              catalog={labelColorsForHost}
+              isDark={isDark}
+              theme={theme}
+            />
+          ))}
+          {overflowLabelCount > 0 ? (
+            <View
+              key="lbl:overflow"
+              testID="sidebar-row-labels-overflow"
               style={[
-                styles.inlinePillText,
-                pillTextStyle,
-                { color: theme.colors.foregroundMuted, fontFamily: mono },
+                styles.inlinePillBadge,
+                styles.inlineLabelsOverflow,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                },
               ]}
             >
-              +{overflowLabelCount}
-            </Text>
-          </View>,
-        );
-      }
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.inlinePillText,
+                  pillTextStyle,
+                  { color: theme.colors.foregroundMuted, fontFamily: mono },
+                ]}
+              >
+                +{overflowLabelCount}
+              </Text>
+            </View>
+          ) : null}
+        </View>,
+      );
     }
     if (placements.linkedIssues === targetLine && visibleIssues.length > 0) {
       for (const issue of visibleIssues) {
@@ -4764,6 +4767,18 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     fontWeight: "400",
+  },
+  inlineLabelsGroup: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: "hidden",
+  },
+  inlineLabelsOverflow: {
+    flexShrink: 0,
   },
   inlinePillBadge: {
     flexDirection: "row",
