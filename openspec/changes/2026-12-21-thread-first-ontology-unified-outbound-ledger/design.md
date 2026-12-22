@@ -350,6 +350,30 @@ CREATE INDEX IF NOT EXISTS idx_bot_delegations_caller_bot_orphan
   - `BotTaskRecordSchema.progress?: BotTaskProgress`（含 `self`、`subtree`、`execution`）、`BotTaskDetailSchema.completedItems?: BotTaskCompletedItem[]`（默认 `[]`）、`BotGraphTaskFlowNodeSchema.progress?: BotTaskProgress`、`BotGraphRootTaskChoiceSchema.progress?: BotTaskProgress`。
   - 列表接口 `listTasksForMember` / `listTasksForBotTool` 受 `limit <= 200` 约束，对结果集内所有任务附 `progress.self` 与 `progress.execution`，对结果集中的根/父任务计算 `progress.subtree`。
 
+### Decision 13: `bot_task_list` 线程级默认收口（Batch 3c / Step 4a.1）
+
+- **目标与边界**：在零 SQLite schema 变更（保持 `BOT_MEMORY_SCHEMA_VERSION = 13`，不增删表/列/索引）且不归档 OpenSpec 的前提下，把 Bot 工具 `bot_task_list` 在线程上下文内默认收口为当前线程的任务树，避免共享 `team` Bot 跨线程/跨成员拉回无关任务。
+- **输入契约与默认解析（`server/bot-task-tools.ts` / `server/bot-task-service.ts`）**：
+  - `scope` 枚举扩展为 `"thread" | "mine" | "related"`，**移除 Zod `.default("mine")`**，以区分调用方省略 `scope` 与显式传 `"mine"`。
+  - 新增可选 `threadId?: string`。
+  - 运行时 `callerThreadId` 解析顺序：显式 `callerThreadId` → `callerAgentId`（`sourceAgentId ?? context.agent?.id ?? context.agentId`）经 `memoryStore.getThreadByAgentId(...)` 反查。
+  - fail-fast 校验与解析规则：
+    - 显式 `scope: "mine"` 或 `"related"` 且传入非空 `threadId` → 抛错拒绝（`threadId is only supported when scope is "thread"`）。
+    - 显式 `scope: "thread"` 且既无显式 `threadId` 也无 `callerThreadId` → 抛错拒绝（`scope="thread" requires an active thread context or an explicit threadId`）。
+    - 省略 `scope` 时，存在 `explicitThreadId ?? resolvedCallerThreadId` 则解析为 `"thread"`，否则回退 `"mine"`。
+  - 返回结构 `structuredContent`（含空结果）统一携带 `{ tasks, scope, threadId }`，同时保留 `listTasksForBotTool()` 委托 `listTasksForBotToolWithMeta()` 以兼容现有调用方。
+- **闭包展开（`BotMemoryStore.listThreadScopedTasks`）**：
+  - 种子集合与 `queryThreadTaskClosuresInner` 一致：`bot_tasks.source_thread_id = ?` `UNION` `bot_task_links(kind = 'thread', target_id = ?)`。
+  - 按批分片读取种子行并收集去重 `root_task_id`：
+    - **Pass 1**：从实际存在于 `bot_tasks` 的 `root_task_id` 出发，沿 `c.parent_task_id = tree.task_id` 执行带 `UNION` 去重（环安全）、深度上限 `BOT_TASK_MAX_TREE_DEPTH = 6` 与 `MAX_VISITED = 2000` 保护的递归 CTE。
+    - **Pass 2（兜底）**：若未达 `MAX_VISITED` 且仍有种子未进入结果（例如 `root_task_id` 损坏/缺失或存在环导致不可达），从这些剩余种子执行同约束递归 CTE。
+  - 过滤条件严格对齐 `memoryStore.listTasks`（显式 `statuses` 优先，否则按 `includeClosed || isBotTaskActiveStatus`），排序复用共享 `compareBotTaskDbRows` 比较器（`statusOrder` 升序 → `priorityOrder` 升序 → `updatedAt` 降序 → `createdAt` 降序）。
+- **权限与脱敏**：
+  - 目标线程不存在、所属 Bot 缺失或 `!canBotAccessTargetBot(bot, threadOwnerBot)` → fail-closed 返回 `{ tasks: [], scope: "thread", threadId }`。
+  - `bot.scope === "team"` 时解析 `effectiveActorMemberId = callerThread?.createdByMemberId?.trim() || targetThread.createdByMemberId?.trim() || null`；若非空且 `!canMemberViewBot(threadOwnerBot, effectiveActorMemberId, teams)` → fail-closed 返回 `[]`。
+  - 行级可见性取交集 `canBotViewTask(bot, row) && (!effectiveActorMemberId || isTaskVisibleToMember(row, effectiveActorMemberId))`；线程/Bot 元数据可见性取交集 `baseBotThreadViewer ∩ memberThreadViewer`，同步脱敏私有子任务、私有 `kind='thread'` 链接、未满足依赖及 `progress.subtree.blockedReasons`。
+- **Prompt 与工具说明对齐**：`formatActiveBotTasksPromptBlock` 全部截断提示统一改为 `call bot_task_list(scope="mine") for full list`；`bot_task_list` 工具描述与 `[Bot Tooling Conventions]` 同步说明 `"thread"` 默认与 `"mine"` / `"related"` 用法。
+
 ## Risks / Trade-offs
 
 - **风险 1：`botGraphShowHistory30d` 默认值由 `true` 改为 `false`** → 已显式保存 `true` 的用户不受影响；首次升级或无历史记录的用户若发现画布变空，依赖可点击提示 chip `已隐藏 N 条 30 天历史连线` 一键恢复。

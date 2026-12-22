@@ -1,10 +1,11 @@
-# 实施任务清单（8 批次：Batch 1–3、3b、4–7）
+# 实施任务清单（9 批次：Batch 1–3、3b、3c、4–7）
 
-> 每批次可独立开发、测试与审查。前置分支（PR #49 `ee9a8b4`、PR #51 `607d6dc`、PR #52 `4df93d4`、PR #56、PR #57 `e1338c4`、PR #58 `9096670`、PR #59 `c0ff353`、PR #60 `660c960`、PR #62、PR #63 `219f311`、PR #64 `63dfa99`、PR #65 `1a75efc`、PR #66 `467f584`）均已合入 `main@467f584`（PR #64 已占 `v12`，`BOT_MEMORY_SCHEMA_VERSION = 12`）；本变更直接基于 `main@467f584` 实施（目标 `v13`），无前置合并依赖，唯一顺序约束为 `Batch 1 → 2 → 3 → 3b → 4/5/6 → 7`。
+> 每批次可独立开发、测试与审查。前置分支（PR #49 `ee9a8b4`、PR #51 `607d6dc`、PR #52 `4df93d4`、PR #56、PR #57 `e1338c4`、PR #58 `9096670`、PR #59 `c0ff353`、PR #60 `660c960`、PR #62、PR #63 `219f311`、PR #64 `63dfa99`、PR #65 `1a75efc`、PR #66 `467f584`）均已合入 `main@467f584`（PR #64 已占 `v12`，`BOT_MEMORY_SCHEMA_VERSION = 12`）；本变更主体直接基于 `main@467f584` 实施（目标 `v13`），无前置合并依赖，唯一顺序约束为 `Batch 1 → 2 → 3 → 3b → 3c → 4/5/6 → 7`。
 
-## 交付拆分（Step 4a / Step 4b）与前置基线保留
+## 交付拆分（Step 4a / Step 4a.1 / Step 4b）与前置基线保留
 
-- **Step 4a（当前 PR，分支 `feat/step4a-unified-outbound-ledger-and-progress`）**：Step 1 OpenSpec 基线重锚（`main@467f584`、`v12 → v13`）+ **Batch 1 / Batch 2 / Batch 3 / Batch 3b**；**本 PR 不执行 `openspec archive`**，保留变更目录供 Step 4b 续接。
+- **Step 4a（已合入 `origin/main` PR #67 `82a6c48`，分支 `feat/step4a-unified-outbound-ledger-and-progress`）**：Step 1 OpenSpec 基线重锚（`main@467f584`、`v12 → v13`）+ **Batch 1 / Batch 2 / Batch 3 / Batch 3b**；不执行 `openspec archive`，保留变更目录供后续步骤续接。
+- **Step 4a.1（当前分支 `feat/bot-task-list-thread-scope`，基线 `origin/main @ d3a5ad1`，已含 PR #67 `82a6c48` + PR #68 `d3a5ad1`）**：**Batch 3c**（`bot_task_list` 线程级默认收口）；**零 SQLite schema 变更（保持 `BOT_MEMORY_SCHEMA_VERSION = 13`）**，**不执行 `openspec archive`**，保留变更目录供 Step 4b 续接。
 - **Step 4b（后续 PR）**：**Batch 4 / Batch 5 / Batch 6 / Batch 7**（三层 Task List UI、多根任务推进图、全局协同拓扑、脱敏截图/文档同步与最终 `openspec archive`）。
 - **须完整保留叠加的前置 PR（已合入 `main@467f584`）**：
   - **PR #60（`660c960`）**：`bot_dispatches.turn_id` / `queued_behind_turn_id`、统一 `bot_dispatch_agent(create)` 前台化与原生子 Agent 感知（`paseo.parent-agent-id`）、FIFO `send` 回合结算。
@@ -66,6 +67,19 @@
 - [ ] 3b.5 在 `shared/bot-contracts.ts`、`shared/bot-graph-model.ts`、`listTasksForMember` / `listTasksForBotTool`（`limit <= 200`；全量 `self`/`execution` + 根/父节点 `subtree`）、`getTaskForMember`（`completedItems`）与 `BotGraphService`（`BotGraphTaskFlowNode.progress` 与 `BotGraphRootTaskChoice.progress` 替换原手写计数循环）接入统一进展口径
 - **验收标准**：`computeTaskProgress` 全边界单测通过；`BotGraphRootTaskChoice` 与 `tasks_list` 计数完全一致；私密 Bot 阻塞原因与完成项严格脱敏；零新增 SQLite 表与物化计数列
 - **验证命令**：`npm run test:agent -- tests/bot-task-progress.test.ts tests/bot-tasks-service.test.ts tests/bot-graph-service.test.ts tests/bots-store-memory.test.ts`
+
+## Batch 3c (Step 4a.1): bot_task_list 线程级任务收口
+
+- **依赖**：Batch 3b（基于 `origin/main @ d3a5ad1` 在独立分支 `feat/bot-task-list-thread-scope` 交付；零 SQLite schema 变更，保持 `BOT_MEMORY_SCHEMA_VERSION = 13`；不执行 `openspec archive`，保留变更目录供 Step 4b 续接）
+- **涉及文件**：`server/bot-memory.ts`、`server/bot-task-service.ts`、`server/bot-task-tools.ts`、`shared/bot-tasks.ts`、`tests/bot-tasks-service.test.ts`、`tests/bots-phase2-tools-skills.test.ts`
+- **叠加面**：**低** — 仅增量修改任务查询、Bot 工具与 Prompt 提示文本，不触碰 PR #68 Hub UI 文件与 SQLite DDL
+- [ ] 3c.1 在 `server/bot-memory.ts` 新增 `listThreadScopedTasks(threadId, maxDepth = BOT_TASK_MAX_TREE_DEPTH)`（种子 UNION + Pass 1 从存在的 `root_task_id` 展开 + Pass 2 兜底未命中种子，带 `UNION` 去重、深度 6 与 `MAX_VISITED = 2000` 保护），并更新 `[Bot Tooling Conventions]` 说明 `scope="thread"` 默认与 `"mine"` / `"related"`
+- [ ] 3c.2 在 `server/bot-task-service.ts` 抽取共享 `compareBotTaskDbRows` 比较器，新增 `listTasksForBotToolWithMeta`（保留 `listTasksForBotTool` 委托兼容），实现 `scope` / `threadId` / `callerThreadId` / `callerAgentId` 解析、fail-fast 校验、跨 Bot 私有线程 fail-closed `[]` 及 `team` Bot 人类 actor 交集过滤（`canBotViewTask ∩ isTaskVisibleToMember`、`baseBotThreadViewer ∩ memberThreadViewer`）
+- [ ] 3c.3 在 `server/bot-task-tools.ts` 移除 `scope` `.default("mine")` 并扩展为 `"thread" | "mine" | "related"` + 可选 `threadId`，透传 `callerThreadId` / `callerAgentId`，更新工具描述并在空/非空 `structuredContent` 返回 `{ tasks, scope, threadId }`
+- [ ] 3c.4 在 `shared/bot-tasks.ts` 的 `formatActiveBotTasksPromptBlock` 将 3 处截断提示改为 `call bot_task_list(scope="mine") for full list`
+- [ ] 3c.5 在 `tests/bot-tasks-service.test.ts` 与 `tests/bots-phase2-tools-skills.test.ts` 补齐 6 类回归单测（默认 scope 与校验、多人类线程隔离、树展开/深度 6-7/环保护、跨 Bot 私有 `threadId` fail-closed、同树私有子任务与线程元数据脱敏、Prompt 与工具说明对齐）
+- **验收标准**：`npm run check:agent` 与 `openspec validate 2026-12-21-thread-first-ontology-unified-outbound-ledger --strict` 全部通过；零 schema 变更；未改动 PR #68 Hub UI 文件
+- **验证命令**：`npm run test:agent -- tests/bot-tasks-service.test.ts tests/bots-phase2-tools-skills.test.ts`
 
 ## Batch 4: 三层 Task List UI 与双语文案
 
