@@ -917,7 +917,10 @@ export function BotTaskFlowView({
   return (
     <View style={styles.root}>
       <View style={styles.toolbarRow}>
-        <View style={[styles.selectorGroup, compactLayout && styles.selectorGroupCompact]}>
+        <View
+          testID="bot-flow-selector-group"
+          style={[styles.selectorGroup, compactLayout && styles.selectorGroupCompact]}
+        >
           <View style={styles.selectorMetaRow}>
             <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
               {t("botGraph.flowRootSelectorLabel", { max: BOT_GRAPH_TASK_FLOW_MAX_ROOTS })}
@@ -933,6 +936,7 @@ export function BotTaskFlowView({
           </View>
 
           <ScrollView
+            testID="bot-flow-root-choices-scroll"
             horizontal
             showsHorizontalScrollIndicator={false}
             style={styles.rootChoicesScroll}
@@ -1018,7 +1022,7 @@ export function BotTaskFlowView({
           </ScrollView>
         </View>
 
-        <View style={styles.toolbarRightActions}>
+        <View testID="bot-flow-toolbar-actions" style={styles.toolbarRightActions}>
           {effectiveSelectedRootIds.length > 0 ? (
             <Pressable
               testID="bot-flow-locate-roots-btn"
@@ -1427,6 +1431,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   selectorGroupCompact: {
+    width: "100%",
+    flexBasis: "100%",
+    flexGrow: 0,
     minWidth: 0,
   },
   selectorMetaRow: {
@@ -1443,7 +1450,9 @@ const styles = StyleSheet.create({
   toolbarRightActions: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 8,
+    maxWidth: "100%",
   },
   toolbarActionBtn: {
     flexDirection: "row",

@@ -51,7 +51,8 @@ import {
   resetSidebarPreferencesForTests,
   updateSidebarPreferences,
 } from "../client/web.js";
-import { StyleSheet } from "react-native";
+import { Pressable, StyleSheet } from "react-native";
+import { ActionButton } from "../client/ui-primitives.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 import {
   capturePlatformAndWindow,
@@ -4162,5 +4163,244 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(typeof labelBC.top).toBe("number");
     expect(Math.abs(labelBC.top! - labelAC.top!)).toBeGreaterThanOrEqual(20);
     await act(async () => flowTree.unmount());
+  });
+
+  it("forwards hitSlop in ActionButton and clamps narrow graph controls, topology legend, and compact task flow selector", async () => {
+    setPlatformOs("web");
+    let btnTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      btnTree = TestRenderer.create(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          hitSlop={5}
+          theme={TEST_THEME}
+          compactLayout
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toBe(5);
+
+    const insetHitSlop = { top: 10, bottom: 10, left: 4, right: 4 };
+    await act(async () => {
+      btnTree.update(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          hitSlop={insetHitSlop}
+          theme={TEST_THEME}
+          compactLayout
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toEqual(insetHitSlop);
+
+    await act(async () => {
+      btnTree.update(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          theme={TEST_THEME}
+          compactLayout={false}
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toBeUndefined();
+    await act(async () => btnTree.unmount());
+
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const flow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const regMac = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topo,
+      getBotTaskFlow: async () => flow,
+    });
+    const regEu = registerTeamCollabHost({
+      hostId: "linux-runner-eu",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => buildShowcaseBotTopology("linux-runner-eu"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("linux-runner-eu"),
+    });
+
+    try {
+      let nonCompactGraph!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        nonCompactGraph = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "Mac Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", tab: "topology" }}
+            navigation={{ openWorkspace: vi.fn(), openAgent: vi.fn() }}
+          />,
+        );
+        await flush();
+      });
+
+      const nonCompactControlsStyle = StyleSheet.flatten(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-controls-row").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(nonCompactControlsStyle.maxWidth).toBe("100%");
+      expect(nonCompactControlsStyle.flexShrink).toBe(1);
+      expect(nonCompactControlsStyle.flexWrap).toBe("wrap");
+      expect(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-host-pill-mac-studio-01").props.hitSlop,
+      ).toBeUndefined();
+      expect(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+      ).toBeUndefined();
+      await act(async () => nonCompactGraph.unmount());
+
+      setPlatformOs("ios");
+      let compactGraph!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        compactGraph = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "Mac Studio" } as never}
+            layout={{ compact: true, platform: "ios", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", tab: "topology" }}
+            navigation={{ openWorkspace: vi.fn(), openAgent: vi.fn() }}
+          />,
+        );
+        await flush();
+      });
+
+      const compactControlsStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactGraph.root, "bot-graph-controls-row").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(compactControlsStyle.maxWidth).toBe("100%");
+      expect(compactControlsStyle.flexShrink).toBe(1);
+      expect(compactControlsStyle.flexWrap).toBe("wrap");
+
+      const compactRefreshBtn = compactGraph.root.find(
+        (n) => n.type === Pressable && n.props?.accessibilityLabel === "botGraph.refreshAction",
+      );
+      expect(compactRefreshBtn.props.hitSlop).toBe(5);
+      expect(
+        findByTestIdUnique(compactGraph.root, "bot-graph-host-pill-mac-studio-01").props.hitSlop,
+      ).toEqual({ top: 10, bottom: 10, left: 4, right: 4 });
+      expect(
+        findByTestIdUnique(compactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+      ).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
+      await act(async () => compactGraph.unmount());
+
+      let topoTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        topoTree = TestRenderer.create(
+          <BotTopologyView
+            topology={topo}
+            showHistory30d={false}
+            focusRootTaskId={null}
+            focusRootTaskIds={[]}
+            focusNodeKey={null}
+            selectedKey={null}
+            containerWidth={390}
+            theme={TEST_THEME}
+            onSelect={() => {}}
+            onClearFocus={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const legendBarStyle = StyleSheet.flatten(
+        findByTestIdUnique(topoTree.root, "bot-topology-legend-bar").props.style as never,
+      ) as { maxWidth?: string; flexWrap?: string };
+      const legendRowStyle = StyleSheet.flatten(
+        findByTestIdUnique(topoTree.root, "bot-topology-legend").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(legendBarStyle.maxWidth).toBe("100%");
+      expect(legendBarStyle.flexWrap).toBe("wrap");
+      expect(legendRowStyle.maxWidth).toBe("100%");
+      expect(legendRowStyle.flexShrink).toBe(1);
+      expect(legendRowStyle.flexWrap).toBe("wrap");
+      await act(async () => topoTree.unmount());
+
+      let compactFlowTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        compactFlowTree = TestRenderer.create(
+          <BotTaskFlowView
+            rootTaskChoices={topo.rootTaskChoices}
+            selectedRootTaskIds={[flow.rootTaskId]}
+            flow={flow}
+            loading={false}
+            layoutMode="swimlane"
+            selectedTaskId={null}
+            containerWidth={390}
+            compactLayout
+            theme={TEST_THEME}
+            onToggleRootTask={() => {}}
+            onChangeLayoutMode={() => {}}
+            onSelectTask={() => {}}
+            onLocateInTopology={() => {}}
+            onSelectAgent={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const compactSelectorStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactFlowTree.root, "bot-flow-selector-group").props.style as never,
+      ) as { width?: string; flexBasis?: string | number; flexGrow?: number; minWidth?: number };
+      const compactActionsStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactFlowTree.root, "bot-flow-toolbar-actions").props.style as never,
+      ) as { maxWidth?: string; flexWrap?: string };
+      expect(compactSelectorStyle.width).toBe("100%");
+      expect(compactSelectorStyle.flexBasis).toBe("100%");
+      expect(compactSelectorStyle.flexGrow).toBe(0);
+      expect(compactSelectorStyle.minWidth).toBe(0);
+      expect(compactActionsStyle.maxWidth).toBe("100%");
+      expect(compactActionsStyle.flexWrap).toBe("wrap");
+      await act(async () => compactFlowTree.unmount());
+
+      setPlatformOs("web");
+      let desktopFlowTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        desktopFlowTree = TestRenderer.create(
+          <BotTaskFlowView
+            rootTaskChoices={topo.rootTaskChoices}
+            selectedRootTaskIds={[flow.rootTaskId]}
+            flow={flow}
+            loading={false}
+            layoutMode="swimlane"
+            selectedTaskId={null}
+            containerWidth={1280}
+            compactLayout={false}
+            theme={TEST_THEME}
+            onToggleRootTask={() => {}}
+            onChangeLayoutMode={() => {}}
+            onSelectTask={() => {}}
+            onLocateInTopology={() => {}}
+            onSelectAgent={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const desktopSelectorStyle = StyleSheet.flatten(
+        findByTestIdUnique(desktopFlowTree.root, "bot-flow-selector-group").props.style as never,
+      ) as { flex?: number; flexBasis?: string | number; minWidth?: number };
+      expect(desktopSelectorStyle.flexBasis).not.toBe("100%");
+      expect(desktopSelectorStyle.minWidth).toBe(220);
+      expect(desktopSelectorStyle.flex).toBe(1);
+      await act(async () => desktopFlowTree.unmount());
+    } finally {
+      regMac.dispose();
+      regEu.dispose();
+    }
   });
 });

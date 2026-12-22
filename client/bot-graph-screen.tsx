@@ -30,6 +30,9 @@ import {
   useSidebarPreferences,
 } from "./web.js";
 
+const COMPACT_HOST_PILL_HIT_SLOP = { top: 10, bottom: 10, left: 4, right: 4 } as const;
+const COMPACT_TOGGLE_CHIP_HIT_SLOP = { top: 9, bottom: 9, left: 4, right: 4 } as const;
+
 function parseInitialViewMode(raw: unknown): BotGraphViewMode {
   return raw === "topology" ? "topology" : "task_flow";
 }
@@ -755,6 +758,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               key={hId}
               testID={`bot-graph-host-pill-${hId}`}
               accessibilityRole="button"
+              hitSlop={compactWrap ? COMPACT_HOST_PILL_HIT_SLOP : undefined}
               onPress={() => {
                 if (hId !== resolvedHostId) {
                   setSelectedHostId(hId);
@@ -817,6 +821,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
+                hitSlop={5}
                 theme={theme}
                 compactLayout
                 style={styles.compactRefreshBtn}
@@ -829,7 +834,10 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               />
             </View>
             {renderHostPills(true)}
-            <View style={[styles.controlsRow, styles.controlsRowCompact]}>
+            <View
+              testID="bot-graph-controls-row"
+              style={[styles.controlsRow, styles.controlsRowCompact]}
+            >
               <SegmentedTabs<BotGraphViewMode>
                 options={viewOptions}
                 value={viewMode}
@@ -846,6 +854,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
                   testID="bot-graph-history-toggle"
                   accessibilityRole="button"
                   accessibilityState={{ selected: showHistory30d }}
+                  hitSlop={COMPACT_TOGGLE_CHIP_HIT_SLOP}
                   onPress={() =>
                     updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
                   }
@@ -892,7 +901,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               {renderHostPills(false)}
             </View>
 
-            <View style={styles.controlsRow}>
+            <View testID="bot-graph-controls-row" style={styles.controlsRow}>
               <SegmentedTabs<BotGraphViewMode>
                 options={viewOptions}
                 value={viewMode}
@@ -1139,6 +1148,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
+    maxWidth: "100%",
+    flexShrink: 1,
   },
   controlsRowCompact: {
     width: "100%",
