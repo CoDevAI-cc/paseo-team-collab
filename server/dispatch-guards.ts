@@ -54,6 +54,32 @@ const WRITE_TOOL_NAME_TOKENS: ReadonlySet<string> = new Set([
   "mv",
 ]);
 
+const WRITE_ACTION_WORD_TOKENS: ReadonlySet<string> = new Set([
+  "write",
+  "edit",
+  "patch",
+  "delete",
+  "remove",
+  "unlink",
+  "create",
+  "mkdir",
+  "rename",
+  "move",
+  "truncate",
+  "save",
+  "append",
+  "replace",
+  "writefile",
+  "editfile",
+  "deletefile",
+  "createfile",
+  "multiedit",
+  "applypatch",
+  "notebookedit",
+]);
+
+const SHELL_WORD_TOKENS: ReadonlySet<string> = new Set(["terminal", "exec", "shell", "bash"]);
+
 const WRITE_DETAIL_TYPES: ReadonlySet<string> = new Set(["edit", "write", "delete", "patch"]);
 
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -76,7 +102,6 @@ const SAFE_SIMPLE_BINS: ReadonlySet<string> = new Set([
   "pwd",
   "which",
   "stat",
-  "file",
 ]);
 
 const SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -571,6 +596,18 @@ function isAllowedReadonlySegment(segment: readonly string[]): boolean {
   if (SAFE_SIMPLE_BINS.has(bin)) {
     return true;
   }
+  if (bin === "file") {
+    for (const arg of args) {
+      if (
+        arg === "-C" ||
+        arg === "--compile" ||
+        (/^-[a-zA-Z]+$/.test(arg) && arg.slice(1).includes("C"))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (bin === "rg") {
     for (const arg of args) {
       if (
@@ -614,7 +651,11 @@ function isAllowedReadonlySegment(segment: readonly string[]): boolean {
           arg === "--updateSnapshots" ||
           arg === "--write" ||
           arg === "--outputFile" ||
-          arg.startsWith("--outputFile=")
+          arg.startsWith("--outputFile=") ||
+          arg === "--coverage" ||
+          arg.startsWith("--coverage=") ||
+          arg === "--cache" ||
+          arg.startsWith("--cache=")
         ) {
           return false;
         }
@@ -637,7 +678,14 @@ function isAllowedReadonlySegment(segment: readonly string[]): boolean {
           arg === "--build" ||
           arg === "-d" ||
           arg === "--declaration" ||
-          arg === "--emitDeclarationOnly"
+          arg === "--emitDeclarationOnly" ||
+          arg === "--incremental" ||
+          arg.startsWith("--incremental=") ||
+          arg === "-i" ||
+          arg === "--generateTrace" ||
+          arg.startsWith("--generateTrace=") ||
+          arg === "--tsBuildInfoFile" ||
+          arg.startsWith("--tsBuildInfoFile=")
         ) {
           return false;
         }
@@ -676,7 +724,10 @@ function isWriteToolName(name: string | undefined): boolean {
   }
   const segments = lower.split(/[.:/]|__/);
   const last = segments[segments.length - 1] ?? lower;
-  return WRITE_TOOL_NAME_TOKENS.has(last);
+  if (WRITE_TOOL_NAME_TOKENS.has(last)) {
+    return true;
+  }
+  return last.split(/[_-]+/).some((tok) => WRITE_ACTION_WORD_TOKENS.has(tok));
 }
 
 function isShellToolName(name: string | undefined): boolean {
@@ -687,7 +738,18 @@ function isShellToolName(name: string | undefined): boolean {
   }
   const segments = lower.split(/[.:/]|__/);
   const last = segments[segments.length - 1] ?? lower;
-  return SHELL_TOOL_NAMES.has(last);
+  if (SHELL_TOOL_NAMES.has(last)) {
+    return true;
+  }
+  if (
+    last.includes("run_command") ||
+    last.includes("run-command") ||
+    last.includes("send_text") ||
+    last.includes("send-text")
+  ) {
+    return true;
+  }
+  return last.split(/[_-]+/).some((tok) => SHELL_WORD_TOKENS.has(tok));
 }
 
 /** Evaluates read-only guard on `agent.permission.before`. Unconditionally returns `undefined` when `kind === "plan"`. */

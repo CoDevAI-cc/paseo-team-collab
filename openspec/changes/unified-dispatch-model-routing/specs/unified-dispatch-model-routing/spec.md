@@ -50,7 +50,7 @@ The plugin SHALL persist host routing defaults under `teamCollabSettings.modelRo
 
 ### Requirement: Scheme B Leaf Isolation and LAZY_TOOL_CONFIG Sanitization
 
-Dispatched children marked `leaf` SHALL receive `TEAM_COLLAB_DISPATCH_LEAF=1`, have nested dispatch tools stripped in `agent.open.before`, and be blocked from calling `bot_dispatch_agent`, logging `bot.dispatch.leaf_blocked`. `LAZY_TOOL_CONFIG` SHALL accept only safe relative paths/names without `..`, absolute prefixes, control chars, or shell metacharacters.
+Dispatched children SHALL default to `leaf: true` across presets unless explicitly overridden (`leaf: false`). Leaf children SHALL receive `TEAM_COLLAB_DISPATCH_LEAF=1`, have nested dispatch tools stripped in `agent.open.before`, and be blocked from calling `bot_dispatch_agent`, logging `bot.dispatch.leaf_blocked`. `LAZY_TOOL_CONFIG` SHALL accept only safe relative paths without `..`, absolute prefixes, control chars, or shell metacharacters.
 
 #### Scenario: Leaf child cannot spawn nested dispatches
 

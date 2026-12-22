@@ -25,6 +25,7 @@ import {
   type BotUnattendedModeGuard,
   type BotWritePolicy,
   type BudgetRoutingAdvisor,
+  type BudgetRoutingAdvisorDecision,
   type HostModelRoutingSettings,
   type RepoTeamCollabConfig,
   type RoutingCapabilityRequirement,
@@ -42,6 +43,16 @@ const MAX_REPO_CONFIG_CACHE_ENTRIES = 200;
 const MAX_REPO_WALK_DEPTH = 32;
 const MAX_ACTIVE_ROUTING_ENTRIES = 500;
 const MAX_LAZY_TOOL_CONFIG_CHARS = 128;
+const MAX_GLOB_PATTERN_CHARS = 512;
+const MAX_GLOB_TARGET_CHARS = 512;
+
+const ROUTING_TIER_RANK: Readonly<Record<RoutingTier, number>> = {
+  fast: 0,
+  standard: 1,
+  plan: 2,
+  review: 2,
+  max: 3,
+};
 
 const LAZY_TOOL_CONFIG_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 
@@ -112,40 +123,103 @@ function normalizeRelativeMatchPath(raw: string): string | null {
   return segments.filter((seg) => seg.length > 0 && seg !== ".").join("/");
 }
 
-function compileGlobPattern(pattern: string): RegExp {
-  let regexStr = "^";
+type GlobToken =
+  | { readonly kind: "globstar_dir" }
+  | { readonly kind: "globstar" }
+  | { readonly kind: "star" }
+  | { readonly kind: "qmark" }
+  | { readonly kind: "char"; readonly ch: string };
+
+function tokenizeGlobPattern(pattern: string): GlobToken[] {
+  const tokens: GlobToken[] = [];
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i]!;
     if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        if (pattern[i + 2] === "/") {
-          regexStr += "(?:.*/)?";
-          i += 3;
+      let runLen = 1;
+      while (i + runLen < pattern.length && pattern[i + runLen] === "*") {
+        runLen += 1;
+      }
+      if (runLen >= 2) {
+        if (pattern[i + runLen] === "/") {
+          tokens.push({ kind: "globstar_dir" });
+          i += runLen + 1;
         } else {
-          regexStr += ".*";
-          i += 2;
+          tokens.push({ kind: "globstar" });
+          i += runLen;
         }
       } else {
-        regexStr += "[^/]*";
+        tokens.push({ kind: "star" });
         i += 1;
       }
     } else if (ch === "?") {
-      regexStr += "[^/]";
-      i += 1;
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      regexStr += `\\${ch}`;
+      tokens.push({ kind: "qmark" });
       i += 1;
     } else {
-      regexStr += ch;
+      tokens.push({ kind: "char", ch });
       i += 1;
     }
   }
-  regexStr += "$";
-  return new RegExp(regexStr);
+  return tokens;
 }
 
-/** Matches target paths against repository `highRiskPaths`, rejecting `..` segments and null bytes. */
+function matchGlobTokens(tokens: readonly GlobToken[], target: string): boolean {
+  const n = target.length;
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t]!;
+    const next = new Uint8Array(n + 1);
+    if (tok.kind === "char") {
+      for (let j = 0; j < n; j += 1) {
+        if (prev[j] && target[j] === tok.ch) {
+          next[j + 1] = 1;
+        }
+      }
+    } else if (tok.kind === "qmark") {
+      for (let j = 0; j < n; j += 1) {
+        if (prev[j] && target[j] !== "/") {
+          next[j + 1] = 1;
+        }
+      }
+    } else if (tok.kind === "star") {
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          next[j] = 1;
+        }
+        if (j > 0 && next[j - 1] && target[j - 1] !== "/") {
+          next[j] = 1;
+        }
+      }
+    } else if (tok.kind === "globstar") {
+      let seen = 0;
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          seen = 1;
+        }
+        next[j] = seen;
+      }
+    } else {
+      // globstar_dir matches zero or more directory prefixes ending in "/"
+      let seen = 0;
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          next[j] = 1;
+          seen = 1;
+        }
+        if (j > 0 && seen && target[j - 1] === "/") {
+          next[j] = 1;
+        }
+      }
+    }
+    prev = next;
+  }
+
+  return prev[n] === 1;
+}
+
+/** Matches target paths against repository `highRiskPaths` in linear/DP time, rejecting `..`, null bytes, and oversized inputs. */
 export function matchesHighRiskPaths(
   targetPaths: readonly string[] | undefined,
   highRiskPaths: readonly string[] | undefined,
@@ -153,15 +227,14 @@ export function matchesHighRiskPaths(
   if (!targetPaths?.length || !highRiskPaths?.length) {
     return [];
   }
-  const normalizedPatterns: Array<{ raw: string; norm: string; regex: RegExp | null }> = [];
+  const normalizedPatterns: Array<{ norm: string; tokens: GlobToken[] | null }> = [];
   for (const rawPattern of highRiskPaths) {
     const norm = normalizeRelativeMatchPath(rawPattern);
-    if (!norm) continue;
+    if (!norm || norm.length > MAX_GLOB_PATTERN_CHARS) continue;
     const isGlob = norm.includes("*") || norm.includes("?");
     normalizedPatterns.push({
-      raw: rawPattern,
       norm: norm.replace(/\/+$/, ""),
-      regex: isGlob ? compileGlobPattern(norm) : null,
+      tokens: isGlob ? tokenizeGlobPattern(norm) : null,
     });
   }
   if (normalizedPatterns.length === 0) {
@@ -171,10 +244,10 @@ export function matchesHighRiskPaths(
   const matched: string[] = [];
   for (const rawTarget of targetPaths) {
     const normTarget = normalizeRelativeMatchPath(rawTarget);
-    if (!normTarget) continue;
+    if (!normTarget || normTarget.length > MAX_GLOB_TARGET_CHARS) continue;
     const isHit = normalizedPatterns.some((pat) => {
-      if (pat.regex) {
-        return pat.regex.test(normTarget);
+      if (pat.tokens) {
+        return matchGlobTokens(pat.tokens, normTarget);
       }
       return normTarget === pat.norm || normTarget.startsWith(`${pat.norm}/`);
     });
@@ -761,10 +834,13 @@ export class ModelRouter {
       heterogeneous: false,
       firstByteTimeoutSec: 60,
     };
-    const rawBasePreset = hostSettings.presets[presetId] ?? {
-      ...fallbackBasePreset,
-      id: presetId,
-    };
+    const hasPreset = Object.prototype.hasOwnProperty.call(hostSettings.presets, presetId);
+    const rawBasePreset = hasPreset
+      ? hostSettings.presets[presetId]!
+      : {
+          ...fallbackBasePreset,
+          id: presetId,
+        };
     const botOverride = input.bot.routingPolicy?.presetOverrides?.[presetId];
     const mergedPreset = mergePresetWithOverride(rawBasePreset, botOverride);
     if (triggerTierOverride && !botOverride?.tier && !explicitProfile) {
@@ -791,7 +867,13 @@ export class ModelRouter {
       ]),
     );
 
-    const reasonParts: string[] = [explicitProfile ? `profile:${presetId}` : `preset:${presetId}`];
+    const reasonParts: string[] = [`preset:${presetId}`];
+    if (
+      explicitProfile &&
+      !Object.prototype.hasOwnProperty.call(hostSettings.presets, explicitProfile)
+    ) {
+      reasonParts.push(`unknown_profile:${explicitProfile}`);
+    }
     let effectiveTier: RoutingTier = mergedPreset.tier;
 
     const matchedHighRiskPaths = matchesHighRiskPaths(input.targetPaths, repoConfig?.highRiskPaths);
@@ -810,15 +892,23 @@ export class ModelRouter {
       }
     }
 
-    const budgetDecision = this.budgetAdvisor.evaluate({
-      botId: input.bot.id,
-      triggerSource,
-      dailySpentUsd: input.dailySpentUsd ?? 0,
-      dailyBudgetUsd: input.bot.guardrails.dailyBudgetUsd,
-      requestedTier: effectiveTier,
-      isEscalation: triggerSource === "escalation",
-    });
-    if (budgetDecision.downgradeToTier && budgetDecision.downgradeToTier !== effectiveTier) {
+    let budgetDecision: BudgetRoutingAdvisorDecision = { forbidEscalation: false };
+    try {
+      budgetDecision = this.budgetAdvisor.evaluate({
+        botId: input.bot.id,
+        triggerSource,
+        dailySpentUsd: input.dailySpentUsd ?? 0,
+        dailyBudgetUsd: input.bot.guardrails.dailyBudgetUsd,
+        requestedTier: effectiveTier,
+        isEscalation: triggerSource === "escalation",
+      });
+    } catch {
+      budgetDecision = { forbidEscalation: false };
+    }
+    if (
+      budgetDecision.downgradeToTier &&
+      ROUTING_TIER_RANK[budgetDecision.downgradeToTier] < ROUTING_TIER_RANK[effectiveTier]
+    ) {
       effectiveTier = budgetDecision.downgradeToTier;
       reasonParts.push(
         budgetDecision.reason?.trim()
@@ -988,6 +1078,9 @@ export class ModelRouter {
       }
     } else {
       selected = pool[0]!;
+      if (mergedPreset.heterogeneous) {
+        reasonParts.push("heterogeneous_skipped:no_producer");
+      }
     }
 
     const fallbackUsed = heterogeneousDegraded || selected.provider !== plannedProvider;

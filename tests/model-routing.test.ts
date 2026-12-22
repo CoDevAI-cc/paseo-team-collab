@@ -390,6 +390,29 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     expect(matchesHighRiskPaths(["src/auth/login.ts"], ["src/auth/**"])).toEqual([
       "src/auth/login.ts",
     ]);
+
+    // H-1: linear/DP glob matcher resists ReDoS and keeps glob semantics
+    const redosStart = performance.now();
+    const redosRes = matchesHighRiskPaths(["a".repeat(400)], [`${"*".repeat(50)}z`]);
+    const redosElapsedMs = performance.now() - redosStart;
+    expect(redosRes).toEqual([]);
+    expect(redosElapsedMs).toBeLessThan(50);
+
+    const altStart = performance.now();
+    expect(matchesHighRiskPaths(["a".repeat(400)], [`${"*a".repeat(25)}z`])).toEqual([]);
+    expect(performance.now() - altStart).toBeLessThan(50);
+
+    // Oversized targets (>512 chars) are skipped safely
+    expect(matchesHighRiskPaths([`src/auth/${"a".repeat(520)}.ts`], ["src/auth/**"])).toEqual([]);
+    // Glob semantics: **/, *, ?
+    expect(matchesHighRiskPaths(["src/login.ts"], ["src/**/login.ts"])).toEqual(["src/login.ts"]);
+    expect(matchesHighRiskPaths(["src/a/b/login.ts"], ["src/**/login.ts"])).toEqual([
+      "src/a/b/login.ts",
+    ]);
+    expect(matchesHighRiskPaths(["src/xlogin.ts"], ["src/**/login.ts"])).toEqual([]);
+    expect(matchesHighRiskPaths(["src/a/b.ts"], ["src/*.ts"])).toEqual([]);
+    expect(matchesHighRiskPaths(["a/x.ts"], ["a/?.ts"])).toEqual(["a/x.ts"]);
+    expect(matchesHighRiskPaths(["a/xy.ts"], ["a/?.ts"])).toEqual([]);
     expect(bumpRoutingTier("fast", 1)).toBe("standard");
     expect(bumpRoutingTier("standard", 1)).toBe("plan");
     expect(bumpRoutingTier("plan", 1)).toBe("max");
@@ -737,6 +760,62 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       expect(budgetRes.decision.actualProvider).toBe("gemini/flash");
       expect(budgetRes.decision.reason).toContain("budget_downgrade:fast");
     }
+
+    // M-2: heterogeneous check without producer emits explicit marker
+    const noProducerRes = await router.resolve({
+      bot: makeBotDefinition(),
+      paseo: compactPaseo,
+      profile: "review",
+    });
+    expect(noProducerRes.ok).toBe(true);
+    if (noProducerRes.ok) {
+      expect(noProducerRes.decision.reason).toContain("heterogeneous_skipped:no_producer");
+    }
+
+    // L-5: unknown explicit profile emits explicit marker
+    const unknownProfileRes = await router.resolve({
+      bot: makeBotDefinition(),
+      paseo: compactPaseo,
+      profile: "custom-unknown",
+    });
+    expect(unknownProfileRes.ok).toBe(true);
+    if (unknownProfileRes.ok) {
+      expect(unknownProfileRes.decision.reason).toContain("unknown_profile:custom-unknown");
+    }
+
+    // L-1: throwing BudgetRoutingAdvisor fails safe without crashing resolve()
+    const throwingAdvisorRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      budgetAdvisor: {
+        evaluate: () => {
+          throw new Error("advisor exploded");
+        },
+      },
+    });
+    const safeRes = await throwingAdvisorRouter.resolve({
+      bot: makeBotDefinition(),
+      paseo: compactPaseo,
+      profile: "impl",
+    });
+    expect(safeRes.ok).toBe(true);
+
+    // L-2: BudgetRoutingAdvisor downgradeToTier never bumps tier upward
+    const buggyAdvisorRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      budgetAdvisor: {
+        evaluate: () => ({ downgradeToTier: "max", forbidEscalation: false }),
+      },
+    });
+    const noBumpRes = await buggyAdvisorRouter.resolve({
+      bot: makeBotDefinition(),
+      paseo: compactPaseo,
+      profile: "impl",
+    });
+    expect(noBumpRes.ok).toBe(true);
+    if (noBumpRes.ok) {
+      expect(noBumpRes.decision.tier).toBe("standard");
+      expect(noBumpRes.decision.reason).not.toContain("budget_downgrade");
+    }
   });
 
   it("6. enforces Scheme B leaf isolation, tool stripping, nested dispatch refusal, and LAZY_TOOL_CONFIG sanitization", async () => {
@@ -860,6 +939,11 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       "git diff --output=/tmp/patch",
       "rg --pre=sh pattern",
       "npx vitest run --update",
+      "npx vitest run --coverage",
+      "npx vitest run --cache",
+      "npx tsc --noEmit --incremental",
+      "npx tsc --noEmit --generateTrace /tmp/trace",
+      "file -C",
       "find . -delete",
       "find . -exec rm {} +",
       "rm foo.ts",
@@ -877,6 +961,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
 
     const allowedCommands = [
       "git status",
+      "git -C /tmp/wt status",
       "git diff --stat | head -n 20",
       "git log -n 5 --oneline",
       "git show HEAD",
@@ -941,6 +1026,26 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     expect(roAudits.length).toBe(2);
     expect(roAudits[0]?.detail).not.toContain("supersecretvalue123456");
     expect(roAudits[0]?.summary).not.toContain("supersecretvalue123456");
+
+    // M-3: write/edit/terminal tool name word-token blocking without false positives
+    for (const blockedTool of ["insert_edit_into_file", "opencode_write", "terminal_send_text"]) {
+      const blockedToolRes = evaluateReadonlyDispatchPermissionGuard({
+        payload: makePermissionPayload({ agentId: "ag_ro", name: blockedTool }),
+        modelRouter: router,
+        usageLedger,
+      });
+      expect(blockedToolRes?.type, `expected blocked tool: ${blockedTool}`).toBe("deny");
+    }
+    for (const safeTool of ["read_file", "view_file", "grep_search", "list_dir"]) {
+      expect(
+        evaluateReadonlyDispatchPermissionGuard({
+          payload: makePermissionPayload({ agentId: "ag_ro", name: safeTool }),
+          modelRouter: router,
+          usageLedger,
+        }),
+        `expected allowed tool: ${safeTool}`,
+      ).toBeUndefined();
+    }
 
     // kind === "plan" unconditionally returns undefined even for readonly child
     expect(
@@ -1237,6 +1342,8 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
     expect("thinkingOptionId" in (createCalls[1]?.config ?? {})).toBe(false);
     expect(piRes.text).toContain("[Routing] preset=impl");
+    expect((piRes.structuredContent as { routing: AgentRoutingMetadata }).routing.leaf).toBe(true);
+    expect(createCalls[1]?.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]).toBe("true");
 
     // Audit records emitted
     expect(

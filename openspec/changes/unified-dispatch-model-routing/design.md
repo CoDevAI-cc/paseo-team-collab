@@ -50,7 +50,8 @@
 - `ReadonlyDispatchGuard` 首行无条件放行 `payload.request?.kind === "plan"`，绝不阻断 Plan Gate。
 - 仅在 `readonly === true`（元数据、活跃路由表或标签 `team-collab.dispatch-readonly === "true"`）时激活。
 - 拦截写入/编辑/补丁/删除/创建/notebook 编辑工具以及 `detail.type` 为 `edit` / `write` / `delete` / `patch` 的请求。
-- 对 shell 请求先做引号感知词法校验，拒绝输出重定向、命令替换（`$(`、反引号、`${`、`<(`, `>(`）、后台 `&` 与非白名单/写操作命令（`tee`、`eval`、`sed -i`、`perl -i`、`git commit/push/reset/clean/checkout/merge/rebase/add`、`git branch -d/-D/-m/-M`、`git diff --output`、`rg --pre`、`vitest run --update`、`find -delete/-exec`、`rm/mv/cp/mkdir/touch/chmod/chown/npm install` 等）；仅当每个管道/`&&`/`||`/`;` 分段均命中只读白名单时放行。
+- 对 shell 请求先做引号感知词法校验，拒绝输出重定向、命令替换（`$(`、反引号、`${`、`<(`, `>(`）、后台 `&` 与非白名单/写操作命令（`tee`、`eval`、`sed -i`、`perl -i`、`git commit/push/reset/clean/checkout/merge/rebase/add`、`git branch -d/-D/-m/-M`、`git diff --output`、`rg --pre`、`vitest run --update`、`vitest run --coverage/--cache`、`tsc --incremental/--generateTrace`、`file -C`、`find -delete/-exec`、`rm/mv/cp/mkdir/touch/chmod/chown/npm install` 等）；仅当每个管道/`&&`/`||`/`;` 分段均命中只读白名单时放行。
+- 已知取舍：`npm run <typecheck|lint|format:check>`、`npx vitest run` 与 `npx tsc --noEmit` 会执行仓库受控脚本与配置，作为受信任工作区内的可接受权衡保留在只读白名单中。
 - 拦截后删除 `pendingPermissionMetaByRequestId`、置 `blockedByGuard = true`（阻止进入 Plan Gate），记录经 `redactSecrets` 脱敏的 `bot.dispatch.readonly_blocked` 审计事件；支持阻塞返回时返回 `{ type: "deny", message }`，旧宿主回退 `respondToPermission({ behavior: "deny", message })`。
 
 ## 4. 零 DDL 数据落点映射
