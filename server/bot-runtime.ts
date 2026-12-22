@@ -44,6 +44,7 @@ import {
   type ApplyBlueprintForBotResult,
   type PreviewBlueprintForBotResult,
 } from "./hub-blueprint-sync.js";
+import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
@@ -51,6 +52,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { normalizeHubBaseUrl } from "../shared/bots.js";
 import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
@@ -334,6 +336,7 @@ export interface BotRuntimeOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   secretStore: SecretStore;
+  hubLeaseBroker?: HubLeaseBroker;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
   usageLedger?: UsageLedger;
@@ -618,10 +621,175 @@ export function applyScheduleFallbackPrefix(
   return `${notice} ${text}`;
 }
 
+function getHttpMcpOrigin(config: unknown): string | null {
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    return null;
+  }
+  const rec = config as { type?: unknown; url?: unknown };
+  if (rec.type === "stdio" || typeof rec.url !== "string") {
+    return null;
+  }
+  try {
+    const parsed = new URL(rec.url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function looksLikeHubMcp(
+  entry: { id: string; name?: string; role?: string; url: string },
+  kind: "knowledge" | "memory",
+): boolean {
+  if (entry.role === kind) {
+    return true;
+  }
+  if (entry.id.toLowerCase().includes(kind)) {
+    return true;
+  }
+  if ((entry.name ?? "").toLowerCase().includes(kind)) {
+    return true;
+  }
+  try {
+    return new URL(entry.url.trim()).pathname.toLowerCase().includes(kind);
+  } catch {
+    return false;
+  }
+}
+
+function resolveHubLeaseScopesForBot(params: {
+  bot: BotDefinition;
+  boundHubOrigin: string;
+  mcpServers: Record<string, ProviderMcpServerConfig>;
+  attachedMcpServers: readonly BotAttachedMcpSummary[];
+  requestMcpServers?: Record<string, unknown>;
+}): string[] {
+  const sameOriginEntries: Array<{ id: string; name?: string; role?: string; url: string }> = [];
+  const attachedById = new Map(params.attachedMcpServers.map((item) => [item.id, item]));
+
+  for (const [id, cfg] of Object.entries(params.mcpServers)) {
+    if (getHttpMcpOrigin(cfg) !== params.boundHubOrigin || cfg.type === "stdio") {
+      continue;
+    }
+    const summary = attachedById.get(id);
+    sameOriginEntries.push({
+      id,
+      name: summary?.name,
+      role: summary?.role,
+      url: cfg.url,
+    });
+  }
+
+  for (const [id, cfg] of Object.entries(params.requestMcpServers ?? {})) {
+    if (getHttpMcpOrigin(cfg) !== params.boundHubOrigin) {
+      continue;
+    }
+    const rec = cfg as { url: string; name?: unknown; role?: unknown };
+    sameOriginEntries.push({
+      id,
+      name: typeof rec.name === "string" ? rec.name : undefined,
+      role: typeof rec.role === "string" ? rec.role : undefined,
+      url: rec.url,
+    });
+  }
+
+  const scopes = new Set<string>();
+  const knowledgeMode = params.bot.knowledgePolicy?.mode;
+  if (
+    knowledgeMode === "hub" ||
+    knowledgeMode === "hybrid" ||
+    sameOriginEntries.some((entry) => looksLikeHubMcp(entry, "knowledge"))
+  ) {
+    scopes.add("knowledge");
+  }
+
+  const memoryMode = params.bot.memoryPolicy?.mode;
+  if (
+    (memoryMode === "mcp" || memoryMode === "hybrid") &&
+    sameOriginEntries.some((entry) => looksLikeHubMcp(entry, "memory"))
+  ) {
+    scopes.add("memory");
+  }
+
+  scopes.delete("hub_control");
+  return Array.from(scopes).sort((a, b) => a.localeCompare(b));
+}
+
+function injectHubLeaseBearerHeader<T extends Record<string, unknown>>(
+  mcpServers: T,
+  boundHubOrigin: string,
+  token: string,
+): T {
+  const cloned: Record<string, unknown> = {};
+  let changed = false;
+  for (const [key, entry] of Object.entries(mcpServers)) {
+    if (getHttpMcpOrigin(entry) !== boundHubOrigin) {
+      cloned[key] = entry;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const rawHeaders =
+      typeof rec.headers === "object" && rec.headers !== null && !Array.isArray(rec.headers)
+        ? (rec.headers as Record<string, unknown>)
+        : {};
+    const nextHeaders: Record<string, string> = {};
+    for (const [headerName, headerVal] of Object.entries(rawHeaders)) {
+      if (headerName.toLowerCase() === "authorization") {
+        continue;
+      }
+      if (typeof headerVal === "string") {
+        nextHeaders[headerName] = headerVal;
+      }
+    }
+    nextHeaders.Authorization = `Bearer ${token}`;
+    cloned[key] = {
+      ...rec,
+      headers: nextHeaders,
+    };
+    changed = true;
+  }
+  return changed ? (cloned as T) : mcpServers;
+}
+
+function sanitizeLeaseStatusToken(raw: string | undefined): string {
+  if (!raw) {
+    return "";
+  }
+  return redactSecrets(raw)
+    .replace(/cdah_env_\S*/gi, "[REDACTED]")
+    .replace(/Bearer\s+\S+/gi, "[REDACTED]")
+    .replace(/\s+/g, "_")
+    .replace(/[\r\n]+/g, "")
+    .slice(0, 80);
+}
+
+function formatHubLeaseDegradedStatusLine(
+  result: Exclude<HubLeaseResult, { status: "not_needed" } | { status: "active" }>,
+): string {
+  if (result.status === "pending_approval") {
+    const approvalId = sanitizeLeaseStatusToken(result.approvalId) || "unknown";
+    const provider = sanitizeLeaseStatusToken(result.provider) || "builtin_web";
+    return `[Hub Lease Status] status=pending_approval approval_id=${approvalId} provider=${provider} (local capabilities remain active; approve in Hub console if needed)`;
+  }
+  if (result.status === "standalone") {
+    const reason = sanitizeLeaseStatusToken(result.reason) || "no_credentials";
+    return `[Hub Lease Status] status=standalone reason=${reason} (local capabilities remain active)`;
+  }
+  if (result.status === "cluster_mode_required") {
+    return `[Hub Lease Status] status=cluster_mode_required code=CLUSTER_MODE_REQUIRED (local capabilities remain active)`;
+  }
+  const code = sanitizeLeaseStatusToken(result.code);
+  return `[Hub Lease Status] status=${result.status}${code ? ` code=${code}` : ""} (local capabilities remain active)`;
+}
+
 export class BotRuntime {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly secretStore: SecretStore;
+  private readonly hubLeaseBroker?: HubLeaseBroker;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly usageLedger?: UsageLedger;
@@ -700,6 +868,7 @@ export class BotRuntime {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.secretStore = options.secretStore;
+    this.hubLeaseBroker = options.hubLeaseBroker;
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
     this.usageLedger = options.usageLedger;
@@ -2600,6 +2769,7 @@ export class BotRuntime {
       return { ok: true, deleted: false, botId: input.botId };
     }
     this.assertCanEdit(existing, input.actorMemberId);
+    void this.hubLeaseBroker?.revokeBotLeases(existing.id).catch(() => {});
     this.beforeDeleteBotHook?.(existing.id, paseo);
 
     const threads = this.memoryStore.listThreads(existing.id, { includeArchived: true });
@@ -3198,6 +3368,7 @@ export class BotRuntime {
     if (!updated.hubBinding) {
       return { ok: true, detached: false, alreadyDetached: false, binding: null };
     }
+    void this.hubLeaseBroker?.revokeBotLeases(bot.id).catch(() => {});
 
     try {
       this.usageLedger?.recordAuditEvent({
@@ -6606,10 +6777,6 @@ export class BotRuntime {
       TEAM_COLLAB_BOT_SCOPE: bot.scope,
     };
 
-    const nextAppendSystemPrompt = nextPromptBlock
-      ? [...(payload.request.appendSystemPrompt ?? []), nextPromptBlock]
-      : payload.request.appendSystemPrompt;
-
     const nextTools =
       combinedInjectedTools.length > 0
         ? [...(payload.request.tools ?? []), ...combinedInjectedTools]
@@ -6623,12 +6790,76 @@ export class BotRuntime {
           }
         : payload.request.mcpServers;
 
+    let finalMcpServers = nextMcpServers;
+    let finalPromptBlock = nextPromptBlock;
+
+    const isInternalRequest = (payload.request as { internal?: unknown }).internal === true;
+    if (
+      this.hubLeaseBroker &&
+      payload.request.purpose !== "history" &&
+      !isInternalRequest &&
+      bot.hubBinding?.state === "attached"
+    ) {
+      const boundHubUrl = normalizeHubBaseUrl(bot.hubBinding.hubUrl);
+      const boundHubOrigin = boundHubUrl
+        ? getHttpMcpOrigin({ type: "http", url: boundHubUrl })
+        : null;
+      if (boundHubUrl && boundHubOrigin) {
+        const requestedScopes = resolveHubLeaseScopesForBot({
+          bot,
+          boundHubOrigin,
+          mcpServers,
+          attachedMcpServers,
+          requestMcpServers: allowMcp ? payload.request.mcpServers : undefined,
+        });
+        if (requestedScopes.length > 0) {
+          const leaseMemberId = (
+            bot.scope === "team" ? (triggeredByMemberId ?? bot.ownerMemberId) : bot.ownerMemberId
+          ).trim();
+          const maxCostUsd =
+            bot.guardrails.dailyBudgetUsd > 0 ? Math.min(1000, bot.guardrails.dailyBudgetUsd) : 5;
+          let leaseResult: HubLeaseResult;
+          try {
+            leaseResult = await this.hubLeaseBroker.resolveLease({
+              hubBinding: bot.hubBinding,
+              botId: bot.id,
+              memberId: leaseMemberId,
+              hostId: this.getHostId(),
+              scopes: requestedScopes,
+              maxCostUsd,
+              purpose: "agent.open.before",
+            });
+          } catch {
+            leaseResult = { status: "error", code: "LEASE_RESOLVE_EXCEPTION" };
+          }
+          if (leaseResult.status === "active") {
+            if (allowMcp && nextMcpServers) {
+              finalMcpServers = injectHubLeaseBearerHeader(
+                nextMcpServers,
+                boundHubOrigin,
+                leaseResult.token,
+              );
+            }
+          } else if (leaseResult.status !== "not_needed" && allowPrompt) {
+            const statusLine = formatHubLeaseDegradedStatusLine(leaseResult);
+            finalPromptBlock = finalPromptBlock
+              ? `${finalPromptBlock}\n\n${statusLine}`
+              : statusLine;
+          }
+        }
+      }
+    }
+
+    const nextAppendSystemPrompt = finalPromptBlock
+      ? [...(payload.request.appendSystemPrompt ?? []), finalPromptBlock]
+      : payload.request.appendSystemPrompt;
+
     return {
       ...payload.request,
       env: nextEnv,
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
       tools: nextTools,
-      mcpServers: nextMcpServers,
+      mcpServers: finalMcpServers,
     };
   }
 
