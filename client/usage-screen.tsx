@@ -50,6 +50,7 @@ import {
   type UsageExportScope,
 } from "../shared/contracts.js";
 import { resolveMemberTeams } from "../shared/sidebar-model.js";
+import { withColorAlpha } from "./appearance.js";
 import { AuditView } from "./audit-view.js";
 import {
   exportFederatedUsageLedger,
@@ -179,6 +180,72 @@ function formatUnitRateUsd(rate: number): string {
   return `$${rate.toFixed(2)}`;
 }
 
+export function formatTrendMetricValue(metricKind: UsageMetricKind, value: number): string {
+  if (metricKind === "tokens") {
+    return formatCompactNumber(value);
+  }
+  if (metricKind === "turns") {
+    return String(Math.round(Math.max(0, value)));
+  }
+  if (!Number.isFinite(value) || value <= 0) {
+    return "$0";
+  }
+  if (value >= 100) {
+    return `$${Math.round(value)}`;
+  }
+  if (value >= 10) {
+    return `$${value.toFixed(1)}`;
+  }
+  return formatUsd(value);
+}
+
+export function computeVisibleTrendValueIndices(
+  bars: ReadonlyArray<{ turns: number; value: number; selected: boolean }>,
+  maxValue: number,
+): ReadonlySet<number> {
+  const visible = new Set<number>();
+  if (bars.length <= 14) {
+    bars.forEach((bar, idx) => {
+      if (bar.turns > 0) {
+        visible.add(idx);
+      }
+    });
+    return visible;
+  }
+
+  let peakIdx = -1;
+  let peakVal = -1;
+  bars.forEach((bar, idx) => {
+    const raw = bar.value > 0 ? bar.value : bar.turns;
+    if (bar.selected) {
+      visible.add(idx);
+    }
+    if (bar.turns > 0 && raw > peakVal && raw <= maxValue) {
+      peakVal = raw;
+      peakIdx = idx;
+    }
+  });
+  if (peakIdx >= 0) {
+    visible.add(peakIdx);
+  }
+
+  let lastShown = -10;
+  bars.forEach((bar, idx) => {
+    if (bar.turns <= 0 || visible.has(idx)) {
+      if (visible.has(idx)) {
+        lastShown = idx;
+      }
+      return;
+    }
+    const tooCloseToExisting = Array.from(visible).some((shownIdx) => Math.abs(shownIdx - idx) < 2);
+    if (!tooCloseToExisting && idx - lastShown >= 2) {
+      visible.add(idx);
+      lastShown = idx;
+    }
+  });
+  return visible;
+}
+
 export function mergeDegradedHosts(
   ...lists: ReadonlyArray<readonly FederatedHostStatus[] | undefined>
 ): FederatedHostStatus[] {
@@ -266,6 +333,8 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const [backfillingCost, setBackfillingCost] = useState(false);
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
   const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [auditDegradedHosts, setAuditDegradedHosts] = useState<readonly FederatedHostStatus[]>([]);
   const pricingLookupSeqRef = useRef(0);
 
@@ -1824,88 +1893,160 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                 </View>
 
                 <View style={styles.exportRow}>
-                  <ActionButton
-                    label={
-                      exportingKey === "rollups:csv"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportRollupsCsv")
-                    }
+                  <CompactDropdownTrigger
+                    testID="usage-export-trigger"
                     icon="Download"
-                    variant="secondary"
-                    compactSize
-                    disabled={exportingKey !== null}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleExport("rollups", "csv")}
-                  />
-                  <ActionButton
                     label={
-                      exportingKey === "rollups:json"
+                      exportingKey !== null
                         ? t("usage.copyingAction")
-                        : t("usage.exportRollupsJson")
+                        : t("usage.exportMenuTrigger")
                     }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
                     disabled={exportingKey !== null}
-                    theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("rollups", "json")}
+                    theme={theme}
+                    onPress={() => setExportMenuOpen(true)}
                   />
-                  <ActionButton
-                    label={
-                      exportingKey === "turns:csv"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportTurnsCsv")
-                    }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
-                    disabled={exportingKey !== null}
-                    theme={theme}
+                  <CompactDropdownTrigger
+                    testID="usage-more-trigger"
+                    icon="MoreHorizontal"
+                    label={t("usage.moreMenuTrigger")}
+                    tone={pricingPanelOpen ? "accent" : "default"}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("turns", "csv")}
-                  />
-                  <ActionButton
-                    label={
-                      exportingKey === "turns:json"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportTurnsJson")
-                    }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
-                    disabled={exportingKey !== null}
                     theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleExport("turns", "json")}
-                  />
-                  <ActionButton
-                    label={t("usage.modelPricingButton")}
-                    icon="DollarSign"
-                    variant={pricingPanelOpen ? "secondary" : "outline"}
-                    compactSize
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setPricingPanelOpen((prev) => !prev)}
-                  />
-                  <ActionButton
-                    label={
-                      backfillingCost
-                        ? t("usage.backfillingCostButton")
-                        : t("usage.backfillCostButton")
-                    }
-                    icon="RefreshCw"
-                    variant="outline"
-                    compactSize
-                    disabled={backfillingCost}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleBackfillZeroCost()}
+                    onPress={() => setMoreMenuOpen(true)}
                   />
                 </View>
               </View>
             </View>
+
+            <Modal
+              open={exportMenuOpen}
+              onOpenChange={setExportMenuOpen}
+              title={t("usage.exportMenuTitle")}
+            >
+              <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+                {[
+                  {
+                    scope: "rollups" as UsageExportScope,
+                    format: "csv" as UsageExportFormat,
+                    label: t("usage.exportRollupsCsv"),
+                    key: "rollups:csv",
+                  },
+                  {
+                    scope: "rollups" as UsageExportScope,
+                    format: "json" as UsageExportFormat,
+                    label: t("usage.exportRollupsJson"),
+                    key: "rollups:json",
+                  },
+                  {
+                    scope: "turns" as UsageExportScope,
+                    format: "csv" as UsageExportFormat,
+                    label: t("usage.exportTurnsCsv"),
+                    key: "turns:csv",
+                  },
+                  {
+                    scope: "turns" as UsageExportScope,
+                    format: "json" as UsageExportFormat,
+                    label: t("usage.exportTurnsJson"),
+                    key: "turns:json",
+                  },
+                ].map((opt) => (
+                  <Pressable
+                    key={opt.key}
+                    testID={`usage-export-option-${opt.key}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={opt.label}
+                    disabled={exportingKey !== null}
+                    onPress={() => {
+                      setExportMenuOpen(false);
+                      void handleExport(opt.scope, opt.format);
+                    }}
+                    style={({ pressed }) => [
+                      styles.pickerRow,
+                      {
+                        borderColor: theme.colors.border,
+                        opacity: exportingKey !== null ? 0.5 : 1,
+                      },
+                      pressed && { opacity: 0.78 },
+                    ]}
+                  >
+                    <View style={styles.pickerRowLeft}>
+                      <Icon name="Download" size={14} color={theme.colors.foregroundMuted} />
+                      <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                        {exportingKey === opt.key ? t("usage.copyingAction") : opt.label}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ))}
+              </Modal.Content>
+            </Modal>
+
+            <Modal
+              open={moreMenuOpen}
+              onOpenChange={setMoreMenuOpen}
+              title={t("usage.moreMenuTitle")}
+            >
+              <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+                <Pressable
+                  testID="usage-more-option-pricing"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("usage.modelPricingButton")}
+                  onPress={() => {
+                    setMoreMenuOpen(false);
+                    setPricingPanelOpen((prev) => !prev);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      borderColor: pricingPanelOpen ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: pricingPanelOpen ? theme.colors.surface2 : "transparent",
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowLeft}>
+                    <Icon name="DollarSign" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                      {t("usage.modelPricingButton")}
+                    </Text>
+                  </View>
+                  {pricingPanelOpen ? (
+                    <Icon name="Check" size={14} color={theme.colors.accent} />
+                  ) : null}
+                </Pressable>
+                <Pressable
+                  testID="usage-more-option-backfill"
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    backfillingCost
+                      ? t("usage.backfillingCostButton")
+                      : t("usage.backfillCostButton")
+                  }
+                  disabled={backfillingCost}
+                  onPress={() => {
+                    setMoreMenuOpen(false);
+                    void handleBackfillZeroCost();
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      borderColor: theme.colors.border,
+                      opacity: backfillingCost ? 0.5 : 1,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowLeft}>
+                    <Icon name="RefreshCw" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                      {backfillingCost
+                        ? t("usage.backfillingCostButton")
+                        : t("usage.backfillCostButton")}
+                    </Text>
+                  </View>
+                </Pressable>
+              </Modal.Content>
+            </Modal>
 
             {pricingPanelOpen ? (
               <View
@@ -2930,7 +3071,7 @@ const KpiStatCard = memo(function KpiStatCard({
   );
 });
 
-const UsageTrendCard = memo(function UsageTrendCard({
+export const UsageTrendCard = memo(function UsageTrendCard({
   rangePreset,
   metricKind,
   hourlySeries,
@@ -2938,7 +3079,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
   drillBucket,
   onSelectDrill,
   mono,
-  platform: _platform,
+  platform,
   theme,
   compact,
 }: {
@@ -2965,6 +3106,14 @@ const UsageTrendCard = memo(function UsageTrendCard({
   const { t } = useTeamCollabTranslation();
   const isHourly =
     rangePreset === "today" && Array.isArray(hourlySeries) && hourlySeries.length > 0;
+  const isFallbackDaily = rangePreset === "today" && !isHourly && dailyBuckets.length > 0;
+
+  let metricUnitLabel = t("usage.trendUnitUsd");
+  if (metricKind === "tokens") {
+    metricUnitLabel = t("usage.trendUnitTokens");
+  } else if (metricKind === "turns") {
+    metricUnitLabel = t("usage.trendUnitTurns");
+  }
 
   const bars = useMemo(() => {
     const metricVal = (pt: {
@@ -3022,14 +3171,132 @@ const UsageTrendCard = memo(function UsageTrendCard({
     return maxTurns > 0 ? maxTurns : 1;
   }, [bars]);
 
+  const visibleValueIndices = useMemo(
+    () => computeVisibleTrendValueIndices(bars, maxValue),
+    [bars, maxValue],
+  );
+
   const activeBarsCount = bars.filter((b) => b.turns > 0).length;
+  const isDense = bars.length > 14;
+  const gridLineColor = withColorAlpha(theme.colors.border, 0.7);
+  const yTicks = [
+    formatTrendMetricValue(metricKind, maxValue),
+    formatTrendMetricValue(metricKind, maxValue / 2),
+    formatTrendMetricValue(metricKind, 0),
+  ];
+
+  const renderBarColumn = (bar: (typeof bars)[number], idx: number) => {
+    const rawVal = bar.value > 0 ? bar.value : bar.turns;
+    const heightPct = bar.turns === 0 ? 0 : Math.max(8, Math.round((rawVal / maxValue) * 100));
+    let barColor = theme.colors.foregroundMuted;
+    if (bar.selected) {
+      barColor = theme.colors.accent;
+    } else if (bar.failedTurns > 0 && bar.failedTurns === bar.turns) {
+      barColor = theme.colors.statusDanger;
+    } else if (bar.turns > 0) {
+      barColor = theme.colors.accent;
+    }
+    const showTopValue = visibleValueIndices.has(idx);
+    const colStyle = isDense
+      ? [styles.trendBarColumnDense, compact && styles.trendBarColumnDenseCompact]
+      : styles.trendBarColumnFill;
+
+    return (
+      <Pressable
+        key={bar.key}
+        accessibilityRole="button"
+        accessibilityLabel={t("usage.trendBarA11y", {
+          label: bar.label,
+          turns: bar.turns,
+        })}
+        onPress={bar.onPress}
+        style={({ pressed }) => [
+          styles.trendBarColumnBase,
+          colStyle,
+          bar.selected && {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.accent,
+            borderWidth: StyleSheet.hairlineWidth,
+          },
+          pressed && { opacity: 0.75 },
+        ]}
+      >
+        <View style={styles.trendBarValueSlot}>
+          {showTopValue ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.trendBarValueText,
+                {
+                  color: bar.selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontFamily: mono,
+                },
+              ]}
+            >
+              {formatTrendMetricValue(metricKind, bar.value)}
+            </Text>
+          ) : null}
+        </View>
+        <View style={styles.trendBarTrack}>
+          {bar.turns > 0 ? (
+            <View
+              style={[
+                isDense ? styles.trendBarFillDense : styles.trendBarFillWide,
+                {
+                  height: `${heightPct}%`,
+                  backgroundColor: barColor,
+                  opacity: drillBucket && !bar.selected ? 0.42 : 1,
+                },
+              ]}
+            />
+          ) : (
+            <View style={[styles.trendBarZero, { backgroundColor: theme.colors.border }]} />
+          )}
+        </View>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.trendBarLabel,
+            {
+              color: bar.selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontFamily: mono,
+              fontWeight: bar.selected ? "600" : "400",
+            },
+          ]}
+        >
+          {bar.label}
+        </Text>
+      </Pressable>
+    );
+  };
 
   return (
     <View style={styles.sectionBlock}>
       <View style={styles.sectionHeaderRow}>
-        <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-          {isHourly ? t("usage.trendHourlyTitle") : t("usage.trendDailyTitle")}
-        </Text>
+        <View style={styles.trendHeaderLeft}>
+          <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+            {isHourly ? t("usage.trendHourlyTitle") : t("usage.trendDailyTitle")}
+          </Text>
+          <View testID="usage-trend-unit">
+            <StatusTag
+              label={metricUnitLabel}
+              tone="neutral"
+              mono
+              platform={platform}
+              theme={theme}
+            />
+          </View>
+          {isFallbackDaily ? (
+            <View testID="usage-trend-fallback-tag">
+              <StatusTag
+                label={t("usage.trendFallbackDailySummary", { count: dailyBuckets.length })}
+                tone="warning"
+                platform={platform}
+                theme={theme}
+              />
+            </View>
+          ) : null}
+        </View>
         {drillBucket ? (
           <ActionButton
             label={
@@ -3050,6 +3317,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
       </View>
 
       <View
+        testID="usage-trend-chart"
         style={[
           styles.trendCard,
           {
@@ -3065,80 +3333,47 @@ const UsageTrendCard = memo(function UsageTrendCard({
             </Text>
           </View>
         ) : (
-          <RNScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.trendBarsScroll}
-          >
-            {bars.map((bar) => {
-              const rawVal = bar.value > 0 ? bar.value : bar.turns;
-              const heightPct =
-                bar.turns === 0 ? 0 : Math.max(8, Math.round((rawVal / maxValue) * 100));
-              let barColor = theme.colors.foregroundMuted;
-              if (bar.selected) {
-                barColor = theme.colors.accent;
-              } else if (bar.failedTurns > 0 && bar.failedTurns === bar.turns) {
-                barColor = theme.colors.statusDanger;
-              } else if (bar.turns > 0) {
-                barColor = theme.colors.accent;
-              }
-
-              return (
-                <Pressable
-                  key={bar.key}
-                  accessibilityRole="button"
-                  accessibilityLabel={t("usage.trendBarA11y", {
-                    label: bar.label,
-                    turns: bar.turns,
-                  })}
-                  onPress={bar.onPress}
-                  style={({ pressed }) => [
-                    styles.trendBarColumn,
-                    bar.selected && {
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.accent,
-                      borderWidth: StyleSheet.hairlineWidth,
-                    },
-                    pressed && { opacity: 0.75 },
+          <View style={styles.trendChartRow}>
+            <View testID="usage-trend-yaxis" style={styles.trendYAxis}>
+              {yTicks.map((tick, idx) => (
+                <Text
+                  key={`${tick}-${idx}`}
+                  numberOfLines={1}
+                  style={[
+                    styles.trendYAxisLabel,
+                    { color: theme.colors.foregroundMuted, fontFamily: mono },
                   ]}
                 >
-                  <View style={styles.trendBarTrack}>
-                    {bar.turns > 0 ? (
-                      <View
-                        style={[
-                          styles.trendBarFill,
-                          {
-                            height: `${heightPct}%`,
-                            backgroundColor: barColor,
-                            opacity: drillBucket && !bar.selected ? 0.42 : 1,
-                          },
-                        ]}
-                      />
-                    ) : (
-                      <View
-                        style={[styles.trendBarZero, { backgroundColor: theme.colors.border }]}
-                      />
-                    )}
+                  {tick}
+                </Text>
+              ))}
+            </View>
+
+            <View style={styles.trendPlotRegion}>
+              <View pointerEvents="none" style={styles.trendGridLayer}>
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+              </View>
+
+              {isDense ? (
+                <RNScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.trendScrollWrap}
+                  contentContainerStyle={styles.trendBarsScrollExpand}
+                >
+                  <View testID="usage-trend-bars-container" style={styles.trendBarsScrollInner}>
+                    {bars.map(renderBarColumn)}
                   </View>
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.trendBarLabel,
-                      {
-                        color: bar.selected
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
-                        fontFamily: mono,
-                        fontWeight: bar.selected ? "600" : "400",
-                      },
-                    ]}
-                  >
-                    {bar.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </RNScrollView>
+                </RNScrollView>
+              ) : (
+                <View testID="usage-trend-bars-container" style={styles.trendBarsFillRow}>
+                  {bars.map(renderBarColumn)}
+                </View>
+              )}
+            </View>
+          </View>
         )}
       </View>
     </View>
@@ -4439,33 +4674,119 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     padding: 12,
   },
-  trendBarsScroll: {
+  trendHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    flexShrink: 1,
+  },
+  trendChartRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    gap: 8,
+    width: "100%",
+  },
+  trendYAxis: {
+    width: 46,
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    paddingTop: 18,
+    paddingBottom: 18,
+    flexShrink: 0,
+  },
+  trendYAxisLabel: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  trendPlotRegion: {
+    flex: 1,
+    minWidth: 0,
+    position: "relative",
+  },
+  trendGridLayer: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: 20,
+    bottom: 20,
+    justifyContent: "space-between",
+  },
+  trendGridLine: {
+    height: StyleSheet.hairlineWidth,
+    width: "100%",
+  },
+  trendScrollWrap: {
+    width: "100%",
+  },
+  trendBarsScrollExpand: {
+    flexGrow: 1,
+    minWidth: "100%",
+  },
+  trendBarsScrollInner: {
     flexDirection: "row",
     alignItems: "flex-end",
+    flexGrow: 1,
+    minWidth: "100%",
     gap: 4,
-    paddingVertical: 4,
+    paddingVertical: 2,
   },
-  trendBarColumn: {
+  trendBarsFillRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    width: "100%",
+    gap: 6,
+    paddingVertical: 2,
+  },
+  trendBarColumnBase: {
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 4,
-    paddingVertical: 4,
+    gap: 2,
+    paddingHorizontal: 2,
+    paddingVertical: 2,
     borderRadius: 6,
+  },
+  trendBarColumnFill: {
+    flex: 1,
+    minWidth: 0,
+  },
+  trendBarColumnDense: {
+    flex: 1,
+    minWidth: 30,
+  },
+  trendBarColumnDenseCompact: {
     minWidth: 28,
   },
-  trendBarTrack: {
-    height: 72,
-    width: 16,
+  trendBarValueSlot: {
+    height: 16,
     justifyContent: "flex-end",
     alignItems: "center",
   },
-  trendBarFill: {
-    width: 14,
+  trendBarValueText: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  trendBarTrack: {
+    height: 88,
+    width: "100%",
+    justifyContent: "flex-end",
+    alignItems: "center",
+  },
+  trendBarFillWide: {
+    width: "56%",
+    minWidth: 16,
+    maxWidth: 48,
+    borderRadius: 4,
+    minHeight: 4,
+  },
+  trendBarFillDense: {
+    width: "64%",
+    minWidth: 12,
+    maxWidth: 24,
     borderRadius: 3,
     minHeight: 4,
   },
   trendBarZero: {
-    width: 10,
+    width: 12,
     height: 2,
     borderRadius: 1,
     opacity: 0.5,

@@ -179,7 +179,13 @@ import {
   type TeamCollabHostEntry,
 } from "../client/host-registry.js";
 import { TriageView } from "../client/triage-view.js";
-import { mergeDegradedHosts, TeamUsageScreen } from "../client/usage-screen.js";
+import {
+  computeVisibleTrendValueIndices,
+  formatTrendMetricValue,
+  mergeDegradedHosts,
+  TeamUsageScreen,
+  UsageTrendCard,
+} from "../client/usage-screen.js";
 
 const MOCK_THEME = {
   id: "dark-test",
@@ -664,5 +670,169 @@ describe("Batch 2B Step 2: Audit Log mobile filter modal, desktop dropdowns, and
     );
     expect(collectText(findByTestId(tree.root, "audit-export-trigger"))).toContain("Export");
     await act(async () => tree.unmount());
+  });
+});
+
+describe("Batch 2B Step 4: Usage Ledger trend chart, fallback label, and Export/More dropdowns", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activeLocaleBox.current = "en";
+    hostsMockBox.hosts = SHOWCASE_HOSTS.map((h) => ({ ...h }));
+    resetTeamCollabHostRegistry();
+    rpcMocks.roster.mockResolvedValue({ members: SHOWCASE_ROSTER_MEMBERS });
+  });
+
+  afterEach(() => {
+    resetTeamCollabHostRegistry();
+  });
+
+  it("formats trend values, throttles dense bar labels, and renders fallback daily summary tag on today without hourly data", async () => {
+    expect(formatTrendMetricValue("cost", 12.34)).toBe("$12.3");
+    expect(formatTrendMetricValue("cost", 128.6)).toBe("$129");
+    expect(formatTrendMetricValue("tokens", 125_000)).toBe("125k");
+    expect(formatTrendMetricValue("turns", 7)).toBe("7");
+
+    const denseBars = Array.from({ length: 24 }, (_, idx) => ({
+      turns: idx >= 8 && idx <= 18 ? 3 : 0,
+      value: idx === 14 ? 9 : idx >= 8 && idx <= 18 ? 3 : 0,
+      selected: idx === 10,
+    }));
+    const shown = computeVisibleTrendValueIndices(denseBars, 9);
+    expect(shown.has(10)).toBe(true);
+    expect(shown.has(14)).toBe(true);
+    expect(shown.size).toBeLessThan(11);
+
+    const dailyBuckets = [
+      {
+        date: "2026-12-18",
+        turns: 10,
+        completedTurns: 10,
+        failedTurns: 0,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 1.5,
+      },
+      {
+        date: "2026-12-19",
+        turns: 14,
+        completedTurns: 13,
+        failedTurns: 1,
+        inputTokens: 2000,
+        cachedInputTokens: 400,
+        outputTokens: 600,
+        totalCostUsd: 2.8,
+      },
+      {
+        date: "2026-12-20",
+        turns: 8,
+        completedTurns: 8,
+        failedTurns: 0,
+        inputTokens: 800,
+        cachedInputTokens: 100,
+        outputTokens: 200,
+        totalCostUsd: 1.1,
+      },
+      {
+        date: "2026-12-21",
+        turns: 16,
+        completedTurns: 16,
+        failedTurns: 0,
+        inputTokens: 2400,
+        cachedInputTokens: 500,
+        outputTokens: 700,
+        totalCostUsd: 3.2,
+      },
+      {
+        date: "2026-12-22",
+        turns: 12,
+        completedTurns: 12,
+        failedTurns: 0,
+        inputTokens: 1800,
+        cachedInputTokens: 300,
+        outputTokens: 500,
+        totalCostUsd: 2.4,
+      },
+    ];
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(UsageTrendCard, {
+          rangePreset: "today",
+          metricKind: "cost",
+          hourlySeries: [],
+          dailyBuckets,
+          drillBucket: null,
+          onSelectDrill: () => {},
+          mono: "monospace",
+          platform: "web",
+          theme: MOCK_THEME,
+          compact: false,
+        }),
+      );
+      await flush();
+    });
+
+    expect(collectText(findByTestId(tree.root, "usage-trend-unit"))).toContain("USD ($)");
+    expect(collectText(findByTestId(tree.root, "usage-trend-fallback-tag"))).toContain(
+      "Last 5 days summary",
+    );
+    expect(collectText(findByTestId(tree.root, "usage-trend-yaxis"))).toContain("$3.20");
+    expect(collectText(findByTestId(tree.root, "usage-trend-yaxis"))).toContain("$0");
+    await act(async () => tree.unmount());
+  });
+
+  it("consolidates export and pricing/backfill buttons into Export and More dropdown menus with updated copy", async () => {
+    const regMac = registerTeamCollabHost(makeHostEntry("mac-studio-01"));
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          React.createElement(TeamUsageScreen, {
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            host: { id: "mac-studio-01", label: "mac-studio-01" },
+            params: { tab: "ledger" },
+            navigation: NAV,
+            onOpenSettings: () => {},
+          }),
+        );
+        await flush();
+      });
+
+      const exportTrigger = findByTestId(tree.root, "usage-export-trigger");
+      const moreTrigger = findByTestId(tree.root, "usage-more-trigger");
+      expect(collectText(exportTrigger)).toContain("Export");
+      expect(collectText(moreTrigger)).toContain("More");
+
+      await act(async () => {
+        exportTrigger.props.onPress();
+        await flush();
+      });
+      const exportModalText = collectText(findByTestId(tree.root, "mock-modal"));
+      expect(exportModalText).toContain("Rollup CSV");
+      expect(exportModalText).toContain("Rollup JSON");
+      expect(exportModalText).toContain("Turns CSV");
+      expect(exportModalText).toContain("Turns JSON");
+
+      await act(async () => {
+        findByTestId(tree.root, "usage-export-option-rollups:csv").props.onPress();
+        await flush();
+      });
+
+      await act(async () => {
+        moreTrigger.props.onPress();
+        await flush();
+      });
+      const moreModalText = collectText(findByTestId(tree.root, "mock-modal"));
+      expect(moreModalText).toContain("Model Pricing");
+      expect(moreModalText).toContain("Backfill Missing Cost");
+      expect(moreModalText).not.toContain("Backfill $0");
+
+      await act(async () => tree.unmount());
+    } finally {
+      regMac.dispose();
+    }
   });
 });
