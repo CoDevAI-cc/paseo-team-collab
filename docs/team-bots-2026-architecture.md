@@ -151,7 +151,7 @@ sequenceDiagram
   - `lastThreadByBot`：进入 Bot 默认按 **D1 强 Primary 优先级**解析——`prev（仅工作台已挂载同 targetKey 刷新时保留当前线程）→ 显式 requestedThreadId → Primary 线程 → 有效 lastThreadByBot → 紧急 → 首个活跃`；在工作台切换/新建话题及手动设为 Primary 成功后同步写入，失效或已归档 ID 自动回退兜底。紧急提醒角标与 `InboxSheet` 待处理项仍通过显式 `threadId` 直达紧急话题。
   - `draftByThread`：按 `hostId:botId:threadId` 键持久化未发送草稿，发送成功后立即清除，LRU 上限 50 条。
   - `inspectorTabByBot`：按 Bot 记忆右侧 Inspector Tab（默认为 `setup`）。
-  - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 1100` 时 Inspector 自动切换浮层抽屉）。
+  - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 820` 时 Inspector 自动切换浮层抽屉）。
 - **手动切换 Primary 线程与不变量（`server/bot-memory.ts`、`server/bot-runtime.ts`、`shared/bot-contracts.ts`）**：
   - **SQLite v5 唯一索引**：`bots.sqlite` schema 升级至 `5`，迁移时在 `BEGIN IMMEDIATE` 事务内清除已归档行 `is_primary` 并对同 Bot 多余活跃 Primary 按 `(kind = 'human') DESC, last_activity_at DESC, created_at DESC, thread_id ASC` 去重后创建局部唯一索引 `idx_bot_threads_single_primary ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL`。
   - **RPC 与原子切换**：复用 `team_collab.bots.thread_update.request`（新增 `setPrimary: z.literal(true).optional()`）；后端先完成 `assertCanEdit` 鉴权、活跃状态与 `kind === "human"` 校验，再在 `BEGIN IMMEDIATE` 事务内分两步原子降级旧 Primary 并提升目标话题；客户端强制校验 `res.ok && res.thread?.isPrimary === true`，防止旧版 daemon 静默忽略后弹出假成功提示。

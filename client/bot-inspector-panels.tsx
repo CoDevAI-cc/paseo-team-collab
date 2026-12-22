@@ -77,6 +77,7 @@ export interface BotInspectorPanelsProps {
   onFocusTasksDirectionConsumed?: () => void;
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
+  onActiveTaskCountChange?: (count: number) => void;
 }
 
 export function BotInspectorPanels({
@@ -116,6 +117,7 @@ export function BotInspectorPanels({
   onFocusTasksDirectionConsumed,
   onSwitchToThread,
   onTasksChanged,
+  onActiveTaskCountChange,
 }: BotInspectorPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
@@ -1457,6 +1459,7 @@ export function BotInspectorPanels({
           onFocusTasksDirectionConsumed={onFocusTasksDirectionConsumed}
           onSwitchToThread={onSwitchToThread}
           onTasksChanged={onTasksChanged}
+          onActiveTaskCountChange={onActiveTaskCountChange}
         />
       ) : null}
 

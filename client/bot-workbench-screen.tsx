@@ -8,11 +8,13 @@ import React, {
 } from "react";
 import {
   type LayoutChangeEvent,
+  Platform,
   Pressable,
   ScrollView as RNScrollView,
   StyleSheet,
   Text,
   View,
+  type ViewStyle,
 } from "react-native";
 import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
@@ -68,6 +70,7 @@ import { useTeamCollabTranslation } from "./messages.js";
 type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
 
 export const MAX_TOPBAR_BOT_ACTIONS = 4;
+export const DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH = 820;
 
 function resolveThreadStatusColor(
   status: BotRuntimeStatus | undefined,
@@ -237,6 +240,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   viewingArchivedThreadIdRef.current = viewingArchivedThreadId;
   const pendingSwitchThreadIdRef = useRef<string | null>(null);
   const [threadBusy, setThreadBusy] = useState(false);
+  const [liveActiveTaskCount, setLiveActiveTaskCount] = useState<number | null>(null);
+  const tasksPanelMounted = layout.compact
+    ? mobileTab === "tasks"
+    : inspectorOpen && inspectorTab === "tasks";
+  const tasksPanelMountedRef = useRef(tasksPanelMounted);
+  tasksPanelMountedRef.current = tasksPanelMounted;
+  const lastSummaryActiveCountRef = useRef<number | null>(null);
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [unhiding, setUnhiding] = useState(false);
@@ -278,10 +288,20 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     threadMutationSeqRef.current += 1;
     summaryEpochRef.current += 1;
     setThreadBusy(false);
+    setLiveActiveTaskCount(null);
+    lastSummaryActiveCountRef.current = null;
     setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
   }, [targetKey, requestedThreadId]);
+
+  const handleActiveTaskCountChange = useCallback(
+    (count: number) => {
+      if (activeTargetKeyRef.current !== targetKey || !tasksPanelMountedRef.current) return;
+      setLiveActiveTaskCount(count);
+    },
+    [targetKey],
+  );
 
   useEffect(() => {
     appliedReqThreadRef.current = "";
@@ -408,7 +428,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
+      lastSummaryActiveCountRef.current = null;
       setSummary(null);
+      setLiveActiveTaskCount(null);
       setBrain(null);
       setLoadError("not_found");
       setLoading(false);
@@ -424,7 +446,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
         pendingSwitchThreadIdRef.current = null;
+        lastSummaryActiveCountRef.current = null;
         setSummary(null);
+        setLiveActiveTaskCount(null);
         setBrain(null);
         setLoadError("not_found");
         return;
@@ -437,7 +461,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
       summaryEpochRef.current += 1;
+      lastSummaryActiveCountRef.current = botRes.summary.activeTaskCount ?? 0;
       setSummary(botRes.summary);
+      if (!tasksPanelMountedRef.current) {
+        setLiveActiveTaskCount(null);
+      }
       setBrain(brainRes);
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
       pendingSwitchThreadIdRef.current = null;
@@ -492,7 +520,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
+      lastSummaryActiveCountRef.current = null;
       setSummary(null);
+      setLiveActiveTaskCount(null);
       setBrain(null);
       setLoadError(/permission denied/i.test(msg) ? "permission_denied" : "not_found");
     } finally {
@@ -736,7 +766,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           return;
         }
         if (res?.ok && res.summary) {
+          const prevCount = lastSummaryActiveCountRef.current;
+          const nextCount = res.summary.activeTaskCount ?? 0;
+          lastSummaryActiveCountRef.current = nextCount;
           setSummary(res.summary);
+          if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+            setLiveActiveTaskCount(null);
+          }
           emitTeamBotsChanged();
         }
       })
@@ -780,6 +816,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             !nextSummary
           ) {
             return;
+          }
+          const prevCount = lastSummaryActiveCountRef.current;
+          const nextCount = nextSummary.activeTaskCount ?? 0;
+          lastSummaryActiveCountRef.current = nextCount;
+          if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+            setLiveActiveTaskCount(null);
           }
           setSummary((prev) => (prev && deepJsonEqual(prev, nextSummary) ? prev : nextSummary));
         })
@@ -1248,8 +1290,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }
 
   const bot = brain.bot;
+  const webNoOutlineStyle: ViewStyle | undefined =
+    Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
   const canEditTasks = Boolean(effectiveActorMemberId && (brain.canEdit || bot.scope === "team"));
-  const activeTaskCount = summary.activeTaskCount ?? 0;
+  const displayActiveTaskCount = liveActiveTaskCount ?? summary.activeTaskCount ?? 0;
   const driftAlertTaskCount = summary.driftAlertTaskCount ?? 0;
   const waitingPermissionTaskCount = summary.waitingPermissionTaskCount ?? 0;
   const urgentTaskAlertCount = driftAlertTaskCount + waitingPermissionTaskCount;
@@ -1363,6 +1407,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       }
       summaryEpochRef.current += 1;
       loadSeqRef.current += 1;
+      const prevCount = lastSummaryActiveCountRef.current;
+      const nextCount = res.summary.activeTaskCount ?? 0;
+      lastSummaryActiveCountRef.current = nextCount;
+      if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+        setLiveActiveTaskCount(null);
+      }
       setSummary(res.summary);
       setBrain((prev) => (prev ? { ...prev, bot: res.summary.bot } : prev));
       emitTeamBotsChanged();
@@ -1951,6 +2001,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       onPress={() => setThreadPickerOpen(true)}
       style={[
         styles.threadPickerBtn,
+        webNoOutlineStyle,
         compactMode ? styles.threadPickerBtnCompact : undefined,
         {
           backgroundColor: theme.colors.surface0,
@@ -1996,6 +2047,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onPress={openTriggersInspector}
         style={[
           styles.headerBtn,
+          webNoOutlineStyle,
           layout.compact ? styles.headerBtnCompact : undefined,
           { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
         ]}
@@ -2016,6 +2068,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onPress={openTriggersInspector}
         style={[
           styles.headerBtn,
+          webNoOutlineStyle,
           layout.compact ? styles.headerBtnCompact : undefined,
           { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
         ]}
@@ -2035,6 +2088,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       onPress={() => setEditorOpen(true)}
       style={[
         styles.headerBtn,
+        webNoOutlineStyle,
         layout.compact ? styles.headerBtnCompact : undefined,
         { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
       ]}
@@ -2044,24 +2098,23 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   ) : null;
 
   const inspectorBtnLabel =
-    activeTaskCount > 0
-      ? `${t("bots.inspectorToggle")} (${activeTaskCount})`
+    displayActiveTaskCount > 0
+      ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
       : t("bots.inspectorToggle");
 
-  let inspectorBorderColor = theme.colors.border;
-  if (urgentTaskAlertCount > 0) {
-    inspectorBorderColor = theme.colors.statusDanger;
-  } else if (inspectorOpen) {
-    inspectorBorderColor = theme.colors.accent;
-  }
+  const inspectorBorderColor =
+    urgentTaskAlertCount > 0 ? theme.colors.statusDanger : theme.colors.border;
 
   const inspectorToggleBtnNode = (
     <Pressable
       key="inspector"
+      testID="bot-workbench-inspector-toggle"
       accessibilityRole="button"
+      accessibilityLabel={inspectorBtnLabel}
       onPress={() => setInspectorOpenPersisted(!inspectorOpen)}
       style={[
         styles.headerBtn,
+        webNoOutlineStyle,
         {
           backgroundColor: inspectorOpen ? theme.colors.surface2 : theme.colors.surface0,
           borderColor: inspectorBorderColor,
@@ -2069,13 +2122,26 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ]}
     >
       <View style={styles.inspectorToggleInner}>
+        <Icon
+          name="PanelRight"
+          size={13}
+          color={inspectorOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
+        />
         {urgentTaskAlertCount > 0 ? (
           <View
             testID="bot-workbench-inspector-drift-dot"
             style={[styles.threadStatusDot, { backgroundColor: theme.colors.statusDanger }]}
           />
         ) : null}
-        <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{inspectorBtnLabel}</Text>
+        <Text
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 11,
+            fontWeight: inspectorOpen ? "600" : "400",
+          }}
+        >
+          {inspectorBtnLabel}
+        </Text>
       </View>
     </Pressable>
   );
@@ -2089,6 +2155,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       onPress={() => setThreadActionsOpen(true)}
       style={[
         styles.headerBtn,
+        webNoOutlineStyle,
         {
           backgroundColor: theme.colors.surface0,
           borderColor: theme.colors.border,
@@ -2211,8 +2278,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             const isTasksDrift = tabId === "tasks" && urgentTaskAlertCount > 0;
             if (tabId === "tasks") {
               label =
-                activeTaskCount > 0
-                  ? `${t("bots.tabTasks")} (${activeTaskCount})`
+                displayActiveTaskCount > 0
+                  ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
                   : t("bots.tabTasks");
             } else if (tabId === "setup") {
               label =
@@ -2249,10 +2316,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onPress={() => selectInspectorTab(tabId)}
                 style={[
                   styles.inspectorTabBtn,
+                  webNoOutlineStyle,
                   active
                     ? {
                         backgroundColor: theme.colors.surface2,
-                        borderColor: theme.colors.accent,
+                        borderColor: isTasksDrift ? theme.colors.statusDanger : theme.colors.border,
                       }
                     : { borderColor: "transparent" },
                 ]}
@@ -2281,7 +2349,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           accessibilityLabel={t("bots.inspectorCloseA11y")}
           hitSlop={4}
           onPress={() => setInspectorOpenPersisted(false)}
-          style={[styles.inspectorCloseBtn, { borderColor: theme.colors.border }]}
+          style={[
+            styles.inspectorCloseBtn,
+            webNoOutlineStyle,
+            { borderColor: theme.colors.border },
+          ]}
         >
           <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
         </Pressable>
@@ -2323,11 +2395,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
+        onActiveTaskCountChange={handleActiveTaskCountChange}
       />
     </>
   );
 
-  const isOverlayInspector = desktopSplitWidth > 0 && desktopSplitWidth < 1100;
+  const isOverlayInspector =
+    desktopSplitWidth > 0 && desktopSplitWidth < DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH;
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
@@ -2352,8 +2426,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 label = t("bots.tabChat");
               } else if (tabId === "tasks") {
                 label =
-                  activeTaskCount > 0
-                    ? `${t("bots.tabTasks")} (${activeTaskCount})`
+                  displayActiveTaskCount > 0
+                    ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
                     : t("bots.tabTasks");
               } else if (tabId === "setup") {
                 label =
@@ -2384,6 +2458,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   onPress={() => setMobileTab(tabId)}
                   style={[
                     styles.mobileTabBtn,
+                    webNoOutlineStyle,
                     active
                       ? {
                           borderBottomColor: theme.colors.accent,
@@ -2456,6 +2531,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
+                onActiveTaskCountChange={handleActiveTaskCountChange}
               />
             )}
           </View>

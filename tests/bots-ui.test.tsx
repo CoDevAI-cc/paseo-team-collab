@@ -767,6 +767,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
   });
 
   it("renders AgentBotComposerItem, AgentBotsPanel, BotEditorModal autoAttachToAgents cleanly on iOS native and keeps i18n parity", async () => {
+    setPlatformOs("ios");
     const fs = await import("node:fs");
     const path = await import("node:path");
     const { Text: RNText } = await import("react-native");

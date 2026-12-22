@@ -97,6 +97,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const ReactMod = await import("react");
   const RnMod = await import("react-native");
   return {
+    AgentChat: undefined,
     Icon: ({ name, icon }: { name?: string; icon?: string | { svg?: string } }) =>
       ReactMod.createElement(RnMod.View, {
         accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
@@ -260,6 +261,7 @@ import {
 } from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
+import { BotEditorModal } from "../client/bot-editor-modal.js";
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
@@ -267,6 +269,7 @@ import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
 import { BotTopologyView } from "../client/bot-topology-view.js";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
@@ -876,6 +879,35 @@ describe("native-safe styles across all client UI surfaces", () => {
         advToggle.props.onPress();
       });
       assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal[advanced](${platform})`);
+
+      const botEditorTree = await renderAndFlush(
+        <BotEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={previewHost.theme}
+          actorMemberId="alice"
+          defaultHostId="mac-studio-01"
+          editingSummary={SHOWCASE_BOTS[0]!}
+        />,
+      );
+      assertNativeSafeTree(botEditorTree.root, `BotEditorModal(${platform})`);
+
+      updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+      const workbenchTree = await renderAndFlush(
+        <BotWorkbenchScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{
+            hostId: "mac-studio-01",
+            botId: SHOWCASE_BOTS[0]!.bot.id,
+            actorMemberId: "alice",
+            inspectorTab: "tasks",
+          }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(workbenchTree.root, `BotWorkbenchScreen(${platform})`);
 
       const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
         const svgs = rootNode.findAll(

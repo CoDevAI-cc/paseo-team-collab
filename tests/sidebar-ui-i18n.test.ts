@@ -635,6 +635,9 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       "tasksExecutorBot",
       "tasksExecutorAgent",
       "tasksExecutorMember",
+      "tasksExecutorBotToTarget",
+      "tasksExecutorAgentToTarget",
+      "tasksExecutorMemberToTarget",
       "tasksLegacyUnattachedGroup",
       "tasksLegacyAttachRootAction",
       "tasksDelegationRunsSection",
@@ -659,6 +662,16 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     for (const key of requiredBatch4BotKeys) {
       expect(en.bots[key], `Missing en.bots.${key}`).toBeTruthy();
       expect(zhCN.bots[key], `Missing zh-CN.bots.${key}`).toBeTruthy();
+    }
+    expect(en.bots.inspectorToggle).toBe("Inspector");
+    expect(zhCN.bots.inspectorToggle).toBe("工作台");
+    for (const key of [
+      "tasksExecutorBotToTarget",
+      "tasksExecutorAgentToTarget",
+      "tasksExecutorMemberToTarget",
+    ] as const) {
+      expect(en.bots[key]).toContain("{{target}}");
+      expect(zhCN.bots[key]).toContain("{{target}}");
     }
 
     const requiredBatch5BotGraphKeys: ReadonlyArray<keyof typeof en.botGraph> = [

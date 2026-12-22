@@ -14,7 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { Platform, Pressable } from "react-native";
+import { Platform, Pressable, StyleSheet } from "react-native";
 
 vi.mock("@getpaseo/plugin/client", async () => {
   const utils = await import("./helpers/rnw-test-utils.js");
@@ -2311,6 +2311,90 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         await new Promise((r) => setTimeout(r, 20));
       });
       expect(getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")).toHaveLength(0);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("aligns delegate multi-select chips horizontally and restricts outlineStyle:none to web", async () => {
+    const delegatePeer: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "peer-qa-bot", name: "QA Peer", scope: "team" },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY, delegatePeer] }),
+      listProviders: async () => [],
+      updateBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+    });
+
+    const getByTestId = (root: ReactTestInstance, id: string) =>
+      root.findAll((n) => n.type === Pressable && n.props?.testID === id);
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      setPlatformOs("web");
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      const webChip = getByTestId(renderer!.root, "bot-editor-delegate-peer-qa-bot")[0]!;
+      const webStyle = StyleSheet.flatten(webChip.props.style) as Record<string, unknown>;
+      expect(webStyle).toMatchObject({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        outlineStyle: "none",
+      });
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      setPlatformOs("ios");
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      const iosChip = getByTestId(renderer!.root, "bot-editor-delegate-peer-qa-bot")[0]!;
+      const iosStyle = StyleSheet.flatten(iosChip.props.style) as Record<string, unknown>;
+      expect(iosStyle).toMatchObject({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+      });
+      expect(iosStyle.outlineStyle).toBeUndefined();
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
