@@ -530,6 +530,9 @@ export function BotTasksPanel({
   const mutationEpochRef = useRef(0);
   const selfNotifyRef = useRef(false);
   const prevBotIdRef = useRef(bot.id);
+  const activeTargetKey = `${hostEntry.hostId}:${bot.id}`;
+  const activeTargetRef = useRef(activeTargetKey);
+  activeTargetRef.current = activeTargetKey;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -608,9 +611,13 @@ export function BotTasksPanel({
   const loadTasks = useCallback(
     async (options?: { silent?: boolean }) => {
       const seq = ++loadSeqRef.current;
-      const capturedBotId = bot.id;
+      const capturedTargetKey = `${hostEntry.hostId}:${bot.id}`;
       if (!hostEntry.listBotTasks) {
-        if (mountedRef.current && seq === loadSeqRef.current) {
+        if (
+          mountedRef.current &&
+          seq === loadSeqRef.current &&
+          activeTargetRef.current === capturedTargetKey
+        ) {
           setTasks([]);
           setLegacyUnlinkedDelegations([]);
           setCounts(EMPTY_COUNTS);
@@ -645,7 +652,7 @@ export function BotTasksPanel({
         if (
           !mountedRef.current ||
           seq !== loadSeqRef.current ||
-          prevBotIdRef.current !== capturedBotId
+          activeTargetRef.current !== capturedTargetKey
         ) {
           return;
         }
@@ -661,7 +668,7 @@ export function BotTasksPanel({
         if (
           !mountedRef.current ||
           seq !== loadSeqRef.current ||
-          prevBotIdRef.current !== capturedBotId
+          activeTargetRef.current !== capturedTargetKey
         ) {
           return;
         }
@@ -669,7 +676,7 @@ export function BotTasksPanel({
         if (
           mountedRef.current &&
           seq === loadSeqRef.current &&
-          prevBotIdRef.current === capturedBotId
+          activeTargetRef.current === capturedTargetKey
         ) {
           setLoading(false);
         }

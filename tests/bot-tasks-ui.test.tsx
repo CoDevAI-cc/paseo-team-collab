@@ -4752,4 +4752,108 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     reg.dispose();
   });
+
+  it("drops late listBotTasks response after hostEntry.hostId changes with the same bot.id", async () => {
+    setPlatformOs("ios");
+    const activeCountReports: number[] = [];
+    let resolveHostA!: (
+      val: Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>,
+    ) => void;
+
+    const regA = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "host-a",
+        listBotTasks: async () =>
+          await new Promise((resolve) => {
+            resolveHostA = resolve;
+          }),
+      }),
+    );
+    const regB = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "host-b",
+        listBotTasks: async () => ({
+          hostId: "host-b",
+          tasks: [],
+          counts: {
+            total: 2,
+            active: 2,
+            pending: 0,
+            inProgress: 2,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+            receivedActive: 2,
+            outboundActive: 1,
+          },
+          nextCursor: null,
+        }),
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={regA.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+
+    // Switch host with same bot.id before host-a resolves
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={regB.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+    await flushUi();
+    expect(activeCountReports).toEqual([2]);
+
+    await act(async () => {
+      resolveHostA({
+        hostId: "host-a",
+        tasks: [],
+        counts: {
+          total: 77,
+          active: 77,
+          pending: 0,
+          inProgress: 77,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 77,
+          outboundActive: 77,
+        },
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(activeCountReports).toEqual([2]);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    regA.dispose();
+    regB.dispose();
+  });
 });

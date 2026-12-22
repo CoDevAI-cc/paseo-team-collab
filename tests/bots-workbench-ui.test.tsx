@@ -4331,4 +4331,214 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("clears stale liveActiveTaskCount when BotTasksPanel is unmounted and fresh summary arrives via reload, poll, or markBotRead", async () => {
+    vi.useFakeTimers();
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join("");
+
+    const bot = { ...SAMPLE_BOT_SUMMARY.bot, id: "stale-count-bot", name: "Stale Count Bot" };
+    let currentSummaryActiveCount = 3;
+    let currentUnread = false;
+    let markReadReturnActiveCount = 0;
+    const markReadCalls: number[] = [];
+
+    const makeSummary = (activeTaskCount: number, unread: boolean) => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot,
+      activeTaskCount,
+      unreadCount: unread ? 1 : 0,
+      status: unread ? ("unread" as const) : ("idle" as const),
+      threads: [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          botId: bot.id,
+          threadId: "thr_stale_main",
+          unread,
+          liveStatus: unread ? ("unread" as const) : ("idle" as const),
+          lastTurnCompletedAt: unread ? "2026-12-22T12:00:00.000Z" : "2026-12-22T11:00:00.000Z",
+        },
+      ],
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({
+        found: true,
+        summary: makeSummary(currentSummaryActiveCount, currentUnread),
+      }),
+      readBotBrain: async () =>
+        ({
+          bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: makeSummary(currentSummaryActiveCount, currentUnread).threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      markBotRead: async () => {
+        markReadCalls.push(1);
+        currentUnread = false;
+        currentSummaryActiveCount = markReadReturnActiveCount;
+        return { ok: true, summary: makeSummary(markReadReturnActiveCount, false) };
+      },
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [],
+        counts: {
+          total: 5,
+          active: 3,
+          pending: 0,
+          inProgress: 3,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 3,
+          outboundActive: 5,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    const flushAsync = async (ms = 50) => {
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ms);
+        await Promise.resolve();
+      });
+    };
+
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: bot.id, actorMemberId: "jerry", inspectorTab: "tasks" }}
+          />,
+        );
+      });
+      await flushAsync();
+
+      const getToggleText = () =>
+        collectLocalText(
+          wbRenderer!.root.find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
+          ),
+        );
+      expect(getToggleText()).toContain("bots.tabTasks (5)");
+
+      // Close Inspector -> BotTasksPanel unmounts; before reload, keep Tasks (5) without jarring jump
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .props.onPress();
+      });
+      expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(
+        0,
+      );
+      expect(getToggleText()).toContain("bots.tabTasks (5)");
+
+      // Reload via notifyBotTasksChanged with activeTaskCount: 0 -> clears stale liveActiveTaskCount
+      currentSummaryActiveCount = 0;
+      await act(async () => {
+        notifyBotTasksChanged();
+      });
+      await flushAsync();
+      expect(getToggleText()).toContain("bots.inspectorToggle");
+
+      // Reload with activeTaskCount: 3, then re-open Inspector on Tasks tab -> syncs back to Tasks (5)
+      currentSummaryActiveCount = 3;
+      await act(async () => {
+        notifyBotTasksChanged();
+      });
+      await flushAsync();
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .props.onPress();
+      });
+      await flushAsync();
+      expect(getToggleText()).toContain("bots.tabTasks (5)");
+
+      // Switch to Setup tab (BotTasksPanel unmounts); poll with unchanged count=3 keeps Tasks (5)
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-setup",
+          )
+          .props.onPress();
+      });
+      await flushAsync();
+      expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(
+        0,
+      );
+      await flushAsync(6_000);
+      expect(getToggleText()).toContain("bots.tabTasks (5)");
+
+      // Poll with changed count=1 clears stale liveActiveTaskCount -> shows Tasks (1)
+      currentSummaryActiveCount = 1;
+      await flushAsync(6_000);
+      expect(getToggleText()).toContain("bots.tabTasks (1)");
+
+      // Re-sync Tasks (5) -> switch back to Setup -> unread poll triggers markBotRead returning count=0
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
+          )
+          .props.onPress();
+      });
+      await flushAsync();
+      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-setup",
+          )
+          .props.onPress();
+      });
+      await flushAsync();
+
+      currentSummaryActiveCount = 1;
+      currentUnread = true;
+      markReadReturnActiveCount = 0;
+      await flushAsync(6_000);
+      await flushAsync();
+      expect(markReadCalls.length).toBeGreaterThanOrEqual(1);
+      expect(getToggleText()).toContain("bots.inspectorToggle");
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      vi.useRealTimers();
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });

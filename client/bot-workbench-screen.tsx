@@ -241,6 +241,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const pendingSwitchThreadIdRef = useRef<string | null>(null);
   const [threadBusy, setThreadBusy] = useState(false);
   const [liveActiveTaskCount, setLiveActiveTaskCount] = useState<number | null>(null);
+  const tasksPanelMounted = layout.compact
+    ? mobileTab === "tasks"
+    : inspectorOpen && inspectorTab === "tasks";
+  const tasksPanelMountedRef = useRef(tasksPanelMounted);
+  tasksPanelMountedRef.current = tasksPanelMounted;
+  const lastSummaryActiveCountRef = useRef<number | null>(null);
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [unhiding, setUnhiding] = useState(false);
@@ -283,6 +289,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     summaryEpochRef.current += 1;
     setThreadBusy(false);
     setLiveActiveTaskCount(null);
+    lastSummaryActiveCountRef.current = null;
     setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
@@ -290,7 +297,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const handleActiveTaskCountChange = useCallback(
     (count: number) => {
-      if (activeTargetKeyRef.current !== targetKey) return;
+      if (activeTargetKeyRef.current !== targetKey || !tasksPanelMountedRef.current) return;
       setLiveActiveTaskCount(count);
     },
     [targetKey],
@@ -421,7 +428,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
+      lastSummaryActiveCountRef.current = null;
       setSummary(null);
+      setLiveActiveTaskCount(null);
       setBrain(null);
       setLoadError("not_found");
       setLoading(false);
@@ -437,7 +446,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
         pendingSwitchThreadIdRef.current = null;
+        lastSummaryActiveCountRef.current = null;
         setSummary(null);
+        setLiveActiveTaskCount(null);
         setBrain(null);
         setLoadError("not_found");
         return;
@@ -450,7 +461,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
       summaryEpochRef.current += 1;
+      lastSummaryActiveCountRef.current = botRes.summary.activeTaskCount ?? 0;
       setSummary(botRes.summary);
+      if (!tasksPanelMountedRef.current) {
+        setLiveActiveTaskCount(null);
+      }
       setBrain(brainRes);
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
       pendingSwitchThreadIdRef.current = null;
@@ -505,7 +520,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
+      lastSummaryActiveCountRef.current = null;
       setSummary(null);
+      setLiveActiveTaskCount(null);
       setBrain(null);
       setLoadError(/permission denied/i.test(msg) ? "permission_denied" : "not_found");
     } finally {
@@ -749,7 +766,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           return;
         }
         if (res?.ok && res.summary) {
+          const prevCount = lastSummaryActiveCountRef.current;
+          const nextCount = res.summary.activeTaskCount ?? 0;
+          lastSummaryActiveCountRef.current = nextCount;
           setSummary(res.summary);
+          if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+            setLiveActiveTaskCount(null);
+          }
           emitTeamBotsChanged();
         }
       })
@@ -793,6 +816,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             !nextSummary
           ) {
             return;
+          }
+          const prevCount = lastSummaryActiveCountRef.current;
+          const nextCount = nextSummary.activeTaskCount ?? 0;
+          lastSummaryActiveCountRef.current = nextCount;
+          if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+            setLiveActiveTaskCount(null);
           }
           setSummary((prev) => (prev && deepJsonEqual(prev, nextSummary) ? prev : nextSummary));
         })
@@ -1378,6 +1407,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       }
       summaryEpochRef.current += 1;
       loadSeqRef.current += 1;
+      const prevCount = lastSummaryActiveCountRef.current;
+      const nextCount = res.summary.activeTaskCount ?? 0;
+      lastSummaryActiveCountRef.current = nextCount;
+      if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
+        setLiveActiveTaskCount(null);
+      }
       setSummary(res.summary);
       setBrain((prev) => (prev ? { ...prev, bot: res.summary.bot } : prev));
       emitTeamBotsChanged();
