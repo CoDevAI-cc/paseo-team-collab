@@ -43,6 +43,7 @@ import {
   type SegmentedOption,
   type StatusTone,
 } from "./ui-primitives.js";
+import { setWebElementTitle } from "./web.js";
 
 const AUDIT_PAGE_SIZE = 60;
 const MAX_AUDIT_QUERY_LIMIT = 500;
@@ -1173,10 +1174,16 @@ const AuditEventRow = memo(function AuditEventRow({
         ) : null}
         {event.deviceReaderId ? (
           <Text
+            ref={
+              Platform.OS === "web"
+                ? (node: unknown) => {
+                    setWebElementTitle(node, event.deviceReaderId ?? undefined);
+                  }
+                : undefined
+            }
             testID={`audit-device-id-${event.auditId}`}
             accessibilityLabel={t("audit.deviceTag", { id: event.deviceReaderId })}
             style={[styles.subMetaText, { color: theme.colors.foregroundMuted, fontFamily: mono }]}
-            {...(Platform.OS === "web" ? ({ title: event.deviceReaderId } as object) : {})}
           >
             {t("audit.deviceTag", { id: formatTruncatedDeviceId(event.deviceReaderId) })}
           </Text>
