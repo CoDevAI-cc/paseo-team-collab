@@ -142,11 +142,16 @@ if (keyboardParam) {
   }) as typeof Keyboard.addListener;
 }
 
+let layoutHeight = 820;
+if (compactParam) {
+  layoutHeight = keyboardParam ? 540 : 844;
+}
+
 const desktopLayout: PluginHostProps["layout"] = {
   compact: compactParam,
   platform: platformParam,
   width: compactParam ? 390 : 1280,
-  height: compactParam ? (keyboardParam ? 540 : 844) : 820,
+  height: layoutHeight,
 } as unknown as PluginHostProps["layout"];
 
 const sidebarLayout: PluginHostProps["layout"] = {
