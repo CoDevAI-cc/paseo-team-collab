@@ -264,14 +264,46 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const inspectorTabLayoutsRef = useRef<
     Partial<Record<BotCanonicalInspectorTab, { x: number; width: number }>>
   >({});
+  const [inspectorTabViewportW, setInspectorTabViewportW] = useState(0);
+  const [inspectorTabContentW, setInspectorTabContentW] = useState(0);
+  const [inspectorTabScrollX, setInspectorTabScrollX] = useState(0);
+  const inspectorTabScrollMetaRef = useRef({ viewportW: 0, scrollX: 0 });
+  inspectorTabScrollMetaRef.current = {
+    viewportW: inspectorTabViewportW,
+    scrollX: inspectorTabScrollX,
+  };
   const scrollInspectorTabIntoView = useCallback((tabId: BotCanonicalInspectorTab) => {
     const rect = inspectorTabLayoutsRef.current[tabId];
     if (!rect) return;
+    const { viewportW, scrollX } = inspectorTabScrollMetaRef.current;
+    if (viewportW > 0) {
+      const tabLeft = rect.x;
+      const tabRight = rect.x + rect.width;
+      if (tabLeft >= scrollX + 4 && tabRight <= scrollX + viewportW - 4) {
+        return;
+      }
+      if (tabRight > scrollX + viewportW - 4) {
+        inspectorTabScrollRef.current?.scrollTo?.({
+          x: Math.max(0, tabRight - viewportW + 12),
+          animated: false,
+        });
+        return;
+      }
+    }
     inspectorTabScrollRef.current?.scrollTo?.({
       x: Math.max(0, rect.x - 12),
       animated: false,
     });
   }, []);
+  const scrollInspectorTabsBy = useCallback(
+    (delta: number) => {
+      const maxOffset = Math.max(0, inspectorTabContentW - inspectorTabViewportW);
+      const nextX = Math.max(0, Math.min(maxOffset, inspectorTabScrollX + delta));
+      inspectorTabScrollRef.current?.scrollTo?.({ x: nextX, animated: true });
+      setInspectorTabScrollX(nextX);
+    },
+    [inspectorTabContentW, inspectorTabScrollX, inspectorTabViewportW],
+  );
   useEffect(() => {
     scrollInspectorTabIntoView(inspectorTab);
   }, [inspectorTab, scrollInspectorTabIntoView]);
@@ -2708,6 +2740,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     );
   };
 
+  const canScrollTabsLeft = inspectorTabScrollX > 4;
+  const canScrollTabsRight =
+    inspectorTabContentW > inspectorTabViewportW + 4 &&
+    inspectorTabScrollX + inspectorTabViewportW < inspectorTabContentW - 4;
+
   const renderDesktopInspectorInner = () => (
     <>
       <View
@@ -2716,10 +2753,42 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
+        {canScrollTabsLeft ? (
+          <Pressable
+            testID="bot-workbench-inspector-tabs-scroll-left"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.scrollTabsLeftA11y")}
+            hitSlop={4}
+            onPress={() => scrollInspectorTabsBy(-140)}
+            style={[
+              styles.inspectorTabScrollBtn,
+              webNoOutlineStyle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon name="ChevronLeft" size={12} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
         <RNScrollView
           ref={inspectorTabScrollRef}
           horizontal
           showsHorizontalScrollIndicator={false}
+          scrollEventThrottle={16}
+          onLayout={(ev) => {
+            const nextW = Math.round(ev.nativeEvent.layout.width);
+            setInspectorTabViewportW((prev) => (prev === nextW ? prev : nextW));
+          }}
+          onContentSizeChange={(w) => {
+            const nextW = Math.round(w);
+            setInspectorTabContentW((prev) => (prev === nextW ? prev : nextW));
+          }}
+          onScroll={(ev) => {
+            const nextX = Math.round(ev.nativeEvent.contentOffset.x);
+            setInspectorTabScrollX((prev) => (prev === nextX ? prev : nextX));
+          }}
           style={styles.inspectorTabBar}
           contentContainerStyle={styles.inspectorTabBarContent}
         >
@@ -2795,6 +2864,25 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             );
           })}
         </RNScrollView>
+        {canScrollTabsRight ? (
+          <Pressable
+            testID="bot-workbench-inspector-tabs-scroll-right"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.scrollTabsRightA11y")}
+            hitSlop={4}
+            onPress={() => scrollInspectorTabsBy(140)}
+            style={[
+              styles.inspectorTabScrollBtn,
+              webNoOutlineStyle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon name="ChevronRight" size={12} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("bots.inspectorCloseA11y")}
@@ -2853,6 +2941,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const isOverlayInspector =
     desktopSplitWidth > 0 && desktopSplitWidth < DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH;
+  const layoutWidth = (layout as { width?: number }).width ?? 0;
+  let effectiveDesktopWidth = 1280;
+  if (desktopSplitWidth > 0) {
+    effectiveDesktopWidth = desktopSplitWidth;
+  } else if (layoutWidth > 0) {
+    effectiveDesktopWidth = layoutWidth;
+  }
+  const desktopDrawerWidth = effectiveDesktopWidth >= 1200 ? 380 : 340;
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
@@ -3129,6 +3225,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   styles.desktopRight,
                   styles.desktopRightOverlay,
                   {
+                    width: desktopDrawerWidth,
                     borderLeftColor: theme.colors.border,
                     backgroundColor: theme.colors.surface0,
                   },
@@ -3142,7 +3239,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             <View
               style={[
                 styles.desktopRight,
-                { borderLeftColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                {
+                  width: desktopDrawerWidth,
+                  borderLeftColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                },
               ]}
             >
               {renderDesktopInspectorInner()}
@@ -4325,7 +4426,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   desktopRight: {
-    width: 340,
+    width: 380,
     borderLeftWidth: 1,
     minHeight: 0,
   },
@@ -4358,7 +4459,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     borderBottomWidth: 1,
-    paddingRight: 6,
+    paddingHorizontal: 4,
+    gap: 2,
+  },
+  inspectorTabScrollBtn: {
+    width: 20,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   inspectorCloseBtn: {
     width: 24,
@@ -4367,7 +4478,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    marginLeft: 4,
+    marginLeft: 2,
+    flexShrink: 0,
   },
   inspectorTabBar: {
     flex: 1,
@@ -4376,14 +4488,15 @@ const styles = StyleSheet.create({
   inspectorTabBarContent: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 6,
-    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 2,
+    gap: 2,
   },
   inspectorTabBtn: {
     flexDirection: "row",
-    gap: 5,
+    gap: 4,
     alignItems: "center",
-    paddingHorizontal: 10,
+    paddingHorizontal: 6,
     paddingVertical: 6,
     borderRadius: 7,
     borderWidth: 1,

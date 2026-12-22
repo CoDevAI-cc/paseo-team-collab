@@ -540,6 +540,12 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const sidebarSrc = readFileSync(path.join(pluginRoot, "client/sidebar-view.tsx"), "utf8");
     expect(sidebarSrc).toMatch(/tab:\s*"ledger",\s*range:\s*"today"/);
 
+    expect(en.sidebarView.headerTodayCost).toBe("{{cost}}");
+    expect(zhCN.sidebarView.headerTodayCost).toBe("{{cost}}");
+    expect(en.sidebarView.headerTodayCostWithBudget).toBe("{{cost}} · {{pct}}%");
+    expect(zhCN.sidebarView.headerTodayCostWithBudget).toBe("{{cost}} · {{pct}}%");
+    expect(sidebarSrc).toMatch(/sectionCostBtn:\s*\{[^}]*flexShrink:\s*0/s);
+
     const auditSrc = readFileSync(path.join(pluginRoot, "client/audit-view.tsx"), "utf8");
     expect(findMaxNestedPressableDepth(auditSrc)).toBeLessThanOrEqual(1);
     expect(auditSrc).toContain("isComposing");
