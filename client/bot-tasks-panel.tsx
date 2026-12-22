@@ -1761,7 +1761,12 @@ export function BotTasksPanel({
               ]}
             >
               <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {t("bots.tasksDelegationRunCountBadge", { count: delegationRunCount })}
+                {translateCount(
+                  t,
+                  delegationRunCount,
+                  "bots.tasksDelegationRunCountBadgeOne",
+                  "bots.tasksDelegationRunCountBadge",
+                )}
               </Text>
             </View>
           ) : null}
@@ -2152,8 +2157,18 @@ export function BotTasksPanel({
                 <Icon name="Layers" size={10} color={theme.colors.accent} />
                 <Text style={{ fontSize: 10, color: theme.colors.accent }}>
                   {t("bots.tasksProgressSubtreeChip", {
-                    tasks: subtree?.total ?? 0,
-                    runs: execTotals.total,
+                    tasks: translateCount(
+                      t,
+                      subtree?.total ?? 0,
+                      "bots.tasksSubtreeTaskCountOne",
+                      "bots.tasksSubtreeTaskCount",
+                    ),
+                    runs: translateCount(
+                      t,
+                      execTotals.total,
+                      "bots.tasksSubtreeRunCountOne",
+                      "bots.tasksSubtreeRunCount",
+                    ),
                   })}
                 </Text>
               </Pressable>

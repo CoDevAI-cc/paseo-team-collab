@@ -26,6 +26,32 @@ function shortDigest(value: string | null | undefined): string {
   return value.slice(0, 8);
 }
 
+export function formatRelativeSyncTime(
+  iso: string,
+  t: TeamCollabTranslateFn,
+  nowMs: number = Date.now(),
+): string {
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) {
+    return iso;
+  }
+  const deltaMs = nowMs - parsedMs;
+  if (deltaMs < -60_000) {
+    return iso;
+  }
+  const diffMs = Math.max(0, deltaMs);
+  if (diffMs < 60_000) {
+    return t("bots.relativeTimeJustNow");
+  }
+  if (diffMs < 3_600_000) {
+    return t("bots.relativeTimeMinutesAgo", { count: Math.floor(diffMs / 60_000) });
+  }
+  if (diffMs < 86_400_000) {
+    return t("bots.relativeTimeHoursAgo", { count: Math.floor(diffMs / 3_600_000) });
+  }
+  return t("bots.relativeTimeDaysAgo", { count: Math.floor(diffMs / 86_400_000) });
+}
+
 function getStrategyLabelKey(strategy: UiMergeStrategy) {
   switch (strategy) {
     case "merge":
@@ -765,7 +791,9 @@ export function BotHubBlueprintPanel({
             </Text>
             <Text style={[styles.mutedSmall, { color: theme.colors.foregroundMuted }]}>
               {binding.lastSyncedAt
-                ? t("bots.hubLastSyncedAtMeta", { time: binding.lastSyncedAt })
+                ? t("bots.hubLastSyncedAtMeta", {
+                    time: formatRelativeSyncTime(binding.lastSyncedAt, t),
+                  })
                 : t("bots.hubNeverSynced")}
             </Text>
             {binding.lastSyncedDigest ? (

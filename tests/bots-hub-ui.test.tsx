@@ -60,7 +60,7 @@ import {
   EvolutionProposalItem,
   isEvolutionProposalPromotableToHub,
 } from "../client/bot-evolution-proposals.js";
-import { BotHubBlueprintPanel } from "../client/bot-hub-blueprint-panel.js";
+import { BotHubBlueprintPanel, formatRelativeSyncTime } from "../client/bot-hub-blueprint-panel.js";
 import { BotHubPromoteModal } from "../client/bot-hub-promote-modal.js";
 import { BotKnowledgePanel } from "../client/bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
@@ -207,7 +207,8 @@ describe("Phase 1.5b Workbench Hub Blueprint & Promote Skill UI", () => {
     expect(findByTestIdUnique(renderer.root, "hub-binding-update-badge")).toBeDefined();
     expect(text).toContain("bp-release-conductor");
     expect(text).toContain("acme-studio-01");
-    expect(text).toContain("2026-12-20T08:30:00.000Z");
+    expect(text).not.toContain("2026-12-20T08:30:00.000Z");
+    expect(text).toMatch(/Last synced:\s+(just now|\d+[mhd] ago)/);
     expect(text).toContain("a1b2c3d4");
     expect(text).toContain("99f8e7d6");
     expect(text).not.toContain("cdah_env_");
@@ -215,6 +216,26 @@ describe("Phase 1.5b Workbench Hub Blueprint & Promote Skill UI", () => {
     expect(text).not.toContain("Bearer");
     expect(collectNativeViolations(renderer.root)).toEqual([]);
     await act(async () => renderer.unmount());
+
+    const mockT = ((key: string, params?: Record<string, string | number>) =>
+      params ? `${key}:${JSON.stringify(params)}` : key) as never;
+    const baseNow = Date.parse("2026-12-22T12:00:00.000Z");
+    expect(formatRelativeSyncTime("2026-12-22T11:59:45.000Z", mockT, baseNow)).toBe(
+      "bots.relativeTimeJustNow",
+    );
+    expect(formatRelativeSyncTime("2026-12-22T11:57:00.000Z", mockT, baseNow)).toBe(
+      'bots.relativeTimeMinutesAgo:{"count":3}',
+    );
+    expect(formatRelativeSyncTime("2026-12-22T10:00:00.000Z", mockT, baseNow)).toBe(
+      'bots.relativeTimeHoursAgo:{"count":2}',
+    );
+    expect(formatRelativeSyncTime("2026-12-19T12:00:00.000Z", mockT, baseNow)).toBe(
+      'bots.relativeTimeDaysAgo:{"count":3}',
+    );
+    expect(formatRelativeSyncTime("invalid-date", mockT, baseNow)).toBe("invalid-date");
+    expect(formatRelativeSyncTime("2026-12-22T13:00:00.000Z", mockT, baseNow)).toBe(
+      "2026-12-22T13:00:00.000Z",
+    );
   });
 
   it("previews diff, blocks conflicts and unresolved markers, applies with two-step confirmation, handles stale_preview, and detaches", async () => {

@@ -1033,27 +1033,14 @@ export function BotSkillsTriggersPanels({
                       </Text>
                     ) : null}
                   </View>
-                  <Pressable
-                    accessibilityRole="button"
+                  <Switch
+                    testID={`bot-host-skill-switch-${sk.id}`}
+                    value={sk.enabled}
                     disabled={!canEdit || busy}
-                    onPress={() => void handleToggleHostSkill(sk.id)}
-                    style={[
-                      styles.chipBtn,
-                      {
-                        backgroundColor: sk.enabled ? theme.colors.accent : theme.colors.surface0,
-                        borderColor: sk.enabled ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: sk.enabled ? accentFg : theme.colors.foreground,
-                        fontSize: 11,
-                      }}
-                    >
-                      {sk.enabled ? "ON" : "OFF"}
-                    </Text>
-                  </Pressable>
+                    onValueChange={() => void handleToggleHostSkill(sk.id)}
+                    accessibilityLabel={`${sk.name} (${sk.id})`}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                  />
                 </View>
               );
             })}

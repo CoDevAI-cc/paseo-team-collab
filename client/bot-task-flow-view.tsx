@@ -20,7 +20,7 @@ import {
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import { SegmentedTabs } from "./ui-primitives.js";
 import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
 
@@ -588,7 +588,12 @@ export function BotTaskFlowView({
                 style={[styles.miniPill, { borderColor: theme.colors.border }]}
               >
                 <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.tasksDelegationRunCountBadge", { count: delegationRunCount })}
+                  {translateCount(
+                    t,
+                    delegationRunCount,
+                    "bots.tasksDelegationRunCountBadgeOne",
+                    "bots.tasksDelegationRunCountBadge",
+                  )}
                 </Text>
               </View>
             ) : null}

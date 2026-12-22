@@ -1828,7 +1828,12 @@ export function BotGraphDetailDrawer({
                 ]}
               >
                 <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.tasksDelegationRunCountBadge", { count: delegationRunCount })}
+                  {translateCount(
+                    t,
+                    delegationRunCount,
+                    "bots.tasksDelegationRunCountBadgeOne",
+                    "bots.tasksDelegationRunCountBadge",
+                  )}
                 </Text>
               </View>
             ) : null}
@@ -2466,7 +2471,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {t("bots.tasksDelegationRunCountBadge", { count: delegationRunCount })}
+                {translateCount(
+                  t,
+                  delegationRunCount,
+                  "bots.tasksDelegationRunCountBadgeOne",
+                  "bots.tasksDelegationRunCountBadge",
+                )}
               </Text>
             </View>
           ) : null}

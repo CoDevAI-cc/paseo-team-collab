@@ -805,6 +805,21 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     const skillsText = collectText(skillsRenderer.root);
     expect(skillsText).toContain("bots.recommendedBadge");
     expect(skillsText).toContain("bots.enableRecommendedSkillsAction");
+    expect(skillsText).not.toContain("OFF");
+    expect(skillsText).not.toContain("ON");
+    const hostSkillSwitch = skillsRenderer.root.find(
+      (n) => n.props?.testID === "bot-host-skill-switch-gitea",
+    );
+    expect(hostSkillSwitch.props.value).toBe(false);
+    await act(async () => {
+      hostSkillSwitch.props.onValueChange(true);
+    });
+    expect(updateBotPayloads[0]).toEqual(
+      expect.objectContaining({
+        enabledHostSkillIds: ["gitea"],
+      }),
+    );
+    updateBotPayloads.length = 0;
     await act(async () => {
       await skillsRenderer.root
         .findAll((n) => typeof n.props?.onPress === "function")
