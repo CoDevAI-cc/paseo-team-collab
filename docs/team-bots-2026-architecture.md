@@ -334,6 +334,12 @@ sequenceDiagram
   - `client/bot-hub-blueprint-panel.tsx`（集成在「设定」Tab 顶部）：展示 `Standalone` / `Detached` / `Attached` 状态、短摘要与更新提示（不展示任何凭据或 URL userinfo），支持只读「预览差异」、`304` 强制刷新、显式冲突警告与手动编辑解决（`hasUnresolvedConflictMarkers` 校验）、两步确认「应用合并」与 `stale_preview` 重试，以及独立「脱离 Hub」二次确认弹窗。
   - `client/bot-hub-promote-modal.tsx`、`client/bot-evolution-proposals.tsx`、`client/bot-skills-triggers-panels.tsx`、`client/bot-knowledge-panel.tsx`：纯函数 `isEvolutionProposalPromotableToHub` 仅允许已采纳的 `private_skill` 与合法 `.md` `knowledge`（排除 `pending`/`rejected`/`soul`/`agents`/`user_override`/`MEMORY.md`/`USER.md`/`memory/`/`profiles/`）展示「推回 Hub PR」；弹窗对 `scripts/` 执行主动与被动显式勾选门禁，提交携带 `confirmed: true` 与 `idempotencyKey`，并区分展示可点击 Git PR URL（校验 `https?://`）、`staged_hub_local` 与脱敏 `422` / `409` / `blocked_local` 诊断。
 
+### 12.6 Phase 2B 实现（纯内存态 `HubLeaseBroker` 与 `agent.open.before` 注入）
+
+- **模块边界（`server/hub-lease-broker.ts`）**：纯内存实现（不导入 `node:fs`，不写 `secrets.json`、`bots-registry.json`、SQLite、临时文件或日志），对接 CoDevAI-Hub Task B（`8e5190c7`）三个 env-daemon 接口：`POST .../ephemeral-keys`（`5_000ms` 超时、`Idempotency-Key <= 128`、`ttl_sec` `1..3600`、`max_cost_usd` `> 0 && <= 1000`）、`GET .../ephemeral-keys/:approvalId?wait=0..25`（`30_000ms` 超时）、`DELETE .../ephemeral-keys/:leaseId`（best-effort 吊销）。所有请求携带 `Authorization: Bearer <cdah_env_*>` 与 `redirect: "error"`。
+- **隔离、续期与非阻塞审批**：缓存键按 `${normalizedHubUrl}|${envId}|${botId}|${memberId}|${sortedScopes.join(",")}` 严格隔离 Bot × Member × Scope × Hub × Env；禁止申请 `"hub_control"`（立即返回 `FORBIDDEN_SCOPE`）；校验 `hubBinding.hubUrl === creds.hubUrl`（`HUB_URL_MISMATCH`）与 `envId` 一致性（`HUB_ENV_MISMATCH`）防止凭据外发。并发相同请求共享 single-flight `POST`；剩余 TTL `<= Math.min(60_000, Math.floor(totalTtlMs * 0.2))` 时提前重领并 best-effort 吊销旧 Lease。收到 `202 approval_pending` 立即返回并启动受限后台轮询（结算为 `issued` 后写入 `activeLeases` 供下回合自动生效）。`getStatusSummary()` 仅返回非秘密状态摘要（零 `token` / `ephemeral_token` / `envCredential`）。
+- **`agent.open.before` 接入与降级**：对 `purpose === "history"`、`internal === true`、未绑定/已脱离或无目标 scope 的请求直接跳过（零凭据读取、零网络）。`knowledge` 由 `knowledgePolicy.mode`（`hub`/`hybrid`）或同源 knowledge MCP 触发；`memory` 需 `memoryPolicy.mode`（`mcp`/`hybrid`）且存在同源 memory MCP。活跃态仅克隆并向与绑定 `hubUrl` 同源的 HTTP/SSE MCP 服务器注入 `Authorization: Bearer <token>`（不修改原对象，不注入第三方或 `stdio` MCP，不写入 `appendSystemPrompt` / `env`）。降级态（`standalone`、`cluster_mode_required`、`pending_approval`、`denied`、`expired`、`offline`、`error`）不抛错不阻塞本地能力，仅在允许提示词时追加一行脱敏 `[Hub Lease Status]` 说明。`detachHubBinding`、`deleteBot` 触发 `revokeBotLeases`，插件卸载触发 `dispose()`。
+
 ---
 
 ## 十三、线程一等本体、统一派出账本、三段式进展与多根推进图（Step 4a / 4a.1 / 4b）

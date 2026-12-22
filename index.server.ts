@@ -27,6 +27,7 @@ import {
   syncHandoffFileMirror,
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
+import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
@@ -949,10 +950,12 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
   });
+  const hubLeaseBroker = new HubLeaseBroker();
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
     secretStore,
+    hubLeaseBroker,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     usageLedger,
@@ -4243,6 +4246,7 @@ export default function contribute(
     botDelegation.dispose();
     botScheduler.dispose();
     botTaskService.dispose();
+    void hubLeaseBroker.dispose();
     botMemoryStore.close();
     usageLedger.close();
   };
