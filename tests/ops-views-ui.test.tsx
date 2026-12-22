@@ -693,11 +693,20 @@ describe("Batch 2B Step 4: Usage Ledger trend chart, fallback label, and Export/
     expect(formatTrendMetricValue("tokens", 125_000)).toBe("125k");
     expect(formatTrendMetricValue("turns", 7)).toBe("7");
 
-    const denseBars = Array.from({ length: 24 }, (_, idx) => ({
-      turns: idx >= 8 && idx <= 18 ? 3 : 0,
-      value: idx === 14 ? 9 : idx >= 8 && idx <= 18 ? 3 : 0,
-      selected: idx === 10,
-    }));
+    const denseBars = Array.from({ length: 24 }, (_, idx) => {
+      const isActive = idx >= 8 && idx <= 18;
+      let val = 0;
+      if (idx === 14) {
+        val = 9;
+      } else if (isActive) {
+        val = 3;
+      }
+      return {
+        turns: isActive ? 3 : 0,
+        value: val,
+        selected: idx === 10,
+      };
+    });
     const shown = computeVisibleTrendValueIndices(denseBars, 9);
     expect(shown.has(10)).toBe(true);
     expect(shown.has(14)).toBe(true);

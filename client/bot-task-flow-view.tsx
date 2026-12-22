@@ -9,6 +9,7 @@ import {
   isBotTaskActiveStatus,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowEdge,
+  type BotGraphTaskFlowLane,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
