@@ -155,8 +155,8 @@ const desktopLayout: PluginHostProps["layout"] = {
 } as unknown as PluginHostProps["layout"];
 
 const sidebarLayout: PluginHostProps["layout"] = {
-  compact: false,
-  platform: "web",
+  compact: compactParam,
+  platform: platformParam,
   width: sidebarWidth,
   height: 860,
 } as unknown as PluginHostProps["layout"];

@@ -1649,6 +1649,64 @@ export function buildShowcaseUsageOutput(hostId: string): TeamCollabUsageQueryOu
         durationMs: isMac ? 2_940_000 : 1_820_000,
       },
     ],
+    hourlySeries: (() => {
+      const macShape: Record<number, { turns: number; failed?: number; cost: number }> = {
+        9: { turns: 4, cost: 1.45 },
+        10: { turns: 6, cost: 2.35 },
+        11: { turns: 5, cost: 1.9 },
+        13: { turns: 3, cost: 1.15 },
+        14: { turns: 7, failed: 1, cost: 2.75 },
+        15: { turns: 6, cost: 2.3 },
+        16: { turns: 5, cost: 1.9 },
+        17: { turns: 4, cost: 1.45 },
+        18: { turns: 2, cost: 0.75 },
+      };
+      const euShape: Record<number, { turns: number; failed?: number; cost: number }> = {
+        9: { turns: 2, cost: 1.1 },
+        10: { turns: 4, cost: 2.2 },
+        11: { turns: 3, cost: 1.65 },
+        13: { turns: 3, cost: 1.7 },
+        14: { turns: 5, failed: 1, cost: 2.85 },
+        15: { turns: 4, cost: 2.25 },
+        16: { turns: 2, cost: 1.2 },
+        17: { turns: 2, cost: 1.1 },
+      };
+      const shape = isMac ? macShape : euShape;
+      const totalTurns = isMac ? 42 : 25;
+      const totalInput = isMac ? 1_840_000 : 1_120_000;
+      const totalCached = isMac ? 1_310_000 : 760_000;
+      const totalOutput = isMac ? 142_000 : 89_000;
+      const totalDuration = isMac ? 2_940_000 : 1_820_000;
+      return Array.from({ length: 24 }, (_, hour) => {
+        const slot = shape[hour];
+        if (!slot) {
+          return {
+            hour,
+            turns: 0,
+            completedTurns: 0,
+            failedTurns: 0,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            totalCostUsd: 0,
+            durationMs: 0,
+          };
+        }
+        const ratio = slot.turns / totalTurns;
+        const failedTurns = slot.failed ?? 0;
+        return {
+          hour,
+          turns: slot.turns,
+          completedTurns: Math.max(0, slot.turns - failedTurns),
+          failedTurns,
+          inputTokens: Math.round(totalInput * ratio),
+          cachedInputTokens: Math.round(totalCached * ratio),
+          outputTokens: Math.round(totalOutput * ratio),
+          totalCostUsd: slot.cost,
+          durationMs: Math.round(totalDuration * ratio),
+        };
+      });
+    })(),
     recentTurns: isMac
       ? [
           {
@@ -2156,7 +2214,7 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
     unreadCount: 0,
     activeThreadCount: 4,
     delegatedRunningCount: 1,
-    activeTaskCount: 3,
+    activeTaskCount: 4,
     driftAlertTaskCount: 0,
     pendingConfirmTaskCount: 1,
     waitingPermissionTaskCount: 1,
@@ -5925,7 +5983,7 @@ export function buildShowcaseBotTopology(
       avatar: conductor.bot.avatar,
       avatarDataUri: null,
       status: "running",
-      activeTaskCount: 3,
+      activeTaskCount: 4,
       driftAlertTaskCount: 0,
       pendingConfirmTaskCount: 1,
       waitingPermissionCount: 0,
