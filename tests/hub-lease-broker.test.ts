@@ -1188,4 +1188,344 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
     await waitForCondition(() => deleted.includes("lease_del_1"));
     expect(broker.getStatusSummary()).toEqual([]);
   });
+
+  it("keeps still-valid near-expiry lease on 202 renewal pending, polls in background, revokes old lease once issued", async () => {
+    let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let postCount = 0;
+    const deletedLeaseIds: string[] = [];
+    let releasePoll!: (res: Response) => void;
+    let pollStarted = false;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "DELETE") {
+        const leaseId = String(url).split("/").pop()!;
+        deletedLeaseIds.push(leaseId);
+        return jsonResponse({
+          ok: true,
+          status: "revoked",
+          lease_id: leaseId,
+          already_terminated: false,
+        });
+      }
+      if (init?.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return jsonResponse({
+            status: "issued",
+            lease_id: "lease_old",
+            ephemeral_token: "tok_old",
+            expires_at: new Date(currentMs + 900_000).toISOString(),
+            granted_scopes: ["knowledge"],
+          });
+        }
+        return jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "appr_renew_1",
+            lease_id: "lease_new_pending",
+            expires_at: new Date(currentMs + 120_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        );
+      }
+      pollStarted = true;
+      return new Promise<Response>((resolve) => {
+        releasePoll = resolve;
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => currentMs,
+        pollWaitSec: 1,
+        pollRetryDelayMs: 1,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-m1-pending",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    const initial = await broker.resolveLease(req);
+    expect(initial).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+
+    // Enter refresh window with 45s remaining.
+    currentMs += 855_000;
+    const renewing = await broker.resolveLease(req);
+    expect(renewing).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+    expect(broker.getStatusSummary()[0]).toMatchObject({ status: "active", leaseId: "lease_old" });
+    expect(postCount).toBe(2);
+
+    // Second immediate call while poll is pending returns still-valid old lease without duplicate POST.
+    const whilePending = await broker.resolveLease(req);
+    expect(whilePending).toMatchObject({
+      status: "active",
+      leaseId: "lease_old",
+      token: "tok_old",
+    });
+    expect(postCount).toBe(2);
+
+    await waitForCondition(() => pollStarted);
+    releasePoll(
+      jsonResponse({
+        status: "issued",
+        lease_id: "lease_new",
+        approval_id: "appr_renew_1",
+        ephemeral_token: "tok_new",
+        expires_at: new Date(currentMs + 900_000).toISOString(),
+        granted_scopes: ["knowledge"],
+      }),
+    );
+
+    await waitForCondition(() => broker.getStatusSummary()[0]?.leaseId === "lease_new");
+    await waitForCondition(() => deletedLeaseIds.includes("lease_old"));
+
+    const afterIssued = await broker.resolveLease(req);
+    expect(afterIssued).toMatchObject({ status: "active", leaseId: "lease_new", token: "tok_new" });
+    expect(postCount).toBe(2);
+  });
+
+  it("keeps still-valid near-expiry lease on transient renewal failure and fails closed on hard denials", async () => {
+    const transientCases: Array<"network" | "timeout" | "503"> = ["network", "timeout", "503"];
+    for (const mode of transientCases) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let postCount = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "DELETE") {
+              return jsonResponse({
+                ok: true,
+                status: "revoked",
+                lease_id: "lease_old",
+                already_terminated: false,
+              });
+            }
+            postCount += 1;
+            if (postCount === 1) {
+              return jsonResponse({
+                status: "issued",
+                lease_id: "lease_old",
+                ephemeral_token: "tok_old",
+                expires_at: new Date(currentMs + 900_000).toISOString(),
+                granted_scopes: ["knowledge"],
+              });
+            }
+            if (mode === "network") {
+              throw new TypeError("connect ECONNREFUSED");
+            }
+            if (mode === "timeout") {
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () =>
+                  reject(new DOMException("Timeout", "AbortError")),
+                );
+              });
+            }
+            return jsonResponse({ error: "service unavailable", code: "UPSTREAM_DOWN" }, 503);
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+          postTimeoutMs: 25,
+          offlineBackoffMs: 0,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-m1-${mode}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "active",
+        leaseId: "lease_old",
+        token: "tok_old",
+      });
+
+      currentMs += 870_000; // 30s remaining -> refresh window
+      const renewed = await broker.resolveLease(req);
+      expect(renewed).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+      expect(broker.getStatusSummary()[0]).toMatchObject({
+        status: "active",
+        leaseId: "lease_old",
+      });
+    }
+
+    // Hard denials (401 and 409 CLUSTER_MODE_REQUIRED) must fail closed even while near-expiry.
+    const hardDenials: Array<{
+      status: number;
+      body: Record<string, unknown>;
+      expected: Record<string, unknown>;
+    }> = [
+      {
+        status: 401,
+        body: { error: "unauthorized", code: "UNAUTHORIZED" },
+        expected: { status: "error", code: "UNAUTHORIZED" },
+      },
+      {
+        status: 409,
+        body: { error: "cluster mode off", code: "CLUSTER_MODE_REQUIRED" },
+        expected: { status: "cluster_mode_required", code: "CLUSTER_MODE_REQUIRED" },
+      },
+    ];
+    for (const tc of hardDenials) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let postCount = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async () => {
+            postCount += 1;
+            if (postCount === 1) {
+              return jsonResponse({
+                status: "issued",
+                lease_id: "lease_old",
+                ephemeral_token: "tok_old",
+                expires_at: new Date(currentMs + 900_000).toISOString(),
+                granted_scopes: ["knowledge"],
+              });
+            }
+            return jsonResponse(tc.body, tc.status);
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+        }),
+      );
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-m1-hard-${tc.status}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+      expect((await broker.resolveLease(req)).status).toBe("active");
+      currentMs += 870_000;
+      expect(await broker.resolveLease(req)).toMatchObject(tc.expected);
+      expect(broker.getStatusSummary()[0]?.status).toBe(tc.expected.status);
+    }
+  });
+
+  it("applies offlineBackoffMs negative cache on POST network error and timeout until elapsed", async () => {
+    for (const mode of ["network", "timeout"] as const) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let fetchCalls = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "DELETE") {
+              return jsonResponse({
+                ok: true,
+                status: "revoked",
+                lease_id: "lease_after_backoff",
+                already_terminated: false,
+              });
+            }
+            fetchCalls += 1;
+            if (fetchCalls === 1) {
+              if (mode === "network") {
+                throw new TypeError("fetch failed");
+              }
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () =>
+                  reject(new DOMException("Timeout", "AbortError")),
+                );
+              });
+            }
+            return jsonResponse({
+              status: "issued",
+              lease_id: "lease_after_backoff",
+              ephemeral_token: "tok_after_backoff",
+              expires_at: new Date(currentMs + 900_000).toISOString(),
+              granted_scopes: ["knowledge"],
+            });
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+          postTimeoutMs: 25,
+          offlineBackoffMs: 30_000,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-backoff-${mode}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+
+      const expectedCode = mode === "network" ? "NETWORK_ERROR" : "TIMEOUT";
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "offline",
+        code: expectedCode,
+      });
+      expect(fetchCalls).toBe(1);
+
+      // Within backoff window -> immediate offline with 0 extra fetch calls.
+      currentMs += 10_000;
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "offline",
+        code: expectedCode,
+      });
+      expect(fetchCalls).toBe(1);
+
+      // Backoff elapsed -> retries fetch and clears backoff on 200.
+      currentMs += 20_000;
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "active",
+        leaseId: "lease_after_backoff",
+        token: "tok_after_backoff",
+      });
+      expect(fetchCalls).toBe(2);
+    }
+  });
+
+  it("maps generic HTTP 429 without code to RATE_LIMITED while preserving explicit codes", async () => {
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-429",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    const genericBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: "too many requests" }, 429),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    expect(await genericBroker.resolveLease(req)).toMatchObject({
+      status: "error",
+      code: "RATE_LIMITED",
+    });
+
+    const explicitBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: "too many pending", code: "TOO_MANY_PENDING_APPROVALS" }, 429),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    expect(await explicitBroker.resolveLease(req)).toMatchObject({
+      status: "error",
+      code: "TOO_MANY_PENDING_APPROVALS",
+    });
+  });
 });

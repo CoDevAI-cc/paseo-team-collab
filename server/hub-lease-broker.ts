@@ -15,6 +15,7 @@ export const DEFAULT_POLL_WAIT_SEC = 25;
 export const DEFAULT_MAX_POLL_ATTEMPTS = 24;
 export const DEFAULT_REVOKE_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_RETRY_DELAY_MS = 1_000;
+export const DEFAULT_OFFLINE_BACKOFF_MS = 30_000;
 export const MAX_STATUS_SUMMARY_ENTRIES = 500;
 
 const MIN_TTL_SEC = 1;
@@ -131,6 +132,7 @@ export interface HubLeaseBrokerOptions {
   pollRetryDelayMs?: number;
   revokeTimeoutMs?: number;
   maxPollAttempts?: number;
+  offlineBackoffMs?: number;
 }
 
 interface CacheKeyMeta {
@@ -165,6 +167,23 @@ interface RevokeTarget {
   hubUrl: string;
   envId: number;
   leaseId: string;
+}
+
+function buildHubEnvKey(hubUrl: string, envId: number): string {
+  return `${hubUrl}|${envId}`;
+}
+
+function toActiveLeaseResult(
+  record: ActiveLeaseRecord,
+): Extract<HubLeaseResult, { status: "active" }> {
+  return {
+    status: "active",
+    leaseId: record.leaseId,
+    ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+    expiresAt: record.expiresAt,
+    grantedScopes: [...record.grantedScopes],
+    token: record.token,
+  };
 }
 
 function isValidPathId(raw: string): boolean {
@@ -318,6 +337,7 @@ export class HubLeaseBroker {
   private readonly pollRetryDelayMs: number;
   private readonly revokeTimeoutMs: number;
   private readonly maxPollAttempts: number;
+  private readonly offlineBackoffMs: number;
 
   private readonly activeLeases = new Map<string, ActiveLeaseRecord>();
   private readonly pendingApprovals = new Map<string, PendingApprovalRecord>();
@@ -328,6 +348,10 @@ export class HubLeaseBroker {
   private readonly pollBotIds = new Map<string, string>();
   private readonly lastStatuses = new Map<string, HubLeaseStatusSummaryEntry>();
   private readonly revocationVersionByKey = new Map<string, number>();
+  private readonly offlineUntilByHub = new Map<
+    string,
+    { expiresAtMs: number; code: string; message?: string }
+  >();
   private disposed = false;
 
   constructor(options: HubLeaseBrokerOptions = {}) {
@@ -349,6 +373,7 @@ export class HubLeaseBroker {
       1,
       Math.trunc(options.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS),
     );
+    this.offlineBackoffMs = Math.max(0, options.offlineBackoffMs ?? DEFAULT_OFFLINE_BACKOFF_MS);
   }
 
   static buildCacheKey(
@@ -452,6 +477,7 @@ export class HubLeaseBroker {
 
     const nowMs = this.now();
     let supersededLeaseId: string | undefined;
+    let stillValidActive: ActiveLeaseRecord | null = null;
     const existingActive = this.activeLeases.get(cacheKey);
     if (existingActive) {
       const remainingMs = existingActive.expiresAtMs - nowMs;
@@ -460,17 +486,12 @@ export class HubLeaseBroker {
         Math.floor(existingActive.totalTtlMs * 0.2),
       );
       if (remainingMs > refreshThresholdMs) {
-        return {
-          status: "active",
-          leaseId: existingActive.leaseId,
-          ...(existingActive.approvalId ? { approvalId: existingActive.approvalId } : {}),
-          expiresAt: existingActive.expiresAt,
-          grantedScopes: [...existingActive.grantedScopes],
-          token: existingActive.token,
-        };
+        return toActiveLeaseResult(existingActive);
       }
       supersededLeaseId = existingActive.leaseId;
-      if (remainingMs <= 0) {
+      if (remainingMs > 0) {
+        stillValidActive = existingActive;
+      } else {
         this.activeLeases.delete(cacheKey);
       }
     }
@@ -478,6 +499,9 @@ export class HubLeaseBroker {
     const existingPending = this.pendingApprovals.get(cacheKey);
     if (existingPending) {
       if (existingPending.expiresAtMs > nowMs) {
+        if (stillValidActive) {
+          return toActiveLeaseResult(stillValidActive);
+        }
         return {
           status: "pending_approval",
           approvalId: existingPending.approvalId,
@@ -488,6 +512,23 @@ export class HubLeaseBroker {
       }
       this.abortPoll(cacheKey);
       this.pendingApprovals.delete(cacheKey);
+    }
+
+    const hubEnvKey = buildHubEnvKey(credHubUrl, credResult.hub.envId);
+    const backoff = this.offlineUntilByHub.get(hubEnvKey);
+    if (backoff) {
+      if (nowMs < backoff.expiresAtMs) {
+        if (stillValidActive) {
+          return toActiveLeaseResult(stillValidActive);
+        }
+        this.recordStatus(meta, { status: "offline", code: backoff.code });
+        return {
+          status: "offline",
+          code: backoff.code,
+          ...(backoff.message ? { message: backoff.message } : {}),
+        };
+      }
+      this.offlineUntilByHub.delete(hubEnvKey);
     }
 
     const existingInFlight = this.inFlight.get(cacheKey);
@@ -547,17 +588,33 @@ export class HubLeaseBroker {
     this.abortPoll(cacheKey);
 
     const targets: RevokeTarget[] = [];
+    const hubEnvKeysToClear = new Set<string>();
     const active = this.activeLeases.get(cacheKey);
     if (active) {
+      hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
       targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
       this.activeLeases.delete(cacheKey);
     }
     const pending = this.pendingApprovals.get(cacheKey);
     if (pending) {
+      hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
       if (pending.leaseId && pending.leaseId !== active?.leaseId) {
         targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
       }
       this.pendingApprovals.delete(cacheKey);
+    }
+    const lastStatus = this.lastStatuses.get(cacheKey);
+    if (lastStatus) {
+      hubEnvKeysToClear.add(buildHubEnvKey(lastStatus.hubUrl, lastStatus.envId));
+    }
+    if (hubEnvKeysToClear.size === 0) {
+      const parts = cacheKey.split("|");
+      if (parts.length >= 2 && parts[0] && /^\d+$/.test(parts[1] ?? "")) {
+        hubEnvKeysToClear.add(`${parts[0]}|${parts[1]}`);
+      }
+    }
+    for (const hubEnvKey of hubEnvKeysToClear) {
+      this.offlineUntilByHub.delete(hubEnvKey);
     }
     this.lastStatuses.delete(cacheKey);
 
@@ -588,25 +645,40 @@ export class HubLeaseBroker {
 
     const targets: RevokeTarget[] = [];
     const seenLeaseIds = new Set<string>();
+    const hubEnvKeysToClear = new Set<string>();
     for (const key of matchingKeys) {
       this.bumpRevocationVersion(key);
       this.abortInFlight(key);
       this.abortPoll(key);
 
       const active = this.activeLeases.get(key);
-      if (active && !seenLeaseIds.has(active.leaseId)) {
-        seenLeaseIds.add(active.leaseId);
-        targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+      if (active) {
+        hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
+        if (!seenLeaseIds.has(active.leaseId)) {
+          seenLeaseIds.add(active.leaseId);
+          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+        }
       }
       this.activeLeases.delete(key);
 
       const pending = this.pendingApprovals.get(key);
-      if (pending?.leaseId && !seenLeaseIds.has(pending.leaseId)) {
-        seenLeaseIds.add(pending.leaseId);
-        targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+      if (pending) {
+        hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
+        if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
+          seenLeaseIds.add(pending.leaseId);
+          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+        }
       }
       this.pendingApprovals.delete(key);
+
+      const lastStatus = this.lastStatuses.get(key);
+      if (lastStatus) {
+        hubEnvKeysToClear.add(buildHubEnvKey(lastStatus.hubUrl, lastStatus.envId));
+      }
       this.lastStatuses.delete(key);
+    }
+    for (const hubEnvKey of hubEnvKeysToClear) {
+      this.offlineUntilByHub.delete(hubEnvKey);
     }
 
     await this.revokeTargetsBestEffort(targets);
@@ -644,8 +716,21 @@ export class HubLeaseBroker {
     this.pollControllers.clear();
     this.pollBotIds.clear();
     this.lastStatuses.clear();
+    this.offlineUntilByHub.clear();
 
     await this.revokeTargetsBestEffort(targets);
+  }
+
+  private getStillValidActive(cacheKey: string): ActiveLeaseRecord | null {
+    const current = this.activeLeases.get(cacheKey);
+    if (!current) {
+      return null;
+    }
+    if (current.expiresAtMs <= this.now()) {
+      this.activeLeases.delete(cacheKey);
+      return null;
+    }
+    return current;
   }
 
   private getRevocationVersion(cacheKey: string): number {
@@ -776,8 +861,10 @@ export class HubLeaseBroker {
       });
 
       const rawJson = await response.json().catch(() => null);
+      const hubEnvKey = buildHubEnvKey(meta.hubUrl, meta.envId);
 
       if (response.status === 200) {
+        this.offlineUntilByHub.delete(hubEnvKey);
         const parsed = HubEphemeralKeyIssuedResponseSchema.safeParse(rawJson);
         if (!parsed.success) {
           this.recordStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
@@ -860,6 +947,7 @@ export class HubLeaseBroker {
       }
 
       if (response.status === 202) {
+        this.offlineUntilByHub.delete(hubEnvKey);
         const parsed = HubEphemeralKeyPendingResponseSchema.safeParse(rawJson);
         if (!parsed.success) {
           this.recordStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
@@ -898,6 +986,11 @@ export class HubLeaseBroker {
           provider: data.provider,
         };
         this.pendingApprovals.set(meta.cacheKey, pending);
+        this.startBackgroundPoll(meta, pending, startVersion);
+        const fallbackActive = this.getStillValidActive(meta.cacheKey);
+        if (fallbackActive) {
+          return toActiveLeaseResult(fallbackActive);
+        }
         this.recordStatus(meta, {
           status: "pending_approval",
           approvalId: data.approval_id,
@@ -905,7 +998,6 @@ export class HubLeaseBroker {
           expiresAt: data.expires_at,
           provider: data.provider,
         });
-        this.startBackgroundPoll(meta, pending, startVersion);
         return {
           status: "pending_approval",
           approvalId: data.approval_id,
@@ -919,6 +1011,7 @@ export class HubLeaseBroker {
       const message = extractSafeErrorMessage(rawJson, creds.envCredential);
 
       if (response.status === 409 && code === "CLUSTER_MODE_REQUIRED") {
+        this.activeLeases.delete(meta.cacheKey);
         this.recordStatus(meta, {
           status: "cluster_mode_required",
           code: "CLUSTER_MODE_REQUIRED",
@@ -933,9 +1026,27 @@ export class HubLeaseBroker {
       if (response.status === 409) {
         fallbackCode = "CONFLICT";
       } else if (response.status === 429) {
-        fallbackCode = "TOO_MANY_PENDING_APPROVALS";
+        fallbackCode = "RATE_LIMITED";
       }
       const resolvedCode = code ?? fallbackCode;
+
+      if (response.status === 401 || response.status === 403) {
+        this.activeLeases.delete(meta.cacheKey);
+        this.recordStatus(meta, { status: "error", code: resolvedCode });
+        return {
+          status: "error",
+          code: resolvedCode,
+          ...(message ? { message } : {}),
+        };
+      }
+
+      if (response.status >= 500) {
+        const fallbackActive = this.getStillValidActive(meta.cacheKey);
+        if (fallbackActive) {
+          return toActiveLeaseResult(fallbackActive);
+        }
+      }
+
       this.recordStatus(meta, { status: "error", code: resolvedCode });
       return {
         status: "error",
@@ -953,6 +1064,17 @@ export class HubLeaseBroker {
       const code = linked.isTimedOut() ? "TIMEOUT" : "NETWORK_ERROR";
       const rawMsg = err instanceof Error ? err.message : String(err);
       const message = sanitizeText(rawMsg, creds.envCredential) || code;
+      if (this.offlineBackoffMs > 0 && !this.disposed) {
+        this.offlineUntilByHub.set(buildHubEnvKey(meta.hubUrl, meta.envId), {
+          expiresAtMs: this.now() + this.offlineBackoffMs,
+          code,
+          message,
+        });
+      }
+      const fallbackActive = this.getStillValidActive(meta.cacheKey);
+      if (fallbackActive) {
+        return toActiveLeaseResult(fallbackActive);
+      }
       this.recordStatus(meta, { status: "offline", code });
       return { status: "offline", code, message };
     } finally {
@@ -1045,12 +1167,14 @@ export class HubLeaseBroker {
             }
             if (attempt + 1 >= this.maxPollAttempts) {
               this.pendingApprovals.delete(meta.cacheKey);
-              this.recordStatus(meta, {
-                status: "offline",
-                approvalId: pending.approvalId,
-                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-                code: "POLL_FAILED",
-              });
+              if (!this.getStillValidActive(meta.cacheKey)) {
+                this.recordStatus(meta, {
+                  status: "offline",
+                  approvalId: pending.approvalId,
+                  ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                  code: "POLL_FAILED",
+                });
+              }
               return;
             }
             await abortableDelay(this.pollRetryDelayMs, pollController.signal);
@@ -1077,6 +1201,7 @@ export class HubLeaseBroker {
           }
 
           if (response.status === 200) {
+            this.offlineUntilByHub.delete(buildHubEnvKey(meta.hubUrl, meta.envId));
             const parsed = HubEphemeralKeyPollResponseSchema.safeParse(rawJson);
             if (!parsed.success) {
               this.pendingApprovals.delete(meta.cacheKey);
@@ -1169,6 +1294,7 @@ export class HubLeaseBroker {
           const code = extractSafeErrorCode(rawJson, credResult.hub.envCredential);
           if (response.status === 409 && code === "CLUSTER_MODE_REQUIRED") {
             this.pendingApprovals.delete(meta.cacheKey);
+            this.activeLeases.delete(meta.cacheKey);
             this.recordStatus(meta, {
               status: "cluster_mode_required",
               approvalId: pending.approvalId,
@@ -1184,6 +1310,9 @@ export class HubLeaseBroker {
             response.status === 409
           ) {
             this.pendingApprovals.delete(meta.cacheKey);
+            if (response.status === 401 || response.status === 403) {
+              this.activeLeases.delete(meta.cacheKey);
+            }
             this.recordStatus(meta, {
               status: "error",
               approvalId: pending.approvalId,
@@ -1194,11 +1323,13 @@ export class HubLeaseBroker {
 
           if (attempt + 1 >= this.maxPollAttempts) {
             this.pendingApprovals.delete(meta.cacheKey);
-            this.recordStatus(meta, {
-              status: "offline",
-              approvalId: pending.approvalId,
-              code: code ?? `HTTP_${response.status}`,
-            });
+            if (!this.getStillValidActive(meta.cacheKey)) {
+              this.recordStatus(meta, {
+                status: "offline",
+                approvalId: pending.approvalId,
+                code: code ?? `HTTP_${response.status}`,
+              });
+            }
             return;
           }
           await abortableDelay(this.pollRetryDelayMs, pollController.signal);
@@ -1210,12 +1341,14 @@ export class HubLeaseBroker {
           this.pendingApprovals.get(meta.cacheKey)?.approvalId === pending.approvalId
         ) {
           this.pendingApprovals.delete(meta.cacheKey);
-          this.recordStatus(meta, {
-            status: "offline",
-            approvalId: pending.approvalId,
-            ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-            code: "POLL_ATTEMPTS_EXHAUSTED",
-          });
+          if (!this.getStillValidActive(meta.cacheKey)) {
+            this.recordStatus(meta, {
+              status: "offline",
+              approvalId: pending.approvalId,
+              ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              code: "POLL_ATTEMPTS_EXHAUSTED",
+            });
+          }
         }
       } catch {
         // Swallow unexpected errors so background polling never triggers unhandled rejections.
