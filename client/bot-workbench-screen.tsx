@@ -41,7 +41,12 @@ import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-
 import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
-import { BotInspectorPanels, type BotBrainDrafts } from "./bot-inspector-panels.js";
+import {
+  BotInspectorPanels,
+  shouldClearBotDraftValue,
+  type BotBrainDrafts,
+  type BotDraftChangeOptions,
+} from "./bot-inspector-panels.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
   cacheBotName,
@@ -413,12 +418,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   );
 
   const handleChangeBotDraft = useCallback(
-    (field: keyof BotBrainDrafts, value: string | undefined) => {
-      const key = botCountKeyRef.current;
+    (field: keyof BotBrainDrafts, value: string | undefined, options?: BotDraftChangeOptions) => {
+      if (!mountedRef.current) return;
+      const key = options?.targetBotKey ?? botCountKeyRef.current;
       setBrainDraftsByBot((prev) => {
         const current = prev[key] ?? {};
         if (value === undefined) {
           if (!(field in current)) return prev;
+          if (!shouldClearBotDraftValue(current[field], options)) return prev;
           const nextBotDrafts = { ...current };
           delete nextBotDrafts[field];
           if (Object.keys(nextBotDrafts).length === 0) {
@@ -556,6 +563,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   );
 
   const loadData = useCallback(async () => {
+    if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) return;
     const seq = ++loadSeqRef.current;
     const currentHostEntry = hostEntryRef.current;
     if (
@@ -566,7 +574,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       !currentHostEntry.getBot ||
       !currentHostEntry.readBotBrain
     ) {
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       delete lastSummaryActiveCountByBotRef.current[botCountKey];
@@ -583,7 +597,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         botId,
         actorMemberId: effectiveActorMemberId ?? undefined,
       });
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
         pendingSwitchThreadIdRef.current = null;
@@ -598,7 +618,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         botId,
         actorMemberId: effectiveActorMemberId ?? undefined,
       });
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
       summaryEpochRef.current += 1;
@@ -659,7 +685,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         }
       }
     } catch (error) {
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
@@ -669,7 +701,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       setBrain(null);
       setLoadError(/permission denied/i.test(msg) ? "permission_denied" : "not_found");
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (
+        mountedRef.current &&
+        seq === loadSeqRef.current &&
+        activeTargetKeyRef.current === targetKey
+      ) {
         setLoading(false);
       }
     }
@@ -2980,6 +3016,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
         onActiveTaskCountChange={handleActiveTaskCountChange}
+        botDraftKey={botCountKey}
         botDrafts={brainDraftsByBot[botCountKey]}
         onChangeBotDraft={handleChangeBotDraft}
       />
@@ -3252,6 +3289,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
                 onActiveTaskCountChange={handleActiveTaskCountChange}
+                botDraftKey={botCountKey}
                 botDrafts={brainDraftsByBot[botCountKey]}
                 onChangeBotDraft={handleChangeBotDraft}
               />

@@ -5339,4 +5339,400 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("does not clear Bot B dirty SOUL.md draft or lock Bot B Save when Bot A save resolves after switching bots", async () => {
+    const botA = { ...SAMPLE_BOT_SUMMARY.bot, id: "race-bot-a", name: "Race A" };
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "race-bot-b", name: "Race B" };
+    let soulA = "# Soul A";
+    const soulB = "# Soul B";
+    let resolveSaveA!: (value: { ok: true }) => void;
+    const saveADeferred = new Promise<{ ok: true }>((resolve) => {
+      resolveSaveA = resolve;
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: botId === botA.id ? botA : botB,
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+        },
+      }),
+      readBotBrain: async ({ botId }) =>
+        ({
+          bot: botId === botA.id ? botA : botB,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: botId === botA.id ? soulA : soulB,
+          agentsMarkdown: "",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      saveBotBrain: async (input) => {
+        if (input.botId === botA.id) {
+          const result = await saveADeferred;
+          if (typeof input.soulMarkdown === "string") soulA = input.soulMarkdown;
+          return result as never;
+        }
+        return { ok: true } as never;
+      },
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      const renderBot = async (botId: string) => {
+        await act(async () => {
+          const node = (
+            <BotWorkbenchScreen
+              theme={TEST_THEME}
+              layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+              host={{ id: "m4", label: "m4" } as never}
+              params={{ hostId: "m4", botId, actorMemberId: "jerry", inspectorTab: "setup" }}
+            />
+          );
+          if (wbRenderer) {
+            wbRenderer.update(node);
+          } else {
+            wbRenderer = TestRenderer.create(node);
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        });
+      };
+      const getSaveBtn = () =>
+        wbRenderer!.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-inspector-save-soul",
+        );
+      const getMultiline = () =>
+        wbRenderer!.root.findAll(
+          (n) => typeof n.props?.onChangeText === "function" && n.props?.multiline === true,
+        )[0]!;
+
+      // Create dirty draft on Bot B first
+      await renderBot(botB.id);
+      await act(async () => {
+        getMultiline().props.onChangeText("# Soul B DIRTY");
+      });
+      expect(getSaveBtn().props.disabled).toBe(false);
+
+      // Switch to Bot A, edit SOUL.md, and trigger save (remains pending)
+      await renderBot(botA.id);
+      await act(async () => {
+        getMultiline().props.onChangeText("# Soul A SAVED");
+      });
+      let savePromise!: Promise<unknown>;
+      await act(async () => {
+        savePromise = getSaveBtn().props.onPress() as Promise<unknown>;
+        await Promise.resolve();
+      });
+
+      // Switch to Bot B while Bot A save is still pending: B must NOT be locked
+      await renderBot(botB.id);
+      expect(getMultiline().props.value).toBe("# Soul B DIRTY");
+      expect(getSaveBtn().props.disabled).toBe(false);
+
+      // Resolve Bot A save: Bot B dirty draft must stay intact and Save stays enabled
+      await act(async () => {
+        resolveSaveA({ ok: true });
+        await savePromise;
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getMultiline().props.value).toBe("# Soul B DIRTY");
+      expect(getSaveBtn().props.disabled).toBe(false);
+
+      // Switch back to Bot A: committed draft is cleared and persisted value shows
+      await renderBot(botA.id);
+      expect(soulA).toBe("# Soul A SAVED");
+      expect(getMultiline().props.value).toBe("# Soul A SAVED");
+      expect(getSaveBtn().props.disabled).toBe(true);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("does not clear Bot B dirty MEMORY.md draft when Bot A foldBotMemory resolves after switching bots", async () => {
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join("");
+    const botA = { ...SAMPLE_BOT_SUMMARY.bot, id: "fold-bot-a", name: "Fold A" };
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "fold-bot-b", name: "Fold B" };
+    let resolveFoldA!: (value: { foldedFiles: string[]; appendedLines: number }) => void;
+    const foldADeferred = new Promise<{ foldedFiles: string[]; appendedLines: number }>(
+      (resolve) => {
+        resolveFoldA = resolve;
+      },
+    );
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: botId === botA.id ? botA : botB,
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+        },
+      }),
+      readBotBrain: async ({ botId }) =>
+        ({
+          bot: botId === botA.id ? botA : botB,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "",
+          agentsMarkdown: "",
+          coreMemoryMarkdown: botId === botA.id ? "# Mem A" : "# Mem B",
+          coreMemoryBytes: 7,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      foldBotMemory: async () => (await foldADeferred) as never,
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      const renderBot = async (botId: string) => {
+        await act(async () => {
+          const node = (
+            <BotWorkbenchScreen
+              theme={TEST_THEME}
+              layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+              host={{ id: "m4", label: "m4" } as never}
+              params={{ hostId: "m4", botId, actorMemberId: "jerry", inspectorTab: "memory" }}
+            />
+          );
+          if (wbRenderer) {
+            wbRenderer.update(node);
+          } else {
+            wbRenderer = TestRenderer.create(node);
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        });
+      };
+      const getMemoryInput = () =>
+        wbRenderer!.root.findAll(
+          (n) => typeof n.props?.onChangeText === "function" && n.props?.multiline === true,
+        )[0]!;
+      const getSaveMemBtn = () =>
+        wbRenderer!.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-inspector-save-memory",
+        );
+
+      await renderBot(botB.id);
+      await act(async () => {
+        getMemoryInput().props.onChangeText("# Mem B DIRTY");
+      });
+      expect(getSaveMemBtn().props.disabled).toBe(false);
+
+      await renderBot(botA.id);
+      const foldBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && collectLocalText(n).includes("bots.memoryFoldAction"),
+      );
+      await act(async () => {
+        foldBtn.props.onPress();
+        await Promise.resolve();
+      });
+
+      await renderBot(botB.id);
+      expect(getMemoryInput().props.value).toBe("# Mem B DIRTY");
+      expect(getSaveMemBtn().props.disabled).toBe(false);
+
+      await act(async () => {
+        resolveFoldA({ foldedFiles: ["daily/2026-12-22.md"], appendedLines: 2 });
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getMemoryInput().props.value).toBe("# Mem B DIRTY");
+      expect(getSaveMemBtn().props.disabled).toBe(false);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("preserves newer same-bot SOUL.md edits made while an earlier save is still pending", async () => {
+    const botA = { ...SAMPLE_BOT_SUMMARY.bot, id: "inflight-bot-a", name: "Inflight A" };
+    let soulA = "# Soul A init";
+    let resolveV1!: (value: { ok: true }) => void;
+    const v1Deferred = new Promise<{ ok: true }>((resolve) => {
+      resolveV1 = resolve;
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: botA,
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+        },
+      }),
+      readBotBrain: async ({ botId }) =>
+        ({
+          bot: botA,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: soulA,
+          agentsMarkdown: "",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      saveBotBrain: async (input) => {
+        const result = await v1Deferred;
+        if (typeof input.soulMarkdown === "string") soulA = input.soulMarkdown;
+        return result as never;
+      },
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botA.id, actorMemberId: "jerry", inspectorTab: "setup" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      const getSaveBtn = () =>
+        wbRenderer!.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-inspector-save-soul",
+        );
+      const getMultiline = () =>
+        wbRenderer!.root.findAll(
+          (n) => typeof n.props?.onChangeText === "function" && n.props?.multiline === true,
+        )[0]!;
+
+      await act(async () => {
+        getMultiline().props.onChangeText("# Soul A v1");
+      });
+      let savePromise!: Promise<unknown>;
+      await act(async () => {
+        savePromise = getSaveBtn().props.onPress() as Promise<unknown>;
+        await Promise.resolve();
+      });
+
+      // Edit to v2 while v1 save is still pending
+      await act(async () => {
+        getMultiline().props.onChangeText("# Soul A v2");
+      });
+      expect(getMultiline().props.value).toBe("# Soul A v2");
+
+      // Resolve v1 save: v2 draft must be preserved and Save remains enabled
+      await act(async () => {
+        resolveV1({ ok: true });
+        await savePromise;
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(soulA).toBe("# Soul A v1");
+      expect(getMultiline().props.value).toBe("# Soul A v2");
+      expect(getSaveBtn().props.disabled).toBe(false);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });

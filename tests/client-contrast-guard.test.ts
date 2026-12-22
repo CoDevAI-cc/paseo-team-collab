@@ -25,31 +25,68 @@ function collectClientSourceFiles(directory: string): string[] {
   return out;
 }
 
+const BARE_WHITE_HEX_RE = /#(?:fff[0-9a-f]?|ffffff(?:[0-9a-f]{2})?)\b/i;
+const WHITE_PROP_RE = /\b(?:color|backgroundColor|tintColor|borderColor)\s*:\s*["']white["']/i;
+const WHITE_JSX_PROP_RE = /\b(?:color|tintColor)\s*=\s*(?:\{\s*)?["']white["']/i;
+const RGBA_WHITE_PROP_RE =
+  /\b(?:color|tintColor)\s*(?::|=)\s*(?:\{\s*)?["']rgba?\(\s*255(?:\s*,\s*|\s+)255(?:\s*,\s*|\s+)255(?:\s*[,/]\s*[^)]+)?\s*\)["']/i;
+const ALLOWED_LIGHT_FG_LINE_RE = /^\s*const\s+CONTRAST_LIGHT_FG\s*=\s*"#ffffff";\s*$/;
+
+function findContrastOffenders(source: string, relPath: string): string[] {
+  const offenders: string[] = [];
+  const lines = source.split(/\r?\n/);
+  lines.forEach((line, idx) => {
+    if (relPath === "client/appearance.ts" && ALLOWED_LIGHT_FG_LINE_RE.test(line)) {
+      return;
+    }
+    if (
+      BARE_WHITE_HEX_RE.test(line) ||
+      WHITE_PROP_RE.test(line) ||
+      WHITE_JSX_PROP_RE.test(line) ||
+      RGBA_WHITE_PROP_RE.test(line)
+    ) {
+      offenders.push(`${relPath}:${idx + 1}: ${line.trim()}`);
+    }
+  });
+  return offenders;
+}
+
 describe("client contrast guard and WCAG foreground helpers", () => {
-  it("forbids bare #fff / #ffffff or white color literals across client/ except controlled constants in client/appearance.ts", () => {
+  it("forbids bare #fff / #ffffff (with or without alpha) and white/rgba(255,255,255,...) literals across client/ except controlled constants in client/appearance.ts", () => {
     const files = [
       ...collectClientSourceFiles(path.join(pluginRoot, "client")),
       path.join(pluginRoot, "index.client.tsx"),
     ];
-    const bareHexRe = /#(?:fff|ffffff)\b/i;
-    const whitePropRe = /\b(?:color|backgroundColor|tintColor|borderColor)\s*:\s*["']white["']/i;
-    const allowedLineRe = /^\s*const\s+CONTRAST_LIGHT_FG\s*=\s*"#ffffff";\s*$/;
 
     const offenders: string[] = [];
     for (const file of files) {
       const rel = path.relative(pluginRoot, file).replace(/\\/g, "/");
-      const lines = readFileSync(file, "utf8").split(/\r?\n/);
-      lines.forEach((line, idx) => {
-        if (rel === "client/appearance.ts" && allowedLineRe.test(line)) {
-          return;
-        }
-        if (bareHexRe.test(line) || whitePropRe.test(line)) {
-          offenders.push(`${rel}:${idx + 1}: ${line.trim()}`);
-        }
-      });
+      offenders.push(...findContrastOffenders(readFileSync(file, "utf8"), rel));
     }
 
     expect(offenders).toEqual([]);
+  });
+
+  it("detects white alpha hex, JSX/object white color props, and white rgb/rgba literals while exempting CONTRAST_LIGHT_FG", () => {
+    const badSamples = [
+      'const a = "#fff8";',
+      'const b = "#FFFF";',
+      'const c = "#ffffffcc";',
+      '<Icon color="white" />',
+      'const s = { color: "white" };',
+      'const t = { color: "rgba(255, 255, 255, 0.9)" };',
+      '<Icon tintColor={"rgb(255 255 255 / 0.8)"} />',
+    ];
+    for (const sample of badSamples) {
+      expect(findContrastOffenders(sample, "client/sample.tsx"), sample).toHaveLength(1);
+    }
+
+    expect(
+      findContrastOffenders('const CONTRAST_LIGHT_FG = "#ffffff";', "client/appearance.ts"),
+    ).toEqual([]);
+    expect(
+      findContrastOffenders('const CONTRAST_LIGHT_FG = "#ffffff";', "client/other.ts"),
+    ).toHaveLength(1);
   });
 
   it("picks WCAG >= 4.5:1 readable foreground for all dark and light preview theme solid colors", () => {

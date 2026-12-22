@@ -49,6 +49,22 @@ export interface BotBrainDrafts {
   core?: string;
 }
 
+export interface BotDraftChangeOptions {
+  targetBotKey?: string;
+  onlyIfMatches?: string | readonly string[] | undefined;
+}
+
+export function shouldClearBotDraftValue(
+  currentValue: string | undefined,
+  options?: BotDraftChangeOptions,
+): boolean {
+  if (!options || !("onlyIfMatches" in options)) return true;
+  const expected = options.onlyIfMatches;
+  if (expected === undefined) return false;
+  if (typeof expected === "string") return currentValue === expected;
+  return currentValue !== undefined && expected.includes(currentValue);
+}
+
 export interface BotInspectorPanelsProps {
   activeTab: BotInspectorTab;
   theme: PluginTheme;
@@ -87,8 +103,13 @@ export interface BotInspectorPanelsProps {
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
   onActiveTaskCountChange?: (count: number) => void;
+  botDraftKey?: string;
   botDrafts?: BotBrainDrafts;
-  onChangeBotDraft?: (field: keyof BotBrainDrafts, value: string | undefined) => void;
+  onChangeBotDraft?: (
+    field: keyof BotBrainDrafts,
+    value: string | undefined,
+    options?: BotDraftChangeOptions,
+  ) => void;
 }
 
 export function BotInspectorPanels({
@@ -129,6 +150,7 @@ export function BotInspectorPanels({
   onSwitchToThread,
   onTasksChanged,
   onActiveTaskCountChange,
+  botDraftKey,
   botDrafts,
   onChangeBotDraft,
 }: BotInspectorPanelsProps) {
@@ -138,7 +160,17 @@ export function BotInspectorPanels({
   const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "tasks";
 
   const [setupSubTab, setSetupSubTab] = useState<"soul" | "agents" | "profile">("soul");
-  const draftBotKey = `${hostEntry.hostId}:${bot.id}`;
+  const draftBotKey = botDraftKey ?? `${hostEntry.hostId}:${bot.id}`;
+  const currentBotKeyRef = useRef(draftBotKey);
+  currentBotKeyRef.current = draftBotKey;
+  const mountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [localDraftsByBot, setLocalDraftsByBot] = useState<Record<string, BotBrainDrafts>>({});
   const activeDrafts = botDrafts ?? localDraftsByBot[draftBotKey] ?? {};
   const soulDraft = activeDrafts.soul ?? soulMarkdown;
@@ -147,38 +179,51 @@ export function BotInspectorPanels({
   const sharedProfileDraft = activeDrafts.sharedProfile ?? inheritedProfileMarkdown;
   const coreDraft = activeDrafts.core ?? coreMemoryMarkdown;
 
-  const setDraftValue = (field: keyof BotBrainDrafts, nextValue: string | undefined) => {
+  const setDraftValue = (
+    field: keyof BotBrainDrafts,
+    nextValue: string | undefined,
+    options?: BotDraftChangeOptions,
+  ) => {
+    const targetKey = options?.targetBotKey ?? draftBotKey;
     if (onChangeBotDraft) {
-      onChangeBotDraft(field, nextValue);
+      onChangeBotDraft(field, nextValue, { ...options, targetBotKey: targetKey });
       return;
     }
+    if (!mountedRef.current) return;
     setLocalDraftsByBot((prev) => {
-      const current = prev[draftBotKey] ?? {};
+      const current = prev[targetKey] ?? {};
       if (nextValue === undefined) {
         if (!(field in current)) return prev;
+        if (!shouldClearBotDraftValue(current[field], options)) return prev;
         const nextBot = { ...current };
         delete nextBot[field];
         if (Object.keys(nextBot).length === 0) {
           const nextAll = { ...prev };
-          delete nextAll[draftBotKey];
+          delete nextAll[targetKey];
           return nextAll;
         }
-        return { ...prev, [draftBotKey]: nextBot };
+        return { ...prev, [targetKey]: nextBot };
       }
       if (current[field] === nextValue) return prev;
-      return { ...prev, [draftBotKey]: { ...current, [field]: nextValue } };
+      return { ...prev, [targetKey]: { ...current, [field]: nextValue } };
     });
   };
   const setSoulDraft = (val: string) =>
-    setDraftValue("soul", val === soulMarkdown ? undefined : val);
+    setDraftValue("soul", val === soulMarkdown ? undefined : val, { targetBotKey: draftBotKey });
   const setAgentsDraft = (val: string) =>
-    setDraftValue("agents", val === agentsMarkdown ? undefined : val);
+    setDraftValue("agents", val === agentsMarkdown ? undefined : val, {
+      targetBotKey: draftBotKey,
+    });
   const setUserDraft = (val: string) =>
-    setDraftValue("user", val === userMarkdown ? undefined : val);
+    setDraftValue("user", val === userMarkdown ? undefined : val, { targetBotKey: draftBotKey });
   const setSharedProfileDraft = (val: string) =>
-    setDraftValue("sharedProfile", val === inheritedProfileMarkdown ? undefined : val);
+    setDraftValue("sharedProfile", val === inheritedProfileMarkdown ? undefined : val, {
+      targetBotKey: draftBotKey,
+    });
   const setCoreDraft = (val: string) =>
-    setDraftValue("core", val === coreMemoryMarkdown ? undefined : val);
+    setDraftValue("core", val === coreMemoryMarkdown ? undefined : val, {
+      targetBotKey: draftBotKey,
+    });
 
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>(bot.memoryPolicy.mode);
   const [autoExtract, setAutoExtract] = useState<boolean>(bot.memoryPolicy.autoExtractMemory);
@@ -197,10 +242,34 @@ export function BotInspectorPanels({
   }> | null>(null);
   const [noteFileName, setNoteFileName] = useState("");
   const [noteContent, setNoteContent] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [savingCountByBot, setSavingCountByBot] = useState<Record<string, number>>({});
+  const saving = (savingCountByBot[draftBotKey] ?? 0) > 0;
+  const beginSaving = (targetKey: string) => {
+    if (!mountedRef.current) return;
+    setSavingCountByBot((prev) => ({ ...prev, [targetKey]: (prev[targetKey] ?? 0) + 1 }));
+  };
+  const endSaving = (targetKey: string) => {
+    if (!mountedRef.current) return;
+    setSavingCountByBot((prev) => {
+      const current = prev[targetKey] ?? 0;
+      if (current <= 1) {
+        if (!(targetKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetKey];
+        return next;
+      }
+      return { ...prev, [targetKey]: current - 1 };
+    });
+  };
+  const refreshIfStillRelevant = async (capturedBotKey: string) => {
+    if (mountedRef.current && currentBotKeyRef.current !== capturedBotKey) {
+      return;
+    }
+    await onRefreshBrain();
+  };
   const [brainSaveNonce, setBrainSaveNonce] = useState(0);
   const [noteSaveNonce, setNoteSaveNonce] = useState(0);
-  const prevBotIdRef = useRef(bot.id);
+  const prevBotKeyRef = useRef(draftBotKey);
 
   const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
   const [bindNewMcpToBot, setBindNewMcpToBot] = useState(true);
@@ -222,20 +291,22 @@ export function BotInspectorPanels({
   >({});
 
   useEffect(() => {
-    const botChanged = prevBotIdRef.current !== bot.id;
+    const botChanged = prevBotKeyRef.current !== draftBotKey;
     if (botChanged) {
       setMcpRestartHint(false);
       mcpTestSeqRef.current += 1;
+      searchSeqRef.current += 1;
+      setSearchHits(null);
       setTestingMcpId(null);
       setMcpTestResults({});
     }
-    prevBotIdRef.current = bot.id;
+    prevBotKeyRef.current = draftBotKey;
     setMemoryMode(bot.memoryPolicy.mode);
     setAutoExtract(bot.memoryPolicy.autoExtractMemory);
     setDailyAutoFold(bot.memoryPolicy.dailyAutoFold ?? false);
     setRecentDailyDays(bot.memoryPolicy.recentDailyDays ?? 1);
   }, [
-    bot.id,
+    draftBotKey,
     bot.memoryPolicy.mode,
     bot.memoryPolicy.autoExtractMemory,
     bot.memoryPolicy.dailyAutoFold,
@@ -265,12 +336,13 @@ export function BotInspectorPanels({
       archiveRelPath?: string;
       archiveContent?: string;
     },
-    afterCommit?: () => void,
+    afterCommit?: (capturedBotKey: string) => void,
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.saveBotBrain) {
       return;
     }
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       await hostEntry.saveBotBrain({
         botId: bot.id,
@@ -279,26 +351,33 @@ export function BotInspectorPanels({
       });
       toast.show(t("bots.toastBrainSaved"), { variant: "success" });
       try {
-        await onRefreshBrain();
+        await refreshIfStillRelevant(capturedBotKey);
       } finally {
-        afterCommit?.();
+        afterCommit?.(capturedBotKey);
       }
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleSaveBrain = async (opts?: { includeNote?: boolean }) => {
+    const capturedTab = resolvedTab;
+    const capturedSubTab = setupSubTab;
+    const capturedSoulDraft = activeDrafts.soul;
+    const capturedAgentsDraft = activeDrafts.agents;
+    const capturedUserDraft = activeDrafts.user;
+    const capturedCoreDraft = activeDrafts.core;
+    const includeNote = Boolean(opts?.includeNote);
     try {
       let setupPatch: {
         soulMarkdown?: string;
         agentsMarkdown?: string;
         userMarkdown?: string;
       } = {};
-      if (resolvedTab === "setup") {
-        if (setupSubTab === "soul") {
+      if (capturedTab === "setup") {
+        if (capturedSubTab === "soul") {
           setupPatch = { soulMarkdown: soulDraft };
-        } else if (setupSubTab === "agents") {
+        } else if (capturedSubTab === "agents") {
           setupPatch = { agentsMarkdown: agentsDraft };
         } else {
           setupPatch = { userMarkdown: userDraft };
@@ -307,7 +386,7 @@ export function BotInspectorPanels({
       await persistBrainPatch(
         {
           ...setupPatch,
-          ...(resolvedTab === "memory"
+          ...(capturedTab === "memory"
             ? {
                 coreMemoryMarkdown: coreDraft,
                 memoryPolicy: {
@@ -319,31 +398,49 @@ export function BotInspectorPanels({
                 },
               }
             : {}),
-          ...(opts?.includeNote && noteFileName.trim() && noteContent.trim()
+          ...(includeNote && noteFileName.trim() && noteContent.trim()
             ? {
                 archiveRelPath: noteFileName.trim(),
                 archiveContent: noteContent,
               }
             : {}),
         },
-        () => {
-          if (opts?.includeNote) {
-            setNoteFileName("");
-            setNoteContent("");
-            setNoteSaveNonce((n) => n + 1);
-          } else {
-            if (resolvedTab === "setup") {
-              if (setupSubTab === "soul") {
-                setDraftValue("soul", undefined);
-              } else if (setupSubTab === "agents") {
-                setDraftValue("agents", undefined);
-              } else {
-                setDraftValue("user", undefined);
-              }
-            } else if (resolvedTab === "memory") {
-              setDraftValue("core", undefined);
+        (committedBotKey) => {
+          const isSameActiveBot =
+            mountedRef.current && currentBotKeyRef.current === committedBotKey;
+          if (includeNote) {
+            if (isSameActiveBot) {
+              setNoteFileName("");
+              setNoteContent("");
+              setNoteSaveNonce((n) => n + 1);
             }
-            setBrainSaveNonce((n) => n + 1);
+          } else {
+            if (capturedTab === "setup") {
+              if (capturedSubTab === "soul") {
+                setDraftValue("soul", undefined, {
+                  targetBotKey: committedBotKey,
+                  onlyIfMatches: capturedSoulDraft,
+                });
+              } else if (capturedSubTab === "agents") {
+                setDraftValue("agents", undefined, {
+                  targetBotKey: committedBotKey,
+                  onlyIfMatches: capturedAgentsDraft,
+                });
+              } else {
+                setDraftValue("user", undefined, {
+                  targetBotKey: committedBotKey,
+                  onlyIfMatches: capturedUserDraft,
+                });
+              }
+            } else if (capturedTab === "memory") {
+              setDraftValue("core", undefined, {
+                targetBotKey: committedBotKey,
+                onlyIfMatches: capturedCoreDraft,
+              });
+            }
+            if (isSameActiveBot) {
+              setBrainSaveNonce((n) => n + 1);
+            }
           }
         },
       );
@@ -356,12 +453,14 @@ export function BotInspectorPanels({
 
   const handleSaveSharedProfile = async () => {
     if (!canEdit || !actorMemberId || !hostEntry.saveBotProfile) return;
+    const capturedBotKey = draftBotKey;
+    const capturedSharedDraft = activeDrafts.sharedProfile;
     const targetScope: BotProfileScope =
       inheritedProfileScope ?? (bot.scope === "personal" ? "member" : "team");
     const targetId =
       inheritedProfileId ??
       (bot.scope === "personal" ? bot.ownerMemberId : (bot.teamSlug ?? "default"));
-    setSaving(true);
+    beginSaving(capturedBotKey);
     try {
       await hostEntry.saveBotProfile({
         scope: targetScope,
@@ -369,25 +468,32 @@ export function BotInspectorPanels({
         actorMemberId,
         markdown: sharedProfileDraft,
       });
-      setBrainSaveNonce((n) => n + 1);
+      if (mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
+        setBrainSaveNonce((n) => n + 1);
+      }
       toast.show(t("bots.toastProfileSaved"), { variant: "success" });
       try {
-        await onRefreshBrain();
+        await refreshIfStillRelevant(capturedBotKey);
       } finally {
-        setDraftValue("sharedProfile", undefined);
+        setDraftValue("sharedProfile", undefined, {
+          targetBotKey: capturedBotKey,
+          onlyIfMatches: capturedSharedDraft,
+        });
       }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleFoldDailyMemories = async () => {
     if (!canEdit || !actorMemberId || !hostEntry.foldBotMemory) return;
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    const capturedCoreDraft = activeDrafts.core;
+    beginSaving(capturedBotKey);
     try {
       const res = await hostEntry.foldBotMemory({
         botId: bot.id,
@@ -403,22 +509,27 @@ export function BotInspectorPanels({
         { variant: "success" },
       );
       try {
-        await onRefreshBrain();
+        await refreshIfStillRelevant(capturedBotKey);
       } finally {
-        setDraftValue("core", undefined);
+        setDraftValue("core", undefined, {
+          targetBotKey: capturedBotKey,
+          onlyIfMatches: capturedCoreDraft,
+        });
       }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleSearchMemory = async (queryText: string) => {
     setSearchQuery(queryText);
     if (!hostEntry.searchBotMemory) return;
+    const capturedBotKey = draftBotKey;
+    const seq = ++searchSeqRef.current;
     if (!queryText.trim()) {
       setSearchHits(null);
       return;
@@ -430,21 +541,34 @@ export function BotInspectorPanels({
         query: queryText,
         limit: 20,
       });
-      setSearchHits(res.hits);
+      if (
+        mountedRef.current &&
+        seq === searchSeqRef.current &&
+        currentBotKeyRef.current === capturedBotKey
+      ) {
+        setSearchHits(res.hits);
+      }
     } catch {
-      setSearchHits([]);
+      if (
+        mountedRef.current &&
+        seq === searchSeqRef.current &&
+        currentBotKeyRef.current === capturedBotKey
+      ) {
+        setSearchHits([]);
+      }
     }
   };
 
   const handleDeleteMemoryDoc = async (relPath: string) => {
     if (!canEdit || !actorMemberId || !hostEntry.deleteBotMemory) return;
+    const capturedBotKey = draftBotKey;
     try {
       await hostEntry.deleteBotMemory({
         botId: bot.id,
         actorMemberId,
         relPath,
       });
-      await onRefreshBrain();
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
@@ -473,7 +597,8 @@ export function BotInspectorPanels({
       .map((entry) => entry.id);
     const currentKnowledgePolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
 
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       await hostEntry.updateBot({
         botId: bot.id,
@@ -488,14 +613,16 @@ export function BotInspectorPanels({
           externalMcpIds: nextExternalKnowledgeIds,
         },
       });
-      setMcpRestartHint(true);
-      await onRefreshBrain();
+      if (mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
+        setMcpRestartHint(true);
+      }
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
@@ -624,7 +751,8 @@ export function BotInspectorPanels({
       enabled: existingTpl ? existingTpl.enabled : true,
     };
 
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     let savedTemplate = false;
     try {
       await hostEntry.upsertMcpTemplate({
@@ -697,58 +825,65 @@ export function BotInspectorPanels({
       }
 
       if (didBind) {
-        setMcpRestartHint(true);
+        if (mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
+          setMcpRestartHint(true);
+        }
         toast.show(t("bots.toastMcpSavedAndBound"), { variant: "success" });
       } else if (editingMcpId) {
-        if (isAlreadyBound) {
+        if (isAlreadyBound && mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
           setMcpRestartHint(true);
         }
         toast.show(t("bots.toastMcpUpdated"), { variant: "success" });
       } else {
         toast.show(t("bots.toastMcpSaved"), { variant: "success" });
       }
-      resetMcpForm();
-      mcpTestSeqRef.current += 1;
-      setTestingMcpId(null);
-      setMcpTestResults((prev) => {
-        if (!(targetId in prev)) return prev;
-        const next = { ...prev };
-        delete next[targetId];
-        return next;
-      });
-      await onRefreshBrain();
+      if (mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
+        resetMcpForm();
+        mcpTestSeqRef.current += 1;
+        setTestingMcpId(null);
+        setMcpTestResults((prev) => {
+          if (!(targetId in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetId];
+          return next;
+        });
+      }
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       if (savedTemplate) {
-        await onRefreshBrain().catch(() => {});
+        await refreshIfStillRelevant(capturedBotKey).catch(() => {});
       }
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleRemoveMcpTemplate = async (templateId: string) => {
     if (!hostEntry.removeMcpTemplate) return;
+    const capturedBotKey = draftBotKey;
     const wasBound = bot.mcpBindings.some((b) => b.templateId === templateId && b.enabled);
     try {
       await hostEntry.removeMcpTemplate({ templateId });
-      if (editingMcpId === templateId) {
-        resetMcpForm();
+      if (mountedRef.current && currentBotKeyRef.current === capturedBotKey) {
+        if (editingMcpId === templateId) {
+          resetMcpForm();
+        }
+        if (wasBound) {
+          setMcpRestartHint(true);
+        }
+        mcpTestSeqRef.current += 1;
+        setTestingMcpId(null);
+        setMcpTestResults((prev) => {
+          if (!(templateId in prev)) return prev;
+          const next = { ...prev };
+          delete next[templateId];
+          return next;
+        });
       }
-      if (wasBound) {
-        setMcpRestartHint(true);
-      }
-      mcpTestSeqRef.current += 1;
-      setTestingMcpId(null);
-      setMcpTestResults((prev) => {
-        if (!(templateId in prev)) return prev;
-        const next = { ...prev };
-        delete next[templateId];
-        return next;
-      });
-      await onRefreshBrain();
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
@@ -758,12 +893,16 @@ export function BotInspectorPanels({
 
   const handleTestMcpTemplate = async (tpl: BotMcpServerEntry) => {
     if (!canEdit || !hostEntry.testMcpTemplate || testingMcpId) return;
-    const botIdAtStart = bot.id;
+    const capturedBotKey = draftBotKey;
     const seq = ++mcpTestSeqRef.current;
     setTestingMcpId(tpl.id);
     try {
       const res = await hostEntry.testMcpTemplate({ templateId: tpl.id });
-      if (seq !== mcpTestSeqRef.current || prevBotIdRef.current !== botIdAtStart) {
+      if (
+        !mountedRef.current ||
+        seq !== mcpTestSeqRef.current ||
+        currentBotKeyRef.current !== capturedBotKey
+      ) {
         return;
       }
       setMcpTestResults((prev) => ({ ...prev, [tpl.id]: res }));
@@ -780,7 +919,11 @@ export function BotInspectorPanels({
         toast.error(res.error ?? t("bots.mcpTestFailed"));
       }
     } catch (error) {
-      if (seq !== mcpTestSeqRef.current || prevBotIdRef.current !== botIdAtStart) {
+      if (
+        !mountedRef.current ||
+        seq !== mcpTestSeqRef.current ||
+        currentBotKeyRef.current !== capturedBotKey
+      ) {
         return;
       }
       const msg = error instanceof Error ? error.message : String(error);
@@ -800,7 +943,11 @@ export function BotInspectorPanels({
       }));
       toast.error(t("bots.toastError", { error: msg }));
     } finally {
-      if (seq === mcpTestSeqRef.current && prevBotIdRef.current === botIdAtStart) {
+      if (
+        mountedRef.current &&
+        seq === mcpTestSeqRef.current &&
+        currentBotKeyRef.current === capturedBotKey
+      ) {
         setTestingMcpId(null);
       }
     }
@@ -811,7 +958,8 @@ export function BotInspectorPanels({
     decision: "accept" | "reject",
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.resolveBotEvolution) return;
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       await hostEntry.resolveBotEvolution({
         botId: bot.id,
@@ -825,36 +973,69 @@ export function BotInspectorPanels({
           : t("bots.toastEvolutionRejected"),
         { variant: "success" },
       );
-      await onRefreshBrain();
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const learningSchedule =
     bot.schedules.find((s) => s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID) ?? null;
 
-  const handleApplyAndSaveSoul = (nextText: string) =>
-    persistBrainPatch({ soulMarkdown: nextText }, () => {
-      setDraftValue("soul", undefined);
+  const handleApplyAndSaveSoul = (nextText: string) => {
+    const capturedPrevDraft = activeDrafts.soul;
+    const onlyIfMatches =
+      capturedPrevDraft !== undefined ? [capturedPrevDraft, nextText] : nextText;
+    return persistBrainPatch({ soulMarkdown: nextText }, (committedBotKey) => {
+      setDraftValue("soul", undefined, {
+        targetBotKey: committedBotKey,
+        onlyIfMatches,
+      });
+      if (mountedRef.current && currentBotKeyRef.current === committedBotKey) {
+        setBrainSaveNonce((n) => n + 1);
+      }
     });
+  };
 
-  const handleApplyAndSaveAgents = (nextText: string) =>
-    persistBrainPatch({ agentsMarkdown: nextText }, () => {
-      setDraftValue("agents", undefined);
+  const handleApplyAndSaveAgents = (nextText: string) => {
+    const capturedPrevDraft = activeDrafts.agents;
+    const onlyIfMatches =
+      capturedPrevDraft !== undefined ? [capturedPrevDraft, nextText] : nextText;
+    return persistBrainPatch({ agentsMarkdown: nextText }, (committedBotKey) => {
+      setDraftValue("agents", undefined, {
+        targetBotKey: committedBotKey,
+        onlyIfMatches,
+      });
+      if (mountedRef.current && currentBotKeyRef.current === committedBotKey) {
+        setBrainSaveNonce((n) => n + 1);
+      }
     });
+  };
 
-  const handleApplyAndSaveUserOverride = (nextText: string) =>
-    persistBrainPatch({ userMarkdown: nextText }, () => {
-      setDraftValue("user", undefined);
+  const handleApplyAndSaveUserOverride = (nextText: string) => {
+    const capturedPrevDraft = activeDrafts.user;
+    const onlyIfMatches =
+      capturedPrevDraft !== undefined ? [capturedPrevDraft, nextText] : nextText;
+    return persistBrainPatch({ userMarkdown: nextText }, (committedBotKey) => {
+      setDraftValue("user", undefined, {
+        targetBotKey: committedBotKey,
+        onlyIfMatches,
+      });
+      if (mountedRef.current && currentBotKeyRef.current === committedBotKey) {
+        setBrainSaveNonce((n) => n + 1);
+      }
     });
+  };
 
-  const handleApplyAndSaveCore = (nextText: string) =>
-    persistBrainPatch(
+  const handleApplyAndSaveCore = (nextText: string) => {
+    const capturedPrevDraft = activeDrafts.core;
+    const onlyIfMatches =
+      capturedPrevDraft !== undefined ? [capturedPrevDraft, nextText] : nextText;
+    return persistBrainPatch(
       {
         coreMemoryMarkdown: nextText,
         memoryPolicy: {
@@ -865,14 +1046,22 @@ export function BotInspectorPanels({
           recentDailyDays,
         },
       },
-      () => {
-        setDraftValue("core", undefined);
+      (committedBotKey) => {
+        setDraftValue("core", undefined, {
+          targetBotKey: committedBotKey,
+          onlyIfMatches,
+        });
+        if (mountedRef.current && currentBotKeyRef.current === committedBotKey) {
+          setBrainSaveNonce((n) => n + 1);
+        }
       },
     );
+  };
 
   const handleEnablePeriodicLearning = async () => {
     if (!canEdit || !actorMemberId) return;
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       const updated = await enableBotPeriodicLearning({
         bot,
@@ -887,20 +1076,21 @@ export function BotInspectorPanels({
             : t("bots.toastLearningEnabledWithExtract"),
           { variant: "success" },
         );
-        await onRefreshBrain();
+        await refreshIfStillRelevant(capturedBotKey);
       }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleRunPeriodicLearningNow = async () => {
     if (!canEdit || !actorMemberId || !hostEntry.triggerBotRun) return;
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       const defaultLearning = learningSchedule ? null : buildDefaultLearningSchedule(bot, locale);
       const res = await hostEntry.triggerBotRun({
@@ -920,19 +1110,20 @@ export function BotInspectorPanels({
       } else {
         toast.error(res.run.summary);
       }
-      await onRefreshBrain();
+      await refreshIfStillRelevant(capturedBotKey);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
   const handleRefreshPeriodicLearningPrompt = async () => {
     if (!canEdit || !actorMemberId) return;
-    setSaving(true);
+    const capturedBotKey = draftBotKey;
+    beginSaving(capturedBotKey);
     try {
       const updated = await refreshBotPeriodicLearningPrompt({
         bot,
@@ -942,14 +1133,14 @@ export function BotInspectorPanels({
       });
       if (updated) {
         toast.show(t("bots.toastLearningRefreshed"), { variant: "success" });
-        await onRefreshBrain();
+        await refreshIfStillRelevant(capturedBotKey);
       }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setSaving(false);
+      endSaving(capturedBotKey);
     }
   };
 
