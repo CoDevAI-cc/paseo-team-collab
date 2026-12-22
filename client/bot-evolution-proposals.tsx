@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -14,7 +14,7 @@ import {
   type BotEvolutionRiskTier,
   type BotSchedule,
 } from "../shared/contracts.js";
-import { pickReadableForeground } from "./appearance.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -69,12 +69,23 @@ export function isEvolutionProposalPromotableToHub(
   return false;
 }
 
+export function formatProposalDiffLineText(line: {
+  kind: "add" | "remove" | "context";
+  text: string;
+}): string {
+  if (line.kind === "add" || line.kind === "remove") {
+    return line.text.replace(/^(\s*)(?:[+-]\s+)+/, "$1");
+  }
+  return line.text;
+}
+
 export interface EvolutionProposalItemProps {
   theme: PluginTheme;
   proposal: EvolutionProposalItemModel;
   currentMarkdown?: string;
   canEdit: boolean;
   busy: boolean;
+  compactLayout?: boolean;
   showRiskBadge?: boolean;
   requireDiffBeforeAccept?: boolean;
   expandLabelKey?: "bots.evolutionExpandAction" | "bots.evolutionExpandDiffAction";
@@ -88,6 +99,7 @@ export function EvolutionProposalItem({
   currentMarkdown,
   canEdit,
   busy,
+  compactLayout = false,
   showRiskBadge = false,
   requireDiffBeforeAccept = false,
   expandLabelKey = "bots.evolutionExpandAction",
@@ -98,6 +110,13 @@ export function EvolutionProposalItem({
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const [expanded, setExpanded] = useState(false);
   const [hasExpandedDiff, setHasExpandedDiff] = useState(false);
+  const [cardWidth, setCardWidth] = useState<number | null>(null);
+  const isNarrowCard = Boolean(compactLayout) || (cardWidth !== null && cardWidth < 460);
+  const monoFont = Platform.select({
+    ios: "Menlo",
+    android: "monospace",
+    default: "ui-monospace, SFMono-Regular, Menlo, monospace",
+  });
 
   useEffect(() => {
     setExpanded(false);
@@ -168,7 +187,8 @@ export function EvolutionProposalItem({
       skillId: proposal.skillId,
       targetPath: proposal.targetPath,
     });
-  const acceptDisabled = busy || (requireDiffBeforeAccept && !hasExpandedDiff);
+  const isDiffGateLocked = requireDiffBeforeAccept && !hasExpandedDiff;
+  const acceptDisabled = busy || isDiffGateLocked;
 
   const handleToggleExpand = () => {
     setExpanded((prev) => {
@@ -178,6 +198,13 @@ export function EvolutionProposalItem({
       }
       return next;
     });
+  };
+
+  const handleCardLayout = (ev: LayoutChangeEvent) => {
+    const nextWidth = ev.nativeEvent.layout.width;
+    if (Number.isFinite(nextWidth) && nextWidth > 0) {
+      setCardWidth(nextWidth);
+    }
   };
 
   let bodyContent: React.ReactNode;
@@ -211,25 +238,40 @@ export function EvolutionProposalItem({
               );
             }
             let prefix = " ";
-            let color = theme.colors.foregroundMuted;
+            let gutterColor = theme.colors.foregroundMuted;
+            let contentColor = theme.colors.foregroundMuted;
             let bg: string | undefined;
             if (line.kind === "add") {
               prefix = "+";
-              color = theme.colors.accent;
-              bg = theme.colors.surface2;
+              gutterColor = theme.colors.statusSuccess;
+              contentColor = theme.colors.foreground;
+              bg = withColorAlpha(theme.colors.statusSuccess, 0.08);
             } else if (line.kind === "remove") {
               prefix = "-";
-              color = theme.colors.statusDanger;
-              bg = theme.colors.surface2;
+              gutterColor = theme.colors.statusDanger;
+              contentColor = theme.colors.foreground;
+              bg = withColorAlpha(theme.colors.statusDanger, 0.08);
             }
             return (
-              <Text
+              <View
                 key={`${line.kind}-${idx}`}
-                selectable
-                style={[styles.diffLine, { color, ...(bg ? { backgroundColor: bg } : {}) }]}
+                testID={`evolution-diff-line-${proposal.proposalId}-${idx}`}
+                style={[styles.diffLineRow, bg ? { backgroundColor: bg } : null]}
               >
-                {`${prefix} ${line.text}`}
-              </Text>
+                <Text
+                  testID={`evolution-diff-gutter-${proposal.proposalId}-${idx}`}
+                  style={[styles.diffGutter, { color: gutterColor, fontFamily: monoFont }]}
+                >
+                  {prefix}
+                </Text>
+                <Text
+                  selectable
+                  testID={`evolution-diff-text-${proposal.proposalId}-${idx}`}
+                  style={[styles.diffContent, { color: contentColor, fontFamily: monoFont }]}
+                >
+                  {formatProposalDiffLineText(line)}
+                </Text>
+              </View>
             );
           })}
         </View>
@@ -261,27 +303,42 @@ export function EvolutionProposalItem({
     );
   }
 
+  const acceptButtonBg = isDiffGateLocked ? theme.colors.surface2 : theme.colors.accent;
+  const acceptButtonBorder = isDiffGateLocked ? theme.colors.border : theme.colors.accent;
+  const acceptButtonTextColor = isDiffGateLocked ? theme.colors.foregroundMuted : accentFg;
+  let acceptButtonOpacity = 1;
+  if (busy) {
+    acceptButtonOpacity = isDiffGateLocked ? 0.5 : 0.45;
+  }
+
   return (
     <View
       testID={`evolution-item-${proposal.proposalId}`}
+      onLayout={handleCardLayout}
       style={[
         styles.itemCard,
         { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
       ]}
     >
-      <View style={styles.headerRow}>
+      <View
+        testID={`evolution-header-${proposal.proposalId}`}
+        style={isNarrowCard ? styles.headerStacked : styles.headerRow}
+      >
         <Text
-          numberOfLines={1}
-          style={{
-            color: theme.colors.foreground,
-            fontSize: 12,
-            fontWeight: "600",
-            flex: 1,
-          }}
+          testID={`evolution-title-${proposal.proposalId}`}
+          numberOfLines={2}
+          style={[
+            styles.proposalTitle,
+            { color: theme.colors.foreground },
+            isNarrowCard ? styles.proposalTitleStacked : styles.proposalTitleWide,
+          ]}
         >
           {proposal.title}
         </Text>
-        <View style={styles.badgesRow}>
+        <View
+          testID={`evolution-meta-row-${proposal.proposalId}`}
+          style={isNarrowCard ? styles.badgesRowWrap : styles.badgesRow}
+        >
           {showRiskBadge ? (
             <View
               testID={`evolution-risk-${proposal.proposalId}`}
@@ -290,7 +347,10 @@ export function EvolutionProposalItem({
               <Text style={{ color: riskColor, fontSize: 10, fontWeight: "600" }}>{riskLabel}</Text>
             </View>
           ) : null}
-          <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600", flexShrink: 1 }}
+          >
             {targetLabel}
           </Text>
         </View>
@@ -309,6 +369,11 @@ export function EvolutionProposalItem({
           onPress={handleToggleExpand}
           style={styles.expandBtn}
         >
+          <Icon
+            name={expanded ? "ChevronUp" : "ChevronDown"}
+            size={12}
+            color={theme.colors.accent}
+          />
           <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
             {expanded ? t("bots.evolutionCollapseAction") : t(expandLabelKey)}
           </Text>
@@ -346,13 +411,13 @@ export function EvolutionProposalItem({
                   style={[
                     styles.acceptBtn,
                     {
-                      backgroundColor: theme.colors.accent,
-                      borderColor: theme.colors.accent,
-                      opacity: acceptDisabled ? 0.45 : 1,
+                      backgroundColor: acceptButtonBg,
+                      borderColor: acceptButtonBorder,
+                      opacity: acceptButtonOpacity,
                     },
                   ]}
                 >
-                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: acceptButtonTextColor, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.evolutionAcceptAction")}
                   </Text>
                 </Pressable>
@@ -521,11 +586,33 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
+  headerStacked: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 4,
+  },
+  proposalTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  proposalTitleWide: {
+    flex: 1,
+    minWidth: 0,
+  },
+  proposalTitleStacked: {
+    width: "100%",
+  },
   badgesRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
+  },
+  badgesRowWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
   },
   riskBadge: {
     borderWidth: 1,
@@ -548,11 +635,24 @@ const styles = StyleSheet.create({
     fontSize: 10,
     paddingVertical: 2,
   },
-  diffLine: {
-    fontSize: 11,
+  diffLineRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 4,
     paddingHorizontal: 4,
     paddingVertical: 1,
-    borderRadius: 2,
+    borderRadius: 3,
+  },
+  diffGutter: {
+    width: 14,
+    flexShrink: 0,
+    fontSize: 11,
+    fontWeight: "600",
+    textAlign: "center",
+  },
+  diffContent: {
+    flex: 1,
+    fontSize: 11,
   },
   actionsWrap: {
     gap: 4,
@@ -563,6 +663,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   expandBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
     alignSelf: "flex-start",
     paddingVertical: 4,
     paddingHorizontal: 4,

@@ -51,7 +51,7 @@ interface BotLearningGroup {
   totalCount: number;
 }
 
-export function BotLearningTab({ theme, params }: PluginScreenProps) {
+export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
@@ -522,6 +522,7 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
                       currentMarkdown={item.currentMarkdown}
                       canEdit={Boolean(effectiveActorMemberId) && item.canEdit}
                       busy={busyKey !== null}
+                      compactLayout={layout.compact}
                       showRiskBadge
                       requireDiffBeforeAccept={false}
                       expandLabelKey="bots.evolutionExpandDiffAction"
@@ -543,6 +544,7 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
                       currentMarkdown={item.currentMarkdown}
                       canEdit={Boolean(effectiveActorMemberId) && item.canEdit}
                       busy={busyKey !== null}
+                      compactLayout={layout.compact}
                       showRiskBadge
                       requireDiffBeforeAccept
                       expandLabelKey="bots.evolutionExpandDiffAction"
