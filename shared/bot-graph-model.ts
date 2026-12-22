@@ -1760,11 +1760,11 @@ export function computeTaskFlowCanvasLayout(
   options: { mode: BotGraphTaskFlowLayoutMode },
 ): TaskFlowCanvasLayout {
   const mode = options.mode;
-  const cardW = 248;
-  const cardH = 140;
-  const colGap = 64;
-  const rowGap = 20;
-  const lanePadY = 16;
+  const cardW = 272;
+  const cardH = 188;
+  const colGap = 56;
+  const rowGap = 14;
+  const lanePadY = 10;
   const topPad = 18;
   const laneHeaderWidth = mode === "swimlane" ? 168 : 20;
   const startX = laneHeaderWidth + 24;
@@ -1840,7 +1840,7 @@ export function computeTaskFlowCanvasLayout(
         }
         const laneHeight = lanePadY * 2 + maxSlotsInLane * cardH + (maxSlotsInLane - 1) * rowGap;
         swimlanes.push({ lane, y: curY, height: laneHeight });
-        curY += laneHeight + 14;
+        curY += laneHeight + 10;
       }
     } else {
       const ordered = [...group.tasks].sort((a, b) => a.treeRowIndex - b.treeRowIndex);

@@ -446,7 +446,13 @@ export function BotTaskFlowView({
 
           <Text
             numberOfLines={isWideCanvas ? 1 : 2}
-            style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+            style={{
+              fontSize: 12,
+              lineHeight: 17,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+              flexShrink: 0,
+            }}
           >
             {task.title}
           </Text>
@@ -1324,6 +1330,7 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     padding: 8,
     justifyContent: "space-between",
+    overflow: "hidden",
   },
   cardBodyPressable: {
     flex: 1,
