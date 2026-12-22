@@ -14,7 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { Pressable, StyleSheet } from "react-native";
+import { Platform, Pressable, StyleSheet } from "react-native";
 
 const hostsOverrideBox = vi.hoisted(() => ({
   current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
@@ -36,7 +36,10 @@ import { AgentTextAssist } from "../client/agent-text-assist.js";
 import { enableBotPeriodicLearning } from "../client/bot-evolution-proposals.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
-import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
+import {
+  BotWorkbenchScreen,
+  DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH,
+} from "../client/bot-workbench-screen.js";
 import {
   notifyBotTasksChanged,
   notifyTeamBotsChanged,
@@ -1845,7 +1848,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         memoryTab!.props.onPress();
       });
-      // D: trigger split layout width < 1100
+      // D: trigger split layout width persistence
       const splitContainer = renderer.root.findAll(
         (n) => typeof n.props?.onLayout === "function",
       )[0];
@@ -3846,8 +3849,12 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(JSON.stringify(wbRenderer.toJSON())).not.toContain("Stale Linked Task");
 
       // Clicking missing thread fails cleanly and clears pendingSwitchThreadIdRef so later refresh does NOT hijack selection
+      expect(
+        wbRenderer.root.findAll((n) => n.props?.testID === "bot-task-linked-thread-tsk_m3_jump"),
+      ).toHaveLength(0);
       const openMissingBtn = wbRenderer.root.findAll(
-        (n) => n.type === Pressable && n.props?.testID === "bot-task-linked-thread-tsk_m3_jump",
+        (n) =>
+          n.type === Pressable && n.props?.testID === "bot-tasks-thread-group-open-thr_m3_missing",
       )[0]!;
       await act(async () => {
         openMissingBtn.props.onPress();
@@ -4147,6 +4154,177 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner"),
       ).toHaveLength(0);
     } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("syncs unified activeTaskCount across inspector toggle and tabs, enforces 820px split threshold, and keeps outlineStyle web-only", async () => {
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join("");
+
+    const botA = { ...SAMPLE_BOT_SUMMARY.bot, id: "sync-bot-a", name: "Sync A" };
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "sync-bot-b", name: "Sync B" };
+    const makeSummary = (bot: typeof botA, activeTaskCount: number) => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot,
+      activeTaskCount,
+      threads: [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          botId: bot.id,
+          threadId: `thr_${bot.id}`,
+        },
+      ],
+    });
+    const makeBrain = (bot: typeof botA) => ({
+      bot,
+      hostId: "m4",
+      canEdit: true,
+      soulMarkdown: "# Soul",
+      coreMemoryMarkdown: "",
+      coreMemoryBytes: 0,
+      memoryDocs: [],
+      mcpTemplates: [],
+      configuredSecretKeys: [],
+      threads: makeSummary(bot, 0).threads,
+      archivedThreads: [],
+      evolutionProposals: [],
+      skills: [],
+      recentRuns: [],
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({
+        found: true,
+        summary: botId === botA.id ? makeSummary(botA, 3) : makeSummary(botB, 0),
+      }),
+      readBotBrain: async ({ botId }) =>
+        (botId === botA.id ? makeBrain(botA) : makeBrain(botB)) as never,
+      listBotTasks: async (input) => {
+        const targetBotId = input?.botId;
+        return {
+          hostId: "m4",
+          tasks: [],
+          counts: {
+            total: targetBotId === botA.id ? 5 : 0,
+            active: targetBotId === botA.id ? 3 : 0,
+            pending: 0,
+            inProgress: targetBotId === botA.id ? 3 : 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+            receivedActive: targetBotId === botA.id ? 3 : 0,
+            outboundActive: targetBotId === botA.id ? 5 : 0,
+          },
+          nextCursor: null,
+        };
+      },
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    const origOs = Platform.OS;
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      expect(DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH).toBe(820);
+      Object.defineProperty(Platform, "OS", { configurable: true, writable: true, value: "web" });
+
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botA.id, actorMemberId: "jerry", inspectorTab: "tasks" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      const toggleA = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
+      );
+      const tabA = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
+      );
+      expect(collectLocalText(toggleA)).toContain("bots.tabTasks (5)");
+      expect(collectLocalText(tabA)).toContain("bots.tabTasks (5)");
+      expect(
+        (StyleSheet.flatten(toggleA.props.style) as Record<string, unknown>).outlineStyle,
+      ).toBe("none");
+      expect((StyleSheet.flatten(tabA.props.style) as Record<string, unknown>).outlineStyle).toBe(
+        "none",
+      );
+      expect((StyleSheet.flatten(tabA.props.style) as Record<string, unknown>).borderColor).toBe(
+        TEST_THEME.colors.border,
+      );
+
+      const countCloseBtns = () =>
+        wbRenderer!.root.findAll(
+          (n) =>
+            typeof n.props?.onPress === "function" &&
+            n.props?.accessibilityLabel === "bots.inspectorCloseA11y" &&
+            n.parent?.props?.accessibilityLabel !== "bots.inspectorCloseA11y",
+        );
+      const splitContainer = wbRenderer!.root.findAll(
+        (n) => typeof n.props?.onLayout === "function",
+      )[0]!;
+      await act(async () => {
+        splitContainer.props.onLayout({ nativeEvent: { layout: { width: 820, height: 760 } } });
+      });
+      expect(countCloseBtns().length).toBe(1);
+      await act(async () => {
+        splitContainer.props.onLayout({ nativeEvent: { layout: { width: 819, height: 760 } } });
+      });
+      expect(countCloseBtns().length).toBe(2);
+
+      // Switching to bot B resets liveActiveTaskCount and shows Inspector fallback label when count is 0
+      Object.defineProperty(Platform, "OS", { configurable: true, writable: true, value: "ios" });
+      await act(async () => {
+        wbRenderer!.update(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botB.id, actorMemberId: "jerry", inspectorTab: "tasks" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      const toggleB = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
+      );
+      const tabB = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
+      );
+      expect(collectLocalText(toggleB)).toContain("bots.inspectorToggle");
+      expect(collectLocalText(tabB)).toBe("bots.tabTasks");
+      expect(
+        (StyleSheet.flatten(toggleB.props.style) as Record<string, unknown>).outlineStyle,
+      ).toBeUndefined();
+      expect(
+        (StyleSheet.flatten(tabB.props.style) as Record<string, unknown>).outlineStyle,
+      ).toBeUndefined();
+    } finally {
+      Object.defineProperty(Platform, "OS", { configurable: true, writable: true, value: origOs });
       if (wbRenderer) await act(async () => wbRenderer!.unmount());
       reg.dispose();
       resetTeamCollabHostRegistry();

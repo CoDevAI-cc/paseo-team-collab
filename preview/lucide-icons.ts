@@ -322,6 +322,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
       },
     ],
   ],
+  "panel-right": [
+    ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
+    ["path", { d: "M15 3v18" }],
+  ],
   pencil: [["path", { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }]],
   pin: [
     ["path", { d: "M12 17v5" }],
