@@ -1635,17 +1635,29 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         profileSeg!.props.onPress();
       });
       expect(collectText(wbRenderer!.root)).toContain("bots.saveSharedProfileAction");
-      const saveProfileBtn = wbRenderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => collectText(n).includes("bots.saveSharedProfileAction"));
+      const saveProfileBtnClean = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-inspector-save-shared-profile",
+      );
+      expect(saveProfileBtnClean.props.disabled).toBe(true);
+      const profileInputs = wbRenderer!.root.findAll(
+        (n) => typeof n.props?.onChangeText === "function" && n.props?.multiline === true,
+      );
       await act(async () => {
-        await saveProfileBtn!.props.onPress();
+        profileInputs[0]!.props.onChangeText("# Shared team profile updated");
+      });
+      const saveProfileBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-inspector-save-shared-profile",
+      );
+      expect(saveProfileBtn.props.disabled).toBe(false);
+      await act(async () => {
+        await saveProfileBtn.props.onPress();
       });
       expect(saveProfileCalls[0]).toEqual(
         expect.objectContaining({
           scope: "team",
           targetId: "core",
           actorMemberId: "jerry",
+          markdown: "# Shared team profile updated",
         }),
       );
 
@@ -4349,8 +4361,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       const tabA = wbRenderer!.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
       );
-      expect(collectLocalText(toggleA)).toContain("bots.tabTasks (5)");
-      expect(collectLocalText(tabA)).toContain("bots.tabTasks (5)");
+      expect(collectLocalText(toggleA)).toContain("bots.tabTasks (3)");
+      expect(collectLocalText(tabA)).toContain("bots.tabTasks (3)");
       expect(
         (StyleSheet.flatten(toggleA.props.style) as Record<string, unknown>).outlineStyle,
       ).toBe("none");
@@ -4536,9 +4548,9 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
             (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
           ),
         );
-      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      expect(getToggleText()).toContain("bots.tabTasks (3)");
 
-      // Close Inspector -> BotTasksPanel unmounts; before reload, keep Tasks (5) without jarring jump
+      // Close Inspector -> BotTasksPanel unmounts; before reload, keep Tasks (3) without jarring jump
       await act(async () => {
         wbRenderer!.root
           .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
@@ -4547,7 +4559,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(
         0,
       );
-      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      expect(getToggleText()).toContain("bots.tabTasks (3)");
 
       // Reload via notifyBotTasksChanged with activeTaskCount: 0 -> clears stale liveActiveTaskCount
       currentSummaryActiveCount = 0;
@@ -4557,7 +4569,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await flushAsync();
       expect(getToggleText()).toContain("bots.inspectorToggle");
 
-      // Reload with activeTaskCount: 3, then re-open Inspector on Tasks tab -> syncs back to Tasks (5)
+      // Reload with activeTaskCount: 3, then re-open Inspector on Tasks tab -> syncs back to Tasks (3)
       currentSummaryActiveCount = 3;
       await act(async () => {
         notifyBotTasksChanged();
@@ -4569,9 +4581,9 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           .props.onPress();
       });
       await flushAsync();
-      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      expect(getToggleText()).toContain("bots.tabTasks (3)");
 
-      // Switch to Setup tab (BotTasksPanel unmounts); poll with unchanged count=3 keeps Tasks (5)
+      // Switch to Setup tab (BotTasksPanel unmounts); poll with unchanged count=3 keeps Tasks (3)
       await act(async () => {
         wbRenderer!.root
           .find(
@@ -4584,14 +4596,14 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         0,
       );
       await flushAsync(6_000);
-      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      expect(getToggleText()).toContain("bots.tabTasks (3)");
 
       // Poll with changed count=1 clears stale liveActiveTaskCount -> shows Tasks (1)
       currentSummaryActiveCount = 1;
       await flushAsync(6_000);
       expect(getToggleText()).toContain("bots.tabTasks (1)");
 
-      // Re-sync Tasks (5) -> switch back to Setup -> unread poll triggers markBotRead returning count=0
+      // Re-sync Tasks (3) -> switch back to Setup -> unread poll triggers markBotRead returning count=0
       await act(async () => {
         wbRenderer!.root
           .find(
@@ -4600,7 +4612,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           .props.onPress();
       });
       await flushAsync();
-      expect(getToggleText()).toContain("bots.tabTasks (5)");
+      expect(getToggleText()).toContain("bots.tabTasks (3)");
       await act(async () => {
         wbRenderer!.root
           .find(
@@ -5101,6 +5113,210 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           value: origAddListener,
         });
       }
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("preserves unsaved SOUL/AGENTS/MEMORY drafts per bot across tab switches, drawer close/reopen, and bot switches while disabling clean Save", async () => {
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join("");
+    const botA = { ...SAMPLE_BOT_SUMMARY.bot, id: "draft-bot-a", name: "Draft A" };
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "draft-bot-b", name: "Draft B" };
+    let soulA = "# Soul A";
+    let agentsA = "# Agents A";
+    let coreA = "# Memory A";
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: botId === botA.id ? botA : botB,
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+        },
+      }),
+      readBotBrain: async ({ botId }) =>
+        ({
+          bot: botId === botA.id ? botA : botB,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: botId === botA.id ? soulA : "# Soul B",
+          agentsMarkdown: botId === botA.id ? agentsA : "# Agents B",
+          coreMemoryMarkdown: botId === botA.id ? coreA : "# Memory B",
+          coreMemoryBytes: 8,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: [
+            {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              botId,
+              threadId: `thr_${botId}`,
+            },
+          ],
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      saveBotBrain: async (input) => {
+        if (input.botId === botA.id) {
+          if (typeof input.soulMarkdown === "string") soulA = input.soulMarkdown;
+          if (typeof input.agentsMarkdown === "string") agentsA = input.agentsMarkdown;
+          if (typeof input.coreMemoryMarkdown === "string") coreA = input.coreMemoryMarkdown;
+        }
+        return { ok: true } as never;
+      },
+    });
+
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botA.id, actorMemberId: "jerry", inspectorTab: "setup" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      const getSaveBtn = (id: string) =>
+        wbRenderer!.root.find((n) => n.type === Pressable && n.props?.testID === id);
+      const getMultiline = () =>
+        wbRenderer!.root.findAll(
+          (n) => typeof n.props?.onChangeText === "function" && n.props?.multiline === true,
+        )[0]!;
+
+      // Clean SOUL.md Save is disabled
+      expect(getSaveBtn("bot-inspector-save-soul").props.disabled).toBe(true);
+      await act(async () => {
+        getMultiline().props.onChangeText("# Soul A DIRTY");
+      });
+      expect(getSaveBtn("bot-inspector-save-soul").props.disabled).toBe(false);
+
+      // Edit AGENTS.md
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) =>
+              typeof n.props?.onPress === "function" &&
+              collectLocalText(n).includes("bots.setupSegAgents"),
+          )
+          .props.onPress();
+      });
+      expect(getSaveBtn("bot-inspector-save-agents").props.disabled).toBe(true);
+      await act(async () => {
+        getMultiline().props.onChangeText("# Agents A DIRTY");
+      });
+      expect(getSaveBtn("bot-inspector-save-agents").props.disabled).toBe(false);
+
+      // Edit MEMORY.md
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-memory",
+          )
+          .props.onPress();
+      });
+      expect(getSaveBtn("bot-inspector-save-memory").props.disabled).toBe(true);
+      await act(async () => {
+        getMultiline().props.onChangeText("# Memory A DIRTY");
+      });
+      expect(getSaveBtn("bot-inspector-save-memory").props.disabled).toBe(false);
+
+      // Close and reopen inspector drawer -> MEMORY draft preserved
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .props.onPress();
+      });
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .props.onPress();
+      });
+      expect(getMultiline().props.value).toBe("# Memory A DIRTY");
+
+      // Switch to Bot B -> isolated, shows Bot B's clean state
+      await act(async () => {
+        wbRenderer!.update(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botB.id, actorMemberId: "jerry", inspectorTab: "setup" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getMultiline().props.value).toBe("# Soul B");
+      expect(getSaveBtn("bot-inspector-save-soul").props.disabled).toBe(true);
+
+      // Switch back to Bot A -> SOUL, AGENTS, MEMORY drafts all intact!
+      await act(async () => {
+        wbRenderer!.update(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: botA.id, actorMemberId: "jerry", inspectorTab: "setup" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getMultiline().props.value).toBe("# Soul A DIRTY");
+      await act(async () => {
+        await getSaveBtn("bot-inspector-save-soul").props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(soulA).toBe("# Soul A DIRTY");
+      expect(getSaveBtn("bot-inspector-save-soul").props.disabled).toBe(true);
+
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) =>
+              typeof n.props?.onPress === "function" &&
+              collectLocalText(n).includes("bots.setupSegAgents"),
+          )
+          .props.onPress();
+      });
+      expect(getMultiline().props.value).toBe("# Agents A DIRTY");
+
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-memory",
+          )
+          .props.onPress();
+      });
+      expect(getMultiline().props.value).toBe("# Memory A DIRTY");
     } finally {
       if (wbRenderer) await act(async () => wbRenderer!.unmount());
       reg.dispose();

@@ -41,6 +41,14 @@ import { useTeamCollabTranslation } from "./messages.js";
 
 export type BotInspectorTab = BotWorkbenchInspectorTab;
 
+export interface BotBrainDrafts {
+  soul?: string;
+  agents?: string;
+  user?: string;
+  sharedProfile?: string;
+  core?: string;
+}
+
 export interface BotInspectorPanelsProps {
   activeTab: BotInspectorTab;
   theme: PluginTheme;
@@ -79,6 +87,8 @@ export interface BotInspectorPanelsProps {
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
   onActiveTaskCountChange?: (count: number) => void;
+  botDrafts?: BotBrainDrafts;
+  onChangeBotDraft?: (field: keyof BotBrainDrafts, value: string | undefined) => void;
 }
 
 export function BotInspectorPanels({
@@ -119,6 +129,8 @@ export function BotInspectorPanels({
   onSwitchToThread,
   onTasksChanged,
   onActiveTaskCountChange,
+  botDrafts,
+  onChangeBotDraft,
 }: BotInspectorPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -126,11 +138,48 @@ export function BotInspectorPanels({
   const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "tasks";
 
   const [setupSubTab, setSetupSubTab] = useState<"soul" | "agents" | "profile">("soul");
-  const [soulDraft, setSoulDraft] = useState(soulMarkdown);
-  const [agentsDraft, setAgentsDraft] = useState(agentsMarkdown);
-  const [userDraft, setUserDraft] = useState(userMarkdown);
-  const [sharedProfileDraft, setSharedProfileDraft] = useState(inheritedProfileMarkdown);
-  const [coreDraft, setCoreDraft] = useState(coreMemoryMarkdown);
+  const draftBotKey = `${hostEntry.hostId}:${bot.id}`;
+  const [localDraftsByBot, setLocalDraftsByBot] = useState<Record<string, BotBrainDrafts>>({});
+  const activeDrafts = botDrafts ?? localDraftsByBot[draftBotKey] ?? {};
+  const soulDraft = activeDrafts.soul ?? soulMarkdown;
+  const agentsDraft = activeDrafts.agents ?? agentsMarkdown;
+  const userDraft = activeDrafts.user ?? userMarkdown;
+  const sharedProfileDraft = activeDrafts.sharedProfile ?? inheritedProfileMarkdown;
+  const coreDraft = activeDrafts.core ?? coreMemoryMarkdown;
+
+  const setDraftValue = (field: keyof BotBrainDrafts, nextValue: string | undefined) => {
+    if (onChangeBotDraft) {
+      onChangeBotDraft(field, nextValue);
+      return;
+    }
+    setLocalDraftsByBot((prev) => {
+      const current = prev[draftBotKey] ?? {};
+      if (nextValue === undefined) {
+        if (!(field in current)) return prev;
+        const nextBot = { ...current };
+        delete nextBot[field];
+        if (Object.keys(nextBot).length === 0) {
+          const nextAll = { ...prev };
+          delete nextAll[draftBotKey];
+          return nextAll;
+        }
+        return { ...prev, [draftBotKey]: nextBot };
+      }
+      if (current[field] === nextValue) return prev;
+      return { ...prev, [draftBotKey]: { ...current, [field]: nextValue } };
+    });
+  };
+  const setSoulDraft = (val: string) =>
+    setDraftValue("soul", val === soulMarkdown ? undefined : val);
+  const setAgentsDraft = (val: string) =>
+    setDraftValue("agents", val === agentsMarkdown ? undefined : val);
+  const setUserDraft = (val: string) =>
+    setDraftValue("user", val === userMarkdown ? undefined : val);
+  const setSharedProfileDraft = (val: string) =>
+    setDraftValue("sharedProfile", val === inheritedProfileMarkdown ? undefined : val);
+  const setCoreDraft = (val: string) =>
+    setDraftValue("core", val === coreMemoryMarkdown ? undefined : val);
+
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>(bot.memoryPolicy.mode);
   const [autoExtract, setAutoExtract] = useState<boolean>(bot.memoryPolicy.autoExtractMemory);
   const [dailyAutoFold, setDailyAutoFold] = useState<boolean>(
@@ -152,11 +201,6 @@ export function BotInspectorPanels({
   const [brainSaveNonce, setBrainSaveNonce] = useState(0);
   const [noteSaveNonce, setNoteSaveNonce] = useState(0);
   const prevBotIdRef = useRef(bot.id);
-  const prevSoulRef = useRef(soulMarkdown);
-  const prevAgentsRef = useRef(agentsMarkdown);
-  const prevUserRef = useRef(userMarkdown);
-  const prevSharedProfileRef = useRef(inheritedProfileMarkdown);
-  const prevCoreRef = useRef(coreMemoryMarkdown);
 
   const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
   const [bindNewMcpToBot, setBindNewMcpToBot] = useState(true);
@@ -180,40 +224,17 @@ export function BotInspectorPanels({
   useEffect(() => {
     const botChanged = prevBotIdRef.current !== bot.id;
     if (botChanged) {
-      setSoulDraft(soulMarkdown);
-      setAgentsDraft(agentsMarkdown);
-      setUserDraft(userMarkdown);
-      setSharedProfileDraft(inheritedProfileMarkdown);
-      setCoreDraft(coreMemoryMarkdown);
       setMcpRestartHint(false);
       mcpTestSeqRef.current += 1;
       setTestingMcpId(null);
       setMcpTestResults({});
-    } else {
-      setSoulDraft((curr) => (curr === prevSoulRef.current ? soulMarkdown : curr));
-      setAgentsDraft((curr) => (curr === prevAgentsRef.current ? agentsMarkdown : curr));
-      setUserDraft((curr) => (curr === prevUserRef.current ? userMarkdown : curr));
-      setSharedProfileDraft((curr) =>
-        curr === prevSharedProfileRef.current ? inheritedProfileMarkdown : curr,
-      );
-      setCoreDraft((curr) => (curr === prevCoreRef.current ? coreMemoryMarkdown : curr));
     }
     prevBotIdRef.current = bot.id;
-    prevSoulRef.current = soulMarkdown;
-    prevAgentsRef.current = agentsMarkdown;
-    prevUserRef.current = userMarkdown;
-    prevSharedProfileRef.current = inheritedProfileMarkdown;
-    prevCoreRef.current = coreMemoryMarkdown;
     setMemoryMode(bot.memoryPolicy.mode);
     setAutoExtract(bot.memoryPolicy.autoExtractMemory);
     setDailyAutoFold(bot.memoryPolicy.dailyAutoFold ?? false);
     setRecentDailyDays(bot.memoryPolicy.recentDailyDays ?? 1);
   }, [
-    soulMarkdown,
-    agentsMarkdown,
-    userMarkdown,
-    inheritedProfileMarkdown,
-    coreMemoryMarkdown,
     bot.id,
     bot.memoryPolicy.mode,
     bot.memoryPolicy.autoExtractMemory,
@@ -226,6 +247,12 @@ export function BotInspectorPanels({
   const userDirty = userDraft !== userMarkdown;
   const sharedProfileDirty = sharedProfileDraft !== inheritedProfileMarkdown;
   const coreDirty = coreDraft !== coreMemoryMarkdown;
+  const memoryPolicyDirty =
+    memoryMode !== bot.memoryPolicy.mode ||
+    autoExtract !== bot.memoryPolicy.autoExtractMemory ||
+    dailyAutoFold !== (bot.memoryPolicy.dailyAutoFold ?? false) ||
+    recentDailyDays !== (bot.memoryPolicy.recentDailyDays ?? 1);
+  const memorySaveDirty = coreDirty || memoryPolicyDirty;
   const canSaveBrain = Boolean(canEdit && actorMemberId && hostEntry.saveBotBrain);
 
   const persistBrainPatch = async (
@@ -250,9 +277,12 @@ export function BotInspectorPanels({
         actorMemberId,
         ...patch,
       });
-      afterCommit?.();
       toast.show(t("bots.toastBrainSaved"), { variant: "success" });
-      await onRefreshBrain();
+      try {
+        await onRefreshBrain();
+      } finally {
+        afterCommit?.();
+      }
     } finally {
       setSaving(false);
     }
@@ -304,14 +334,14 @@ export function BotInspectorPanels({
           } else {
             if (resolvedTab === "setup") {
               if (setupSubTab === "soul") {
-                prevSoulRef.current = soulDraft;
+                setDraftValue("soul", undefined);
               } else if (setupSubTab === "agents") {
-                prevAgentsRef.current = agentsDraft;
+                setDraftValue("agents", undefined);
               } else {
-                prevUserRef.current = userDraft;
+                setDraftValue("user", undefined);
               }
             } else if (resolvedTab === "memory") {
-              prevCoreRef.current = coreDraft;
+              setDraftValue("core", undefined);
             }
             setBrainSaveNonce((n) => n + 1);
           }
@@ -339,10 +369,13 @@ export function BotInspectorPanels({
         actorMemberId,
         markdown: sharedProfileDraft,
       });
-      prevSharedProfileRef.current = sharedProfileDraft;
       setBrainSaveNonce((n) => n + 1);
       toast.show(t("bots.toastProfileSaved"), { variant: "success" });
-      await onRefreshBrain();
+      try {
+        await onRefreshBrain();
+      } finally {
+        setDraftValue("sharedProfile", undefined);
+      }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
@@ -362,8 +395,6 @@ export function BotInspectorPanels({
         days: 7,
         archiveFoldedDaily: true,
       });
-      prevCoreRef.current = res.coreMemoryMarkdown;
-      setCoreDraft(res.coreMemoryMarkdown);
       toast.show(
         t("bots.toastMemoryFolded", {
           files: res.foldedFiles.length,
@@ -371,7 +402,11 @@ export function BotInspectorPanels({
         }),
         { variant: "success" },
       );
-      await onRefreshBrain();
+      try {
+        await onRefreshBrain();
+      } finally {
+        setDraftValue("core", undefined);
+      }
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
@@ -805,20 +840,17 @@ export function BotInspectorPanels({
 
   const handleApplyAndSaveSoul = (nextText: string) =>
     persistBrainPatch({ soulMarkdown: nextText }, () => {
-      prevSoulRef.current = nextText;
-      setSoulDraft(nextText);
+      setDraftValue("soul", undefined);
     });
 
   const handleApplyAndSaveAgents = (nextText: string) =>
     persistBrainPatch({ agentsMarkdown: nextText }, () => {
-      prevAgentsRef.current = nextText;
-      setAgentsDraft(nextText);
+      setDraftValue("agents", undefined);
     });
 
   const handleApplyAndSaveUserOverride = (nextText: string) =>
     persistBrainPatch({ userMarkdown: nextText }, () => {
-      prevUserRef.current = nextText;
-      setUserDraft(nextText);
+      setDraftValue("user", undefined);
     });
 
   const handleApplyAndSaveCore = (nextText: string) =>
@@ -834,8 +866,7 @@ export function BotInspectorPanels({
         },
       },
       () => {
-        prevCoreRef.current = nextText;
-        setCoreDraft(nextText);
+        setDraftValue("core", undefined);
       },
     );
 
@@ -1563,15 +1594,28 @@ export function BotInspectorPanels({
               />
               {canEdit ? (
                 <Pressable
+                  testID="bot-inspector-save-soul"
                   accessibilityRole="button"
-                  disabled={saving}
+                  disabled={saving || !soulDirty}
                   onPress={() => void handleSaveBrain()}
                   style={[
                     styles.primaryBtn,
-                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                    soulDirty
+                      ? { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 }
+                      : {
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          opacity: 0.6,
+                        },
                   ]}
                 >
-                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                  <Text
+                    style={[
+                      styles.primaryBtnText,
+                      { color: soulDirty ? accentFg : theme.colors.foregroundMuted },
+                    ]}
+                  >
                     {saving ? t("bots.savingAction") : t("bots.saveAction")}
                   </Text>
                 </Pressable>
@@ -1636,15 +1680,28 @@ export function BotInspectorPanels({
               />
               {canEdit ? (
                 <Pressable
+                  testID="bot-inspector-save-agents"
                   accessibilityRole="button"
-                  disabled={saving}
+                  disabled={saving || !agentsDirty}
                   onPress={() => void handleSaveBrain()}
                   style={[
                     styles.primaryBtn,
-                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                    agentsDirty
+                      ? { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 }
+                      : {
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          opacity: 0.6,
+                        },
                   ]}
                 >
-                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                  <Text
+                    style={[
+                      styles.primaryBtnText,
+                      { color: agentsDirty ? accentFg : theme.colors.foregroundMuted },
+                    ]}
+                  >
                     {saving ? t("bots.savingAction") : t("bots.saveAction")}
                   </Text>
                 </Pressable>
@@ -1718,15 +1775,28 @@ export function BotInspectorPanels({
                 />
                 {canEdit && hostEntry.saveBotProfile ? (
                   <Pressable
+                    testID="bot-inspector-save-shared-profile"
                     accessibilityRole="button"
-                    disabled={saving}
+                    disabled={saving || !sharedProfileDirty}
                     onPress={() => void handleSaveSharedProfile()}
                     style={[
                       styles.primaryBtn,
-                      { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                      sharedProfileDirty
+                        ? { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 }
+                        : {
+                            backgroundColor: theme.colors.surface2,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            opacity: 0.6,
+                          },
                     ]}
                   >
-                    <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                    <Text
+                      style={[
+                        styles.primaryBtnText,
+                        { color: sharedProfileDirty ? accentFg : theme.colors.foregroundMuted },
+                      ]}
+                    >
                       {t("bots.saveSharedProfileAction")}
                     </Text>
                   </Pressable>
@@ -1767,15 +1837,28 @@ export function BotInspectorPanels({
               />
               {canEdit ? (
                 <Pressable
+                  testID="bot-inspector-save-user"
                   accessibilityRole="button"
-                  disabled={saving}
+                  disabled={saving || !userDirty}
                   onPress={() => void handleSaveBrain()}
                   style={[
                     styles.primaryBtn,
-                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                    userDirty
+                      ? { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 }
+                      : {
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          opacity: 0.6,
+                        },
                   ]}
                 >
-                  <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                  <Text
+                    style={[
+                      styles.primaryBtnText,
+                      { color: userDirty ? accentFg : theme.colors.foregroundMuted },
+                    ]}
+                  >
                     {t("bots.saveUserOverrideAction")}
                   </Text>
                 </Pressable>
@@ -2023,15 +2106,28 @@ export function BotInspectorPanels({
 
           {canEdit ? (
             <Pressable
+              testID="bot-inspector-save-memory"
               accessibilityRole="button"
-              disabled={saving}
+              disabled={saving || !memorySaveDirty}
               onPress={() => void handleSaveBrain()}
               style={[
                 styles.primaryBtn,
-                { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                memorySaveDirty
+                  ? { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 }
+                  : {
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      opacity: 0.6,
+                    },
               ]}
             >
-              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              <Text
+                style={[
+                  styles.primaryBtnText,
+                  { color: memorySaveDirty ? accentFg : theme.colors.foregroundMuted },
+                ]}
+              >
                 {saving ? t("bots.savingAction") : t("bots.saveAction")}
               </Text>
             </Pressable>

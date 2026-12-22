@@ -41,7 +41,7 @@ import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-
 import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
-import { BotInspectorPanels } from "./bot-inspector-panels.js";
+import { BotInspectorPanels, type BotBrainDrafts } from "./bot-inspector-panels.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
   cacheBotName,
@@ -337,13 +337,16 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   viewingArchivedThreadIdRef.current = viewingArchivedThreadId;
   const pendingSwitchThreadIdRef = useRef<string | null>(null);
   const [threadBusy, setThreadBusy] = useState(false);
-  const [liveActiveTaskCount, setLiveActiveTaskCount] = useState<number | null>(null);
+  const [liveActiveTaskCountByBot, setLiveActiveTaskCountByBot] = useState<Record<string, number>>(
+    {},
+  );
+  const [brainDraftsByBot, setBrainDraftsByBot] = useState<Record<string, BotBrainDrafts>>({});
   const tasksPanelMounted = layout.compact
     ? mobileTab === "tasks"
     : inspectorOpen && inspectorTab === "tasks";
   const tasksPanelMountedRef = useRef(tasksPanelMounted);
   tasksPanelMountedRef.current = tasksPanelMounted;
-  const lastSummaryActiveCountRef = useRef<number | null>(null);
+  const lastSummaryActiveCountByBotRef = useRef<Record<string, number>>({});
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [unhiding, setUnhiding] = useState(false);
@@ -358,6 +361,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const hostEntryRef = useRef(hostEntry);
   hostEntryRef.current = hostEntry;
   const resolvedHostId = hostEntry?.hostId ?? "";
+  const botCountKey = `${resolvedHostId || targetHostId}:${botId}`;
+  const botCountKeyRef = useRef(botCountKey);
+  botCountKeyRef.current = botCountKey;
   const hasBotRpc = Boolean(hostEntry?.getBot && hostEntry?.readBotBrain);
   const targetKey = `${resolvedHostId}:${botId}:${effectiveActorMemberId ?? ""}`;
   const loadedTargetKeyRef = useRef<string | null>(null);
@@ -390,8 +396,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     threadMutationSeqRef.current += 1;
     summaryEpochRef.current += 1;
     setThreadBusy(false);
-    setLiveActiveTaskCount(null);
-    lastSummaryActiveCountRef.current = null;
     setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
@@ -400,10 +404,45 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const handleActiveTaskCountChange = useCallback(
     (count: number) => {
       if (activeTargetKeyRef.current !== targetKey || !tasksPanelMountedRef.current) return;
-      setLiveActiveTaskCount(count);
+      const key = botCountKeyRef.current;
+      setLiveActiveTaskCountByBot((prev) =>
+        prev[key] === count ? prev : { ...prev, [key]: count },
+      );
     },
     [targetKey],
   );
+
+  const handleChangeBotDraft = useCallback(
+    (field: keyof BotBrainDrafts, value: string | undefined) => {
+      const key = botCountKeyRef.current;
+      setBrainDraftsByBot((prev) => {
+        const current = prev[key] ?? {};
+        if (value === undefined) {
+          if (!(field in current)) return prev;
+          const nextBotDrafts = { ...current };
+          delete nextBotDrafts[field];
+          if (Object.keys(nextBotDrafts).length === 0) {
+            const nextAll = { ...prev };
+            delete nextAll[key];
+            return nextAll;
+          }
+          return { ...prev, [key]: nextBotDrafts };
+        }
+        if (current[field] === value) return prev;
+        return { ...prev, [key]: { ...current, [field]: value } };
+      });
+    },
+    [],
+  );
+
+  const clearCachedLiveCountForBot = useCallback((key: string) => {
+    setLiveActiveTaskCountByBot((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     appliedReqThreadRef.current = "";
@@ -530,9 +569,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
-      lastSummaryActiveCountRef.current = null;
+      delete lastSummaryActiveCountByBotRef.current[botCountKey];
       setSummary(null);
-      setLiveActiveTaskCount(null);
+      clearCachedLiveCountForBot(botCountKey);
       setBrain(null);
       setLoadError("not_found");
       setLoading(false);
@@ -548,9 +587,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
         pendingSwitchThreadIdRef.current = null;
-        lastSummaryActiveCountRef.current = null;
+        delete lastSummaryActiveCountByBotRef.current[botCountKey];
         setSummary(null);
-        setLiveActiveTaskCount(null);
+        clearCachedLiveCountForBot(botCountKey);
         setBrain(null);
         setLoadError("not_found");
         return;
@@ -563,10 +602,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
       summaryEpochRef.current += 1;
-      lastSummaryActiveCountRef.current = botRes.summary.activeTaskCount ?? 0;
+      const prevSummaryCount = lastSummaryActiveCountByBotRef.current[botCountKey];
+      const nextSummaryCount = botRes.summary.activeTaskCount ?? 0;
+      lastSummaryActiveCountByBotRef.current[botCountKey] = nextSummaryCount;
       setSummary(botRes.summary);
-      if (!tasksPanelMountedRef.current) {
-        setLiveActiveTaskCount(null);
+      if (!tasksPanelMountedRef.current && prevSummaryCount !== nextSummaryCount) {
+        clearCachedLiveCountForBot(botCountKey);
       }
       setBrain(brainRes);
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
@@ -622,9 +663,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
-      lastSummaryActiveCountRef.current = null;
+      delete lastSummaryActiveCountByBotRef.current[botCountKey];
       setSummary(null);
-      setLiveActiveTaskCount(null);
+      clearCachedLiveCountForBot(botCountKey);
       setBrain(null);
       setLoadError(/permission denied/i.test(msg) ? "permission_denied" : "not_found");
     } finally {
@@ -868,12 +909,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           return;
         }
         if (res?.ok && res.summary) {
-          const prevCount = lastSummaryActiveCountRef.current;
+          const key = botCountKeyRef.current;
+          const prevCount = lastSummaryActiveCountByBotRef.current[key];
           const nextCount = res.summary.activeTaskCount ?? 0;
-          lastSummaryActiveCountRef.current = nextCount;
+          lastSummaryActiveCountByBotRef.current[key] = nextCount;
           setSummary(res.summary);
           if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-            setLiveActiveTaskCount(null);
+            clearCachedLiveCountForBot(key);
           }
           emitTeamBotsChanged();
         }
@@ -919,11 +961,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           ) {
             return;
           }
-          const prevCount = lastSummaryActiveCountRef.current;
+          const key = botCountKeyRef.current;
+          const prevCount = lastSummaryActiveCountByBotRef.current[key];
           const nextCount = nextSummary.activeTaskCount ?? 0;
-          lastSummaryActiveCountRef.current = nextCount;
+          lastSummaryActiveCountByBotRef.current[key] = nextCount;
           if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-            setLiveActiveTaskCount(null);
+            clearCachedLiveCountForBot(key);
           }
           setSummary((prev) => (prev && deepJsonEqual(prev, nextSummary) ? prev : nextSummary));
         })
@@ -1395,6 +1438,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const webNoOutlineStyle: ViewStyle | undefined =
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
   const canEditTasks = Boolean(effectiveActorMemberId && (brain.canEdit || bot.scope === "team"));
+  const liveActiveTaskCount = liveActiveTaskCountByBot[botCountKey] ?? null;
   const displayActiveTaskCount = liveActiveTaskCount ?? summary.activeTaskCount ?? 0;
   const driftAlertTaskCount = summary.driftAlertTaskCount ?? 0;
   const waitingPermissionTaskCount = summary.waitingPermissionTaskCount ?? 0;
@@ -1563,11 +1607,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       }
       summaryEpochRef.current += 1;
       loadSeqRef.current += 1;
-      const prevCount = lastSummaryActiveCountRef.current;
+      const key = botCountKeyRef.current;
+      const prevCount = lastSummaryActiveCountByBotRef.current[key];
       const nextCount = res.summary.activeTaskCount ?? 0;
-      lastSummaryActiveCountRef.current = nextCount;
+      lastSummaryActiveCountByBotRef.current[key] = nextCount;
       if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-        setLiveActiveTaskCount(null);
+        clearCachedLiveCountForBot(key);
       }
       setSummary(res.summary);
       setBrain((prev) => (prev ? { ...prev, bot: res.summary.bot } : prev));
@@ -2935,6 +2980,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
         onActiveTaskCountChange={handleActiveTaskCountChange}
+        botDrafts={brainDraftsByBot[botCountKey]}
+        onChangeBotDraft={handleChangeBotDraft}
       />
     </>
   );
@@ -3205,6 +3252,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
                 onActiveTaskCountChange={handleActiveTaskCountChange}
+                botDrafts={brainDraftsByBot[botCountKey]}
+                onChangeBotDraft={handleChangeBotDraft}
               />
             )}
           </View>
