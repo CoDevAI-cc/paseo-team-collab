@@ -2766,6 +2766,20 @@
     "copiedRefToast": "已复制交付物地址",
     "openLinkAction": "打开链接",
     "copyRefAction": "复制引用",
-    "closeDrawerA11y": "关闭详情抽屉"
+    "closeDrawerA11y": "关闭详情抽屉",
+    "subtreePendingConfirmBadge": "待汇总",
+    "drawerSectionSelf": "自身进展",
+    "drawerSectionSubtree": "下级进展",
+    "drawerSectionCompleted": "完成项",
+    "flowRootSelectorLabel": "选择需求（最多 {{max}} 个）",
+    "flowMaxRootsHint": "最多同时查看 {{max}} 个根需求",
+    "flowTruncatedNodesHint": "已隐藏 {{count}} 个已完成叶节点",
+    "flowCrossRootDepLegend": "跨需求依赖",
+    "flowRootSelectedCount": "已选 {{count}}/{{max}}",
+    "flowRootBlockSummary": "{{active}} 活跃 · {{blocked}} 阻塞 · {{pending}} 待确认",
+    "flowRootBlockCollapseA11y": "折叠或展开根需求块",
+    "flowRootBlockRemoveA11y": "移出此根需求",
+    "flowDepthLimitShort": "深度 2/2",
+    "focusMultiRootsCount": "{{count}} 个根需求"
   }
 }

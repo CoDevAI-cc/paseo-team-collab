@@ -2766,6 +2766,20 @@
     "copiedRefToast": "Copied deliverable reference",
     "openLinkAction": "Open",
     "copyRefAction": "Copy",
-    "closeDrawerA11y": "Close details drawer"
+    "closeDrawerA11y": "Close details drawer",
+    "subtreePendingConfirmBadge": "Pending Rollup",
+    "drawerSectionSelf": "Self Progress",
+    "drawerSectionSubtree": "Subtree Progress",
+    "drawerSectionCompleted": "Completed Items",
+    "flowRootSelectorLabel": "Select Roots (max {{max}})",
+    "flowMaxRootsHint": "Up to {{max}} roots at once",
+    "flowTruncatedNodesHint": "{{count}} completed leaf nodes hidden",
+    "flowCrossRootDepLegend": "Cross-root dependency",
+    "flowRootSelectedCount": "{{count}}/{{max}} selected",
+    "flowRootBlockSummary": "{{active}} active · {{blocked}} blocked · {{pending}} to confirm",
+    "flowRootBlockCollapseA11y": "Toggle root section",
+    "flowRootBlockRemoveA11y": "Remove root from view",
+    "flowDepthLimitShort": "Depth 2/2",
+    "focusMultiRootsCount": "{{count}} root tasks"
   }
 }

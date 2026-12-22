@@ -136,6 +136,7 @@ export interface BotTopologyViewProps {
   topology: BotGraphTopologyPayload;
   showHistory30d: boolean;
   focusRootTaskId: string | null;
+  focusRootTaskIds?: readonly string[] | null;
   focusNodeKey: string | null;
   selectedKey: string | null;
   containerWidth: number;
@@ -205,6 +206,7 @@ export function BotTopologyView({
   topology,
   showHistory30d,
   focusRootTaskId,
+  focusRootTaskIds,
   focusNodeKey,
   selectedKey,
   containerWidth,
@@ -259,8 +261,13 @@ export function BotTopologyView({
   );
 
   const focus = useMemo(
-    () => computeTopologyHighlightSubgraph(topology, { focusRootTaskId, focusNodeKey }),
-    [topology, focusRootTaskId, focusNodeKey],
+    () =>
+      computeTopologyHighlightSubgraph(topology, {
+        focusRootTaskId,
+        focusRootTaskIds,
+        focusNodeKey,
+      }),
+    [topology, focusRootTaskId, focusRootTaskIds, focusNodeKey],
   );
 
   const isWideCanvas = containerWidth >= 900;
@@ -292,12 +299,28 @@ export function BotTopologyView({
   );
 
   const focusTargetLabel = useMemo(() => {
-    if (focusRootTaskId) {
-      const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === focusRootTaskId);
+    const effectiveFocusRoots: string[] = [];
+    const seenRoots = new Set<string>();
+    const addRoot = (raw: string | null | undefined) => {
+      const clean = raw?.trim() ?? "";
+      if (clean && !seenRoots.has(clean)) {
+        seenRoots.add(clean);
+        effectiveFocusRoots.push(clean);
+      }
+    };
+    (focusRootTaskIds ?? []).forEach((id) => addRoot(id));
+    addRoot(focusRootTaskId);
+
+    if (effectiveFocusRoots.length > 1) {
+      return t("botGraph.focusMultiRootsCount", { count: effectiveFocusRoots.length });
+    }
+    const singleRootId = effectiveFocusRoots[0] ?? null;
+    if (singleRootId) {
+      const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === singleRootId);
       if (matchedRoot?.title) return matchedRoot.title;
       for (const edge of topology.edges) {
         const matchedItem = edge.items.find(
-          (item) => item.rootTaskId === focusRootTaskId || item.id === focusRootTaskId,
+          (item) => item.rootTaskId === singleRootId || item.id === singleRootId,
         );
         if (matchedItem?.title) return matchedItem.title;
       }
@@ -322,6 +345,7 @@ export function BotTopologyView({
     botByKey,
     focusNodeKey,
     focusRootTaskId,
+    focusRootTaskIds,
     memberByKey,
     t,
     topology.edges,

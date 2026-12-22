@@ -959,6 +959,139 @@ describe("native-safe styles across all client UI surfaces", () => {
       assertNativeSafeTree(graphDrawerTree.root, `BotGraphDetailDrawer(${platform})`);
       assertNoSvg(graphDrawerTree.root, "BotGraphDetailDrawer");
 
+      const graphScreenDefaultFlowTree = await renderAndFlush(
+        <BotGraphScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ hostId: "mac-studio-01", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(
+        graphScreenDefaultFlowTree.root,
+        `BotGraphScreen[default-task-flow](${platform})`,
+      );
+      assertNoSvg(graphScreenDefaultFlowTree.root, "BotGraphScreen[default-task-flow]");
+
+      const secondRootNode = {
+        ...showcaseFlow.tasks[0]!,
+        taskId: "tsk_native_root_2",
+        rootTaskId: "tsk_native_root_2",
+        parentTaskId: null,
+        title: "Second Root Native Check",
+        executorKind: "bot" as const,
+        executorKinds: ["bot" as const, "agent" as const],
+        delegationRunCount: 2,
+        reopenCount: 1,
+        delegationDepth: 2,
+        delegationDepthLimitReached: true,
+        driftState: "pending_confirm" as const,
+        driftReason: "subtree_finished_unconfirmed" as const,
+        progress: {
+          self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+          subtree: {
+            total: 2,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 2,
+            cancelled: 0,
+            failed: 0,
+            effectiveTotal: 2,
+            blockedReasons: [],
+            settled: true,
+            stuck: false,
+          },
+          execution: {
+            agentActive: 0,
+            agentTerminal: 1,
+            agentFailed: 0,
+            delegationActive: 0,
+            delegationSettled: 1,
+            delegationFailed: 0,
+            handoffActive: 0,
+            handoffSettled: 0,
+            pendingPermissions: 0,
+          },
+        },
+      };
+      const multiRootFlowPayload = {
+        ...showcaseFlow,
+        rootTaskIds: ["tsk_checkout_cutover", "tsk_native_root_2"],
+        tasks: [...showcaseFlow.tasks, secondRootNode],
+        rootGroups: [
+          {
+            rootTaskId: "tsk_checkout_cutover",
+            rootTask: showcaseFlow.rootTask,
+            tasks: showcaseFlow.tasks,
+            lanes: showcaseFlow.lanes,
+            edges: showcaseFlow.edges,
+          },
+          {
+            rootTaskId: "tsk_native_root_2",
+            rootTask: secondRootNode,
+            tasks: [secondRootNode],
+            lanes: [showcaseFlow.lanes[0]!],
+            edges: [],
+          },
+        ],
+        crossRootEdges: [
+          {
+            edgeKey: "depends_on:tsk_checkout_cutover->tsk_native_root_2",
+            kind: "depends_on" as const,
+            fromTaskId: "tsk_checkout_cutover",
+            toTaskId: "tsk_native_root_2",
+            satisfied: false,
+            crossBot: false,
+          },
+        ],
+        truncatedTaskCount: 3,
+      };
+      const multiFlowTree = await renderAndFlush(
+        <BotTaskFlowView
+          rootTaskChoices={showcaseTopo.rootTaskChoices}
+          selectedRootTaskIds={["tsk_checkout_cutover", "tsk_native_root_2"]}
+          maxRootsHintVisible
+          flow={multiRootFlowPayload}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId="tsk_native_root_2"
+          containerWidth={360}
+          compactLayout
+          theme={previewHost.theme}
+          onToggleRootTask={() => {}}
+          onRemoveRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      assertNativeSafeTree(multiFlowTree.root, `BotTaskFlowView[multi-root-compact](${platform})`);
+      assertNoSvg(multiFlowTree.root, "BotTaskFlowView[multi-root-compact]");
+
+      const taskDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: secondRootNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={showcaseTopo}
+          flow={multiRootFlowPayload}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[task_node](${platform})`);
+      assertNoSvg(taskDrawerTree.root, "BotGraphDetailDrawer[task_node]");
+
       // 10. WorkspaceOwnerBadge
       const ownerBadgeTree = await renderAndFlush(
         <WorkspaceOwnerBadge

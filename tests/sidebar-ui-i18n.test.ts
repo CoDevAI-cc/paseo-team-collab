@@ -660,5 +660,26 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       expect(en.bots[key], `Missing en.bots.${key}`).toBeTruthy();
       expect(zhCN.bots[key], `Missing zh-CN.bots.${key}`).toBeTruthy();
     }
+
+    const requiredBatch5BotGraphKeys: ReadonlyArray<keyof typeof en.botGraph> = [
+      "subtreePendingConfirmBadge",
+      "drawerSectionSelf",
+      "drawerSectionSubtree",
+      "drawerSectionCompleted",
+      "flowRootSelectorLabel",
+      "flowMaxRootsHint",
+      "flowTruncatedNodesHint",
+      "flowCrossRootDepLegend",
+      "flowRootSelectedCount",
+      "flowRootBlockSummary",
+      "flowRootBlockCollapseA11y",
+      "flowRootBlockRemoveA11y",
+      "flowDepthLimitShort",
+      "focusMultiRootsCount",
+    ];
+    for (const key of requiredBatch5BotGraphKeys) {
+      expect(en.botGraph[key], `Missing en.botGraph.${key}`).toBeTruthy();
+      expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
+    }
   });
 });
