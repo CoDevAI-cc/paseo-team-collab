@@ -1136,7 +1136,7 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       );
       await act(async () => editor.unmount());
 
-      // 4. BotWorkbenchScreen header renders readable model badge (clickable only when canEdit) + BotDock caller smoke test
+      // 4. BotWorkbenchScreen compact header opens overview modal with model badge & Edit button; desktop header renders clickable model badge directly
       let wbRenderer!: TestRenderer.ReactTestRenderer;
       await act(async () => {
         wbRenderer = TestRenderer.create(
@@ -1152,6 +1152,40 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       });
       expect(collectNativeViolations(wbRenderer.root)).toEqual([]);
+      const avatarOverviewBtn = wbRenderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-compact-avatar-btn" &&
+          typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        avatarOverviewBtn.props.onPress();
+      });
+      expect(collectText(wbRenderer.root)).toContain("bots.workbenchModelBadgeLabel");
+      const editFromOverviewBtn = wbRenderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-overview-edit-btn" &&
+          typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        editFromOverviewBtn.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(collectText(wbRenderer.root)).toContain("bots.modelModeCustom");
+      await act(async () => wbRenderer.unmount());
+
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: { hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" },
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
       const badgeBtn = findPressable(wbRenderer.root, "bots.workbenchModelBadgeLabel");
       expect(badgeBtn).toBeDefined();
       await act(async () => {
