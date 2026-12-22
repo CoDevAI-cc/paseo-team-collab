@@ -46,6 +46,7 @@ import {
 } from "./hub-blueprint-sync.js";
 import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
+import type { ModelRouter } from "./model-router.js";
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
@@ -124,6 +125,7 @@ import {
   type BotThreadTitleSource,
   type BotTriggerRunDelivery,
   type BotTriggerSource,
+  type HostModelRoutingSettings,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
   type TeamCollabBotsBrainSaveInput,
@@ -337,6 +339,8 @@ export interface BotRuntimeOptions {
   memoryStore: BotMemoryStore;
   secretStore: SecretStore;
   hubLeaseBroker?: HubLeaseBroker;
+  modelRouter?: ModelRouter;
+  getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
   usageLedger?: UsageLedger;
@@ -791,6 +795,8 @@ export class BotRuntime {
   private readonly memoryStore: BotMemoryStore;
   private readonly secretStore: SecretStore;
   private readonly hubLeaseBroker?: HubLeaseBroker;
+  private readonly modelRouter?: ModelRouter;
+  private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly usageLedger?: UsageLedger;
@@ -870,6 +876,8 @@ export class BotRuntime {
     this.memoryStore = options.memoryStore;
     this.secretStore = options.secretStore;
     this.hubLeaseBroker = options.hubLeaseBroker;
+    this.modelRouter = options.modelRouter;
+    this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
     this.usageLedger = options.usageLedger;
@@ -2357,6 +2365,7 @@ export class BotRuntime {
       hidden: nextIsPrimaryPersonalBot ? false : Boolean(input.hidden ?? false),
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, botId),
+      ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -2525,6 +2534,13 @@ export class BotRuntime {
         providerChanged || modelChanged ? undefined : existing.thinkingOptionId;
     }
 
+    let nextRoutingPolicy = existing.routingPolicy;
+    if (input.routingPolicy === null) {
+      nextRoutingPolicy = undefined;
+    } else if (input.routingPolicy !== undefined) {
+      nextRoutingPolicy = input.routingPolicy;
+    }
+
     const nextBot: BotDefinition = {
       ...existing,
       name: input.name ?? existing.name,
@@ -2559,11 +2575,13 @@ export class BotRuntime {
       hidden: nextHidden,
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: nextAllowedDelegateBotIds,
+      ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
       updatedAt: new Date().toISOString(),
     };
 
     if (input.shortName === null) delete nextBot.shortName;
     if (input.description === null) delete nextBot.description;
+    if (input.routingPolicy === null) delete nextBot.routingPolicy;
     if (!nextProvider) delete nextBot.provider;
     if (!nextModel) delete nextBot.model;
     if (!nextThinkingOptionId) delete nextBot.thinkingOptionId;
@@ -6899,6 +6917,8 @@ export class BotRuntime {
           executeWorkspaceHandoff: this.executeWorkspaceHandoff,
           addWorkspaceHandoffAnnotation: this.addWorkspaceHandoffAnnotation,
           disabledTools,
+          modelRouter: this.modelRouter,
+          getHostModelRoutingSettings: this.getHostModelRoutingSettings,
         })
       : [];
 

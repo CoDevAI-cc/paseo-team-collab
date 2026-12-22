@@ -2,6 +2,7 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import type { ProviderModeCapabilities } from "./bot-model-picker.js";
 import { fnv1aHash, IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import { BotRoutingPolicySchema } from "./model-routing.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
 import { redactSecrets } from "./turn-classifier.js";
 
@@ -563,6 +564,7 @@ export const BotDefinitionSchema = z.object({
     .catch(() => [])
     .optional(),
   hubBinding: BotHubBindingSchema.optional().catch(undefined),
+  routingPolicy: BotRoutingPolicySchema.optional().catch(undefined),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });

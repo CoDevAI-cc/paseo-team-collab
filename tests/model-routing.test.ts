@@ -1,0 +1,1253 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginCleanup, SettingsDefinition } from "@getpaseo/plugin";
+import type {
+  PluginHookContext,
+  PluginHookPayload,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import contribute from "../index.server.js";
+import { BotDelegationCoordinator } from "../server/bot-delegation.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotStore } from "../server/bot-store.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
+import {
+  applyDispatchOpenBeforeGuard,
+  DISPATCH_LEAF_STRIPPED_TOOLS,
+  evaluateReadonlyDispatchPermissionGuard,
+  isStrictlyReadonlyShellCommand,
+} from "../server/dispatch-guards.js";
+import {
+  adaptProviderParams,
+  matchesHighRiskPaths,
+  ModelRouter,
+  RepoTeamCollabConfigLoader,
+  sanitizeLazyToolConfig,
+} from "../server/model-router.js";
+import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import {
+  bumpRoutingTier,
+  cloneDefaultHostModelRoutingSettings,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  formatRoutingDecisionSummary,
+  NOOP_BUDGET_ROUTING_ADVISOR,
+  parseAgentRoutingMetadata,
+  TEAM_COLLAB_DISPATCH_LEAF_ENV,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
+  teamCollabSettings,
+  TeamCollabSettingsSchema,
+  type AgentRoutingMetadata,
+  type BudgetRoutingAdvisor,
+  type HostModelRoutingSettings,
+} from "../shared/contracts.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+
+function makePermissionPayload(params: {
+  id?: string;
+  agentId: string;
+  workspaceId?: string;
+  cwd?: string;
+  kind?: string;
+  name?: string;
+  command?: string;
+  detail?: Record<string, unknown>;
+  input?: Record<string, unknown> | string;
+  metadata?: Record<string, unknown>;
+}): PluginHookPayload<"agent.permission.before"> {
+  let detail: Record<string, unknown> | undefined = params.detail;
+  if (!detail && params.command !== undefined) {
+    detail = { type: "shell", command: params.command };
+  }
+  return {
+    agent: {
+      id: params.agentId,
+      workspaceId: params.workspaceId ?? "ws_1",
+      parentAgentId: "ag_parent",
+      provider: "claude",
+      cwd: params.cwd ?? "/tmp/repo",
+      title: "Worker",
+      background: false,
+      metadata: params.metadata ?? {},
+    },
+    request: {
+      id: params.id ?? "perm_1",
+      kind: (params.kind ?? "tool") as "tool",
+      name: params.name ?? "bash",
+      ...(detail ? { detail } : {}),
+      ...(params.input !== undefined ? { input: params.input } : {}),
+    },
+  } as unknown as PluginHookPayload<"agent.permission.before">;
+}
+
+function makeRoutingMetadata(overrides: Partial<AgentRoutingMetadata> = {}): AgentRoutingMetadata {
+  return {
+    presetId: "review",
+    tier: "review",
+    plannedProvider: "codex/gpt-5",
+    actualProvider: "codex/gpt-5",
+    providerFamily: "openai",
+    readonly: true,
+    leaf: true,
+    heterogeneous: true,
+    heterogeneousDegraded: false,
+    fallbackUsed: false,
+    reason: "profile:review",
+    triggerSource: "dispatch",
+    risk: "normal",
+    decidedAt: "2026-12-23T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function createMockServer(options?: { blockingPermission?: boolean }) {
+  const registeredHooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+  const pendingReads: Promise<unknown>[] = [];
+
+  const server: PluginServerContext = {
+    registerSettings(definition: SettingsDefinition) {
+      return {
+        read: () => {
+          const p = Promise.resolve({
+            status: "ready" as const,
+            revision: "rev_1",
+            values: definition.schema.parse(DEFAULT_TEAM_COLLAB_SETTINGS),
+          });
+          pendingReads.push(p);
+          return p;
+        },
+        subscribe: () => () => {},
+      };
+    },
+    handle() {},
+    addHook(name: string, handler: (...args: never[]) => unknown) {
+      const list = registeredHooks.get(name) ?? [];
+      list.push(handler as (payload: unknown, ctx: unknown) => unknown);
+      registeredHooks.set(name, list);
+      return () => {};
+    },
+    on() {
+      return () => {};
+    },
+    before() {
+      return () => {};
+    },
+    registerProvider() {},
+    registerUsageSource() {},
+    registerWorktreeManager() {
+      return () => {};
+    },
+    registerTunnelProvider() {
+      return () => {};
+    },
+    notifications: {
+      send: async () => ({ status: "deduplicated" }),
+    },
+    ...(options?.blockingPermission ? { registerAccessAuthenticator: () => () => {} } : {}),
+  } as unknown as PluginServerContext;
+
+  return {
+    server,
+    registeredHooks,
+    flushInitialReads: async () => {
+      await Promise.allSettled(pendingReads);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    },
+  };
+}
+
+describe("unified dispatch & dynamic model routing (PR-1)", () => {
+  let tmpDir: string;
+  let teardown: PluginCleanup | undefined;
+  let usageLedger: UsageLedger | undefined;
+  let memoryStore: BotMemoryStore | undefined;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-model-routing-"));
+    teardown = undefined;
+    usageLedger = undefined;
+    memoryStore = undefined;
+  });
+
+  afterEach(async () => {
+    if (typeof teardown === "function") {
+      await teardown();
+      teardown = undefined;
+    }
+    memoryStore?.close();
+    usageLedger?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("1. keeps teamCollabSettings at version=1, defaults corrupt modelRouting safely, and generates JSON Schema", () => {
+    expect(teamCollabSettings.version).toBe(1);
+    expect(teamCollabSettings.schema.parse({}).modelRouting).toEqual(
+      DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+    );
+
+    const parsed = TeamCollabSettingsSchema.parse({
+      retentionDays: 45,
+      modelRouting: {
+        enabled: "not-a-bool",
+        catalog: {
+          "claude/sonnet": { family: "anthropic", tier: "bogus", caps: { vision: "yes" } },
+        },
+        triggerRules: {
+          scheduledTier: "future-tier",
+          backgroundTier: "standard",
+          highRiskBumpOneTier: "bad",
+        },
+        circuitBreaker: { failureThreshold: 0, cooldownSec: -5, quotaMaxCooldownSec: 999999 },
+        escalation: {
+          maxAutoStepsPerTask: -1,
+          failureStreakThreshold: 50,
+          loopDefaultMode: "invalid",
+          outerFailureDefaultMode: "advisor",
+        },
+        allowHeterogeneousDegradation: "no",
+        autoRolloverPrimaryThreads: 42,
+      },
+    });
+
+    expect(parsed.retentionDays).toBe(45);
+    expect(parsed.modelRouting.enabled).toBe(true);
+    expect(parsed.modelRouting.catalog["claude/sonnet"]).toEqual({
+      family: "anthropic",
+      tier: "standard",
+      caps: { vision: undefined },
+    });
+    expect(parsed.modelRouting.triggerRules).toEqual({
+      scheduledTier: "fast",
+      backgroundTier: "standard",
+      highRiskBumpOneTier: true,
+    });
+    expect(parsed.modelRouting.circuitBreaker).toEqual({
+      failureThreshold: 2,
+      cooldownSec: 300,
+      quotaMaxCooldownSec: 1800,
+    });
+    expect(parsed.modelRouting.escalation).toEqual({
+      maxAutoStepsPerTask: 1,
+      failureStreakThreshold: 2,
+      loopDefaultMode: "advisor",
+      outerFailureDefaultMode: "advisor",
+    });
+    expect(parsed.modelRouting.allowHeterogeneousDegradation).toBe(true);
+    expect(parsed.modelRouting.autoRolloverPrimaryThreads).toBe(true);
+
+    const jsonSchema = z.toJSONSchema(teamCollabSettings.schema);
+    expect(jsonSchema).toMatchObject({
+      type: "object",
+      properties: expect.objectContaining({
+        modelRouting: expect.any(Object),
+      }),
+    });
+  });
+
+  it("2. never drops a Bot when routingPolicy or nested overrides are corrupt and clears explicitly with null", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => [
+        { id: "alex", name: "Alex", email: "alex@acme.example", teams: [], enabled: true },
+      ],
+    });
+
+    const baseBot = makeBotDefinition({ id: "corrupt-policy-bot", ownerMemberId: "alex" });
+    botStore.writeRegistry(
+      [
+        {
+          ...baseBot,
+          routingPolicy: "totally-corrupt" as never,
+        },
+        {
+          ...makeBotDefinition({ id: "partial-override-bot", ownerMemberId: "alex" }),
+          routingPolicy: {
+            defaultPresetId: "review",
+            presetOverrides: {
+              badEntry: 123 as never,
+              review: {
+                tier: "invalid-tier" as never,
+                primary: "codex/gpt-5",
+                firstByteTimeoutSec: 99999 as never,
+              },
+            },
+            escalationEnabled: "yes" as never,
+          } as never,
+        },
+      ],
+      [],
+    );
+
+    const listed = botStore.listBots();
+    expect(listed.map((b) => b.id).sort()).toEqual(["corrupt-policy-bot", "partial-override-bot"]);
+    expect(botStore.getBot("corrupt-policy-bot")?.routingPolicy).toBeUndefined();
+    const partial = botStore.getBot("partial-override-bot");
+    expect(partial?.routingPolicy?.defaultPresetId).toBe("review");
+    expect(partial?.routingPolicy?.presetOverrides?.badEntry).toBeUndefined();
+    expect(partial?.routingPolicy?.presetOverrides?.review).toEqual({
+      tier: undefined,
+      primary: "codex/gpt-5",
+      firstByteTimeoutSec: undefined,
+    });
+    expect(partial?.routingPolicy?.escalationEnabled).toBeUndefined();
+
+    // Explicit null clear via BotStore.setBotRoutingPolicy
+    const clearedStore = botStore.setBotRoutingPolicy("partial-override-bot", null);
+    expect("routingPolicy" in (clearedStore ?? {})).toBe(false);
+    expect(botStore.getBot("partial-override-bot")?.routingPolicy).toBeUndefined();
+
+    // Set and clear via BotRuntime.updateBot
+    await runtime.updateBot(
+      {
+        botId: "corrupt-policy-bot",
+        actorMemberId: "alex",
+        routingPolicy: { defaultPresetId: "peak", escalationEnabled: true },
+      },
+      null,
+    );
+    expect(botStore.getBot("corrupt-policy-bot")?.routingPolicy?.defaultPresetId).toBe("peak");
+
+    await runtime.updateBot(
+      {
+        botId: "corrupt-policy-bot",
+        actorMemberId: "alex",
+        routingPolicy: null,
+      },
+      null,
+    );
+    const afterClear = botStore.getBot("corrupt-policy-bot");
+    expect(afterClear?.routingPolicy).toBeUndefined();
+    expect("routingPolicy" in (afterClear ?? {})).toBe(false);
+  });
+
+  it("3. caches repo config by cwd+mtimeMs, ignores missing/corrupt JSON, rejects traversal, and bumps high-risk tier", async () => {
+    const repoRoot = path.join(tmpDir, "repo-cfg");
+    const subDir = path.join(repoRoot, "src", "auth");
+    const paseoDir = path.join(repoRoot, ".paseo");
+    fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+
+    const loader = new RepoTeamCollabConfigLoader();
+    expect(loader.load(subDir)).toBeNull();
+
+    fs.mkdirSync(paseoDir, { recursive: true });
+    const cfgPath = path.join(paseoDir, "team-collab.json");
+    fs.writeFileSync(cfgPath, "{not-valid-json", "utf8");
+    expect(loader.load(subDir)).toBeNull();
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewGateMode: "strict",
+        docsFocus: ["docs/security.md"],
+        highRiskPaths: ["src/auth/**", "packages/protocol"],
+      }),
+      "utf8",
+    );
+    const futureTime1 = new Date(Date.now() + 2_000);
+    fs.utimesSync(cfgPath, futureTime1, futureTime1);
+
+    const cfg1 = loader.load(subDir);
+    expect(cfg1).toEqual({
+      reviewGateMode: "strict",
+      docsFocus: ["docs/security.md"],
+      highRiskPaths: ["src/auth/**", "packages/protocol"],
+    });
+    const readCountAfterFirst = loader.fileReadCount;
+    expect(loader.load(subDir)).toEqual(cfg1);
+    expect(loader.fileReadCount).toBe(readCountAfterFirst);
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewGateMode: "risk-based",
+        highRiskPaths: ["src/auth/**"],
+      }),
+      "utf8",
+    );
+    const futureTime2 = new Date(Date.now() + 5_000);
+    fs.utimesSync(cfgPath, futureTime2, futureTime2);
+    const cfg2 = loader.load(subDir);
+    expect(cfg2?.reviewGateMode).toBe("risk-based");
+    expect(loader.fileReadCount).toBe(readCountAfterFirst + 1);
+
+    // Reject traversal / null bytes
+    expect(matchesHighRiskPaths(["../secret.ts", "src/auth\0/x.ts"], ["src/auth/**"])).toEqual([]);
+    expect(matchesHighRiskPaths(["src/auth/login.ts"], ["src/auth/**"])).toEqual([
+      "src/auth/login.ts",
+    ]);
+    expect(bumpRoutingTier("fast", 1)).toBe("standard");
+    expect(bumpRoutingTier("standard", 1)).toBe("plan");
+    expect(bumpRoutingTier("plan", 1)).toBe("max");
+    expect(bumpRoutingTier("review", 1)).toBe("max");
+    expect(bumpRoutingTier("max", 1)).toBe("max");
+
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.presets.impl!.primary = "claude/sonnet";
+    settings.presets.plan!.primary = "claude/opus";
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      repoConfigLoader: loader,
+    });
+    const res = await router.resolve({
+      bot: makeBotDefinition(),
+      cwd: subDir,
+      targetPaths: ["src/auth/session.ts"],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.decision.tier).toBe("plan");
+      expect(res.decision.actualProvider).toBe("claude/opus");
+      expect(res.decision.reason).toContain("high_risk_path_bump:plan");
+    }
+  });
+
+  it("4. ProviderParamAdapter strips modeId on pi, maps/strips unsupported thinkingOptionId, and preserves unattended guard", () => {
+    const catalog = [
+      {
+        provider: "claude",
+        available: true,
+        models: ["sonnet", "haiku"],
+        modelOptions: [
+          {
+            id: "sonnet",
+            defaultThinkingOptionId: "medium",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium", isDefault: true },
+            ],
+          },
+          {
+            id: "haiku",
+            thinkingOptions: [],
+          },
+        ],
+      },
+      {
+        provider: "pi",
+        available: true,
+        models: ["pi-fast"],
+        modelOptions: [{ id: "pi-fast", thinkingOptions: [] }],
+      },
+    ];
+
+    const piAdapted = adaptProviderParams({
+      providerSpec: "pi/pi-fast",
+      requestedModeId: "auto",
+      requestedThinkingOptionId: "xhigh",
+      writePolicy: "safe-auto",
+      unattendedGuardAction: "coerce",
+      catalog,
+      modeCapabilities: { modes: [], defaultModeId: null },
+    });
+    expect(piAdapted.modeId).toBeUndefined();
+    expect(piAdapted.modeCandidates).toEqual([undefined]);
+    expect(piAdapted.modeStripped).toBe(true);
+    expect(piAdapted.thinkingOptionId).toBeUndefined();
+    expect(piAdapted.thinkingStripped).toBe(true);
+
+    const mappedThinking = adaptProviderParams({
+      providerSpec: "claude/sonnet",
+      requestedModeId: "plan",
+      requestedThinkingOptionId: "xhigh",
+      writePolicy: "safe-auto",
+      unattendedGuardAction: "coerce",
+      catalog,
+      modeCapabilities: {
+        modes: [
+          { id: "plan", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+        defaultModeId: "plan",
+      },
+    });
+    expect(mappedThinking.modeId).toBe("full-access");
+    expect(mappedThinking.modeGuard.outcome).toBe("coerce");
+    expect(mappedThinking.thinkingOptionId).toBe("medium");
+    expect(mappedThinking.thinkingMappedFrom).toBe("xhigh");
+
+    const blocked = adaptProviderParams({
+      providerSpec: "claude/sonnet",
+      requestedModeId: "plan",
+      writePolicy: "safe-auto",
+      unattendedGuardAction: "block",
+      catalog,
+      modeCapabilities: {
+        modes: [{ id: "plan", isUnattended: false }],
+        defaultModeId: "plan",
+      },
+    });
+    expect(blocked.modeGuard.outcome).toBe("block");
+  });
+
+  it("5. ModelRouter handles compact+expanded snapshots, TTL cache without caching failures, precedence, caps, heterogeneous review & degradation, and BudgetRoutingAdvisor", async () => {
+    const settings: HostModelRoutingSettings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "claude/opus": {
+        family: "anthropic",
+        tier: "plan",
+        caps: { tools: true, longContext: true },
+      },
+      "claude/sonnet": {
+        family: "anthropic",
+        tier: "standard",
+        caps: { tools: true, vision: false },
+      },
+      "codex/gpt-5": { family: "openai", tier: "review", caps: { tools: true, vision: true } },
+      "gemini/flash": { family: "google", tier: "fast", caps: { tools: true, vision: true } },
+    };
+    settings.presets.review = {
+      ...settings.presets.review!,
+      primary: "claude/opus",
+      fallbackChain: [{ provider: "codex/gpt-5", strategy: "peer_first" }],
+    };
+    settings.presets.scheduled = {
+      ...settings.presets.scheduled!,
+      primary: "gemini/flash",
+    };
+
+    const compactSnapFn = vi.fn().mockResolvedValue({
+      entries: [],
+      compactSnapshot: {
+        thinkingSets: [
+          {
+            defaultOptionId: "high",
+            options: [{ id: "high", label: "High", isDefault: true }],
+          },
+        ],
+        entries: [
+          {
+            provider: "claude",
+            enabled: true,
+            status: "ready",
+            modes: [{ id: "auto", isUnattended: true }],
+            models: [{ id: "opus", thinkingSet: 0 }, { id: "sonnet" }],
+          },
+          {
+            provider: "codex",
+            enabled: true,
+            status: "ready",
+            modes: [{ id: "full-access", isUnattended: true }],
+            models: [{ id: "gpt-5", thinkingSet: 0 }],
+          },
+          {
+            provider: "gemini",
+            enabled: true,
+            status: "ready",
+            modes: [{ id: "auto", isUnattended: true }],
+            models: [{ id: "flash" }],
+          },
+        ],
+      },
+    });
+    const compactPaseo = { providers: { snapshot: compactSnapFn } };
+
+    let currentSettings = settings;
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => currentSettings,
+      snapshotTtlMs: 30_000,
+      snapshotTimeoutMs: 2_000,
+    });
+
+    // Heterogeneous review picks codex/gpt-5 (openai) when producer is claude/sonnet (anthropic)
+    const heteroRes = await router.resolve({
+      bot: makeBotDefinition({
+        routingPolicy: {
+          defaultPresetId: "scheduled",
+          presetOverrides: { review: { thinkingOptionId: "high" } },
+        },
+      }),
+      paseo: compactPaseo,
+      profile: "review",
+      producerProvider: "claude/sonnet",
+    });
+    expect(heteroRes.ok).toBe(true);
+    if (heteroRes.ok) {
+      expect(heteroRes.decision.actualProvider).toBe("codex/gpt-5");
+      expect(heteroRes.decision.thinkingOptionId).toBe("high");
+      expect(heteroRes.decision.heterogeneousDegraded).toBe(false);
+      expect(heteroRes.decision.fallbackUsed).toBe(true);
+    }
+
+    // Second call hits 30s TTL cache
+    const scheduledRes = await router.resolve({
+      bot: makeBotDefinition({ routingPolicy: { defaultPresetId: "impl" } }),
+      paseo: compactPaseo,
+      triggerSource: "scheduled",
+    });
+    expect(scheduledRes.ok).toBe(true);
+    if (scheduledRes.ok) {
+      expect(scheduledRes.decision.presetId).toBe("scheduled");
+      expect(scheduledRes.decision.actualProvider).toBe("gemini/flash");
+    }
+    expect(compactSnapFn).toHaveBeenCalledTimes(1);
+
+    // Failed/timed-out snapshots are NOT cached
+    const flakySnapFn = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            provider: "claude",
+            enabled: true,
+            status: "ready",
+            modes: [{ id: "auto", isUnattended: true }],
+            models: [{ id: "opus" }],
+          },
+          {
+            provider: "codex",
+            enabled: false,
+            status: "unavailable",
+            modes: [],
+            models: [{ id: "gpt-5" }],
+          },
+        ],
+      });
+    const flakyPaseo = { providers: { snapshot: flakySnapFn } };
+    const sameFamilyBot = makeBotDefinition({ provider: "claude", model: "sonnet" });
+    await router.resolve({
+      bot: sameFamilyBot,
+      paseo: flakyPaseo,
+      profile: "review",
+      producerProvider: "claude/sonnet",
+    });
+    const degradedRes = await router.resolve({
+      bot: sameFamilyBot,
+      paseo: flakyPaseo,
+      profile: "review",
+      producerProvider: "claude/sonnet",
+    });
+    expect(flakySnapFn).toHaveBeenCalledTimes(2);
+    expect(degradedRes.ok).toBe(true);
+    if (degradedRes.ok) {
+      expect(degradedRes.decision.heterogeneousDegraded).toBe(true);
+      expect(degradedRes.decision.reason).toContain("heterogeneous_degraded");
+      expect(degradedRes.summary).toContain("heterogeneous_degraded");
+      expect(formatRoutingDecisionSummary(degradedRes.decision)).toContain(
+        "heterogeneous_degraded",
+      );
+    }
+
+    // Strict heterogeneous block when allowHeterogeneousDegradation=false
+    currentSettings = { ...settings, allowHeterogeneousDegradation: false };
+    const strictBlocked = await router.resolve({
+      bot: sameFamilyBot,
+      paseo: flakyPaseo,
+      profile: "review",
+      producerProvider: "claude/sonnet",
+    });
+    expect(strictBlocked).toMatchObject({ ok: false, reason: "heterogeneous_unavailable" });
+
+    // Capability hard filter
+    currentSettings = {
+      ...settings,
+      presets: {
+        ...settings.presets,
+        impl: {
+          ...settings.presets.impl!,
+          primary: "claude/sonnet",
+          fallbackChain: [{ provider: "codex/gpt-5", strategy: "peer_first" }],
+        },
+      },
+    };
+    const capRes = await router.resolve({
+      bot: sameFamilyBot,
+      paseo: compactPaseo,
+      profile: "impl",
+      requiredCaps: ["vision"],
+    });
+    expect(capRes.ok).toBe(true);
+    if (capRes.ok) {
+      expect(capRes.decision.actualProvider).toBe("codex/gpt-5");
+      expect(capRes.decision.fallbackUsed).toBe(true);
+    }
+    currentSettings = {
+      ...settings,
+      presets: {
+        ...settings.presets,
+        impl: { ...settings.presets.impl!, primary: "claude/sonnet", fallbackChain: [] },
+      },
+      catalog: {
+        "claude/sonnet": {
+          family: "anthropic",
+          tier: "standard",
+          caps: { tools: true, vision: false },
+        },
+      },
+    };
+    const capBlocked = await router.resolve({
+      bot: makeBotDefinition({ provider: "claude", model: "sonnet" }),
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+            ],
+          }),
+        },
+      },
+      profile: "impl",
+      requiredCaps: ["vision"],
+    });
+    expect(capBlocked).toMatchObject({ ok: false, reason: "capability_unavailable" });
+
+    // BudgetRoutingAdvisor: Noop keeps tier; custom mock downgrades tier
+    expect(
+      NOOP_BUDGET_ROUTING_ADVISOR.evaluate({
+        botId: "b1",
+        triggerSource: "dispatch",
+        dailySpentUsd: 10,
+        dailyBudgetUsd: 5,
+        requestedTier: "plan",
+        isEscalation: false,
+      }),
+    ).toEqual({ forbidEscalation: false });
+
+    const customAdvisor: BudgetRoutingAdvisor = {
+      evaluate: () => ({ downgradeToTier: "fast", forbidEscalation: true, reason: "near_cap" }),
+    };
+    const budgetRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      budgetAdvisor: customAdvisor,
+    });
+    const budgetRes = await budgetRouter.resolve({
+      bot: makeBotDefinition(),
+      paseo: compactPaseo,
+      profile: "plan",
+      dailySpentUsd: 4.9,
+    });
+    expect(budgetRes.ok).toBe(true);
+    if (budgetRes.ok) {
+      expect(budgetRes.decision.tier).toBe("fast");
+      expect(budgetRes.decision.actualProvider).toBe("gemini/flash");
+      expect(budgetRes.decision.reason).toContain("budget_downgrade:fast");
+    }
+  });
+
+  it("6. enforces Scheme B leaf isolation, tool stripping, nested dispatch refusal, and LAZY_TOOL_CONFIG sanitization", async () => {
+    expect(sanitizeLazyToolConfig("review.yaml")).toEqual({ ok: true, value: "review.yaml" });
+    expect(sanitizeLazyToolConfig("profiles/review.yaml")).toEqual({
+      ok: true,
+      value: "profiles/review.yaml",
+    });
+    expect(sanitizeLazyToolConfig("../evil.yaml").ok).toBe(false);
+    expect(sanitizeLazyToolConfig("/etc/passwd").ok).toBe(false);
+    expect(sanitizeLazyToolConfig("bad\0.yaml").ok).toBe(false);
+    expect(sanitizeLazyToolConfig("bad\n.yaml").ok).toBe(false);
+    expect(sanitizeLazyToolConfig("review.yaml; rm -rf /").ok).toBe(false);
+    expect(sanitizeLazyToolConfig("   ").ok).toBe(false);
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+    const router = new ModelRouter();
+    const repoRoot = path.join(tmpDir, "guidance-repo");
+    fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, ".paseo"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".paseo", "team-collab.json"),
+      JSON.stringify({ reviewGateMode: "strict", docsFocus: ["CODING_STANDARDS.md"] }),
+      "utf8",
+    );
+
+    const routingMeta = makeRoutingMetadata({
+      leaf: true,
+      readonly: true,
+      lazyToolConfig: "profiles/review.yaml",
+    });
+    const openResult = applyDispatchOpenBeforeGuard({
+      request: {
+        agentId: "ag_leaf_1",
+        cwd: repoRoot,
+        workspaceId: "ws_1",
+        purpose: "interactive",
+        metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+        env: {} as Record<string, string>,
+        tools: [
+          ...Array.from(DISPATCH_LEAF_STRIPPED_TOOLS).map((name) => ({ name })),
+          { name: "read_file" },
+        ],
+        appendSystemPrompt: [],
+      },
+      modelRouter: router,
+      usageLedger,
+    });
+
+    expect(openResult).toBeDefined();
+    expect(openResult?.env?.[TEAM_COLLAB_DISPATCH_LEAF_ENV]).toBe("1");
+    expect(openResult?.env?.LAZY_TOOL_CONFIG).toBe("profiles/review.yaml");
+    expect(openResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
+    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Repo Team Collab Guidance]");
+    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Read-Only Dispatch Guard]");
+
+    const leafAudits = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.filter((e) => e.action === "bot.dispatch.leaf_blocked");
+    expect(leafAudits.length).toBeGreaterThanOrEqual(1);
+
+    // Nested bot_dispatch_agent refused for both send and create
+    const bot = botStore.upsertBot(
+      makeBotDefinition({ id: "leaf-test-bot", ownerMemberId: "alex" }),
+    );
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "test-host",
+      botStore,
+      usageLedger,
+      modelRouter: router,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const leafCtx = {
+      agent: { id: "ag_leaf_1", env: { [TEAM_COLLAB_DISPATCH_LEAF_ENV]: "1" } },
+      paseo: {},
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof dispatchTool.execute>[1];
+
+    const sendRefused = await dispatchTool.execute(
+      { action: "send", agentId: "ag_other", prompt: "hi", confirmed: true },
+      leafCtx,
+    );
+    expect(sendRefused.isError).toBe(true);
+    const createRefused = await dispatchTool.execute(
+      { action: "create", workspaceId: "ws_1", prompt: "hi", confirmed: true },
+      leafCtx,
+    );
+    expect(createRefused.isError).toBe(true);
+    const auditsAfter = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.filter((e) => e.action === "bot.dispatch.leaf_blocked");
+    expect(auditsAfter.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("7. ReadonlyDispatchGuard blocks write/edit tools and unsafe shell commands, allows safe commands, and never blocks kind==='plan'", () => {
+    const blockedCommands = [
+      "echo hi > a.txt",
+      "cat a >> b",
+      "cat a >| b",
+      "ls | tee out.txt",
+      "echo $(id)",
+      "echo `id`",
+      "eval ls",
+      "sed -i 's/a/b/' file.ts",
+      "perl -i -pe 's/a/b/' file.ts",
+      "git commit -m 'x'",
+      "git push origin main",
+      "git reset --hard",
+      "git clean -fd",
+      "git checkout .",
+      "git merge dev",
+      "git rebase main",
+      "git add .",
+      "git branch -d old",
+      "git branch -D old",
+      "git branch -m a b",
+      "git branch -M a b",
+      "git branch new-branch",
+      "git diff --output=/tmp/patch",
+      "rg --pre=sh pattern",
+      "npx vitest run --update",
+      "find . -delete",
+      "find . -exec rm {} +",
+      "rm foo.ts",
+      "mv a b",
+      "cp a b",
+      "mkdir dir",
+      "touch f",
+      "chmod 755 f",
+      "chown root f",
+      "npm install lodash",
+    ];
+    for (const cmd of blockedCommands) {
+      expect(isStrictlyReadonlyShellCommand(cmd), `expected blocked: ${cmd}`).toBe(false);
+    }
+
+    const allowedCommands = [
+      "git status",
+      "git diff --stat | head -n 20",
+      "git log -n 5 --oneline",
+      "git show HEAD",
+      "git rev-parse HEAD",
+      "git rev-list --count HEAD",
+      "git branch",
+      "git branch --list",
+      "ls -la",
+      "cat README.md",
+      "head -n 20 file.ts",
+      "tail -n 20 file.ts",
+      "wc -l file.ts",
+      "grep foo bar.ts",
+      "rg 'a > b' src/",
+      "pwd",
+      "which node",
+      "stat package.json",
+      "file package.json",
+      "npm run typecheck && npm run lint && npm run format:check",
+      "npx vitest run tests/model-routing.test.ts",
+      "npx tsc --noEmit",
+      "openspec validate unified-dispatch-model-routing",
+      "openspec list",
+      "openspec show unified-dispatch-model-routing",
+    ];
+    for (const cmd of allowedCommands) {
+      expect(isStrictlyReadonlyShellCommand(cmd), `expected allowed: ${cmd}`).toBe(true);
+    }
+
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+    const router = new ModelRouter();
+    router.registerActiveRouting("ag_ro", makeRoutingMetadata({ readonly: true }));
+
+    // Write tool blocked
+    const writeBlocked = evaluateReadonlyDispatchPermissionGuard({
+      payload: makePermissionPayload({
+        agentId: "ag_ro",
+        name: "edit_file",
+        detail: { type: "edit" },
+      }),
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(writeBlocked?.type).toBe("deny");
+
+    // Mutating shell command blocked with secret redacted in audit
+    const shellBlocked = evaluateReadonlyDispatchPermissionGuard({
+      payload: makePermissionPayload({
+        agentId: "ag_ro",
+        name: "bash",
+        command:
+          "curl -H 'Authorization: Bearer supersecretvalue123456' https://example.com > /tmp/out",
+      }),
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(shellBlocked?.type).toBe("deny");
+
+    const roAudits = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.filter((e) => e.action === "bot.dispatch.readonly_blocked");
+    expect(roAudits.length).toBe(2);
+    expect(roAudits[0]?.detail).not.toContain("supersecretvalue123456");
+    expect(roAudits[0]?.summary).not.toContain("supersecretvalue123456");
+
+    // kind === "plan" unconditionally returns undefined even for readonly child
+    expect(
+      evaluateReadonlyDispatchPermissionGuard({
+        payload: makePermissionPayload({ agentId: "ag_ro", kind: "plan", name: "exit_plan_mode" }),
+        modelRouter: router,
+        usageLedger,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("8. index.server.ts runs AttributionGuard -> ReadonlyDispatchGuard -> Plan Gate in strict order", async () => {
+    const planGateSpy = vi
+      .spyOn(BotDelegationCoordinator.prototype, "handleCallerPermissionBefore")
+      .mockResolvedValue(false);
+
+    try {
+      const mock = createMockServer({ blockingPermission: true });
+      teardown = contribute(mock.server, { dataDir: tmpDir });
+      await mock.flushInitialReads();
+
+      const permHook = mock.registeredHooks.get("agent.permission.before")?.[0];
+      expect(permHook).toBeTypeOf("function");
+
+      const readonlyMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+          makeRoutingMetadata({ readonly: true, leaf: true }),
+        ),
+        "team-collab.attached-bots": ["approver-bot"],
+      };
+      const ctx = {
+        paseo: {
+          agents: {
+            ref: () => ({
+              current: () => ({ metadata: readonlyMeta, labels: {} }),
+              refresh: async () => ({ agent: { metadata: readonlyMeta, labels: {} } }),
+              respondToPermission: vi.fn().mockResolvedValue(undefined),
+            }),
+          },
+          workspaces: {
+            ref: () => ({
+              current: () => null,
+              refresh: async () => null,
+            }),
+          },
+        },
+      };
+
+      // (a) Unclaimed git push hits AttributionGuard first
+      const attrDecision = (await permHook!(
+        makePermissionPayload({
+          id: "perm_attr",
+          agentId: "ag_ord_1",
+          command: "git push origin main",
+          metadata: readonlyMeta,
+        }),
+        ctx,
+      )) as { type?: string; message?: string } | undefined;
+      expect(attrDecision?.type).toBe("deny");
+      expect(attrDecision?.message?.toLowerCase()).not.toContain("read-only dispatch");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(planGateSpy).not.toHaveBeenCalled();
+
+      // (b) Readonly mutating shell command hits ReadonlyDispatchGuard, redacts secrets in audit, and stops Plan Gate
+      const roDecision = (await permHook!(
+        makePermissionPayload({
+          id: "perm_ro",
+          agentId: "ag_ord_1",
+          command: "rm -rf /tmp/foo # Bearer secret_token_1234567890",
+          metadata: readonlyMeta,
+        }),
+        ctx,
+      )) as { type?: string; message?: string } | undefined;
+      expect(roDecision?.type).toBe("deny");
+      expect(roDecision?.message).toContain("Read-only dispatch blocked");
+      expect(roDecision?.message).not.toContain("secret_token_1234567890");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(planGateSpy).not.toHaveBeenCalled();
+
+      usageLedger = new UsageLedger({ dataDir: tmpDir });
+      const roHookAudits = usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.filter((e) => e.action === "bot.dispatch.readonly_blocked");
+      expect(roHookAudits.length).toBeGreaterThanOrEqual(1);
+      expect(roHookAudits[0]?.summary).not.toContain("secret_token_1234567890");
+      expect(roHookAudits[0]?.detail).not.toContain("secret_token_1234567890");
+      usageLedger.close();
+      usageLedger = undefined;
+
+      // (c) kind === "plan" bypasses ReadonlyDispatchGuard and reaches Plan Gate
+      const planDecision = await permHook!(
+        makePermissionPayload({
+          id: "perm_plan",
+          agentId: "ag_ord_1",
+          kind: "plan",
+          name: "plan_review",
+          metadata: readonlyMeta,
+        }),
+        ctx,
+      );
+      expect(planDecision).toBeUndefined();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(planGateSpy).toHaveBeenCalledTimes(1);
+
+      // (d) Archive hook clears active routing without throwing
+      const archiveHook = mock.registeredHooks.get("agent.archive.after")?.[0];
+      await archiveHook!({ agent: { id: "ag_ord_1" }, archivedAt: new Date().toISOString() }, ctx);
+
+      await teardown();
+      teardown = undefined;
+
+      // (e) Legacy non-blocking host mode denies via respondToPermission and skips Plan Gate
+      planGateSpy.mockClear();
+      const legacyRespondSpy = vi.fn().mockResolvedValue(undefined);
+      const legacyTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-legacy-perm-"));
+      try {
+        const legacyMock = createMockServer({ blockingPermission: false });
+        teardown = contribute(legacyMock.server, { dataDir: legacyTmpDir });
+        await legacyMock.flushInitialReads();
+        const legacyPermHook = legacyMock.registeredHooks.get("agent.permission.before")?.[0];
+        const legacyCtx = {
+          paseo: {
+            agents: {
+              ref: () => ({
+                current: () => ({ metadata: readonlyMeta, labels: {} }),
+                refresh: async () => ({ agent: { metadata: readonlyMeta, labels: {} } }),
+                respondToPermission: legacyRespondSpy,
+              }),
+            },
+            workspaces: {
+              ref: () => ({
+                current: () => null,
+                refresh: async () => null,
+              }),
+            },
+          },
+        };
+        const legacyDecision = await legacyPermHook!(
+          makePermissionPayload({
+            id: "perm_legacy_ro",
+            agentId: "ag_legacy_1",
+            command: "rm -rf /tmp/legacy",
+            metadata: readonlyMeta,
+          }),
+          legacyCtx,
+        );
+        expect(legacyDecision).toBeUndefined();
+        expect(legacyRespondSpy).toHaveBeenCalledWith({
+          requestId: "perm_legacy_ro",
+          response: {
+            behavior: "deny",
+            message: expect.stringContaining("Read-only dispatch blocked"),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        expect(planGateSpy).not.toHaveBeenCalled();
+        await teardown();
+        teardown = undefined;
+      } finally {
+        fs.rmSync(legacyTmpDir, { recursive: true, force: true });
+      }
+    } finally {
+      planGateSpy.mockRestore();
+    }
+  });
+
+  it("9. bot_dispatch_agent(create) applies named profile routing, omits pi modeId, persists metadata/labels, logs audit, and emits [Routing] summary", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "claude/sonnet": { family: "anthropic", tier: "standard", caps: { tools: true } },
+      "codex/gpt-5": { family: "openai", tier: "review", caps: { tools: true } },
+      "pi/pi-fast": { family: "pi", tier: "standard", caps: { tools: true } },
+    };
+    settings.presets.review = {
+      ...settings.presets.review!,
+      primary: "claude/sonnet",
+      fallbackChain: [{ provider: "codex/gpt-5", strategy: "peer_first" }],
+      lazyToolConfig: "review.yaml",
+    };
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      primary: "pi/pi-fast",
+      thinkingOptionId: "xhigh",
+    };
+
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const bot = botStore.upsertBot(
+      makeBotDefinition({ id: "router-e2e-bot", ownerMemberId: "alex" }),
+    );
+
+    const createCalls: Array<{
+      config?: { provider?: string; modeId?: string; thinkingOptionId?: string };
+      labels?: Record<string, string>;
+      metadata?: Record<string, unknown>;
+    }> = [];
+    const paseoStub = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "claude",
+              enabled: true,
+              status: "ready",
+              modes: [{ id: "auto", isUnattended: true }],
+              models: [{ id: "sonnet" }],
+            },
+            {
+              provider: "codex",
+              enabled: true,
+              status: "ready",
+              modes: [{ id: "full-access", isUnattended: true }],
+              models: [{ id: "gpt-5" }],
+            },
+            {
+              provider: "pi",
+              enabled: true,
+              status: "ready",
+              modes: [],
+              models: [{ id: "pi-fast", thinkingOptions: [] }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "ws_1", metadata: {} }),
+          current: () => ({ id: "ws_1", metadata: {} }),
+          agents: {
+            create: async (opts: (typeof createCalls)[number]) => {
+              createCalls.push(opts);
+              return { id: `ag_routed_${createCalls.length}` };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "test-host",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      getHostModelRoutingSettings: () => settings,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const ctx = {
+      agent: { id: "ag_caller" },
+      paseo: paseoStub,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof dispatchTool.execute>[1];
+
+    // Heterogeneous review route
+    const reviewRes = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Review diff",
+        profile: "review",
+        producerProvider: "claude/sonnet",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(reviewRes.isError).toBeUndefined();
+    expect(reviewRes.text).toContain("[Routing] preset=review");
+    expect(reviewRes.text).toContain("原计划 claude/sonnet -> 实际 codex/gpt-5");
+    const reviewSc = reviewRes.structuredContent as { routing: AgentRoutingMetadata };
+    expect(reviewSc.routing.actualProvider).toBe("codex/gpt-5");
+    expect(reviewSc.routing.readonly).toBe(true);
+    expect(reviewSc.routing.leaf).toBe(true);
+    expect(createCalls[0]?.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]).toBe("true");
+    expect(createCalls[0]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+    expect(parseAgentRoutingMetadata(createCalls[0]?.metadata)?.lazyToolConfig).toBe("review.yaml");
+    expect(router.getActiveRouting("ag_routed_1")?.actualProvider).toBe("codex/gpt-5");
+
+    // pi omits modeId and unsupported thinkingOptionId
+    const piRes = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Implement change",
+        profile: "impl",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(piRes.isError).toBeUndefined();
+    expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
+    expect("thinkingOptionId" in (createCalls[1]?.config ?? {})).toBe(false);
+    expect(piRes.text).toContain("[Routing] preset=impl");
+
+    // Audit records emitted
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "workspace_lifecycle", limit: 20 })
+        .events.filter((e) => e.action === "bot.routing.selected").length,
+    ).toBe(2);
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.filter((e) => e.action === "bot.routing.fallback").length,
+    ).toBe(1);
+  });
+});
