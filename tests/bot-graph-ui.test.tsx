@@ -3999,4 +3999,168 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
 
     await act(async () => flowTree.unmount());
   });
+
+  it("offsets colliding cross-root target labels vertically when multiple edges converge on the same task", async () => {
+    setPlatformOs("web");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskA = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_a",
+      rootTaskId: "t_a",
+      title: "Root Alpha",
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const taskB = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_b",
+      rootTaskId: "t_b",
+      title: "Root Beta",
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const taskC = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_c",
+      rootTaskId: "t_c",
+      title: "Shared Release Gate",
+      status: "pending" as const,
+      driftState: "none" as const,
+      columnIndex: 1,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "t_a",
+      rootTaskIds: ["t_a", "t_b", "t_c"],
+      rootTask: taskA,
+      tasks: [taskA, taskB, taskC],
+      lanes: [baseFlow.lanes[0]!],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "t_a",
+          rootTask: taskA,
+          tasks: [taskA],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_b",
+          rootTask: taskB,
+          tasks: [taskB],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_c",
+          rootTask: taskC,
+          tasks: [taskC],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [
+        {
+          edgeKey: "cross_a_c",
+          kind: "depends_on" as const,
+          fromTaskId: "t_a",
+          toTaskId: "t_c",
+          crossBot: false,
+          satisfied: false,
+        },
+        {
+          edgeKey: "cross_b_c",
+          kind: "depends_on" as const,
+          fromTaskId: "t_b",
+          toTaskId: "t_c",
+          crossBot: false,
+          satisfied: false,
+        },
+      ],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={[
+            {
+              rootTaskId: "t_a",
+              title: "Root Alpha",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskA.ownerBotId,
+              ownerBotName: taskA.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_b",
+              title: "Root Beta",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskB.ownerBotId,
+              ownerBotName: taskB.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_c",
+              title: "Shared Release Gate",
+              status: "pending",
+              priority: "normal",
+              ownerBotId: taskC.ownerBotId,
+              ownerBotName: taskC.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ]}
+          selectedRootTaskIds={["t_a", "t_b", "t_c"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const labelAC = StyleSheet.flatten(
+      findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_a_c").props
+        .style as never,
+    ) as { top?: number };
+    const labelBC = StyleSheet.flatten(
+      findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_b_c").props
+        .style as never,
+    ) as { top?: number };
+    expect(typeof labelAC.top).toBe("number");
+    expect(typeof labelBC.top).toBe("number");
+    expect(Math.abs(labelBC.top! - labelAC.top!)).toBeGreaterThanOrEqual(20);
+    await act(async () => flowTree.unmount());
+  });
 });

@@ -2,7 +2,7 @@ import React, { act } from "react";
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
 import { StyleSheet, Text } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import zhMessages from "../client/locales/zh-CN.json";
 import type { BotRuntimeSummary } from "../shared/contracts.js";
@@ -212,7 +212,10 @@ import { AgentBotsPanel } from "../client/agent-bots-panel.js";
 import { BatchArchiveBar } from "../client/batch-archive-bar.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
-import { WorkspaceOwnerPopover } from "../client/owner-popover.js";
+import {
+  clearPendingOwnerPopoverIosNavTimerForTests,
+  WorkspaceOwnerPopover,
+} from "../client/owner-popover.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
 
 const TEST_THEME = {
@@ -296,10 +299,15 @@ async function flush() {
 
 describe("Embedded touch targets & readability (Area 5b)", () => {
   beforeEach(() => {
+    clearPendingOwnerPopoverIosNavTimerForTests();
     activeLocale = "en";
     resetTeamCollabHostRegistry();
     vi.clearAllMocks();
     stableComposer.agent.metadata = {};
+  });
+
+  afterEach(() => {
+    clearPendingOwnerPopoverIosNavTimerForTests();
   });
 
   it("maps BotInboxSheet act.status through i18n, tucks reorder into overflow menu, and enforces 44x44 pin/menu targets", async () => {
@@ -643,5 +651,121 @@ describe("Embedded touch targets & readability (Area 5b)", () => {
     await act(async () => panelTree.unmount());
 
     reg.dispose();
+  });
+
+  it("keeps WorkspaceOwnerPopover iOS navigation timer alive across unmount and deduplicates rapid taps", async () => {
+    vi.useFakeTimers();
+    const closeSpy = vi.fn();
+    const openUsageSpy = vi.fn();
+    const openSettingsSpy = vi.fn();
+
+    try {
+      // 1. Deferred callback survives immediate host unmount after close()
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceOwnerPopover
+            context="workspace"
+            workspaceId="ws_pr_1"
+            theme={TEST_THEME}
+            layout={{ compact: true, platform: "ios" }}
+            host={{ id: "m4", label: "m4" }}
+            close={closeSpy}
+            onOpenSettings={openSettingsSpy}
+            onOpenUsage={openUsageSpy}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      const usageBtn = tree.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === enMessages.popover.openUsageAction,
+      )[0]!;
+      act(() => {
+        usageBtn.props.onPress();
+      });
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      act(() => {
+        tree.unmount();
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(openUsageSpy).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(openUsageSpy).toHaveBeenCalledTimes(1);
+
+      openUsageSpy.mockClear();
+
+      // 2. Second tap within 250ms cancels the first and runs only the latest callback
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceOwnerPopover
+            context="workspace"
+            workspaceId="ws_pr_1"
+            theme={TEST_THEME}
+            layout={{ compact: true, platform: "ios" }}
+            host={{ id: "m4", label: "m4" }}
+            close={closeSpy}
+            onOpenSettings={openSettingsSpy}
+            onOpenUsage={openUsageSpy}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const usageBtn2 = tree.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === enMessages.popover.openUsageAction,
+      )[0]!;
+      act(() => {
+        usageBtn2.props.onPress();
+      });
+      act(() => {
+        tree.unmount();
+      });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceOwnerPopover
+            context="workspace"
+            workspaceId="ws_pr_1"
+            theme={TEST_THEME}
+            layout={{ compact: true, platform: "ios" }}
+            host={{ id: "m4", label: "m4" }}
+            close={closeSpy}
+            onOpenSettings={openSettingsSpy}
+            onOpenUsage={openUsageSpy}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const settingsBtn = tree.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === enMessages.popover.openSettingsAction,
+      )[0]!;
+      act(() => {
+        settingsBtn.props.onPress();
+      });
+      act(() => {
+        tree.unmount();
+      });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(openUsageSpy).not.toHaveBeenCalled();
+      expect(openSettingsSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clearPendingOwnerPopoverIosNavTimerForTests();
+      vi.useRealTimers();
+    }
   });
 });

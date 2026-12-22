@@ -156,6 +156,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
+import { ResponsiveSettingsSelect } from "../client/settings-layout-primitives.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
 
 const TEST_THEME = {
@@ -259,6 +260,111 @@ describe("Settings Wave 2 responsive layout & copy", () => {
     });
     const modelSelect = tree.root.find((n) => n.props?.testID === "naming-model-select");
     expect(collectText(modelSelect)).toContain("Inherit default model");
+    await act(async () => tree.unmount());
+  });
+
+  it("expands ResponsiveSettingsSelect inline in compact mode without rendering a nested Modal", async () => {
+    localeState.current = "en";
+    const onValueChange = vi.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(ResponsiveSettingsSelect, {
+          label: "Retention window",
+          value: "30",
+          options: [
+            { label: "30 days", value: "30" },
+            { label: "90 days", value: "90" },
+            { label: "180 days", value: "180" },
+          ],
+          compact: true,
+          theme: TEST_THEME,
+          testID: "test-compact-select",
+          onValueChange,
+        }),
+      );
+    });
+
+    expect(tree.root.findAllByProps({ testID: "mock-modal" })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: "test-compact-select-options" })).toHaveLength(0);
+
+    const trigger = tree.root.find(
+      (n) =>
+        n.props?.testID === "test-compact-select-trigger" && typeof n.props?.onPress === "function",
+    );
+    expect(trigger.props.accessibilityState).toMatchObject({ expanded: false });
+
+    await act(async () => {
+      trigger.props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: "mock-modal" })).toHaveLength(0);
+    expect(trigger.props.accessibilityState).toMatchObject({ expanded: true });
+
+    const optionsPanel = tree.root.find(
+      (n) => n.props?.testID === "test-compact-select-options" && n.props?.style !== undefined,
+    );
+    expect(optionsPanel).toBeDefined();
+    const opt90 = optionsPanel.find(
+      (n) =>
+        n.props?.testID === "test-compact-select-option-90" &&
+        typeof n.props?.onPress === "function",
+    );
+    const optStyleFn = opt90.props.style;
+    const optStyle = StyleSheet.flatten(
+      typeof optStyleFn === "function" ? optStyleFn({ pressed: false }) : optStyleFn,
+    );
+    expect(optStyle?.minHeight).toBeGreaterThanOrEqual(44);
+
+    // Selecting an option emits the new value and collapses the inline panel
+    await act(async () => {
+      opt90.props.onPress();
+    });
+    expect(onValueChange).toHaveBeenCalledWith("90");
+    expect(tree.root.findAllByProps({ testID: "test-compact-select-options" })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: "mock-modal" })).toHaveLength(0);
+
+    // Re-open then tap trigger again to collapse without emitting onValueChange
+    onValueChange.mockClear();
+    await act(async () => {
+      trigger.props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: "test-compact-select-options" })).toHaveLength(1);
+    await act(async () => {
+      trigger.props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: "test-compact-select-options" })).toHaveLength(0);
+    expect(onValueChange).not.toHaveBeenCalled();
+
+    await act(async () => tree.unmount());
+  });
+
+  it("expands naming-model-select inline inside NamingSettingsSection on compact mobile with 0 Modals", async () => {
+    localeState.current = "zh-CN";
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(NamingSettingsSection, {
+          theme: TEST_THEME,
+          layout: MOBILE_LAYOUT,
+          hostNamingSettings: DEFAULT_HOST_NAMING_SETTINGS,
+          hostEditable: true,
+          hostSaving: false,
+          syncableNamingHosts: [],
+          onSaveHostNamingSettings: async () => true,
+        }),
+      );
+    });
+    const trigger = tree.root.find(
+      (n) =>
+        n.props?.testID === "naming-model-select-trigger" && typeof n.props?.onPress === "function",
+    );
+    await act(async () => {
+      trigger.props.onPress();
+    });
+    expect(
+      tree.root.findAllByProps({ testID: "naming-model-select-options" }).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(tree.root.findAllByProps({ testID: "mock-modal" })).toHaveLength(0);
     await act(async () => tree.unmount());
   });
 });

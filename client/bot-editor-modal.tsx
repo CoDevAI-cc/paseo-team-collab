@@ -960,11 +960,13 @@ export function BotEditorModal({
   );
 
   const handleToggleDelegateTarget = (targetBotId: string) => {
+    if (!allowedDelegateBotIds.includes(targetBotId)) {
+      setDelegateAllowlistMode("specific");
+    }
     setAllowedDelegateBotIds((prev) => {
       if (prev.includes(targetBotId)) {
         return prev.filter((id) => id !== targetBotId);
       }
-      setDelegateAllowlistMode("specific");
       return sanitizeAllowedDelegateBotIds([...prev, targetBotId], editingSummary?.bot.id ?? null);
     });
   };

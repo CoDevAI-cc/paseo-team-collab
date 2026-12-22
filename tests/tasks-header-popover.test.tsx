@@ -66,7 +66,11 @@ import {
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
 } from "../client/host-registry.js";
-import { TasksHeaderBadgeIconView, TasksHeaderPopover } from "../client/tasks-header-popover.js";
+import {
+  clearPendingTasksHeaderIosNavTimerForTests,
+  TasksHeaderBadgeIconView,
+  TasksHeaderPopover,
+} from "../client/tasks-header-popover.js";
 import { resetSidebarPreferencesForTests } from "../client/web.js";
 import { BotTaskRecordSchema, type BotRuntimeSummary } from "../shared/contracts.js";
 
@@ -119,12 +123,14 @@ function makeTask(
 
 describe("TasksHeaderPopover regression (Batch 5.4)", () => {
   beforeEach(() => {
+    clearPendingTasksHeaderIosNavTimerForTests();
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
     publishSharedBotSummaries([]);
   });
 
   afterEach(() => {
+    clearPendingTasksHeaderIosNavTimerForTests();
     publishSharedBotSummaries([]);
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
@@ -367,7 +373,7 @@ describe("TasksHeaderPopover regression (Batch 5.4)", () => {
     await act(async () => tree.unmount());
   });
 
-  it("clears the iOS close timer on unmount and before re-scheduling", async () => {
+  it("keeps the iOS close timer alive across unmount and cancels the prior timer on rapid re-trigger", async () => {
     vi.useFakeTimers();
     const openGraphSpy = vi.fn();
     const openWorkbenchSpy = vi.fn();
@@ -394,7 +400,7 @@ describe("TasksHeaderPopover regression (Batch 5.4)", () => {
     };
 
     try {
-      // 1. Unmount clears scheduled timer so delayed action never runs
+      // 1. Immediate host unmount after close() must NOT cancel the deferred navigation callback
       let tree!: TestRenderer.ReactTestRenderer;
       await act(async () => {
         tree = TestRenderer.create(<TasksHeaderPopover {...iosProps} />);
@@ -407,19 +413,25 @@ describe("TasksHeaderPopover regression (Batch 5.4)", () => {
       act(() => {
         openAllBtn.props.onPress();
       });
+      expect(iosProps.close).toHaveBeenCalledTimes(1);
       act(() => {
         tree.unmount();
       });
       act(() => {
-        vi.advanceTimersByTime(500);
+        vi.advanceTimersByTime(200);
       });
       expect(openGraphSpy).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(openGraphSpy).toHaveBeenCalledTimes(1);
 
-      // 2. Re-triggering clears prior timer so only the latest action runs
+      openGraphSpy.mockClear();
+
+      // 2. Rapid reopen + second tap before 250ms cancels the first and runs only the second
       await act(async () => {
         tree = TestRenderer.create(<TasksHeaderPopover {...iosProps} />);
       });
-      const driftBtn = findByTestIdUnique(tree.root, "tasks-header-drift-tsk_drift_1");
       const openAllBtn2 = tree.root.findAll(
         (n) =>
           typeof n.props?.onPress === "function" &&
@@ -427,17 +439,30 @@ describe("TasksHeaderPopover regression (Batch 5.4)", () => {
       )[0]!;
       act(() => {
         openAllBtn2.props.onPress();
-        driftBtn.props.onPress();
       });
-      act(() => {
-        vi.advanceTimersByTime(500);
-      });
-      expect(openGraphSpy).not.toHaveBeenCalled();
-      expect(openWorkbenchSpy).toHaveBeenCalledTimes(1);
       act(() => {
         tree.unmount();
       });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      await act(async () => {
+        tree = TestRenderer.create(<TasksHeaderPopover {...iosProps} />);
+      });
+      const driftBtn = findByTestIdUnique(tree.root, "tasks-header-drift-tsk_drift_1");
+      act(() => {
+        driftBtn.props.onPress();
+      });
+      act(() => {
+        tree.unmount();
+      });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(openGraphSpy).not.toHaveBeenCalled();
+      expect(openWorkbenchSpy).toHaveBeenCalledTimes(1);
     } finally {
+      clearPendingTasksHeaderIosNavTimerForTests();
       vi.useRealTimers();
       reg.dispose();
     }

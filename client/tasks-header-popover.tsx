@@ -30,6 +30,14 @@ import { ActionButton } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
 
 const IOS_SHEET_CLOSE_DELAY_MS = 250;
+let pendingIosCloseNavTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function clearPendingTasksHeaderIosNavTimerForTests(): void {
+  if (pendingIosCloseNavTimer !== null) {
+    clearTimeout(pendingIosCloseNavTimer);
+    pendingIosCloseNavTimer = null;
+  }
+}
 
 export interface TasksHeaderInterventionItem extends BotInboxNeedsInputItem {
   hostId: string;
@@ -282,26 +290,16 @@ export function TasksHeaderPopover({
     void loadAlerts();
   }, [skipAutoLoad, capableHostIdsKey, loadAlerts]);
 
-  const iosCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (iosCloseTimerRef.current !== null) {
-        clearTimeout(iosCloseTimerRef.current);
-        iosCloseTimerRef.current = null;
-      }
-    };
-  }, []);
-
   const runAfterClose = useCallback(
     (action: () => void) => {
+      if (pendingIosCloseNavTimer !== null) {
+        clearTimeout(pendingIosCloseNavTimer);
+        pendingIosCloseNavTimer = null;
+      }
       close();
       if (layout.platform === "ios") {
-        if (iosCloseTimerRef.current !== null) {
-          clearTimeout(iosCloseTimerRef.current);
-        }
-        iosCloseTimerRef.current = setTimeout(() => {
-          iosCloseTimerRef.current = null;
+        pendingIosCloseNavTimer = setTimeout(() => {
+          pendingIosCloseNavTimer = null;
           action();
         }, IOS_SHEET_CLOSE_DELAY_MS);
         return;
@@ -345,18 +343,18 @@ export function TasksHeaderPopover({
 
   const openDriftTask = useCallback(
     (entry: TasksHeaderDriftTaskItem) => {
+      const ownerBotName =
+        summariesRef.current
+          .find((s) => s.hostId === entry.hostId && s.bot.id === entry.task.ownerBotId)
+          ?.bot.name?.trim() ||
+        getCachedBotName(entry.hostId, entry.task.ownerBotId) ||
+        undefined;
       runAfterClose(() => {
         requestFocusBotTask({
           hostId: entry.hostId,
           botId: entry.task.ownerBotId,
           taskId: entry.task.taskId,
         });
-        const ownerBotName =
-          summariesRef.current
-            .find((s) => s.hostId === entry.hostId && s.bot.id === entry.task.ownerBotId)
-            ?.bot.name?.trim() ||
-          getCachedBotName(entry.hostId, entry.task.ownerBotId) ||
-          undefined;
         openHostBotWorkbench({
           hostId: entry.hostId,
           botId: entry.task.ownerBotId,

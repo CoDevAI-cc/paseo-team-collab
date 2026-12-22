@@ -78,6 +78,55 @@ function getRatioPct(done: number, total: number): number {
   return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
 }
 
+const CROSS_ROOT_LABEL_COLLISION_X = 120;
+const CROSS_ROOT_LABEL_COLLISION_Y = 20;
+const CROSS_ROOT_LABEL_STEP_Y = 20;
+
+function hasCrossRootLabelCollision(
+  placed: ReadonlyArray<{ left: number; top: number }>,
+  left: number,
+  top: number,
+): boolean {
+  for (let i = 0; i < placed.length; i += 1) {
+    const item = placed[i]!;
+    if (
+      Math.abs(item.left - left) < CROSS_ROOT_LABEL_COLLISION_X &&
+      Math.abs(item.top - top) < CROSS_ROOT_LABEL_COLLISION_Y
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function layoutCrossRootTargetLabels<
+  T extends { edge: { edgeKey: string }; endX: number; endY: number },
+>(
+  edgePaths: readonly T[],
+  crossRootEdgeKeySet: ReadonlySet<string>,
+  layoutWidth: number,
+): Array<{ ep: T; left: number; top: number }> {
+  const placed: Array<{ left: number; top: number }> = [];
+  const result: Array<{ ep: T; left: number; top: number }> = [];
+  for (let i = 0; i < edgePaths.length; i += 1) {
+    const ep = edgePaths[i]!;
+    if (!crossRootEdgeKeySet.has(ep.edge.edgeKey)) {
+      continue;
+    }
+    const left = Math.min(Math.max(8, ep.endX - 118), Math.max(8, layoutWidth - 134));
+    let top = Math.max(4, ep.endY - 22);
+    let attempts = 0;
+    const maxAttempts = placed.length * 2 + 2;
+    while (hasCrossRootLabelCollision(placed, left, top) && attempts < maxAttempts) {
+      top += CROSS_ROOT_LABEL_STEP_Y;
+      attempts += 1;
+    }
+    placed.push({ left, top });
+    result.push({ ep, left, top });
+  }
+  return result;
+}
+
 function getExecutorMeta(kind: BotTaskExecutorKind) {
   if (kind === "bot") {
     return { icon: "Bot" as const, labelKey: "bots.tasksExecutorBot" as const };
@@ -1190,38 +1239,37 @@ export function BotTaskFlowView({
                 })}
               />
 
-              {dagLayout.edgePaths
-                .filter((ep) => crossRootEdgeKeySet.has(ep.edge.edgeKey))
-                .map((ep) => {
-                  const targetTask = taskById.get(ep.edge.toTaskId);
-                  const edgeColor = resolveFlowEdgeColor(ep.edge, theme, true);
-                  return (
-                    <View
-                      key={`cross-target:${ep.edge.edgeKey}`}
-                      testID={`bot-flow-cross-root-target-${ep.edge.edgeKey}`}
-                      pointerEvents="none"
-                      style={[
-                        styles.crossRootTargetLabel,
-                        {
-                          left: Math.min(
-                            Math.max(8, ep.endX - 118),
-                            Math.max(8, dagLayout.width - 134),
-                          ),
-                          top: Math.max(4, ep.endY - 22),
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: withColorAlpha(edgeColor, 0.55),
-                        },
-                      ]}
+              {layoutCrossRootTargetLabels(
+                dagLayout.edgePaths,
+                crossRootEdgeKeySet,
+                dagLayout.width,
+              ).map(({ ep, left, top }) => {
+                const targetTask = taskById.get(ep.edge.toTaskId);
+                const edgeColor = resolveFlowEdgeColor(ep.edge, theme, true);
+                return (
+                  <View
+                    key={`cross-target:${ep.edge.edgeKey}`}
+                    testID={`bot-flow-cross-root-target-${ep.edge.edgeKey}`}
+                    pointerEvents="none"
+                    style={[
+                      styles.crossRootTargetLabel,
+                      {
+                        left,
+                        top,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: withColorAlpha(edgeColor, 0.55),
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 10, fontWeight: "600", color: edgeColor }}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: 10, fontWeight: "600", color: edgeColor }}
-                      >
-                        {`→ ${targetTask?.title ?? ep.edge.toTaskId}`}
-                      </Text>
-                    </View>
-                  );
-                })}
+                      {`→ ${targetTask?.title ?? ep.edge.toTaskId}`}
+                    </Text>
+                  </View>
+                );
+              })}
 
               {dagLayout.nodeRects.map((rect) => {
                 const task = rect.node;

@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc, useWorkspace, type PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -49,6 +49,14 @@ import {
 } from "./workspace-store.js";
 
 const IOS_SHEET_CLOSE_DELAY_MS = 250;
+let pendingIosCloseNavTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function clearPendingOwnerPopoverIosNavTimerForTests(): void {
+  if (pendingIosCloseNavTimer !== null) {
+    clearTimeout(pendingIosCloseNavTimer);
+    pendingIosCloseNavTimer = null;
+  }
+}
 
 type AssigningTarget = string | null;
 
@@ -395,26 +403,16 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
     credentialSummaryIconColor = theme.colors.statusWarning;
   }
 
-  const iosCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (iosCloseTimerRef.current !== null) {
-        clearTimeout(iosCloseTimerRef.current);
-        iosCloseTimerRef.current = null;
-      }
-    };
-  }, []);
-
   const runAfterClose = useCallback(
     (action: () => void) => {
+      if (pendingIosCloseNavTimer !== null) {
+        clearTimeout(pendingIosCloseNavTimer);
+        pendingIosCloseNavTimer = null;
+      }
       close();
       if (layout.platform === "ios") {
-        if (iosCloseTimerRef.current !== null) {
-          clearTimeout(iosCloseTimerRef.current);
-        }
-        iosCloseTimerRef.current = setTimeout(() => {
-          iosCloseTimerRef.current = null;
+        pendingIosCloseNavTimer = setTimeout(() => {
+          pendingIosCloseNavTimer = null;
           action();
         }, IOS_SHEET_CLOSE_DELAY_MS);
         return;

@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, SettingsRow, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Icon, SettingsRow, SettingsSelect } from "@getpaseo/plugin/client/ui";
 
 export interface ResponsiveSettingsRowProps {
   label: string;
@@ -70,6 +70,12 @@ export function ResponsiveSettingsSelect<Value extends string = string>({
 }: ResponsiveSettingsSelectProps<Value>) {
   const [pickerOpen, setPickerOpen] = useState(false);
 
+  useEffect(() => {
+    if (disabled) {
+      setPickerOpen(false);
+    }
+  }, [disabled]);
+
   if (!compact) {
     return (
       <SettingsSelect
@@ -85,6 +91,7 @@ export function ResponsiveSettingsSelect<Value extends string = string>({
   }
 
   const currentLabel = options.find((opt) => opt.value === value)?.label ?? value;
+  const isExpanded = pickerOpen && !disabled;
 
   return (
     <View testID={testID} style={styles.stackedRow}>
@@ -95,16 +102,17 @@ export function ResponsiveSettingsSelect<Value extends string = string>({
         ) : null}
       </View>
       <Pressable
+        testID={testID ? `${testID}-trigger` : undefined}
         accessibilityRole="button"
         accessibilityLabel={label}
-        accessibilityState={{ disabled, expanded: pickerOpen }}
+        accessibilityState={{ disabled, expanded: isExpanded }}
         disabled={disabled}
-        onPress={() => setPickerOpen(true)}
+        onPress={() => setPickerOpen((prev) => !prev)}
         style={({ pressed }) => [
           styles.selectTrigger,
           {
             backgroundColor: theme.colors.surface0,
-            borderColor: theme.colors.border,
+            borderColor: isExpanded ? theme.colors.accent : theme.colors.border,
             opacity: disabled ? 0.55 : 1,
           },
           pressed && !disabled && styles.pressedDim,
@@ -116,23 +124,29 @@ export function ResponsiveSettingsSelect<Value extends string = string>({
         >
           {currentLabel}
         </Text>
-        <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+        <Icon
+          name={isExpanded ? "ChevronUp" : "ChevronDown"}
+          size={14}
+          color={theme.colors.foregroundMuted}
+        />
       </Pressable>
-      <Modal
-        open={pickerOpen}
-        title={label}
-        onOpenChange={(open) => {
-          if (!open) {
-            setPickerOpen(false);
-          }
-        }}
-      >
-        <Modal.Content contentContainerStyle={styles.modalContent}>
+      {isExpanded ? (
+        <View
+          testID={testID ? `${testID}-options` : undefined}
+          style={[
+            styles.inlineOptionsList,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
           {options.map((opt) => {
             const selected = opt.value === value;
             return (
               <Pressable
                 key={opt.value}
+                testID={testID ? `${testID}-option-${opt.value}` : undefined}
                 accessibilityRole="button"
                 accessibilityState={{ selected }}
                 onPress={() => {
@@ -164,8 +178,8 @@ export function ResponsiveSettingsSelect<Value extends string = string>({
               </Pressable>
             );
           })}
-        </Modal.Content>
-      </Modal>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -211,9 +225,12 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 13,
   },
-  modalContent: {
-    padding: 16,
-    gap: 8,
+  inlineOptionsList: {
+    width: "100%",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 6,
+    gap: 6,
   },
   optionRow: {
     minHeight: 44,
