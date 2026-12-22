@@ -33,6 +33,7 @@ import {
   BotTaskOutboundGroupKindSchema,
   BotTaskRecordSchema,
   deriveBotTaskExecutorKind,
+  deriveBotTaskThreadLifecycleState,
   formatActiveBotTasksPromptBlock,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -5915,5 +5916,811 @@ describe("Batch 3c: bot_task_list thread-scoped default, isolation, closure, and
     expect(listTool.description).toContain('scope="mine"');
     expect(listTool.description).toContain('scope="related"');
     expect(listTool.description).toContain("threadId");
+  });
+});
+
+describe("sourceAgentId implicit source thread binding on task creation", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let taskService: BotTaskService;
+  let teamBot: BotDefinition;
+  let secBot: BotDefinition;
+  let personalAliceBot: BotDefinition;
+
+  const roster: TeamMemberProfile[] = [
+    {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.example",
+      teams: ["release"],
+      enabled: true,
+    },
+    {
+      id: "carol",
+      name: "Carol",
+      email: "carol@acme.example",
+      teams: ["release"],
+      enabled: true,
+    },
+  ];
+
+  const seedHumanThread = (params: {
+    threadId: string;
+    botId: string;
+    agentId: string;
+    title: string;
+    createdByMemberId?: string;
+    isPrimary?: boolean;
+    pinnedAt?: string | null;
+  }) => {
+    memoryStore.upsertThread({
+      threadId: params.threadId,
+      botId: params.botId,
+      agentId: params.agentId,
+      title: params.title,
+      isPrimary: params.isPrimary ?? false,
+      kind: "human",
+      titleSource: "user",
+      pinnedAt: params.pinnedAt ?? null,
+      createdByMemberId: params.createdByMemberId ?? "alice",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:01:00.000Z",
+    });
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-tasks-source-agent-fallback-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    teamBot = botStore.upsertBot(
+      makeBot({
+        id: "team-release",
+        name: "Team Release",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+        primaryAgentId: "ag_team_primary",
+        allowedDelegateBotIds: ["sec-release"],
+      }),
+    );
+    secBot = botStore.upsertBot(
+      makeBot({
+        id: "sec-release",
+        name: "Sec Release",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+        primaryAgentId: "ag_sec_primary",
+      }),
+    );
+    personalAliceBot = botStore.upsertBot(
+      makeBot({
+        id: "alice-private",
+        name: "Alice Private",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_alice_priv_primary",
+      }),
+    );
+    taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => roster,
+    });
+  });
+
+  afterEach(() => {
+    taskService.dispose();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it("auto-binds source_thread_id and origin link via sourceAgentId, context.agent.id, and context.agentId and reaches ready_to_archive", async () => {
+    seedHumanThread({
+      threadId: "thr_opt",
+      botId: teamBot.id,
+      agentId: "ag_opt",
+      title: "Option Agent Thread",
+    });
+    seedHumanThread({
+      threadId: "thr_ctx_nested",
+      botId: teamBot.id,
+      agentId: "ag_ctx_nested",
+      title: "Context Agent Thread",
+    });
+    seedHumanThread({
+      threadId: "thr_ctx_flat",
+      botId: teamBot.id,
+      agentId: "ag_ctx_flat",
+      title: "Context AgentId Thread",
+    });
+
+    const optTool = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceAgentId: "ag_opt",
+    }).find((t) => t.name === "bot_task_create")!;
+    const noBindingTool = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+    }).find((t) => t.name === "bot_task_create")!;
+
+    const cases = [
+      {
+        label: "options.sourceAgentId",
+        tool: optTool,
+        ctx: { paseo: undefined },
+        threadId: "thr_opt",
+        terminalStatus: "done" as const,
+      },
+      {
+        label: "context.agent.id",
+        tool: noBindingTool,
+        ctx: { agent: { id: "ag_ctx_nested" }, paseo: undefined },
+        threadId: "thr_ctx_nested",
+        terminalStatus: "cancelled" as const,
+      },
+      {
+        label: "context.agentId",
+        tool: noBindingTool,
+        ctx: { agentId: "ag_ctx_flat", paseo: undefined },
+        threadId: "thr_ctx_flat",
+        terminalStatus: "done" as const,
+      },
+    ];
+
+    for (const c of cases) {
+      const res = await c.tool.execute(
+        { title: `Task via ${c.label}`, status: "pending" },
+        c.ctx as never,
+      );
+      expect(res.isError).toBeFalsy();
+      const created = (res.structuredContent as { task: BotTaskRecord }).task;
+      expect(created.sourceThreadId).toBe(c.threadId);
+      expect(memoryStore.getTask(created.taskId)?.sourceThreadId).toBe(c.threadId);
+      const links = memoryStore.listTaskLinksForTasks([created.taskId]).get(created.taskId) ?? [];
+      expect(links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "thread",
+            targetId: c.threadId,
+            targetBotId: teamBot.id,
+            relation: "origin",
+          }),
+        ]),
+      );
+
+      await taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: created.taskId,
+        status: c.terminalStatus,
+      });
+      const closure = memoryStore.queryThreadTaskClosures([c.threadId]).get(c.threadId);
+      expect(closure?.allTasksTerminal).toBe(true);
+      const thread = memoryStore.getThread(c.threadId)!;
+      expect(deriveBotTaskThreadLifecycleState({ thread, allTasksTerminal: true })).toBe(
+        "ready_to_archive",
+      );
+    }
+  });
+
+  it("never lets sourceAgentId override an explicit sourceThreadId", async () => {
+    seedHumanThread({
+      threadId: "thr_explicit",
+      botId: teamBot.id,
+      agentId: "ag_explicit",
+      title: "Explicit Thread",
+    });
+    seedHumanThread({
+      threadId: "thr_other_agent",
+      botId: teamBot.id,
+      agentId: "ag_other_agent",
+      title: "Other Agent Thread",
+    });
+
+    const tool = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_explicit",
+      sourceAgentId: "ag_other_agent",
+    }).find((t) => t.name === "bot_task_create")!;
+
+    const res = await tool.execute({ title: "Explicit wins (bot tool)", status: "pending" }, {
+      paseo: undefined,
+    } as never);
+    expect(res.isError).toBeFalsy();
+    const botCreated = (res.structuredContent as { task: BotTaskRecord }).task;
+    expect(botCreated.sourceThreadId).toBe("thr_explicit");
+    const botLinks =
+      memoryStore.listTaskLinksForTasks([botCreated.taskId]).get(botCreated.taskId) ?? [];
+    expect(botLinks.filter((l) => l.kind === "thread").map((l) => l.targetId)).toEqual([
+      "thr_explicit",
+    ]);
+
+    const memberCreated = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Explicit wins (member)",
+      status: "pending",
+      sourceThreadId: "thr_explicit",
+      sourceAgentId: "ag_other_agent",
+    });
+    expect(memberCreated.task.sourceThreadId).toBe("thr_explicit");
+
+    // Invalid / wrong-bot / paseo_archived explicit sourceThreadId with a valid sourceAgentId:
+    // same-bot retains strict validation errors; cross-bot skips binding without falling back to sourceAgentId.
+    seedHumanThread({
+      threadId: "thr_wrong_bot_explicit",
+      botId: secBot.id,
+      agentId: "ag_wrong_bot_explicit",
+      title: "Wrong Bot Explicit",
+    });
+    seedHumanThread({
+      threadId: "thr_archived_explicit",
+      botId: teamBot.id,
+      agentId: "ag_archived_explicit",
+      title: "Archived Explicit",
+    });
+    memoryStore.setThreadArchived(
+      "thr_archived_explicit",
+      true,
+      "paseo_archived",
+      "2026-12-22T00:05:00.000Z",
+    );
+    seedHumanThread({
+      threadId: "thr_priv_valid_fallback",
+      botId: personalAliceBot.id,
+      agentId: "ag_priv_valid_fallback",
+      title: "Private Valid Fallback",
+    });
+    seedHumanThread({
+      threadId: "thr_priv_archived_explicit",
+      botId: personalAliceBot.id,
+      agentId: "ag_priv_archived_explicit",
+      title: "Private Archived Explicit",
+    });
+    memoryStore.setThreadArchived(
+      "thr_priv_archived_explicit",
+      true,
+      "paseo_archived",
+      "2026-12-22T00:05:00.000Z",
+    );
+
+    const sameBotBadCases = [
+      { id: "thr_missing_explicit", pattern: /not found/i },
+      { id: "thr_wrong_bot_explicit", pattern: /belongs to bot/i },
+      { id: "thr_archived_explicit", pattern: /archived/i },
+    ];
+    for (const bad of sameBotBadCases) {
+      await expect(
+        taskService.createTaskForMember({
+          actorMemberId: "alice",
+          ownerBotId: teamBot.id,
+          title: `Same-bot bad explicit ${bad.id}`,
+          status: "pending",
+          sourceThreadId: bad.id,
+          sourceAgentId: "ag_other_agent",
+        }),
+      ).rejects.toThrow(bad.pattern);
+
+      const badTool = createBotTaskTools({
+        bot: teamBot,
+        botStore,
+        botTaskService: taskService,
+        sourceThreadId: bad.id,
+        sourceAgentId: "ag_other_agent",
+      }).find((t) => t.name === "bot_task_create")!;
+      const badRes = await badTool.execute(
+        { title: `Same-bot tool bad explicit ${bad.id}`, status: "pending" },
+        { paseo: undefined } as never,
+      );
+      expect(badRes.isError).toBe(true);
+      expect(badRes.text).toMatch(bad.pattern);
+    }
+
+    const crossBotBadExplicitIds = [
+      "thr_missing_explicit",
+      "thr_wrong_bot_explicit",
+      "thr_priv_archived_explicit",
+    ];
+    for (const badId of crossBotBadExplicitIds) {
+      const crossBadTool = createBotTaskTools({
+        bot: personalAliceBot,
+        botStore,
+        botTaskService: taskService,
+        sourceThreadId: badId,
+        sourceAgentId: "ag_priv_valid_fallback",
+      }).find((t) => t.name === "bot_task_create")!;
+      const crossRes = await crossBadTool.execute(
+        {
+          title: `Cross-bot bad explicit ${badId}`,
+          ownerBotId: teamBot.id,
+          status: "pending",
+        },
+        { paseo: undefined } as never,
+      );
+      expect(crossRes.isError).toBeFalsy();
+      const crossTask = (crossRes.structuredContent as { task: BotTaskRecord }).task;
+      expect(crossTask.sourceThreadId).toBeNull();
+      const crossLinks =
+        memoryStore.listTaskLinksForTasks([crossTask.taskId]).get(crossTask.taskId) ?? [];
+      expect(crossLinks.some((l) => l.kind === "thread")).toBe(false);
+    }
+  });
+
+  it("preserves null source_thread_id, stores caller origin link, redacts private caller thread, and closes caller thread on cross-bot bot_task_create", async () => {
+    seedHumanThread({
+      threadId: "thr_priv_agent",
+      botId: personalAliceBot.id,
+      agentId: "ag_priv_agent",
+      title: "ALICE SECRET AGENT THREAD",
+    });
+    seedHumanThread({
+      threadId: "thr_priv_explicit",
+      botId: personalAliceBot.id,
+      agentId: "ag_priv_explicit",
+      title: "ALICE SECRET EXPLICIT THREAD",
+    });
+
+    const viaAgentTool = createBotTaskTools({
+      bot: personalAliceBot,
+      botStore,
+      botTaskService: taskService,
+      sourceAgentId: "ag_priv_agent",
+    }).find((t) => t.name === "bot_task_create")!;
+
+    const viaExplicitTool = createBotTaskTools({
+      bot: personalAliceBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_priv_explicit",
+    }).find((t) => t.name === "bot_task_create")!;
+
+    const cases = [
+      {
+        tool: viaAgentTool,
+        threadId: "thr_priv_agent",
+        title: "ALICE SECRET AGENT THREAD",
+        taskTitle: "Cross-bot via sourceAgentId",
+        terminalStatus: "done" as const,
+      },
+      {
+        tool: viaExplicitTool,
+        threadId: "thr_priv_explicit",
+        title: "ALICE SECRET EXPLICIT THREAD",
+        taskTitle: "Cross-bot via explicit caller sourceThreadId",
+        terminalStatus: "cancelled" as const,
+      },
+    ];
+
+    for (const c of cases) {
+      const res = await c.tool.execute(
+        { title: c.taskTitle, ownerBotId: teamBot.id, status: "pending" },
+        { paseo: undefined } as never,
+      );
+      expect(res.isError).toBeFalsy();
+      const created = (res.structuredContent as { task: BotTaskRecord }).task;
+      expect(created.sourceThreadId).toBeNull();
+      expect(memoryStore.getTask(created.taskId)?.sourceThreadId).toBeNull();
+      const links = memoryStore.listTaskLinksForTasks([created.taskId]).get(created.taskId) ?? [];
+      expect(links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "thread",
+            targetId: c.threadId,
+            targetBotId: personalAliceBot.id,
+            relation: "origin",
+          }),
+        ]),
+      );
+
+      // Carol can view teamBot tasks but must not see Alice's private caller thread id/title.
+      const listForCarol = await taskService.listTasksForMember({
+        actorMemberId: "carol",
+        botId: teamBot.id,
+        limit: 50,
+      });
+      expect(listForCarol.tasks.some((t) => t.taskId === created.taskId)).toBe(true);
+      const listJson = JSON.stringify(listForCarol);
+      expect(listJson).not.toContain(c.threadId);
+      expect(listJson).not.toContain(c.title);
+
+      const getForCarol = await taskService.getTaskForMember({
+        actorMemberId: "carol",
+        taskId: created.taskId,
+      });
+      expect(getForCarol.detail?.task.taskId).toBe(created.taskId);
+      const getJson = JSON.stringify(getForCarol);
+      expect(getJson).not.toContain(c.threadId);
+      expect(getJson).not.toContain(c.title);
+
+      await taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: created.taskId,
+        status: c.terminalStatus,
+      });
+      const closure = memoryStore.queryThreadTaskClosures([c.threadId]).get(c.threadId);
+      expect(closure?.allTasksTerminal).toBe(true);
+      const thread = memoryStore.getThread(c.threadId)!;
+      expect(deriveBotTaskThreadLifecycleState({ thread, allTasksTerminal: true })).toBe(
+        "ready_to_archive",
+      );
+    }
+  });
+
+  it("handles createTaskForMember and bot_task_create edge cases without misbinding or throwing", async () => {
+    seedHumanThread({
+      threadId: "thr_team_unique",
+      botId: teamBot.id,
+      agentId: "ag_team_unique",
+      title: "Team Unique Thread",
+    });
+    seedHumanThread({
+      threadId: "thr_sec_other",
+      botId: secBot.id,
+      agentId: "ag_sec_other",
+      title: "Sec Thread",
+    });
+    seedHumanThread({
+      threadId: "thr_paseo_arch",
+      botId: teamBot.id,
+      agentId: "ag_paseo_arch",
+      title: "Archived Thread",
+    });
+    memoryStore.setThreadArchived(
+      "thr_paseo_arch",
+      true,
+      "paseo_archived",
+      "2026-12-22T00:05:00.000Z",
+    );
+    seedHumanThread({
+      threadId: "thr_dup_1",
+      botId: teamBot.id,
+      agentId: "ag_dup_shared",
+      title: "Dup 1",
+    });
+    seedHumanThread({
+      threadId: "thr_dup_2",
+      botId: teamBot.id,
+      agentId: "ag_dup_shared",
+      title: "Dup 2",
+    });
+
+    // createTaskForMember: unique same-bot thread auto-binds.
+    const bound = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Member unique bind",
+      status: "pending",
+      sourceAgentId: "ag_team_unique",
+    });
+    expect(bound.task.sourceThreadId).toBe("thr_team_unique");
+    const boundLinks =
+      memoryStore.listTaskLinksForTasks([bound.task.taskId]).get(bound.task.taskId) ?? [];
+    expect(boundLinks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "thread",
+          targetId: "thr_team_unique",
+          targetBotId: teamBot.id,
+          relation: "origin",
+        }),
+      ]),
+    );
+
+    const invalidAgentIds = ["ag_sec_other", "ag_missing", "ag_paseo_arch", "ag_dup_shared"];
+    for (const agentId of invalidAgentIds) {
+      const memberRes = await taskService.createTaskForMember({
+        actorMemberId: "alice",
+        ownerBotId: teamBot.id,
+        title: `Member invalid ${agentId}`,
+        status: "pending",
+        sourceAgentId: agentId,
+      });
+      expect(memberRes.task.sourceThreadId).toBeNull();
+      const memberLinks =
+        memoryStore.listTaskLinksForTasks([memberRes.task.taskId]).get(memberRes.task.taskId) ?? [];
+      expect(memberLinks.some((l) => l.kind === "thread")).toBe(false);
+
+      const createTool = createBotTaskTools({
+        bot: teamBot,
+        botStore,
+        botTaskService: taskService,
+        sourceAgentId: agentId,
+      }).find((t) => t.name === "bot_task_create")!;
+      const toolRes = await createTool.execute(
+        { title: `Bot invalid ${agentId}`, status: "pending" },
+        { paseo: undefined } as never,
+      );
+      expect(toolRes.isError).toBeFalsy();
+      const toolTask = (toolRes.structuredContent as { task: BotTaskRecord }).task;
+      expect(toolTask.sourceThreadId).toBeNull();
+      const toolLinks =
+        memoryStore.listTaskLinksForTasks([toolTask.taskId]).get(toolTask.taskId) ?? [];
+      expect(toolLinks.some((l) => l.kind === "thread")).toBe(false);
+    }
+  });
+
+  it("does not ghost-rebind a task in queryThreadTaskClosures after explicit sourceThreadId null unbind", async () => {
+    seedHumanThread({
+      threadId: "thr_unbind",
+      botId: teamBot.id,
+      agentId: "ag_unbind",
+      title: "Unbind Thread",
+    });
+
+    const createTool = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceAgentId: "ag_unbind",
+    }).find((t) => t.name === "bot_task_create")!;
+    const res = await createTool.execute({ title: "Auto-bound then unbound", status: "pending" }, {
+      paseo: undefined,
+    } as never);
+    expect(res.isError).toBeFalsy();
+    const created = (res.structuredContent as { task: BotTaskRecord }).task;
+    expect(created.sourceThreadId).toBe("thr_unbind");
+    expect(memoryStore.queryThreadTaskClosures(["thr_unbind"]).get("thr_unbind")?.totalCount).toBe(
+      1,
+    );
+
+    const unbound = await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: created.taskId,
+      sourceThreadId: null,
+    });
+    expect(unbound.task.sourceThreadId).toBeNull();
+    expect(memoryStore.getTask(created.taskId)?.sourceThreadId).toBeNull();
+    expect(memoryStore.getTask(created.taskId)?.sourceAgentId).toBe("ag_unbind");
+    const linksAfter =
+      memoryStore.listTaskLinksForTasks([created.taskId]).get(created.taskId) ?? [];
+    expect(linksAfter.some((l) => l.kind === "thread")).toBe(false);
+    expect(memoryStore.queryThreadTaskClosures(["thr_unbind"]).get("thr_unbind")).toBeUndefined();
+  });
+
+  it("handles soft-archived thread probe and reopen best-effort across implicit and cross-bot paths while keeping same-bot explicit strict", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const archivedTs = "2026-12-22T00:05:00.000Z";
+    const emitted: Array<{ taskId: string | null; eventKind: string; botIds: string[] }> = [];
+    taskService.setOnTaskChange((ev) => {
+      emitted.push({ taskId: ev.taskId, eventKind: ev.eventKind, botIds: [...ev.botIds] });
+    });
+
+    const resetSoftArchived = (
+      threadId: string,
+      botId: string,
+      agentId: string,
+      reason: "tasks_completed" | "user" | "auto_stale" = "tasks_completed",
+    ) => {
+      seedHumanThread({
+        threadId,
+        botId,
+        agentId,
+        title: `Soft ${threadId}`,
+      });
+      memoryStore.setThreadArchived(threadId, true, reason, archivedTs);
+    };
+
+    let probeBehavior:
+      | "ok"
+      | "confirmed_dead"
+      | "transient_error"
+      | "unavailable"
+      | "concurrent_paseo_archived" = "ok";
+    let reopenShouldThrow = false;
+    taskService.setThreadReopener(
+      async ({ threadIds, expectedBotId, allowedReasons, probeOnly, skipProbe }) => {
+        if (probeOnly) {
+          if (probeBehavior === "confirmed_dead") {
+            for (const tid of threadIds) {
+              memoryStore.setThreadArchived(tid, true, "paseo_archived", archivedTs);
+            }
+            throw new Error("confirmed_dead: underlying Paseo agent archived");
+          }
+          if (probeBehavior === "transient_error") {
+            throw new Error("transient_error: daemon RPC timeout");
+          }
+          if (probeBehavior === "unavailable") {
+            throw new Error("unavailable: host disconnected");
+          }
+          if (probeBehavior === "concurrent_paseo_archived") {
+            for (const tid of threadIds) {
+              memoryStore.setThreadArchived(tid, true, "paseo_archived", archivedTs);
+            }
+          }
+          return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+        }
+        if (reopenShouldThrow && skipProbe) {
+          throw new Error("reopen_failed: write error after task creation");
+        }
+        const reopenedThreadIds: string[] = [];
+        const reopenedBotIds: string[] = [];
+        for (const tid of threadIds) {
+          const thr = memoryStore.getThread(tid);
+          if (!thr || (expectedBotId && thr.botId !== expectedBotId)) continue;
+          const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+          if (res.reopened && res.thread) {
+            reopenedThreadIds.push(tid);
+            reopenedBotIds.push(res.thread.botId);
+          }
+        }
+        return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
+      },
+    );
+
+    const bestEffortPaths = [
+      {
+        name: "createTaskForMember(sourceAgentId)",
+        botId: teamBot.id,
+        expectSourceThreadId: true,
+        run: async (threadId: string, agentId: string, label: string) => {
+          const res = await taskService.createTaskForMember({
+            actorMemberId: "alice",
+            ownerBotId: teamBot.id,
+            title: `${label} ${threadId}`,
+            status: "pending",
+            sourceAgentId: agentId,
+          });
+          return res.task;
+        },
+      },
+      {
+        name: "same-bot bot_task_create(sourceAgentId)",
+        botId: teamBot.id,
+        expectSourceThreadId: true,
+        run: async (threadId: string, agentId: string, label: string) => {
+          const tool = createBotTaskTools({
+            bot: teamBot,
+            botStore,
+            botTaskService: taskService,
+            sourceAgentId: agentId,
+          }).find((t) => t.name === "bot_task_create")!;
+          const res = await tool.execute({ title: `${label} ${threadId}`, status: "pending" }, {
+            paseo: undefined,
+          } as never);
+          expect(res.isError).toBeFalsy();
+          return (res.structuredContent as { task: BotTaskRecord }).task;
+        },
+      },
+      {
+        name: "cross-bot bot_task_create(sourceAgentId)",
+        botId: personalAliceBot.id,
+        expectSourceThreadId: false,
+        run: async (threadId: string, agentId: string, label: string) => {
+          const tool = createBotTaskTools({
+            bot: personalAliceBot,
+            botStore,
+            botTaskService: taskService,
+            sourceAgentId: agentId,
+          }).find((t) => t.name === "bot_task_create")!;
+          const res = await tool.execute(
+            { title: `${label} ${threadId}`, ownerBotId: teamBot.id, status: "pending" },
+            { paseo: undefined } as never,
+          );
+          expect(res.isError).toBeFalsy();
+          return (res.structuredContent as { task: BotTaskRecord }).task;
+        },
+      },
+      {
+        name: "cross-bot bot_task_create(explicit caller sourceThreadId)",
+        botId: personalAliceBot.id,
+        expectSourceThreadId: false,
+        run: async (threadId: string, _agentId: string, label: string) => {
+          const tool = createBotTaskTools({
+            bot: personalAliceBot,
+            botStore,
+            botTaskService: taskService,
+            sourceThreadId: threadId,
+          }).find((t) => t.name === "bot_task_create")!;
+          const res = await tool.execute(
+            { title: `${label} ${threadId}`, ownerBotId: teamBot.id, status: "pending" },
+            { paseo: undefined } as never,
+          );
+          expect(res.isError).toBeFalsy();
+          return (res.structuredContent as { task: BotTaskRecord }).task;
+        },
+      },
+    ];
+
+    for (let i = 0; i < bestEffortPaths.length; i += 1) {
+      const p = bestEffortPaths[i]!;
+
+      // (a) probe succeeds -> binds and reopens post-write
+      probeBehavior = "ok";
+      reopenShouldThrow = false;
+      const okTid = `thr_be_ok_${i}`;
+      const okAid = `ag_be_ok_${i}`;
+      resetSoftArchived(okTid, p.botId, okAid, "tasks_completed");
+      const okTask = await p.run(okTid, okAid, "ok");
+      expect(okTask.sourceThreadId).toBe(p.expectSourceThreadId ? okTid : null);
+      const okLinks = memoryStore.listTaskLinksForTasks([okTask.taskId]).get(okTask.taskId) ?? [];
+      expect(okLinks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "thread",
+            targetId: okTid,
+            targetBotId: p.botId,
+            relation: "origin",
+          }),
+        ]),
+      );
+      expect(memoryStore.getThread(okTid)?.archivedAt).toBeNull();
+
+      // (b) probe fails or thread concurrently flips to paseo_archived -> skips binding without throwing
+      const failModes = [
+        "confirmed_dead",
+        "transient_error",
+        "unavailable",
+        "concurrent_paseo_archived",
+      ] as const;
+      for (const mode of failModes) {
+        probeBehavior = mode;
+        reopenShouldThrow = false;
+        const failTid = `thr_be_${mode}_${i}`;
+        const failAid = `ag_be_${mode}_${i}`;
+        resetSoftArchived(failTid, p.botId, failAid, "user");
+        const failTask = await p.run(failTid, failAid, mode);
+        expect(failTask.sourceThreadId).toBeNull();
+        expect(memoryStore.getTask(failTask.taskId)?.sourceThreadId).toBeNull();
+        const failLinks =
+          memoryStore.listTaskLinksForTasks([failTask.taskId]).get(failTask.taskId) ?? [];
+        expect(failLinks.some((l) => l.kind === "thread")).toBe(false);
+      }
+
+      // (c) post-write reopen throws -> task creation still succeeds and emits created event
+      probeBehavior = "ok";
+      reopenShouldThrow = true;
+      emitted.length = 0;
+      const postFailTid = `thr_be_post_fail_${i}`;
+      const postFailAid = `ag_be_post_fail_${i}`;
+      resetSoftArchived(postFailTid, p.botId, postFailAid, "auto_stale");
+      const postFailTask = await p.run(postFailTid, postFailAid, "post_fail");
+      expect(postFailTask.sourceThreadId).toBe(p.expectSourceThreadId ? postFailTid : null);
+      expect(
+        emitted.some((ev) => ev.eventKind === "created" && ev.taskId === postFailTask.taskId),
+      ).toBe(true);
+      expect(memoryStore.getThread(postFailTid)?.archivedAt).toBe(archivedTs);
+    }
+
+    // (d) same-bot explicit sourceThreadId hitting soft-archived thread when probe fails still throws and blocks creation
+    probeBehavior = "transient_error";
+    reopenShouldThrow = false;
+    resetSoftArchived("thr_strict_soft", teamBot.id, "ag_strict_soft", "tasks_completed");
+    const taskCountBefore = memoryStore.listTasks({ includeClosed: true, limit: 200 }).totalCount;
+
+    await expect(
+      taskService.createTaskForMember({
+        actorMemberId: "alice",
+        ownerBotId: teamBot.id,
+        title: "Strict member blocked",
+        status: "pending",
+        sourceThreadId: "thr_strict_soft",
+      }),
+    ).rejects.toThrow(/transient_error/i);
+
+    const strictTool = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_strict_soft",
+    }).find((t) => t.name === "bot_task_create")!;
+    const strictRes = await strictTool.execute(
+      { title: "Strict bot tool blocked", status: "pending" },
+      { paseo: undefined } as never,
+    );
+    expect(strictRes.isError).toBe(true);
+    expect(strictRes.text).toMatch(/transient_error/i);
+    expect(memoryStore.listTasks({ includeClosed: true, limit: 200 }).totalCount).toBe(
+      taskCountBefore,
+    );
+    expect(warnSpy).toHaveBeenCalled();
   });
 });

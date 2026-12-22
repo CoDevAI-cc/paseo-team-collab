@@ -986,6 +986,8 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_threads_human_auto_archive
         ON bot_threads(bot_id, last_activity_at ASC)
         WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'human';
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_agent_id
+        ON bot_threads(agent_id);
     `);
 
     const existingEvoCols = new Set(
@@ -1698,6 +1700,22 @@ export class BotMemoryStore {
       )
       .get(agentId) as BotThreadRow | undefined;
     return row ? mapBotThreadRow(row) : null;
+  }
+
+  getUniqueThreadByAgentId(agentId: string): BotThreadSummary | null {
+    if (this.closed) return null;
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE agent_id = ?
+         LIMIT 2`,
+      )
+      .all(cleanAgentId) as unknown as BotThreadRow[];
+    if (rows.length !== 1) return null;
+    return mapBotThreadRow(rows[0]!);
   }
 
   getThreadsByIds(threadIds: readonly string[]): Map<string, BotThreadSummary> {
