@@ -9,6 +9,7 @@ import {
   isBotTaskActiveStatus,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowEdge,
+  type BotGraphTaskFlowLane,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
@@ -127,6 +128,67 @@ function resolveFlowEdgeColor(
   return edge.crossBot ? theme.colors.accent : theme.colors.border;
 }
 
+export interface BotFlowNarrowGroup {
+  botKey: string;
+  botName: string;
+  lane: BotGraphTaskFlowLane | null;
+  tasks: BotGraphTaskFlowNode[];
+}
+
+export function groupFlowTasksByBot(
+  tasks: readonly BotGraphTaskFlowNode[],
+  lanes: readonly BotGraphTaskFlowLane[],
+  unassignedLabel: string,
+): BotFlowNarrowGroup[] {
+  const laneByBotId = new Map<string, BotGraphTaskFlowLane>();
+  lanes.forEach((lane) => {
+    if (lane.botId) {
+      laneByBotId.set(lane.botId, lane);
+    }
+  });
+
+  const groups = new Map<string, BotFlowNarrowGroup>();
+  tasks.forEach((task) => {
+    const rawBotId = task.ownerBotId?.trim() || "";
+    const botKey = rawBotId || "__unassigned__";
+    const existing = groups.get(botKey);
+    if (existing) {
+      existing.tasks.push(task);
+      return;
+    }
+    const lane = rawBotId ? (laneByBotId.get(rawBotId) ?? null) : null;
+    const resolvedName =
+      task.ownerBotName?.trim() || lane?.botName?.trim() || rawBotId || unassignedLabel;
+    groups.set(botKey, {
+      botKey,
+      botName: resolvedName,
+      lane,
+      tasks: [task],
+    });
+  });
+
+  const ordered: BotFlowNarrowGroup[] = [];
+  lanes.forEach((lane) => {
+    const found = groups.get(lane.botId);
+    if (found) {
+      ordered.push(found);
+      groups.delete(lane.botId);
+    }
+  });
+  let unassignedGroup: BotFlowNarrowGroup | null = null;
+  groups.forEach((group) => {
+    if (group.botKey === "__unassigned__") {
+      unassignedGroup = group;
+      return;
+    }
+    ordered.push(group);
+  });
+  if (unassignedGroup) {
+    ordered.push(unassignedGroup);
+  }
+  return ordered;
+}
+
 export function BotTaskFlowView({
   rootTaskChoices,
   selectedRootTaskIds,
@@ -150,6 +212,21 @@ export function BotTaskFlowView({
   const { t } = useTeamCollabTranslation();
   const [localMaxRootsHint, setLocalMaxRootsHint] = useState(false);
   const [collapsedRootKeys, setCollapsedRootKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedBotSections, setCollapsedBotSections] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const toggleBotSectionCollapsed = (scopedKey: string) => {
+    setCollapsedBotSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(scopedKey)) {
+        next.delete(scopedKey);
+      } else {
+        next.add(scopedKey);
+      }
+      return next;
+    });
+  };
 
   const effectiveSelectedRootIds = useMemo<readonly string[]>(() => {
     if (selectedRootTaskIds !== undefined) {
@@ -798,7 +875,7 @@ export function BotTaskFlowView({
   return (
     <View style={styles.root}>
       <View style={styles.toolbarRow}>
-        <View style={styles.selectorGroup}>
+        <View style={[styles.selectorGroup, compactLayout && styles.selectorGroupCompact]}>
           <View style={styles.selectorMetaRow}>
             <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
               {t("botGraph.flowRootSelectorLabel", { max: BOT_GRAPH_TASK_FLOW_MAX_ROOTS })}
@@ -962,43 +1039,45 @@ export function BotTaskFlowView({
         </View>
       ) : null}
 
-      <View style={styles.legendRow}>
-        <View style={styles.legendItem}>
-          <View style={[styles.legendLine, { backgroundColor: theme.colors.border }]} />
-          <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-            {t("botGraph.legendParent")}
-          </Text>
-        </View>
-        <View style={styles.legendItem}>
-          <View style={[styles.legendLine, { backgroundColor: theme.colors.statusWarning }]} />
-          <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-            {t("botGraph.legendDependsUnmet")}
-          </Text>
-        </View>
-        <View style={styles.legendItem}>
-          <View style={[styles.legendLine, { backgroundColor: theme.colors.statusSuccess }]} />
-          <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-            {t("botGraph.legendDependsDone")}
-          </Text>
-        </View>
-        <View style={styles.legendItem}>
-          <View style={[styles.legendLine, { backgroundColor: theme.colors.accent }]} />
-          <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-            {t("botGraph.legendHandoff")}
-          </Text>
-        </View>
-        {isMultiRoot || hasCrossRootEdges ? (
-          <View testID="bot-flow-cross-root-legend" style={styles.legendItem}>
-            <View style={styles.legendDashedRow}>
-              <View style={[styles.legendDashSeg, { backgroundColor: theme.colors.accent }]} />
-              <View style={[styles.legendDashSeg, { backgroundColor: theme.colors.accent }]} />
-            </View>
+      {isWideCanvas ? (
+        <View testID="bot-flow-legend-row" style={styles.legendRow}>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendLine, { backgroundColor: theme.colors.border }]} />
             <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-              {t("botGraph.flowCrossRootDepLegend")}
+              {t("botGraph.legendParent")}
             </Text>
           </View>
-        ) : null}
-      </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendLine, { backgroundColor: theme.colors.statusWarning }]} />
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.legendDependsUnmet")}
+            </Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendLine, { backgroundColor: theme.colors.statusSuccess }]} />
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.legendDependsDone")}
+            </Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendLine, { backgroundColor: theme.colors.accent }]} />
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.legendHandoff")}
+            </Text>
+          </View>
+          {isMultiRoot || hasCrossRootEdges ? (
+            <View testID="bot-flow-cross-root-legend" style={styles.legendItem}>
+              <View style={styles.legendDashedRow}>
+                <View style={[styles.legendDashSeg, { backgroundColor: theme.colors.accent }]} />
+                <View style={[styles.legendDashSeg, { backgroundColor: theme.colors.accent }]} />
+              </View>
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("botGraph.flowCrossRootDepLegend")}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
 
       {loading && (!flow || flow.tasks.length === 0) ? <Loading /> : null}
 
@@ -1154,25 +1233,98 @@ export function BotTaskFlowView({
             const sortedTasks = [...group.tasks].sort(
               (a, b) => a.columnIndex - b.columnIndex || a.treeRowIndex - b.treeRowIndex,
             );
+            const botSections = groupFlowTasksByBot(
+              sortedTasks,
+              group.lanes,
+              t("botGraph.flowUnassignedBotLabel"),
+            );
             return (
               <View key={`narrow-group:${group.rootTaskId}`} style={styles.narrowGroupWrap}>
                 {isMultiRoot ? renderRootBlockHeader(group.rootTaskId, { absolute: false }) : null}
                 {!collapsed
-                  ? sortedTasks.map((task) => (
-                      <View
-                        key={task.taskId}
-                        testID={`bot-flow-card-frame-${task.taskId}`}
-                        style={[
-                          styles.narrowTaskCard,
-                          {
-                            backgroundColor: theme.colors.surface1,
-                            borderColor: renderTaskCardOuterBorder(task),
-                          },
-                        ]}
-                      >
-                        {renderTaskCardContent(task)}
-                      </View>
-                    ))
+                  ? botSections.map((section) => {
+                      const sectionKey = `${hostPrefix}${group.rootTaskId}:${section.botKey}`;
+                      const botCollapsed = collapsedBotSections.has(sectionKey);
+                      return (
+                        <View
+                          key={`bot-section:${sectionKey}`}
+                          testID={`bot-flow-narrow-bot-section-${section.botKey}`}
+                          style={styles.narrowBotSection}
+                        >
+                          <Pressable
+                            testID={`bot-flow-narrow-bot-toggle-${section.botKey}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={`${t("botGraph.flowBotGroupToggleA11y")}: ${section.botName}`}
+                            accessibilityState={{ expanded: !botCollapsed }}
+                            onPress={() => toggleBotSectionCollapsed(sectionKey)}
+                            style={[
+                              styles.narrowBotHeader,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Icon
+                              name={botCollapsed ? "ChevronRight" : "ChevronDown"}
+                              size={13}
+                              color={theme.colors.foregroundMuted}
+                            />
+                            {section.lane?.avatar ? (
+                              <BotAvatar
+                                avatar={section.lane.avatar}
+                                avatarDataUri={section.lane.avatarDataUri}
+                                size={20}
+                                scope={section.lane.scope}
+                                showBadges={false}
+                                theme={theme}
+                              />
+                            ) : (
+                              <Icon name="Bot" size={14} color={theme.colors.accent} />
+                            )}
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.narrowBotHeaderName,
+                                { color: theme.colors.foreground },
+                              ]}
+                            >
+                              {section.botName}
+                            </Text>
+                            <View style={[styles.countChip, { borderColor: theme.colors.border }]}>
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  color: theme.colors.foregroundMuted,
+                                  fontVariant: ["tabular-nums"],
+                                }}
+                              >
+                                {section.tasks.length}
+                              </Text>
+                            </View>
+                          </Pressable>
+                          {!botCollapsed ? (
+                            <View style={styles.narrowBotTasksStack}>
+                              {section.tasks.map((task) => (
+                                <View
+                                  key={task.taskId}
+                                  testID={`bot-flow-card-frame-${task.taskId}`}
+                                  style={[
+                                    styles.narrowTaskCard,
+                                    {
+                                      backgroundColor: theme.colors.surface1,
+                                      borderColor: renderTaskCardOuterBorder(task),
+                                    },
+                                  ]}
+                                >
+                                  {renderTaskCardContent(task)}
+                                </View>
+                              ))}
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })
                   : null}
               </View>
             );
@@ -1199,6 +1351,9 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 220,
     gap: 6,
+  },
+  selectorGroupCompact: {
+    minWidth: 0,
   },
   selectorMetaRow: {
     flexDirection: "row",
@@ -1425,6 +1580,27 @@ const styles = StyleSheet.create({
     paddingBottom: 20,
   },
   narrowGroupWrap: {
+    gap: 8,
+  },
+  narrowBotSection: {
+    gap: 6,
+  },
+  narrowBotHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  narrowBotHeaderName: {
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
+    minWidth: 0,
+  },
+  narrowBotTasksStack: {
     gap: 8,
   },
   narrowTaskCard: {

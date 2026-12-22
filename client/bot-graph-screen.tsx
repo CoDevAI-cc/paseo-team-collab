@@ -723,6 +723,68 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
 
   const wideDesktop = containerWidth >= 1100;
   const selectedKey = getSelectionKey(resolvedSelection);
+  const selectableHostEntries = useMemo(
+    () =>
+      hosts
+        .filter((h) => Boolean(h.hostId))
+        .map((h) => {
+          const hId = h.hostId!;
+          const matchedHost = paseoHosts.find((p) => p.serverId === hId);
+          let hostLabel = hId;
+          if (matchedHost?.label?.trim()) {
+            hostLabel = matchedHost.label.trim();
+          } else if (host.id === hId && host.label?.trim()) {
+            hostLabel = host.label.trim();
+          }
+          return { hId, hostLabel };
+        }),
+    [host.id, host.label, hosts, paseoHosts],
+  );
+
+  const renderHostPills = (compactWrap: boolean) => {
+    if (selectableHostEntries.length <= 1) return null;
+    return (
+      <View
+        testID={compactWrap ? "bot-graph-compact-host-row" : undefined}
+        style={[styles.hostPills, compactWrap && styles.hostPillsCompactRow]}
+      >
+        {selectableHostEntries.map(({ hId, hostLabel }) => {
+          const active = hId === resolvedHostId;
+          return (
+            <Pressable
+              key={hId}
+              testID={`bot-graph-host-pill-${hId}`}
+              accessibilityRole="button"
+              onPress={() => {
+                if (hId !== resolvedHostId) {
+                  setSelectedHostId(hId);
+                }
+              }}
+              style={[
+                styles.hostPill,
+                {
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                  color: theme.colors.foreground,
+                  flexShrink: 1,
+                }}
+              >
+                {hostLabel}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
 
   return (
     <View
@@ -730,119 +792,174 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       onLayout={handleCanvasLayout}
       style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}
     >
-      <View style={[styles.topBar, { borderBottomColor: theme.colors.border }]}>
-        <View style={styles.titleBlock}>
-          <Icon name="GitMerge" size={16} color={theme.colors.accent} />
-          <Text style={{ fontSize: 15, fontWeight: "700", color: theme.colors.foreground }}>
-            {t("botGraph.screenTitle")}
-          </Text>
-          {hosts.filter((h) => Boolean(h.hostId)).length > 1 ? (
-            <View style={styles.hostPills}>
-              {hosts.map((h) => {
-                if (!h.hostId) return null;
-                const hId = h.hostId;
-                const active = hId === resolvedHostId;
-                const matchedHost = paseoHosts.find((p) => p.serverId === hId);
-                let hostLabel = hId;
-                if (matchedHost?.label?.trim()) {
-                  hostLabel = matchedHost.label.trim();
-                } else if (host.id === hId && host.label?.trim()) {
-                  hostLabel = host.label.trim();
-                }
-                return (
-                  <Pressable
-                    key={hId}
-                    testID={`bot-graph-host-pill-${hId}`}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      if (hId !== resolvedHostId) {
-                        setSelectedHostId(hId);
-                      }
-                    }}
-                    style={[
-                      styles.hostPill,
-                      {
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: active ? "600" : "400",
-                        color: theme.colors.foreground,
-                      }}
-                    >
-                      {hostLabel}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-        </View>
-
-        <View style={styles.controlsRow}>
-          <SegmentedTabs<BotGraphViewMode>
-            options={viewOptions}
-            value={viewMode}
-            onChange={(next) => {
-              setViewMode(next);
-              setSelection(null);
-              setPendingHighlightTaskId(null);
-            }}
-            theme={theme}
-            compactLayout={layout.compact}
-          />
-
-          {viewMode === "topology" ? (
-            <Pressable
-              testID="bot-graph-history-toggle"
-              accessibilityRole="button"
-              accessibilityState={{ selected: showHistory30d }}
-              onPress={() => updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })}
-              style={[
-                styles.toggleChip,
-                {
-                  backgroundColor: showHistory30d ? theme.colors.surface2 : theme.colors.surface1,
-                  borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            >
-              <Icon
-                name="Clock"
-                size={12}
-                color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: showHistory30d ? "600" : "400",
-                  color: showHistory30d ? theme.colors.foreground : theme.colors.foregroundMuted,
+      <View
+        testID="bot-graph-topbar"
+        style={[
+          styles.topBar,
+          layout.compact && styles.topBarCompact,
+          { borderBottomColor: theme.colors.border },
+        ]}
+      >
+        {layout.compact ? (
+          <>
+            <View style={styles.compactTitleRow}>
+              <View style={styles.titleBlock}>
+                <Icon name="GitMerge" size={16} color={theme.colors.accent} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.screenTitleText, { color: theme.colors.foreground }]}
+                >
+                  {t("botGraph.screenTitle")}
+                </Text>
+              </View>
+              <ActionButton
+                accessibilityLabel={t("botGraph.refreshAction")}
+                icon="RefreshCw"
+                variant="outline"
+                compactSize
+                theme={theme}
+                compactLayout
+                style={styles.compactRefreshBtn}
+                onPress={() => {
+                  void loadTopology();
+                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+                    void loadTaskFlow(selectedRootTaskIdsRef.current);
+                  }
                 }}
+              />
+            </View>
+            {renderHostPills(true)}
+            <View style={[styles.controlsRow, styles.controlsRowCompact]}>
+              <SegmentedTabs<BotGraphViewMode>
+                options={viewOptions}
+                value={viewMode}
+                onChange={(next) => {
+                  setViewMode(next);
+                  setSelection(null);
+                  setPendingHighlightTaskId(null);
+                }}
+                theme={theme}
+                compactLayout
+              />
+              {viewMode === "topology" ? (
+                <Pressable
+                  testID="bot-graph-history-toggle"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: showHistory30d }}
+                  onPress={() =>
+                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
+                  }
+                  style={[
+                    styles.toggleChip,
+                    {
+                      backgroundColor: showHistory30d
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Clock"
+                    size={12}
+                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: showHistory30d ? "600" : "400",
+                      color: showHistory30d
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("botGraph.historyToggleLabel")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={styles.titleBlock}>
+              <Icon name="GitMerge" size={16} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={[styles.screenTitleText, { color: theme.colors.foreground }]}
               >
-                {t("botGraph.historyToggleLabel")}
+                {t("botGraph.screenTitle")}
               </Text>
-            </Pressable>
-          ) : null}
+              {renderHostPills(false)}
+            </View>
 
-          <ActionButton
-            accessibilityLabel={t("botGraph.refreshAction")}
-            label={layout.compact ? undefined : t("botGraph.refreshAction")}
-            icon="RefreshCw"
-            variant="outline"
-            compactSize
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => {
-              void loadTopology();
-              if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-                void loadTaskFlow(selectedRootTaskIdsRef.current);
-              }
-            }}
-          />
-        </View>
+            <View style={styles.controlsRow}>
+              <SegmentedTabs<BotGraphViewMode>
+                options={viewOptions}
+                value={viewMode}
+                onChange={(next) => {
+                  setViewMode(next);
+                  setSelection(null);
+                  setPendingHighlightTaskId(null);
+                }}
+                theme={theme}
+                compactLayout={false}
+              />
+
+              {viewMode === "topology" ? (
+                <Pressable
+                  testID="bot-graph-history-toggle"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: showHistory30d }}
+                  onPress={() =>
+                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
+                  }
+                  style={[
+                    styles.toggleChip,
+                    {
+                      backgroundColor: showHistory30d
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Clock"
+                    size={12}
+                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: showHistory30d ? "600" : "400",
+                      color: showHistory30d
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("botGraph.historyToggleLabel")}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <ActionButton
+                accessibilityLabel={t("botGraph.refreshAction")}
+                label={t("botGraph.refreshAction")}
+                icon="RefreshCw"
+                variant="outline"
+                compactSize
+                theme={theme}
+                compactLayout={false}
+                onPress={() => {
+                  void loadTopology();
+                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+                    void loadTaskFlow(selectedRootTaskIdsRef.current);
+                  }
+                }}
+              />
+            </View>
+          </>
+        )}
       </View>
 
       {errorMsg ? (
@@ -964,28 +1081,68 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: 1,
   },
+  topBarCompact: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  compactTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    width: "100%",
+  },
+  compactRefreshBtn: {
+    minWidth: 34,
+    minHeight: 34,
+    paddingHorizontal: 0,
+    flexShrink: 0,
+  },
   titleBlock: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  screenTitleText: {
+    fontSize: 15,
+    fontWeight: "700",
+    flexShrink: 1,
   },
   hostPills: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 6,
+    maxWidth: "100%",
+  },
+  hostPillsCompactRow: {
+    width: "100%",
   },
   hostPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 8,
     paddingVertical: 3,
+    maxWidth: "100%",
   },
   controlsRow: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
+  },
+  controlsRowCompact: {
+    width: "100%",
+    justifyContent: "space-between",
   },
   toggleChip: {
     flexDirection: "row",

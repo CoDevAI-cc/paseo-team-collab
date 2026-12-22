@@ -13,7 +13,7 @@ import {
   type PluginHostNavigationActions,
   type PluginHostProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
@@ -27,11 +27,13 @@ import {
   fetchFederatedAuditEvents,
   type FederatedAuditEvent,
   type FederatedAuditResult,
+  type FederatedHostStatus,
 } from "./federated-observability.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import {
   ActionButton,
+  CompactDropdownTrigger,
   monoFontFamily,
   resolveDateRangeFromPreset,
   SegmentedTabs,
@@ -41,6 +43,7 @@ import {
   type SegmentedOption,
   type StatusTone,
 } from "./ui-primitives.js";
+import { setWebElementTitle } from "./web.js";
 
 const AUDIT_PAGE_SIZE = 60;
 const MAX_AUDIT_QUERY_LIMIT = 500;
@@ -51,12 +54,32 @@ const ALL_MEMBERS_FILTER = "__all__" as const;
 type RiskFilterValue = typeof ALL_RISK_FILTER | AuditRiskLevel;
 type CategoryFilterValue = typeof ALL_CATEGORY_FILTER | AuditCategory;
 
+export function formatTruncatedDeviceId(deviceReaderId: string): string {
+  return deviceReaderId.length > 12 ? `${deviceReaderId.slice(0, 12)}…` : deviceReaderId;
+}
+
+export function countActiveAuditFilters(state: {
+  rangePreset: DateRangePreset;
+  riskFilter: string;
+  categoryFilter: string;
+  memberFilter: string;
+}): number {
+  let count = 0;
+  if (state.rangePreset !== "7d") count += 1;
+  if (state.riskFilter !== ALL_RISK_FILTER) count += 1;
+  if (state.categoryFilter !== ALL_CATEGORY_FILTER) count += 1;
+  if (state.memberFilter !== ALL_MEMBERS_FILTER) count += 1;
+  return count;
+}
+
 export interface AuditViewProps {
   teamHosts: readonly TeamCollabHostEntry[];
   hostLabels: ReadonlyMap<string, string>;
   selectedHostId: string | null;
   currentHostId: string | null;
   showHostBadge: boolean;
+  hideDegradedBanner?: boolean;
+  onDegradedHostsChange?: (hosts: readonly FederatedHostStatus[]) => void;
   memberOptions: readonly { value: string; label: string; isBot?: boolean }[];
   refreshTick: number;
   navigation?: PluginHostNavigationActions;
@@ -154,6 +177,8 @@ export const AuditView = memo(function AuditView({
   selectedHostId,
   currentHostId,
   showHostBadge,
+  hideDegradedBanner = false,
+  onDegradedHostsChange,
   memberOptions,
   refreshTick,
   navigation,
@@ -178,6 +203,19 @@ export const AuditView = memo(function AuditView({
   const [loading, setLoading] = useState(true);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<UsageExportFormat | null>(null);
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [memberModalOpen, setMemberModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const auditReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const dateRange = useMemo(() => {
     void refreshTick;
@@ -196,7 +234,7 @@ export const AuditView = memo(function AuditView({
   }, [searchDraft]);
 
   useEffect(() => {
-    let cancelled = false;
+    const seq = ++auditReqSeqRef.current;
     setLoading(true);
     setErrorText(null);
 
@@ -223,15 +261,13 @@ export const AuditView = memo(function AuditView({
             selectedHostId,
             query: queryInput,
           });
-          if (!cancelled) {
-            setAuditData(res);
-            setLoading(false);
-          }
+          if (!mountedRef.current || seq !== auditReqSeqRef.current) return;
+          setAuditData(res);
           return;
         }
 
         const direct = await queryAuditDirect(queryInput);
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== auditReqSeqRef.current) return;
         const resolvedId = currentHostId ?? "local";
         const resolvedLabel = hostLabels.get(resolvedId) ?? resolvedId;
         setAuditData({
@@ -255,17 +291,19 @@ export const AuditView = memo(function AuditView({
           ],
           degradedHosts: [],
         });
-        setLoading(false);
       } catch (err) {
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== auditReqSeqRef.current) return;
         setErrorText(err instanceof Error ? err.message : String(err));
-        setLoading(false);
+      } finally {
+        if (mountedRef.current && seq === auditReqSeqRef.current) {
+          setLoading(false);
+        }
       }
     };
 
     void run();
     return () => {
-      cancelled = true;
+      auditReqSeqRef.current += 1;
     };
   }, [
     appliedSearch,
@@ -388,9 +426,105 @@ export const AuditView = memo(function AuditView({
   const unsupportedHosts = degradedList.filter((h) => h.mode === "basic");
   const listSep = t("usage.listSeparator");
 
+  useEffect(() => {
+    onDegradedHostsChange?.(auditData?.degradedHosts ?? []);
+  }, [auditData?.degradedHosts, onDegradedHostsChange]);
+
+  useEffect(() => {
+    return () => {
+      onDegradedHostsChange?.([]);
+    };
+  }, [onDegradedHostsChange]);
+
+  const activeFilterCount = useMemo(
+    () =>
+      countActiveAuditFilters({
+        rangePreset,
+        riskFilter,
+        categoryFilter,
+        memberFilter,
+      }),
+    [categoryFilter, memberFilter, rangePreset, riskFilter],
+  );
+
+  const selectedCategoryLabel =
+    categoryOptions.find((opt) => opt.value === categoryFilter)?.label ?? t("audit.catAll");
+  const selectedMemberLabel =
+    memberOptions.find((opt) => opt.value === memberFilter)?.label ?? t("usage.memberAll");
+
+  const handleResetFilters = useCallback(() => {
+    setRangePreset("7d");
+    setRiskFilter(ALL_RISK_FILTER);
+    setCategoryFilter(ALL_CATEGORY_FILTER);
+    setMemberFilter(ALL_MEMBERS_FILTER);
+    setSearchDraft("");
+    setAppliedSearch("");
+  }, []);
+
+  const searchInputControl = (compactMode: boolean) => (
+    <View
+      style={[
+        compactMode ? styles.searchWrapCompact : styles.searchWrap,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+        },
+      ]}
+    >
+      <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
+      <TextInput
+        value={searchDraft}
+        onChangeText={setSearchDraft}
+        placeholder={t("audit.searchPlaceholder")}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        style={[styles.searchInput, { color: theme.colors.foreground }]}
+        onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+          const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+            isComposing?: boolean;
+          };
+          if (nativeEvt.isComposing || searchImeComposingRef.current) return;
+          if (nativeEvt.key === "Enter") {
+            setAppliedSearch(searchDraft.trim());
+          }
+        }}
+        onSubmitEditing={() => {
+          if (!searchImeComposingRef.current) {
+            setAppliedSearch(searchDraft.trim());
+          }
+        }}
+        {...(Platform.OS === "web"
+          ? ({
+              onCompositionStart: () => {
+                searchImeComposingRef.current = true;
+              },
+              onCompositionEnd: () => {
+                searchImeComposingRef.current = false;
+              },
+            } as Record<string, unknown>)
+          : {})}
+      />
+      {searchDraft ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebarView.searchClear")}
+          onPress={() => {
+            setSearchDraft("");
+            setAppliedSearch("");
+          }}
+        >
+          <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+
+  const exportTriggerLabel = exportingFormat
+    ? t("usage.copyingAction")
+    : t("audit.exportMenuTrigger");
+
   return (
-    <View style={styles.rootStack}>
-      {offlineHosts.length > 0 ? (
+    <View style={[styles.rootStack, layout.compact && styles.rootStackCompact]}>
+      {!hideDegradedBanner && offlineHosts.length > 0 ? (
         <View
           style={[
             styles.noticeCard,
@@ -405,7 +539,7 @@ export const AuditView = memo(function AuditView({
         </View>
       ) : null}
 
-      {unsupportedHosts.length > 0 ? (
+      {!hideDegradedBanner && unsupportedHosts.length > 0 ? (
         <View
           style={[
             styles.noticeCard,
@@ -420,139 +554,343 @@ export const AuditView = memo(function AuditView({
         </View>
       ) : null}
 
-      <View style={styles.toolbarBlock}>
-        <View style={styles.toolbarTopRow}>
-          <SegmentedTabs<DateRangePreset>
-            options={rangeOptions}
-            value={rangePreset}
-            onChange={setRangePreset}
+      {layout.compact ? (
+        <View testID="audit-compact-toolbar" style={styles.compactToolbarRow}>
+          {searchInputControl(true)}
+          <CompactDropdownTrigger
+            testID="audit-mobile-filter-trigger"
+            icon="SlidersHorizontal"
+            label={
+              activeFilterCount > 0
+                ? t("audit.filterTriggerWithCount", { count: activeFilterCount })
+                : t("audit.filterTrigger")
+            }
+            tone={activeFilterCount > 0 ? "accent" : "default"}
+            compactLayout
             theme={theme}
-            compactLayout={layout.compact}
+            onPress={() => setFilterModalOpen(true)}
           />
-          <View style={styles.exportRow}>
-            <ActionButton
-              label={
-                exportingFormat === "csv" ? t("usage.copyingAction") : t("audit.exportCsvAction")
-              }
+          <CompactDropdownTrigger
+            testID="audit-export-trigger"
+            icon="Download"
+            label={exportTriggerLabel}
+            compactLayout
+            disabled={exportingFormat !== null}
+            theme={theme}
+            onPress={() => setExportModalOpen(true)}
+          />
+        </View>
+      ) : (
+        <View style={styles.toolbarBlock}>
+          <View style={styles.toolbarTopRow}>
+            <View style={styles.toolbarLeftGroup}>
+              <SegmentedTabs<DateRangePreset>
+                options={rangeOptions}
+                value={rangePreset}
+                onChange={setRangePreset}
+                theme={theme}
+                compactLayout={false}
+              />
+              <SegmentedTabs<RiskFilterValue>
+                options={riskOptions}
+                value={riskFilter}
+                onChange={setRiskFilter}
+                theme={theme}
+                compactLayout={false}
+              />
+            </View>
+            <CompactDropdownTrigger
+              testID="audit-export-trigger"
               icon="Download"
-              variant="secondary"
-              compactSize
+              label={exportTriggerLabel}
+              compactLayout={false}
               disabled={exportingFormat !== null}
               theme={theme}
-              compactLayout={layout.compact}
-              onPress={() => void handleExport("csv")}
-            />
-            <ActionButton
-              label={
-                exportingFormat === "json" ? t("usage.copyingAction") : t("audit.exportJsonAction")
-              }
-              icon="Download"
-              variant="outline"
-              compactSize
-              disabled={exportingFormat !== null}
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={() => void handleExport("json")}
+              onPress={() => setExportModalOpen(true)}
             />
           </View>
-        </View>
 
-        <View style={styles.toolbarTopRow}>
-          <SegmentedTabs<RiskFilterValue>
-            options={riskOptions}
-            value={riskFilter}
-            onChange={setRiskFilter}
-            theme={theme}
-            compactLayout={layout.compact}
-          />
-
-          <View
-            style={[
-              styles.searchWrap,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
-            <TextInput
-              value={searchDraft}
-              onChangeText={setSearchDraft}
-              placeholder={t("audit.searchPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[styles.searchInput, { color: theme.colors.foreground }]}
-              onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-                const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
-                  isComposing?: boolean;
-                };
-                if (nativeEvt.isComposing || searchImeComposingRef.current) return;
-                if (nativeEvt.key === "Enter") {
-                  setAppliedSearch(searchDraft.trim());
-                }
-              }}
-              onSubmitEditing={() => {
-                if (!searchImeComposingRef.current) {
-                  setAppliedSearch(searchDraft.trim());
-                }
-              }}
-              {...(Platform.OS === "web"
-                ? ({
-                    onCompositionStart: () => {
-                      searchImeComposingRef.current = true;
-                    },
-                    onCompositionEnd: () => {
-                      searchImeComposingRef.current = false;
-                    },
-                  } as Record<string, unknown>)
-                : {})}
+          <View style={styles.toolbarSecondRow}>
+            {searchInputControl(false)}
+            <CompactDropdownTrigger
+              testID="audit-category-trigger"
+              label={t("audit.categoryTriggerLabel", { value: selectedCategoryLabel })}
+              tone={categoryFilter !== ALL_CATEGORY_FILTER ? "accent" : "default"}
+              compactLayout={false}
+              theme={theme}
+              onPress={() => setCategoryModalOpen(true)}
             />
-            {searchDraft ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("sidebarView.searchClear")}
-                onPress={() => {
-                  setSearchDraft("");
-                  setAppliedSearch("");
-                }}
-              >
-                <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-              </Pressable>
+            <CompactDropdownTrigger
+              testID="audit-member-trigger"
+              label={t("audit.memberTriggerLabel", { value: selectedMemberLabel })}
+              tone={memberFilter !== ALL_MEMBERS_FILTER ? "accent" : "default"}
+              compactLayout={false}
+              theme={theme}
+              onPress={() => setMemberModalOpen(true)}
+            />
+            {activeFilterCount > 0 || appliedSearch ? (
+              <ActionButton
+                label={t("audit.resetFiltersAction")}
+                variant="ghost"
+                compactSize
+                theme={theme}
+                compactLayout={false}
+                onPress={handleResetFilters}
+              />
             ) : null}
           </View>
         </View>
+      )}
 
-        <View style={styles.chipWrapRow}>
+      <Modal
+        open={filterModalOpen}
+        onOpenChange={setFilterModalOpen}
+        title={t("audit.filterModalTitle")}
+      >
+        <Modal.Content contentContainerStyle={styles.modalStack}>
+          <View style={styles.modalSection}>
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("audit.filterTimeRangeLabel")}
+            </Text>
+            <View style={styles.chipWrapRow}>
+              {rangeOptions.map((opt) => (
+                <FilterChip
+                  key={opt.value}
+                  label={opt.label}
+                  selected={rangePreset === opt.value}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setRangePreset(opt.value)}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={styles.modalSection}>
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("audit.filterRiskLabel")}
+            </Text>
+            <View style={styles.chipWrapRow}>
+              {riskOptions.map((opt) => (
+                <FilterChip
+                  key={opt.value}
+                  label={opt.label}
+                  selected={riskFilter === opt.value}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setRiskFilter(opt.value)}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={styles.modalSection}>
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("audit.filterCategoryLabel")}
+            </Text>
+            <View style={styles.chipWrapRow}>
+              {categoryOptions.map((opt) => (
+                <FilterChip
+                  key={opt.value}
+                  label={opt.label}
+                  selected={categoryFilter === opt.value}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setCategoryFilter(opt.value)}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={styles.modalSection}>
+            <Text style={[styles.modalSectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("audit.filterMemberLabel")}
+            </Text>
+            <View style={styles.chipWrapRow}>
+              {memberOptions.map((opt) => (
+                <FilterChip
+                  key={opt.value}
+                  label={opt.label}
+                  icon={opt.isBot ? "Bot" : undefined}
+                  selected={memberFilter === opt.value}
+                  mono={opt.value !== ALL_MEMBERS_FILTER ? mono : undefined}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setMemberFilter(opt.value)}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={[styles.modalFooterRow, { borderTopColor: theme.colors.border }]}>
+            <ActionButton
+              label={t("audit.resetFiltersAction")}
+              variant="outline"
+              compactSize
+              disabled={activeFilterCount === 0 && !searchDraft && !appliedSearch}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={handleResetFilters}
+            />
+            <ActionButton
+              label={t("audit.filterDoneAction")}
+              variant="primary"
+              compactSize
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => setFilterModalOpen(false)}
+            />
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        open={categoryModalOpen}
+        onOpenChange={setCategoryModalOpen}
+        title={t("audit.categoryPickerTitle")}
+      >
+        <Modal.Content contentContainerStyle={styles.pickerModalList}>
           {categoryOptions.map((opt) => {
             const selected = categoryFilter === opt.value;
             return (
-              <FilterChip
+              <Pressable
                 key={opt.value}
-                label={opt.label}
-                selected={selected}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => setCategoryFilter(opt.value)}
-              />
+                accessibilityRole="button"
+                accessibilityLabel={opt.label}
+                accessibilityState={{ selected }}
+                onPress={() => {
+                  setCategoryFilter(opt.value);
+                  setCategoryModalOpen(false);
+                }}
+                style={({ pressed }) => [
+                  styles.pickerMenuRow,
+                  {
+                    backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                  },
+                  pressed && { opacity: 0.78 },
+                ]}
+              >
+                <Text style={[styles.pickerMenuLabel, { color: theme.colors.foreground }]}>
+                  {opt.label}
+                </Text>
+                {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+              </Pressable>
             );
           })}
-        </View>
+        </Modal.Content>
+      </Modal>
 
-        <View style={styles.chipWrapRow}>
-          {memberOptions.map((opt) => (
-            <FilterChip
-              key={opt.value}
-              label={opt.label}
-              icon={opt.isBot ? "Bot" : undefined}
-              selected={memberFilter === opt.value}
-              mono={opt.value !== ALL_MEMBERS_FILTER ? mono : undefined}
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={() => setMemberFilter(opt.value)}
-            />
-          ))}
-        </View>
-      </View>
+      <Modal
+        open={memberModalOpen}
+        onOpenChange={setMemberModalOpen}
+        title={t("audit.memberPickerTitle")}
+      >
+        <Modal.Content contentContainerStyle={styles.pickerModalList}>
+          {memberOptions.map((opt) => {
+            const selected = memberFilter === opt.value;
+            return (
+              <Pressable
+                key={opt.value}
+                accessibilityRole="button"
+                accessibilityLabel={opt.label}
+                accessibilityState={{ selected }}
+                onPress={() => {
+                  setMemberFilter(opt.value);
+                  setMemberModalOpen(false);
+                }}
+                style={({ pressed }) => [
+                  styles.pickerMenuRow,
+                  {
+                    backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                  },
+                  pressed && { opacity: 0.78 },
+                ]}
+              >
+                <View style={styles.pickerMenuLeft}>
+                  {opt.isBot ? (
+                    <Icon name="Bot" size={13} color={theme.colors.foregroundMuted} />
+                  ) : null}
+                  <Text
+                    style={[
+                      styles.pickerMenuLabel,
+                      {
+                        color: theme.colors.foreground,
+                        fontFamily: opt.value !== ALL_MEMBERS_FILTER ? mono : undefined,
+                      },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </View>
+                {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+              </Pressable>
+            );
+          })}
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        open={exportModalOpen}
+        onOpenChange={setExportModalOpen}
+        title={t("audit.exportMenuTitle")}
+      >
+        <Modal.Content contentContainerStyle={styles.pickerModalList}>
+          <Pressable
+            testID="audit-export-option-csv"
+            accessibilityRole="button"
+            accessibilityLabel={t("audit.exportCsvAction")}
+            disabled={exportingFormat !== null}
+            onPress={() => {
+              setExportModalOpen(false);
+              void handleExport("csv");
+            }}
+            style={({ pressed }) => [
+              styles.pickerMenuRow,
+              {
+                backgroundColor: "transparent",
+                borderColor: theme.colors.border,
+                opacity: exportingFormat !== null ? 0.5 : 1,
+              },
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <View style={styles.pickerMenuLeft}>
+              <Icon name="Download" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.pickerMenuLabel, { color: theme.colors.foreground }]}>
+                {t("audit.exportCsvAction")}
+              </Text>
+            </View>
+          </Pressable>
+          <Pressable
+            testID="audit-export-option-json"
+            accessibilityRole="button"
+            accessibilityLabel={t("audit.exportJsonAction")}
+            disabled={exportingFormat !== null}
+            onPress={() => {
+              setExportModalOpen(false);
+              void handleExport("json");
+            }}
+            style={({ pressed }) => [
+              styles.pickerMenuRow,
+              {
+                backgroundColor: "transparent",
+                borderColor: theme.colors.border,
+                opacity: exportingFormat !== null ? 0.5 : 1,
+              },
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <View style={styles.pickerMenuLeft}>
+              <Icon name="Download" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.pickerMenuLabel, { color: theme.colors.foreground }]}>
+                {t("audit.exportJsonAction")}
+              </Text>
+            </View>
+          </Pressable>
+        </Modal.Content>
+      </Modal>
 
       {errorText ? (
         <View
@@ -740,8 +1078,10 @@ const AuditEventRow = memo(function AuditEventRow({
 
   return (
     <View
+      testID={`audit-event-row-${event.auditId}`}
       style={[
         styles.eventRow,
+        compact && styles.eventRowCompact,
         {
           borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
           borderTopColor: theme.colors.border,
@@ -834,9 +1174,18 @@ const AuditEventRow = memo(function AuditEventRow({
         ) : null}
         {event.deviceReaderId ? (
           <Text
+            ref={
+              Platform.OS === "web"
+                ? (node: unknown) => {
+                    setWebElementTitle(node, event.deviceReaderId ?? undefined);
+                  }
+                : undefined
+            }
+            testID={`audit-device-id-${event.auditId}`}
+            accessibilityLabel={t("audit.deviceTag", { id: event.deviceReaderId })}
             style={[styles.subMetaText, { color: theme.colors.foregroundMuted, fontFamily: mono }]}
           >
-            {t("audit.deviceTag", { id: event.deviceReaderId.slice(0, 12) })}
+            {t("audit.deviceTag", { id: formatTruncatedDeviceId(event.deviceReaderId) })}
           </Text>
         ) : null}
         <Text
@@ -869,6 +1218,9 @@ const styles = StyleSheet.create({
   rootStack: {
     gap: 16,
   },
+  rootStackCompact: {
+    gap: 10,
+  },
   noticeCard: {
     borderRadius: 12,
     borderWidth: 1,
@@ -878,17 +1230,29 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
+  compactToolbarRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   toolbarBlock: {
-    gap: 12,
+    gap: 8,
   },
   toolbarTopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
-    gap: 12,
+    gap: 8,
   },
-  exportRow: {
+  toolbarLeftGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    flexShrink: 1,
+  },
+  toolbarSecondRow: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
@@ -899,17 +1263,71 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 10,
-    minHeight: 32,
-    minWidth: 220,
+    minHeight: 30,
+    minWidth: 200,
     flexGrow: 1,
     maxWidth: 380,
     borderRadius: 8,
     borderWidth: 1,
   },
+  searchWrapCompact: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    minHeight: 34,
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
   searchInput: {
     flex: 1,
+    minWidth: 0,
     fontSize: 12,
     paddingVertical: 4,
+  },
+  modalStack: {
+    gap: 14,
+  },
+  modalSection: {
+    gap: 8,
+  },
+  modalSectionLabel: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  modalFooterRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  pickerModalList: {
+    gap: 6,
+  },
+  pickerMenuRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  pickerMenuLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  pickerMenuLabel: {
+    fontSize: 13,
+    fontWeight: "500",
   },
   chipWrapRow: {
     flexDirection: "row",
@@ -958,6 +1376,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 12,
     gap: 8,
+  },
+  eventRowCompact: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
   },
   metaRow: {
     flexDirection: "row",
