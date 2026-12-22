@@ -24,7 +24,13 @@ import {
   type BotWritePolicy,
 } from "../shared/contracts.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
-import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
+import {
+  BotEvolutionProposalsCard,
+  enableBotPeriodicLearning,
+  EvolutionProposalItem,
+  isEvolutionProposalPromotableToHub,
+} from "./bot-evolution-proposals.js";
+import { BotHubPromoteModal } from "./bot-hub-promote-modal.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { setWebElementTitle } from "./web.js";
@@ -131,6 +137,11 @@ export function BotSkillsTriggersPanels({
   const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
+
+  useEffect(() => {
+    setPromoteProposal(null);
+  }, [bot.id]);
 
   // Private skill draft & bundle reference management
   const [newSkillId, setNewSkillId] = useState("");
@@ -866,6 +877,14 @@ export function BotSkillsTriggersPanels({
     const pendingSkillProposals = evolutionProposals.filter(
       (p) => p.status === "pending" && p.target === "private_skill",
     );
+    const showPromotableSection =
+      canEdit &&
+      Boolean(actorMemberId) &&
+      Boolean(hostEntry.promoteHubSkill) &&
+      bot.hubBinding?.state !== "detached";
+    const promotableProposals = showPromotableSection
+      ? evolutionProposals.filter((p) => isEvolutionProposalPromotableToHub(p))
+      : [];
 
     return (
       <View style={styles.section}>
@@ -875,6 +894,44 @@ export function BotSkillsTriggersPanels({
           canEdit={canEdit}
           busy={busy}
           onResolve={(proposal, decision) => void handleResolveSkillProposal(proposal, decision)}
+        />
+
+        {promotableProposals.length > 0 ? (
+          <View
+            testID="hub-promotable-proposals-section"
+            style={[
+              styles.card,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+            ]}
+          >
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("bots.hubPromotableSectionTitle", { count: promotableProposals.length })}
+            </Text>
+            {promotableProposals.map((proposal) => (
+              <EvolutionProposalItem
+                key={proposal.proposalId}
+                theme={theme}
+                proposal={proposal}
+                canEdit={canEdit}
+                busy={busy}
+                onPromoteToHub={(item) => {
+                  const full = promotableProposals.find((p) => p.proposalId === item.proposalId);
+                  if (full) setPromoteProposal(full);
+                }}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        <BotHubPromoteModal
+          open={promoteProposal !== null}
+          theme={theme}
+          hostEntry={hostEntry}
+          bot={bot}
+          actorMemberId={actorMemberId}
+          proposal={promoteProposal}
+          skills={skills}
+          onClose={() => setPromoteProposal(null)}
         />
 
         <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>

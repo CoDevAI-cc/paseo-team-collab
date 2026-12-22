@@ -51,6 +51,8 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseHubBlueprintPreview,
+  buildShowcaseHubPromoteResult,
   buildShowcasePendingEvolutions,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
@@ -2022,6 +2024,86 @@ export function initShowcaseHostRegistry(): void {
           proposals: [],
         };
       },
+      previewHubBlueprint: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        return buildShowcaseHubBlueprintPreview(
+          live ? { id: live.bot.id, hubBinding: live.bot.hubBinding } : { id: input.botId },
+          Boolean(input.forceRefresh),
+        );
+      },
+      applyHubBlueprint: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        if (!live?.bot.hubBinding) {
+          return { status: "standalone", reason: "no_binding" };
+        }
+        if (live.bot.hubBinding.state === "detached") {
+          return { status: "standalone", reason: "detached" };
+        }
+        const nowIso = new Date().toISOString();
+        const nextDigest = input.expectedDetailDigest;
+        upsertPreviewBot({
+          ...live,
+          bot: {
+            ...live.bot,
+            hubBinding: {
+              ...live.bot.hubBinding,
+              lastSyncedDigest: nextDigest,
+              lastSyncedDetailDigest: nextDigest,
+              lastSyncedAt: nowIso,
+              lastSeenDigest: nextDigest,
+              lastSeenAt: nowIso,
+            },
+            updatedAt: nowIso,
+          },
+        });
+        return {
+          status: "ok",
+          applied: true,
+          notModified: false,
+          httpStatus: 200,
+          blueprintId: live.bot.hubBinding.blueprintId,
+          resolvedBlueprintId: 108,
+          blueprintSlug: "release-conductor",
+          blueprintName: "Acme Release Conductor",
+          blueprintContentSha256: nextDigest,
+          detailContentSha256: nextDigest,
+          styleContentSha256: "f0e1d2c3b4a59687",
+          syncedAt: nowIso,
+          soulUpdated: input.soulStrategy !== "keep_local",
+          agentsUpdated: input.agentsStrategy !== "keep_local",
+          soulStrategy:
+            input.resolvedSoulMarkdown !== undefined ? "resolved" : (input.soulStrategy ?? "merge"),
+          agentsStrategy:
+            input.resolvedAgentsMarkdown !== undefined
+              ? "resolved"
+              : (input.agentsStrategy ?? "merge"),
+        };
+      },
+      detachHubBinding: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        if (!live?.bot.hubBinding) {
+          return { ok: true, detached: false, alreadyDetached: false, binding: null };
+        }
+        if (live.bot.hubBinding.state === "detached") {
+          return {
+            ok: true,
+            detached: true,
+            alreadyDetached: true,
+            binding: live.bot.hubBinding,
+          };
+        }
+        const nextBinding = { ...live.bot.hubBinding, state: "detached" as const };
+        upsertPreviewBot({
+          ...live,
+          bot: {
+            ...live.bot,
+            hubBinding: nextBinding,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        return { ok: true, detached: true, alreadyDetached: false, binding: nextBinding };
+      },
+      promoteHubSkill: async (input) => buildShowcaseHubPromoteResult(input),
       openBotLearning: () => {},
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;

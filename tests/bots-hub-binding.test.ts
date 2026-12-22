@@ -10,7 +10,13 @@ import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
-import { BotDefinitionSchema, BotHubBindingSchema } from "../shared/contracts.js";
+import {
+  BotDefinitionSchema,
+  BotHubBindingSchema,
+  teamCollabBotsHubBlueprintApplyRpc,
+  teamCollabBotsHubDetachRpc,
+  teamCollabBotsHubPromoteSkillRpc,
+} from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 const FAKE_CRED = "cdah_env_integration_secret_abc123";
@@ -903,5 +909,241 @@ describe("Bot Hub binding tools and state machine", () => {
     } finally {
       memoryStore.close();
     }
+  });
+
+  it("enforces detachHubBinding authorization, idempotency, local file safety, and audit sanitization", () => {
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => [
+        {
+          id: "owner-a",
+          name: "Owner A",
+          email: "owner@example.com",
+          enabled: true,
+          teams: ["alpha"],
+        },
+        {
+          id: "viewer-a",
+          name: "Viewer A",
+          email: "viewer@example.com",
+          enabled: true,
+          teams: ["alpha"],
+        },
+        {
+          id: "outsider",
+          name: "Outsider",
+          email: "out@example.com",
+          enabled: true,
+          teams: ["beta"],
+        },
+      ],
+      usageLedger,
+    });
+
+    try {
+      const unboundBot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "unbound-detach-bot",
+          scope: "team",
+          teamSlug: "alpha",
+          ownerMemberId: "owner-a",
+        }),
+      );
+      expect(
+        runtime.detachHubBinding({
+          botId: unboundBot.id,
+          actorMemberId: "owner-a",
+          confirmed: true,
+        }),
+      ).toEqual({
+        ok: true,
+        detached: false,
+        alreadyDetached: false,
+        binding: null,
+      });
+
+      const bot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "detach-team-bot",
+          scope: "team",
+          teamSlug: "alpha",
+          ownerMemberId: "owner-a",
+          maintainerMemberIds: [],
+          hubBinding: {
+            hubUrl: "https://hub.example.test",
+            envId: 9,
+            envSlug: "mac-m4",
+            blueprintId: "42",
+            state: "attached",
+            lastSyncedDigest: "sha_bp_1",
+            lastSyncedDetailDigest: "sha_dt_1",
+            lastSyncedAt: "2026-12-20T00:00:00.000Z",
+            lastSeenDigest: "sha_bp_2",
+            lastSeenAt: "2026-12-21T00:00:00.000Z",
+          },
+        }),
+      );
+      botStore.ensureBotDir(bot.id, "# Local Soul", "# Local Memory");
+      botStore.writeAgents(bot.id, "# Local Agents");
+      botStore.writePrivateSkill(bot.id, "local-skill", "# Local Skill\n");
+      botStore.writeKnowledgeDoc("bot", "knowledge/local-note.md", "# Local Knowledge\n", bot.id);
+      writeCredFile();
+
+      const patchSpy = vi.spyOn(botStore, "patchBot");
+      // Viewer and outsider rejected BEFORE any patch
+      expect(() =>
+        runtime.detachHubBinding({
+          botId: bot.id,
+          actorMemberId: "viewer-a",
+          confirmed: true,
+        }),
+      ).toThrow(/Permission denied/);
+      expect(() =>
+        runtime.detachHubBinding({
+          botId: bot.id,
+          actorMemberId: "outsider",
+          confirmed: true,
+        }),
+      ).toThrow(/Permission denied/);
+      expect(patchSpy).not.toHaveBeenCalled();
+      expect(botStore.getBot(bot.id)?.hubBinding?.state).toBe("attached");
+      expect(
+        usageLedger
+          .queryAuditEvents({ category: "policy_change", limit: 20, offset: 0 })
+          .events.filter((e) => e.action === "bot.hub.detach").length,
+      ).toBe(0);
+
+      // Owner detaches cleanly; local files untouched; audit sanitized
+      const detached = runtime.detachHubBinding({
+        botId: bot.id,
+        actorMemberId: "owner-a",
+        confirmed: true,
+      });
+      expect(detached).toMatchObject({
+        ok: true,
+        detached: true,
+        alreadyDetached: false,
+        binding: {
+          hubUrl: "https://hub.example.test",
+          envId: 9,
+          envSlug: "mac-m4",
+          blueprintId: "42",
+          state: "detached",
+        },
+      });
+      expect(botStore.readSoul(bot.id)).toBe("# Local Soul");
+      expect(botStore.readAgents(bot.id).content).toBe("# Local Agents");
+      expect(botStore.readPrivateSkill(bot.id, "local-skill")).toBe("# Local Skill\n");
+      expect(botStore.readKnowledgeDoc("bot", "knowledge/local-note.md", bot.id)?.content).toBe(
+        "# Local Knowledge\n",
+      );
+      expect(botStore.readCoreMemory(bot.id).content).toBe("# Local Memory");
+
+      const audits = usageLedger
+        .queryAuditEvents({ category: "policy_change", limit: 20, offset: 0 })
+        .events.filter((e) => e.action === "bot.hub.detach");
+      expect(audits).toHaveLength(1);
+      expect(JSON.stringify(audits[0])).toContain("https://hub.example.test");
+      expect(JSON.stringify(audits[0])).toContain("mac-m4");
+      expect(JSON.stringify(audits[0])).toContain("42");
+      expect(JSON.stringify(audits[0])).not.toContain(FAKE_CRED);
+      expect(JSON.stringify(detached)).not.toContain(FAKE_CRED);
+
+      // Second call is idempotent and emits no duplicate audit event
+      const second = runtime.detachHubBinding({
+        botId: bot.id,
+        actorMemberId: "owner-a",
+        confirmed: true,
+      });
+      expect(second).toMatchObject({
+        ok: true,
+        detached: true,
+        alreadyDetached: true,
+        binding: { state: "detached" },
+      });
+      expect(
+        usageLedger
+          .queryAuditEvents({ category: "policy_change", limit: 20, offset: 0 })
+          .events.filter((e) => e.action === "bot.hub.detach"),
+      ).toHaveLength(1);
+    } finally {
+      memoryStore.close();
+    }
+  });
+
+  it("rejects confirmed: false across detach, apply, and promote RPC input schemas", () => {
+    expect(
+      teamCollabBotsHubDetachRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        confirmed: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      teamCollabBotsHubDetachRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+      }).success,
+    ).toBe(false);
+    expect(
+      teamCollabBotsHubDetachRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        confirmed: true,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      teamCollabBotsHubBlueprintApplyRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        expectedDetailDigest: "sha_1",
+        confirmed: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      teamCollabBotsHubBlueprintApplyRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        expectedDetailDigest: "sha_1",
+      }).success,
+    ).toBe(true);
+    expect(
+      teamCollabBotsHubBlueprintApplyRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        expectedDetailDigest: "sha_1",
+        confirmed: true,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      teamCollabBotsHubPromoteSkillRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        skillId: "my-skill",
+        confirmed: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      teamCollabBotsHubPromoteSkillRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        skillId: "my-skill",
+      }).success,
+    ).toBe(true);
+    expect(
+      teamCollabBotsHubPromoteSkillRpc.input.safeParse({
+        botId: "bot-1",
+        actorMemberId: "owner-a",
+        skillId: "my-skill",
+        confirmed: true,
+      }).success,
+    ).toBe(true);
   });
 });

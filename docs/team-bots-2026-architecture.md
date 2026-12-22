@@ -289,19 +289,18 @@ sequenceDiagram
 
 ### 12.2 Phase 1 范围与 Hub 依赖矩阵
 
-| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                                                                                                     |
-| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
-| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 已完成（`server/hub-credentials.ts`，缺省即 Standalone）                                                                     |
-| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 已完成（`shared/bots.ts`，可选字段、无密钥元数据）                                                                           |
-| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | 客户端与 4 个工具已完成；Hub 分支已实现，未合入 / 未部署                                                                     |
-| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Phase 1.5 后端 / RPC / Tools 已完成（`server/hub-blueprint-sync.ts`、`shared/hub-three-way-merge.ts`）；UI 拆单至 Phase 1.5b |
-| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Phase 1.5 后端 / RPC / Tools 已完成（`shared/hub-skill-preflight.ts`、`server/hub-skill-promoter.ts`）；UI 拆单至 Phase 1.5b |
+| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                                                                                                               |
+| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
+| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 已完成（`server/hub-credentials.ts`，缺省即 Standalone）                                                                               |
+| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 已完成（`shared/bots.ts`，可选字段、无密钥元数据）                                                                                     |
+| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | 客户端与 4 个工具已完成；Hub 分支已实现，未合入 / 未部署                                                                               |
+| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Phase 1.5 后端 / RPC / Tools 已完成（`server/hub-blueprint-sync.ts`、`shared/hub-three-way-merge.ts`）；Phase 1.5b Workbench UI 已完成 |
+| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Phase 1.5 后端 / RPC / Tools 已完成（`shared/hub-skill-preflight.ts`、`server/hub-skill-promoter.ts`）；Phase 1.5b Workbench UI 已完成 |
 
 ### 12.3 Backlog（不阻塞 Phase 1/2）
 
 - `cdah_env_*` rotate / 过期能力（现状：无独立 rotate、无过期字段，archive 即吊销）。
 - Hub `baseline` 去 `403 ENV_OWNER_REQUIRED` 的 owner 强依赖（改机器视图：全局资产 + `shared_group_id` 组共享）。
-- Phase 1.5b 前端 UI 入口：Blueprint 差异预览/冲突解决面板与 Skill 一键提 PR 入口（复用 Phase 1.5 RPC）。
 - Hub 侧规格见 `codevai-hub` 仓库 `openspec/changes/team-bots-ephemeral-lease/`。
 
 ### 12.4 Phase 1 本地实现（仅元数据与摘要比对）
@@ -330,4 +329,7 @@ sequenceDiagram
 - **3 个 RPC 与 3 个 Bot 工具**：
   - `team_collab.bots.hub_blueprint_preview.request`（`assertCanView`）、`team_collab.bots.hub_blueprint_apply.request`（先 `assertCanEdit` 再网络/写盘）、`team_collab.bots.hub_promote_skill.request`（先 `assertCanEdit` 再读盘/预检/网络）。
   - `bot_hub_diff_blueprint`（只读免确认）、`bot_hub_apply_blueprint`（**无论 `writePolicy` 为何值均强要求 `confirmed: true` + `expectedDetailDigest`**）、`bot_hub_promote_skill`（**无论 `writePolicy` 为何值均强要求 `confirmed: true`**，无 `direct_push` 参数）。`memberId` 优先取显式参数，其次 `triggeredByMemberId`（团队 Bot 取触发线程 `createdByMemberId`），最后回落 `bot.ownerMemberId`。
-- **Phase 1.5b 后续拆单边界**：本轮不改动 `client/`。前端 Blueprint 差异预览/冲突编辑抽屉、Hub 状态徽章及私有 Skill / 进化提案一键提 PR 按钮拆单至后续 Phase 1.5b 直接复用上述 3 个 RPC。
+- **Phase 1.5b 实现（Workbench UI 与 `hub_detach` RPC）**：
+  - `shared/bot-contracts.ts`、`server/bot-runtime.ts`、`index.server.ts`：新增 `team_collab.bots.hub_detach.request` RPC（`confirmed: z.literal(true)`，先 `assertCanEdit` 再 `patchBot`，幂等且不改动本地文件，记脱敏 `bot.hub.detach` 审计），并为 `apply` / `promote` RPC 入参补齐可选 `confirmed: z.literal(true).optional()`（向后兼容旧调用，schema 层拒绝 `false`）。
+  - `client/bot-hub-blueprint-panel.tsx`（集成在「设定」Tab 顶部）：展示 `Standalone` / `Detached` / `Attached` 状态、短摘要与更新提示（不展示任何凭据或 URL userinfo），支持只读「预览差异」、`304` 强制刷新、显式冲突警告与手动编辑解决（`hasUnresolvedConflictMarkers` 校验）、两步确认「应用合并」与 `stale_preview` 重试，以及独立「脱离 Hub」二次确认弹窗。
+  - `client/bot-hub-promote-modal.tsx`、`client/bot-evolution-proposals.tsx`、`client/bot-skills-triggers-panels.tsx`、`client/bot-knowledge-panel.tsx`：纯函数 `isEvolutionProposalPromotableToHub` 仅允许已采纳的 `private_skill` 与合法 `.md` `knowledge`（排除 `pending`/`rejected`/`soul`/`agents`/`user_override`/`MEMORY.md`/`USER.md`/`memory/`/`profiles/`）展示「推回 Hub PR」；弹窗对 `scripts/` 执行主动与被动显式勾选门禁，提交携带 `confirmed: true` 与 `idempotencyKey`，并区分展示可点击 Git PR URL（校验 `https?://`）、`staged_hub_local` 与脱敏 `422` / `409` / `blocked_local` 诊断。

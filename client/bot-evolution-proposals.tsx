@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -27,10 +28,45 @@ export type EvolutionProposalItemModel = Pick<
   | "rationale"
   | "proposedMarkdown"
 > & {
+  status?: BotEvolutionProposal["status"];
   createdAt?: string;
   riskTier?: BotEvolutionRiskTier;
   relPath?: string;
 };
+
+export function isEvolutionProposalPromotableToHub(
+  proposal: Pick<BotEvolutionProposal, "status" | "target" | "skillId" | "targetPath">,
+): boolean {
+  if (proposal.status !== "accepted") {
+    return false;
+  }
+  if (proposal.target === "private_skill") {
+    return typeof proposal.skillId === "string" && proposal.skillId.trim().length > 0;
+  }
+  if (proposal.target === "knowledge") {
+    if (typeof proposal.targetPath !== "string") {
+      return false;
+    }
+    const normalized = proposal.targetPath
+      .replace(/\\/g, "/")
+      .trim()
+      .replace(/^(?:\/+|\.\/)+/, "");
+    if (!normalized || normalized.includes("..") || normalized.includes("\0")) {
+      return false;
+    }
+    const lower = normalized.toLowerCase();
+    if (
+      lower === "memory.md" ||
+      lower === "user.md" ||
+      lower.startsWith("memory/") ||
+      lower.startsWith("profiles/")
+    ) {
+      return false;
+    }
+    return lower.endsWith(".md");
+  }
+  return false;
+}
 
 export interface EvolutionProposalItemProps {
   theme: PluginTheme;
@@ -41,7 +77,8 @@ export interface EvolutionProposalItemProps {
   showRiskBadge?: boolean;
   requireDiffBeforeAccept?: boolean;
   expandLabelKey?: "bots.evolutionExpandAction" | "bots.evolutionExpandDiffAction";
-  onResolve: (proposal: EvolutionProposalItemModel, decision: "accept" | "reject") => void;
+  onResolve?: (proposal: EvolutionProposalItemModel, decision: "accept" | "reject") => void;
+  onPromoteToHub?: (proposal: EvolutionProposalItemModel) => void;
 }
 
 export function EvolutionProposalItem({
@@ -54,6 +91,7 @@ export function EvolutionProposalItem({
   requireDiffBeforeAccept = false,
   expandLabelKey = "bots.evolutionExpandAction",
   onResolve,
+  onPromoteToHub,
 }: EvolutionProposalItemProps) {
   const { t } = useTeamCollabTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -117,6 +155,17 @@ export function EvolutionProposalItem({
     return computeProposalLineDiff(currentMarkdown, proposal.proposedMarkdown);
   }, [expanded, hasCurrentMarkdown, currentMarkdown, proposal.proposedMarkdown]);
 
+  const isPending = proposal.status === undefined || proposal.status === "pending";
+  const showPromoteButton =
+    canEdit &&
+    Boolean(onPromoteToHub) &&
+    proposal.status === "accepted" &&
+    isEvolutionProposalPromotableToHub({
+      status: proposal.status,
+      target: proposal.target,
+      skillId: proposal.skillId,
+      targetPath: proposal.targetPath,
+    });
   const acceptDisabled = busy || (requireDiffBeforeAccept && !hasExpandedDiff);
 
   const handleToggleExpand = () => {
@@ -264,47 +313,75 @@ export function EvolutionProposalItem({
         </Pressable>
       ) : null}
 
-      {canEdit ? (
+      {canEdit && ((isPending && onResolve) || showPromoteButton) ? (
         <View style={styles.actionsWrap}>
           <View style={styles.actionsRow}>
-            <Pressable
-              testID={`evolution-reject-${proposal.proposalId}`}
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={() => {
-                if (busy) return;
-                onResolve(proposal, "reject");
-              }}
-              style={[styles.rejectBtn, { borderColor: theme.colors.border }]}
-            >
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                {t("bots.evolutionRejectAction")}
-              </Text>
-            </Pressable>
-            <Pressable
-              testID={`evolution-accept-${proposal.proposalId}`}
-              accessibilityRole="button"
-              disabled={acceptDisabled}
-              accessibilityState={{ disabled: acceptDisabled }}
-              onPress={() => {
-                if (acceptDisabled) return;
-                onResolve(proposal, "accept");
-              }}
-              style={[
-                styles.acceptBtn,
-                {
-                  backgroundColor: theme.colors.accent,
-                  borderColor: theme.colors.accent,
-                  opacity: acceptDisabled ? 0.45 : 1,
-                },
-              ]}
-            >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-                {t("bots.evolutionAcceptAction")}
-              </Text>
-            </Pressable>
+            {isPending && onResolve ? (
+              <>
+                <Pressable
+                  testID={`evolution-reject-${proposal.proposalId}`}
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => {
+                    if (busy) return;
+                    onResolve(proposal, "reject");
+                  }}
+                  style={[styles.rejectBtn, { borderColor: theme.colors.border }]}
+                >
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                    {t("bots.evolutionRejectAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID={`evolution-accept-${proposal.proposalId}`}
+                  accessibilityRole="button"
+                  disabled={acceptDisabled}
+                  accessibilityState={{ disabled: acceptDisabled }}
+                  onPress={() => {
+                    if (acceptDisabled) return;
+                    onResolve(proposal, "accept");
+                  }}
+                  style={[
+                    styles.acceptBtn,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      borderColor: theme.colors.accent,
+                      opacity: acceptDisabled ? 0.45 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                    {t("bots.evolutionAcceptAction")}
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
+            {showPromoteButton && onPromoteToHub ? (
+              <Pressable
+                testID={`evolution-promote-${proposal.proposalId}`}
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => {
+                  if (busy) return;
+                  onPromoteToHub(proposal);
+                }}
+                style={[
+                  styles.promoteBtn,
+                  {
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: busy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="GitPullRequest" size={12} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                  {t("bots.hubPromoteAction")}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-          {requireDiffBeforeAccept && !hasExpandedDiff ? (
+          {isPending && onResolve && requireDiffBeforeAccept && !hasExpandedDiff ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
               {t("bots.learningExpandDiffRequiredHint")}
             </Text>
@@ -496,6 +573,15 @@ const styles = StyleSheet.create({
   },
   acceptBtn: {
     paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  promoteBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 6,
     borderWidth: 1,

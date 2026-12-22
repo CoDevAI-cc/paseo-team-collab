@@ -6,12 +6,14 @@ import {
   filterTopologyEdgesByHistoryToggle,
   summarizeMemberBotLifecycle,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
+  type BotEvolutionProposal,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyPayload,
+  type BotHubBinding,
   type BotMcpServerEntry,
   type BotRuntimeSummary,
   type BotSkillSummary,
@@ -28,6 +30,9 @@ import {
   TeamCollabAuditQueryOutput,
   TeamCollabBotsBrainReadOutput,
   TeamCollabBotsEvolutionListPendingOutput,
+  TeamCollabBotsHubBlueprintPreviewOutput,
+  TeamCollabBotsHubPromoteSkillInput,
+  TeamCollabBotsHubPromoteSkillOutput,
   TeamCollabHandoffCrossHostProbeOutput,
   TeamCollabHandoffDetailOutput,
   TeamCollabSidebarSnapshotOutput,
@@ -2120,6 +2125,18 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
       hidden: false,
       isPrimaryPersonalBot: false,
       allowedDelegateBotIds: ["ops-sentinel"],
+      hubBinding: {
+        hubUrl: "https://hub.acme.example",
+        envId: 12,
+        envSlug: "acme-studio-01",
+        blueprintId: "bp-release-conductor",
+        state: "attached",
+        lastSyncedDigest: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        lastSyncedDetailDigest: "d4e5f60718293a4b5c6d7e8f90a1b2c3",
+        lastSyncedAt: agoIso(90),
+        lastSeenDigest: "99f8e7d6c5b4a39281706f5e4d3c2b1a",
+        lastSeenAt: agoIso(5),
+      },
       createdAt: agoIso(240),
       updatedAt: agoIso(15),
     },
@@ -3150,7 +3167,42 @@ export function buildShowcaseBotBrain(botId: string): TeamCollabBotsBrainReadOut
             },
           ]
         : [],
-    evolutionProposals: [],
+    evolutionProposals:
+      summary.bot.id === "release-conductor"
+        ? ([
+            {
+              proposalId: "evo-showcase-skill-1",
+              botId: "release-conductor",
+              target: "private_skill",
+              skillId: "handoff-brief",
+              targetPath: "SKILL.md",
+              title: "Include blocked PR owner handles in handoff brief",
+              rationale: "Accepted after v2.4 dry run cut reviewer wait time.",
+              proposedMarkdown:
+                "# Shift Handoff Summary\n\nAlways list owner handles for blocked PRs.\n",
+              status: "accepted",
+              decisionNote: "Approved for Hub promotion review.",
+              decidedByMemberId: "alice",
+              createdAt: agoIso(60),
+              decidedAt: agoIso(25),
+            },
+            {
+              proposalId: "evo-showcase-knowledge-1",
+              botId: "release-conductor",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/handoff-checklist.md",
+              title: "Add rollback note requirement to handoff checklist",
+              rationale: "Ensures oncoming engineer knows the safe rollback commit.",
+              proposedMarkdown: "# Bot Handoff Runbook\n\n- Include rollback commit SHA.\n",
+              status: "accepted",
+              decisionNote: null,
+              decidedByMemberId: "alice",
+              createdAt: agoIso(55),
+              decidedAt: agoIso(20),
+            },
+          ] satisfies BotEvolutionProposal[])
+        : [],
     skills: SHOWCASE_BOT_SKILLS,
     guardrailStatus: {
       dailySpentUsd: 0.42,
@@ -3161,6 +3213,161 @@ export function buildShowcaseBotBrain(botId: string): TeamCollabBotsBrainReadOut
       pauseReason: null,
     },
     recentRuns: SHOWCASE_BOT_RUNS.filter((r) => r.botId === summary.bot.id),
+  };
+}
+
+export function buildShowcaseHubBlueprintPreview(
+  bot: { id: string; hubBinding?: BotHubBinding },
+  forceRefresh = false,
+): TeamCollabBotsHubBlueprintPreviewOutput {
+  if (!bot.hubBinding) {
+    return { status: "standalone", reason: "no_binding" };
+  }
+  if (bot.hubBinding.state === "detached") {
+    return { status: "standalone", reason: "detached" };
+  }
+  const notModified =
+    !forceRefresh && bot.hubBinding.lastSeenDigest === bot.hubBinding.lastSyncedDigest;
+  return {
+    status: "ok",
+    notModified,
+    httpStatus: notModified ? 304 : 200,
+    blueprintId: bot.hubBinding.blueprintId,
+    resolvedBlueprintId: 108,
+    blueprintSlug: "release-conductor",
+    blueprintName: "Acme Release Conductor",
+    expectedDetailDigest: "99f8e7d6c5b4a39281706f5e4d3c2b1a",
+    blueprintContentSha256: "99f8e7d6c5b4a39281706f5e4d3c2b1a",
+    styleContentSha256: "f0e1d2c3b4a59687",
+    hasBaseSnapshot: true,
+    localChangedFromBase: true,
+    hasConflicts: false,
+    soul: {
+      status: notModified ? "unchanged" : "clean",
+      merged:
+        "# Soul: Release Conductor\n\nCoordinates releases across storefront and payments-api.\n- Always verify rollback notes before tagging.",
+      changedFromLocal: !notModified,
+      hasConflicts: false,
+      conflicts: [],
+      diffFromLocal: notModified
+        ? []
+        : [
+            { kind: "context", text: "# Soul: Release Conductor" },
+            { kind: "context", text: "Coordinates releases across storefront and payments-api." },
+            { kind: "add", text: "- Always verify rollback notes before tagging." },
+          ],
+    },
+    agents: {
+      status: "unchanged",
+      merged:
+        "# AGENTS.md: Release Conductor\n\n## Boot Routine\n- Read referenced knowledge docs and skill packages on demand.",
+      changedFromLocal: false,
+      hasConflicts: false,
+      conflicts: [],
+      diffFromLocal: [],
+    },
+    skills: {
+      added: [
+        {
+          skill_id: "sk-changelog-lint",
+          skill_name: "changelog-lint",
+          version_policy: "pinned",
+          pinned_version: "1.2.0",
+          resolved_version: "1.2.0",
+          source: "acme-hub",
+        },
+      ],
+      removed: [],
+      changed: [],
+      remote: [
+        {
+          skill_id: "sk-release-gate",
+          skill_name: "release-gate",
+          version_policy: "latest",
+          pinned_version: null,
+          resolved_version: "2.1.0",
+          source: "acme-hub",
+        },
+        {
+          skill_id: "sk-changelog-lint",
+          skill_name: "changelog-lint",
+          version_policy: "pinned",
+          pinned_version: "1.2.0",
+          resolved_version: "1.2.0",
+          source: "acme-hub",
+        },
+      ],
+    },
+    knowledgeLoadout: {
+      changed: false,
+      base: {
+        code_graph_ids: ["acme-storefront"],
+        wiki_ids: ["release-playbook"],
+        auto_mount_mcp: false,
+        inject_index_summary: true,
+      },
+      remote: {
+        code_graph_ids: ["acme-storefront"],
+        wiki_ids: ["release-playbook"],
+        auto_mount_mcp: false,
+        inject_index_summary: true,
+      },
+    },
+    style: {
+      changed: false,
+      baseStyleSha256: "f0e1d2c3b4a59687",
+      remoteStyleSha256: "f0e1d2c3b4a59687",
+      name: "Crisp Ops",
+      slug: "crisp-ops",
+    },
+    memoryPolicy: null,
+    capabilityIntent: {
+      readOnly: false,
+      canDispatch: true,
+      approvalGated: true,
+    },
+  };
+}
+
+export function buildShowcaseHubPromoteResult(
+  input: TeamCollabBotsHubPromoteSkillInput,
+): TeamCollabBotsHubPromoteSkillOutput {
+  const isSkillProposal = input.proposalId === "evo-showcase-skill-1";
+  if (isSkillProposal && !input.confirmScripts) {
+    return {
+      status: "blocked_local",
+      code: "SCRIPTS_CONFIRMATION_REQUIRED",
+      error: "Skill bundle contains executable scripts. Confirm scripts before promotion.",
+      diagnostics: [
+        {
+          file: "scripts/verify-handoff.sh",
+          path: "scripts/verify-handoff.sh",
+          code: "SCRIPTS_CONFIRMATION_REQUIRED",
+          category: "scripts",
+          message: "Explicit confirmation is required to include scripts/verify-handoff.sh.",
+        },
+      ],
+      categories: ["scripts"],
+      scriptPaths: ["scripts/verify-handoff.sh"],
+    };
+  }
+  const slug = input.skillSlug ?? (isSkillProposal ? "handoff-brief" : "handoff-checklist");
+  return {
+    status: "ok",
+    httpStatus: 200,
+    promoteStatus: "pr_opened",
+    deduplicated: false,
+    candidateId: "cand_acme_48",
+    stagedSkillId: null,
+    skillSlug: slug,
+    contentHash: "b1c2d3e4f5a60718293a4b5c",
+    sourceId: 7,
+    branch: `promote/${slug}`,
+    commitSha: "9f8e7d6c5b4a3210",
+    prUrl: "https://git.acme.example/acme/team-skills/pulls/48",
+    prNumber: 48,
+    manualHint: null,
+    warnings: [],
   };
 }
 

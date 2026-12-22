@@ -34,6 +34,14 @@ import type {
   TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabBotsEvolutionResolveInput,
   TeamCollabBotsEvolutionResolveOutput,
+  TeamCollabBotsHubBlueprintApplyInput,
+  TeamCollabBotsHubBlueprintApplyOutput,
+  TeamCollabBotsHubBlueprintPreviewInput,
+  TeamCollabBotsHubBlueprintPreviewOutput,
+  TeamCollabBotsHubDetachInput,
+  TeamCollabBotsHubDetachOutput,
+  TeamCollabBotsHubPromoteSkillInput,
+  TeamCollabBotsHubPromoteSkillOutput,
   BotEvolutionTarget,
   TeamCollabBotsGetInput,
   TeamCollabBotsGetOutput,
@@ -376,6 +384,16 @@ export interface TeamCollabHostEntry {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  previewHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintPreviewInput,
+  ): Promise<TeamCollabBotsHubBlueprintPreviewOutput>;
+  applyHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintApplyInput,
+  ): Promise<TeamCollabBotsHubBlueprintApplyOutput>;
+  detachHubBinding?(input: TeamCollabBotsHubDetachInput): Promise<TeamCollabBotsHubDetachOutput>;
+  promoteHubSkill?(
+    input: TeamCollabBotsHubPromoteSkillInput,
+  ): Promise<TeamCollabBotsHubPromoteSkillOutput>;
   listPendingBotEvolutions?(
     input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
   ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
@@ -605,6 +623,16 @@ export interface RegisterTeamCollabHostInput {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  previewHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintPreviewInput,
+  ): Promise<TeamCollabBotsHubBlueprintPreviewOutput>;
+  applyHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintApplyInput,
+  ): Promise<TeamCollabBotsHubBlueprintApplyOutput>;
+  detachHubBinding?(input: TeamCollabBotsHubDetachInput): Promise<TeamCollabBotsHubDetachOutput>;
+  promoteHubSkill?(
+    input: TeamCollabBotsHubPromoteSkillInput,
+  ): Promise<TeamCollabBotsHubPromoteSkillOutput>;
   listPendingBotEvolutions?(
     input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
   ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
@@ -1004,6 +1032,10 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
       ? { batchArchiveBotThreads: entry.batchArchiveBotThreads }
       : {}),
     ...(entry.resolveBotEvolution ? { resolveBotEvolution: entry.resolveBotEvolution } : {}),
+    ...(entry.previewHubBlueprint ? { previewHubBlueprint: entry.previewHubBlueprint } : {}),
+    ...(entry.applyHubBlueprint ? { applyHubBlueprint: entry.applyHubBlueprint } : {}),
+    ...(entry.detachHubBinding ? { detachHubBinding: entry.detachHubBinding } : {}),
+    ...(entry.promoteHubSkill ? { promoteHubSkill: entry.promoteHubSkill } : {}),
     ...(entry.listPendingBotEvolutions
       ? { listPendingBotEvolutions: entry.listPendingBotEvolutions }
       : {}),
@@ -1473,6 +1505,12 @@ export function registerTeamCollabHost(
     ...(input.resolveBotEvolution
       ? { resolveBotEvolution: (i) => input.resolveBotEvolution!(i) }
       : {}),
+    ...(input.previewHubBlueprint
+      ? { previewHubBlueprint: (i) => input.previewHubBlueprint!(i) }
+      : {}),
+    ...(input.applyHubBlueprint ? { applyHubBlueprint: (i) => input.applyHubBlueprint!(i) } : {}),
+    ...(input.detachHubBinding ? { detachHubBinding: (i) => input.detachHubBinding!(i) } : {}),
+    ...(input.promoteHubSkill ? { promoteHubSkill: (i) => input.promoteHubSkill!(i) } : {}),
     ...(input.listPendingBotEvolutions
       ? { listPendingBotEvolutions: (i) => input.listPendingBotEvolutions!(i) }
       : {}),
