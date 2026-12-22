@@ -83,6 +83,7 @@ import {
   resolveDayTimestampWindow,
   resolveHourTimestampWindow,
   SegmentedTabs,
+  StatusSpinner,
   StatusTag,
   type DateRangePreset,
   type SegmentedOption,
@@ -381,8 +382,19 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const [triageData, setTriageData] = useState<FederatedTriageResult | null>(null);
   const [triageLoading, setTriageLoading] = useState(true);
+  const [triageError, setTriageError] = useState<OptionalErrorText>(null);
   const [boardRefreshing, setBoardRefreshing] = useState(false);
   const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
+  const triageReqSeqRef = useRef(0);
+  const usageReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hostLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -468,13 +480,13 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     setAuditDegradedHosts([]);
   }, [defaultMemberId, refreshTick, selectedHostId]);
 
-  // Federated Triage polling & refresh
+  // Federated Triage polling & refresh with monotonic stale-response guard
   useEffect(() => {
-    let cancelled = false;
-
     const loadTriage = async (useRevisions: boolean) => {
+      const seq = ++triageReqSeqRef.current;
       if (!useRevisions) {
         setTriageLoading(true);
+        setTriageError(null);
       }
       try {
         if (teamHosts.length > 0) {
@@ -487,10 +499,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             includeIdle: false,
             previousByHost: useRevisions ? triageSnapshotsRef.current : undefined,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
           triageSnapshotsRef.current = result.snapshotsByHost;
           setTriageData(result);
-          setTriageLoading(false);
+          const allOffline =
+            result.hostStatuses.length > 0 &&
+            result.hostStatuses.every((s) => s.mode === "offline");
+          if (allOffline) {
+            setTriageError(
+              result.hostStatuses.find((s) => Boolean(s.error))?.error ??
+                t("usage.hostDegradedOfflineReason"),
+            );
+          } else {
+            setTriageError(null);
+          }
           return;
         }
 
@@ -500,7 +522,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           deviceReaderId: getDeviceReaderId(),
           includeIdle: false,
         });
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
         const resolvedId = snap.hostId || host?.id || "local";
         const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
         setTriageData({
@@ -539,9 +561,12 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           degradedHosts: [],
           snapshotsByHost: new Map([[resolvedId, snap]]),
         });
-        setTriageLoading(false);
-      } catch {
-        if (!cancelled) {
+        setTriageError(null);
+      } catch (error) {
+        if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
+        setTriageError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (mountedRef.current && seq === triageReqSeqRef.current) {
           setTriageLoading(false);
         }
       }
@@ -551,7 +576,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
     if (activeTab !== "triage" && activeTab !== "board") {
       return () => {
-        cancelled = true;
+        triageReqSeqRef.current += 1;
       };
     }
 
@@ -560,7 +585,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     }, TRIAGE_POLL_INTERVAL_MS);
 
     return () => {
-      cancelled = true;
+      triageReqSeqRef.current += 1;
       clearInterval(timer);
     };
   }, [
@@ -650,9 +675,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const trendSeriesKeyRef = useRef<string | null>(null);
 
-  // Federated Usage Ledger query
+  // Federated Usage Ledger query with monotonic stale-response guard
   useEffect(() => {
-    let cancelled = false;
+    const seq = ++usageReqSeqRef.current;
     setUsageLoading(true);
     setUsageError(null);
 
@@ -684,7 +709,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
             query: queryInput,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
           if (drillBucket === null) {
             trendSeriesKeyRef.current = outerTrendKey;
             setTrendSeries({
@@ -699,7 +724,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
               query: { ...dateRange, ...commonFilters, limitTurns: 1 },
             });
-            if (cancelled) return;
+            if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
             trendSeriesKeyRef.current = outerTrendKey;
             setTrendSeries({
               key: outerTrendKey,
@@ -708,12 +733,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             });
           }
           setUsage(result);
-          setUsageLoading(false);
+          const allOffline =
+            result.hostStatuses.length > 0 &&
+            result.hostStatuses.every((s) => s.mode === "offline");
+          if (allOffline) {
+            setUsageError(
+              result.hostStatuses.find((s) => Boolean(s.error))?.error ??
+                t("usage.hostDegradedOfflineReason"),
+            );
+          }
           return;
         }
 
         const direct = await queryUsageDirect(queryInput);
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
         const resolvedId = host?.id ?? "local";
         const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
         if (drillBucket === null) {
@@ -729,7 +762,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             ...commonFilters,
             limitTurns: 1,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
           trendSeriesKeyRef.current = outerTrendKey;
           setTrendSeries({
             key: outerTrendKey,
@@ -789,18 +822,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           ],
           degradedHosts: [],
         });
-        setUsageLoading(false);
       } catch (error) {
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
         const msg = error instanceof Error ? error.message : String(error);
         setUsageError(msg);
-        setUsageLoading(false);
+      } finally {
+        if (mountedRef.current && seq === usageReqSeqRef.current) {
+          setUsageLoading(false);
+        }
       }
     };
 
     void run();
     return () => {
-      cancelled = true;
+      usageReqSeqRef.current += 1;
     };
   }, [
     appliedSearch,
@@ -1777,6 +1812,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           <TriageView
             data={triageData}
             loading={triageLoading}
+            error={triageError}
+            refreshing={triageLoading && triageData !== null}
+            onRetry={triggerRefresh}
             actingMemberId={defaultMemberId}
             actingMemberTeams={actingMemberTeams}
             showHostBadge={showMultiHostBadges}
@@ -2232,19 +2270,55 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               </View>
             ) : null}
 
+            {usageLoading && usage !== null ? (
+              <View
+                testID="usage-refreshing-banner"
+                style={[
+                  styles.refreshingBanner,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <StatusSpinner size={12} color={theme.colors.accent} />
+                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                  {t("usage.refreshingLedger")}
+                </Text>
+              </View>
+            ) : null}
+
             {usageError ? (
               <View
+                testID="usage-error-banner"
                 style={[
                   styles.noticeCard,
+                  styles.noticeCardWithAction,
                   {
                     backgroundColor: theme.colors.surface1,
                     borderColor: theme.colors.statusDanger,
                   },
                 ]}
               >
-                <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
+                <Text
+                  style={[
+                    styles.noticeText,
+                    styles.noticeTextFlex,
+                    { color: theme.colors.statusDanger },
+                  ]}
+                >
                   {t("usage.loadError", { error: usageError })}
                 </Text>
+                <ActionButton
+                  accessibilityLabel={t("usage.retryAction")}
+                  label={t("usage.retryAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={triggerRefresh}
+                />
               </View>
             ) : null}
 
@@ -4436,6 +4510,26 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     padding: 12,
+  },
+  noticeCardWithAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  refreshingBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  noticeTextFlex: {
+    flex: 1,
+    minWidth: 0,
   },
   noticeText: {
     fontSize: 13,

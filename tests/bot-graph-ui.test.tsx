@@ -38,7 +38,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
-import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
+import { BotTaskFlowView, groupFlowTasksByBot } from "../client/bot-task-flow-view.js";
 import { BotTopologyView } from "../client/bot-topology-view.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
@@ -3415,5 +3415,105 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       ).join(" "),
     ).toContain("botGraph.subtreePendingConfirmBadge");
     await act(async () => showcaseTree.unmount());
+  });
+
+  it("renders compact Bot Graph topbar host row, hides legend on narrow canvas, and groups narrow task flow by collapsible Bot sections", async () => {
+    setPlatformOs("ios");
+    const regMac = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => buildShowcaseBotTopology("mac-studio-01"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("mac-studio-01"),
+    });
+    const regEu = registerTeamCollabHost({
+      hostId: "linux-runner-eu",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => buildShowcaseBotTopology("linux-runner-eu"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("linux-runner-eu"),
+    });
+
+    const compactLayout = {
+      compact: true,
+      platform: "ios" as const,
+      width: 390,
+      height: 844,
+    } as never;
+
+    let screenTree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        screenTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "mac-studio-01" } as never}
+            layout={compactLayout}
+            params={{ hostId: "mac-studio-01", tab: "task_flow", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      const hostRow = findByTestIdUnique(screenTree.root, "bot-graph-compact-host-row");
+      expect(hostRow).toBeDefined();
+      expect(
+        findByTestIdUnique(screenTree.root, "bot-graph-host-pill-linux-runner-eu"),
+      ).toBeDefined();
+
+      // Legend is hidden when canvas is narrow
+      expect(
+        screenTree.root.findAll((n) => n.props?.testID === "bot-flow-legend-row"),
+      ).toHaveLength(0);
+
+      // Collapsible Bot sections render expanded by default and collapse/expand on toggle
+      const firstToggle = screenTree.root.findAll((n) =>
+        String(n.props?.testID ?? "").startsWith("bot-flow-narrow-bot-toggle-"),
+      )[0]!;
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: true });
+      await act(async () => {
+        firstToggle.props.onPress();
+        await flush();
+      });
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: false });
+      await act(async () => {
+        firstToggle.props.onPress();
+        await flush();
+      });
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: true });
+
+      // Pure helper places tasks without ownerBotId in unassigned group last
+      const sampleFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+      const grouped = groupFlowTasksByBot(
+        [{ ...sampleFlow.tasks[0]!, ownerBotId: "", ownerBotName: "" }, sampleFlow.tasks[0]!],
+        sampleFlow.lanes,
+        "Unassigned",
+      );
+      expect(grouped.at(-1)?.botKey).toBe("__unassigned__");
+      expect(grouped.at(-1)?.botName).toBe("Unassigned");
+
+      await act(async () => screenTree.unmount());
+    } finally {
+      regMac.dispose();
+      regEu.dispose();
+    }
   });
 });

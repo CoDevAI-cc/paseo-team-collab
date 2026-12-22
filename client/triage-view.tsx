@@ -36,6 +36,7 @@ import {
   computeCacheWarmthDisplay,
   formatShortTimestamp,
   monoFontFamily,
+  StatusSpinner,
   StatusTag,
   type StatusTone,
 } from "./ui-primitives.js";
@@ -626,22 +627,74 @@ export const TriageView = memo(function TriageView({
         })}
       </View>
 
-      {/* Main Content Area: Empty / Loading / Two-Column Desktop or Stacked Compact */}
-      {loading && !data ? (
+      {/* Main Content Area: Error / Refreshing / Initial Loading / Empty / Data */}
+      {error ? (
         <View
+          testID="triage-error-banner"
+          style={[
+            styles.errorBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <View style={styles.errorBannerLeft}>
+            <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
+            <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+              {t("triage.loadError", { error })}
+            </Text>
+          </View>
+          <ActionButton
+            accessibilityLabel={t("triage.retryAction")}
+            label={t("triage.retryAction")}
+            icon="RefreshCw"
+            variant="outline"
+            compactSize
+            theme={theme}
+            compactLayout={layout.compact}
+            onPress={onRetry ?? onRefresh}
+          />
+        </View>
+      ) : null}
+
+      {refreshing ? (
+        <View
+          testID="triage-refreshing-banner"
+          style={[
+            styles.refreshBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <StatusSpinner size={12} color={theme.colors.accent} />
+          <Text style={[styles.refreshText, { color: theme.colors.foregroundMuted }]}>
+            {t("triage.refreshing")}
+          </Text>
+        </View>
+      ) : null}
+
+      {loading && !data && !error ? (
+        <View
+          testID="triage-initial-loading"
           style={[
             styles.emptyCard,
+            styles.loadingCardRow,
             { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
           ]}
         >
+          <StatusSpinner size={14} color={theme.colors.accent} />
           <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
             {t("triage.loading")}
           </Text>
         </View>
       ) : null}
 
-      {(!loading || data) && filteredItems.length === 0 ? (
+      {(!loading || data) && !error && filteredItems.length === 0 ? (
         <View
+          testID="triage-empty-card"
           style={[
             styles.emptyCard,
             { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
@@ -914,6 +967,7 @@ const TriageItemCard = memo(function TriageItemCard({
           </Text>
           {item.lastActivityAt ? (
             <Text
+              testID={`triage-card-time-${item.agentId}`}
               numberOfLines={1}
               style={[styles.cardTime, { color: theme.colors.foregroundMuted, fontFamily: mono }]}
             >
@@ -1152,12 +1206,51 @@ const styles = StyleSheet.create({
   pressedDim: {
     opacity: 0.78,
   },
+  errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  errorBannerLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  errorText: {
+    fontSize: 12,
+    flex: 1,
+    lineHeight: 18,
+  },
+  refreshBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  refreshText: {
+    fontSize: 12,
+  },
   emptyCard: {
     borderRadius: 12,
     borderWidth: 1,
     padding: 24,
     alignItems: "center",
     justifyContent: "center",
+  },
+  loadingCardRow: {
+    flexDirection: "row",
+    gap: 8,
   },
   emptyText: {
     fontSize: 13,
@@ -1220,11 +1313,13 @@ const styles = StyleSheet.create({
   cardTitle: {
     fontSize: 14,
     fontWeight: "500",
-    flexShrink: 1,
+    flex: 1,
+    minWidth: 0,
   },
   cardTime: {
     fontSize: 11,
     fontVariant: ["tabular-nums"],
+    flexShrink: 0,
   },
   cardTagsRow: {
     flexDirection: "row",

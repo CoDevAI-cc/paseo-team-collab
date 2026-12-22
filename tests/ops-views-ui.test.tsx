@@ -168,6 +168,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+import { StyleSheet } from "react-native";
 import {
   AuditView,
   countActiveAuditFilters,
@@ -395,7 +396,7 @@ describe("Batch 2B Step 1: TeamUsageScreen shared header & degraded host aggrega
       });
 
       const hostTrigger = findByTestId(renderer.root, "team-usage-host-trigger");
-      expect(collectText(hostTrigger)).toContain("All Hosts (1/2)");
+      expect(collectText(hostTrigger)).toContain("All Hosts (1/2 ⚠)");
       // Standalone degraded banner in TriageView is suppressed inside TeamUsageScreen
       const screenText = collectText(renderer.root);
       expect(screenText).not.toContain("Some hosts are running in degraded mode");
@@ -829,6 +830,251 @@ describe("Batch 2B Step 4: Usage Ledger trend chart, fallback label, and Export/
       expect(moreModalText).toContain("Model Pricing");
       expect(moreModalText).toContain("Backfill Missing Cost");
       expect(moreModalText).not.toContain("Backfill $0");
+
+      await act(async () => tree.unmount());
+    } finally {
+      regMac.dispose();
+    }
+  });
+});
+
+describe("Batch 2B Step 5: Triage/Usage 4-state, monotonic race guards, and cardTime flexShrink", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activeLocaleBox.current = "en";
+    hostsMockBox.hosts = SHOWCASE_HOSTS.map((h) => ({ ...h }));
+    resetTeamCollabHostRegistry();
+    rpcMocks.roster.mockResolvedValue({ members: SHOWCASE_ROSTER_MEMBERS });
+  });
+
+  afterEach(() => {
+    resetTeamCollabHostRegistry();
+  });
+
+  it("renders Triage 4 states (loading, refreshing, error+retry, data) and protects cardTime with flexShrink: 0", async () => {
+    const onRetry = vi.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+
+    // 1. Initial loading
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(TriageView, {
+          data: null,
+          loading: true,
+          actingMemberId: "alice",
+          showHostBadge: false,
+          theme: MOCK_THEME,
+          layout: MOBILE_LAYOUT,
+          onRefresh: () => {},
+          onRetry,
+        }),
+      );
+    });
+    expect(findByTestId(tree.root, "triage-initial-loading")).toBeDefined();
+
+    // 2. Error + retry button
+    await act(async () => {
+      tree.update(
+        React.createElement(TriageView, {
+          data: null,
+          loading: false,
+          error: "Gateway 502",
+          actingMemberId: "alice",
+          showHostBadge: false,
+          theme: MOCK_THEME,
+          layout: MOBILE_LAYOUT,
+          onRefresh: () => {},
+          onRetry,
+        }),
+      );
+    });
+    expect(collectText(findByTestId(tree.root, "triage-error-banner"))).toContain("Gateway 502");
+    const retryBtn = findByTestId(tree.root, "triage-error-banner").findAll(
+      (n) => typeof n.props?.onPress === "function" && n.props?.accessibilityLabel === "Retry",
+    )[0]!;
+    await act(async () => {
+      retryBtn.props.onPress();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // 3. Existing data + incremental refreshing banner + cardTime non-truncation style
+    const snap = buildShowcaseTriageSnapshot("mac-studio-01");
+    await act(async () => {
+      tree.update(
+        React.createElement(TriageView, {
+          data: {
+            items: snap.items.map((it) => ({
+              ...it,
+              hostId: "mac-studio-01",
+              hostLabel: "mac-studio-01",
+              basicMode: false,
+            })),
+            handoffs: [],
+            cacheWarmth: [],
+            budgetStatuses: [],
+            counts: snap.counts,
+            hostStatuses: [],
+            degradedHosts: [],
+            snapshotsByHost: new Map(),
+          },
+          loading: true,
+          refreshing: true,
+          actingMemberId: null,
+          showHostBadge: false,
+          theme: MOCK_THEME,
+          layout: MOBILE_LAYOUT,
+          onRefresh: () => {},
+        }),
+      );
+    });
+    expect(findByTestId(tree.root, "triage-refreshing-banner")).toBeDefined();
+    const cardTimeNodes = tree.root.findAll((inst) =>
+      String(inst.props?.testID ?? "").startsWith("triage-card-time-"),
+    );
+    expect(cardTimeNodes.length).toBeGreaterThan(0);
+    const cardTimeStyle = StyleSheet.flatten(cardTimeNodes[0]!.props.style) as {
+      flexShrink?: number;
+    };
+    expect(cardTimeStyle.flexShrink).toBe(0);
+
+    await act(async () => tree.unmount());
+  });
+
+  it("guards against stale slow responses overwriting newer host data in Triage and Usage", async () => {
+    let resolveSlowTriage!: (v: TeamCollabTriageSnapshotOutput) => void;
+    let resolveSlowUsage!: (v: TeamCollabUsageQueryOutput) => void;
+    let triageCall = 0;
+    let usageCall = 0;
+
+    const macSnap = buildShowcaseTriageSnapshot("mac-studio-01");
+    const euSnap = buildShowcaseTriageSnapshot("linux-runner-eu");
+    const macUsage = buildShowcaseUsageOutput("mac-studio-01");
+    const euUsage = buildShowcaseUsageOutput("linux-runner-eu");
+
+    const regMac = registerTeamCollabHost(
+      makeHostEntry("mac-studio-01", {
+        fetchTriageSnapshot: () => {
+          triageCall += 1;
+          if (triageCall === 1) {
+            return new Promise<TeamCollabTriageSnapshotOutput>((resolve) => {
+              resolveSlowTriage = resolve;
+            });
+          }
+          return Promise.resolve({
+            ...macSnap,
+            items: macSnap.items.map((it) => ({ ...it, title: "FRESH_MAC_TRIAGE" })),
+          });
+        },
+        fetchUsageLedger: () => {
+          usageCall += 1;
+          if (usageCall === 1) {
+            return new Promise<TeamCollabUsageQueryOutput>((resolve) => {
+              resolveSlowUsage = resolve;
+            });
+          }
+          return Promise.resolve({
+            ...macUsage,
+            totals: { ...macUsage.totals, totalCostUsd: 88.88 },
+          });
+        },
+      }),
+    );
+    const regEu = registerTeamCollabHost(
+      makeHostEntry("linux-runner-eu", {
+        fetchTriageSnapshot: async () => ({
+          ...euSnap,
+          items: euSnap.items.map((it) => ({ ...it, title: "NEW_EU_TRIAGE" })),
+        }),
+        fetchUsageLedger: async () => ({
+          ...euUsage,
+          totals: { ...euUsage.totals, totalCostUsd: 12.34 },
+        }),
+      }),
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          React.createElement(TeamUsageScreen, {
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            host: { id: "mac-studio-01", label: "mac-studio-01" },
+            params: { tab: "triage" },
+            navigation: NAV,
+            onOpenSettings: () => {},
+          }),
+        );
+        await flush();
+      });
+
+      // Switch host to linux-runner-eu before mac's slow request resolves
+      await act(async () => {
+        findByTestId(tree.root, "team-usage-host-trigger").props.onPress();
+        await flush();
+      });
+      await act(async () => {
+        findByTestId(tree.root, "team-usage-host-option-linux-runner-eu").props.onPress();
+        await flush();
+      });
+
+      // Resolve stale initial promises from host-all/mac
+      await act(async () => {
+        resolveSlowTriage({
+          ...macSnap,
+          items: macSnap.items.map((it) => ({ ...it, title: "STALE_TRIAGE_SHOULD_DROP" })),
+        });
+        resolveSlowUsage({
+          ...macUsage,
+          totals: { ...macUsage.totals, totalCostUsd: 999.99 },
+        });
+        await flush();
+      });
+
+      expect(collectText(tree.root)).toContain("NEW_EU_TRIAGE");
+      expect(collectText(tree.root)).not.toContain("STALE_TRIAGE_SHOULD_DROP");
+
+      await act(async () => {
+        findByTestId(tree.root, "team-usage-tab-ledger").props.onPress();
+        await flush();
+      });
+      expect(collectText(tree.root)).toContain("$12.34");
+      expect(collectText(tree.root)).not.toContain("$999.99");
+
+      await act(async () => tree.unmount());
+    } finally {
+      regMac.dispose();
+      regEu.dispose();
+    }
+  });
+
+  it("shows usage error banner with retry button on load failure", async () => {
+    const regMac = registerTeamCollabHost(
+      makeHostEntry("mac-studio-01", {
+        fetchUsageLedger: undefined,
+      }),
+    );
+    rpcMocks.usage.mockRejectedValueOnce(new Error("SQLite locked"));
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          React.createElement(TeamUsageScreen, {
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            host: { id: "mac-studio-01", label: "mac-studio-01" },
+            params: { tab: "ledger" },
+            navigation: NAV,
+            onOpenSettings: () => {},
+          }),
+        );
+        await flush();
+      });
+
+      const errBanner = findByTestId(tree.root, "usage-error-banner");
+      expect(collectText(errBanner)).toContain("SQLite locked");
+      expect(collectText(errBanner)).toContain("Retry");
 
       await act(async () => tree.unmount());
     } finally {
