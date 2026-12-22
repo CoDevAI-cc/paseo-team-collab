@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import {
   BotRuntime,
+  DELEGATION_AUTO_STALE_TTL_MS,
   computeDelegationThreadId,
   computeTaskDelegationThreadId,
 } from "../server/bot-runtime.js";
@@ -2463,10 +2464,11 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(grouped.delegationHasActiveOrAlert).toBe(true);
     expect(grouped.scheduleHasAlertOrUnread).toBe(false);
 
-    // 7d stale sweep archives settled idle delegation, skips live permission & recent settled
+    // 24h default stale sweep archives settled idle delegation, skips live permission & recent settled
     const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
     const eightDaysAgo = new Date(nowMs - 8 * 24 * 60 * 60 * 1000).toISOString();
     const oneDayAgo = new Date(nowMs - 1 * 24 * 60 * 60 * 1000).toISOString();
+    const twelveHoursAgo = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
 
     memoryStore.touchThreadActivity(delThread.threadId, eightDaysAgo);
     memoryStore.setThreadDelegationSettled(delThread.threadId, eightDaysAgo);
@@ -2492,13 +2494,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       bot,
       callerAgentId: "ag_caller_recent",
       callerTitle: "Recent Agent",
-      taskSummary: "Settled yesterday",
+      taskSummary: "Settled 12h ago",
       actorMemberId: "jerry",
       threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
-    memoryStore.touchThreadActivity(delRecent.threadId, oneDayAgo);
-    memoryStore.setThreadDelegationSettled(delRecent.threadId, oneDayAgo);
+    memoryStore.touchThreadActivity(delRecent.threadId, twelveHoursAgo);
+    memoryStore.setThreadDelegationSettled(delRecent.threadId, twelveHoursAgo);
 
     const sweepRes = await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
     expect(sweepRes.archivedThreadIds).toEqual([delThread.threadId]);
@@ -5895,6 +5897,309 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         .queryAuditEvents({ category: "policy_change", limit: 20 })
         .events.filter((e) => e.action === "bot.schedule.auto_refresh");
       expect(eventsAfterSecond).toHaveLength(2);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("sweeps settled delegation threads using botThreadTaskAutoArchiveHours, task closures, guardrails, fail-closed list, and TOCTOU checks", async () => {
+    expect(DELEGATION_AUTO_STALE_TTL_MS).toBe(24 * 60 * 60 * 1000);
+
+    const ledgerDir = path.join(tmpDir, "del-sweep-audit");
+    fs.mkdirSync(ledgerDir, { recursive: true });
+    const ledger = new UsageLedger({ dataDir: ledgerDir });
+    try {
+      let hostAutoArchiveHours = 24;
+      let agentSeq = 0;
+      let failAgentsList = false;
+      let onAgentsList: (() => void) | null = null;
+      const liveEntries: Array<Record<string, unknown>> = [];
+
+      const scopedRuntime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "host-1",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        getPolicies: () => ({
+          enforceWorktreeOnCreate: true,
+          botThreadTaskAutoArchiveHours: hostAutoArchiveHours,
+        }),
+      });
+      const mockPaseo = {
+        agents: {
+          create: async () => {
+            agentSeq += 1;
+            return { id: `ag_delsweep_${agentSeq}` };
+          },
+          list: async () => {
+            if (onAgentsList) {
+              const hook = onAgentsList;
+              onAgentsList = null;
+              hook();
+            }
+            if (failAgentsList) {
+              throw new Error("agents.list unavailable");
+            }
+            return { entries: liveEntries };
+          },
+          ref: () => ({
+            send: async () => {},
+            setTitle: async () => {},
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const botA = (
+        await scopedRuntime.createBot(
+          { id: "del-a", name: "Del A", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+          mockPaseo,
+        )
+      ).summary.bot;
+      const botB = (
+        await scopedRuntime.createBot(
+          { id: "del-b", name: "Del B", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+          mockPaseo,
+        )
+      ).summary.bot;
+
+      const makeSettledDel = async (
+        targetBot: typeof botA,
+        caller: string,
+        settledIso: string,
+        activityIso = settledIso,
+      ) => {
+        const thr = await scopedRuntime.ensureDelegationThread({
+          bot: targetBot,
+          callerAgentId: caller,
+          callerTitle: caller,
+          taskSummary: `Task for ${caller}`,
+          actorMemberId: "jerry",
+          threadMode: "reuse_caller",
+          paseo: mockPaseo,
+        });
+        memoryStore.touchThreadActivity(thr.threadId, activityIso);
+        memoryStore.setThreadDelegationSettled(thr.threadId, settledIso);
+        return thr;
+      };
+
+      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      const hAgo = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+
+      // 1. Default 24h TTL: 25h no tasks -> archive + audit; 23h -> keep
+      const del25h = await makeSettledDel(botA, "c_25h", hAgo(25));
+      const del23h = await makeSettledDel(botA, "c_23h", hAgo(23));
+      const r1 = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(r1.archivedThreadIds).toEqual([del25h.threadId]);
+      expect(memoryStore.getThread(del25h.threadId)?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThread(del23h.threadId)?.archivedAt).toBeNull();
+
+      const auditEvents = ledger
+        .queryAuditEvents({ category: "workspace_lifecycle", limit: 20 })
+        .events.filter((e) => e.action === "bot.thread.auto_archived_stale_delegation");
+      expect(auditEvents).toHaveLength(1);
+      expect(auditEvents[0]?.targetOwnerId).toBe(`bot:${botA.id}`);
+
+      // 2. Host override: 48h keeps 30h thread; 0 disables globally
+      hostAutoArchiveHours = 48;
+      const del30h = await makeSettledDel(botA, "c_30h", hAgo(30));
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      hostAutoArchiveHours = 0;
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+
+      // 3. Bot-level guardrails override: botA=6h archives 8h thread; botB=0 stays off
+      hostAutoArchiveHours = 24;
+      await scopedRuntime.updateBot(
+        {
+          botId: botA.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botA.guardrails, taskAutoArchiveHours: 6 },
+        },
+        mockPaseo,
+      );
+      await scopedRuntime.updateBot(
+        {
+          botId: botB.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botB.guardrails, taskAutoArchiveHours: 0 },
+        },
+        mockPaseo,
+      );
+      const delBotA8h = await makeSettledDel(botA, "c_a_8h", hAgo(8));
+      const delBotB30h = await makeSettledDel(botB, "c_b_30h", hAgo(30));
+      const rOverride = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(new Set(rOverride.archivedThreadIds)).toEqual(
+        new Set([del23h.threadId, del30h.threadId, delBotA8h.threadId]),
+      );
+      expect(memoryStore.getThread(delBotB30h.threadId)?.archivedAt).toBeNull();
+
+      // Restore botA to inherit host 24h
+      await scopedRuntime.updateBot(
+        {
+          botId: botA.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botA.guardrails, taskAutoArchiveHours: null },
+        },
+        mockPaseo,
+      );
+
+      // 4. Task closure rules
+      const delActiveTask = await makeSettledDel(botA, "c_active_task", hAgo(48));
+      memoryStore.createTask({
+        title: "Active waiting task",
+        status: "waiting",
+        ownerBotId: botA.id,
+        sourceThreadId: delActiveTask.threadId,
+        nowIso: hAgo(48),
+      });
+
+      const delActiveSubtask = await makeSettledDel(botA, "c_active_sub", hAgo(48));
+      const parentDone = memoryStore.createTask({
+        title: "Done parent",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delActiveSubtask.threadId,
+        nowIso: hAgo(48),
+      });
+      memoryStore.createTask({
+        title: "Active child",
+        status: "in_progress",
+        ownerBotId: botA.id,
+        parentTaskId: parentDone.taskId,
+        nowIso: hAgo(48),
+      });
+
+      const delDoneRecent = await makeSettledDel(botA, "c_done_recent", hAgo(48));
+      memoryStore.createTask({
+        title: "Just finished",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delDoneRecent.threadId,
+        nowIso: hAgo(2),
+      });
+
+      const delDoneOld = await makeSettledDel(botA, "c_done_old", hAgo(48));
+      const doneOldParent = memoryStore.createTask({
+        title: "Done old parent",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delDoneOld.threadId,
+        nowIso: hAgo(30),
+      });
+      memoryStore.createTask({
+        title: "Cancelled old child",
+        status: "cancelled",
+        ownerBotId: botA.id,
+        parentTaskId: doneOldParent.taskId,
+        nowIso: hAgo(26),
+      });
+
+      // 5. Guardrails: pinned, running, waitingOn, pendingPermissions, requiresAttention, active dispatch/delegation
+      const delPinned = await makeSettledDel(botA, "c_pinned", hAgo(48));
+      memoryStore.setThreadPinned(delPinned.threadId, true, hAgo(40));
+
+      const delRunning = await makeSettledDel(botA, "c_running", hAgo(48));
+      liveEntries.push({ id: delRunning.agentId, status: "running" });
+
+      const delWaitingOn = await makeSettledDel(botA, "c_waiting_on", hAgo(48));
+      liveEntries.push({ id: delWaitingOn.agentId, status: "idle", waitingOn: 1 });
+
+      const delPerm = await makeSettledDel(botA, "c_perm", hAgo(48));
+      liveEntries.push({
+        id: delPerm.agentId,
+        status: "idle",
+        pendingPermissions: [{ id: "perm_1" }],
+      });
+
+      const delAttention = await makeSettledDel(botA, "c_attention", hAgo(48));
+      liveEntries.push({ id: delAttention.agentId, status: "idle", requiresAttention: true });
+
+      const delDispatch = await makeSettledDel(botA, "c_dispatch", hAgo(48));
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_guard_1",
+        sourceBotId: botA.id,
+        sourceThreadId: delDispatch.threadId,
+        targetAgentId: "ag_worker_guard",
+        workspaceId: "ws-guard",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Still running",
+        createdAt: hAgo(1),
+      });
+
+      const delLiveArchived = await makeSettledDel(botA, "c_live_archived", hAgo(48));
+      liveEntries.push({
+        id: delLiveArchived.agentId,
+        status: "closed",
+        archivedAt: hAgo(5),
+      });
+
+      // 6. Fail-closed when agents.list throws
+      failAgentsList = true;
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      expect(memoryStore.getThread(delDoneOld.threadId)?.archivedAt).toBeNull();
+      failAgentsList = false;
+
+      // 7. Run sweep: only delDoneOld archives; delLiveArchived becomes paseo_archived
+      const rGuard = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(rGuard.archivedThreadIds).toEqual([delDoneOld.threadId]);
+      expect(memoryStore.getThread(delDoneOld.threadId)?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThread(delLiveArchived.threadId)?.archivedReason).toBe(
+        "paseo_archived",
+      );
+      for (const blocked of [
+        delActiveTask,
+        delActiveSubtask,
+        delDoneRecent,
+        delPinned,
+        delRunning,
+        delWaitingOn,
+        delPerm,
+        delAttention,
+        delDispatch,
+      ]) {
+        expect(memoryStore.getThread(blocked.threadId)?.archivedAt).toBeNull();
+      }
+
+      // 8. TOCTOU race: thread pinned / active task added during agents.list is skipped in tx
+      const delRacePin = await makeSettledDel(botA, "c_race_pin", hAgo(48));
+      const delRaceTask = await makeSettledDel(botA, "c_race_task", hAgo(48));
+      onAgentsList = () => {
+        memoryStore.setThreadPinned(delRacePin.threadId, true, hAgo(1));
+        memoryStore.createTask({
+          title: "Late active task",
+          status: "pending",
+          ownerBotId: botA.id,
+          sourceThreadId: delRaceTask.threadId,
+          nowIso: hAgo(1),
+        });
+      };
+      const rRace = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(rRace.archivedThreadIds).toEqual([]);
+      expect(memoryStore.getThread(delRacePin.threadId)?.archivedAt).toBeNull();
+      expect(memoryStore.getThread(delRaceTask.threadId)?.archivedAt).toBeNull();
+
+      // 9. Legacy findStaleSettledDelegationThreads respects pinned_at IS NULL
+      expect(
+        memoryStore
+          .findStaleSettledDelegationThreads(hAgo(1), 50)
+          .some((t) => t.threadId === delPinned.threadId),
+      ).toBe(false);
     } finally {
       ledger.close();
     }

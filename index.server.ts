@@ -1036,6 +1036,7 @@ export default function contribute(
   const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
+  let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
@@ -1058,14 +1059,17 @@ export default function contribute(
         console.warn("[TeamCollab] Delegation active sweep failed:", err);
       }
       if (
-        lastStaleSweepMs === 0 ||
-        nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS
+        !staleDelegationSweepInFlight &&
+        (lastStaleSweepMs === 0 || nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS)
       ) {
+        staleDelegationSweepInFlight = true;
         lastStaleSweepMs = nowMs;
         try {
           await botRuntime.sweepStaleDelegationThreads(paseo, nowMs);
         } catch (err) {
           console.warn("[TeamCollab] Stale delegation sweep failed:", err);
+        } finally {
+          staleDelegationSweepInFlight = false;
         }
       }
       if (

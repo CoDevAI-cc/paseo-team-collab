@@ -557,7 +557,8 @@ function isIsoAfter(
 
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
-export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DELEGATION_AUTO_STALE_TTL_MS =
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS * 60 * 60 * 1000;
 
 export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
 
@@ -4433,35 +4434,179 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
   ): Promise<{ archivedThreadIds: string[] }> {
-    const cutoffIso = new Date(nowMs - DELEGATION_AUTO_STALE_TTL_MS).toISOString();
-    const candidates = this.memoryStore.findStaleSettledDelegationThreads(cutoffIso, 200);
-    if (candidates.length === 0) {
+    const hostDefaultHours = this.getHostTaskAutoArchiveHours();
+    const cooldownByBotId = new Map<string, number>();
+    for (const bot of this.botStore.listBots()) {
+      const effectiveHours = resolveEffectiveTaskAutoArchiveHours(bot.guardrails, hostDefaultHours);
+      if (effectiveHours > 0) {
+        cooldownByBotId.set(bot.id, effectiveHours);
+      }
+    }
+    if (cooldownByBotId.size === 0) {
       return { archivedThreadIds: [] };
     }
-    const liveStates = await this.fetchLiveAgentStatusMap(paseo);
-    const byBot = new Map<string, string[]>();
-    for (const candidate of candidates) {
-      if (!this.isThreadSafeToAutoArchive(candidate, liveStates)) {
-        continue;
+
+    const enabledBotIds = Array.from(cooldownByBotId.keys());
+    const PAGE_SIZE = 200;
+    const MAX_SCAN_THREADS = 1000;
+    const MAX_DUE_ARCHIVES = 200;
+    const cooldownBaseByThreadId = new Map<string, string>();
+    const byBot = new Map<
+      string,
+      Array<{
+        threadId: string;
+        expectedDelegationSettledAt: string;
+        expectedLastActivityAt: string;
+        cooldownHours: number;
+      }>
+    >();
+    let liveStates: Map<string, LiveAgentState> | null = null;
+    let cursor: { delegationSettledAt: string; threadId: string } | null = null;
+    let scannedCount = 0;
+    let selectedCount = 0;
+
+    while (scannedCount < MAX_SCAN_THREADS && selectedCount < MAX_DUE_ARCHIVES) {
+      const pageLimit = Math.min(PAGE_SIZE, MAX_SCAN_THREADS - scannedCount);
+      const page = this.memoryStore.findSettledDelegationAutoArchiveCandidateThreads(
+        enabledBotIds,
+        {
+          limit: pageLimit,
+          cursor,
+        },
+      );
+      if (page.length === 0) {
+        break;
       }
-      const bucket = byBot.get(candidate.botId);
-      if (bucket) {
-        bucket.push(candidate.threadId);
-      } else {
-        byBot.set(candidate.botId, [candidate.threadId]);
+      scannedCount += page.length;
+      const last = page[page.length - 1]!;
+      if (!last.delegationSettledAt) {
+        break;
+      }
+      cursor = { delegationSettledAt: last.delegationSettledAt, threadId: last.threadId };
+
+      const closures = this.memoryStore.queryThreadTaskClosures(page.map((c) => c.threadId));
+      const dueCandidates: typeof page = [];
+      for (const candidate of page) {
+        const cooldownHours = cooldownByBotId.get(candidate.botId) ?? 0;
+        if (!candidate.delegationSettledAt || cooldownHours <= 0) {
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (closure && closure.totalCount > 0 && !closure.allTasksTerminal) {
+          continue;
+        }
+        const threadBase = pickLaterIsoTimestamp(
+          candidate.delegationSettledAt,
+          candidate.lastActivityAt,
+        );
+        const cooldownBaseAt =
+          closure && closure.totalCount > 0
+            ? pickLaterIsoTimestamp(threadBase, closure.lastTaskActivityAt)
+            : threadBase;
+        if (cooldownBaseAt) {
+          cooldownBaseByThreadId.set(candidate.threadId, cooldownBaseAt);
+        }
+        if (isThreadTaskCooldownElapsed(cooldownBaseAt, cooldownHours, nowMs)) {
+          dueCandidates.push(candidate);
+        }
+      }
+
+      if (dueCandidates.length > 0) {
+        if (liveStates === null) {
+          try {
+            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+          } catch (err) {
+            console.warn(
+              "[TeamCollab] Skipping stale delegation thread sweep because agents.list failed:",
+              err,
+            );
+            return { archivedThreadIds: [] };
+          }
+        }
+
+        for (const candidate of dueCandidates) {
+          if (selectedCount >= MAX_DUE_ARCHIVES) {
+            break;
+          }
+          const st = liveStates.get(candidate.agentId);
+          if (st?.archivedAt) {
+            this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
+            continue;
+          }
+          if (
+            this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
+              respectPin: true,
+              respectAsksUser: false,
+            }) !== null
+          ) {
+            continue;
+          }
+          const cooldownHours = cooldownByBotId.get(candidate.botId);
+          if (!candidate.delegationSettledAt || !cooldownHours || cooldownHours <= 0) {
+            continue;
+          }
+          const entry = {
+            threadId: candidate.threadId,
+            expectedDelegationSettledAt: candidate.delegationSettledAt,
+            expectedLastActivityAt: candidate.lastActivityAt,
+            cooldownHours,
+          };
+          const bucket = byBot.get(candidate.botId);
+          if (bucket) {
+            bucket.push(entry);
+          } else {
+            byBot.set(candidate.botId, [entry]);
+          }
+          selectedCount += 1;
+        }
+      }
+
+      if (page.length < pageLimit) {
+        break;
       }
     }
+
+    if (selectedCount === 0) {
+      return { archivedThreadIds: [] };
+    }
+
     const archivedAtIso = new Date(nowMs).toISOString();
     const archivedThreadIds: string[] = [];
-    for (const [botId, threadIds] of byBot) {
-      const res = this.memoryStore.archiveThreadsBatch({
+    for (const [botId, botCandidates] of byBot) {
+      const res = this.memoryStore.archiveStaleDelegationThreadsBatch({
         botId,
-        threadIds,
-        reason: "auto_stale",
+        candidates: botCandidates,
+        nowMs,
         timestamp: archivedAtIso,
       });
-      archivedThreadIds.push(...res.archivedThreadIds);
+      if (res.archivedThreadIds.length > 0) {
+        archivedThreadIds.push(...res.archivedThreadIds);
+        const cooldownHours = cooldownByBotId.get(botId) ?? hostDefaultHours;
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "bot.thread.auto_archived_stale_delegation",
+            riskLevel: "info",
+            actorSource: "system",
+            targetOwnerId: `bot:${botId}`,
+            summary: `Soft-archived ${res.archivedThreadIds.length} stale settled delegation thread(s) for bot '${botId}'`,
+            detail: JSON.stringify({
+              botId,
+              cooldownHours,
+              archivedThreadIds: res.archivedThreadIds,
+              cooldownBaseAtByThreadId: Object.fromEntries(
+                res.archivedThreadIds.map((tid) => [tid, cooldownBaseByThreadId.get(tid) ?? null]),
+              ),
+            }),
+            timestamp: archivedAtIso,
+            referenceNowMs: nowMs,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
     }
+
     return { archivedThreadIds };
   }
 

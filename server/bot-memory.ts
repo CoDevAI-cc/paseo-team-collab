@@ -2148,6 +2148,7 @@ export class BotMemoryStore {
          FROM bot_threads
          WHERE archived_at IS NULL
            AND is_primary = 0
+           AND pinned_at IS NULL
            AND kind = 'delegation'
            AND delegation_settled_at IS NOT NULL
            AND delegation_settled_at <= ?
@@ -2157,6 +2158,72 @@ export class BotMemoryStore {
       )
       .all(cutoffIso, cutoffIso, bounded) as unknown as BotThreadRow[];
     return rows.map(mapBotThreadRow);
+  }
+
+  findSettledDelegationAutoArchiveCandidateThreads(
+    botIds: readonly string[],
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { delegationSettledAt: string; threadId: string } | null;
+        } = 200,
+  ): BotThreadSummary[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 200);
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.delegationSettledAt &&
+      options.cursor.threadId
+        ? options.cursor
+        : null;
+    const BATCH_SIZE = 400;
+    const collected: BotThreadSummary[] = [];
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const cursorSql = cursor
+        ? `AND (delegation_settled_at > ? OR (delegation_settled_at = ? AND thread_id > ?))`
+        : "";
+      const params: Array<string | number> = [...chunk];
+      if (cursor) {
+        params.push(cursor.delegationSettledAt, cursor.delegationSettledAt, cursor.threadId);
+      }
+      params.push(bounded);
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE bot_id IN (${placeholders})
+             AND archived_at IS NULL
+             AND is_primary = 0
+             AND pinned_at IS NULL
+             AND kind = 'delegation'
+             AND delegation_settled_at IS NOT NULL
+             ${cursorSql}
+           ORDER BY delegation_settled_at ASC, thread_id ASC
+           LIMIT ?`,
+        )
+        .all(...params) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        collected.push(mapBotThreadRow(row));
+      }
+    }
+    collected.sort((a, b) => {
+      const aSettled = a.delegationSettledAt ?? "";
+      const bSettled = b.delegationSettledAt ?? "";
+      if (aSettled !== bSettled) {
+        return aSettled < bSettled ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    });
+    return collected.slice(0, bounded);
   }
 
   archiveThreadsBatch(params: {
@@ -2762,6 +2829,140 @@ export class BotMemoryStore {
           timestamp,
           candidate.threadId,
           params.botId,
+          candidate.expectedLastActivityAt,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(candidate.threadId);
+        } else {
+          skippedThreadIds.push(candidate.threadId);
+        }
+      }
+    });
+
+    return { archivedThreadIds, skippedThreadIds };
+  }
+
+  archiveStaleDelegationThreadsBatch(params: {
+    botId: string;
+    candidates: ReadonlyArray<{
+      threadId: string;
+      expectedDelegationSettledAt: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }>;
+    nowMs: number;
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
+    if (this.closed || params.candidates.length === 0) {
+      return {
+        archivedThreadIds: [],
+        skippedThreadIds: params.candidates.map((c) => c.threadId),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const seen = new Set<string>();
+    const uniqueCandidates: Array<{
+      threadId: string;
+      expectedDelegationSettledAt: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }> = [];
+    for (const c of params.candidates) {
+      const id = c.threadId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueCandidates.push({
+        threadId: id,
+        expectedDelegationSettledAt: c.expectedDelegationSettledAt,
+        expectedLastActivityAt: c.expectedLastActivityAt,
+        cooldownHours: c.cooldownHours,
+      });
+    }
+    if (uniqueCandidates.length === 0) {
+      return { archivedThreadIds: [], skippedThreadIds: [] };
+    }
+
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, agent_id, is_primary, pinned_at, archived_at, kind, delegation_settled_at, last_activity_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = 'auto_stale', is_primary = 0
+       WHERE thread_id = ?
+         AND bot_id = ?
+         AND archived_at IS NULL
+         AND is_primary = 0
+         AND pinned_at IS NULL
+         AND kind = 'delegation'
+         AND delegation_settled_at = ?
+         AND last_activity_at = ?`,
+    );
+
+    this.withImmediateTx(() => {
+      const closures = this.queryThreadTaskClosuresInner(uniqueCandidates.map((c) => c.threadId));
+      for (const candidate of uniqueCandidates) {
+        if (!Number.isFinite(candidate.cooldownHours) || candidate.cooldownHours <= 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const row = lookupStmt.get(candidate.threadId) as
+          | {
+              thread_id: string;
+              bot_id: string;
+              agent_id: string;
+              is_primary: number;
+              pinned_at: string | null;
+              archived_at: string | null;
+              kind: string | null;
+              delegation_settled_at: string | null;
+              last_activity_at: string;
+            }
+          | undefined;
+        if (
+          !row ||
+          row.bot_id !== params.botId ||
+          row.archived_at !== null ||
+          row.is_primary !== 0 ||
+          row.pinned_at !== null ||
+          (row.kind ?? "human") !== "delegation" ||
+          row.delegation_settled_at !== candidate.expectedDelegationSettledAt ||
+          row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        if (
+          this.hasRunningDispatchForThread(candidate.threadId) ||
+          this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
+          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (closure && closure.totalCount > 0 && closure.activeCount > 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const threadBase = pickLaterIsoTimestamp(row.delegation_settled_at, row.last_activity_at);
+        const cooldownBaseAt =
+          closure && closure.totalCount > 0
+            ? pickLaterIsoTimestamp(threadBase, closure.lastTaskActivityAt)
+            : threadBase;
+        if (!isThreadTaskCooldownElapsed(cooldownBaseAt, candidate.cooldownHours, params.nowMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const res = updateStmt.run(
+          timestamp,
+          candidate.threadId,
+          params.botId,
+          candidate.expectedDelegationSettledAt,
           candidate.expectedLastActivityAt,
         );
         if (Number(res.changes ?? 0) > 0) {
