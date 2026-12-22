@@ -1169,7 +1169,12 @@ export function BotTopologyView({
           </Text>
           {task.delegationRunCount > 0 ? (
             <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-              {t("bots.tasksDelegationRunCountBadge", { count: task.delegationRunCount })}
+              {translateCount(
+                t,
+                task.delegationRunCount,
+                "bots.tasksDelegationRunCountBadgeOne",
+                "bots.tasksDelegationRunCountBadge",
+              )}
             </Text>
           ) : null}
           {task.reopenCount > 0 ? (

@@ -12,6 +12,7 @@ import type {
   TeamCollabAgentBotsGetOutput,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   getTeamCollabHostEntry,
@@ -650,7 +651,11 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                     <Text
                       style={[
                         styles.pillBtnText,
-                        { color: badge.requiresUserAction ? "#ffffff" : theme.colors.foreground },
+                        {
+                          color: badge.requiresUserAction
+                            ? pickReadableForeground(theme.colors.statusWarning)
+                            : theme.colors.foreground,
+                        },
                       ]}
                     >
                       {badge.requiresUserAction

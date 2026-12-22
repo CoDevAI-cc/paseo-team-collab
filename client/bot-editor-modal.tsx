@@ -37,6 +37,7 @@ import {
   type BotProviderModelOption,
 } from "../shared/bot-model-picker.js";
 import { IDENTITY_COLOR_NAMES, resolveIdentityBaseColor } from "../shared/identity-palette.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import { BOT_PRESET_SVGS, BotAvatar } from "./bot-avatars.js";
 import { useTeamCollabTranslation } from "./messages.js";
@@ -121,6 +122,7 @@ export function BotEditorModal({
   onSaved,
 }: BotEditorModalProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const isZh = locale.toLowerCase().startsWith("zh");
@@ -2629,7 +2631,7 @@ export function BotEditorModal({
                     },
                   ]}
                 >
-                  {enablePeriodicLearning ? <Icon name="Check" size={11} color="#ffffff" /> : null}
+                  {enablePeriodicLearning ? <Icon name="Check" size={11} color={accentFg} /> : null}
                 </View>
                 <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
                   {t("bots.enablePeriodicLearningCheckbox")}
@@ -2703,7 +2705,7 @@ export function BotEditorModal({
                         },
                       ]}
                     >
-                      <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                      <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                         {oneLineGenerating
                           ? t("bots.oneLineCreateRunning")
                           : t("bots.oneLineCreateAction")}
@@ -2851,7 +2853,7 @@ export function BotEditorModal({
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>{submitLabel}</Text>
+            <Text style={{ color: accentFg, fontSize: 13, fontWeight: "600" }}>{submitLabel}</Text>
           </Pressable>
         </View>
       </Modal.Content>

@@ -44,7 +44,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
-import { BotDock } from "../client/bot-dock.js";
+import { BotDock, computeCompactVisibleBotCount } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
@@ -713,12 +713,23 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       }),
     );
 
-    // Collapsed mode keeps status indicators (?, running dot) visible
+    // Collapsed mode keeps status indicators (?, running dot) visible when container width fits
     await act(async () => {
       updateSidebarPreferences({ botDockCollapsed: true });
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    const collapsedDockRoot = dockRenderer.root.findAll(
+      (n) => typeof n.props?.onLayout === "function",
+    )[0];
+    const collapsedStrip = dockRenderer.root.findAll(
+      (n) =>
+        n.props?.testID === "bot-dock-compact-chips" && typeof n.props?.onLayout === "function",
+    )[0];
+    await act(async () => {
+      collapsedDockRoot?.props.onLayout({ nativeEvent: { layout: { width: 520, height: 48 } } });
+      collapsedStrip?.props.onLayout({ nativeEvent: { layout: { width: 360, height: 28 } } });
     });
     expect(collectNativeViolations(dockRenderer.root)).toEqual([]);
     const collapsedText = collectText(dockRenderer.root);
@@ -2940,5 +2951,47 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       if (renderer) await act(async () => renderer.unmount());
       reg.dispose();
     }
+  });
+
+  it("caps compact BotDock visible bot count dynamically down to floor 1 instead of hardcoding 3", () => {
+    const chips = [
+      { label: "Conductor", isPrimary: true, hasStatusPill: true },
+      { label: "Ops", hasStatusPill: true },
+      { label: "QA", hasStatusPill: true },
+      { label: "Sec", hasStatusPill: true },
+    ];
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 320,
+        measuredStripWidth: 96,
+        alertPillCount: 3,
+        hasScopeChip: false,
+        hasAnyAttention: true,
+        hasExpandButton: false,
+      }),
+    ).toBe(1);
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 390,
+        measuredStripWidth: 165,
+        alertPillCount: 3,
+        hasScopeChip: false,
+        hasAnyAttention: true,
+        hasExpandButton: false,
+      }),
+    ).toBeLessThan(3);
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 390,
+        measuredStripWidth: 600,
+        alertPillCount: 0,
+        hasScopeChip: false,
+        hasAnyAttention: false,
+        hasExpandButton: false,
+      }),
+    ).toBe(4);
   });
 });

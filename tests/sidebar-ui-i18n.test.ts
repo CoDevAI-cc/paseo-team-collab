@@ -540,6 +540,21 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const sidebarSrc = readFileSync(path.join(pluginRoot, "client/sidebar-view.tsx"), "utf8");
     expect(sidebarSrc).toMatch(/tab:\s*"ledger",\s*range:\s*"today"/);
 
+    expect(en.sidebarView.headerTodayCost).toBe("{{cost}}");
+    expect(zhCN.sidebarView.headerTodayCost).toBe("{{cost}}");
+    expect(en.sidebarView.headerTodayCostWithBudget).toBe("{{cost}} · {{pct}}%");
+    expect(zhCN.sidebarView.headerTodayCostWithBudget).toBe("{{cost}} · {{pct}}%");
+    expect(sidebarSrc).toMatch(/sectionCostBtn:\s*\{[^}]*flexShrink:\s*0/s);
+    expect(en.bots.newThreadAction).toBe("Thread");
+    expect(zhCN.bots.newThreadAction).toBe("新话题");
+    expect(en.bots.tasksDelegationRunCountBadgeOne).toBe("{{count}} run");
+    expect(en.bots.tasksDelegationRunCountBadge).toBe("{{count}} runs");
+    expect(en.bots.tasksSubtreeTaskCountOne).toBe("{{count}} task");
+    expect(en.bots.tasksSubtreeTaskCount).toBe("{{count}} tasks");
+    expect(en.bots.tasksSubtreeRunCountOne).toBe("{{count}} run");
+    expect(en.bots.tasksSubtreeRunCount).toBe("{{count}} runs");
+    expect(en.bots.tasksProgressSubtreeChip).toBe("Subtree {{tasks}} · {{runs}}");
+
     const auditSrc = readFileSync(path.join(pluginRoot, "client/audit-view.tsx"), "utf8");
     expect(findMaxNestedPressableDepth(auditSrc)).toBeLessThanOrEqual(1);
     expect(auditSrc).toContain("isComposing");

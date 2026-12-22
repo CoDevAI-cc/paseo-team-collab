@@ -20,6 +20,7 @@ import {
 import type { PluginTheme } from "@getpaseo/plugin";
 import { getPaseoClient, openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { pickReadableForeground } from "./appearance.js";
 import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
 import {
   formatTeamWorkspaceLabel,
@@ -116,8 +117,6 @@ import {
 } from "./web.js";
 
 const ARCHIVE_CONFIRM_TIMEOUT_MS = 5_000;
-const SOLID_DANGER_FOREGROUND = "#ffffff";
-const SOLID_SWATCH_CHECK_FOREGROUND = "#ffffff";
 
 const COLOR_LABEL_KEYS = Object.freeze({
   violet: "sidebarRow.colorViolet",
@@ -4064,7 +4063,13 @@ const BatchSelectCheckbox = memo(function BatchSelectCheckbox({
           },
         ]}
       >
-        {selected ? <Icon name="Check" size={11} color={theme.colors.accentForeground} /> : null}
+        {selected ? (
+          <Icon
+            name="Check"
+            size={11}
+            color={pickReadableForeground(theme.colors.accent, theme.colors.accentForeground)}
+          />
+        ) : null}
       </View>
     </Pressable>
   );
@@ -4161,7 +4166,7 @@ const ColorSwatchButton = memo(function ColorSwatchButton({
       />
     );
   } else if (selected) {
-    swatchIcon = <Icon name="Check" size={11} color={SOLID_SWATCH_CHECK_FOREGROUND} />;
+    swatchIcon = <Icon name="Check" size={11} color={pickReadableForeground(fill)} />;
   }
 
   return (
@@ -4535,7 +4540,7 @@ const InlineSmallButton = memo(function InlineSmallButton({
   } else if (variant === "danger") {
     bg = theme.colors.statusDanger;
     border = theme.colors.statusDanger;
-    fg = SOLID_DANGER_FOREGROUND;
+    fg = pickReadableForeground(theme.colors.statusDanger);
   } else if (hovered) {
     bg = theme.colors.surface2;
     fg = theme.colors.foreground;

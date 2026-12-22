@@ -71,6 +71,7 @@ import {
 } from "../shared/identity-palette.js";
 import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { NamingSettingsSection } from "./naming-settings-section.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
@@ -3468,7 +3469,14 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 ]}
               >
                 {form.enabled ? (
-                  <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                  <Icon
+                    name="Check"
+                    size={12}
+                    color={pickReadableForeground(
+                      theme.colors.accent,
+                      theme.colors.accentForeground,
+                    )}
+                  />
                 ) : null}
               </View>
             </Pressable>

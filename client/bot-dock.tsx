@@ -22,6 +22,7 @@ import {
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
@@ -83,6 +84,90 @@ interface BotDockStatusMeta {
   pillBg: string | null;
   chipBorderColor: string;
   dotColor: string | null;
+}
+
+function estimateCompactChipWidth(item: {
+  label: string;
+  isPrimary?: boolean;
+  hasStatusPill?: boolean;
+  hasStatusDot?: boolean;
+}): number {
+  let units = 0;
+  for (let i = 0; i < item.label.length; i += 1) {
+    units += item.label.charCodeAt(i) > 0x7f ? 1.65 : 1;
+  }
+  let statusExtra = 0;
+  if (item.hasStatusPill) {
+    statusExtra = 23;
+  } else if (item.hasStatusDot) {
+    statusExtra = 12;
+  }
+  const base = 37 + (item.isPrimary ? 15 : 0) + statusExtra;
+  return Math.min(136, Math.max(64, base + Math.ceil(units * 7)));
+}
+
+export function computeCompactVisibleBotCount(params: {
+  chips: readonly {
+    label: string;
+    isPrimary?: boolean;
+    hasStatusPill?: boolean;
+    hasStatusDot?: boolean;
+  }[];
+  effectiveWidth: number;
+  measuredStripWidth: number;
+  alertPillCount: number;
+  hasScopeChip: boolean;
+  hasAnyAttention: boolean;
+  hasExpandButton: boolean;
+}): number {
+  const {
+    chips,
+    effectiveWidth,
+    measuredStripWidth,
+    alertPillCount,
+    hasScopeChip,
+    hasAnyAttention,
+    hasExpandButton,
+  } = params;
+  if (chips.length === 0) return 0;
+
+  const chipGap = 6;
+  const widths = chips.map(estimateCompactChipWidth);
+  const totalChipsWidth =
+    widths.reduce((acc, w) => acc + w, 0) + Math.max(0, chips.length - 1) * chipGap;
+
+  const fallbackAvailable = (reserveOverflow: boolean) => {
+    const chrome =
+      44 + // title
+      alertPillCount * 38 +
+      (hasScopeChip ? 58 : 0) +
+      (reserveOverflow ? 50 : 0) +
+      32 + // more button
+      (hasExpandButton ? 32 : 0) +
+      12; // row gaps
+    return Math.max(64, effectiveWidth - 24 - chrome);
+  };
+
+  const availableWithoutOverflow =
+    measuredStripWidth > 0 ? measuredStripWidth : fallbackAvailable(hasAnyAttention);
+  if (totalChipsWidth <= availableWithoutOverflow) {
+    return chips.length;
+  }
+
+  const availableWithOverflow =
+    measuredStripWidth > 0 ? measuredStripWidth : fallbackAvailable(true);
+  let used = 0;
+  let count = 0;
+  for (let i = 0; i < widths.length; i += 1) {
+    const next = count === 0 ? widths[i]! : used + chipGap + widths[i]!;
+    if (next <= availableWithOverflow) {
+      used = next;
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return Math.max(1, count);
 }
 
 function formatUnreadPillCount(count: number): string {
@@ -372,6 +457,7 @@ function BotDockTile({
 
 export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: BotDockProps) {
   const { t } = useTeamCollabTranslation();
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const activeBot = useActiveTeamCollabBot();
@@ -393,6 +479,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const [promotingPrimary, setPromotingPrimary] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [dockWidth, setDockWidth] = useState(0);
+  const [compactStripWidth, setCompactStripWidth] = useState(0);
 
   const [inboxOpen, setInboxOpen] = useState(false);
   const [focusedInboxInterventionKey, setFocusedInboxInterventionKey] = useState<string | null>(
@@ -537,6 +624,10 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const handleDockLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
     setDockWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+  }, []);
+  const handleCompactStripLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    setCompactStripWidth((prev) => (prev === nextWidth ? prev : nextWidth));
   }, []);
 
   const setScopeFilter = useCallback((nextFilter: BotDockScopeFilter) => {
@@ -913,23 +1004,42 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const isWideDock = availableWidth >= 266;
   const tileWidth = isWideDock ? 50 : 46;
   const tileGap = 4;
-  const slotCount = Math.max(3, Math.floor((availableWidth + tileGap) / (tileWidth + tileGap)));
+  const slotCount = Math.max(1, Math.floor((availableWidth + tileGap) / (tileWidth + tileGap)));
   const hasExpandedOverflow = visibleScopeBots.length > slotCount;
   const visibleExpandedBots = hasExpandedOverflow
-    ? visibleScopeBots.slice(0, slotCount - 1)
+    ? visibleScopeBots.slice(0, Math.max(0, slotCount - 1))
     : visibleScopeBots;
   const expandedOverflowCount = hasExpandedOverflow
     ? visibleScopeBots.length - visibleExpandedBots.length
     : 0;
   const showInlineNewTile = !hasExpandedOverflow && visibleScopeBots.length < slotCount;
 
-  const compactCapacity = Math.max(3, Math.floor((effectiveWidth - 110) / 72));
-  const compactVisibleBots = isCompactOrTouch
-    ? visibleScopeBots.slice(0, compactCapacity)
-    : visibleScopeBots;
-  const compactOverflowCount = isCompactOrTouch
-    ? Math.max(0, visibleScopeBots.length - compactVisibleBots.length)
-    : Math.max(0, visibleScopeBots.length - compactCapacity);
+  const alertPillCount =
+    (alertSummary.interventionCount > 0 ? 1 : 0) +
+    (alertSummary.unreadMessageCount > 0 ? 1 : 0) +
+    (alertSummary.evolutionCount > 0 ? 1 : 0) +
+    (alertSummary.driftAlertTaskCount > 0 ? 1 : 0);
+  const compactChipSpecs = visibleScopeBots.map((item) => {
+    const dockKey = makeBotDockKey(item.hostId, item.bot.id);
+    const statusMeta = resolveBotDockStatusMeta(item, t, theme);
+    return {
+      label: item.bot.shortName || item.bot.name,
+      isPrimary: selectedPrimaryDockKey === dockKey,
+      hasStatusPill: Boolean(statusMeta.pillText && statusMeta.pillBg),
+      hasStatusDot: Boolean(!statusMeta.pillText && statusMeta.dotColor),
+    };
+  });
+  const compactVisibleCount = computeCompactVisibleBotCount({
+    chips: compactChipSpecs,
+    effectiveWidth,
+    measuredStripWidth: compactStripWidth,
+    alertPillCount,
+    hasScopeChip: scopeFilter !== "all",
+    hasAnyAttention: alertSummary.totalAttentionCount > 0,
+    hasExpandButton: !isCompactOrTouch,
+  });
+  const compactVisibleBots = visibleScopeBots.slice(0, compactVisibleCount);
+  const compactOverflowCount = Math.max(0, visibleScopeBots.length - compactVisibleBots.length);
 
   const renderAlertBadges = () => {
     if (alertSummary.totalAttentionCount === 0) {
@@ -975,7 +1085,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               },
             ]}
           >
-            <Text style={[styles.alertPillText, { color: "#ffffff" }]}>
+            <Text style={[styles.alertPillText, { color: dangerFg }]}>
               {alertSummary.unreadMessageCount > 9 ? "9+" : alertSummary.unreadMessageCount}
             </Text>
           </Pressable>
@@ -1620,7 +1730,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: dangerFg, fontSize: 13, fontWeight: "600" }}>
                   {t("bots.deleteAction")}
                 </Text>
               </Pressable>
@@ -1780,11 +1890,10 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             </Pressable>
           ) : null}
 
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.horizontalScroll}
-            contentContainerStyle={styles.collapsedChipsContent}
+          <View
+            testID="bot-dock-compact-chips"
+            onLayout={handleCompactStripLayout}
+            style={styles.compactChipsRow}
           >
             {compactVisibleBots.map((item) => {
               const dockKey = makeBotDockKey(item.hostId, item.bot.id);
@@ -1792,6 +1901,10 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               const statusMeta = resolveBotDockStatusMeta(item, t, theme);
               const isActive =
                 activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
+              const singleChipMaxWidth =
+                compactVisibleBots.length === 1 && compactStripWidth > 0
+                  ? Math.min(136, Math.max(56, compactStripWidth))
+                  : 136;
               return (
                 <Pressable
                   key={dockKey}
@@ -1804,6 +1917,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   style={[
                     styles.compactChip,
                     {
+                      maxWidth: singleChipMaxWidth,
                       backgroundColor: isActive ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: isActive ? theme.colors.accent : statusMeta.chipBorderColor,
                     },
@@ -1835,7 +1949,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                     <View
                       style={[styles.compactStatusPill, { backgroundColor: statusMeta.pillBg }]}
                     >
-                      <Text style={styles.compactStatusPillText}>{statusMeta.pillText}</Text>
+                      <Text
+                        style={[
+                          styles.compactStatusPillText,
+                          { color: pickReadableForeground(statusMeta.pillBg) },
+                        ]}
+                      >
+                        {statusMeta.pillText}
+                      </Text>
                     </View>
                   ) : null}
                   {!statusMeta.pillText && statusMeta.dotColor ? (
@@ -1846,7 +1967,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                 </Pressable>
               );
             })}
-          </ScrollView>
+          </View>
 
           {compactOverflowCount > 0 || alertSummary.totalAttentionCount > 0 ? (
             <Pressable
@@ -2127,16 +2248,19 @@ const styles = StyleSheet.create({
   },
   compactTitleBtn: {
     paddingVertical: 2,
+    flexShrink: 0,
   },
   horizontalScroll: {
     flex: 1,
     minWidth: 0,
   },
-  collapsedChipsContent: {
+  compactChipsRow: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingRight: 4,
+    overflow: "hidden",
   },
   compactChip: {
     flexDirection: "row",
@@ -2147,6 +2271,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: 1,
     maxWidth: 136,
+    flexShrink: 1,
   },
   compactChipLabel: {
     fontSize: 11,
@@ -2162,7 +2287,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   compactStatusPillText: {
-    color: "#ffffff",
     fontSize: 10,
     fontWeight: "700",
     lineHeight: 12,

@@ -43,6 +43,7 @@ import { BotTasksPanel } from "../client/bot-tasks-panel.js";
 import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
 import {
   consumePendingFocusBotTask,
+  notifyBotTasksChanged,
   registerTeamCollabHost,
   requestFocusBotTask,
   resetTeamCollabHostRegistry,
@@ -4588,8 +4589,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
     ).toBe("bots.tasksFilterActive (4)");
 
-    // P0-2: unified active count = max(receivedActive=4, outboundActive=6) = 6
-    expect(activeCountReports).toEqual([6]);
+    // Unified active count reports strictly receivedActive=4 (outboundActive=6 stays on Outbound tab)
+    expect(activeCountReports).toEqual([4]);
 
     // P0-1: active runtime badge replaces task status miniBadge (only 1 pill)
     const activeCard = findAllByTestIdUnique(
@@ -4856,5 +4857,140 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     regA.dispose();
     regB.dispose();
+  });
+
+  it("uses neutral outer border with 3px left accent bar, softens alert boxes, and shows retryable loadError states", async () => {
+    setPlatformOs("web");
+    let shouldFail = true;
+    const permTask = makeTask({
+      taskId: "tsk_soft_perm",
+      title: "Needs permission",
+      status: "in_progress",
+      executionSummary: {
+        activeCount: 1,
+        terminalCount: 0,
+        failedCount: 0,
+        lastTerminalAt: null,
+        links: [
+          {
+            linkId: "lnk_soft_1",
+            kind: "agent",
+            targetId: "ag_perm",
+            relation: "executes",
+            targetBotId: SAMPLE_BOT_SUMMARY.bot.id,
+            workspaceId: "ws-1",
+            label: "Worker",
+            runtimeStatus: "waiting_permission",
+            pendingPermissions: 1,
+          },
+        ],
+      },
+    });
+    const hostReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => {
+          if (shouldFail) {
+            throw new Error("Network timeout");
+          }
+          return {
+            hostId: "m4",
+            tasks: [permTask],
+            counts: {
+              total: 1,
+              active: 1,
+              pending: 0,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 1,
+              receivedActive: 1,
+              outboundActive: 0,
+            },
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    try {
+      // Initial failure -> retryable empty card (no onboarding empty state)
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={hostReg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+      });
+      await flushUi();
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-error-empty")).toHaveLength(
+        1,
+      );
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-empty-onboarding"),
+      ).toHaveLength(0);
+
+      // Click Retry after recovery -> renders card with neutral outer border + 3px left bar + translucent alert
+      shouldFail = false;
+      const retryBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-retry-btn")[0]!;
+      await act(async () => {
+        retryBtn.props.onPress();
+      });
+      await flushUi();
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-load-error-empty"),
+      ).toHaveLength(0);
+
+      const card = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_soft_perm")[0]!;
+      const cardStyle = StyleSheet.flatten(card.props.style) as Record<string, unknown>;
+      expect(cardStyle.borderColor).toBe(TEST_THEME.colors.border);
+      expect(cardStyle.borderLeftWidth).toBe(3);
+      expect(cardStyle.borderLeftColor).toBe(TEST_THEME.colors.statusDanger);
+
+      const alertBox = findAllByTestIdUnique(
+        panelRenderer.root,
+        "bot-task-permission-alert-tsk_soft_perm",
+      )[0]!;
+      const alertStyle = StyleSheet.flatten(alertBox.props.style) as Record<string, unknown>;
+      expect(String(alertStyle.backgroundColor)).toMatch(/^rgba\(/);
+      expect(alertStyle.borderColor).not.toBe(TEST_THEME.colors.statusDanger);
+
+      // Subsequent silent poll failure -> keeps existing tasks visible and shows top error banner
+      shouldFail = true;
+      await act(async () => {
+        notifyBotTasksChanged();
+      });
+      await flushUi();
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-error-banner")).toHaveLength(
+        1,
+      );
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_soft_perm")).toHaveLength(
+        1,
+      );
+
+      // Retry clears banner
+      shouldFail = false;
+      const bannerRetryBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-retry-btn")[0]!;
+      await act(async () => {
+        bannerRetryBtn.props.onPress();
+      });
+      await flushUi();
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-load-error-banner"),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        panelRenderer.unmount();
+      });
+      hostReg.dispose();
+    }
   });
 });

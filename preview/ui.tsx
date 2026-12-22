@@ -9,6 +9,7 @@ import {
   TextInput as RNTextInput,
   View,
 } from "react-native";
+import { getPreviewTheme } from "./host";
 import { PREVIEW_LUCIDE_ICONS } from "./lucide-icons";
 
 function kebab(name: string): string {
@@ -84,6 +85,7 @@ function PreviewModalRoot({
 }) {
   const isVisible = open ?? visible ?? false;
   if (!isVisible) return null;
+  const theme = getPreviewTheme();
   return (
     <RNModal
       visible={isVisible}
@@ -107,8 +109,8 @@ function PreviewModalRoot({
             maxHeight: "85%",
             borderRadius: 12,
             borderWidth: 1,
-            borderColor: "#323846",
-            backgroundColor: "#1c202b",
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
             overflow: "hidden",
           }}
         >
@@ -121,11 +123,13 @@ function PreviewModalRoot({
                 paddingHorizontal: 16,
                 paddingVertical: 12,
                 borderBottomWidth: 1,
-                borderBottomColor: "#323846",
+                borderBottomColor: theme.colors.border,
               }}
             >
               {icon ?? null}
-              <Text style={{ flex: 1, color: "#e7e9ef", fontSize: 14, fontWeight: "600" }}>
+              <Text
+                style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}
+              >
                 {title}
               </Text>
               {onOpenChange ? (
@@ -134,7 +138,7 @@ function PreviewModalRoot({
                   onPress={() => onOpenChange(false)}
                   style={{ padding: 4 }}
                 >
-                  <Icon name="X" size={14} color="#9aa4b2" />
+                  <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
                 </Pressable>
               ) : null}
             </View>
@@ -196,23 +200,28 @@ export async function copyText(text: string): Promise<void> {
 
 export function WorkspaceRowBadge({
   label,
-  color = "#94a3b8",
-  backgroundColor = "rgba(148,163,184,0.14)",
+  color,
+  backgroundColor,
 }: {
   label: string;
   color?: string;
   backgroundColor?: string;
 }) {
+  const theme = getPreviewTheme();
   return (
     <View
       style={{
         paddingHorizontal: 6,
         paddingVertical: 2,
         borderRadius: 999,
-        backgroundColor,
+        backgroundColor: backgroundColor ?? theme.colors.surface2,
       }}
     >
-      <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{label}</Text>
+      <Text
+        style={{ color: color ?? theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
+      >
+        {label}
+      </Text>
     </View>
   );
 }
@@ -232,6 +241,7 @@ export function SidebarRow({
   active?: boolean;
   trailing?: ReactNode;
 }) {
+  const theme = getPreviewTheme();
   return (
     <View
       testID={id}
@@ -242,7 +252,7 @@ export function SidebarRow({
         paddingHorizontal: 10,
         paddingVertical: 8,
         borderRadius: 8,
-        backgroundColor: active ? "#2d323b" : "transparent",
+        backgroundColor: active ? theme.colors.surface2 : "transparent",
       }}
     >
       <Pressable
@@ -250,8 +260,10 @@ export function SidebarRow({
         onPress={onPress}
         style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}
       >
-        {icon ? <Icon icon={icon} size={15} color="#a5acb9" /> : null}
-        {label ? <Text style={{ color: "#e7e9ef", fontSize: 13 }}>{label}</Text> : null}
+        {icon ? <Icon icon={icon} size={15} color={theme.colors.foregroundMuted} /> : null}
+        {label ? (
+          <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{label}</Text>
+        ) : null}
       </Pressable>
       {trailing ?? null}
     </View>
@@ -267,6 +279,7 @@ export function Select({
   options: Array<{ value: string; label: string }>;
   onValueChange: (val: string) => void;
 }) {
+  const theme = getPreviewTheme();
   const current = options.find((o) => o.value === value)?.label ?? value;
   return (
     <Pressable
@@ -280,32 +293,40 @@ export function Select({
         paddingVertical: 6,
         borderRadius: 8,
         borderWidth: 1,
-        borderColor: "#353b45",
-        backgroundColor: "#23262d",
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+        maxWidth: "100%",
+        flexShrink: 1,
       }}
     >
-      <Text style={{ color: "#e7e9ef", fontSize: 13 }}>{current}</Text>
+      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13 }}>
+        {current}
+      </Text>
     </Pressable>
   );
 }
 
 export function SettingsSection({ title, children }: { title: string; children: ReactNode }) {
+  const theme = getPreviewTheme();
   return (
     <View style={{ gap: 10 }}>
-      <Text style={{ color: "#a5acb9", fontSize: 12, fontWeight: "600" }}>{title}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+        {title}
+      </Text>
       {children}
     </View>
   );
 }
 
 export function SettingsCard({ children }: { children: ReactNode }) {
+  const theme = getPreviewTheme();
   return (
     <View
       style={{
         borderWidth: 1,
-        borderColor: "#353b45",
+        borderColor: theme.colors.border,
         borderRadius: 10,
-        backgroundColor: "#23262d",
+        backgroundColor: theme.colors.surface1,
       }}
     >
       {children}
@@ -322,11 +343,22 @@ export function SettingsRow({
   hint?: string;
   children?: ReactNode;
 }) {
+  const theme = getPreviewTheme();
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 14 }}>
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: "#e7e9ef", fontSize: 14 }}>{label}</Text>
-        {hint ? <Text style={{ color: "#a5acb9", fontSize: 12 }}>{hint}</Text> : null}
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: 12,
+        padding: 14,
+      }}
+    >
+      <View style={{ flex: 1, flexBasis: 120, minWidth: 0, gap: 3 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{label}</Text>
+        {hint ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{hint}</Text>
+        ) : null}
       </View>
       {children}
     </View>
@@ -382,6 +414,7 @@ export function SettingsAction({
   actionLabel?: string;
   onPress: () => void;
 }) {
+  const theme = getPreviewTheme();
   return (
     <SettingsRow label={label} hint={hint}>
       <Pressable
@@ -390,53 +423,44 @@ export function SettingsAction({
           paddingHorizontal: 10,
           paddingVertical: 6,
           borderRadius: 8,
-          backgroundColor: "#2d323b",
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          maxWidth: "100%",
+          flexShrink: 1,
         }}
       >
-        <Text style={{ color: "#e7e9ef", fontSize: 13 }}>{actionLabel ?? label}</Text>
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13 }}>
+          {actionLabel ?? label}
+        </Text>
       </Pressable>
     </SettingsRow>
   );
 }
 
 export function Loading({ label }: { label?: string; size?: "small" | "large" | number }) {
+  const theme = getPreviewTheme();
   return (
     <View style={{ padding: 12, justifyContent: "center", alignItems: "center" }}>
-      <Text style={{ color: "#a5acb9", fontSize: 12 }}>{label ?? "Loading..."}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+        {label ?? "Loading..."}
+      </Text>
     </View>
   );
 }
 
 export function AgentChat({ agentId }: { agentId: string; composer?: unknown }) {
-  const isLight =
-    typeof globalThis === "object" &&
-    "window" in globalThis &&
-    new URLSearchParams(
-      (globalThis as { window?: { location?: { search?: string } } }).window?.location?.search ??
-        "",
-    ).get("theme") === "light";
-
-  const c = isLight
-    ? {
-        surface1: "#f6f7f9",
-        surface2: "#eceff4",
-        border: "#dde2ea",
-        fg: "#111827",
-        muted: "#64748b",
-        accent: "#0284c7",
-        success: "#059669",
-        warning: "#d97706",
-      }
-    : {
-        surface1: "#1c202b",
-        surface2: "#242936",
-        border: "#323846",
-        fg: "#e7e9ef",
-        muted: "#9aa4b2",
-        accent: "#7dd3fc",
-        success: "#34d399",
-        warning: "#fbbf24",
-      };
+  const theme = getPreviewTheme();
+  const c = {
+    surface1: theme.colors.surface1,
+    surface2: theme.colors.surface2,
+    border: theme.colors.border,
+    fg: theme.colors.foreground,
+    muted: theme.colors.foregroundMuted,
+    accent: theme.colors.accent,
+    success: theme.colors.statusSuccess,
+    warning: theme.colors.statusWarning,
+  };
 
   const toolCalls = [
     {

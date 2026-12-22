@@ -9,6 +9,7 @@ import type {
   TeamCollabBotsHubBlueprintPreviewOutput,
 } from "../shared/contracts.js";
 import { hasUnresolvedConflictMarkers } from "../shared/hub-three-way-merge.js";
+import { pickReadableForeground } from "./appearance.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages.js";
 
@@ -23,6 +24,32 @@ const UI_STRATEGIES: readonly UiMergeStrategy[] = ["merge", "keep_local", "use_r
 function shortDigest(value: string | null | undefined): string {
   if (!value) return "";
   return value.slice(0, 8);
+}
+
+export function formatRelativeSyncTime(
+  iso: string,
+  t: TeamCollabTranslateFn,
+  nowMs: number = Date.now(),
+): string {
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) {
+    return iso;
+  }
+  const deltaMs = nowMs - parsedMs;
+  if (deltaMs < -60_000) {
+    return iso;
+  }
+  const diffMs = Math.max(0, deltaMs);
+  if (diffMs < 60_000) {
+    return t("bots.relativeTimeJustNow");
+  }
+  if (diffMs < 3_600_000) {
+    return t("bots.relativeTimeMinutesAgo", { count: Math.floor(diffMs / 60_000) });
+  }
+  if (diffMs < 86_400_000) {
+    return t("bots.relativeTimeHoursAgo", { count: Math.floor(diffMs / 3_600_000) });
+  }
+  return t("bots.relativeTimeDaysAgo", { count: Math.floor(diffMs / 86_400_000) });
 }
 
 function getStrategyLabelKey(strategy: UiMergeStrategy) {
@@ -130,6 +157,8 @@ export function BotHubBlueprintPanel({
   onRefreshBrain,
 }: BotHubBlueprintPanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const toast = useToast();
 
   const [diffModalOpen, setDiffModalOpen] = useState(false);
@@ -667,7 +696,7 @@ export function BotHubBlueprintPanel({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                 {applying ? t("bots.hubApplyingAction") : t("bots.hubConfirmApplyAction")}
               </Text>
             </Pressable>
@@ -693,7 +722,9 @@ export function BotHubBlueprintPanel({
             },
           ]}
         >
-          <Text style={styles.primaryBtnText}>{t("bots.hubApplyMergeAction")}</Text>
+          <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+            {t("bots.hubApplyMergeAction")}
+          </Text>
         </Pressable>
       );
     }
@@ -760,7 +791,9 @@ export function BotHubBlueprintPanel({
             </Text>
             <Text style={[styles.mutedSmall, { color: theme.colors.foregroundMuted }]}>
               {binding.lastSyncedAt
-                ? t("bots.hubLastSyncedAtMeta", { time: binding.lastSyncedAt })
+                ? t("bots.hubLastSyncedAtMeta", {
+                    time: formatRelativeSyncTime(binding.lastSyncedAt, t),
+                  })
                 : t("bots.hubNeverSynced")}
             </Text>
             {binding.lastSyncedDigest ? (
@@ -855,7 +888,7 @@ export function BotHubBlueprintPanel({
                   { backgroundColor: theme.colors.statusDanger, opacity: detaching ? 0.6 : 1 },
                 ]}
               >
-                <Text style={styles.primaryBtnText}>
+                <Text style={[styles.primaryBtnText, { color: dangerFg }]}>
                   {detaching ? t("bots.hubDetachingAction") : t("bots.hubDetachConfirmAction")}
                 </Text>
               </Pressable>
@@ -1204,7 +1237,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

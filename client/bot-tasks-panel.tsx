@@ -23,6 +23,8 @@ import {
   type BotTaskThreadBrief,
   type BotThreadSummary,
 } from "../shared/contracts.js";
+import { isDarkSurface } from "../shared/identity-palette.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotTaskEditorModal } from "./bot-task-editor-modal.js";
 import {
   getAnyBotOrTaskStatusLabelKey,
@@ -466,6 +468,10 @@ export function BotTasksPanel({
   onActiveTaskCountChange,
 }: BotTasksPanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
+  const successFg = pickReadableForeground(theme.colors.statusSuccess);
+  const warningFg = pickReadableForeground(theme.colors.statusWarning);
   const toast = useToast();
   const webNoOutlineStyle: ViewStyle | undefined =
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
@@ -486,6 +492,7 @@ export function BotTasksPanel({
   >([]);
   const [counts, setCounts] = useState<BotTaskListCounts>(EMPTY_COUNTS);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [mutatingTaskId, setMutatingTaskId] = useState<string | null>(null);
   const [confirmForceDispatchId, setConfirmForceDispatchId] = useState<string | null>(null);
 
@@ -577,6 +584,7 @@ export function BotTasksPanel({
       setLingeringNotice(null);
       setArchivingLingering(false);
       setMutatingTaskId(null);
+      setLoadError(null);
     }
   }, [bot.id, focusedTasksDirection]);
 
@@ -622,6 +630,7 @@ export function BotTasksPanel({
           setTasks([]);
           setLegacyUnlinkedDelegations([]);
           setCounts(EMPTY_COUNTS);
+          setLoadError(null);
           setLoading(false);
         }
         return;
@@ -660,12 +669,10 @@ export function BotTasksPanel({
         setTasks(res.tasks);
         setCounts(res.counts);
         setLegacyUnlinkedDelegations(res.legacyUnlinkedDelegations ?? []);
-        const unifiedActiveCount = Math.max(
-          res.counts.receivedActive ?? res.counts.active,
-          res.counts.outboundActive ?? 0,
-        );
-        onActiveTaskCountChangeRef.current?.(unifiedActiveCount);
-      } catch {
+        setLoadError(null);
+        const receivedActiveCount = res.counts.receivedActive ?? res.counts.active;
+        onActiveTaskCountChangeRef.current?.(receivedActiveCount);
+      } catch (err) {
         if (
           !mountedRef.current ||
           seq !== loadSeqRef.current ||
@@ -673,6 +680,11 @@ export function BotTasksPanel({
         ) {
           return;
         }
+        setLoadError(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : t("bots.tasksLoadErrorFallback"),
+        );
       } finally {
         if (
           mountedRef.current &&
@@ -1524,12 +1536,22 @@ export function BotTasksPanel({
     const completedItems = detail?.completedItems ?? [];
     const noteDraft = progressNoteDraftByTaskId[task.taskId] ?? "";
 
-    let cardBorderColor = theme.colors.border;
+    const cardBorderColor = isFocused ? theme.colors.accent : theme.colors.border;
+    let cardLeftAccentColor = statusTone;
     if (isDriftAlert || hasPendingPermission) {
-      cardBorderColor = theme.colors.statusDanger;
-    } else if (isFocused) {
-      cardBorderColor = theme.colors.accent;
+      cardLeftAccentColor = theme.colors.statusDanger;
+    } else if (isPendingConfirm) {
+      cardLeftAccentColor = theme.colors.statusWarning;
+    } else if (primaryRuntimeChip) {
+      cardLeftAccentColor = primaryRuntimeChip.color;
     }
+    const alertTitleColor = isDarkSurface(theme.colors.surface0)
+      ? theme.colors.statusDanger
+      : theme.colors.foreground;
+    const dangerTintBg = withColorAlpha(theme.colors.statusDanger, 0.13);
+    const dangerTintBorder = withColorAlpha(theme.colors.statusDanger, 0.28);
+    const warningTintBg = withColorAlpha(theme.colors.statusWarning, 0.13);
+    const warningTintBorder = withColorAlpha(theme.colors.statusWarning, 0.28);
 
     const canOpenSourceThread = Boolean(
       task.sourceThreadId &&
@@ -1568,8 +1590,8 @@ export function BotTasksPanel({
                 },
               ]}
             >
-              <Icon name="Play" size={11} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="Play" size={11} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("bots.tasksDispatchNowAction")}
               </Text>
             </Pressable>
@@ -1589,6 +1611,8 @@ export function BotTasksPanel({
           {
             backgroundColor: isFocused ? theme.colors.surface2 : theme.colors.surface1,
             borderColor: cardBorderColor,
+            borderLeftWidth: 3,
+            borderLeftColor: cardLeftAccentColor,
           },
         ]}
       >
@@ -1737,7 +1761,12 @@ export function BotTasksPanel({
               ]}
             >
               <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {t("bots.tasksDelegationRunCountBadge", { count: delegationRunCount })}
+                {translateCount(
+                  t,
+                  delegationRunCount,
+                  "bots.tasksDelegationRunCountBadgeOne",
+                  "bots.tasksDelegationRunCountBadge",
+                )}
               </Text>
             </View>
           ) : null}
@@ -2128,8 +2157,18 @@ export function BotTasksPanel({
                 <Icon name="Layers" size={10} color={theme.colors.accent} />
                 <Text style={{ fontSize: 10, color: theme.colors.accent }}>
                   {t("bots.tasksProgressSubtreeChip", {
-                    tasks: subtree?.total ?? 0,
-                    runs: execTotals.total,
+                    tasks: translateCount(
+                      t,
+                      subtree?.total ?? 0,
+                      "bots.tasksSubtreeTaskCountOne",
+                      "bots.tasksSubtreeTaskCount",
+                    ),
+                    runs: translateCount(
+                      t,
+                      execTotals.total,
+                      "bots.tasksSubtreeRunCountOne",
+                      "bots.tasksSubtreeRunCount",
+                    ),
                   })}
                 </Text>
               </Pressable>
@@ -2325,8 +2364,8 @@ export function BotTasksPanel({
             style={[
               styles.driftBox,
               {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusDanger,
+                backgroundColor: dangerTintBg,
+                borderColor: dangerTintBorder,
               },
             ]}
           >
@@ -2336,7 +2375,7 @@ export function BotTasksPanel({
                 style={{
                   fontSize: 11,
                   fontWeight: "600",
-                  color: theme.colors.statusDanger,
+                  color: alertTitleColor,
                   flex: 1,
                 }}
               >
@@ -2362,8 +2401,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="ExternalLink" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="ExternalLink" size={11} color={dangerFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: dangerFg }}>
                     {t("bots.tasksOpenThreadAction")}
                   </Text>
                 </Pressable>
@@ -2395,8 +2434,8 @@ export function BotTasksPanel({
             style={[
               styles.driftBox,
               {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusDanger,
+                backgroundColor: dangerTintBg,
+                borderColor: dangerTintBorder,
               },
             ]}
           >
@@ -2406,7 +2445,7 @@ export function BotTasksPanel({
                 style={{
                   fontSize: 11,
                   fontWeight: "600",
-                  color: theme.colors.statusDanger,
+                  color: alertTitleColor,
                   flex: 1,
                 }}
               >
@@ -2431,8 +2470,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="Check" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="Check" size={11} color={successFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: successFg }}>
                     {t("bots.tasksMarkDoneAction")}
                   </Text>
                 </Pressable>
@@ -2506,8 +2545,8 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Icon name="Check" size={11} color="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Icon name="Check" size={11} color={accentFg} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                     {t("bots.tasksMarkDoneAction")}
                   </Text>
                 </Pressable>
@@ -2541,8 +2580,8 @@ export function BotTasksPanel({
             style={[
               styles.driftBox,
               {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
+                backgroundColor: warningTintBg,
+                borderColor: warningTintBorder,
               },
             ]}
           >
@@ -2568,7 +2607,7 @@ export function BotTasksPanel({
                   },
                 ]}
               >
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Text style={{ fontSize: 11, fontWeight: "600", color: warningFg }}>
                   {t("bots.tasksConfirmForceDispatchAction")}
                 </Text>
               </Pressable>
@@ -2804,8 +2843,8 @@ export function BotTasksPanel({
                       },
                     ]}
                   >
-                    <Icon name="Send" size={10} color="#ffffff" />
-                    <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
+                    <Icon name="Send" size={10} color={accentFg} />
+                    <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
                       {t("bots.tasksProgressNoteAction")}
                     </Text>
                   </Pressable>
@@ -3106,8 +3145,8 @@ export function BotTasksPanel({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="Plus" size={11} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="Plus" size={11} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("bots.tasksNewAction")}
               </Text>
             </Pressable>
@@ -3381,7 +3420,103 @@ export function BotTasksPanel({
 
       {loading && tasks.length === 0 ? <Loading /> : null}
 
-      {!loading &&
+      {loadError && tasks.length > 0 ? (
+        <View
+          testID="bot-tasks-load-error-banner"
+          style={[
+            styles.driftBox,
+            {
+              backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.13),
+              borderColor: withColorAlpha(theme.colors.statusDanger, 0.28),
+            },
+          ]}
+        >
+          <View style={styles.driftTitleRow}>
+            <Icon name="AlertTriangle" size={13} color={theme.colors.statusDanger} />
+            <Text
+              numberOfLines={2}
+              style={{
+                flex: 1,
+                fontSize: 11,
+                fontWeight: "600",
+                color: isDarkSurface(theme.colors.surface0)
+                  ? theme.colors.statusDanger
+                  : theme.colors.foreground,
+              }}
+            >
+              {t("bots.tasksLoadErrorTitle")}: {loadError}
+            </Text>
+            <Pressable
+              testID="bot-tasks-retry-btn"
+              accessibilityRole="button"
+              onPress={() => void loadTasks()}
+              style={[
+                styles.actionBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={11} color={theme.colors.foreground} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                {t("bots.tasksRetryAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {loadError && !loading && tasks.length === 0 ? (
+        <View
+          testID="bot-tasks-load-error-empty"
+          style={[
+            styles.emptyBox,
+            {
+              backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.13),
+              borderColor: withColorAlpha(theme.colors.statusDanger, 0.28),
+            },
+          ]}
+        >
+          <View style={styles.driftTitleRow}>
+            <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
+            <Text
+              style={{
+                flex: 1,
+                fontSize: 12,
+                fontWeight: "600",
+                color: isDarkSurface(theme.colors.surface0)
+                  ? theme.colors.statusDanger
+                  : theme.colors.foreground,
+              }}
+            >
+              {t("bots.tasksLoadErrorTitle")}
+            </Text>
+          </View>
+          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, lineHeight: 16 }}>
+            {loadError}
+          </Text>
+          <View style={styles.emptyActions}>
+            <Pressable
+              testID="bot-tasks-retry-btn"
+              accessibilityRole="button"
+              onPress={() => void loadTasks()}
+              style={[
+                styles.actionBtn,
+                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+              ]}
+            >
+              <Icon name="RefreshCw" size={11} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                {t("bots.tasksRetryAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {!loadError &&
+      !loading &&
       direction === "received" &&
       tasks.length === 0 &&
       filter === "active" &&
@@ -3410,8 +3545,8 @@ export function BotTasksPanel({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="Plus" size={11} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="Plus" size={11} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("bots.tasksEmptyAddAction")}
                 </Text>
               </Pressable>
@@ -3434,7 +3569,8 @@ export function BotTasksPanel({
         </View>
       ) : null}
 
-      {!loading &&
+      {!loadError &&
+      !loading &&
       direction === "outbound" &&
       tasks.length === 0 &&
       legacyUnlinkedDelegations.length === 0 &&
@@ -3469,7 +3605,8 @@ export function BotTasksPanel({
         </View>
       ) : null}
 
-      {!loading &&
+      {!loadError &&
+      !loading &&
       tasks.length === 0 &&
       (direction !== "outbound" || legacyUnlinkedDelegations.length === 0) &&
       (filter !== "active" || Boolean(searchQuery)) ? (
@@ -3961,7 +4098,7 @@ export function BotTasksPanel({
                     },
                   ]}
                 >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                     {t("bots.tasksAttachRootConfirmAction")}
                   </Text>
                 </Pressable>

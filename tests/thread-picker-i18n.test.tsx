@@ -158,12 +158,13 @@ describe("ThreadPickerModal real-runtime i18n", () => {
         expect(allText).toContain("人工话题 (2)");
         expect(allText).toContain("委派任务 (1)");
         expect(allText).toContain("定时任务 (1)");
-        expect(allText).toContain("+ 新话题");
+        expect(allText).toContain("新话题");
         expect(allText).toContain("多选");
         expect(allText).toContain("主话题");
 
         expect(allText).not.toContain("Threads (4)");
         expect(allText).not.toContain("Topics (2)");
+        expect(allText).not.toContain("+ 新话题");
         expect(allText).not.toContain("+ Thread");
         expect(allText).not.toContain("Select");
       } finally {
@@ -190,7 +191,8 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       const enText = collectTextContent(renderer!.root).join("\n");
       expect(enText).toContain("Threads (4)");
       expect(enText).toContain("Topics (2)");
-      expect(enText).toContain("+ Thread");
+      expect(enText).toContain("Thread");
+      expect(enText).not.toContain("+ Thread");
       expect(enText).toContain("Select");
 
       await act(async () => {
@@ -200,7 +202,8 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       const zhText = collectTextContent(renderer!.root).join("\n");
       expect(zhText).toContain("话题列表 (4)");
       expect(zhText).toContain("人工话题 (2)");
-      expect(zhText).toContain("+ 新话题");
+      expect(zhText).toContain("新话题");
+      expect(zhText).not.toContain("+ 新话题");
       expect(zhText).toContain("多选");
       expect(zhText).not.toContain("Threads (4)");
     } finally {
@@ -226,7 +229,8 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       const allText = collectTextContent(renderer!.root).join("\n");
       expect(allText).toContain("Threads (4)");
       expect(allText).toContain("Topics (2)");
-      expect(allText).toContain("+ Thread");
+      expect(allText).toContain("Thread");
+      expect(allText).not.toContain("+ Thread");
       expect(allText).toContain("Select");
     } finally {
       if (renderer) {
@@ -308,7 +312,8 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       expect(zhText).toContain("人工话题 (2)");
       expect(zhText).toContain("委派任务 (1)");
       expect(zhText).toContain("定时任务 (1)");
-      expect(zhText).toContain("+ 新话题");
+      expect(zhText).toContain("新话题");
+      expect(zhText).not.toContain("+ 新话题");
       expect(zhText).toContain("多选");
       expect(zhText).not.toContain("Threads (4)");
 

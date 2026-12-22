@@ -14,6 +14,7 @@ import {
   type BotAttachmentRole,
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   getTeamCollabHostEntry,
@@ -31,6 +32,7 @@ function makeSyncNonce(): string {
 export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const [actorMemberId] = useDefaultMemberId();
@@ -449,7 +451,7 @@ export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
                       <Text
                         style={[
                           styles.actionBtnText,
-                          { color: isAttached ? theme.colors.foreground : "#ffffff" },
+                          { color: isAttached ? theme.colors.foreground : accentFg },
                         ]}
                       >
                         {isAttached ? t("bots.detachAction") : t("bots.attachAction")}

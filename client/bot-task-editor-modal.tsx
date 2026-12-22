@@ -20,6 +20,7 @@ import {
   type BotTaskStatus,
   type BotThreadSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import {
   getBotTaskPriorityLabelKey,
   getBotTaskStatusLabelKey,
@@ -149,6 +150,7 @@ export function BotTaskEditorModal({
   onSaved,
 }: BotTaskEditorModalProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const isEditing = Boolean(editingTask);
 
@@ -1281,7 +1283,7 @@ export function BotTaskEditorModal({
             >
               <Text
                 style={{
-                  color: showDualCreateActions ? theme.colors.accent : "#ffffff",
+                  color: showDualCreateActions ? theme.colors.accent : accentFg,
                   fontSize: 12,
                   fontWeight: "600",
                 }}
@@ -1307,8 +1309,8 @@ export function BotTaskEditorModal({
                   },
                 ]}
               >
-                <Icon name="Play" size={11} color="#ffffff" />
-                <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+                <Icon name="Play" size={11} color={accentFg} />
+                <Text style={{ color: accentFg, fontSize: 12, fontWeight: "600" }}>
                   {submittingMode === "save_and_dispatch"
                     ? t("bots.savingAction")
                     : t("bots.tasksCreateAndDispatchSubmit")}

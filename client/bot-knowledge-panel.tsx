@@ -12,6 +12,7 @@ import {
   type BotMcpServerEntry,
   type BotSkillSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import {
   BotEvolutionProposalsCard,
@@ -50,6 +51,7 @@ export function BotKnowledgePanel({
   onResolveEvolution,
 }: BotKnowledgePanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
 
   const initialPolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
@@ -481,7 +483,9 @@ export function BotKnowledgePanel({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.knowledgeSaveAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.knowledgeSaveAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -537,5 +541,5 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: "center",
   },
-  primaryBtnText: { color: "#ffffff", fontSize: 12, fontWeight: "600" },
+  primaryBtnText: { fontSize: 12, fontWeight: "600" },
 });

@@ -7338,27 +7338,32 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
     flexShrink: 1,
+    minWidth: 0,
   },
   sectionHeaderCount: {
     fontSize: 11,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+    flexShrink: 0,
   },
   sectionUrgencyDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
+    flexShrink: 0,
   },
   sectionRunningStat: {
     fontSize: 11,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+    flexShrink: 0,
   },
   sectionCostBtn: {
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
   },
   sectionCostText: {
     fontSize: 11,

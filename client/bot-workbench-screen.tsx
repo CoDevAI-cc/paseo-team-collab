@@ -38,9 +38,15 @@ import {
 import { detectBotThreadModeDrift, splitBotProviderSpec } from "../shared/bots.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
-import { BotInspectorPanels } from "./bot-inspector-panels.js";
+import {
+  BotInspectorPanels,
+  shouldClearBotDraftValue,
+  type BotBrainDrafts,
+  type BotDraftChangeOptions,
+} from "./bot-inspector-panels.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
   cacheBotName,
@@ -154,6 +160,7 @@ function getAutoArchivePauseReasonLabelKey(reason: BotThreadAutoArchivePauseReas
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -262,14 +269,46 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const inspectorTabLayoutsRef = useRef<
     Partial<Record<BotCanonicalInspectorTab, { x: number; width: number }>>
   >({});
+  const [inspectorTabViewportW, setInspectorTabViewportW] = useState(0);
+  const [inspectorTabContentW, setInspectorTabContentW] = useState(0);
+  const [inspectorTabScrollX, setInspectorTabScrollX] = useState(0);
+  const inspectorTabScrollMetaRef = useRef({ viewportW: 0, scrollX: 0 });
+  inspectorTabScrollMetaRef.current = {
+    viewportW: inspectorTabViewportW,
+    scrollX: inspectorTabScrollX,
+  };
   const scrollInspectorTabIntoView = useCallback((tabId: BotCanonicalInspectorTab) => {
     const rect = inspectorTabLayoutsRef.current[tabId];
     if (!rect) return;
+    const { viewportW, scrollX } = inspectorTabScrollMetaRef.current;
+    if (viewportW > 0) {
+      const tabLeft = rect.x;
+      const tabRight = rect.x + rect.width;
+      if (tabLeft >= scrollX + 4 && tabRight <= scrollX + viewportW - 4) {
+        return;
+      }
+      if (tabRight > scrollX + viewportW - 4) {
+        inspectorTabScrollRef.current?.scrollTo?.({
+          x: Math.max(0, tabRight - viewportW + 12),
+          animated: false,
+        });
+        return;
+      }
+    }
     inspectorTabScrollRef.current?.scrollTo?.({
       x: Math.max(0, rect.x - 12),
       animated: false,
     });
   }, []);
+  const scrollInspectorTabsBy = useCallback(
+    (delta: number) => {
+      const maxOffset = Math.max(0, inspectorTabContentW - inspectorTabViewportW);
+      const nextX = Math.max(0, Math.min(maxOffset, inspectorTabScrollX + delta));
+      inspectorTabScrollRef.current?.scrollTo?.({ x: nextX, animated: true });
+      setInspectorTabScrollX(nextX);
+    },
+    [inspectorTabContentW, inspectorTabScrollX, inspectorTabViewportW],
+  );
   useEffect(() => {
     scrollInspectorTabIntoView(inspectorTab);
   }, [inspectorTab, scrollInspectorTabIntoView]);
@@ -303,13 +342,16 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   viewingArchivedThreadIdRef.current = viewingArchivedThreadId;
   const pendingSwitchThreadIdRef = useRef<string | null>(null);
   const [threadBusy, setThreadBusy] = useState(false);
-  const [liveActiveTaskCount, setLiveActiveTaskCount] = useState<number | null>(null);
+  const [liveActiveTaskCountByBot, setLiveActiveTaskCountByBot] = useState<Record<string, number>>(
+    {},
+  );
+  const [brainDraftsByBot, setBrainDraftsByBot] = useState<Record<string, BotBrainDrafts>>({});
   const tasksPanelMounted = layout.compact
     ? mobileTab === "tasks"
     : inspectorOpen && inspectorTab === "tasks";
   const tasksPanelMountedRef = useRef(tasksPanelMounted);
   tasksPanelMountedRef.current = tasksPanelMounted;
-  const lastSummaryActiveCountRef = useRef<number | null>(null);
+  const lastSummaryActiveCountByBotRef = useRef<Record<string, number>>({});
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [unhiding, setUnhiding] = useState(false);
@@ -324,6 +366,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const hostEntryRef = useRef(hostEntry);
   hostEntryRef.current = hostEntry;
   const resolvedHostId = hostEntry?.hostId ?? "";
+  const botCountKey = `${resolvedHostId || targetHostId}:${botId}`;
+  const botCountKeyRef = useRef(botCountKey);
+  botCountKeyRef.current = botCountKey;
   const hasBotRpc = Boolean(hostEntry?.getBot && hostEntry?.readBotBrain);
   const targetKey = `${resolvedHostId}:${botId}:${effectiveActorMemberId ?? ""}`;
   const loadedTargetKeyRef = useRef<string | null>(null);
@@ -356,8 +401,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     threadMutationSeqRef.current += 1;
     summaryEpochRef.current += 1;
     setThreadBusy(false);
-    setLiveActiveTaskCount(null);
-    lastSummaryActiveCountRef.current = null;
     setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
@@ -366,10 +409,47 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const handleActiveTaskCountChange = useCallback(
     (count: number) => {
       if (activeTargetKeyRef.current !== targetKey || !tasksPanelMountedRef.current) return;
-      setLiveActiveTaskCount(count);
+      const key = botCountKeyRef.current;
+      setLiveActiveTaskCountByBot((prev) =>
+        prev[key] === count ? prev : { ...prev, [key]: count },
+      );
     },
     [targetKey],
   );
+
+  const handleChangeBotDraft = useCallback(
+    (field: keyof BotBrainDrafts, value: string | undefined, options?: BotDraftChangeOptions) => {
+      if (!mountedRef.current) return;
+      const key = options?.targetBotKey ?? botCountKeyRef.current;
+      setBrainDraftsByBot((prev) => {
+        const current = prev[key] ?? {};
+        if (value === undefined) {
+          if (!(field in current)) return prev;
+          if (!shouldClearBotDraftValue(current[field], options)) return prev;
+          const nextBotDrafts = { ...current };
+          delete nextBotDrafts[field];
+          if (Object.keys(nextBotDrafts).length === 0) {
+            const nextAll = { ...prev };
+            delete nextAll[key];
+            return nextAll;
+          }
+          return { ...prev, [key]: nextBotDrafts };
+        }
+        if (current[field] === value) return prev;
+        return { ...prev, [key]: { ...current, [field]: value } };
+      });
+    },
+    [],
+  );
+
+  const clearCachedLiveCountForBot = useCallback((key: string) => {
+    setLiveActiveTaskCountByBot((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     appliedReqThreadRef.current = "";
@@ -483,6 +563,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   );
 
   const loadData = useCallback(async () => {
+    if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) return;
     const seq = ++loadSeqRef.current;
     const currentHostEntry = hostEntryRef.current;
     if (
@@ -493,12 +574,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       !currentHostEntry.getBot ||
       !currentHostEntry.readBotBrain
     ) {
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
-      lastSummaryActiveCountRef.current = null;
+      delete lastSummaryActiveCountByBotRef.current[botCountKey];
       setSummary(null);
-      setLiveActiveTaskCount(null);
+      clearCachedLiveCountForBot(botCountKey);
       setBrain(null);
       setLoadError("not_found");
       setLoading(false);
@@ -510,13 +597,19 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         botId,
         actorMemberId: effectiveActorMemberId ?? undefined,
       });
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
         pendingSwitchThreadIdRef.current = null;
-        lastSummaryActiveCountRef.current = null;
+        delete lastSummaryActiveCountByBotRef.current[botCountKey];
         setSummary(null);
-        setLiveActiveTaskCount(null);
+        clearCachedLiveCountForBot(botCountKey);
         setBrain(null);
         setLoadError("not_found");
         return;
@@ -525,14 +618,22 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         botId,
         actorMemberId: effectiveActorMemberId ?? undefined,
       });
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
       summaryEpochRef.current += 1;
-      lastSummaryActiveCountRef.current = botRes.summary.activeTaskCount ?? 0;
+      const prevSummaryCount = lastSummaryActiveCountByBotRef.current[botCountKey];
+      const nextSummaryCount = botRes.summary.activeTaskCount ?? 0;
+      lastSummaryActiveCountByBotRef.current[botCountKey] = nextSummaryCount;
       setSummary(botRes.summary);
-      if (!tasksPanelMountedRef.current) {
-        setLiveActiveTaskCount(null);
+      if (!tasksPanelMountedRef.current && prevSummaryCount !== nextSummaryCount) {
+        clearCachedLiveCountForBot(botCountKey);
       }
       setBrain(brainRes);
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
@@ -584,17 +685,27 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         }
       }
     } catch (error) {
-      if (seq !== loadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return;
+      }
       loadedTargetKeyRef.current = null;
       pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
-      lastSummaryActiveCountRef.current = null;
+      delete lastSummaryActiveCountByBotRef.current[botCountKey];
       setSummary(null);
-      setLiveActiveTaskCount(null);
+      clearCachedLiveCountForBot(botCountKey);
       setBrain(null);
       setLoadError(/permission denied/i.test(msg) ? "permission_denied" : "not_found");
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (
+        mountedRef.current &&
+        seq === loadSeqRef.current &&
+        activeTargetKeyRef.current === targetKey
+      ) {
         setLoading(false);
       }
     }
@@ -834,12 +945,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           return;
         }
         if (res?.ok && res.summary) {
-          const prevCount = lastSummaryActiveCountRef.current;
+          const key = botCountKeyRef.current;
+          const prevCount = lastSummaryActiveCountByBotRef.current[key];
           const nextCount = res.summary.activeTaskCount ?? 0;
-          lastSummaryActiveCountRef.current = nextCount;
+          lastSummaryActiveCountByBotRef.current[key] = nextCount;
           setSummary(res.summary);
           if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-            setLiveActiveTaskCount(null);
+            clearCachedLiveCountForBot(key);
           }
           emitTeamBotsChanged();
         }
@@ -885,11 +997,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           ) {
             return;
           }
-          const prevCount = lastSummaryActiveCountRef.current;
+          const key = botCountKeyRef.current;
+          const prevCount = lastSummaryActiveCountByBotRef.current[key];
           const nextCount = nextSummary.activeTaskCount ?? 0;
-          lastSummaryActiveCountRef.current = nextCount;
+          lastSummaryActiveCountByBotRef.current[key] = nextCount;
           if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-            setLiveActiveTaskCount(null);
+            clearCachedLiveCountForBot(key);
           }
           setSummary((prev) => (prev && deepJsonEqual(prev, nextSummary) ? prev : nextSummary));
         })
@@ -1361,6 +1474,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const webNoOutlineStyle: ViewStyle | undefined =
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
   const canEditTasks = Boolean(effectiveActorMemberId && (brain.canEdit || bot.scope === "team"));
+  const liveActiveTaskCount = liveActiveTaskCountByBot[botCountKey] ?? null;
   const displayActiveTaskCount = liveActiveTaskCount ?? summary.activeTaskCount ?? 0;
   const driftAlertTaskCount = summary.driftAlertTaskCount ?? 0;
   const waitingPermissionTaskCount = summary.waitingPermissionTaskCount ?? 0;
@@ -1529,11 +1643,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       }
       summaryEpochRef.current += 1;
       loadSeqRef.current += 1;
-      const prevCount = lastSummaryActiveCountRef.current;
+      const key = botCountKeyRef.current;
+      const prevCount = lastSummaryActiveCountByBotRef.current[key];
       const nextCount = res.summary.activeTaskCount ?? 0;
-      lastSummaryActiveCountRef.current = nextCount;
+      lastSummaryActiveCountByBotRef.current[key] = nextCount;
       if (!tasksPanelMountedRef.current && nextCount !== prevCount) {
-        setLiveActiveTaskCount(null);
+        clearCachedLiveCountForBot(key);
       }
       setSummary(res.summary);
       setBrain((prev) => (prev ? { ...prev, bot: res.summary.bot } : prev));
@@ -1858,7 +1973,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Text numberOfLines={1} style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+              <Text numberOfLines={1} style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                 {t("bots.restoreThreadAction")}
               </Text>
             </Pressable>
@@ -2105,7 +2220,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                   ]}
                 >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.restoreThreadAction")}
                   </Text>
                 </Pressable>
@@ -2186,7 +2301,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                   {t("bots.threadModelDriftApply")}
                 </Text>
               </Pressable>
@@ -2226,7 +2341,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     },
                   ]}
                 >
-                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                     {t("bots.threadModeDriftSync")}
                   </Text>
                 </Pressable>
@@ -2329,7 +2444,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+            <Text style={{ color: accentFg, fontSize: 12, fontWeight: "600" }}>
               {t("bots.sendAction")}
             </Text>
           </Pressable>
@@ -2706,6 +2821,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     );
   };
 
+  const canScrollTabsLeft = inspectorTabScrollX > 4;
+  const canScrollTabsRight =
+    inspectorTabContentW > inspectorTabViewportW + 4 &&
+    inspectorTabScrollX + inspectorTabViewportW < inspectorTabContentW - 4;
+
   const renderDesktopInspectorInner = () => (
     <>
       <View
@@ -2714,10 +2834,42 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
+        {canScrollTabsLeft ? (
+          <Pressable
+            testID="bot-workbench-inspector-tabs-scroll-left"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.scrollTabsLeftA11y")}
+            hitSlop={4}
+            onPress={() => scrollInspectorTabsBy(-140)}
+            style={[
+              styles.inspectorTabScrollBtn,
+              webNoOutlineStyle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon name="ChevronLeft" size={12} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
         <RNScrollView
           ref={inspectorTabScrollRef}
           horizontal
           showsHorizontalScrollIndicator={false}
+          scrollEventThrottle={16}
+          onLayout={(ev) => {
+            const nextW = Math.round(ev.nativeEvent.layout.width);
+            setInspectorTabViewportW((prev) => (prev === nextW ? prev : nextW));
+          }}
+          onContentSizeChange={(w) => {
+            const nextW = Math.round(w);
+            setInspectorTabContentW((prev) => (prev === nextW ? prev : nextW));
+          }}
+          onScroll={(ev) => {
+            const nextX = Math.round(ev.nativeEvent.contentOffset.x);
+            setInspectorTabScrollX((prev) => (prev === nextX ? prev : nextX));
+          }}
           style={styles.inspectorTabBar}
           contentContainerStyle={styles.inspectorTabBarContent}
         >
@@ -2793,6 +2945,25 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             );
           })}
         </RNScrollView>
+        {canScrollTabsRight ? (
+          <Pressable
+            testID="bot-workbench-inspector-tabs-scroll-right"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.scrollTabsRightA11y")}
+            hitSlop={4}
+            onPress={() => scrollInspectorTabsBy(140)}
+            style={[
+              styles.inspectorTabScrollBtn,
+              webNoOutlineStyle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon name="ChevronRight" size={12} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("bots.inspectorCloseA11y")}
@@ -2845,12 +3016,23 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
         onActiveTaskCountChange={handleActiveTaskCountChange}
+        botDraftKey={botCountKey}
+        botDrafts={brainDraftsByBot[botCountKey]}
+        onChangeBotDraft={handleChangeBotDraft}
       />
     </>
   );
 
   const isOverlayInspector =
     desktopSplitWidth > 0 && desktopSplitWidth < DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH;
+  const layoutWidth = (layout as { width?: number }).width ?? 0;
+  let effectiveDesktopWidth = 1280;
+  if (desktopSplitWidth > 0) {
+    effectiveDesktopWidth = desktopSplitWidth;
+  } else if (layoutWidth > 0) {
+    effectiveDesktopWidth = layoutWidth;
+  }
+  const desktopDrawerWidth = effectiveDesktopWidth >= 1200 ? 380 : 340;
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
@@ -3107,6 +3289,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
                 onActiveTaskCountChange={handleActiveTaskCountChange}
+                botDraftKey={botCountKey}
+                botDrafts={brainDraftsByBot[botCountKey]}
+                onChangeBotDraft={handleChangeBotDraft}
               />
             )}
           </View>
@@ -3127,6 +3312,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   styles.desktopRight,
                   styles.desktopRightOverlay,
                   {
+                    width: desktopDrawerWidth,
                     borderLeftColor: theme.colors.border,
                     backgroundColor: theme.colors.surface0,
                   },
@@ -3140,7 +3326,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             <View
               style={[
                 styles.desktopRight,
-                { borderLeftColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                {
+                  width: desktopDrawerWidth,
+                  borderLeftColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                },
               ]}
             >
               {renderDesktopInspectorInner()}
@@ -3198,7 +3388,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 { backgroundColor: theme.colors.accent, opacity: threadBusy ? 0.6 : 1 },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 13, fontWeight: "600" }}>
                 {threadBusy ? t("bots.creatingThreadAction") : t("bots.createThreadAction")}
               </Text>
             </Pressable>
@@ -3306,7 +3496,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 13, fontWeight: "600" }}>
                 {t("bots.renameThreadSave")}
               </Text>
             </Pressable>
@@ -3915,7 +4105,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                             },
                           ]}
                         >
-                          <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                          <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                             {t("bots.restoreThreadAction")}
                           </Text>
                         </Pressable>
@@ -4323,7 +4513,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   desktopRight: {
-    width: 340,
+    width: 380,
     borderLeftWidth: 1,
     minHeight: 0,
   },
@@ -4356,7 +4546,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     borderBottomWidth: 1,
-    paddingRight: 6,
+    paddingHorizontal: 4,
+    gap: 2,
+  },
+  inspectorTabScrollBtn: {
+    width: 20,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   inspectorCloseBtn: {
     width: 24,
@@ -4365,7 +4565,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    marginLeft: 4,
+    marginLeft: 2,
+    flexShrink: 0,
   },
   inspectorTabBar: {
     flex: 1,
@@ -4374,14 +4575,15 @@ const styles = StyleSheet.create({
   inspectorTabBarContent: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 6,
-    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 2,
+    gap: 2,
   },
   inspectorTabBtn: {
     flexDirection: "row",
-    gap: 5,
+    gap: 4,
     alignItems: "center",
-    paddingHorizontal: 10,
+    paddingHorizontal: 6,
     paddingVertical: 6,
     borderRadius: 7,
     borderWidth: 1,
