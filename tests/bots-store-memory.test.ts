@@ -2786,4 +2786,69 @@ describe("BotStore and BotMemoryStore", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("indexes bot_threads(agent_id) and returns only unique matches from getUniqueThreadByAgentId", () => {
+    const baseThread = {
+      isPrimary: false,
+      kind: "human" as const,
+      titleSource: "user" as const,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:01:00.000Z",
+    };
+
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_unique",
+      botId: "bot-a",
+      agentId: "ag_unique",
+      title: "Unique Thread",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_same_bot_1",
+      botId: "bot-a",
+      agentId: "ag_same_bot_dup",
+      title: "Same Bot Dup 1",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_same_bot_2",
+      botId: "bot-a",
+      agentId: "ag_same_bot_dup",
+      title: "Same Bot Dup 2",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_cross_bot_1",
+      botId: "bot-a",
+      agentId: "ag_cross_bot_dup",
+      title: "Cross Bot Dup 1",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_cross_bot_2",
+      botId: "bot-b",
+      agentId: "ag_cross_bot_dup",
+      title: "Cross Bot Dup 2",
+    });
+
+    expect(memoryStore.getUniqueThreadByAgentId("ag_unique")?.threadId).toBe("thr_unique");
+    expect(memoryStore.getUniqueThreadByAgentId("  ag_unique  ")?.threadId).toBe("thr_unique");
+    expect(memoryStore.getUniqueThreadByAgentId("")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("   ")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_missing")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_same_bot_dup")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_cross_bot_dup")).toBeNull();
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const db = new DatabaseSync(dbPath);
+    const indexes = (
+      db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name);
+    db.close();
+    expect(indexes).toContain("idx_bot_threads_agent_id");
+  });
 });

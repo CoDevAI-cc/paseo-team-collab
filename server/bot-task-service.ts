@@ -694,6 +694,30 @@ export class BotTaskService {
     return { thread: this.memoryStore.getThread(thread.threadId) ?? thread, needsReopen };
   }
 
+  private async resolveImplicitSourceThreadByAgentId(params: {
+    sourceAgentId?: string | null;
+    expectedBotId: string;
+    isTaskActive: boolean;
+    paseo?: PaseoApi | null;
+  }): Promise<{ thread: BotThreadSummary; needsReopen: boolean } | null> {
+    const cleanAgentId = params.sourceAgentId?.trim();
+    if (!cleanAgentId) return null;
+    const candidate = this.memoryStore.getUniqueThreadByAgentId(cleanAgentId);
+    if (
+      !candidate ||
+      candidate.botId !== params.expectedBotId ||
+      candidate.archivedReason === "paseo_archived"
+    ) {
+      return null;
+    }
+    return this.validateSourceThreadBindingBeforeWrite({
+      threadId: candidate.threadId,
+      expectedBotId: params.expectedBotId,
+      isTaskActive: params.isTaskActive,
+      paseo: params.paseo,
+    });
+  }
+
   private async validateThreadLinkBeforeWrite(params: {
     threadId: string;
     isTaskActive: boolean;
@@ -3976,6 +4000,17 @@ export class BotTaskService {
       });
       boundThread = bindRes.thread;
       boundThreadNeedsReopen = bindRes.needsReopen;
+    } else if (params.sourceAgentId?.trim()) {
+      const bindRes = await this.resolveImplicitSourceThreadByAgentId({
+        sourceAgentId: params.sourceAgentId,
+        expectedBotId: ownerBot.id,
+        isTaskActive,
+        paseo: params.paseo,
+      });
+      if (bindRes) {
+        boundThread = bindRes.thread;
+        boundThreadNeedsReopen = bindRes.needsReopen;
+      }
     }
 
     const created = this.memoryStore.createTask({
@@ -4828,17 +4863,60 @@ export class BotTaskService {
     const reopenedBotIds: string[] = [];
     let resolvedSourceThread: BotThreadSummary | null = null;
     let boundThreadNeedsReopen = false;
-    if (!isCrossBot && params.sourceThreadId?.trim()) {
-      const bindRes = await this.validateSourceThreadBindingBeforeWrite({
-        threadId: params.sourceThreadId,
-        expectedBotId: targetBot.id,
+    let callerOriginThread: BotThreadSummary | null = null;
+    let callerOriginNeedsReopen = false;
+    if (!isCrossBot) {
+      if (params.sourceThreadId?.trim()) {
+        const bindRes = await this.validateSourceThreadBindingBeforeWrite({
+          threadId: params.sourceThreadId,
+          expectedBotId: targetBot.id,
+          isTaskActive,
+          paseo: params.paseo,
+        });
+        resolvedSourceThread = bindRes.thread;
+        boundThreadNeedsReopen = bindRes.needsReopen;
+      } else if (params.sourceAgentId?.trim()) {
+        const bindRes = await this.resolveImplicitSourceThreadByAgentId({
+          sourceAgentId: params.sourceAgentId,
+          expectedBotId: targetBot.id,
+          isTaskActive,
+          paseo: params.paseo,
+        });
+        if (bindRes) {
+          resolvedSourceThread = bindRes.thread;
+          boundThreadNeedsReopen = bindRes.needsReopen;
+        }
+      }
+    } else if (params.sourceThreadId?.trim()) {
+      const explicit = this.memoryStore.getThread(params.sourceThreadId.trim());
+      if (
+        explicit &&
+        explicit.botId === params.callerBot.id &&
+        explicit.archivedReason !== "paseo_archived"
+      ) {
+        const bindRes = await this.validateSourceThreadBindingBeforeWrite({
+          threadId: explicit.threadId,
+          expectedBotId: params.callerBot.id,
+          isTaskActive,
+          paseo: params.paseo,
+        });
+        callerOriginThread = bindRes.thread;
+        callerOriginNeedsReopen = bindRes.needsReopen;
+      }
+    } else if (params.sourceAgentId?.trim()) {
+      const bindRes = await this.resolveImplicitSourceThreadByAgentId({
+        sourceAgentId: params.sourceAgentId,
+        expectedBotId: params.callerBot.id,
         isTaskActive,
         paseo: params.paseo,
       });
-      resolvedSourceThread = bindRes.thread;
-      boundThreadNeedsReopen = bindRes.needsReopen;
+      if (bindRes) {
+        callerOriginThread = bindRes.thread;
+        callerOriginNeedsReopen = bindRes.needsReopen;
+      }
     }
 
+    const originThread = resolvedSourceThread ?? callerOriginThread;
     const created = this.memoryStore.createTask({
       parentTaskId: params.parentTaskId ?? null,
       title: params.title,
@@ -4854,15 +4932,15 @@ export class BotTaskService {
       blockedReason: params.blockedReason ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       dependsOn: params.dependsOn,
-      initialLinks: resolvedSourceThread
+      initialLinks: originThread
         ? [
             {
               kind: "thread",
-              targetId: resolvedSourceThread.threadId,
+              targetId: originThread.threadId,
               hostId: this.getHostId(),
-              targetBotId: params.callerBot.id,
+              targetBotId: originThread.botId,
               relation: "origin",
-              label: resolvedSourceThread.title,
+              label: originThread.title,
             },
           ]
         : undefined,
@@ -4878,6 +4956,14 @@ export class BotTaskService {
         ...(await this.commitExplicitThreadReopenAfterWrite({
           threadId: resolvedSourceThread.threadId,
           expectedBotId: targetBot.id,
+          paseo: params.paseo,
+        })),
+      );
+    } else if (callerOriginThread && callerOriginNeedsReopen) {
+      reopenedBotIds.push(
+        ...(await this.commitExplicitThreadReopenAfterWrite({
+          threadId: callerOriginThread.threadId,
+          expectedBotId: params.callerBot.id,
           paseo: params.paseo,
         })),
       );
@@ -4897,7 +4983,8 @@ export class BotTaskService {
       canViewTask: (row) => this.canBotViewTask(params.callerBot, row),
       canViewThreadBot: this.makeBotThreadBotViewer(params.callerBot),
     });
-    const cardThreadId = params.sourceThreadId ?? task!.sourceThreadId;
+    const cardThreadId =
+      resolvedSourceThread?.threadId ?? callerOriginThread?.threadId ?? task!.sourceThreadId;
     if (cardThreadId) {
       await this.appendTimelineCardSafe({
         threadId: cardThreadId,

@@ -150,6 +150,11 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     }),
     execute: async (input, context) => {
       try {
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
         const task = await botTaskService.createTaskForBotTool({
           callerBot: getLiveBot(),
           title: input.title,
@@ -163,7 +168,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           blockedReason: input.blockedReason ?? null,
           acceptanceCriteria: input.acceptanceCriteria,
           sourceThreadId: sourceThreadId ?? null,
-          sourceAgentId: sourceAgentId ?? context.agent?.id ?? null,
+          sourceAgentId: callerAgentId,
           paseo: context.paseo as never,
         });
         return {
