@@ -460,6 +460,7 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
                     openHostBotWorkbench({
                       hostId: group.hostId,
                       botId: group.botId,
+                      ...(group.botName?.trim() ? { botName: group.botName.trim() } : {}),
                       ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
                     })
                   }

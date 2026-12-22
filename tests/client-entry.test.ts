@@ -57,6 +57,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import contributeClient from "../index.client.js";
 import {
   DEFAULT_LOCAL_HOST_WAIT_MS,
+  cacheBotName,
+  clearCachedBotNames,
+  getCachedBotName,
   getTeamCollabHostEntry,
   publishSharedBotSummaries,
   resetTeamCollabHostRegistry,
@@ -462,7 +465,7 @@ describe("index.client.tsx entry wiring", () => {
       } as unknown as Parameters<typeof botSlash.onSubmit>[0]);
       expect(openScreenSpy).toHaveBeenLastCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        params: { hostId: "srv_test", botId: "visible-fg" },
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
       });
 
       // 2. /bot list also opens first visible bot
@@ -473,7 +476,7 @@ describe("index.client.tsx entry wiring", () => {
       } as unknown as Parameters<typeof botSlash.onSubmit>[0]);
       expect(openScreenSpy).toHaveBeenLastCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        params: { hostId: "srv_test", botId: "visible-fg" },
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
       });
 
       // 3. /bot hbg (query targeting hidden bot) does NOT open hidden bot
@@ -494,7 +497,7 @@ describe("index.client.tsx entry wiring", () => {
       >[0]);
       expect(cmdOpenSpy).toHaveBeenCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        params: { hostId: "srv_test", botId: "visible-fg" },
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
       });
 
       // 5. When all bots are hidden, open-bots falls back to first hidden bot
@@ -505,7 +508,94 @@ describe("index.client.tsx entry wiring", () => {
       >[0]);
       expect(cmdOpenSpy).toHaveBeenCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        params: { hostId: "srv_test", botId: "hidden-bg" },
+        params: { hostId: "srv_test", botId: "hidden-bg", botName: "Hidden BG" },
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("resolves dynamic workbench screen title from params.botName, cached bot names, or fallback message", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    clearCachedBotNames();
+
+    const openScreenSpy = vi.fn();
+    const rpcSpy = createTeamCollabRpcMock((contract) => {
+      if (contract.name === teamCollabBotsListRpc.name) {
+        return {
+          hostId: "srv_test",
+          bots: [
+            makeBotRuntimeSummary({
+              hostId: "srv_test",
+              bot: {
+                ...SAMPLE_BOT_SUMMARY.bot,
+                id: "bot-alpha",
+                name: "Alpha Cached",
+              },
+            }),
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    const harness = createStrictPluginClientContext({
+      rpc: rpcSpy,
+      openScreen: openScreenSpy,
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      const screen = harness.registered.screens.get(TEAM_BOT_WORKBENCH_SCREEN_ID)!;
+      expect(typeof screen.title).toBe("function");
+      const titleFn = screen.title as (params: Record<string, string>) => unknown;
+
+      // 1. Default fallback message when neither params.botName nor cache is populated
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toEqual({
+        key: "bots.workbenchTitle",
+        params: undefined,
+      });
+
+      // 2. listBots populates cache; titleFn and openBotWorkbench both pick up cached name
+      const entry = getTeamCollabHostEntry("srv_test")!;
+      await entry.listBots!({});
+      expect(getCachedBotName("srv_test", "bot-alpha")).toBe("Alpha Cached");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toBe("Alpha Cached");
+      expect(titleFn({ botId: "bot-alpha" })).toBe("Alpha Cached");
+
+      entry.openBotWorkbench!({ hostId: "srv_test", botId: "bot-alpha" });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "bot-alpha", botName: "Alpha Cached" },
+      });
+
+      // 3. Explicit params.botName overrides cache and updates cache via openBotWorkbench
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha", botName: "Explicit Name" })).toBe(
+        "Explicit Name",
+      );
+      entry.openBotWorkbench!({
+        hostId: "srv_test",
+        botId: "bot-alpha",
+        botName: "  Fresh Bot Name  ",
+      });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "bot-alpha", botName: "Fresh Bot Name" },
+      });
+      expect(getCachedBotName("srv_test", "bot-alpha")).toBe("Fresh Bot Name");
+
+      // 4. Clearing cache restores fallback title
+      clearCachedBotNames();
+      cacheBotName("other_host", "bot-beta", "Beta Bot");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-beta" })).toBe("Beta Bot");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toEqual({
+        key: "bots.workbenchTitle",
+        params: undefined,
       });
     } finally {
       cleanup();

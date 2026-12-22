@@ -48,7 +48,7 @@ import {
   getBotTaskStatusTone,
   getGraphEdgeItemKindLabelKey,
 } from "./bot-task-timeline-card.js";
-import { getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
+import { getCachedBotName, getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
@@ -299,6 +299,18 @@ export function BotGraphDetailDrawer({
       workspaceId,
       owner,
     );
+
+  const resolveBotName = (targetBotId: string): string | undefined => {
+    const cleanId = targetBotId.trim();
+    if (!cleanId) return undefined;
+    const fromTopo = topology?.bots.find((x) => x.botId === cleanId)?.name?.trim();
+    if (fromTopo) return fromTopo;
+    const fromLane = flow?.lanes.find((l) => l.botId === cleanId)?.botName?.trim();
+    if (fromLane) return fromLane;
+    const fromFlowTask = flow?.tasks.find((tk) => tk.ownerBotId === cleanId)?.ownerBotName?.trim();
+    if (fromFlowTask) return fromFlowTask;
+    return getCachedBotName(hostId, cleanId) ?? undefined;
+  };
 
   const resolveGraphNodeLabel = (nodeKey: string): string => {
     const matchedBot = topology?.bots.find((b) => b.nodeKey === nodeKey);
@@ -1026,6 +1038,7 @@ export function BotGraphDetailDrawer({
                 openHostBotWorkbench({
                   hostId,
                   botId: b.botId,
+                  ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
                   ...(b.primaryThreadId ? { threadId: b.primaryThreadId } : {}),
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
@@ -1047,6 +1060,7 @@ export function BotGraphDetailDrawer({
                 openHostBotWorkbench({
                   hostId,
                   botId: b.botId,
+                  ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
                   inspectorTab: "tasks",
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
@@ -1201,6 +1215,7 @@ export function BotGraphDetailDrawer({
                               openHostBotWorkbench({
                                 hostId,
                                 botId: b.botId,
+                                ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
                                 threadId: thr.threadId,
                                 ...(actorMemberId ? { actorMemberId } : {}),
                               })
@@ -1604,14 +1619,16 @@ export function BotGraphDetailDrawer({
             <Pressable
               testID="bot-graph-drawer-thread-open-workbench-btn"
               accessibilityRole="button"
-              onPress={() =>
+              onPress={() => {
+                const resolvedName = resolveBotName(thr.botId);
                 openHostBotWorkbench({
                   hostId,
                   botId: thr.botId,
+                  ...(resolvedName ? { botName: resolvedName } : {}),
                   threadId: thr.threadId,
                   ...(actorMemberId ? { actorMemberId } : {}),
-                })
-              }
+                });
+              }}
               style={[
                 styles.btn,
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
@@ -1907,15 +1924,17 @@ export function BotGraphDetailDrawer({
             <Pressable
               testID="bot-graph-drawer-topology-task-list-btn"
               accessibilityRole="button"
-              onPress={() =>
+              onPress={() => {
+                const resolvedName = ownerBot?.name?.trim() || resolveBotName(task.ownerBotId);
                 openHostBotWorkbench({
                   hostId,
                   botId: task.ownerBotId,
+                  ...(resolvedName ? { botName: resolvedName } : {}),
                   inspectorTab: "tasks",
                   focusTaskId: task.taskId,
                   ...(actorMemberId ? { actorMemberId } : {}),
-                })
-              }
+                });
+              }}
               style={[
                 styles.btn,
                 { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -1930,14 +1949,16 @@ export function BotGraphDetailDrawer({
               <Pressable
                 testID="bot-graph-drawer-topology-task-thread-btn"
                 accessibilityRole="button"
-                onPress={() =>
+                onPress={() => {
+                  const resolvedName = ownerBot?.name?.trim() || resolveBotName(task.ownerBotId);
                   openHostBotWorkbench({
                     hostId,
                     botId: task.ownerBotId,
+                    ...(resolvedName ? { botName: resolvedName } : {}),
                     threadId: task.threadId!,
                     ...(actorMemberId ? { actorMemberId } : {}),
-                  })
-                }
+                  });
+                }}
                 style={[
                   styles.btn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2564,15 +2585,20 @@ export function BotGraphDetailDrawer({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            onPress={() =>
+            onPress={() => {
+              const resolvedName =
+                task.ownerBotName?.trim() ||
+                ownerBot?.name?.trim() ||
+                resolveBotName(task.ownerBotId);
               openHostBotWorkbench({
                 hostId,
                 botId: task.ownerBotId,
+                ...(resolvedName ? { botName: resolvedName } : {}),
                 inspectorTab: "tasks",
                 focusTaskId: task.taskId,
                 ...(actorMemberId ? { actorMemberId } : {}),
-              })
-            }
+              });
+            }}
             style={[
               styles.btn,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2660,14 +2686,16 @@ export function BotGraphDetailDrawer({
                       testID={`bot-graph-drawer-open-thread-${thr.threadId}`}
                       accessibilityRole="button"
                       hitSlop={4}
-                      onPress={() =>
+                      onPress={() => {
+                        const resolvedName = resolveBotName(thr.botId);
                         openHostBotWorkbench({
                           hostId,
                           botId: thr.botId,
+                          ...(resolvedName ? { botName: resolvedName } : {}),
                           threadId: thr.threadId,
                           ...(actorMemberId ? { actorMemberId } : {}),
-                        })
-                      }
+                        });
+                      }}
                       style={[
                         styles.smallBtn,
                         {

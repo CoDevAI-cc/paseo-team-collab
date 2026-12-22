@@ -46,6 +46,7 @@ export interface BotInboxSheetProps {
   onOpenTarget(params: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
@@ -338,6 +339,7 @@ export function BotInboxSheet({
   const navigateAndClose = (params: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
@@ -502,6 +504,7 @@ export function BotInboxSheet({
                         navigateAndClose({
                           hostId: item.hostId,
                           botId: item.botId,
+                          ...(item.botName?.trim() ? { botName: item.botName.trim() } : {}),
                           threadId: item.threadId,
                         })
                       }
@@ -599,6 +602,7 @@ export function BotInboxSheet({
                         navigateAndClose({
                           hostId: item.hostId,
                           botId: item.botId,
+                          ...(item.botName?.trim() ? { botName: item.botName.trim() } : {}),
                           inspectorTab: targetTab,
                         })
                       }
@@ -644,9 +648,13 @@ export function BotInboxSheet({
                           botId: task.ownerBotId,
                           taskId: task.taskId,
                         });
+                        const ownerBotName = summaries
+                          .find((s) => s.hostId === entry.hostId && s.bot.id === task.ownerBotId)
+                          ?.bot.name?.trim();
                         navigateAndClose({
                           hostId: entry.hostId,
                           botId: task.ownerBotId,
+                          ...(ownerBotName ? { botName: ownerBotName } : {}),
                           inspectorTab: "tasks",
                           focusTaskId: task.taskId,
                         });
@@ -720,6 +728,7 @@ export function BotInboxSheet({
                           navigateAndClose({
                             hostId: item.hostId,
                             botId: item.bot.id,
+                            ...(item.bot.name?.trim() ? { botName: item.bot.name.trim() } : {}),
                           })
                         }
                         style={styles.botRowMain}
@@ -909,6 +918,9 @@ export function BotInboxSheet({
                                 navigateAndClose({
                                   hostId: item.hostId,
                                   botId: item.bot.id,
+                                  ...(item.bot.name?.trim()
+                                    ? { botName: item.bot.name.trim() }
+                                    : {}),
                                   threadId: thr.threadId,
                                 })
                               }
@@ -963,6 +975,7 @@ export function BotInboxSheet({
                         navigateAndClose({
                           hostId: act.hostId,
                           botId: act.botId,
+                          ...(act.botName?.trim() ? { botName: act.botName.trim() } : {}),
                           ...(act.threadId ? { threadId: act.threadId } : {}),
                         })
                       }

@@ -2503,6 +2503,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       {
         hostId: "m4",
         botId: "other-bot-m2",
+        botName: "Other Bot",
         threadId: "thr_other_bot_1",
         actorMemberId: "jerry",
       },

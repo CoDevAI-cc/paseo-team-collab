@@ -816,6 +816,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(openWorkbenchMock).toHaveBeenCalledWith({
       hostId: "mac-studio-01",
       botId: enrichedTask.ownerBotId,
+      botName: enrichedTask.ownerBotName,
       threadId: "thr_flow_ui_1",
       actorMemberId: "alice",
     });
@@ -1004,6 +1005,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(openWorkbenchMock).toHaveBeenCalledWith({
       hostId: "mac-studio-01",
       botId: "release-conductor",
+      botName: "Release Conductor",
       threadId: "thr-conductor-apple-pay",
       actorMemberId: "alice",
     });
@@ -1049,6 +1051,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(openWorkbenchMock).toHaveBeenCalledWith({
       hostId: "mac-studio-01",
       botId: "release-conductor",
+      botName: "Release Conductor",
       threadId: "thr-cond-7",
       actorMemberId: "alice",
     });

@@ -909,6 +909,61 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(workbenchTree.root, `BotWorkbenchScreen(${platform})`);
 
+      const compactWorkbenchTree = await renderAndFlush(
+        <BotWorkbenchScreen
+          theme={previewHost.theme}
+          layout={compactLayout}
+          host={host}
+          params={{
+            hostId: "mac-studio-01",
+            botId: SHOWCASE_BOTS[0]!.bot.id,
+            threadId: "thr-conductor-safari-smoke",
+            actorMemberId: "alice",
+          }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(compactWorkbenchTree.root, `BotWorkbenchScreen.compact(${platform})`);
+
+      await act(async () => {
+        compactWorkbenchTree.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-avatar-btn",
+          )
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.overview(${platform})`,
+      );
+      await act(async () => {
+        compactWorkbenchTree.root
+          .findAll(
+            (n) => n.props?.testID === "mock-modal" || typeof n.props?.onOpenChange === "function",
+          )
+          .find((n) => typeof n.props?.onOpenChange === "function" && n.props?.open === true)
+          ?.props.onOpenChange(false);
+        compactWorkbenchTree.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-more-btn")
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.moreMenu(${platform})`,
+      );
+      await act(async () => {
+        compactWorkbenchTree.root
+          .findAll((n) => typeof n.props?.onOpenChange === "function" && n.props?.open === true)[0]
+          ?.props.onOpenChange(false);
+        compactWorkbenchTree.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.configTabs(${platform})`,
+      );
+
       const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
         const svgs = rootNode.findAll(
           (n) => typeof n.type === "string" && n.type.toLowerCase() === "svg",

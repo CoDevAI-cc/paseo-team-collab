@@ -159,6 +159,12 @@ sequenceDiagram
   - **团队 Bot 隐私隔离实时生效**：`BotMemoryStore.createBotMemoryTools` 接收动态 `BotMemoryAccessProvider`，每次调用 `bot_memory_read` / `bot_memory_write` / `bot_memory_search` 时实时通过 `resolveThreadMemoryAccess` 查询数据库最新 `isPrimary` 状态（私有话题升为 Primary 后无需重启即刻落入共享隔离约束），并保留对空闲团队 Bot Agent 的 best-effort `reloadManagedAgentIfIdle()` 提示词刷新。
 - **模型与权限控制分工**：工作台复用 Paseo 原生 `<AgentChat>` 处理当前会话的模型与权限切换，不再在输入框下方叠放自绘常驻控件条；Bot 持久默认模型与护栏策略统一由顶栏模型入口、Bot 编辑器与 Inspector 面板管理，仅在发生偏离时显示顶部漂移横幅。
 - **原生会话直达入口**：在工作台 `⋯` 话题操作菜单中提供「原生页面打开」（`navigation.openAgent`），无论是否渲染 `AgentChat` 均可直接跳转到该线程底层 Agent 会话（从而查看完整宿主 Composer Pills 等原生标签页能力）。
+- **移动端紧凑工作台（`layout.compact`）**：
+  - **动态宿主标题**：`index.client.tsx` 为 `team-collab-bot-workbench` 注册函数式 `title`，按 `params.botName → getCachedBotName(hostId, botId) → bots.workbenchTitle` 回退；`client/host-registry.ts` 在 `listBots`、`getBot`、`fetchSnapshot`、`openHostBotWorkbench` 与工作台加载后自动写入名称缓存，各跳转入口同步透传 `botName`。
+  - **单行 44pt 控制栏 + 弹窗**：取消重复身份大头与常驻模型/预算胶囊，改为左侧 `24pt` 迷你头像（带 `7×7` 状态点，点击打开 Bot 概览/预算/设置弹窗并承接团队归属提示）、中间 `flex: 1` 话题选择器、右侧常显 `36×36` 的 `[+]` 与 `[⋯]`；`[⋯]` 菜单固定分为「当前话题操作」与「Bot 设置与运行」两段。
+  - **3 项主分段 + 自动居中二级栏**：原 7 项横向 Tab 收敛为 `36pt` 均分三项（`对话 / 任务 (N) / 配置 (待审数)`）；进入 `setup | knowledge | memory | capabilities | runtime` 时高亮「配置」并在下方渲染 `34pt` 二级滚动栏，切换与布局后通过 `scrollTo` 自动居中当前项并记住 `lastMoreSubTab`。
+  - **单条互斥 Context Ribbon（≤34pt）**：仅在 compact 聊天页按优先级最多渲染一条：阻断告警（已归档 / 熔断 / 隐藏） > 可收尾 `readyToArchive`（不再叠渲染关联任务条） > 进行中关联任务（`32pt`，列表图标替代文字前缀） > 次级描边 Model Drift（`Switch` / `切新话题` + `[×]` 按 `threadId::configuredSummary` 本会话记住关闭）。被高优条占位的 Model Drift 或更严格的 Mode Drift 统一收拢为 `[⋯]` 右上角红点及菜单操作。
+  - **软键盘收拢**：非 Web 端且处于 `chat` Tab 时防御性监听 `Keyboard.addListener`（缺失时安全降级），键盘弹起时隐藏主/二级 Tab 栏与 Context Ribbon（顶部仅留 44pt 控制栏），收起后恢复；桌面端（`!layout.compact`）布局不变。
 
 ---
 

@@ -34,11 +34,14 @@ import {
   isUnsupportedRpcError,
 } from "../client/federated-observability.js";
 import {
+  cacheBotName,
   callHostHandoffAnnotate,
   callHostHandoffClaim,
   callHostHandoffCreate,
   callHostHandoffDetail,
   callHostHandoffResolveAnnotation,
+  clearCachedBotNames,
+  getCachedBotName,
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
@@ -3535,6 +3538,71 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("caches bot names per host with botId fallback via listBots, getBot, and openHostBotWorkbench", async () => {
+    clearCachedBotNames();
+    const reg = registerTeamCollabHost({
+      hostId: "srv_cache_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "srv_cache_a",
+        bots: [
+          {
+            hostId: "srv_cache_a",
+            bot: { id: "bot-1", name: "Alpha on A" },
+          } as never,
+        ],
+      }),
+      getBot: async () => ({
+        found: true,
+        summary: {
+          hostId: "srv_cache_b",
+          bot: { id: "bot-1", name: "Alpha on B" },
+        } as never,
+      }),
+      openBotWorkbench: () => {},
+    });
+
+    try {
+      const entry = getTeamCollabHostEntry("srv_cache_a")!;
+      await entry.listBots!({});
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName(undefined, "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName("srv_unknown", "bot-1")).toBe("Alpha on A");
+
+      await entry.getBot!({ botId: "bot-1" });
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName("srv_cache_b", "bot-1")).toBe("Alpha on B");
+      expect(getCachedBotName(null, "bot-1")).toBe("Alpha on B");
+
+      openHostBotWorkbench({
+        hostId: "srv_cache_c",
+        botId: "bot-2",
+        botName: "  Gamma  ",
+      });
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBe("Gamma");
+      expect(getCachedBotName("other", "bot-2")).toBe("Gamma");
+
+      cacheBotName("srv_cache_c", "bot-2", "Gamma Updated");
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBe("Gamma Updated");
+
+      clearCachedBotNames();
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBeNull();
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBeNull();
     } finally {
       reg.dispose();
     }

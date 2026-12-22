@@ -255,7 +255,7 @@ export interface BotTopologyViewProps {
   containerWidth: number;
   theme: PluginHostProps["theme"];
   onSelect(selection: BotGraphSelection): void;
-  onOpenThread?(botId: string, threadId: string): void;
+  onOpenThread?(botId: string, threadId: string, botName?: string): void;
   onClearFocus(): void;
   onToggleFocusRoot?(rootTaskId: string): void;
   onEnableHistory30d?(): void;
@@ -402,11 +402,17 @@ export function BotTopologyView({
   }, [collapsedScopedKeys, topology.hostId]);
 
   const handleOpenThread = (botId: string, threadId: string) => {
+    const botName = topology.bots.find((b) => b.botId === botId)?.name?.trim() || undefined;
     if (onOpenThread) {
-      onOpenThread(botId, threadId);
+      onOpenThread(botId, threadId, botName);
       return;
     }
-    openHostBotWorkbench({ hostId: topology.hostId, botId, threadId });
+    openHostBotWorkbench({
+      hostId: topology.hostId,
+      botId,
+      ...(botName ? { botName } : {}),
+      threadId,
+    });
   };
 
   const handleEnableHistory30d = () => {
