@@ -838,6 +838,24 @@ describe("native-safe styles across all client UI surfaces", () => {
         moreBtn!.props.onPress();
       });
       assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[more-menu](${platform})`);
+      const expandBtn = tasksPanelTree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-task-expand-btn-") &&
+          typeof n.props?.onPress === "function",
+      )[0];
+      expect(expandBtn).toBeDefined();
+      await act(async () => {
+        expandBtn!.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[expanded](${platform})`);
+      const outboundBtn = tasksPanelTree.root.find(
+        (n) => n.props?.testID === "bot-tasks-direction-outbound",
+      );
+      await act(async () => {
+        outboundBtn.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[outbound](${platform})`);
 
       const taskEditorTree = await renderAndFlush(
         <BotTaskEditorModal

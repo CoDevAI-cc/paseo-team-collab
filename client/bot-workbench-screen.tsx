@@ -40,7 +40,7 @@ import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
-  consumePendingFocusBotTask,
+  consumePendingFocusBotTaskRequest,
   getActiveTeamCollabBot,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
@@ -157,6 +157,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     typeof params.focusTaskId === "string" && params.focusTaskId.trim()
       ? params.focusTaskId.trim()
       : "";
+  const requestedTasksDirection: "received" | "outbound" | null =
+    params.tasksDirection === "outbound" || params.tasksDirection === "received"
+      ? params.tasksDirection
+      : null;
   const persistedInspectorTab =
     sidebarPrefs.botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "tasks";
 
@@ -207,6 +211,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
     () => requestedFocusTaskId || null,
   );
+  const [focusedTasksDirection, setFocusedTasksDirection] = useState<
+    "received" | "outbound" | null
+  >(() => requestedTasksDirection);
   const [desktopSplitWidth, setDesktopSplitWidth] = useState(
     () => sidebarPrefs.botWorkbenchUi.splitWidth,
   );
@@ -300,6 +307,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }, [requestedFocusTaskId, requestedInspectorTab, workbenchBotKey]);
 
   useEffect(() => {
+    if (!requestedTasksDirection) return;
+    setFocusedTasksDirection(requestedTasksDirection);
+  }, [requestedTasksDirection]);
+
+  useEffect(() => {
     if (!requestedFocusTaskId) return;
     setFocusedTaskId(requestedFocusTaskId);
     selectInspectorTab("tasks");
@@ -309,12 +321,15 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   useEffect(() => {
     const pending =
-      consumePendingFocusBotTask(targetHostId, botId) ??
+      consumePendingFocusBotTaskRequest(targetHostId, botId) ??
       (resolvedHostId && resolvedHostId !== targetHostId
-        ? consumePendingFocusBotTask(resolvedHostId, botId)
+        ? consumePendingFocusBotTaskRequest(resolvedHostId, botId)
         : null);
     if (pending) {
-      setFocusedTaskId(pending);
+      setFocusedTaskId(pending.taskId);
+      if (pending.direction === "received" || pending.direction === "outbound") {
+        setFocusedTasksDirection(pending.direction);
+      }
       selectInspectorTab("tasks");
       setInspectorOpenPersisted(true);
       setMobileTab("tasks");
@@ -325,6 +340,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         return;
       }
       setFocusedTaskId(req.taskId);
+      if (req.direction === "received" || req.direction === "outbound") {
+        setFocusedTasksDirection(req.direction);
+      }
       selectInspectorTab("tasks");
       setInspectorOpenPersisted(true);
       setMobileTab("tasks");
@@ -499,6 +517,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const handleFocusTaskConsumed = useCallback(() => {
     setFocusedTaskId(null);
+  }, []);
+
+  const handleFocusTasksDirectionConsumed = useCallback(() => {
+    setFocusedTasksDirection(null);
   }, []);
 
   useEffect(() => {
@@ -2296,7 +2318,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         archivedThreads={archivedThreads}
         sourceThreadId={activeThread?.threadId ?? null}
         focusedTaskId={focusedTaskId}
+        focusedTasksDirection={focusedTasksDirection}
         onFocusTaskConsumed={handleFocusTaskConsumed}
+        onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
       />
@@ -2427,7 +2451,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 archivedThreads={archivedThreads}
                 sourceThreadId={activeThread?.threadId ?? null}
                 focusedTaskId={focusedTaskId}
+                focusedTasksDirection={focusedTasksDirection}
                 onFocusTaskConsumed={handleFocusTaskConsumed}
+                onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
               />

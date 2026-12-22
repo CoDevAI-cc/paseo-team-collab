@@ -33,7 +33,11 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
-import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
+import {
+  BotTaskEditorModal,
+  extractCriterionTextList,
+  mapCriterionLinesPreservingState,
+} from "../client/bot-task-editor-modal.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
 import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
@@ -2047,7 +2051,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(collectText(bar)).toContain("Feature Chat");
     expect(collectText(bar)).toContain("bots.threadKindHuman");
     expect(collectText(bar)).toContain("bots.threadLifecycleReady");
-    expect(collectText(bar)).toContain("+1");
+    expect(collectText(bar)).toContain("bots.tasksLinkedThreadsMore");
     await act(async () => {
       bar.props.onPress();
     });
@@ -3159,6 +3163,1159 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
 
     await act(async () => {
       panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("Batch 4.1: switches Received/Outbound direction with stale loadSeq guard, honors tasksDirection focus routing, and navigates bidirectionally across Bots", async () => {
+    setPlatformOs("ios");
+    const listCalls: Array<Record<string, unknown>> = [];
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+
+    const receivedTask = makeTask({
+      taskId: "tsk_recv_1",
+      title: "Inbound From Alpha",
+      requesterKind: "bot",
+      requesterId: "bot:alpha-bot",
+      parentTaskId: "tsk_alpha_parent",
+      rootTaskId: "tsk_alpha_parent",
+      executorKind: "self",
+      executorKinds: ["self"],
+    });
+    const outboundTask = makeTask({
+      taskId: "tsk_out_1",
+      title: "Delegated To Beta",
+      requesterKind: "member",
+      requesterId: "jerry",
+      ownerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+      rootTaskId: "tsk_out_1",
+      rootTaskTitle: "Launch Flow Root",
+      executorKind: "bot",
+      executorKinds: ["bot", "agent"],
+      executorTargetLabel: "Beta Bot",
+      links: [
+        {
+          linkId: "lnk_out_del",
+          taskId: "tsk_out_1",
+          kind: "delegation",
+          targetId: "del_1",
+          hostId: "m4",
+          workspaceId: null,
+          targetBotId: "beta-bot",
+          relation: "delegates",
+          label: "Beta Bot",
+          createdAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+    });
+
+    let resolveSlowReceived!: (val: {
+      hostId: string;
+      tasks: BotTaskRecord[];
+      counts: {
+        total: number;
+        active: number;
+        pending: number;
+        inProgress: number;
+        waiting: number;
+        blocked: number;
+        done: number;
+        cancelled: number;
+        driftAlert: number;
+        pendingConfirm: number;
+        waitingPermission: number;
+        receivedActive: number;
+        outboundActive: number;
+      };
+      legacyUnlinkedDelegations: [];
+      nextCursor: null;
+    }) => void;
+    let firstCall = true;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        openBotWorkbench: (params) => {
+          openWorkbenchCalls.push(params as unknown as Record<string, unknown>);
+        },
+        listBotTasks: async (input) => {
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          if (firstCall) {
+            firstCall = false;
+            return await new Promise((resolve) => {
+              resolveSlowReceived = resolve;
+            });
+          }
+          const isOut = input?.direction === "outbound";
+          return {
+            hostId: "m4",
+            tasks: isOut ? [outboundTask] : [receivedTask],
+            counts: {
+              total: 2,
+              active: 1,
+              pending: 1,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 1,
+              outboundActive: 1,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+
+    // Switch immediately to Outbound before slow Received resolves
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-outbound")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(listCalls.at(-1)?.direction).toBe("outbound");
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+
+    // Late Received response MUST be ignored
+    await act(async () => {
+      resolveSlowReceived({
+        hostId: "m4",
+        tasks: [receivedTask],
+        counts: {
+          total: 1,
+          active: 1,
+          pending: 1,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 1,
+          outboundActive: 1,
+        },
+        legacyUnlinkedDelegations: [],
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_recv_1"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+
+    // Jump to target Bot from Outbound task
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-jump-target-tsk_out_1")
+        .props.onPress();
+    });
+    expect(openWorkbenchCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "beta-bot",
+        inspectorTab: "tasks",
+        tasksDirection: "received",
+        focusTaskId: "tsk_out_1",
+      }),
+    );
+
+    // Switch to Received and jump back to caller Bot
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-received")
+        .props.onPress();
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-jump-caller-tsk_recv_1")
+        .props.onPress();
+    });
+    expect(openWorkbenchCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "alpha-bot",
+        inspectorTab: "tasks",
+        tasksDirection: "outbound",
+        focusTaskId: "tsk_alpha_parent",
+      }),
+    );
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+
+    // BotWorkbenchScreen honors params.tasksDirection and live requestFocusBotTask direction
+    const wbReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        getBot: async () => ({ found: true, summary: SAMPLE_BOT_SUMMARY }),
+        readBotBrain: async () => ({
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }),
+        listBotTasks: async (input) => {
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          return {
+            hostId: "m4",
+            tasks: input?.direction === "outbound" ? [outboundTask] : [receivedTask],
+            counts: {
+              total: 2,
+              active: 1,
+              pending: 1,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 1,
+              outboundActive: 1,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{
+            hostId: "m4",
+            botId: SAMPLE_BOT_SUMMARY.bot.id,
+            actorMemberId: "jerry",
+            inspectorTab: "tasks",
+            tasksDirection: "outbound",
+          }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(wbRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+    await act(async () => {
+      wbRenderer.unmount();
+    });
+    wbReg.dispose();
+    reg.dispose();
+  });
+
+  it("Batch 4.2: groups Received by source thread with trigger sources & runtime state, groups Outbound by rootTaskId, and handles collapsible Unattached Legacy Delegations + Attach to Root", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-22T09:00:00.000Z";
+    const switchedThreads: string[] = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const makeBrief = (
+      threadId: string,
+      title: string,
+      kind: "human" | "delegation" | "schedule",
+    ) => ({
+      threadId,
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      title,
+      kind,
+      isPrimary: false,
+      pinned: false,
+      lifecycleState: "active" as const,
+      archivedAt: null,
+      archivedReason: null,
+      autoArchiveAt: null,
+      relation: "source" as const,
+    });
+
+    const userTask = makeTask({
+      taskId: "tsk_grp_user",
+      title: "User Task",
+      sourceThreadId: "thr_user",
+      sourceThread: makeBrief("thr_user", "User Chat", "human"),
+      linkedThreads: [makeBrief("thr_user", "User Chat", "human")],
+      requesterKind: "member",
+    });
+    const delTask = makeTask({
+      taskId: "tsk_grp_del",
+      title: "Delegated Task",
+      sourceThreadId: "thr_del",
+      sourceThread: makeBrief("thr_del", "Delegate Thread", "delegation"),
+      linkedThreads: [makeBrief("thr_del", "Delegate Thread", "delegation")],
+      requesterKind: "bot",
+      requesterId: "bot:caller-bot",
+    });
+    const schedTask = makeTask({
+      taskId: "tsk_grp_sched",
+      title: "Nightly Cron Task",
+      sourceThreadId: "thr_sched",
+      sourceThread: makeBrief("thr_sched", "Cron Thread", "schedule"),
+      linkedThreads: [makeBrief("thr_sched", "Cron Thread", "schedule")],
+      requesterKind: "schedule",
+    });
+    const evtTask = makeTask({
+      taskId: "tsk_grp_evt",
+      title: "Webhook Event Task",
+      sourceThreadId: "thr_evt",
+      sourceThread: makeBrief("thr_evt", "Event Thread", "schedule"),
+      linkedThreads: [makeBrief("thr_evt", "Event Thread", "schedule")],
+      requesterKind: "event",
+    });
+
+    const rootA = makeTask({
+      taskId: "tsk_root_a",
+      rootTaskId: "tsk_root_a",
+      rootTaskTitle: "Cutover Root",
+      title: "Cutover Root",
+      outboundGroupKind: "root",
+      executorKind: "bot",
+      executorKinds: ["bot"],
+    });
+    const legacyO2 = makeTask({
+      taskId: "tsk_legacy_o2",
+      rootTaskId: "tsk_legacy_o2",
+      title: "Orphan O2 Task",
+      outboundGroupKind: "unattached_legacy",
+      executorKind: "bot",
+      executorKinds: ["bot"],
+    });
+    const legacyO1 = {
+      delegationId: "del_legacy_o1",
+      callerAgentId: "ag_caller",
+      callerWorkspaceId: null,
+      callerTitle: null,
+      callerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+      botId: "target-bot",
+      botName: "Target Bot",
+      botThreadId: "thr_target_1",
+      botAgentId: "ag_target_1",
+      actorMemberId: "jerry",
+      taskSummary: "Historical unlinked review",
+      mode: "auto" as const,
+      status: "completed" as const,
+      verdict: "approve" as const,
+      resultSummary: "Looks good",
+      callbackDelivered: true,
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: ts,
+      attemptIndex: 1,
+      durationMs: 4200,
+    };
+
+    const threadSummaries = [
+      {
+        threadId: "thr_user",
+        botId: SAMPLE_BOT_SUMMARY.bot.id,
+        agentId: "ag_u",
+        title: "User Chat",
+        isPrimary: true,
+        kind: "human" as const,
+        liveStatus: "running" as const,
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      },
+      {
+        threadId: "thr_del",
+        botId: SAMPLE_BOT_SUMMARY.bot.id,
+        agentId: "ag_d",
+        title: "Delegate Thread",
+        isPrimary: false,
+        kind: "delegation" as const,
+        liveStatus: "needs_input" as const,
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      },
+    ];
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          if (input?.direction === "outbound") {
+            return {
+              hostId: "m4",
+              tasks: [rootA, legacyO2],
+              counts: {
+                total: 2,
+                active: 2,
+                pending: 2,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
+                receivedActive: 4,
+                outboundActive: 2,
+              },
+              legacyUnlinkedDelegations: [legacyO1],
+              nextCursor: null,
+            };
+          }
+          return {
+            hostId: "m4",
+            tasks: [userTask, delTask, schedTask, evtTask],
+            counts: {
+              total: 4,
+              active: 4,
+              pending: 4,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 4,
+              outboundActive: 2,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: { ...legacyO2, parentTaskId: input.parentTaskId ?? null } };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          threads={threadSummaries}
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // All 4 trigger sources + live runtime status rendered
+    const userHdr = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-tasks-thread-group-open-thr_user",
+    )[0]!;
+    expect(collectText(userHdr)).toContain("bots.tasksTriggerUser");
+    expect(collectText(userHdr)).toContain("botGraph.runtimeStatusRunning");
+    await act(async () => {
+      userHdr.props.onPress();
+    });
+    expect(switchedThreads).toEqual(["thr_user"]);
+
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_del")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerDelegation");
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_sched")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerSchedule");
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_evt")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerEvent");
+
+    // Switch to Outbound -> root group visible, legacy section collapsed by default
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-outbound")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-tasks-root-group-toggle-tsk_root_a"),
+    ).toHaveLength(1);
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-legacy-group-body"),
+    ).toHaveLength(0);
+
+    // Expand legacy group -> Class O2 & Class O1 appear, attach to root works
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-legacy-group-toggle")
+        .props.onPress();
+    });
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_legacy_o2")).toHaveLength(
+      1,
+    );
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-legacy-delegation-del_legacy_o1"),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-attach-root-btn-tsk_legacy_o2",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-attach-root-modal")).toHaveLength(1);
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-attach-candidate-tsk_root_a",
+        )
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-attach-root-confirm-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[0]).toEqual(
+      expect.objectContaining({
+        actorMemberId: "jerry",
+        taskId: "tsk_legacy_o2",
+        parentTaskId: "tsk_root_a",
+      }),
+    );
+
+    // Read-only viewer hides Attach to Root button
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId={null}
+          canEdit={false}
+          threads={threadSummaries}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-attach-root-btn-tsk_legacy_o2",
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("Batch 4.3: renders dual-lane progress, Pending Rollup, PR #69 R1 LOW redaction, child chips, 3-section detail with checklist/note/delegations/reopens, read-only guard, and progress_note timeline card", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-22T10:00:00.000Z";
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const rootTask = makeTask({
+      taskId: "tsk_prog_root",
+      rootTaskId: "tsk_prog_root",
+      title: "Multi-Root Rollup",
+      status: "in_progress",
+      driftState: "pending_confirm",
+      driftReason: "subtree_finished_unconfirmed",
+      executorKind: "bot",
+      executorKinds: ["bot", "agent"],
+      executorTargetLabel: "QA Bot",
+      delegationDepth: 2,
+      delegationDepthLimitReached: true,
+      delegationRunCount: 2,
+      reopenCount: 1,
+      openspecRef: "step-4b-ui",
+      acceptanceCriteria: [
+        { id: "ac_1", text: "Verify dual bars", done: false, doneAt: null, doneBy: null },
+      ],
+      deliverables: [
+        {
+          deliverableId: "deliv_1",
+          taskId: "tsk_prog_root",
+          kind: "pr",
+          label: "PR #70",
+          ref: "https://git.acme.example/acme/app/pull/70",
+          createdBy: "jerry",
+          createdAt: ts,
+        },
+      ],
+      progress: {
+        self: {
+          acceptanceTotal: 1,
+          acceptanceDone: 0,
+          lastNote: { at: ts, by: "jerry", text: "Waiting final sign-off" },
+        },
+        subtree: {
+          total: 4,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 2,
+          done: 1,
+          cancelled: 1,
+          failed: 0,
+          effectiveTotal: 3,
+          blockedReasons: [], // Redacted server payload -> must show generic count only!
+          settled: false,
+          stuck: true,
+        },
+        execution: {
+          agentActive: 1,
+          agentTerminal: 2,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 1,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const childTask = makeTask({
+      taskId: "tsk_prog_child",
+      rootTaskId: "tsk_prog_root",
+      parentTaskId: "tsk_prog_root",
+      title: "Private-Free Child",
+      status: "in_progress",
+      progress: {
+        self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+        subtree: {
+          total: 1,
+          pending: 0,
+          inProgress: 1,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          failed: 0,
+          effectiveTotal: 1,
+          blockedReasons: [],
+          settled: false,
+          stuck: false,
+        },
+        execution: {
+          agentActive: 1,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    // Ensure private subtask title/reason never leaks even if a stale local object exists
+    const privateSecretText = "TOP_SECRET_PRIVATE_SUBTASK_REASON";
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [rootTask, childTask],
+          counts: {
+            total: 2,
+            active: 2,
+            pending: 0,
+            inProgress: 2,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 1,
+            waitingPermission: 0,
+            receivedActive: 2,
+            outboundActive: 0,
+          },
+          legacyUnlinkedDelegations: [],
+          nextCursor: null,
+        }),
+        getBotTask: async ({ taskId }) => ({
+          found: true,
+          canEdit: true,
+          detail: {
+            task: taskId === rootTask.taskId ? rootTask : childTask,
+            parentTask: null,
+            childTasks: [
+              {
+                taskId: "tsk_prog_child",
+                title: "Private-Free Child",
+                status: "in_progress",
+                ownerBotId: "qa-bot",
+                driftState: "none",
+              },
+            ],
+            delegations: [],
+            outboundDelegations: [
+              {
+                delegationId: "del_run_1",
+                callerAgentId: "ag_bot_1",
+                callerWorkspaceId: null,
+                callerTitle: null,
+                callerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+                callerTaskId: rootTask.taskId,
+                botId: "qa-bot",
+                botName: "QA Bot",
+                botThreadId: "thr_qa_1",
+                botAgentId: "ag_qa_1",
+                actorMemberId: "jerry",
+                taskSummary: "Run smoke checks",
+                mode: "auto",
+                status: "completed",
+                verdict: "approve",
+                resultSummary: "All checks green",
+                callbackDelivered: true,
+                taskId: "tsk_qa_child",
+                createdAt: ts,
+                updatedAt: ts,
+                completedAt: ts,
+                attemptIndex: 1,
+                durationMs: 12500,
+              },
+            ],
+            completedItems: [
+              {
+                id: "ci_1",
+                source: "deliverable",
+                kind: "pr",
+                label: "PR #70",
+                ref: "https://git.acme.example/acme/app/pull/70",
+                taskId: rootTask.taskId,
+                createdAt: ts,
+                isPriorAttempt: true,
+              },
+            ],
+            events: [
+              {
+                eventId: "ev_note_1",
+                taskId: rootTask.taskId,
+                eventKind: "progress_note",
+                actorKind: "member",
+                actorId: "jerry",
+                fromStatus: null,
+                toStatus: null,
+                fromBotId: null,
+                toBotId: null,
+                summary: "Waiting final sign-off",
+                detailJson: null,
+                createdAt: ts,
+              },
+              {
+                eventId: "ev_reopen_1",
+                taskId: rootTask.taskId,
+                eventKind: "status_changed",
+                actorKind: "system",
+                actorId: null,
+                fromStatus: "done",
+                toStatus: "in_progress",
+                fromBotId: null,
+                toBotId: null,
+                summary: "Reopened for regression fix",
+                detailJson: JSON.stringify({ reopen: true }),
+                createdAt: ts,
+              },
+            ],
+          },
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: rootTask };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    // Primary executor badge + secondary +Agent + depth-2 limit + Pending Rollup + cancelled chip + PR #69 R1 LOW generic blocker
+    const rootCard = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_prog_root")[0]!;
+    expect(collectText(rootCard)).toContain("bots.tasksExecutorBot");
+    expect(collectText(rootCard)).toContain("bots.tasksExecutorSecondaryAgent");
+    expect(findAllByTestIdUnique(rootCard, "bot-task-depth-limit-tsk_prog_root")).toHaveLength(1);
+    expect(findAllByTestIdUnique(rootCard, "bot-task-pending-rollup-tsk_prog_root")).toHaveLength(
+      1,
+    );
+    expect(findAllByTestIdUnique(rootCard, "bot-task-cancelled-chip-tsk_prog_root")).toHaveLength(
+      1,
+    );
+    expect(
+      findAllByTestIdUnique(rootCard, "bot-task-subtree-blocker-generic-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      rootCard.findAll((n) => n.props?.testID === "bot-task-subtree-blocker-tsk_prog_root"),
+    ).toHaveLength(0);
+    expect(collectText(rootCard)).not.toContain(privateSecretText);
+
+    // Child row Self + Subtree chips
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-progress-child-tsk_prog_child"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-child-subtree-chip-tsk_prog_child"),
+    ).toHaveLength(1);
+
+    // Expand root completed preview -> displays Prior delivery
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-root-completed-list-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksPriorDeliveryBadge");
+
+    // Expand full 3-section detail view
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-expand-btn-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-self-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-subtree-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-reopens-tsk_prog_root"),
+    ).toHaveLength(1);
+
+    // Writer can toggle checklist item and submit progress_note
+    await act(async () => {
+      await panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-task-criterion-toggle-tsk_prog_root-ac_1",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)?.acceptanceCriteria).toEqual([
+      { id: "ac_1", text: "Verify dual bars", done: true, doneAt: null, doneBy: null },
+    ]);
+
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-progress-note-input-tsk_prog_root")
+        .props.onChangeText("Smoke checks green");
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-task-progress-note-submit-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_prog_root",
+        progressNote: "Smoke checks green",
+      }),
+    );
+
+    // Zero nested Pressables with detail open
+    for (const p of panelRenderer.root.findAll((n) => n.type === Pressable)) {
+      expect(p.findAll((n) => n !== p && n.type === Pressable)).toHaveLength(0);
+    }
+
+    // Read-only viewer hides checklist toggle & progress_note controls
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId={null}
+          canEdit={false}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-criterion-toggle-tsk_prog_root-ac_1",
+      ),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-progress-note-input-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-progress-note-submit-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+
+    // BotTaskTimelineCard renders progress_note compactly in a single row without nested Pressables
+    let cardRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      cardRenderer = TestRenderer.create(
+        <BotTaskTimelineCard
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 800, height: 600 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          agentId="ag_bot_1"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+            version: TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+            data: {
+              taskId: "tsk_note_1",
+              rootTaskId: "tsk_note_1",
+              botId: "conductor-1",
+              title: "Release cutover",
+              action: "progress_note",
+              status: "in_progress",
+              priority: "normal",
+              autoCreated: false,
+              summarySnippet: "Build green on staging",
+              blockedReason: null,
+              deliverablesPreview: [],
+              eventAt: ts,
+            },
+          }}
+        />,
+      );
+    });
+    const notePressables = cardRenderer.root.findAll((n) => n.type === Pressable);
+    expect(notePressables).toHaveLength(2);
+    for (const p of notePressables) {
+      expect(p.findAll((n) => n !== p && n.type === Pressable)).toHaveLength(0);
+    }
+    expect(collectText(cardRenderer.root)).toContain("bots.taskCardActionProgressNote");
+    expect(collectText(cardRenderer.root)).toContain("Release cutover · Build green on staging");
+    expect(collectText(cardRenderer.root)).not.toContain("tsk_note_1");
+    await act(async () => {
+      cardRenderer.unmount();
+    });
+  });
+
+  it("Batch 4.4: migrates acceptanceCriteria union reading, dirty compare, round-trip preservation, and explicit clear in BotTaskEditorModal", async () => {
+    setPlatformOs("ios");
+    expect(
+      extractCriterionTextList([
+        "Legacy item",
+        { id: "ac_obj", text: "Object item", done: true },
+        { text: "  Trimmed item  " },
+      ]),
+    ).toEqual(["Legacy item", "Object item", "Trimmed item"]);
+
+    expect(
+      mapCriterionLinesPreservingState(
+        ["Object item", "Brand new line"],
+        [
+          {
+            id: "ac_obj",
+            text: "Object item",
+            done: true,
+            doneAt: "2026-12-20T08:00:00.000Z",
+            doneBy: "jerry",
+          },
+          { id: "ac_old", text: "Removed line", done: false, doneAt: null, doneBy: null },
+        ],
+      ),
+    ).toEqual([
+      {
+        id: "ac_obj",
+        text: "Object item",
+        done: true,
+        doneAt: "2026-12-20T08:00:00.000Z",
+        doneBy: "jerry",
+      },
+      { text: "Brand new line", done: false },
+    ]);
+
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: makeTask({ taskId: input.taskId }) };
+        },
+      }),
+    );
+
+    const mixedTask = makeTask({
+      taskId: "tsk_ac_union",
+      title: "Union Criteria Task",
+      acceptanceCriteria: [
+        "Legacy text line" as unknown as BotTaskRecord["acceptanceCriteria"][number],
+        {
+          id: "ac_keep",
+          text: "Checked criterion",
+          done: true,
+          doneAt: "2026-12-21T10:00:00.000Z",
+          doneBy: "alice",
+        },
+      ],
+    });
+
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={mixedTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    const criteriaInput = modalRenderer.root.find(
+      (n) => n.props?.testID === "bot-task-editor-criteria-input",
+    );
+    expect(criteriaInput.props.value).toBe("Legacy text line\nChecked criterion");
+    expect(criteriaInput.props.value).not.toContain("[object Object]");
+
+    // Whitespace / blank-line noise only -> dirty compare omits acceptanceCriteria from PATCH
+    await act(async () => {
+      criteriaInput.props.onChangeText("  Legacy text line  \n\nChecked criterion\n");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect("acceptanceCriteria" in updateCalls[0]!).toBe(false);
+
+    // Adding one line preserves id/done/doneAt/doneBy on unchanged line
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-criteria-input")
+        .props.onChangeText("Legacy text line\nChecked criterion\nAdded check");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[1]?.acceptanceCriteria).toEqual([
+      { id: "ac_0", text: "Legacy text line", done: false, doneAt: null, doneBy: null },
+      {
+        id: "ac_keep",
+        text: "Checked criterion",
+        done: true,
+        doneAt: "2026-12-21T10:00:00.000Z",
+        doneBy: "alice",
+      },
+      { text: "Added check", done: false },
+    ]);
+
+    // Clearing all lines submits explicit empty array
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-criteria-input")
+        .props.onChangeText("   \n  ");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[2]?.acceptanceCriteria).toEqual([]);
+
+    await act(async () => {
+      modalRenderer.unmount();
     });
     reg.dispose();
   });

@@ -180,6 +180,10 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
       ? `${prevStatusLabel} -> ${statusLabel}`
       : statusLabel;
   const actionLabel = t(getActionLabelKey(payload.action));
+  const compactRowText =
+    payload.action === "progress_note" && payload.summarySnippet?.trim()
+      ? `${payload.title} · ${payload.summarySnippet.trim()}`
+      : payload.title;
 
   const styles = useMemo(
     () =>
@@ -334,7 +338,7 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
           <View style={styles.statusDot} />
           <Text style={styles.actionTag}>{actionLabel}</Text>
           <Text numberOfLines={1} style={styles.titleText}>
-            {payload.title}
+            {compactRowText}
           </Text>
           <View style={styles.statusPill}>
             <Text style={styles.statusPillText}>{statusDisplay}</Text>

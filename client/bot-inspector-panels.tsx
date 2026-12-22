@@ -72,7 +72,9 @@ export interface BotInspectorPanelsProps {
   archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
   focusedTaskId?: string | null;
+  focusedTasksDirection?: "received" | "outbound" | null;
   onFocusTaskConsumed?: () => void;
+  onFocusTasksDirectionConsumed?: () => void;
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
 }
@@ -109,7 +111,9 @@ export function BotInspectorPanels({
   archivedThreads = [],
   sourceThreadId = null,
   focusedTaskId = null,
+  focusedTasksDirection = null,
   onFocusTaskConsumed,
+  onFocusTasksDirectionConsumed,
   onSwitchToThread,
   onTasksChanged,
 }: BotInspectorPanelsProps) {
@@ -1448,7 +1452,9 @@ export function BotInspectorPanels({
           archivedThreads={archivedThreads}
           sourceThreadId={sourceThreadId}
           focusedTaskId={focusedTaskId}
+          focusedTasksDirection={focusedTasksDirection}
           onFocusTaskConsumed={onFocusTaskConsumed}
+          onFocusTasksDirectionConsumed={onFocusTasksDirectionConsumed}
           onSwitchToThread={onSwitchToThread}
           onTasksChanged={onTasksChanged}
         />

@@ -623,5 +623,42 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect("sortDirectionDesc" in en.sidebarView).toBe(false);
     expect("sortDirectionAsc" in zhCN.sidebarView).toBe(false);
     expect("sortDirectionDesc" in zhCN.sidebarView).toBe(false);
+
+    const requiredBatch4BotKeys: ReadonlyArray<keyof typeof en.bots> = [
+      "tasksDirectionReceived",
+      "tasksDirectionOutbound",
+      "tasksTriggerUser",
+      "tasksTriggerDelegation",
+      "tasksTriggerSchedule",
+      "tasksTriggerEvent",
+      "tasksExecutorSelf",
+      "tasksExecutorBot",
+      "tasksExecutorAgent",
+      "tasksExecutorMember",
+      "tasksLegacyUnattachedGroup",
+      "tasksLegacyAttachRootAction",
+      "tasksDelegationRunsSection",
+      "tasksDelegationAttempt",
+      "tasksReopenHistoryCount",
+      "tasksDepthLimitBadge",
+      "tasksAutoBackfillBadge",
+      "tasksJumpToCallerBot",
+      "tasksJumpToTargetBot",
+      "tasksLinkedThreadsMore",
+      "tasksProgressSummary",
+      "tasksProgressPendingRollup",
+      "tasksProgressCancelledChip",
+      "tasksProgressSelfChip",
+      "tasksProgressSubtreeChip",
+      "tasksChecklistProgress",
+      "tasksProgressNoteAction",
+      "tasksProgressNotePlaceholder",
+      "tasksCompletedItemsSection",
+      "tasksPriorDeliveryBadge",
+    ];
+    for (const key of requiredBatch4BotKeys) {
+      expect(en.bots[key], `Missing en.bots.${key}`).toBeTruthy();
+      expect(zhCN.bots[key], `Missing zh-CN.bots.${key}`).toBeTruthy();
+    }
   });
 });
