@@ -260,10 +260,12 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
     }
   };
 
-  const handleOpenBot = (botId: string, threadId?: string) => {
+  const handleOpenBot = (botId: string, threadId?: string, botName?: string) => {
+    const cleanName = botName?.trim() || undefined;
     openHostBotWorkbench({
       hostId: resolvedHostId || targetHostId,
       botId,
+      ...(cleanName ? { botName: cleanName } : {}),
       ...(threadId ? { threadId } : {}),
       ...(actorMemberId ? { actorMemberId } : {}),
     });
@@ -470,7 +472,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                   ) : null}
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => handleOpenBot(item.bot.id)}
+                    onPress={() => handleOpenBot(item.bot.id, undefined, item.bot.name)}
                     style={[
                       styles.pillBtn,
                       { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -632,7 +634,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                 <View style={styles.actionsRow}>
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => handleOpenBot(del.botId, del.botThreadId)}
+                    onPress={() => handleOpenBot(del.botId, del.botThreadId, del.botName)}
                     style={[
                       styles.pillBtn,
                       {

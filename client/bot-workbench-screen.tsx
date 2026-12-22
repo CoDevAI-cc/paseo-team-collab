@@ -42,6 +42,7 @@ import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
+  cacheBotName,
   consumePendingFocusBotTaskRequest,
   getActiveTeamCollabBot,
   getTeamCollabHostEntry,
@@ -252,6 +253,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [unhiding, setUnhiding] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
+
+  useEffect(() => {
+    if (!summary?.bot?.id || !summary.bot.name) return;
+    cacheBotName(summary.hostId || targetHostId, summary.bot.id, summary.bot.name);
+  }, [summary?.bot?.id, summary?.bot?.name, summary?.hostId, targetHostId]);
 
   const hostEntryRef = useRef(hostEntry);
   hostEntryRef.current = hostEntry;

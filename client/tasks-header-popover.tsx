@@ -10,6 +10,7 @@ import {
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import {
+  getCachedBotName,
   openHostBotGraph,
   openHostBotWorkbench,
   requestFocusBotTask,
@@ -297,9 +298,14 @@ export function TasksHeaderPopover({
           return;
         }
         if (focusIntervention) {
+          const interventionBotName =
+            focusIntervention.botName?.trim() ||
+            getCachedBotName(focusIntervention.hostId, focusIntervention.botId) ||
+            undefined;
           openHostBotWorkbench({
             hostId: focusIntervention.hostId,
             botId: focusIntervention.botId,
+            ...(interventionBotName ? { botName: interventionBotName } : {}),
             threadId: focusIntervention.threadId,
             ...(actorMemberId ? { actorMemberId } : {}),
           });
@@ -322,9 +328,16 @@ export function TasksHeaderPopover({
           botId: entry.task.ownerBotId,
           taskId: entry.task.taskId,
         });
+        const ownerBotName =
+          summariesRef.current
+            .find((s) => s.hostId === entry.hostId && s.bot.id === entry.task.ownerBotId)
+            ?.bot.name?.trim() ||
+          getCachedBotName(entry.hostId, entry.task.ownerBotId) ||
+          undefined;
         openHostBotWorkbench({
           hostId: entry.hostId,
           botId: entry.task.ownerBotId,
+          ...(ownerBotName ? { botName: ownerBotName } : {}),
           inspectorTab: "tasks",
           focusTaskId: entry.task.taskId,
           ...(actorMemberId ? { actorMemberId } : {}),

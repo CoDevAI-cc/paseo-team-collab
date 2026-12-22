@@ -116,6 +116,7 @@ import {
 import { GroupMenuModal } from "./group-menu.js";
 import { useGroups } from "./groups.js";
 import {
+  cacheBotName,
   getTeamCollabHostEntry,
   openHostHandoffPanel,
   setActiveTeamCollabWorkspace,
@@ -402,6 +403,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     connectedHostCount,
     localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
+
+  useEffect(() => {
+    botCatalogByHost.forEach((hostCatalog, hostId) => {
+      hostCatalog.forEach((entry) => {
+        cacheBotName(hostId, entry.botId, entry.name);
+      });
+    });
+  }, [botCatalogByHost]);
 
   const mergedBotCatalog = useMemo(() => {
     const byId = new Map<string, SidebarBotCatalogEntry>();

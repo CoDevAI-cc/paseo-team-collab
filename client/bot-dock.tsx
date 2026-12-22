@@ -56,6 +56,7 @@ export interface BotDockProps {
   onOpenBot?(params: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
@@ -553,6 +554,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     (params: {
       hostId: string;
       botId: string;
+      botName?: string;
       threadId?: string;
       inspectorTab?: BotWorkbenchInspectorTab;
       focusTaskId?: string;
@@ -573,9 +575,11 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             lastThreadId: validSavedThreadId,
           })
         : params.threadId;
+      const resolvedBotName = params.botName?.trim() || matchedItem?.bot.name?.trim() || undefined;
       const target = {
         hostId: params.hostId,
         botId: params.botId,
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
@@ -595,6 +599,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       openBotTarget({
         hostId: item.hostId,
         botId: item.bot.id,
+        botName: item.bot.name,
         ...(threadId ? { threadId } : {}),
       });
     },

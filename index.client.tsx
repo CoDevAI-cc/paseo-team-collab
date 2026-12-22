@@ -148,7 +148,9 @@ import {
   publishHandoffSlashFeedback,
 } from "./client/handoff-panel.js";
 import {
+  cacheBotName,
   emitNamingCommandFeedback,
+  getCachedBotName,
   getSharedBotSummaries,
   getSharedBotSummariesUpdatedAtMs,
   getTeamCollabHostEntry,
@@ -262,16 +264,24 @@ export default function contribute(client: PluginClientContext) {
   const openBotWorkbench = (params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: string;
     focusTaskId?: string;
   }) => {
+    const cacheHostId = params.hostId || resolvedHostId || undefined;
+    const resolvedBotName =
+      params.botName?.trim() || getCachedBotName(cacheHostId, params.botId) || undefined;
+    if (resolvedBotName) {
+      cacheBotName(cacheHostId, params.botId, resolvedBotName);
+    }
     client.openScreen?.({
       screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
       params: {
         ...(params.hostId ? { hostId: params.hostId } : {}),
         botId: params.botId,
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
         ...(params.threadId ? { threadId: params.threadId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
@@ -846,7 +856,10 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(
       client.addScreen({
         id: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        title: messages.message("bots.workbenchTitle"),
+        title: (params) =>
+          params.botName?.trim() ||
+          getCachedBotName(params.hostId || resolvedHostId || undefined, params.botId ?? "") ||
+          messages.message("bots.workbenchTitle"),
         Component: (props) => <BotWorkbenchScreen {...props} />,
       }),
     );
@@ -1242,11 +1255,16 @@ export default function contribute(client: PluginClientContext) {
               const { visible } = partitionBotsByVisibility(bots);
               const firstVisible = visible[0];
               if (firstVisible) {
+                const firstName = firstVisible.bot.name?.trim() || undefined;
+                if (firstName) {
+                  cacheBotName(firstVisible.hostId, firstVisible.bot.id, firstName);
+                }
                 openScreen({
                   screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                   params: {
                     hostId: firstVisible.hostId,
                     botId: firstVisible.bot.id,
+                    ...(firstName ? { botName: firstName } : {}),
                     ...(actorMemberId ? { actorMemberId } : {}),
                   },
                 });
@@ -1260,11 +1278,16 @@ export default function contribute(client: PluginClientContext) {
             }
           }
           if (fallbackFirst) {
+            const fallbackName = fallbackFirst.bot.name?.trim() || undefined;
+            if (fallbackName) {
+              cacheBotName(fallbackFirst.hostId, fallbackFirst.bot.id, fallbackName);
+            }
             openScreen({
               screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
               params: {
                 hostId: fallbackFirst.hostId,
                 botId: fallbackFirst.bot.id,
+                ...(fallbackName ? { botName: fallbackName } : {}),
                 ...(actorMemberId ? { actorMemberId } : {}),
               },
             });
@@ -1278,11 +1301,16 @@ export default function contribute(client: PluginClientContext) {
             const { visible: localVisible } = partitionBotsByVisibility(localBots);
             const firstLocal = localVisible[0] ?? localBots[0];
             if (firstLocal) {
+              const localName = firstLocal.bot.name?.trim() || undefined;
+              if (localName) {
+                cacheBotName(firstLocal.hostId, firstLocal.bot.id, localName);
+              }
               openScreen({
                 screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                 params: {
                   hostId: firstLocal.hostId,
                   botId: firstLocal.bot.id,
+                  ...(localName ? { botName: localName } : {}),
                   ...(actorMemberId ? { actorMemberId } : {}),
                 },
               });
@@ -1834,6 +1862,7 @@ export default function contribute(client: PluginClientContext) {
               openBotWorkbench({
                 hostId: first.hostId,
                 botId: first.id,
+                ...(first.name?.trim() ? { botName: first.name.trim() } : {}),
                 ...(actorMemberId ? { actorMemberId } : {}),
               });
             } else {
@@ -1872,6 +1901,7 @@ export default function contribute(client: PluginClientContext) {
             openBotWorkbench({
               hostId: matchBot.hostId,
               botId: matchBot.id,
+              ...(matchBot.name?.trim() ? { botName: matchBot.name.trim() } : {}),
               ...(actorMemberId ? { actorMemberId } : {}),
             });
             return;
@@ -1897,6 +1927,7 @@ export default function contribute(client: PluginClientContext) {
           openBotWorkbench({
             hostId: matchBot.hostId,
             botId: matchBot.id,
+            ...(matchBot.name?.trim() ? { botName: matchBot.name.trim() } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           });
         },
@@ -1934,11 +1965,16 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
         const actorMemberId = getDefaultMemberId();
+        const botName =
+          (typeof data.botName === "string" && data.botName.trim()) ||
+          getCachedBotName(hostId || resolvedHostId || undefined, botId) ||
+          "";
         openScreen({
           screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
           params: {
             ...(hostId ? { hostId } : {}),
             botId,
+            ...(botName ? { botName } : {}),
             ...(threadId ? { threadId } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           },

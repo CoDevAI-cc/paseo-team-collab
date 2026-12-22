@@ -407,6 +407,7 @@ export interface TeamCollabHostEntry {
   openBotWorkbench?(params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
@@ -646,6 +647,7 @@ export interface RegisterTeamCollabHostInput {
   openBotWorkbench?(params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
@@ -786,6 +788,8 @@ interface GlobalRegistryV1State {
   sharedBotSummariesRefreshSeq?: number;
   sharedBotSummariesInFlight?: Promise<readonly BotRuntimeSummary[]> | null;
   preferredSnapshotActorMemberId?: string | null;
+  botNameCache?: Map<string, string>;
+  botNameFallbackCache?: Map<string, string>;
 }
 
 interface GlobalRegistryContainer {
@@ -838,8 +842,16 @@ function getRegistryState(): GlobalRegistryV1State {
       activeBotListeners: new Set(),
       botChangeListeners: new Set(),
       preferredSnapshotActorMemberId: null,
+      botNameCache: new Map(),
+      botNameFallbackCache: new Map(),
     };
   } else {
+    if (!(container.v1.botNameCache instanceof Map)) {
+      container.v1.botNameCache = new Map();
+    }
+    if (!(container.v1.botNameFallbackCache instanceof Map)) {
+      container.v1.botNameFallbackCache = new Map();
+    }
     if (!(container.v1.crossHostCapabilities instanceof Map)) {
       container.v1.crossHostCapabilities = new Map();
     }
@@ -1067,6 +1079,50 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
   });
 }
 
+function makeBotNameCacheKey(hostId: string, botId: string): string {
+  return `${hostId}\u0000${botId}`;
+}
+
+export function cacheBotName(
+  hostId: string | undefined | null,
+  botId: string,
+  name: string | undefined | null,
+): void {
+  const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+  const cleanName = typeof name === "string" ? name.trim() : "";
+  if (!cleanBotId || !cleanName) {
+    return;
+  }
+  const state = getRegistryState();
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (cleanHostId) {
+    state.botNameCache!.set(makeBotNameCacheKey(cleanHostId, cleanBotId), cleanName);
+  }
+  state.botNameFallbackCache!.set(cleanBotId, cleanName);
+}
+
+export function getCachedBotName(hostId: string | undefined | null, botId: string): string | null {
+  const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+  if (!cleanBotId) {
+    return null;
+  }
+  const state = getRegistryState();
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (cleanHostId) {
+    const exact = state.botNameCache!.get(makeBotNameCacheKey(cleanHostId, cleanBotId));
+    if (exact) {
+      return exact;
+    }
+  }
+  return state.botNameFallbackCache!.get(cleanBotId) ?? null;
+}
+
+export function clearCachedBotNames(): void {
+  const state = getRegistryState();
+  state.botNameCache?.clear();
+  state.botNameFallbackCache?.clear();
+}
+
 export function setPreferredSnapshotActorMemberId(actorMemberId: string | null): void {
   const state = getRegistryState();
   state.preferredSnapshotActorMemberId = actorMemberId;
@@ -1205,6 +1261,12 @@ export function registerTeamCollabHost(
     const snap = passOptions
       ? await input.fetchSnapshot(workspaceIds, { actorMemberId })
       : await input.fetchSnapshot(workspaceIds);
+    if (snap?.botCatalog) {
+      const snapHostId = snap.hostId || entry.hostId;
+      snap.botCatalog.forEach((item) => {
+        cacheBotName(snapHostId, item.botId, item.name);
+      });
+    }
     if (!disposed) {
       if (reqSeq < lastAppliedSeq) {
         return snap;
@@ -1462,9 +1524,33 @@ export function registerTeamCollabHost(
       : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
-    ...(input.listBots ? { listBots: (i) => input.listBots!(i) } : {}),
+    ...(input.listBots
+      ? {
+          listBots: async (i) => {
+            const res = await input.listBots!(i);
+            (res?.bots ?? []).forEach((item) => {
+              cacheBotName(item.hostId || res?.hostId || entry.hostId, item.bot.id, item.bot.name);
+            });
+            return res;
+          },
+        }
+      : {}),
     ...(input.getBotInbox ? { getBotInbox: (i) => input.getBotInbox!(i) } : {}),
-    ...(input.getBot ? { getBot: (i) => input.getBot!(i) } : {}),
+    ...(input.getBot
+      ? {
+          getBot: async (i) => {
+            const res = await input.getBot!(i);
+            if (res?.found && res.summary) {
+              cacheBotName(
+                res.summary.hostId || entry.hostId,
+                res.summary.bot.id,
+                res.summary.bot.name,
+              );
+            }
+            return res;
+          },
+        }
+      : {}),
     ...(input.createBot ? { createBot: (i) => input.createBot!(i) } : {}),
     ...(input.updateBot ? { updateBot: (i) => input.updateBot!(i) } : {}),
     ...(input.deleteBot ? { deleteBot: (i) => input.deleteBot!(i) } : {}),
@@ -1568,6 +1654,12 @@ export function registerTeamCollabHost(
       snapshot: TeamCollabSidebarSnapshotOutput | null,
       options?: { actorMemberId?: string | null },
     ) {
+      if (snapshot?.botCatalog) {
+        const snapHostId = snapshot.hostId || entry.hostId;
+        snapshot.botCatalog.forEach((item) => {
+          cacheBotName(snapHostId, item.botId, item.name);
+        });
+      }
       if (disposed) {
         return;
       }
@@ -2287,6 +2379,9 @@ export function useSharedBotSummaries(): readonly BotRuntimeSummary[] {
 }
 
 export function publishSharedBotSummaries(summaries: readonly BotRuntimeSummary[]): void {
+  summaries.forEach((item) => {
+    cacheBotName(item.hostId, item.bot.id, item.bot.name);
+  });
   const state = getRegistryState();
   state.sharedBotSummariesUpdatedAtMs = Date.now();
   const prev = state.sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
@@ -2372,12 +2467,16 @@ export function refreshSharedBotSummaries(options?: {
 export function openHostBotWorkbench(params: {
   hostId: string;
   botId: string;
+  botName?: string;
   threadId?: string;
   actorMemberId?: string;
   inspectorTab?: BotWorkbenchInspectorTab;
   tasksDirection?: BotTaskListDirection;
   focusTaskId?: string;
 }): boolean {
+  if (params.botName?.trim()) {
+    cacheBotName(params.hostId, params.botId, params.botName);
+  }
   const entry = getTeamCollabHostEntry(params.hostId);
   const bridgeFocusTask = () => {
     const cleanTaskId = params.focusTaskId?.trim();
@@ -2845,6 +2944,7 @@ export function resetTeamCollabHostRegistry(): void {
     state.sharedBotSummariesInFlight = null;
     state.sharedBotSummariesListeners?.clear();
     state.preferredSnapshotActorMemberId = null;
+    clearCachedBotNames();
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();
       emitCrossHostCapabilityChange(state);

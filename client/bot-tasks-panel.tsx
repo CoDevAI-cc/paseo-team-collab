@@ -31,6 +31,7 @@ import {
   getBotTaskStatusTone,
 } from "./bot-task-timeline-card.js";
 import {
+  getCachedBotName,
   notifyBotTasksChanged,
   openHostBotGraph,
   openHostBotWorkbench,
@@ -1148,11 +1149,14 @@ export function BotTasksPanel({
   }, [actorMemberId, bot.id, hostEntry]);
 
   const openTaskThread = useCallback(
-    (threadId: string, threadBotId?: string | null) => {
+    (threadId: string, threadBotId?: string | null, threadBotName?: string | null) => {
       if (threadBotId && threadBotId !== bot.id && hostEntry.hostId) {
+        const resolvedBotName =
+          threadBotName?.trim() || getCachedBotName(hostEntry.hostId, threadBotId) || undefined;
         openHostBotWorkbench({
           hostId: hostEntry.hostId,
           botId: threadBotId,
+          ...(resolvedBotName ? { botName: resolvedBotName } : {}),
           threadId,
           actorMemberId: actorMemberId ?? undefined,
         });
@@ -1164,12 +1168,21 @@ export function BotTasksPanel({
   );
 
   const handleJumpToBotTask = useCallback(
-    (targetBotId: string, targetTaskId: string, targetDirection: BotTasksDirection) => {
+    (
+      targetBotId: string,
+      targetTaskId: string,
+      targetDirection: BotTasksDirection,
+      targetBotName?: string | null,
+    ) => {
       const resolvedHostId = hostEntry.hostId?.trim();
       if (!resolvedHostId || !targetBotId.trim() || !targetTaskId.trim()) return;
+      const cleanBotId = targetBotId.trim();
+      const resolvedBotName =
+        targetBotName?.trim() || getCachedBotName(resolvedHostId, cleanBotId) || undefined;
       openHostBotWorkbench({
         hostId: resolvedHostId,
-        botId: targetBotId.trim(),
+        botId: cleanBotId,
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
         inspectorTab: "tasks",
         tasksDirection: targetDirection,
         focusTaskId: targetTaskId.trim(),
@@ -3803,14 +3816,19 @@ export function BotTasksPanel({
                           {canJumpTarget ? (
                             <Pressable
                               accessibilityRole="button"
-                              onPress={() =>
+                              onPress={() => {
+                                const runBotName =
+                                  run.botName?.trim() ||
+                                  getCachedBotName(hostEntry.hostId, run.botId) ||
+                                  undefined;
                                 openHostBotWorkbench({
                                   hostId: hostEntry.hostId!,
                                   botId: run.botId,
+                                  ...(runBotName ? { botName: runBotName } : {}),
                                   threadId: run.botThreadId,
                                   actorMemberId: actorMemberId ?? undefined,
-                                })
-                              }
+                                });
+                              }}
                               style={[
                                 styles.jumpBtn,
                                 {

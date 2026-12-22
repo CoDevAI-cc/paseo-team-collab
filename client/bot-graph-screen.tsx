@@ -875,14 +875,19 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               }
               theme={theme}
               onSelect={(nextSel) => setSelection(nextSel)}
-              onOpenThread={(botId, threadId) =>
+              onOpenThread={(botId, threadId, botName) => {
+                const resolvedBotName =
+                  botName?.trim() ||
+                  topology.bots.find((b) => b.botId === botId)?.name?.trim() ||
+                  undefined;
                 openHostBotWorkbench({
                   hostId: resolvedHostId,
                   botId,
+                  ...(resolvedBotName ? { botName: resolvedBotName } : {}),
                   threadId,
                   ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
-                })
-              }
+                });
+              }}
               onClearFocus={() => {
                 setFocusRootTaskIds([]);
                 focusRootTaskIdsRef.current = [];
