@@ -84,6 +84,7 @@ import {
   type WorkspaceDispatchedBotMetadata,
   type WorkspaceDispatchedBotSource,
 } from "../shared/contracts.js";
+import { parseCanonicalPrUrl, type CanonicalPrUrl } from "../shared/forge-links.js";
 import {
   buildTriagePermissionSummary,
   type PermissionRequestLike,
@@ -92,6 +93,12 @@ import {
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
+import {
+  createPrStateProber,
+  type PrMergeProbeResult,
+  type PrStateProbeFn,
+} from "./pr-state-prober.js";
+import type { UsageLedger } from "./usage-ledger.js";
 
 export function generateBotTaskId(): string {
   return `tsk_${crypto.randomBytes(8).toString("hex")}`;
@@ -345,6 +352,214 @@ function buildCompactSummarySnippet(raw: string | null | undefined): string | nu
   return clean.length > 240 ? `${clean.slice(0, 239)}…` : clean;
 }
 
+const READONLY_OR_SUBAGENT_ROLE_KEYS = new Set([
+  "role",
+  "paseo.role",
+  "team-collab.role",
+  "agent.role",
+  "subagent.role",
+  "paseo.agent-role",
+]);
+
+const READONLY_OR_SUBAGENT_ROLES = new Set([
+  "review",
+  "reviewer",
+  "code-reviewer",
+  "code_reviewer",
+  "readonly",
+  "read-only",
+  "read_only",
+  "audit",
+  "auditor",
+  "subagent",
+  "qa",
+  "verifier",
+  "qa-verifier",
+  "critic",
+  "spec-critic",
+  "scout",
+  "research",
+  "researcher",
+]);
+
+const READONLY_OR_SUBAGENT_FLAG_KEYS = new Set([
+  "readonly",
+  "read-only",
+  "read_only",
+  "subagent",
+  "issubagent",
+  "paseo.readonly",
+  "paseo.subagent",
+  "team-collab.readonly",
+]);
+
+const READONLY_OR_SUBAGENT_TITLE_EN_RE =
+  /\b(code[- ]?review(?:er)?|read[- ]?only|audit|spec[- ]?critic|qa[- ]?verif(?:y|ier)|subagent)\b/i;
+const READONLY_OR_SUBAGENT_TITLE_ZH_RE = /(?:只读|独立)?复审|代码审查|只读审[查核]|子代理/;
+
+function isSubagentOrReadOnlyReviewDerivative(params: {
+  agent: {
+    title?: string | null;
+    metadata?: Record<string, unknown> | null;
+    labels?: Record<string, unknown> | null;
+  };
+  fallbackLabels: Record<string, unknown> | null;
+  parentThread: BotThreadSummary | null;
+  hasParentAgentTask: boolean;
+}): boolean {
+  if (!params.parentThread && params.hasParentAgentTask) {
+    return true;
+  }
+  const sources = [params.agent.labels, params.fallbackLabels, params.agent.metadata];
+  for (const source of sources) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) {
+      continue;
+    }
+    for (const [rawKey, rawVal] of Object.entries(source)) {
+      const normalizedKey = rawKey
+        .trim()
+        .replace(/^["']+|["']+$/g, "")
+        .toLowerCase();
+      if (READONLY_OR_SUBAGENT_ROLE_KEYS.has(normalizedKey) && typeof rawVal === "string") {
+        if (READONLY_OR_SUBAGENT_ROLES.has(rawVal.trim().toLowerCase())) {
+          return true;
+        }
+      }
+      if (READONLY_OR_SUBAGENT_FLAG_KEYS.has(normalizedKey)) {
+        if (
+          rawVal === true ||
+          (typeof rawVal === "string" && rawVal.trim().toLowerCase() === "true")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  const title = params.agent.title?.trim() || "";
+  if (
+    title &&
+    (READONLY_OR_SUBAGENT_TITLE_EN_RE.test(title) || READONLY_OR_SUBAGENT_TITLE_ZH_RE.test(title))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const RECONCILE_PLACEHOLDER_EXACT_HOSTS = new Set([
+  "example.com",
+  "example.org",
+  "example.net",
+  "example",
+  "invalid",
+  "local",
+  "localhost",
+  "host",
+  "hostname",
+  "your-host",
+  "your-domain",
+  "your-gitea",
+  "your-gitlab",
+  "ghe-host",
+]);
+
+const RECONCILE_PLACEHOLDER_HOST_SUFFIXES = [
+  ".example",
+  ".example.com",
+  ".example.org",
+  ".example.net",
+  ".local",
+  ".invalid",
+  ".localhost",
+];
+
+const RECONCILE_PLACEHOLDER_SEGMENTS = new Set([
+  "your-org",
+  "your_org",
+  "your-owner",
+  "your_owner",
+  "your-user",
+  "your_user",
+  "your-username",
+  "your_username",
+  "your-repo",
+  "your_repo",
+  "your-project",
+  "your_project",
+  "repo-owner",
+  "repo_owner",
+  "repo-name",
+  "repo_name",
+  "placeholder",
+]);
+
+function isIgnorableHookPlaceholderPrDeliverable(deliverable: BotTaskDeliverable): boolean {
+  if (typeof deliverable.createdBy !== "string" || !deliverable.createdBy.startsWith("hook:")) {
+    return false;
+  }
+  const raw = deliverable.ref.trim();
+  if (!raw) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (
+    RECONCILE_PLACEHOLDER_EXACT_HOSTS.has(hostname) ||
+    RECONCILE_PLACEHOLDER_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    return true;
+  }
+  const segments = parsed.pathname
+    .split("/")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (segments.some((seg) => RECONCILE_PLACEHOLDER_SEGMENTS.has(seg))) {
+    return true;
+  }
+  if (segments.length >= 2 && segments[0] === "owner" && segments[1] === "repo") {
+    return true;
+  }
+  return false;
+}
+
+function classifyPrDeliverablesForReconcile(deliverables: readonly BotTaskDeliverable[]): {
+  canonicalPrs: CanonicalPrUrl[];
+  hasUnverifiable: boolean;
+} {
+  const canonicalByKey = new Map<string, CanonicalPrUrl>();
+  let hasUnverifiable = false;
+  let hasUnsupportedForge = false;
+  for (const deliverable of deliverables) {
+    if (deliverable.kind !== "pr") {
+      continue;
+    }
+    const parsed = parseCanonicalPrUrl(deliverable.ref);
+    if (parsed !== null) {
+      if (parsed.forgeKind !== "github" && parsed.forgeKind !== "gitea") {
+        hasUnsupportedForge = true;
+      } else {
+        canonicalByKey.set(parsed.canonicalKey, parsed);
+      }
+      continue;
+    }
+    if (isIgnorableHookPlaceholderPrDeliverable(deliverable)) {
+      continue;
+    }
+    hasUnverifiable = true;
+  }
+  return {
+    canonicalPrs: Array.from(canonicalByKey.values()),
+    hasUnverifiable: hasUnverifiable || hasUnsupportedForge,
+  };
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -354,6 +569,9 @@ export class BotTaskService {
   >;
   private readonly getPaseo?: () => PaseoApi | null | undefined;
   private readonly getHostTaskAutoArchiveHours?: () => number;
+  private readonly excludeDataDir?: string;
+  private readonly defaultPrStateProber: PrStateProbeFn;
+  private usageLedger: UsageLedger | null = null;
   private dispatchSender: TaskDispatchSender | null = null;
   private threadReopener: TaskThreadReopener | null = null;
 
@@ -387,6 +605,9 @@ export class BotTaskService {
     >;
     getPaseo?: () => PaseoApi | null | undefined;
     getHostTaskAutoArchiveHours?: () => number;
+    usageLedger?: UsageLedger | null;
+    prStateProber?: PrStateProbeFn | null;
+    excludeDataDir?: string;
   }) {
     this.botStore = deps.botStore;
     this.memoryStore = deps.memoryStore;
@@ -394,6 +615,14 @@ export class BotTaskService {
     this.getRosterMembers = deps.getRosterMembers;
     this.getPaseo = deps.getPaseo;
     this.getHostTaskAutoArchiveHours = deps.getHostTaskAutoArchiveHours;
+    this.usageLedger = deps.usageLedger ?? null;
+    this.excludeDataDir = deps.excludeDataDir;
+    this.defaultPrStateProber =
+      deps.prStateProber ?? createPrStateProber({ excludeDataDir: this.excludeDataDir });
+  }
+
+  setUsageLedger(usageLedger: UsageLedger | null): void {
+    this.usageLedger = usageLedger;
   }
 
   setDispatchSender(sender: TaskDispatchSender): void {
@@ -1453,6 +1682,55 @@ export class BotTaskService {
       return false;
     }
     return this.canBotAccessTargetBot(callerBot, targetBot);
+  }
+
+  private pickPreferredActiveParentTask(
+    tasks: readonly BotTaskDbRow[],
+    ownerBot: BotDefinition,
+    options: { allowMultiHeuristic: boolean },
+  ): BotTaskDbRow | null {
+    const seen = new Set<string>();
+    const eligible: BotTaskDbRow[] = [];
+    for (const task of tasks) {
+      if (seen.has(task.taskId)) continue;
+      seen.add(task.taskId);
+      if (task.ownerBotId !== ownerBot.id || !isBotTaskActiveStatus(task.status)) {
+        continue;
+      }
+      try {
+        this.assertBotCanMutateTask(ownerBot, task);
+      } catch {
+        continue;
+      }
+      eligible.push(task);
+    }
+    if (eligible.length === 0) {
+      return null;
+    }
+    const manualActive = eligible.filter((t) => !t.autoCreated);
+    if (manualActive.length === 1) {
+      return manualActive[0]!;
+    }
+    if (manualActive.length === 0 && eligible.length === 1) {
+      return eligible[0]!;
+    }
+    if (!options.allowMultiHeuristic) {
+      return null;
+    }
+    const ranked = [...eligible].sort((a, b) => {
+      const aInProgress = a.status === "in_progress" ? 0 : 1;
+      const bInProgress = b.status === "in_progress" ? 0 : 1;
+      if (aInProgress !== bInProgress) return aInProgress - bInProgress;
+      const aHook = a.autoCreateSource === "native_create_agent_hook" ? 1 : 0;
+      const bHook = b.autoCreateSource === "native_create_agent_hook" ? 1 : 0;
+      if (aHook !== bHook) return aHook - bHook;
+      const updCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (updCmp !== 0) return updCmp;
+      const creCmp = b.createdAt.localeCompare(a.createdAt);
+      if (creCmp !== 0) return creCmp;
+      return a.taskId.localeCompare(b.taskId);
+    });
+    return ranked[0] ?? null;
   }
 
   private assertBotCanMutateTask(callerBot: BotDefinition, task: BotTaskDbRow): void {
@@ -5980,14 +6258,40 @@ export class BotTaskService {
         : "") ||
       null;
     const parentThread = parentAgentId ? this.memoryStore.getThreadByAgentId(parentAgentId) : null;
-    const parentLinkedTaskId = parentAgentId
-      ? (this.memoryStore.findTaskIdsByLink("agent", parentAgentId)[0] ?? null)
-      : null;
+    const parentAgentLinkTaskIds = parentAgentId
+      ? this.memoryStore.findTaskIdsByLink("agent", parentAgentId)
+      : [];
+    const parentDispatchTaskIds = parentAgentId
+      ? this.memoryStore
+          .listDispatchesByTargetAgentId(parentAgentId, 20)
+          .map((d) => d.taskId)
+          .filter((id): id is string => Boolean(id))
+      : [];
+    const parentDelegationTaskIds = parentAgentId
+      ? this.memoryStore
+          .listActiveDelegationsByBotAgentId(parentAgentId)
+          .filter((d) => d.status === "running")
+          .map((d) => d.taskId)
+          .filter((id): id is string => Boolean(id))
+      : [];
+    const parentAgentDirectTaskIds = Array.from(
+      new Set([...parentAgentLinkTaskIds, ...parentDispatchTaskIds, ...parentDelegationTaskIds]),
+    );
+    const parentAgentDirectTasks =
+      parentAgentDirectTaskIds.length > 0
+        ? this.memoryStore.getTasksByIds(parentAgentDirectTaskIds)
+        : [];
+    const parentLinkedTaskId = parentAgentLinkTaskIds[0] ?? null;
     const parentLinkedTask = parentLinkedTaskId
       ? this.memoryStore.getTask(parentLinkedTaskId)
       : null;
 
-    const ownerBotId = parentThread?.botId ?? parentLinkedTask?.ownerBotId ?? null;
+    const ownerBotId =
+      parentThread?.botId ??
+      parentLinkedTask?.ownerBotId ??
+      parentAgentDirectTasks.find((t) => isBotTaskActiveStatus(t.status))?.ownerBotId ??
+      parentAgentDirectTasks[0]?.ownerBotId ??
+      null;
 
     const wsKey = agent.workspaceId?.trim() || "";
     if (
@@ -6064,29 +6368,88 @@ export class BotTaskService {
     }
 
     if (!taskRow && !explicitTaskId && ownerBot) {
+      const bindMatchedParentTask = (matched: BotTaskDbRow): BotTaskDbRow =>
+        matched.status === "pending"
+          ? this.memoryStore.updateTask(matched.taskId, {
+              status: "in_progress",
+              eventActorKind: "hook",
+              eventActorId: agent.id,
+              eventSummary: `Bound native create_agent child ${agent.id}`,
+            }).task
+          : matched;
+      const parentThreadKind = parentThread ? resolveBotThreadKind(parentThread) : null;
+      const isDerivative = isSubagentOrReadOnlyReviewDerivative({
+        agent,
+        fallbackLabels,
+        parentThread,
+        hasParentAgentTask: parentAgentDirectTasks.length > 0,
+      });
       const cleanWorkspaceId = agent.workspaceId?.trim() || "";
-      if (cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
+
+      // Priority A: parent agent direct active tasks (agent link / dispatch / running delegation).
+      const allowMultiA = !parentThread || isDerivative || parentThreadKind === "delegation";
+      const matchedA = this.pickPreferredActiveParentTask(parentAgentDirectTasks, ownerBot, {
+        allowMultiHeuristic: allowMultiA,
+      });
+      if (matchedA) {
+        taskRow = bindMatchedParentTask(matchedA);
+      }
+
+      // Priority B: workspace active tasks (non-bot: workspaces).
+      let hadAmbiguousWorkspaceTasks = false;
+      if (!taskRow && cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
         const wsTaskIds = this.memoryStore.findTaskIdsByLink("workspace", cleanWorkspaceId);
-        const activeWsTasks = this.memoryStore
-          .getTasksByIds(wsTaskIds)
-          .filter((t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status));
-        const manualActive = activeWsTasks.filter((t) => !t.autoCreated);
-        let matchedWsTask: BotTaskDbRow | null = null;
-        if (manualActive.length === 1) {
-          matchedWsTask = manualActive[0]!;
-        } else if (manualActive.length === 0 && activeWsTasks.length === 1) {
-          matchedWsTask = activeWsTasks[0]!;
+        const wsTasks = wsTaskIds.length > 0 ? this.memoryStore.getTasksByIds(wsTaskIds) : [];
+        const activeWsTasks = wsTasks.filter(
+          (t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status),
+        );
+        const matchedB = this.pickPreferredActiveParentTask(activeWsTasks, ownerBot, {
+          allowMultiHeuristic: isDerivative,
+        });
+        if (matchedB) {
+          taskRow = bindMatchedParentTask(matchedB);
+        } else if (activeWsTasks.length > 1) {
+          hadAmbiguousWorkspaceTasks = true;
         }
-        if (matchedWsTask) {
-          taskRow =
-            matchedWsTask.status === "pending"
-              ? this.memoryStore.updateTask(matchedWsTask.taskId, {
-                  status: "in_progress",
-                  eventActorKind: "hook",
-                  eventActorId: agent.id,
-                  eventSummary: `Bound native create_agent child ${agent.id}`,
-                }).task
-              : matchedWsTask;
+      }
+
+      // Priority C: parent thread direct active tasks (with primary-thread cross-workspace isolation).
+      if (
+        !taskRow &&
+        parentThread &&
+        !(hadAmbiguousWorkspaceTasks && parentThread.isPrimary && !isDerivative)
+      ) {
+        const directThreadTaskIds = this.memoryStore.findDirectTaskIdsByThreadId(
+          parentThread.threadId,
+        );
+        let candidateThreadTasks =
+          directThreadTaskIds.length > 0
+            ? this.memoryStore
+                .getTasksByIds(directThreadTaskIds)
+                .filter((t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status))
+            : [];
+        if (parentThread.isPrimary && !isDerivative && candidateThreadTasks.length > 0) {
+          const linksByTaskId = this.memoryStore.listTaskLinksForTasks(
+            candidateThreadTasks.map((t) => t.taskId),
+          );
+          candidateThreadTasks = candidateThreadTasks.filter((t) => {
+            const wsLinks = (linksByTaskId.get(t.taskId) ?? []).filter(
+              (l) => l.kind === "workspace",
+            );
+            if (wsLinks.length === 0) {
+              return true;
+            }
+            if (!cleanWorkspaceId) {
+              return false;
+            }
+            return wsLinks.some((l) => l.targetId === cleanWorkspaceId);
+          });
+        }
+        const matchedC = this.pickPreferredActiveParentTask(candidateThreadTasks, ownerBot, {
+          allowMultiHeuristic: parentThreadKind === "delegation" || isDerivative,
+        });
+        if (matchedC) {
+          taskRow = bindMatchedParentTask(matchedC);
         }
       }
     }
@@ -7063,5 +7426,237 @@ export class BotTaskService {
    */
   getTaskDeliverables(taskId: string): BotTaskDeliverable[] {
     return this.memoryStore.listTaskDeliverables(taskId);
+  }
+
+  // ==================== Waiting PR Deliverable Reconciliation ====================
+
+  private hasActiveDescendantForPrReconcile(taskId: string): boolean {
+    const children = this.memoryStore.listChildTasks(taskId);
+    for (const child of children) {
+      if (isBotTaskActiveStatus(child.status)) {
+        return true;
+      }
+      if (this.memoryStore.hasActiveTaskInSubtree(child.taskId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async reconcileWaitingPrTasks(params: {
+    paseo: PaseoApi | null | undefined;
+    nowMs?: number;
+    prStateProber?: PrStateProbeFn;
+  }): Promise<{
+    scannedTaskCount: number;
+    probedPrCount: number;
+    completedTaskIds: string[];
+    skippedTaskIds: string[];
+  }> {
+    const MAX_WAITING_TASKS_PER_TICK = 50;
+    const MAX_UNIQUE_PRS_PER_TICK = 20;
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const activeProber = params.prStateProber ?? this.defaultPrStateProber;
+
+    const waitingRows = this.memoryStore.listWaitingTasksForPrReconcile(MAX_WAITING_TASKS_PER_TICK);
+    if (waitingRows.length === 0) {
+      return {
+        scannedTaskCount: 0,
+        probedPrCount: 0,
+        completedTaskIds: [],
+        skippedTaskIds: [],
+      };
+    }
+
+    const probeCache = new Map<string, PrMergeProbeResult>();
+    const completedTaskIds: string[] = [];
+    const skippedTaskIds: string[] = [];
+    let probedPrCount = 0;
+    let liveMap: Map<string, LiveAgentMeta> | null | undefined = undefined;
+
+    for (let idx = 0; idx < waitingRows.length; idx += 1) {
+      const task = waitingRows[idx]!;
+      const classified = classifyPrDeliverablesForReconcile(
+        this.memoryStore.listTaskDeliverables(task.taskId),
+      );
+      if (classified.hasUnverifiable || classified.canonicalPrs.length === 0) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      if (this.hasActiveDescendantForPrReconcile(task.taskId)) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      if (liveMap === undefined) {
+        liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, { forceRefresh: true });
+      }
+      if (!liveMap) {
+        for (let rem = idx; rem < waitingRows.length; rem += 1) {
+          skippedTaskIds.push(waitingRows[rem]!.taskId);
+        }
+        break;
+      }
+      const [hydratedBefore] = this.hydrateTaskRecords({
+        rows: [task],
+        liveMap,
+        nowMs,
+      });
+      if (
+        !hydratedBefore ||
+        hydratedBefore.executionSummary.activeCount > 0 ||
+        hasBotTaskPendingPermission(hydratedBefore)
+      ) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+
+      let allMerged = true;
+      for (const pr of classified.canonicalPrs) {
+        let probeResult = probeCache.get(pr.canonicalKey);
+        if (!probeResult) {
+          if (probedPrCount >= MAX_UNIQUE_PRS_PER_TICK) {
+            allMerged = false;
+            break;
+          }
+          probedPrCount += 1;
+          probeResult = await activeProber(pr);
+          probeCache.set(pr.canonicalKey, probeResult);
+          if (probeResult.state === "unknown") {
+            console.warn(
+              `[TeamCollab] Waiting PR probe returned unknown (${pr.canonicalKey}): ${probeResult.error ?? "unknown"}`,
+            );
+          }
+        }
+        if (probeResult.state !== "merged") {
+          allMerged = false;
+          break;
+        }
+      }
+      if (!allMerged) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+
+      // TOCTOU re-verification before converging waiting task to done.
+      const latest = this.memoryStore.getTask(task.taskId);
+      if (!latest || latest.status !== "waiting") {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      const latestClassified = classifyPrDeliverablesForReconcile(
+        this.memoryStore.listTaskDeliverables(task.taskId),
+      );
+      if (latestClassified.hasUnverifiable || latestClassified.canonicalPrs.length === 0) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      const allLatestMerged = latestClassified.canonicalPrs.every((pr) => {
+        const cached = probeCache.get(pr.canonicalKey);
+        return cached?.state === "merged";
+      });
+      if (!allLatestMerged || this.hasActiveDescendantForPrReconcile(task.taskId)) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+
+      const mergedPrDetails: Array<{
+        canonicalKey: string;
+        canonicalWebUrl: string;
+        mergedAt: string | null;
+      }> = [];
+      for (const pr of latestClassified.canonicalPrs) {
+        const cached = probeCache.get(pr.canonicalKey);
+        mergedPrDetails.push({
+          canonicalKey: pr.canonicalKey,
+          canonicalWebUrl: pr.canonicalWebUrl,
+          mergedAt: cached?.state === "merged" ? cached.mergedAt : null,
+        });
+      }
+      const summaryItems: string[] = [];
+      for (const item of mergedPrDetails) {
+        summaryItems.push(
+          item.mergedAt
+            ? `${item.canonicalWebUrl} (mergedAt=${item.mergedAt})`
+            : item.canonicalWebUrl,
+        );
+      }
+      const eventSummary = `Auto-completed after PR merge: ${summaryItems.join(", ")}`.slice(
+        0,
+        500,
+      );
+
+      const updateRes = this.memoryStore.updateTask(task.taskId, {
+        status: "done",
+        blockedReason: null,
+        eventKind: "status_changed",
+        eventActorKind: "system",
+        eventActorId: "pr-reconciler",
+        eventSummary,
+        eventDetailJson: JSON.stringify({
+          kind: "pr_merged_auto_done",
+          prs: mergedPrDetails,
+        }),
+        nowIso,
+      });
+      const updated = updateRes.task;
+      completedTaskIds.push(updated.taskId);
+
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "workspace_lifecycle",
+          action: "bot.task.pr_merged_auto_done",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId: "pr-reconciler",
+          targetOwnerId: `bot:${updated.ownerBotId}`,
+          summary: eventSummary,
+          detail: JSON.stringify({
+            taskId: updated.taskId,
+            ownerBotId: updated.ownerBotId,
+            prs: mergedPrDetails,
+          }),
+          timestamp: nowIso,
+          referenceNowMs: nowMs,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+
+      this.emitTaskChange({
+        botIds: [updated.ownerBotId],
+        taskId: updated.taskId,
+        eventKind: "status_changed",
+        updatedAt: updated.updatedAt,
+      });
+
+      if (updated.sourceThreadId) {
+        const srcThread = this.memoryStore.getThread(updated.sourceThreadId);
+        if (srcThread && !srcThread.archivedAt) {
+          const [hydratedUpdated] = this.hydrateTaskRecords({
+            rows: [updated],
+            liveMap,
+            nowMs,
+          });
+          if (hydratedUpdated) {
+            await this.appendTimelineCardSafe({
+              threadId: updated.sourceThreadId,
+              task: hydratedUpdated,
+              action: "status_changed",
+              previousStatus: "waiting",
+              summaryOverride: eventSummary,
+              paseo: params.paseo,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      scannedTaskCount: waitingRows.length,
+      probedPrCount,
+      completedTaskIds,
+      skippedTaskIds,
+    };
   }
 }

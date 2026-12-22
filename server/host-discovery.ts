@@ -649,35 +649,71 @@ export function readHostGtLoginsFromFiles(
   return allLogins;
 }
 
-function resolveHostRealGtBinary(
-  explicitRealGtBin?: string,
-  excludeDataDir?: string,
+export function resolveHostRealCliBinary(
+  binaryName: "gh" | "gt",
+  options?: {
+    explicitBin?: string;
+    excludeDataDir?: string;
+    pathEnv?: string;
+  },
 ): string | null {
-  if (explicitRealGtBin) {
-    return explicitRealGtBin;
+  if (binaryName !== "gh" && binaryName !== "gt") {
+    return null;
   }
-  const shimsRoot = excludeDataDir ? safeRealpath(path.join(excludeDataDir, "shims")) : null;
-  const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  if (options?.explicitBin?.trim()) {
+    return options.explicitBin.trim();
+  }
+  const shimsRoot = options?.excludeDataDir
+    ? safeRealpath(path.join(options.excludeDataDir, "shims"))
+    : null;
+  const isInsideShims = (candidatePath: string): boolean => {
+    if (
+      shimsRoot &&
+      (candidatePath === shimsRoot || candidatePath.startsWith(shimsRoot + path.sep))
+    ) {
+      return true;
+    }
+    const normalized = candidatePath.replaceAll("\\", "/");
+    return (
+      normalized.includes("/plugin-data/team-collab/shims/") ||
+      normalized.endsWith("/plugin-data/team-collab/shims")
+    );
+  };
+  const pathEntries = (options?.pathEnv ?? process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter(Boolean);
   const fallbackCandidates = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
   for (const dir of [...pathEntries, ...fallbackCandidates]) {
     const resolvedDir = safeRealpath(dir);
-    if (shimsRoot && (resolvedDir === shimsRoot || resolvedDir.startsWith(shimsRoot + path.sep))) {
+    if (isInsideShims(resolvedDir)) {
       continue;
     }
-    if (resolvedDir.includes(`${path.sep}plugin-data${path.sep}team-collab${path.sep}shims`)) {
-      continue;
-    }
-    const binPath = path.join(dir, "gt");
+    const binPath = path.join(dir, binaryName);
     try {
       fs.accessSync(binPath, fs.constants.X_OK);
-      if (fs.statSync(binPath).isFile()) {
-        return binPath;
+      if (!fs.statSync(binPath).isFile()) {
+        continue;
       }
+      const realBin = safeRealpath(binPath);
+      if (isInsideShims(realBin)) {
+        continue;
+      }
+      return binPath;
     } catch {
       // Continue scanning PATH
     }
   }
   return null;
+}
+
+function resolveHostRealGtBinary(
+  explicitRealGtBin?: string,
+  excludeDataDir?: string,
+): string | null {
+  return resolveHostRealCliBinary("gt", {
+    explicitBin: explicitRealGtBin,
+    excludeDataDir,
+  });
 }
 
 export async function resolveGtKeyringTokenAsync(params: {

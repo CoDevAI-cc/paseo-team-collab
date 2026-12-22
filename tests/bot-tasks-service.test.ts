@@ -1391,7 +1391,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     // Finished only 5s ago (< 15s idle grace) -> should be "settling", not prematurely "needs_review"
     expect(hydratedFallback.driftState).toBe("settling");
 
-    // MEDIUM #11: handleNativeCreateAgentAfter degrades smoothly without parentTaskId when parent depth === MAX
+    // MEDIUM #11: active deepTask is reused without creating a new task; terminal deepTask at MAX depth degrades parentTaskId to null
     let deepTask = memoryStore.createTask({
       title: "Depth 1 root",
       status: "in_progress",
@@ -1415,6 +1415,22 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       targetId: "ag_at_max_depth",
       relation: "executes",
     });
+    const reusedActive = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_child_reuse_active",
+      title: "Reuse active max depth child",
+      parentAgentId: "ag_at_max_depth",
+      background: true,
+    });
+    expect(reusedActive).toEqual({
+      captured: true,
+      taskId: deepTask.taskId,
+      autoCreated: false,
+    });
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_child_reuse_active")).toContain(
+      deepTask.taskId,
+    );
+
+    memoryStore.updateTask(deepTask.taskId, { status: "done" });
     const degradedCapture = await taskService.handleNativeCreateAgentAfter({
       id: "ag_child_beyond_max",
       title: "Beyond depth child",
@@ -1422,6 +1438,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       background: true,
     });
     expect(degradedCapture.captured).toBe(true);
+    expect(degradedCapture.autoCreated).toBe(true);
+    expect(degradedCapture.taskId).not.toBe(deepTask.taskId);
     expect(memoryStore.getTask(degradedCapture.taskId!)?.parentTaskId).toBeNull();
 
     // LOW #15: >200 in_progress tasks paginate cleanly when computing drift counts and onlyDriftAlert
@@ -6722,5 +6740,637 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       taskCountBefore,
     );
     expect(warnSpy).toHaveBeenCalled();
+  });
+
+  it("reuses active parent tasks across agent links, dispatches, delegations, derivative review subagents, and parent threads in handleNativeCreateAgentAfter", async () => {
+    const now = "2026-12-20T10:00:00.000Z";
+    const earlier = "2026-12-20T09:00:00.000Z";
+
+    // Priority A1: parent agent link (pending -> in_progress, waiting/blocked stay unchanged)
+    const pendingTask = memoryStore.createTask({
+      title: "Agent link pending",
+      status: "pending",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: pendingTask.taskId,
+      kind: "agent",
+      targetId: "ag_pa_pending",
+      relation: "executes",
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_pending_child",
+        title: "Worker",
+        parentAgentId: "ag_pa_pending",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: pendingTask.taskId, autoCreated: false });
+    expect(memoryStore.getTask(pendingTask.taskId)?.status).toBe("in_progress");
+
+    const waitingTask = memoryStore.createTask({
+      title: "Agent link waiting",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: waitingTask.taskId,
+      kind: "agent",
+      targetId: "ag_pa_waiting",
+      relation: "executes",
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_waiting_child",
+        title: "Worker",
+        parentAgentId: "ag_pa_waiting",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: waitingTask.taskId, autoCreated: false });
+    expect(memoryStore.getTask(waitingTask.taskId)?.status).toBe("waiting");
+
+    // Priority A2: parent dispatch target_agent_id (without agent task link)
+    const dispatchTask = memoryStore.createTask({
+      title: "Dispatch parent task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_parent_bind_1",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch",
+      workspaceId: "ws-pa-dsp",
+      action: "create",
+      taskId: dispatchTask.taskId,
+      createdAt: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_dispatch_child",
+        title: "Sub-worker",
+        parentAgentId: "ag_pa_dispatch",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: dispatchTask.taskId, autoCreated: false });
+
+    // Priority A3: active delegation bot_agent_id (without agent task link)
+    const delTask = memoryStore.createTask({
+      title: "Delegation parent task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_del_pa_1",
+      botId: teamBot.id,
+      agentId: "ag_pa_delegated",
+      title: "Delegate · Task",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_parent_bind_1",
+      callerAgentId: "ag_caller_ext",
+      callerWorkspaceId: "ws-caller",
+      callerTitle: "Caller",
+      botId: teamBot.id,
+      botName: teamBot.name,
+      botThreadId: "thr_del_pa_1",
+      botAgentId: "ag_pa_delegated",
+      actorMemberId: "alice",
+      taskSummary: "Handle PR",
+      mode: "async",
+      taskId: delTask.taskId,
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      completedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_delegated_child",
+        title: "Helper",
+        parentAgentId: "ag_pa_delegated",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: delTask.taskId, autoCreated: false });
+
+    // Priority A4: multi-active grandchild prefers in_progress non-hook over waiting / native hook
+    const grandHook = memoryStore.createTask({
+      title: "Hook task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const grandWaiting = memoryStore.createTask({
+      title: "Waiting non-hook",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: now,
+    });
+    const grandPreferred = memoryStore.createTask({
+      title: "In-progress dispatch",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: earlier,
+    });
+    for (const t of [grandHook, grandWaiting, grandPreferred]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "agent",
+        targetId: "ag_pa_multi",
+        relation: "executes",
+      });
+    }
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_multi_grandchild",
+        title: "Grandchild",
+        parentAgentId: "ag_pa_multi",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: grandPreferred.taskId, autoCreated: false });
+
+    // Priority B: multi-active workspace binds read-only/review derivative by title or labels/metadata
+    memoryStore.upsertThread({
+      threadId: "thr_b2_human",
+      botId: teamBot.id,
+      agentId: "ag_b2_human",
+      title: "Topic",
+      kind: "human",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    const wsHook = memoryStore.createTask({
+      title: "WS hook auto",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const wsManualOlder = memoryStore.createTask({
+      title: "WS manual older",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+      nowIso: earlier,
+    });
+    const wsManualNewer = memoryStore.createTask({
+      title: "WS manual newer",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+      nowIso: now,
+    });
+    for (const t of [wsHook, wsManualOlder, wsManualNewer]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "workspace",
+        targetId: "ws-b2-multi",
+        relation: "observes",
+      });
+    }
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_en",
+        title: "Code Reviewer",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_zh",
+        title: "独立复审",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_label",
+        title: "Check diff",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        labels: { "paseo.role": "readonly" },
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_meta",
+        title: "Check diff 2",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        metadata: { readOnly: true },
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+
+    // Priority C: parent human topic thread & delegation thread (no workspace links)
+    const topicTask = memoryStore.createTask({
+      title: "Topic sole task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_b2_human",
+      nowIso: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_topic_child",
+        title: "Implementation worker",
+        workspaceId: "ws-no-link",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: topicTask.taskId, autoCreated: false });
+
+    memoryStore.upsertThread({
+      threadId: "thr_del_multi_c",
+      botId: teamBot.id,
+      agentId: "ag_del_multi_c",
+      title: "Delegate · Multi",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    const delC1 = memoryStore.createTask({
+      title: "Del C1 hook",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_del_multi_c",
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const delC2 = memoryStore.createTask({
+      title: "Del C2 manual",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_del_multi_c",
+      autoCreated: false,
+      nowIso: earlier,
+    });
+    expect(delC1.taskId).not.toBe(delC2.taskId);
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_del_c_child",
+        title: "Worker in del thread",
+        workspaceId: "ws-del-c",
+        parentAgentId: "ag_del_multi_c",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: delC2.taskId, autoCreated: false });
+
+    // Priority D: terminal parent task still falls back to auto-create
+    const doneParent = memoryStore.createTask({
+      title: "Terminal parent",
+      status: "done",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: doneParent.taskId,
+      kind: "agent",
+      targetId: "ag_pa_terminal",
+      relation: "executes",
+    });
+    const fallbackRes = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_pa_terminal_child",
+      title: "New child after done",
+      parentAgentId: "ag_pa_terminal",
+      background: true,
+    });
+    expect(fallbackRes.captured).toBe(true);
+    expect(fallbackRes.autoCreated).toBe(true);
+    expect(fallbackRes.taskId).not.toBe(doneParent.taskId);
+  });
+
+  it("reconciles waiting PR deliverable tasks fail-closed with TOCTOU guards, dedup, budget cap, and zero LLM wakeups", async () => {
+    const nowMs = Date.parse("2026-12-21T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const ledgerDir = path.join(tmpDir, "pr-rec-audit");
+    fs.mkdirSync(ledgerDir, { recursive: true });
+    const ledger = new UsageLedger({ dataDir: ledgerDir });
+    try {
+      const auditEvents: Array<{ action: string; summary: string }> = [];
+      const origRecordAudit = ledger.recordAuditEvent.bind(ledger);
+      vi.spyOn(ledger, "recordAuditEvent").mockImplementation((input) => {
+        auditEvents.push({ action: input.action, summary: input.summary });
+        return origRecordAudit(input);
+      });
+      taskService.setUsageLedger(ledger);
+
+      const delegationHookSpy = vi.fn();
+      taskService.setDelegationTaskTransitionHook(delegationHookSpy);
+      const sendSpy = vi.fn();
+      const appendedCards: unknown[] = [];
+      const liveEntries: Array<Record<string, unknown>> = [];
+
+      memoryStore.upsertThread({
+        threadId: "thr_pr_rec_1",
+        botId: teamBot.id,
+        agentId: "ag_pr_rec_thread",
+        title: "PR review thread",
+        kind: "human",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+
+      const mockPaseo = {
+        agents: {
+          list: async () => ({ entries: liveEntries }),
+          ref: (agentId: string) => ({
+            current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+            send: sendSpy,
+            timeline: {
+              append: async (item: unknown) => {
+                appendedCards.push(item);
+              },
+            },
+          }),
+        },
+      };
+
+      const addPr = (taskId: string, ref: string, createdBy = "bot:test") => {
+        memoryStore.addTaskDeliverable(
+          taskId,
+          { kind: "pr", label: "PR", ref, createdBy },
+          { actorKind: "system", actorId: createdBy, nowIso },
+        );
+      };
+
+      // 1. Single merged PR -> auto done, clears blockedReason, records event + audit + timeline card, zero LLM wakeup
+      const tSingleMerged = memoryStore.createTask({
+        title: "Single PR merged",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        sourceThreadId: "thr_pr_rec_1",
+        blockedReason: "Waiting for PR merge",
+        nowIso: "2026-12-20T01:00:00.000Z",
+      });
+      addPr(tSingleMerged.taskId, "https://github.com/acme/web/pull/101");
+
+      // 2. Multi PR: 1 merged + 1 open -> stays waiting
+      const tPartial = memoryStore.createTask({
+        title: "Multi PR partial",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:01:00.000Z",
+      });
+      addPr(tPartial.taskId, "https://github.com/acme/web/pull/101"); // shared key for dedup check!
+      addPr(tPartial.taskId, "https://github.com/acme/web/pull/102");
+
+      // 3. Multi PR: all merged -> auto done with both URLs
+      const tMultiMerged = memoryStore.createTask({
+        title: "Multi PR all merged",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:02:00.000Z",
+      });
+      addPr(tMultiMerged.taskId, "https://github.com/acme/web/pull/103");
+      addPr(tMultiMerged.taskId, "https://gitea.corp.io/team/api/pulls/204");
+
+      // 4. Dirty hook: placeholder URL + real merged PR -> ignores placeholder & converges
+      const tDirtyHook = memoryStore.createTask({
+        title: "Dirty hook URL ignored",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:03:00.000Z",
+      });
+      addPr(tDirtyHook.taskId, "https://git.acme.example/acme/checkout/pull/901", "hook:ag_1");
+      addPr(tDirtyHook.taskId, "https://github.com/acme/web/pull/104");
+
+      // 5. Non-hook invalid / GitLab URL -> fail-closed
+      const tGitlab = memoryStore.createTask({
+        title: "GitLab fail-closed",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:04:00.000Z",
+      });
+      addPr(tGitlab.taskId, "https://gitlab.com/org/proj/-/merge_requests/5");
+      const tInvalidNonHook = memoryStore.createTask({
+        title: "Invalid non-hook fail-closed",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:05:00.000Z",
+      });
+      addPr(
+        tInvalidNonHook.taskId,
+        "https://git.acme.example/acme/checkout/pull/902",
+        "member:alice",
+      );
+
+      // 6. Closed (unmerged) PR & unknown probe -> stay waiting
+      const tClosed = memoryStore.createTask({
+        title: "Closed unmerged",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:06:00.000Z",
+      });
+      addPr(tClosed.taskId, "https://github.com/acme/web/pull/105");
+      const tUnknown = memoryStore.createTask({
+        title: "Unknown probe",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:07:00.000Z",
+      });
+      addPr(tUnknown.taskId, "https://github.com/acme/web/pull/106");
+
+      // 7. Active child task -> stays waiting
+      const tActiveChild = memoryStore.createTask({
+        title: "Has active child",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:08:00.000Z",
+      });
+      addPr(tActiveChild.taskId, "https://github.com/acme/web/pull/107");
+      memoryStore.createTask({
+        title: "Still running child",
+        status: "in_progress",
+        ownerBotId: teamBot.id,
+        parentTaskId: tActiveChild.taskId,
+        nowIso,
+      });
+
+      // 8. Active execution link -> stays waiting
+      const tActiveExec = memoryStore.createTask({
+        title: "Has running exec",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:09:00.000Z",
+      });
+      addPr(tActiveExec.taskId, "https://github.com/acme/web/pull/108");
+      memoryStore.addTaskLink({
+        taskId: tActiveExec.taskId,
+        kind: "agent",
+        targetId: "ag_pr_exec_running",
+        relation: "executes",
+      });
+      liveEntries.push({ id: "ag_pr_exec_running", status: "running" });
+
+      // 9. TOCTOU: task moved to in_progress mid-probe -> skipped
+      const tToctouStatus = memoryStore.createTask({
+        title: "TOCTOU status flip",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:10:00.000Z",
+      });
+      addPr(tToctouStatus.taskId, "https://github.com/acme/web/pull/109");
+
+      // 10. TOCTOU: new unverified PR added mid-probe -> skipped
+      const tToctouNewPr = memoryStore.createTask({
+        title: "TOCTOU new PR",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T01:11:00.000Z",
+      });
+      addPr(tToctouNewPr.taskId, "https://github.com/acme/web/pull/110");
+
+      const probedCounts = new Map<string, number>();
+      const prober = async (pr: {
+        canonicalKey: string;
+        canonicalWebUrl: string;
+        number: number;
+      }) => {
+        probedCounts.set(pr.canonicalKey, (probedCounts.get(pr.canonicalKey) ?? 0) + 1);
+        if (pr.number === 109) {
+          memoryStore.updateTask(tToctouStatus.taskId, { status: "in_progress" });
+        }
+        if (pr.number === 110) {
+          addPr(tToctouNewPr.taskId, "https://github.com/acme/web/pull/111");
+        }
+        if (pr.number === 102) {
+          return { state: "open" as const, canonicalWebUrl: pr.canonicalWebUrl };
+        }
+        if (pr.number === 105) {
+          return { state: "closed" as const, canonicalWebUrl: pr.canonicalWebUrl };
+        }
+        if (pr.number === 106) {
+          return {
+            state: "unknown" as const,
+            canonicalWebUrl: pr.canonicalWebUrl,
+            error: "network timeout",
+          };
+        }
+        return {
+          state: "merged" as const,
+          mergedAt: "2026-12-21T10:00:00Z",
+          canonicalWebUrl: pr.canonicalWebUrl,
+        };
+      };
+
+      // Fail-closed when liveMap unavailable (paseo null)
+      const noPaseoRes = await taskService.reconcileWaitingPrTasks({
+        paseo: null,
+        nowMs,
+        prStateProber: prober,
+      });
+      expect(noPaseoRes.completedTaskIds).toEqual([]);
+      expect(probedCounts.size).toBe(0);
+
+      const res = await taskService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: prober,
+      });
+
+      expect(new Set(res.completedTaskIds)).toEqual(
+        new Set([tSingleMerged.taskId, tMultiMerged.taskId, tDirtyHook.taskId]),
+      );
+      // Dedup: PR 101 shared by tSingleMerged & tPartial was probed exactly once
+      expect(probedCounts.get("github.com:acme/web#101")).toBe(1);
+      // Active child / running exec tasks were not probed
+      expect(probedCounts.has("github.com:acme/web#107")).toBe(false);
+      expect(probedCounts.has("github.com:acme/web#108")).toBe(false);
+
+      // Completed task assertions
+      const singleAfter = memoryStore.getTask(tSingleMerged.taskId)!;
+      expect(singleAfter.status).toBe("done");
+      expect(singleAfter.blockedReason).toBeNull();
+      const singleEvents = memoryStore.listTaskEvents(tSingleMerged.taskId);
+      const autoDoneEvent = singleEvents.find(
+        (e) => e.actorKind === "system" && e.actorId === "pr-reconciler",
+      );
+      expect(autoDoneEvent?.summary).toContain("https://github.com/acme/web/pull/101");
+      expect(autoDoneEvent?.summary).toContain("2026-12-21T10:00:00Z");
+
+      const multiEvents = memoryStore.listTaskEvents(tMultiMerged.taskId);
+      const multiAutoDone = multiEvents.find((e) => e.actorId === "pr-reconciler");
+      expect(multiAutoDone?.summary).toContain("https://github.com/acme/web/pull/103");
+      expect(multiAutoDone?.summary).toContain("https://gitea.corp.io/team/api/pulls/204");
+
+      // Skipped tasks unchanged
+      for (const stillWaiting of [
+        tPartial,
+        tGitlab,
+        tInvalidNonHook,
+        tClosed,
+        tUnknown,
+        tActiveChild,
+        tActiveExec,
+        tToctouNewPr,
+      ]) {
+        expect(memoryStore.getTask(stillWaiting.taskId)?.status).toBe("waiting");
+      }
+      expect(memoryStore.getTask(tToctouStatus.taskId)?.status).toBe("in_progress");
+
+      // Zero LLM wakeup, audit recorded, timeline card appended for unarchived sourceThreadId
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(delegationHookSpy).not.toHaveBeenCalled();
+      expect(auditEvents.filter((e) => e.action === "bot.task.pr_merged_auto_done")).toHaveLength(
+        3,
+      );
+      expect(appendedCards).toHaveLength(1);
+
+      // Budget cap: >20 unique PRs stops at MAX_UNIQUE_PRS_PER_TICK = 20
+      for (let i = 0; i < 25; i += 1) {
+        const bulkTask = memoryStore.createTask({
+          title: `Budget PR ${i}`,
+          status: "waiting",
+          ownerBotId: teamBot.id,
+          nowIso: `2026-12-21T0${Math.floor(i / 10)}:${String(i % 60).padStart(2, "0")}:00.000Z`,
+        });
+        addPr(bulkTask.taskId, `https://github.com/acme/budget/pull/${i + 1}`);
+      }
+      let budgetProbes = 0;
+      const budgetRes = await taskService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: async (pr) => {
+          budgetProbes += 1;
+          return { state: "open" as const, canonicalWebUrl: pr.canonicalWebUrl };
+        },
+      });
+      expect(budgetProbes).toBe(20);
+      expect(budgetRes.probedPrCount).toBe(20);
+      expect(budgetRes.completedTaskIds).toEqual([]);
+    } finally {
+      taskService.setUsageLedger(null);
+      ledger.close();
+    }
   });
 });
