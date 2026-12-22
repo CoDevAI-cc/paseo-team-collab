@@ -168,7 +168,11 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
-import { AuditView } from "../client/audit-view.js";
+import {
+  AuditView,
+  countActiveAuditFilters,
+  formatTruncatedDeviceId,
+} from "../client/audit-view.js";
 import {
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
@@ -534,5 +538,131 @@ describe("Batch 2B Step 1: TeamUsageScreen shared header & degraded host aggrega
     ]);
     await act(async () => auditTree.unmount());
     expect(onDegradedChange).toHaveBeenLastCalledWith([]);
+  });
+});
+
+describe("Batch 2B Step 2: Audit Log mobile filter modal, desktop dropdowns, and device ID ellipsis", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activeLocaleBox.current = "en";
+    hostsMockBox.hosts = SHOWCASE_HOSTS.map((h) => ({ ...h }));
+  });
+
+  it("truncates device IDs over 12 chars with ellipsis and counts active filters", () => {
+    expect(formatTruncatedDeviceId("device-mac-01")).toBe("device-mac-0…");
+    expect(formatTruncatedDeviceId("short-id")).toBe("short-id");
+    expect(formatTruncatedDeviceId("123456789012")).toBe("123456789012");
+    expect(
+      countActiveAuditFilters({
+        rangePreset: "7d",
+        riskFilter: "__all__",
+        categoryFilter: "__all__",
+        memberFilter: "__all__",
+      }),
+    ).toBe(0);
+    expect(
+      countActiveAuditFilters({
+        rangePreset: "30d",
+        riskFilter: "high",
+        categoryFilter: "handoff",
+        memberFilter: "alice",
+      }),
+    ).toBe(4);
+  });
+
+  it("renders compact mobile 1-row toolbar with filter modal, reset button, and truncated device IDs", async () => {
+    const hostLabels = new Map(SHOWCASE_HOSTS.map((h) => [h.serverId, h.label]));
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(AuditView, {
+          teamHosts: [makeHostEntry("mac-studio-01")],
+          hostLabels,
+          selectedHostId: null,
+          currentHostId: "mac-studio-01",
+          showHostBadge: false,
+          memberOptions: [
+            { value: "__all__", label: "All members" },
+            { value: "alice", label: "@alice" },
+          ],
+          refreshTick: 0,
+          theme: MOCK_THEME,
+          layout: MOBILE_LAYOUT,
+        }),
+      );
+      await flush();
+    });
+
+    expect(findByTestId(tree.root, "audit-compact-toolbar")).toBeDefined();
+    expect(findByTestId(tree.root, "audit-mobile-filter-trigger")).toBeDefined();
+    expect(findByTestId(tree.root, "audit-export-trigger")).toBeDefined();
+    // Desktop category/member triggers are absent in compact mode
+    expect(tree.root.findAll((n) => n.props?.testID === "audit-category-trigger")).toHaveLength(0);
+
+    // Device ID is truncated with ellipsis and keeps full accessibilityLabel
+    const deviceNode = findByTestId(tree.root, "audit-device-id-aud-102");
+    expect(collectText(deviceNode)).toContain("device-mac-0…");
+    expect(deviceNode.props.accessibilityLabel).toContain("device-mac-01");
+
+    // Open mobile Filter modal -> pick High risk -> badge updates to Filter (1) -> Reset clears back to 0
+    await act(async () => {
+      findByTestId(tree.root, "audit-mobile-filter-trigger").props.onPress();
+      await flush();
+    });
+    const modal = findByTestId(tree.root, "mock-modal");
+    const highChip = modal.findAll(
+      (n) =>
+        typeof n.props?.onPress === "function" &&
+        String(n.props?.accessibilityLabel ?? "").startsWith("High risk"),
+    )[0]!;
+    await act(async () => {
+      highChip.props.onPress();
+      await flush();
+    });
+    expect(collectText(findByTestId(tree.root, "audit-mobile-filter-trigger"))).toContain(
+      "Filter (1)",
+    );
+    const resetBtn = findByTestId(tree.root, "mock-modal").findAll(
+      (n) => typeof n.props?.onPress === "function" && collectText(n).includes("Reset filters"),
+    )[0]!;
+    await act(async () => {
+      resetBtn.props.onPress();
+      await flush();
+    });
+    expect(collectText(findByTestId(tree.root, "audit-mobile-filter-trigger"))).toBe("Filter");
+    await act(async () => tree.unmount());
+  });
+
+  it("renders desktop category/member/export dropdowns instead of pill walls", async () => {
+    const hostLabels = new Map(SHOWCASE_HOSTS.map((h) => [h.serverId, h.label]));
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        React.createElement(AuditView, {
+          teamHosts: [makeHostEntry("mac-studio-01")],
+          hostLabels,
+          selectedHostId: null,
+          currentHostId: "mac-studio-01",
+          showHostBadge: false,
+          memberOptions: [
+            { value: "__all__", label: "All members" },
+            { value: "alice", label: "@alice" },
+          ],
+          refreshTick: 0,
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+        }),
+      );
+      await flush();
+    });
+
+    expect(collectText(findByTestId(tree.root, "audit-category-trigger"))).toContain(
+      "Category: All categories",
+    );
+    expect(collectText(findByTestId(tree.root, "audit-member-trigger"))).toContain(
+      "Member: All members",
+    );
+    expect(collectText(findByTestId(tree.root, "audit-export-trigger"))).toContain("Export");
+    await act(async () => tree.unmount());
   });
 });
