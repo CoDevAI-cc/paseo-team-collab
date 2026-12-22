@@ -120,6 +120,10 @@ export interface TriageViewProps {
   actingMemberId: string | null;
   actingMemberTeams?: readonly string[];
   showHostBadge: boolean;
+  hideDegradedBanner?: boolean;
+  error?: string | null;
+  refreshing?: boolean;
+  onRetry?: () => void;
   navigation?: PluginHostNavigationActions;
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
@@ -133,6 +137,10 @@ export const TriageView = memo(function TriageView({
   actingMemberId,
   actingMemberTeams,
   showHostBadge,
+  hideDegradedBanner = false,
+  error = null,
+  refreshing = false,
+  onRetry,
   navigation,
   theme,
   layout,
@@ -540,7 +548,7 @@ export const TriageView = memo(function TriageView({
   return (
     <View style={styles.root}>
       {/* Degraded / Legacy Host Notice */}
-      {degradedHosts.length > 0 ? (
+      {!hideDegradedBanner && degradedHosts.length > 0 ? (
         <View
           style={[
             styles.noticeBanner,

@@ -27,6 +27,7 @@ import {
   fetchFederatedAuditEvents,
   type FederatedAuditEvent,
   type FederatedAuditResult,
+  type FederatedHostStatus,
 } from "./federated-observability.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
@@ -57,6 +58,8 @@ export interface AuditViewProps {
   selectedHostId: string | null;
   currentHostId: string | null;
   showHostBadge: boolean;
+  hideDegradedBanner?: boolean;
+  onDegradedHostsChange?: (hosts: readonly FederatedHostStatus[]) => void;
   memberOptions: readonly { value: string; label: string; isBot?: boolean }[];
   refreshTick: number;
   navigation?: PluginHostNavigationActions;
@@ -154,6 +157,8 @@ export const AuditView = memo(function AuditView({
   selectedHostId,
   currentHostId,
   showHostBadge,
+  hideDegradedBanner = false,
+  onDegradedHostsChange,
   memberOptions,
   refreshTick,
   navigation,
@@ -388,9 +393,19 @@ export const AuditView = memo(function AuditView({
   const unsupportedHosts = degradedList.filter((h) => h.mode === "basic");
   const listSep = t("usage.listSeparator");
 
+  useEffect(() => {
+    onDegradedHostsChange?.(auditData?.degradedHosts ?? []);
+  }, [auditData?.degradedHosts, onDegradedHostsChange]);
+
+  useEffect(() => {
+    return () => {
+      onDegradedHostsChange?.([]);
+    };
+  }, [onDegradedHostsChange]);
+
   return (
     <View style={styles.rootStack}>
-      {offlineHosts.length > 0 ? (
+      {!hideDegradedBanner && offlineHosts.length > 0 ? (
         <View
           style={[
             styles.noticeCard,
@@ -405,7 +420,7 @@ export const AuditView = memo(function AuditView({
         </View>
       ) : null}
 
-      {unsupportedHosts.length > 0 ? (
+      {!hideDegradedBanner && unsupportedHosts.length > 0 ? (
         <View
           style={[
             styles.noticeCard,

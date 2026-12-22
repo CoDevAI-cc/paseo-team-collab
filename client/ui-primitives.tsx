@@ -396,6 +396,18 @@ export interface SegmentedOption<Value extends string> {
   readonly label: string;
 }
 
+export interface SegmentedTabsProps<Value extends string> {
+  options: readonly SegmentedOption<Value>[];
+  value: Value;
+  onChange(next: Value): void;
+  theme: PluginTheme;
+  compactLayout: boolean;
+  disabled?: boolean;
+  stretch?: boolean;
+  testID?: string;
+  itemTestIdPrefix?: string;
+}
+
 export function SegmentedTabs<Value extends string>({
   options,
   value,
@@ -403,19 +415,17 @@ export function SegmentedTabs<Value extends string>({
   theme,
   compactLayout,
   disabled = false,
-}: {
-  options: readonly SegmentedOption<Value>[];
-  value: Value;
-  onChange(next: Value): void;
-  theme: PluginTheme;
-  compactLayout: boolean;
-  disabled?: boolean;
-}) {
-  const minHeight = compactLayout ? 36 : 28;
+  stretch = false,
+  testID,
+  itemTestIdPrefix,
+}: SegmentedTabsProps<Value>) {
+  const minHeight = compactLayout ? 34 : 28;
   return (
     <View
+      testID={testID}
       style={[
         uiStyles.segmentTrack,
+        stretch && uiStyles.segmentTrackStretch,
         {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
@@ -428,6 +438,7 @@ export function SegmentedTabs<Value extends string>({
         return (
           <Pressable
             key={opt.value}
+            testID={itemTestIdPrefix ? `${itemTestIdPrefix}-${opt.value}` : undefined}
             accessibilityRole="button"
             accessibilityLabel={opt.label}
             accessibilityState={{ selected: active, disabled }}
@@ -439,6 +450,7 @@ export function SegmentedTabs<Value extends string>({
             }}
             style={({ pressed }) => [
               uiStyles.segmentItem,
+              stretch && uiStyles.segmentItemStretch,
               {
                 minHeight,
                 backgroundColor: active ? theme.colors.surface2 : "transparent",
@@ -465,6 +477,110 @@ export function SegmentedTabs<Value extends string>({
     </View>
   );
 }
+
+export type DropdownTriggerTone = "default" | "accent" | "warning" | "danger";
+
+export interface CompactDropdownTriggerProps {
+  label: string;
+  accessibilityLabel?: string;
+  icon?: string;
+  tone?: DropdownTriggerTone;
+  compactLayout: boolean;
+  disabled?: boolean;
+  testID?: string;
+  theme: PluginTheme;
+  onPress(): void;
+  style?: StyleProp<ViewStyle>;
+}
+
+function resolveDropdownToneColors(
+  tone: DropdownTriggerTone,
+  colors: PluginTheme["colors"],
+): { bg: string; border: string; fg: string; iconColor: string } {
+  switch (tone) {
+    case "accent":
+      return {
+        bg: colors.surface2,
+        border: colors.accent,
+        fg: colors.foreground,
+        iconColor: colors.accent,
+      };
+    case "warning":
+      return {
+        bg: colors.surface2,
+        border: colors.statusWarning,
+        fg: colors.statusWarning,
+        iconColor: colors.statusWarning,
+      };
+    case "danger":
+      return {
+        bg: colors.surface2,
+        border: colors.statusDanger,
+        fg: colors.statusDanger,
+        iconColor: colors.statusDanger,
+      };
+    case "default":
+    default:
+      return {
+        bg: colors.surface2,
+        border: colors.border,
+        fg: colors.foreground,
+        iconColor: colors.foregroundMuted,
+      };
+  }
+}
+
+export const CompactDropdownTrigger = memo(function CompactDropdownTrigger({
+  label,
+  accessibilityLabel,
+  icon,
+  tone = "default",
+  compactLayout,
+  disabled = false,
+  testID,
+  theme,
+  onPress,
+  style,
+}: CompactDropdownTriggerProps) {
+  const [hovered, setHovered] = useState(false);
+  const palette = useMemo(
+    () => resolveDropdownToneColors(tone, theme.colors),
+    [theme.colors, tone],
+  );
+  const minHeight = compactLayout ? 34 : 28;
+
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        uiStyles.dropdownTrigger,
+        {
+          minHeight,
+          backgroundColor: hovered && !disabled ? theme.colors.surface1 : palette.bg,
+          borderColor: palette.border,
+        },
+        disabled && uiStyles.disabled,
+        pressed && !disabled && uiStyles.pressed,
+        style,
+      ]}
+    >
+      <View style={uiStyles.dropdownLeft}>
+        {icon ? <Icon name={icon} size={13} color={palette.iconColor} /> : null}
+        <Text numberOfLines={1} style={[uiStyles.dropdownLabel, { color: palette.fg }]}>
+          {label}
+        </Text>
+      </View>
+      <Icon name="ChevronDown" size={12} color={palette.iconColor} />
+    </Pressable>
+  );
+});
 
 export type RunElapsedParts =
   | { readonly kind: "under_minute" }
@@ -748,15 +864,46 @@ const uiStyles = StyleSheet.create({
     borderWidth: 1,
     gap: 2,
   },
+  segmentTrackStretch: {
+    width: "100%",
+  },
   segmentItem: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
   },
+  segmentItemStretch: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 4,
+  },
   segmentLabel: {
     fontSize: 12,
+  },
+  dropdownTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 5,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    minWidth: 0,
+    flexShrink: 1,
+  },
+  dropdownLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+    flexShrink: 1,
+  },
+  dropdownLabel: {
+    fontSize: 12,
+    fontWeight: "500",
+    flexShrink: 1,
   },
   tag: {
     flexDirection: "row",

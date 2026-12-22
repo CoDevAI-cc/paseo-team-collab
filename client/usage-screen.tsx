@@ -19,6 +19,7 @@ import {
 import {
   copyText,
   Icon,
+  Modal,
   ScrollView,
   SidebarRow,
   TextInput,
@@ -54,6 +55,7 @@ import {
   exportFederatedUsageLedger,
   fetchFederatedTriageSnapshot,
   fetchFederatedUsageLedger,
+  type FederatedHostStatus,
   type FederatedRecentTurnRecord,
   type FederatedTriageResult,
   type FederatedUsageResult,
@@ -70,6 +72,7 @@ import { TEAM_USAGE_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { TriageView } from "./triage-view.js";
 import {
   ActionButton,
+  CompactDropdownTrigger,
   formatCompactNumber,
   formatDurationMs,
   formatShortTimestamp,
@@ -176,6 +179,34 @@ function formatUnitRateUsd(rate: number): string {
   return `$${rate.toFixed(2)}`;
 }
 
+export function mergeDegradedHosts(
+  ...lists: ReadonlyArray<readonly FederatedHostStatus[] | undefined>
+): FederatedHostStatus[] {
+  const byHostId = new Map<string, FederatedHostStatus>();
+  lists.forEach((list) => {
+    if (!list) return;
+    list.forEach((entry) => {
+      if (!entry.hostId) return;
+      const existing = byHostId.get(entry.hostId);
+      if (!existing) {
+        byHostId.set(entry.hostId, entry);
+        return;
+      }
+      const nextMode =
+        existing.mode === "offline" || entry.mode === "offline" ? "offline" : entry.mode;
+      const nextError = entry.error?.trim() ? entry.error : existing.error;
+      byHostId.set(entry.hostId, {
+        ...existing,
+        ...entry,
+        hostLabel: existing.hostLabel || entry.hostLabel,
+        mode: nextMode,
+        error: nextError ?? null,
+      });
+    });
+  });
+  return Array.from(byHostId.values());
+}
+
 export type TeamUsageScreenProps = PluginScreenProps & {
   onOpenSettings(): void;
 };
@@ -233,6 +264,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const [pricingError, setPricingError] = useState<string | null>(null);
   const [pricingRefreshing, setPricingRefreshing] = useState(false);
   const [backfillingCost, setBackfillingCost] = useState(false);
+  const [identityModalOpen, setIdentityModalOpen] = useState(false);
+  const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [auditDegradedHosts, setAuditDegradedHosts] = useState<readonly FederatedHostStatus[]>([]);
   const pricingLookupSeqRef = useRef(0);
 
   useEffect(() => {
@@ -362,6 +396,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   // Reset revision cache on manual refresh, host filter change, or member perspective switch
   useEffect(() => {
     triageSnapshotsRef.current = new Map();
+    setAuditDegradedHosts([]);
   }, [defaultMemberId, refreshTick, selectedHostId]);
 
   // Federated Triage polling & refresh
@@ -817,6 +852,88 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     [actionableCount, handoffCount, t],
   );
 
+  const mobileHubTabOptions: readonly SegmentedOption<HubTabId>[] = useMemo(
+    () => [
+      {
+        value: "triage",
+        label:
+          actionableCount > 0
+            ? t("usage.tabTriageShortWithCount", { count: actionableCount })
+            : t("usage.tabTriageShort"),
+      },
+      {
+        value: "board",
+        label:
+          handoffCount > 0
+            ? t("usage.tabBoardShortWithCount", { count: handoffCount })
+            : t("usage.tabBoardShort"),
+      },
+      {
+        value: "ledger",
+        label: t("usage.tabLedgerShort"),
+      },
+      {
+        value: "audit",
+        label: t("usage.tabAuditShort"),
+      },
+    ],
+    [actionableCount, handoffCount, t],
+  );
+
+  const aggregatedDegradedHosts = useMemo(
+    () => mergeDegradedHosts(triageData?.degradedHosts, usage?.degradedHosts, auditDegradedHosts),
+    [auditDegradedHosts, triageData?.degradedHosts, usage?.degradedHosts],
+  );
+
+  const allKnownHosts = useMemo(() => {
+    const byId = new Map<string, { id: string; label: string }>();
+    selectableHosts.forEach((h) => {
+      byId.set(h.id, h);
+    });
+    aggregatedDegradedHosts.forEach((h) => {
+      if (!byId.has(h.hostId)) {
+        byId.set(h.hostId, {
+          id: h.hostId,
+          label: hostLabelMap.get(h.hostId) ?? h.hostLabel,
+        });
+      }
+    });
+    return Array.from(byId.values());
+  }, [aggregatedDegradedHosts, hostLabelMap, selectableHosts]);
+
+  const degradedByHostId = useMemo(() => {
+    const map = new Map<string, FederatedHostStatus>();
+    aggregatedDegradedHosts.forEach((h) => {
+      map.set(h.hostId, h);
+    });
+    return map;
+  }, [aggregatedDegradedHosts]);
+
+  const totalHostsCount = allKnownHosts.length;
+  const degradedCount = aggregatedDegradedHosts.length;
+  const healthyHostsCount = Math.max(0, totalHostsCount - degradedCount);
+
+  let hostTriggerLabel = "";
+  if (selectedHostId === ALL_HOSTS_FILTER) {
+    hostTriggerLabel =
+      degradedCount > 0
+        ? t("usage.hostScopeAllDegraded", { healthy: healthyHostsCount, total: totalHostsCount })
+        : t("usage.hostScopeAllShort", { count: totalHostsCount });
+  } else {
+    const selectedLabel =
+      allKnownHosts.find((h) => h.id === selectedHostId)?.label ?? selectedHostId;
+    hostTriggerLabel = degradedByHostId.has(selectedHostId)
+      ? t("usage.hostScopeSingleDegraded", { label: selectedLabel })
+      : selectedLabel;
+  }
+
+  const hostTriggerIsDegraded =
+    selectedHostId === ALL_HOSTS_FILTER ? degradedCount > 0 : degradedByHostId.has(selectedHostId);
+
+  const identityTriggerLabel = defaultMemberId
+    ? `@${defaultMemberId}`
+    : t("usage.identityUnselected");
+
   const handleExport = useCallback(
     async (scope: UsageExportScope, format: UsageExportFormat) => {
       const opKey = `${scope}:${format}`;
@@ -1233,159 +1350,358 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   return (
     <ScrollView
       style={[styles.scrollRoot, { backgroundColor: theme.colors.surface0 }]}
-      contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 16 : 24 }]}
+      contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 12 : 16 }]}
     >
       <View
         style={[
           styles.pageColumn,
+          layout.compact && styles.pageColumnCompact,
           activeTab === "board" && !layout.compact && styles.pageColumnWide,
         ]}
       >
-        {/* 1. Common Control Bar: Dual-View Switch + Perspective + Host Scope */}
+        {/* 1. Compact Shared Header */}
         <View
+          testID="team-usage-shared-header"
           style={[
-            styles.identityCard,
+            styles.sharedHeaderCard,
             {
               backgroundColor: theme.colors.surface1,
               borderColor: theme.colors.border,
             },
           ]}
         >
-          <View style={styles.identityHeaderRow}>
-            {layout.compact ? (
-              <RNScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.tabScrollContent}
-              >
-                <SegmentedTabs<HubTabId>
-                  options={hubTabOptions}
-                  value={activeTab}
-                  onChange={setActiveTab}
+          {layout.compact ? (
+            <View style={styles.sharedHeaderCompactStack}>
+              <View style={styles.sharedHeaderCompactTopRow}>
+                <CompactDropdownTrigger
+                  testID="team-usage-identity-trigger"
+                  icon={defaultMemberId ? "UserCheck" : "User"}
+                  label={identityTriggerLabel}
+                  tone={defaultMemberId ? "accent" : "default"}
+                  compactLayout
                   theme={theme}
-                  compactLayout={layout.compact}
+                  onPress={() => setIdentityModalOpen(true)}
+                  style={styles.compactIdentityTrigger}
                 />
-              </RNScrollView>
-            ) : (
+                {totalHostsCount > 0 ? (
+                  <CompactDropdownTrigger
+                    testID="team-usage-host-trigger"
+                    icon={hostTriggerIsDegraded ? "AlertTriangle" : "Server"}
+                    label={hostTriggerLabel}
+                    tone={hostTriggerIsDegraded ? "warning" : "default"}
+                    compactLayout
+                    theme={theme}
+                    onPress={() => setHostModalOpen(true)}
+                    style={styles.compactHostTrigger}
+                  />
+                ) : null}
+                <View style={styles.compactIconActionsRow}>
+                  <ActionButton
+                    accessibilityLabel={t("usage.openBotGraphAction")}
+                    icon="GitMerge"
+                    variant="outline"
+                    compactSize
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={() =>
+                      openHostBotGraph({
+                        hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
+                        tab: "topology",
+                        ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
+                      })
+                    }
+                  />
+                  <ActionButton
+                    accessibilityLabel={t("usage.refreshAction")}
+                    icon="RefreshCw"
+                    variant="outline"
+                    compactSize
+                    disabled={isBusy}
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={triggerRefresh}
+                  />
+                  <ActionButton
+                    accessibilityLabel={t("usage.manageMembersAction")}
+                    icon="Settings"
+                    variant="outline"
+                    compactSize
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={onOpenSettings}
+                  />
+                </View>
+              </View>
               <SegmentedTabs<HubTabId>
+                testID="team-usage-tabs"
+                itemTestIdPrefix="team-usage-tab"
+                stretch
+                options={mobileHubTabOptions}
+                value={activeTab}
+                onChange={setActiveTab}
+                theme={theme}
+                compactLayout
+              />
+            </View>
+          ) : (
+            <View style={styles.sharedHeaderDesktopRow}>
+              <SegmentedTabs<HubTabId>
+                testID="team-usage-tabs"
+                itemTestIdPrefix="team-usage-tab"
                 options={hubTabOptions}
                 value={activeTab}
                 onChange={setActiveTab}
                 theme={theme}
-                compactLayout={layout.compact}
+                compactLayout={false}
               />
-            )}
 
-            <View style={styles.exportRow}>
-              <ActionButton
-                accessibilityLabel={t("usage.openBotGraphAction")}
-                label={layout.compact ? undefined : t("usage.openBotGraphAction")}
-                icon="GitMerge"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() =>
-                  openHostBotGraph({
-                    hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
-                    tab: "topology",
-                    ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
-                  })
+              <View style={styles.sharedHeaderRightRow}>
+                <CompactDropdownTrigger
+                  testID="team-usage-identity-trigger"
+                  icon={defaultMemberId ? "UserCheck" : "User"}
+                  label={identityTriggerLabel}
+                  tone={defaultMemberId ? "accent" : "default"}
+                  compactLayout={false}
+                  theme={theme}
+                  onPress={() => setIdentityModalOpen(true)}
+                />
+                {totalHostsCount > 0 ? (
+                  <CompactDropdownTrigger
+                    testID="team-usage-host-trigger"
+                    icon={hostTriggerIsDegraded ? "AlertTriangle" : "Server"}
+                    label={hostTriggerLabel}
+                    tone={hostTriggerIsDegraded ? "warning" : "default"}
+                    compactLayout={false}
+                    theme={theme}
+                    onPress={() => setHostModalOpen(true)}
+                  />
+                ) : null}
+                <ActionButton
+                  accessibilityLabel={t("usage.openBotGraphAction")}
+                  label={t("usage.openBotGraphShortAction")}
+                  icon="GitMerge"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={() =>
+                    openHostBotGraph({
+                      hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
+                      tab: "topology",
+                      ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
+                    })
+                  }
+                />
+                <ActionButton
+                  accessibilityLabel={t("usage.refreshAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  disabled={isBusy}
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={triggerRefresh}
+                />
+                <ActionButton
+                  accessibilityLabel={t("usage.manageMembersAction")}
+                  label={t("usage.settingsShortAction")}
+                  icon="Settings"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={onOpenSettings}
+                />
+              </View>
+            </View>
+          )}
+        </View>
+
+        <Modal
+          open={identityModalOpen}
+          onOpenChange={setIdentityModalOpen}
+          title={t("usage.identityPickerTitle")}
+        >
+          <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("usage.identityNone")}
+              accessibilityState={{ selected: defaultMemberId === null }}
+              onPress={() => {
+                setDefaultMemberId(null);
+                setIdentityModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.pickerRow,
+                {
+                  backgroundColor: defaultMemberId === null ? theme.colors.surface2 : "transparent",
+                  borderColor: defaultMemberId === null ? theme.colors.accent : theme.colors.border,
+                },
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                {t("usage.identityNone")}
+              </Text>
+              {defaultMemberId === null ? (
+                <Icon name="Check" size={14} color={theme.colors.accent} />
+              ) : null}
+            </Pressable>
+            {enabledMembers.map((m) => {
+              const selected = defaultMemberId === m.id;
+              return (
+                <Pressable
+                  key={m.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${m.name} · @${m.id}`}
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    setDefaultMemberId(m.id);
+                    setIdentityModalOpen(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}
+                  >
+                    {`${m.name} · @${m.id}`}
+                  </Text>
+                  {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                </Pressable>
+              );
+            })}
+          </Modal.Content>
+        </Modal>
+
+        <Modal
+          open={hostModalOpen}
+          onOpenChange={setHostModalOpen}
+          title={t("usage.hostPickerTitle")}
+        >
+          <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+            <Pressable
+              testID="team-usage-host-option-all"
+              accessibilityRole="button"
+              accessibilityLabel={t("usage.hostScopeAllShort", { count: totalHostsCount })}
+              accessibilityState={{ selected: selectedHostId === ALL_HOSTS_FILTER }}
+              onPress={() => {
+                setSelectedHostId(ALL_HOSTS_FILTER);
+                setHostModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.pickerRow,
+                {
+                  backgroundColor:
+                    selectedHostId === ALL_HOSTS_FILTER ? theme.colors.surface2 : "transparent",
+                  borderColor:
+                    selectedHostId === ALL_HOSTS_FILTER ? theme.colors.accent : theme.colors.border,
+                },
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <View style={styles.pickerRowLeft}>
+                <Icon name="Server" size={13} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                  {t("usage.hostScopeAllShort", { count: totalHostsCount })}
+                </Text>
+              </View>
+              {selectedHostId === ALL_HOSTS_FILTER ? (
+                <Icon name="Check" size={14} color={theme.colors.accent} />
+              ) : null}
+            </Pressable>
+
+            {allKnownHosts.map((h) => {
+              const selected = selectedHostId === h.id;
+              const degraded = degradedByHostId.get(h.id) ?? null;
+              let statusLabel = t("usage.hostStatusOnline");
+              let statusTone: StatusTone = "success";
+              let reasonText: string | null = null;
+              if (degraded) {
+                if (degraded.mode === "basic") {
+                  statusLabel = t("triage.basicModeTag");
+                  statusTone = "warning";
+                  reasonText = degraded.error?.trim() || t("usage.hostDegradedBasicReason");
+                } else {
+                  statusLabel = t("triage.offlineTag");
+                  statusTone = "danger";
+                  reasonText = degraded.error?.trim() || t("usage.hostDegradedOfflineReason");
                 }
-              />
+              }
+              return (
+                <Pressable
+                  key={h.id}
+                  testID={`team-usage-host-option-${h.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={h.label}
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    setSelectedHostId(h.id);
+                    setHostModalOpen(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRowColumn,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowHeader}>
+                    <View style={styles.pickerRowLeft}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}
+                      >
+                        {h.label}
+                      </Text>
+                      <StatusTag
+                        label={statusLabel}
+                        tone={statusTone}
+                        platform={layout.platform}
+                        theme={theme}
+                      />
+                    </View>
+                    {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                  </View>
+                  {reasonText ? (
+                    <Text
+                      style={[styles.pickerReasonText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {reasonText}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+
+            <View style={[styles.pickerFooterRow, { borderTopColor: theme.colors.border }]}>
               <ActionButton
-                accessibilityLabel={t("usage.refreshAction")}
+                label={t("usage.retryAction")}
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
-                disabled={isBusy}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={triggerRefresh}
-              />
-              <ActionButton
-                label={t("usage.manageMembersAction")}
-                icon="KeyRound"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={onOpenSettings}
+                onPress={() => {
+                  setHostModalOpen(false);
+                  triggerRefresh();
+                }}
               />
             </View>
-          </View>
-
-          <View style={styles.controlSectionBlock}>
-            <View style={styles.identityTitleRow}>
-              <Icon
-                name={defaultMemberId ? "UserCheck" : "Users"}
-                size={14}
-                color={defaultMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
-                {t("usage.deviceIdentityLabel")}
-              </Text>
-            </View>
-            <View style={styles.chipWrapRow}>
-              <IdentityChip
-                label={t("usage.identityNone")}
-                selected={defaultMemberId === null}
-                mono={false}
-                platform={layout.platform}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => setDefaultMemberId(null)}
-              />
-              {enabledMembers.map((m) => (
-                <IdentityChip
-                  key={m.id}
-                  label={`${m.name} · @${m.id}`}
-                  selected={defaultMemberId === m.id}
-                  mono={false}
-                  platform={layout.platform}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => setDefaultMemberId(m.id)}
-                />
-              ))}
-            </View>
-          </View>
-
-          {selectableHosts.length > 1 ? (
-            <View style={styles.controlSectionBlock}>
-              <View style={styles.identityTitleRow}>
-                <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
-                <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.hostScopeLabel")}
-                </Text>
-              </View>
-              <View style={styles.chipWrapRow}>
-                <IdentityChip
-                  label={t("usage.hostScopeAll", { count: selectableHosts.length })}
-                  selected={selectedHostId === ALL_HOSTS_FILTER}
-                  mono={false}
-                  platform={layout.platform}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => setSelectedHostId(ALL_HOSTS_FILTER)}
-                />
-                {selectableHosts.map((h) => (
-                  <IdentityChip
-                    key={h.id}
-                    label={h.label}
-                    icon="Server"
-                    selected={selectedHostId === h.id}
-                    mono={false}
-                    platform={layout.platform}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setSelectedHostId(h.id)}
-                  />
-                ))}
-              </View>
-            </View>
-          ) : null}
-        </View>
+          </Modal.Content>
+        </Modal>
 
         {/* View 1: Real-time Triage Hub */}
         {activeTab === "triage" ? (
@@ -1395,6 +1711,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             actingMemberId={defaultMemberId}
             actingMemberTeams={actingMemberTeams}
             showHostBadge={showMultiHostBadges}
+            hideDegradedBanner
             navigation={navigation}
             theme={theme}
             layout={layout}
@@ -1421,26 +1738,6 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
         {/* View 3: Federated Usage Ledger */}
         {activeTab === "ledger" ? (
           <>
-            {usage && usage.degradedHosts.length > 0 ? (
-              <View
-                style={[
-                  styles.noticeCard,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.partialHostsNotice", {
-                    hosts: usage.degradedHosts
-                      .map((h) => h.hostLabel)
-                      .join(t("usage.listSeparator")),
-                  })}
-                </Text>
-              </View>
-            ) : null}
-
             {budgetWarnings.length > 0 ? (
               <View
                 style={[
@@ -2516,6 +2813,8 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             selectedHostId={selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId}
             currentHostId={host?.id ?? null}
             showHostBadge={showMultiHostBadges}
+            hideDegradedBanner
+            onDegradedHostsChange={setAuditDegradedHosts}
             memberOptions={memberFilterOptions}
             refreshTick={refreshTick}
             navigation={navigation}
@@ -3764,35 +4063,107 @@ const styles = StyleSheet.create({
   pageColumn: {
     width: "100%",
     maxWidth: 1120,
-    gap: 20,
+    gap: 16,
+  },
+  pageColumnCompact: {
+    gap: 12,
   },
   pageColumnWide: {
     maxWidth: 1600,
   },
-  identityCard: {
+  sharedHeaderCard: {
     borderRadius: 12,
     borderWidth: 1,
-    padding: 16,
-    gap: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
-  identityHeaderRow: {
+  sharedHeaderDesktopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
-    gap: 12,
-  },
-  controlSectionBlock: {
     gap: 8,
   },
-  controlMetaLabel: {
-    fontSize: 12,
-    fontWeight: "500",
+  sharedHeaderRightRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
-  identityTitleRow: {
+  sharedHeaderCompactStack: {
+    gap: 8,
+  },
+  sharedHeaderCompactTopRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  compactIdentityTrigger: {
+    flex: 1,
+    minWidth: 0,
+  },
+  compactHostTrigger: {
+    flex: 1.25,
+    minWidth: 0,
+  },
+  compactIconActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  compactHeaderIconBtn: {
+    minHeight: 34,
+    minWidth: 34,
+    paddingHorizontal: 0,
+  },
+  pickerModalContent: {
+    gap: 8,
+  },
+  pickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  pickerRowColumn: {
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  pickerRowHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  pickerRowLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  pickerRowLabel: {
+    fontSize: 13,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  pickerReasonText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  pickerFooterRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   chipWrapRow: {
     flexDirection: "row",
