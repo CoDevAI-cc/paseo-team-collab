@@ -1213,6 +1213,7 @@ export class BotGraphService {
         title: task.title,
         status: task.status,
         driftState: task.driftState,
+        driftReason: task.driftReason ?? null,
         executorKind: task.executorKind ?? "self",
         ...(task.executorKinds ? { executorKinds: task.executorKinds } : {}),
         delegationDepth: task.delegationDepth ?? 0,
@@ -2058,10 +2059,25 @@ export class BotGraphService {
       });
       let driftAlertTasks = 0;
       let pendingConfirmTasks = 0;
+      let subtreePendingRollupTasks = 0;
       let latestUpdatedAt = root.updatedAt;
       for (const gt of groupTasks) {
         if (gt.driftState === "needs_review") driftAlertTasks += 1;
         else if (gt.driftState === "pending_confirm") pendingConfirmTasks += 1;
+        if (
+          gt.driftReason === "subtree_finished_unconfirmed" ||
+          (gt.status !== "done" &&
+            gt.status !== "cancelled" &&
+            gt.driftState === "pending_confirm" &&
+            Boolean(
+              gt.progress?.subtree &&
+              gt.progress.subtree.settled &&
+              !gt.progress.subtree.stuck &&
+              gt.progress.subtree.done > 0,
+            ))
+        ) {
+          subtreePendingRollupTasks += 1;
+        }
         if (gt.updatedAt > latestUpdatedAt) latestUpdatedAt = gt.updatedAt;
       }
       rootTaskChoices.push({
@@ -2077,6 +2093,7 @@ export class BotGraphService {
         blockedTasks: unified.blockedTasks,
         driftAlertTasks,
         pendingConfirmTasks,
+        subtreePendingRollupTasks,
         updatedAt: latestUpdatedAt,
         progress: unified.progress,
       });

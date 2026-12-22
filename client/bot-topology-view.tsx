@@ -1,28 +1,43 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_GRAPH_TOPOLOGY_MAX_TASKS_PER_THREAD,
+  BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT,
+  BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_EDGES,
+  BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS,
+  BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS,
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
   filterTopologyEdgesByHistoryToggle,
+  filterTopologyEdgesByKind,
   formatTaskDurationCompact,
   resolveThreadWaitingDurationMs,
   type BotGraphBotThreadSummary,
+  type BotGraphEdgeKind,
+  type BotGraphRootTaskChoice,
   type BotGraphSeverity,
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
+  type BotGraphTopologyEdgeFilter,
+  type BotGraphTopologyHandoffTargetNode,
   type BotGraphTopologyMemberNode,
   type BotGraphTopologyPayload,
+  type BotGraphTopologyTaskNode,
+  type BotGraphTopologyThreadNode,
   type BotGraphTopologyTriggerNode,
   type BotGraphTopologyWorkspaceGroup,
+  type BotTaskExecutionProgress,
+  type BotTaskExecutorKind,
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   getAgentRuntimeStatusLabelKey,
   getBotRuntimeStatusLabelKey,
+  getBotTaskStatusTone,
 } from "./bot-task-timeline-card.js";
 import { openHostBotWorkbench } from "./host-registry.js";
 import {
@@ -30,7 +45,105 @@ import {
   useTeamCollabTranslation,
   type TeamCollabTranslateFn,
 } from "./messages.js";
-import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
+import { GraphEdgeSvgOverlay, updateSidebarPreferences, type GraphSvgPathSpec } from "./web.js";
+
+export type TopologyEdgeKindLabelKey =
+  | "botGraph.edgeKindMemberThread"
+  | "botGraph.edgeKindTriggerThread"
+  | "botGraph.edgeKindThreadTask"
+  | "botGraph.edgeKindDelegation"
+  | "botGraph.edgeKindCrossBotTask"
+  | "botGraph.edgeKindTaskEvent"
+  | "botGraph.edgeKindAgentDispatch"
+  | "botGraph.edgeKindWorkspaceLink"
+  | "botGraph.edgeKindHandoff";
+
+export function getTopologyEdgeKindLabelKey(kind: BotGraphEdgeKind): TopologyEdgeKindLabelKey {
+  if (kind === "member_thread" || kind === "member_bot") {
+    return "botGraph.edgeKindMemberThread";
+  }
+  if (kind === "trigger_thread" || kind === "trigger_bot") {
+    return "botGraph.edgeKindTriggerThread";
+  }
+  if (kind === "thread_task") {
+    return "botGraph.edgeKindThreadTask";
+  }
+  if (kind === "cross_bot_task") {
+    return "botGraph.edgeKindCrossBotTask";
+  }
+  if (kind === "task_event") {
+    return "botGraph.edgeKindTaskEvent";
+  }
+  if (kind === "agent_dispatch" || kind === "bot_agent") {
+    return "botGraph.edgeKindAgentDispatch";
+  }
+  if (kind === "workspace_link" || kind === "bot_workspace") {
+    return "botGraph.edgeKindWorkspaceLink";
+  }
+  if (kind === "handoff") {
+    return "botGraph.edgeKindHandoff";
+  }
+  return "botGraph.edgeKindDelegation";
+}
+
+const EDGE_FILTER_OPTIONS: ReadonlyArray<{
+  readonly value: BotGraphTopologyEdgeFilter;
+  readonly labelKey: "botGraph.filterEdgeAll" | TopologyEdgeKindLabelKey;
+}> = [
+  { value: "all", labelKey: "botGraph.filterEdgeAll" },
+  { value: "delegation", labelKey: "botGraph.edgeKindDelegation" },
+  { value: "cross_bot_task", labelKey: "botGraph.edgeKindCrossBotTask" },
+  { value: "agent_dispatch", labelKey: "botGraph.edgeKindAgentDispatch" },
+  { value: "handoff", labelKey: "botGraph.edgeKindHandoff" },
+  { value: "trigger", labelKey: "botGraph.edgeKindTriggerThread" },
+  { value: "task_event", labelKey: "botGraph.edgeKindTaskEvent" },
+];
+
+function computeExecutionTotals(exec: BotTaskExecutionProgress | undefined): {
+  active: number;
+  done: number;
+  failed: number;
+  total: number;
+} {
+  if (!exec) {
+    return { active: 0, done: 0, failed: 0, total: 0 };
+  }
+  const active = exec.agentActive + exec.delegationActive + exec.handoffActive;
+  const done = exec.agentTerminal + exec.delegationSettled + exec.handoffSettled;
+  const failed = exec.agentFailed + exec.delegationFailed;
+  return { active, done, failed, total: active + done };
+}
+
+function getTopoExecutorMeta(kind: BotTaskExecutorKind) {
+  if (kind === "bot") {
+    return { icon: "Bot" as const, labelKey: "bots.tasksExecutorBot" as const };
+  }
+  if (kind === "agent") {
+    return { icon: "Terminal" as const, labelKey: "bots.tasksExecutorAgent" as const };
+  }
+  if (kind === "member") {
+    return { icon: "Users" as const, labelKey: "bots.tasksExecutorMember" as const };
+  }
+  return { icon: "CheckSquare" as const, labelKey: "bots.tasksExecutorSelf" as const };
+}
+
+function isHistoryEdge(edge: BotGraphTopologyEdge): boolean {
+  return edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+}
+
+function isInteractiveEdgeCapsule(edge: BotGraphTopologyEdge): boolean {
+  return (
+    edge.kind === "delegation" ||
+    edge.kind === "cross_bot_task" ||
+    edge.kind === "task_event" ||
+    edge.kind === "agent_dispatch" ||
+    edge.kind === "handoff" ||
+    edge.kind === "bot_bot_active" ||
+    edge.kind === "bot_bot_history_30d" ||
+    edge.count > 1 ||
+    edge.severity !== "normal"
+  );
+}
 
 export type MemberLifecycleTone = "default" | "accent" | "warning" | "danger" | "muted";
 
@@ -136,6 +249,7 @@ export interface BotTopologyViewProps {
   topology: BotGraphTopologyPayload;
   showHistory30d: boolean;
   focusRootTaskId: string | null;
+  focusRootTaskIds?: readonly string[] | null;
   focusNodeKey: string | null;
   selectedKey: string | null;
   containerWidth: number;
@@ -143,13 +257,15 @@ export interface BotTopologyViewProps {
   onSelect(selection: BotGraphSelection): void;
   onOpenThread?(botId: string, threadId: string): void;
   onClearFocus(): void;
+  onToggleFocusRoot?(rootTaskId: string): void;
+  onEnableHistory30d?(): void;
 }
 
 function resolveEdgeStrokeColor(
   edge: BotGraphTopologyEdge,
   theme: PluginHostProps["theme"],
 ): string {
-  if (edge.kind === "bot_bot_history_30d") {
+  if (isHistoryEdge(edge)) {
     return theme.colors.foregroundMuted;
   }
   if (edge.severity === "danger") {
@@ -158,18 +274,44 @@ function resolveEdgeStrokeColor(
   if (edge.severity === "warning") {
     return theme.colors.statusWarning;
   }
-  if (edge.kind === "bot_bot_active") {
+  if (
+    edge.kind === "delegation" ||
+    edge.kind === "cross_bot_task" ||
+    edge.kind === "task_event" ||
+    edge.kind === "bot_bot_active"
+  ) {
     return theme.colors.accent;
+  }
+  if (edge.kind === "handoff" || edge.kind === "trigger_thread" || edge.kind === "trigger_bot") {
+    return theme.colors.statusWarning;
+  }
+  if (edge.kind === "agent_dispatch") {
+    return theme.colors.statusSuccess;
+  }
+  if (edge.kind === "thread_task") {
+    return theme.colors.foregroundMuted;
   }
   return theme.colors.border;
 }
 
 function resolveEdgeStrokeWidth(edge: BotGraphTopologyEdge): number {
-  if (edge.kind === "bot_bot_active") {
+  if (isHistoryEdge(edge)) {
+    return 1.5;
+  }
+  if (edge.kind === "delegation" || edge.kind === "bot_bot_active") {
     return edge.severity === "danger" ? 2.6 : 2.1;
   }
-  if (edge.kind === "bot_bot_history_30d") {
-    return 1.5;
+  if (edge.kind === "handoff") {
+    return 2.0;
+  }
+  if (edge.kind === "cross_bot_task") {
+    return 1.9;
+  }
+  if (edge.kind === "agent_dispatch") {
+    return 1.8;
+  }
+  if (edge.kind === "task_event" || edge.kind === "thread_task") {
+    return 1.6;
   }
   return 1.4;
 }
@@ -205,6 +347,7 @@ export function BotTopologyView({
   topology,
   showHistory30d,
   focusRootTaskId,
+  focusRootTaskIds,
   focusNodeKey,
   selectedKey,
   containerWidth,
@@ -212,25 +355,51 @@ export function BotTopologyView({
   onSelect,
   onOpenThread,
   onClearFocus,
+  onToggleFocusRoot,
+  onEnableHistory30d,
 }: BotTopologyViewProps) {
   const { t } = useTeamCollabTranslation();
   const [tier0Open, setTier0Open] = useState(true);
   const [tier1Open, setTier1Open] = useState(true);
+  const [tierTasksOpen, setTierTasksOpen] = useState(true);
   const [tier2Open, setTier2Open] = useState(true);
+  const [edgeFilter, setEdgeFilter] = useState<BotGraphTopologyEdgeFilter>("all");
   const [expandedScopedKeys, setExpandedScopedKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [collapsedScopedKeys, setCollapsedScopedKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const prevHostIdRef = useRef(topology.hostId);
+  useEffect(() => {
+    if (prevHostIdRef.current !== topology.hostId) {
+      prevHostIdRef.current = topology.hostId;
+      setEdgeFilter("all");
+    }
+  }, [topology.hostId]);
 
   const expandedBotKeys = useMemo(() => {
     const prefix = `${topology.hostId}:`;
     const scoped = new Set<string>();
-    for (const key of expandedScopedKeys) {
+    expandedScopedKeys.forEach((key) => {
       if (key.startsWith(prefix)) {
         scoped.add(key.slice(prefix.length));
       }
-    }
+    });
     return scoped;
   }, [expandedScopedKeys, topology.hostId]);
+
+  const collapsedBotKeys = useMemo(() => {
+    const prefix = `${topology.hostId}:`;
+    const scoped = new Set<string>();
+    collapsedScopedKeys.forEach((key) => {
+      if (key.startsWith(prefix)) {
+        scoped.add(key.slice(prefix.length));
+      }
+    });
+    return scoped;
+  }, [collapsedScopedKeys, topology.hostId]);
 
   const handleOpenThread = (botId: string, threadId: string) => {
     if (onOpenThread) {
@@ -238,6 +407,14 @@ export function BotTopologyView({
       return;
     }
     openHostBotWorkbench({ hostId: topology.hostId, botId, threadId });
+  };
+
+  const handleEnableHistory30d = () => {
+    if (onEnableHistory30d) {
+      onEnableHistory30d();
+      return;
+    }
+    updateSidebarPreferences({ botGraphShowHistory30d: true });
   };
 
   const toggleBotThreads = (nodeKey: string) => {
@@ -253,14 +430,237 @@ export function BotTopologyView({
     });
   };
 
-  const visibleEdges = useMemo(
+  const setFirstClassBotExpanded = (nodeKey: string, nextExpanded: boolean) => {
+    const scopedKey = `${topology.hostId}:${nodeKey}`;
+    if (nextExpanded) {
+      setExpandedScopedKeys((prev) => {
+        const next = new Set(prev);
+        next.add(scopedKey);
+        return next;
+      });
+      setCollapsedScopedKeys((prev) => {
+        if (!prev.has(scopedKey)) return prev;
+        const next = new Set(prev);
+        next.delete(scopedKey);
+        return next;
+      });
+    } else {
+      setCollapsedScopedKeys((prev) => {
+        const next = new Set(prev);
+        next.add(scopedKey);
+        return next;
+      });
+      setExpandedScopedKeys((prev) => {
+        if (!prev.has(scopedKey)) return prev;
+        const next = new Set(prev);
+        next.delete(scopedKey);
+        return next;
+      });
+    }
+  };
+
+  const rawThreads = topology.threads ?? [];
+  const rawTasks = topology.tasks ?? [];
+  const rawHandoffTargets = topology.handoffTargets ?? [];
+  const hasFirstClassModel =
+    rawThreads.length > 0 || rawTasks.length > 0 || rawHandoffTargets.length > 0;
+
+  const historyVisibleEdges = useMemo(
     () => filterTopologyEdgesByHistoryToggle(topology.edges, showHistory30d),
     [topology.edges, showHistory30d],
   );
 
+  const filteredEdges = useMemo(
+    () => filterTopologyEdgesByKind(historyVisibleEdges, edgeFilter),
+    [historyVisibleEdges, edgeFilter],
+  );
+
+  const activeEdgeCount = useMemo(
+    () => topology.edges.filter((edge) => !isHistoryEdge(edge)).length,
+    [topology.edges],
+  );
+
+  const localHiddenHistoryCount = useMemo(
+    () => topology.edges.filter((edge) => isHistoryEdge(edge)).length,
+    [topology.edges],
+  );
+
+  const hiddenHistoryCount = Math.max(
+    topology.hiddenHistoryEdgeCount ?? 0,
+    showHistory30d ? 0 : localHiddenHistoryCount,
+  );
+  const showHiddenHistoryHint = !showHistory30d && activeEdgeCount === 0 && hiddenHistoryCount > 0;
+
+  const effectiveFocusRoots = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addRoot = (raw: string | null | undefined) => {
+      const clean = raw?.trim() ?? "";
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    (focusRootTaskIds ?? []).forEach((id) => addRoot(id));
+    addRoot(focusRootTaskId);
+    return out;
+  }, [focusRootTaskId, focusRootTaskIds]);
+
+  const focusRootSet = useMemo(() => new Set<string>(effectiveFocusRoots), [effectiveFocusRoots]);
+
+  const isScaleAutoFolded = useMemo(() => {
+    if (!hasFirstClassModel) return Boolean(topology.autoFolded);
+    return (
+      Boolean(topology.autoFolded) ||
+      (topology.threads ?? []).filter((thr) => thr.isExpanded).length >
+        BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS ||
+      (topology.tasks ?? []).filter((task) => task.isExpanded).length >
+        BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS ||
+      historyVisibleEdges.length > BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_EDGES
+    );
+  }, [
+    hasFirstClassModel,
+    topology.autoFolded,
+    topology.threads,
+    topology.tasks,
+    historyVisibleEdges.length,
+  ]);
+
+  const { effectiveTopology, effectiveExpandedBotKeys } = useMemo(() => {
+    if (!hasFirstClassModel) {
+      return {
+        effectiveTopology: {
+          ...topology,
+          edges: filteredEdges,
+        },
+        effectiveExpandedBotKeys: expandedBotKeys,
+      };
+    }
+
+    const threadsList = topology.threads ?? [];
+    const tasksList = topology.tasks ?? [];
+    const focusMode = focusRootSet.size > 0;
+
+    const matchingTaskThreadIds = new Set<string>();
+    tasksList.forEach((tk) => {
+      if (tk.threadId && (focusRootSet.has(tk.rootTaskId) || focusRootSet.has(tk.taskId))) {
+        matchingTaskThreadIds.add(tk.threadId);
+      }
+    });
+
+    const botExpandedCounts = new Map<string, number>();
+    let totalExpandedThreads = 0;
+    const expandedThreadIds = new Set<string>();
+    const autoExpandedBotKeys = new Set<string>(expandedBotKeys);
+
+    const nextThreads: BotGraphTopologyThreadNode[] = threadsList.map((thr) => {
+      const botKey = `bot:${thr.botId}`;
+      const isManuallyCollapsed = collapsedBotKeys.has(botKey);
+      const isManuallyExpanded = expandedBotKeys.has(botKey);
+      const matchesFocus =
+        focusMode &&
+        (thr.relatedRootTaskIds.some((rid) => focusRootSet.has(rid)) ||
+          matchingTaskThreadIds.has(thr.threadId));
+
+      let shouldExpand = false;
+      if (isManuallyCollapsed) {
+        shouldExpand = false;
+      } else if (focusMode) {
+        shouldExpand = matchesFocus || isManuallyExpanded;
+      } else if (isScaleAutoFolded) {
+        shouldExpand = isManuallyExpanded;
+      } else {
+        shouldExpand = thr.isExpanded || isManuallyExpanded;
+      }
+
+      if (shouldExpand) {
+        const botCount = botExpandedCounts.get(thr.botId) ?? 0;
+        const withinBotCap =
+          matchesFocus || isManuallyExpanded
+            ? botCount < BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT || thr.isExpanded
+            : botCount < BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT;
+        if (withinBotCap && totalExpandedThreads < BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS) {
+          botExpandedCounts.set(thr.botId, botCount + 1);
+          totalExpandedThreads += 1;
+          expandedThreadIds.add(thr.threadId);
+          if (matchesFocus) {
+            autoExpandedBotKeys.add(botKey);
+          }
+          return thr.isExpanded ? thr : { ...thr, isExpanded: true };
+        }
+        return thr.isExpanded ? { ...thr, isExpanded: false } : thr;
+      }
+
+      return thr.isExpanded ? { ...thr, isExpanded: false } : thr;
+    });
+
+    const threadExpandedCounts = new Map<string, number>();
+    let totalExpandedTasks = 0;
+    const nextTasks: BotGraphTopologyTaskNode[] = tasksList.map((tk) => {
+      const botKey = `bot:${tk.ownerBotId}`;
+      const isManuallyCollapsed = collapsedBotKeys.has(botKey);
+      const isManuallyExpanded = expandedBotKeys.has(botKey);
+      const matchesFocus =
+        focusMode && (focusRootSet.has(tk.rootTaskId) || focusRootSet.has(tk.taskId));
+      const parentThreadExpanded = tk.threadId ? expandedThreadIds.has(tk.threadId) : true;
+
+      let shouldExpand = false;
+      if (isManuallyCollapsed) {
+        shouldExpand = false;
+      } else if (focusMode) {
+        shouldExpand = matchesFocus || (isManuallyExpanded && parentThreadExpanded);
+      } else if (isScaleAutoFolded) {
+        shouldExpand = isManuallyExpanded && parentThreadExpanded;
+      } else {
+        shouldExpand = tk.isExpanded && parentThreadExpanded;
+      }
+
+      if (shouldExpand) {
+        const thrSlotKey = tk.threadId ?? `__bot:${tk.ownerBotId}`;
+        const thrCount = threadExpandedCounts.get(thrSlotKey) ?? 0;
+        const withinThreadCap = matchesFocus || thrCount < BOT_GRAPH_TOPOLOGY_MAX_TASKS_PER_THREAD;
+        if (withinThreadCap && totalExpandedTasks < BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS) {
+          threadExpandedCounts.set(thrSlotKey, thrCount + 1);
+          totalExpandedTasks += 1;
+          return tk.isExpanded ? tk : { ...tk, isExpanded: true };
+        }
+        return tk.isExpanded ? { ...tk, isExpanded: false } : tk;
+      }
+
+      return tk.isExpanded ? { ...tk, isExpanded: false } : tk;
+    });
+
+    const allowManualOrFocusExpansion = focusMode || expandedBotKeys.size > 0;
+    const nextAutoFolded = isScaleAutoFolded && !allowManualOrFocusExpansion;
+
+    return {
+      effectiveTopology: {
+        ...topology,
+        edges: filteredEdges,
+        threads: nextThreads,
+        tasks: nextTasks,
+        autoFolded: nextAutoFolded,
+      },
+      effectiveExpandedBotKeys: autoExpandedBotKeys,
+    };
+  }, [
+    hasFirstClassModel,
+    topology,
+    filteredEdges,
+    focusRootSet,
+    expandedBotKeys,
+    collapsedBotKeys,
+    isScaleAutoFolded,
+  ]);
+
   const focus = useMemo(
-    () => computeTopologyHighlightSubgraph(topology, { focusRootTaskId, focusNodeKey }),
-    [topology, focusRootTaskId, focusNodeKey],
+    () =>
+      computeTopologyHighlightSubgraph(effectiveTopology, {
+        focusRootTaskId,
+        focusRootTaskIds,
+        focusNodeKey,
+      }),
+    [effectiveTopology, focusRootTaskId, focusRootTaskIds, focusNodeKey],
   );
 
   const isWideCanvas = containerWidth >= 900;
@@ -268,13 +668,13 @@ export function BotTopologyView({
   const canvasLayout = useMemo(
     () =>
       isWideCanvas
-        ? computeTopologyCanvasLayout(topology, {
+        ? computeTopologyCanvasLayout(effectiveTopology, {
             width: Math.max(920, containerWidth - 24),
             showHistory30d,
-            expandedBotKeys,
+            expandedBotKeys: effectiveExpandedBotKeys,
           })
         : null,
-    [isWideCanvas, topology, containerWidth, showHistory30d, expandedBotKeys],
+    [isWideCanvas, effectiveTopology, containerWidth, showHistory30d, effectiveExpandedBotKeys],
   );
 
   const memberByKey = useMemo(
@@ -290,49 +690,109 @@ export function BotTopologyView({
     () => new Map<string, BotGraphTopologyBotNode>(topology.bots.map((b) => [b.nodeKey, b])),
     [topology.bots],
   );
+  const threadByKey = useMemo(
+    () =>
+      new Map<string, BotGraphTopologyThreadNode>(
+        (effectiveTopology.threads ?? []).map((thr) => [thr.nodeKey, thr]),
+      ),
+    [effectiveTopology.threads],
+  );
+  const taskByKey = useMemo(
+    () =>
+      new Map<string, BotGraphTopologyTaskNode>(
+        (effectiveTopology.tasks ?? []).map((tk) => [tk.nodeKey, tk]),
+      ),
+    [effectiveTopology.tasks],
+  );
+  const handoffTargetByKey = useMemo(
+    () =>
+      new Map<string, BotGraphTopologyHandoffTargetNode>(
+        (effectiveTopology.handoffTargets ?? []).map((ht) => [ht.nodeKey, ht]),
+      ),
+    [effectiveTopology.handoffTargets],
+  );
+
+  const expandedThreadCountByBotId = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!canvasLayout) return counts;
+    canvasLayout.threadRects.forEach((rect) => {
+      const thr = threadByKey.get(rect.nodeKey);
+      if (thr) {
+        counts.set(thr.botId, (counts.get(thr.botId) ?? 0) + 1);
+      }
+    });
+    return counts;
+  }, [canvasLayout, threadByKey]);
 
   const focusTargetLabel = useMemo(() => {
-    if (focusRootTaskId) {
-      const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === focusRootTaskId);
+    if (effectiveFocusRoots.length > 1) {
+      return t("botGraph.focusMultiRootsCount", { count: effectiveFocusRoots.length });
+    }
+    const singleRootId = effectiveFocusRoots[0] ?? null;
+    if (singleRootId) {
+      const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === singleRootId);
       if (matchedRoot?.title) return matchedRoot.title;
-      for (const edge of topology.edges) {
-        const matchedItem = edge.items.find(
-          (item) => item.rootTaskId === focusRootTaskId || item.id === focusRootTaskId,
+      const edgeMatched = topology.edges.find((edge) =>
+        edge.items.some((item) => item.rootTaskId === singleRootId || item.id === singleRootId),
+      );
+      if (edgeMatched) {
+        const matchedItem = edgeMatched.items.find(
+          (item) => item.rootTaskId === singleRootId || item.id === singleRootId,
         );
         if (matchedItem?.title) return matchedItem.title;
       }
+      const matchedTask = (topology.tasks ?? []).find(
+        (tk) => tk.rootTaskId === singleRootId || tk.taskId === singleRootId,
+      );
+      if (matchedTask?.title) return matchedTask.title;
     }
     if (focusNodeKey) {
       const matchedBot = botByKey.get(focusNodeKey);
       if (matchedBot?.name) return matchedBot.name;
+      const matchedThread = threadByKey.get(focusNodeKey);
+      if (matchedThread?.title) return matchedThread.title;
+      const matchedTask = taskByKey.get(focusNodeKey);
+      if (matchedTask?.title) return matchedTask.title;
+      const matchedHandoff = handoffTargetByKey.get(focusNodeKey);
+      if (matchedHandoff?.label) return matchedHandoff.label;
       const matchedMember = memberByKey.get(focusNodeKey);
       if (matchedMember?.name) return matchedMember.name;
       const matchedTrigger = triggerByKey.get(focusNodeKey);
       if (matchedTrigger?.label) return matchedTrigger.label;
-      for (const wg of topology.workspaceGroups) {
-        if (wg.nodeKey === focusNodeKey && wg.name) return wg.name;
-        const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === focusNodeKey);
+      const matchedWg = topology.workspaceGroups.find(
+        (wg) =>
+          wg.nodeKey === focusNodeKey ||
+          wg.activeAgents.some((ag) => ag.nodeKey === focusNodeKey) ||
+          wg.archivedAgents.some((ag) => ag.nodeKey === focusNodeKey),
+      );
+      if (matchedWg) {
+        if (matchedWg.nodeKey === focusNodeKey && matchedWg.name) return matchedWg.name;
+        const activeAg = matchedWg.activeAgents.find((ag) => ag.nodeKey === focusNodeKey);
         if (activeAg?.title) return activeAg.title;
-        const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === focusNodeKey);
+        const archivedAg = matchedWg.archivedAgents.find((ag) => ag.nodeKey === focusNodeKey);
         if (archivedAg?.title) return archivedAg.title;
       }
     }
     return t("botGraph.focusFallbackTarget");
   }, [
     botByKey,
+    effectiveFocusRoots,
     focusNodeKey,
-    focusRootTaskId,
+    handoffTargetByKey,
     memberByKey,
     t,
+    taskByKey,
+    threadByKey,
     topology.edges,
     topology.rootTaskChoices,
+    topology.tasks,
     topology.workspaceGroups,
     triggerByKey,
   ]);
 
   const nodeOpacity = (nodeKey: string): number => {
     if (!focus.active) return 1;
-    return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.3;
+    return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.25;
   };
 
   const renderBotCardThreads = (b: BotGraphTopologyBotNode) => {
@@ -533,27 +993,441 @@ export function BotTopologyView({
     );
   };
 
+  const renderFirstClassBotThreadSummaryRow = (
+    b: BotGraphTopologyBotNode,
+    totalThreads: number,
+    isExpanded: boolean,
+  ) => {
+    const needsReplyCount = b.needsReplyThreadCount ?? 0;
+    const botThreads = (effectiveTopology.threads ?? []).filter((thr) => thr.botId === b.botId);
+    const needsReplyTarget = botThreads.find((thr) => thr.needsReply) ?? null;
+    const targetThreadId = needsReplyTarget?.threadId ?? b.primaryThreadId ?? null;
+
+    return (
+      <View style={styles.botThreadSummaryRow}>
+        <Pressable
+          testID={`bot-card-threads-toggle-${b.botId}`}
+          accessibilityRole="button"
+          accessibilityLabel={t("botGraph.expandThreadsA11y")}
+          accessibilityState={{ expanded: isExpanded }}
+          onPress={() => setFirstClassBotExpanded(b.nodeKey, !isExpanded)}
+          style={[
+            styles.threadToggleBtn,
+            {
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            },
+          ]}
+        >
+          <Icon
+            name={isExpanded ? "ChevronDown" : "ChevronRight"}
+            size={11}
+            color={theme.colors.foregroundMuted}
+          />
+          <Icon name="MessageSquare" size={11} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foreground }}
+          >
+            {translateCount(
+              t,
+              totalThreads,
+              "botGraph.botThreadsCountOne",
+              "botGraph.botThreadsCount",
+            )}
+          </Text>
+        </Pressable>
+
+        {needsReplyCount > 0 ? (
+          <Pressable
+            testID={`bot-card-needs-reply-${b.botId}`}
+            accessibilityRole="button"
+            onPress={() => {
+              if (targetThreadId) {
+                handleOpenThread(b.botId, targetThreadId);
+              } else {
+                onSelect({ kind: "bot", bot: b });
+              }
+            }}
+            style={[
+              styles.needsReplyPill,
+              {
+                borderColor: theme.colors.statusWarning,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={{ fontSize: 10, fontWeight: "700", color: theme.colors.statusWarning }}
+            >
+              {translateCount(
+                t,
+                needsReplyCount,
+                "botGraph.botThreadsNeedsReplyOne",
+                "botGraph.botThreadsNeedsReply",
+              )}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderThreadCardContent = (thr: BotGraphTopologyThreadNode) => {
+    const waitMs = resolveThreadWaitingDurationMs(thr, topology.generatedAt);
+    let statusHint: string | null = null;
+    let statusColor = theme.colors.foregroundMuted;
+    if (thr.runtimeStatus === "waiting_permission") {
+      statusHint = t("botGraph.runtimeStatusWaitingPermission");
+      statusColor = theme.colors.statusDanger;
+    } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+      statusHint = t("botGraph.runtimeStatusNeedsInput");
+      statusColor = theme.colors.statusWarning;
+    }
+    const lifecycleColor =
+      thr.lifecycleState === "ready_to_archive"
+        ? theme.colors.statusWarning
+        : theme.colors.foregroundMuted;
+
+    return (
+      <>
+        <View style={styles.botThreadSubTop}>
+          <Icon name="MessageSquare" size={11} color={lifecycleColor} />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+              flex: 1,
+            }}
+          >
+            {thr.title}
+          </Text>
+          {waitMs !== null ? (
+            <View style={styles.inlineAlertBadge}>
+              <Icon name="Clock" size={10} color={statusColor} />
+              <Text style={{ fontSize: 10, fontWeight: "600", color: statusColor }}>
+                {formatTaskDurationCompact(waitMs)}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+          {t(getGraphThreadKindLabelKey(thr.kind))} ·{" "}
+          <Text style={{ fontSize: 10, color: lifecycleColor }}>
+            {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
+          </Text>
+          {statusHint ? (
+            <Text style={{ fontSize: 10, color: statusColor }}> · {statusHint}</Text>
+          ) : null}
+          {thr.taskCount > 0 ? ` · ${thr.taskCount}` : ""}
+        </Text>
+      </>
+    );
+  };
+
+  const renderTaskCardContent = (task: BotGraphTopologyTaskNode) => {
+    const statusColor = getBotTaskStatusTone(task.status, theme);
+    const executorMeta = getTopoExecutorMeta(task.executorKind);
+    const depthLimit = task.delegationDepthLimitReached || task.delegationDepth >= 2;
+    return (
+      <>
+        <View style={styles.taskCardTopRow}>
+          <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground, flex: 1 }}
+          >
+            {task.title}
+          </Text>
+          {depthLimit ? (
+            <View
+              testID={`graph-task-depth-limit-${task.taskId}`}
+              style={[
+                styles.compactBadge,
+                { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}>
+                {t("botGraph.flowDepthLimitShort")}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.taskCardMetaRow}>
+          <Icon name={executorMeta.icon} size={10} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+            {t(executorMeta.labelKey)}
+          </Text>
+          {task.delegationRunCount > 0 ? (
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDelegationRunCountBadge", { count: task.delegationRunCount })}
+            </Text>
+          ) : null}
+          {task.reopenCount > 0 ? (
+            <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+              {t("bots.tasksReopenHistoryCount", { count: task.reopenCount })}
+            </Text>
+          ) : null}
+          {task.driftState === "needs_review" ? (
+            <Text style={{ fontSize: 10, fontWeight: "700", color: theme.colors.statusDanger }}>
+              {t("botGraph.driftBadge")}
+            </Text>
+          ) : null}
+          {task.driftState === "pending_confirm" ? (
+            <Text
+              testID={`graph-task-pending-confirm-${task.taskId}`}
+              style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+            >
+              {task.driftReason === "subtree_finished_unconfirmed"
+                ? t("botGraph.subtreePendingConfirmBadge")
+                : t("botGraph.pendingConfirmBadge")}
+            </Text>
+          ) : null}
+        </View>
+      </>
+    );
+  };
+
+  const renderHandoffTargetContent = (target: BotGraphTopologyHandoffTargetNode) => (
+    <>
+      <View style={styles.cardTopRow}>
+        <Icon
+          name={target.targetKind === "member" ? "UserCheck" : "Users"}
+          size={13}
+          color={theme.colors.statusWarning}
+        />
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground, flex: 1 }}
+        >
+          {target.label}
+        </Text>
+        <View
+          style={[
+            styles.compactBadge,
+            { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          <Text style={{ fontSize: 10, fontWeight: "700", color: theme.colors.statusWarning }}>
+            {target.activeCount}
+          </Text>
+        </View>
+      </View>
+      <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+        {t(
+          target.targetKind === "member"
+            ? "botGraph.handoffTargetMember"
+            : "botGraph.handoffTargetTeam",
+        )}
+      </Text>
+    </>
+  );
+
+  const renderFocusRootChip = (rc: BotGraphRootTaskChoice) => {
+    const active = focusRootSet.has(rc.rootTaskId);
+    const subtree = rc.progress?.subtree;
+    const execTotals = computeExecutionTotals(rc.progress?.execution);
+    const isPendingRollup =
+      (rc.subtreePendingRollupTasks ?? 0) > 0 ||
+      (rc.status !== "done" &&
+        rc.status !== "cancelled" &&
+        Boolean(subtree && subtree.settled && !subtree.stuck && subtree.done > 0));
+    const isPendingConfirm = !isPendingRollup && (rc.pendingConfirmTasks ?? 0) > 0;
+    const showGenericBlocked = Boolean(
+      subtree && subtree.blocked > 0 && subtree.blockedReasons.length === 0,
+    );
+
+    return (
+      <Pressable
+        key={rc.rootTaskId}
+        testID={`bot-topology-focus-root-${rc.rootTaskId}`}
+        accessibilityRole="button"
+        accessibilityState={{ selected: active }}
+        onPress={() => onToggleFocusRoot?.(rc.rootTaskId)}
+        style={[
+          styles.focusRootChip,
+          {
+            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+            borderColor: active ? theme.colors.accent : theme.colors.border,
+          },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 11,
+            fontWeight: active ? "700" : "500",
+            color: theme.colors.foreground,
+            maxWidth: 168,
+          }}
+        >
+          {rc.title}
+        </Text>
+        {subtree && subtree.total > 0 ? (
+          <Text
+            testID={`bot-topology-focus-root-progress-${rc.rootTaskId}`}
+            style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+          >
+            {t("bots.tasksProgressSummary", {
+              done: subtree.done,
+              total: subtree.effectiveTotal,
+              execDone: execTotals.done,
+              execTotal: execTotals.total,
+            })}
+          </Text>
+        ) : null}
+        {isPendingRollup || isPendingConfirm ? (
+          <View
+            testID={`bot-topology-focus-root-pending-${rc.rootTaskId}`}
+            style={[
+              styles.compactBadge,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {isPendingRollup
+                ? t("botGraph.subtreePendingConfirmBadge")
+                : t("botGraph.pendingConfirmBadge")}
+            </Text>
+          </View>
+        ) : null}
+        {showGenericBlocked ? (
+          <Text
+            testID={`bot-topology-focus-root-blocked-${rc.rootTaskId}`}
+            style={{ fontSize: 10, color: theme.colors.statusDanger }}
+          >
+            {t("bots.tasksSubtreeBlockedCount", { count: subtree!.blocked })}
+          </Text>
+        ) : null}
+      </Pressable>
+    );
+  };
+
+  const renderToolbarAndBanners = () => (
+    <View style={styles.toolbarStack}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <View testID="bot-topology-edge-filter-bar" style={styles.chipBarRow}>
+          {EDGE_FILTER_OPTIONS.map((opt) => {
+            const active = edgeFilter === opt.value;
+            return (
+              <Pressable
+                key={opt.value}
+                testID={`bot-topology-edge-filter-${opt.value}`}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => setEdgeFilter(opt.value)}
+                style={[
+                  styles.filterChip,
+                  {
+                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: active ? "600" : "400",
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t(opt.labelKey)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </ScrollView>
+
+      {topology.rootTaskChoices.length > 0 ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <View testID="bot-topology-focus-roots-bar" style={styles.chipBarRow}>
+            {topology.rootTaskChoices.map(renderFocusRootChip)}
+          </View>
+        </ScrollView>
+      ) : null}
+
+      {isScaleAutoFolded ? (
+        <View
+          testID="bot-topology-autofolded-banner"
+          style={[
+            styles.hintBanner,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="Layers" size={12} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}>
+            {t("botGraph.topologyAutoFoldedBanner")}
+          </Text>
+        </View>
+      ) : null}
+
+      {showHiddenHistoryHint ? (
+        <Pressable
+          testID="bot-topology-hidden-history-hint"
+          accessibilityRole="button"
+          onPress={handleEnableHistory30d}
+          style={[
+            styles.hintBanner,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.accent },
+          ]}
+        >
+          <Icon name="Clock" size={12} color={theme.colors.accent} />
+          <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent, flex: 1 }}>
+            {t("botGraph.hiddenHistoryHint", { count: hiddenHistoryCount })}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {renderFocusBanner()}
+    </View>
+  );
+
   if (
     topology.members.length === 0 &&
     topology.triggers.length === 0 &&
     topology.bots.length === 0 &&
-    topology.workspaceGroups.length === 0
+    topology.workspaceGroups.length === 0 &&
+    rawThreads.length === 0 &&
+    rawTasks.length === 0 &&
+    rawHandoffTargets.length === 0
   ) {
     return (
-      <View
-        testID="bot-topology-empty"
-        style={[
-          styles.emptyCard,
-          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-        ]}
-      >
-        <Icon name="GitMerge" size={20} color={theme.colors.foregroundMuted} />
-        <Text style={{ fontSize: 13, fontWeight: "600", color: theme.colors.foreground }}>
-          {t("botGraph.topologyEmptyTitle")}
-        </Text>
-        <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}>
-          {t("botGraph.topologyEmptyHint")}
-        </Text>
+      <View style={styles.emptyWrap}>
+        {showHiddenHistoryHint ? (
+          <Pressable
+            testID="bot-topology-hidden-history-hint"
+            accessibilityRole="button"
+            onPress={handleEnableHistory30d}
+            style={[
+              styles.hintBanner,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.accent },
+            ]}
+          >
+            <Icon name="Clock" size={12} color={theme.colors.accent} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent, flex: 1 }}>
+              {t("botGraph.hiddenHistoryHint", { count: hiddenHistoryCount })}
+            </Text>
+          </Pressable>
+        ) : null}
+        <View
+          testID="bot-topology-empty"
+          style={[
+            styles.emptyCard,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="GitMerge" size={20} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: 13, fontWeight: "600", color: theme.colors.foreground }}>
+            {t("botGraph.topologyEmptyTitle")}
+          </Text>
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}>
+            {t("botGraph.topologyEmptyHint")}
+          </Text>
+        </View>
       </View>
     );
   }
@@ -588,9 +1462,9 @@ export function BotTopologyView({
   };
 
   if (!isWideCanvas || !canvasLayout) {
-    const botToBotEdges = visibleEdges.filter(
-      (e) => e.kind === "bot_bot_active" || e.kind === "bot_bot_history_30d",
-    );
+    const interactiveEdges = filteredEdges.filter(isInteractiveEdgeCapsule);
+    const expandedNarrowTasks = (effectiveTopology.tasks ?? []).filter((tk) => tk.isExpanded);
+    const handoffTargets = effectiveTopology.handoffTargets ?? [];
 
     const renderArchivedChip = (wg: BotGraphTopologyWorkspaceGroup) => {
       if (wg.archivedCount <= 0) return null;
@@ -612,9 +1486,19 @@ export function BotTopologyView({
       );
     };
 
+    const resolveEdgeEndpointLabel = (nodeKey: string): string =>
+      botByKey.get(nodeKey)?.shortName ??
+      botByKey.get(nodeKey)?.name ??
+      threadByKey.get(nodeKey)?.title ??
+      taskByKey.get(nodeKey)?.title ??
+      handoffTargetByKey.get(nodeKey)?.label ??
+      memberByKey.get(nodeKey)?.name ??
+      triggerByKey.get(nodeKey)?.label ??
+      nodeKey;
+
     return (
       <ScrollView style={styles.narrowScroll} contentContainerStyle={styles.narrowContent}>
-        {renderFocusBanner()}
+        {renderToolbarAndBanners()}
 
         <Pressable
           accessibilityRole="button"
@@ -829,22 +1713,89 @@ export function BotTopologyView({
                       </Text>
                     ) : null}
                   </Pressable>
-                  {renderBotCardThreads(b)}
+                  {(() => {
+                    const botThreads = (effectiveTopology.threads ?? []).filter(
+                      (thr) => thr.botId === b.botId,
+                    );
+                    if (botThreads.length === 0) {
+                      return renderBotCardThreads(b);
+                    }
+                    const expandedThreadsForBot = botThreads.filter((thr) => thr.isExpanded);
+                    const foldedCount = botThreads.length - expandedThreadsForBot.length;
+                    const totalThreads = Math.max(b.activeThreadCount ?? 0, botThreads.length);
+                    return (
+                      <>
+                        {renderFirstClassBotThreadSummaryRow(
+                          b,
+                          totalThreads,
+                          expandedThreadsForBot.length > 0,
+                        )}
+                        {expandedThreadsForBot.length > 0 ? (
+                          <View
+                            testID={`bot-card-threads-list-${b.botId}`}
+                            style={[
+                              styles.expandedThreadsWrap,
+                              { borderTopColor: theme.colors.border },
+                            ]}
+                          >
+                            {expandedThreadsForBot.map((thr) => (
+                              <Pressable
+                                key={thr.nodeKey}
+                                testID={`graph-node-${thr.nodeKey}`}
+                                accessibilityRole="button"
+                                onPress={() => onSelect({ kind: "thread", thread: thr })}
+                                style={[
+                                  styles.botThreadSubRow,
+                                  {
+                                    backgroundColor: theme.colors.surface0,
+                                    borderColor: thr.needsReply
+                                      ? theme.colors.statusWarning
+                                      : theme.colors.border,
+                                    opacity: nodeOpacity(thr.nodeKey),
+                                  },
+                                ]}
+                              >
+                                {renderThreadCardContent(thr)}
+                              </Pressable>
+                            ))}
+                            {foldedCount > 0 ? (
+                              <Pressable
+                                testID={`bot-card-threads-overflow-${b.botId}`}
+                                accessibilityRole="button"
+                                onPress={() => onSelect({ kind: "bot", bot: b })}
+                                style={[
+                                  styles.overflowThreadsBtn,
+                                  {
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface0,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: "600",
+                                    color: theme.colors.accent,
+                                  }}
+                                >
+                                  {t("botGraph.botThreadsOverflow", { count: foldedCount })}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        ) : null}
+                      </>
+                    );
+                  })()}
                 </View>
               );
             })}
 
-            {botToBotEdges.length > 0 ? (
+            {interactiveEdges.length > 0 ? (
               <View style={styles.connectorPillsWrap}>
-                {botToBotEdges.map((edge) => {
-                  const fromName =
-                    botByKey.get(edge.fromNodeKey)?.shortName ??
-                    botByKey.get(edge.fromNodeKey)?.name ??
-                    edge.fromNodeKey;
-                  const toName =
-                    botByKey.get(edge.toNodeKey)?.shortName ??
-                    botByKey.get(edge.toNodeKey)?.name ??
-                    edge.toNodeKey;
+                {interactiveEdges.map((edge) => {
+                  const fromName = resolveEdgeEndpointLabel(edge.fromNodeKey);
+                  const toName = resolveEdgeEndpointLabel(edge.toNodeKey);
                   const color = resolveEdgeStrokeColor(edge, theme);
                   return (
                     <Pressable
@@ -857,13 +1808,13 @@ export function BotTopologyView({
                         {
                           borderColor: color,
                           backgroundColor: theme.colors.surface0,
-                          borderStyle: edge.kind === "bot_bot_history_30d" ? "dashed" : "solid",
+                          borderStyle: isHistoryEdge(edge) ? "dashed" : "solid",
                         },
                       ]}
                     >
                       <Icon name="ArrowRightLeft" size={11} color={color} />
                       <Text style={{ fontSize: 11, color }}>
-                        {fromName} → {toName} ({edge.count})
+                        {`${t(getTopologyEdgeKindLabelKey(edge.kind))} · ${fromName} → ${toName} (${edge.count})`}
                       </Text>
                     </Pressable>
                   );
@@ -871,6 +1822,55 @@ export function BotTopologyView({
               </View>
             ) : null}
           </View>
+        ) : null}
+
+        {expandedNarrowTasks.length > 0 ? (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setTierTasksOpen((v) => !v)}
+              style={[styles.tierSectionHeader, { borderColor: theme.colors.border }]}
+            >
+              <Icon
+                name={tierTasksOpen ? "ChevronDown" : "ChevronRight"}
+                size={13}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text style={[styles.tierTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.tierTasksHeader")} ({expandedNarrowTasks.length})
+              </Text>
+            </Pressable>
+            {tierTasksOpen ? (
+              <View style={styles.cardList}>
+                {expandedNarrowTasks.map((task) => {
+                  let borderColor = theme.colors.border;
+                  if (selectedKey === task.nodeKey) {
+                    borderColor = theme.colors.accent;
+                  } else if (task.driftState === "needs_review") {
+                    borderColor = theme.colors.statusDanger;
+                  }
+                  return (
+                    <Pressable
+                      key={task.nodeKey}
+                      testID={`graph-node-${task.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "topology_task", task })}
+                      style={[
+                        styles.compactTaskCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor,
+                          opacity: nodeOpacity(task.nodeKey),
+                        },
+                      ]}
+                    >
+                      {renderTaskCardContent(task)}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+          </>
         ) : null}
 
         <Pressable
@@ -884,7 +1884,8 @@ export function BotTopologyView({
             color={theme.colors.foregroundMuted}
           />
           <Text style={[styles.tierTitle, { color: theme.colors.foreground }]}>
-            {t("botGraph.tier2Header")} ({topology.workspaceGroups.length})
+            {hasFirstClassModel ? t("botGraph.tierOutboundHeader") : t("botGraph.tier2Header")} (
+            {topology.workspaceGroups.length + handoffTargets.length})
           </Text>
         </Pressable>
         {tier2Open ? (
@@ -938,6 +1939,27 @@ export function BotTopologyView({
                 {renderArchivedChip(wg)}
               </View>
             ))}
+            {handoffTargets.map((target) => (
+              <Pressable
+                key={target.nodeKey}
+                testID={`graph-node-${target.nodeKey}`}
+                accessibilityRole="button"
+                onPress={() => onSelect({ kind: "handoff_target", target })}
+                style={[
+                  styles.compactTaskCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor:
+                      selectedKey === target.nodeKey
+                        ? theme.colors.accent
+                        : theme.colors.statusWarning,
+                    opacity: nodeOpacity(target.nodeKey),
+                  },
+                ]}
+              >
+                {renderHandoffTargetContent(target)}
+              </Pressable>
+            ))}
           </View>
         ) : null}
       </ScrollView>
@@ -959,15 +1981,23 @@ export function BotTopologyView({
     };
   });
 
-  const tierLabels = [
-    t("botGraph.tier0Header"),
-    t("botGraph.tier1Header"),
-    t("botGraph.tier2Header"),
-  ];
+  const tierLabels =
+    canvasLayout.tierHeaders.length === 4
+      ? [
+          t("botGraph.tier0Header"),
+          t("botGraph.tier1Header"),
+          t("botGraph.tierTasksHeader"),
+          t("botGraph.tierOutboundHeader"),
+        ]
+      : [
+          t("botGraph.tier0Header"),
+          t("botGraph.tier1Header"),
+          hasFirstClassModel ? t("botGraph.tierOutboundHeader") : t("botGraph.tier2Header"),
+        ];
 
   return (
     <View style={styles.wideWrap}>
-      {renderFocusBanner()}
+      {renderToolbarAndBanners()}
       <ScrollView horizontal style={styles.wideScroll}>
         <ScrollView style={styles.wideVerticalScroll}>
           <View
@@ -1226,8 +2256,116 @@ export function BotTopologyView({
                       </Text>
                     ) : null}
                   </Pressable>
-                  {renderBotCardThreads(b)}
+                  {(() => {
+                    const botFirstClassThreads = (effectiveTopology.threads ?? []).filter(
+                      (thr) => thr.botId === b.botId,
+                    );
+                    if (botFirstClassThreads.length === 0) {
+                      return renderBotCardThreads(b);
+                    }
+                    const expandedCount = expandedThreadCountByBotId.get(b.botId) ?? 0;
+                    const foldedCount = Math.max(0, botFirstClassThreads.length - expandedCount);
+                    const totalThreads = Math.max(
+                      b.activeThreadCount ?? 0,
+                      botFirstClassThreads.length,
+                    );
+                    return (
+                      <>
+                        {renderFirstClassBotThreadSummaryRow(b, totalThreads, expandedCount > 0)}
+                        {expandedCount > 0 && foldedCount > 0 ? (
+                          <Pressable
+                            testID={`bot-card-threads-overflow-${b.botId}`}
+                            accessibilityRole="button"
+                            onPress={() => onSelect({ kind: "bot", bot: b })}
+                            style={[
+                              styles.absFoldedThreadsFooter,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "600",
+                                color: theme.colors.accent,
+                              }}
+                            >
+                              {t("botGraph.botThreadsOverflow", { count: foldedCount })}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </>
+                    );
+                  })()}
                 </View>
+              );
+            })}
+
+            {canvasLayout.threadRects.map((rect) => {
+              const thr = threadByKey.get(rect.nodeKey);
+              if (!thr) return null;
+              let borderColor = theme.colors.border;
+              if (selectedKey === rect.nodeKey) {
+                borderColor = theme.colors.accent;
+              } else if (thr.needsReply) {
+                borderColor = theme.colors.statusWarning;
+              }
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "thread", thread: thr })}
+                  style={[
+                    styles.absThreadCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor,
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  {renderThreadCardContent(thr)}
+                </Pressable>
+              );
+            })}
+
+            {canvasLayout.taskRects.map((rect) => {
+              const task = taskByKey.get(rect.nodeKey);
+              if (!task) return null;
+              let borderColor = theme.colors.border;
+              if (selectedKey === rect.nodeKey) {
+                borderColor = theme.colors.accent;
+              } else if (task.driftState === "needs_review") {
+                borderColor = theme.colors.statusDanger;
+              }
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "topology_task", task })}
+                  style={[
+                    styles.absTaskCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor,
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  {renderTaskCardContent(task)}
+                </Pressable>
               );
             })}
 
@@ -1367,10 +2505,38 @@ export function BotTopologyView({
               );
             })}
 
+            {canvasLayout.handoffTargetRects.map((rect) => {
+              const target = handoffTargetByKey.get(rect.nodeKey);
+              if (!target) return null;
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "handoff_target", target })}
+                  style={[
+                    styles.absCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor:
+                        selectedKey === rect.nodeKey
+                          ? theme.colors.accent
+                          : theme.colors.statusWarning,
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  {renderHandoffTargetContent(target)}
+                </Pressable>
+              );
+            })}
+
             {canvasLayout.edgePaths.map((ep) => {
-              const isBotEdge =
-                ep.edge.kind === "bot_bot_active" || ep.edge.kind === "bot_bot_history_30d";
-              if (!isBotEdge && ep.edge.count <= 1 && ep.edge.severity === "normal") {
+              if (!isInteractiveEdgeCapsule(ep.edge)) {
                 return null;
               }
               const color = resolveEdgeStrokeColor(ep.edge, theme);
@@ -1658,6 +2824,100 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     borderRadius: 4,
     borderWidth: 1,
+    flexShrink: 0,
+  },
+  toolbarStack: {
+    gap: 6,
+  },
+  chipBarRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  filterChip: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  focusRootChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  hintBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  emptyWrap: {
+    gap: 8,
+  },
+  absThreadCard: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    justifyContent: "center",
+    gap: 2,
+  },
+  absFoldedThreadsFooter: {
+    position: "absolute",
+    left: 10,
+    right: 10,
+    bottom: 6,
+    height: 22,
+    borderWidth: 1,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  absTaskCard: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    justifyContent: "space-between",
+  },
+  compactTaskCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    gap: 4,
+  },
+  taskCardTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  taskCardMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  compactBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
     flexShrink: 0,
   },
 });

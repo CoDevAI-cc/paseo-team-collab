@@ -142,7 +142,7 @@ const SHOTS = [
     height: 820,
   },
   {
-    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    query: "view=bot-graph&tab=task_flow",
     file: "bot-graph-flow.png",
     width: 1280,
     height: 820,
@@ -226,7 +226,7 @@ const VERIFY_SHOTS = [
     height: 820,
   },
   {
-    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    query: "view=bot-graph&tab=task_flow",
     file: "bot-graph-flow-dark.png",
     width: 1280,
     height: 820,

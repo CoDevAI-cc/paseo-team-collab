@@ -749,6 +749,7 @@ export interface FocusBotTaskRequest {
   readonly hostId: string;
   readonly botId: string;
   readonly taskId: string;
+  readonly direction?: BotTaskListDirection;
   readonly seq: number;
 }
 
@@ -2166,6 +2167,7 @@ export function requestFocusBotTask(target: {
   hostId: string;
   botId: string;
   taskId: string;
+  direction?: BotTaskListDirection;
 }): void {
   const hostId = target.hostId.trim();
   const botId = target.botId.trim();
@@ -2177,6 +2179,7 @@ export function requestFocusBotTask(target: {
     hostId,
     botId,
     taskId,
+    ...(target.direction ? { direction: target.direction } : {}),
     seq: state.nextSeq,
   });
   state.pendingFocusBotTask = req;
@@ -2192,16 +2195,23 @@ export function requestFocusBotTask(target: {
   }
 }
 
-export function consumePendingFocusBotTask(hostId: string, botId: string): string | null {
+export function consumePendingFocusBotTaskRequest(
+  hostId: string,
+  botId: string,
+): FocusBotTaskRequest | null {
   const state = getRegistryState();
   const pending = state.pendingFocusBotTask;
   if (!pending) return null;
   if (pending.hostId === hostId && pending.botId === botId) {
     state.pendingFocusBotTask = null;
     state.preferredSnapshotActorMemberId = null;
-    return pending.taskId;
+    return pending;
   }
   return null;
+}
+
+export function consumePendingFocusBotTask(hostId: string, botId: string): string | null {
+  return consumePendingFocusBotTaskRequest(hostId, botId)?.taskId ?? null;
 }
 
 export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => void): () => void {
@@ -2369,7 +2379,18 @@ export function openHostBotWorkbench(params: {
   focusTaskId?: string;
 }): boolean {
   const entry = getTeamCollabHostEntry(params.hostId);
+  const bridgeFocusTask = () => {
+    const cleanTaskId = params.focusTaskId?.trim();
+    if (!cleanTaskId) return;
+    requestFocusBotTask({
+      hostId: params.hostId,
+      botId: params.botId,
+      taskId: cleanTaskId,
+      ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
+    });
+  };
   if (entry?.openBotWorkbench) {
+    bridgeFocusTask();
     entry.openBotWorkbench(params);
     return true;
   }
@@ -2377,6 +2398,7 @@ export function openHostBotWorkbench(params: {
   if (!fallback?.openBotWorkbench) {
     return false;
   }
+  bridgeFocusTask();
   fallback.openBotWorkbench(params);
   return true;
 }

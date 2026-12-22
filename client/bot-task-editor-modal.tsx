@@ -3,8 +3,10 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_TASK_MAX_ACCEPTANCE_CRITERIA,
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
+  normalizeAcceptanceCriteria,
   resolveBotThreadKind,
   type BotDefinition,
   type BotTaskAcceptanceCriterion,
@@ -60,8 +62,8 @@ function normalizeTokenList(values: readonly string[]): string[] {
   return Array.from(new Set(values.map((s) => s.trim()).filter(Boolean)));
 }
 
-function extractCriterionTextList(
-  values: readonly (BotTaskAcceptanceCriterion | string)[],
+export function extractCriterionTextList(
+  values: readonly BotTaskAcceptanceCriterionInput[],
 ): string[] {
   const out: string[] = [];
   for (let i = 0; i < values.length; i += 1) {
@@ -72,13 +74,13 @@ function extractCriterionTextList(
   return out;
 }
 
-function mapCriterionLinesPreservingState(
+export function mapCriterionLinesPreservingState(
   lines: readonly string[],
   existing: readonly BotTaskAcceptanceCriterion[],
 ): BotTaskAcceptanceCriterionInput[] {
   const usedIndices = new Set<number>();
   const out: BotTaskAcceptanceCriterionInput[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0; i < lines.length && out.length < BOT_TASK_MAX_ACCEPTANCE_CRITERIA; i += 1) {
     const text = lines[i]!.trim();
     if (!text) continue;
     let matched: BotTaskAcceptanceCriterion | null = null;
@@ -223,34 +225,10 @@ export function BotTaskEditorModal({
       const cleanBlocked = (editingTask.blockedReason ?? "").trim();
       const cleanSpec = (editingTask.openspecRef ?? "").trim();
       const normDeps = normalizeTokenList(editingTask.dependsOn);
-      const normCriteria = extractCriterionTextList(editingTask.acceptanceCriteria);
-      const initialCriteriaItems: BotTaskAcceptanceCriterion[] = [];
-      for (let i = 0; i < editingTask.acceptanceCriteria.length; i += 1) {
-        const entry = editingTask.acceptanceCriteria[i] as
-          | BotTaskAcceptanceCriterion
-          | string
-          | undefined;
-        if (typeof entry === "string") {
-          const text = entry.trim();
-          if (text) {
-            initialCriteriaItems.push({
-              id: `ac_${i}`,
-              text,
-              done: false,
-              doneAt: null,
-              doneBy: null,
-            });
-          }
-        } else if (entry && entry.text.trim()) {
-          initialCriteriaItems.push({
-            id: entry.id,
-            text: entry.text.trim(),
-            done: Boolean(entry.done),
-            doneAt: entry.doneAt ?? null,
-            doneBy: entry.doneBy ?? null,
-          });
-        }
-      }
+      const initialCriteriaItems = normalizeAcceptanceCriteria(
+        editingTask.acceptanceCriteria as readonly BotTaskAcceptanceCriterionInput[],
+      );
+      const normCriteria = initialCriteriaItems.map((item) => item.text);
       const initThreadId = editingTask.sourceThreadId ?? null;
       initialDraftRef.current = {
         status: editingTask.status,
@@ -551,10 +529,12 @@ export function BotTaskEditorModal({
           ...(blockedReason.trim() ? { blockedReason: blockedReason.trim() } : {}),
           ...(parsedCriteria.length > 0
             ? {
-                acceptanceCriteria: parsedCriteria.map((text) => ({
-                  text,
-                  done: false,
-                })),
+                acceptanceCriteria: parsedCriteria
+                  .slice(0, BOT_TASK_MAX_ACCEPTANCE_CRITERIA)
+                  .map((text) => ({
+                    text,
+                    done: false,
+                  })),
               }
             : {}),
           ...(selectedThreadId ? { sourceThreadId: selectedThreadId } : {}),

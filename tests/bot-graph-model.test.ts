@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphRootTaskChoiceSchema,
   BotGraphTopologyPayloadSchema,
+  BotGraphTopologyTaskNodeSchema,
   buildSplitTopologyEdges,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
@@ -1232,5 +1234,48 @@ describe("shared/bot-graph-model", () => {
     );
     expect(stacked.edgePaths).toHaveLength(1);
     expect(stacked.edgePaths[0]!.isDashed).toBe(true);
+  });
+
+  it("keeps topology driftReason and root subtreePendingRollupTasks optional and backward-compatible", () => {
+    const baseTask = {
+      nodeKey: "task:t1",
+      taskId: "t1",
+      rootTaskId: "t1",
+      ownerBotId: "b1",
+      title: "Task 1",
+      status: "in_progress",
+    };
+    expect(BotGraphTopologyTaskNodeSchema.parse(baseTask).driftReason).toBeUndefined();
+    expect(
+      BotGraphTopologyTaskNodeSchema.parse({ ...baseTask, driftReason: "invalid_reason" })
+        .driftReason,
+    ).toBeNull();
+    expect(
+      BotGraphTopologyTaskNodeSchema.parse({
+        ...baseTask,
+        driftReason: "subtree_finished_unconfirmed",
+      }).driftReason,
+    ).toBe("subtree_finished_unconfirmed");
+
+    const baseChoice = {
+      rootTaskId: "r1",
+      title: "Root 1",
+      status: "in_progress",
+      priority: "normal",
+      ownerBotId: "b1",
+      ownerBotName: "Bot 1",
+      updatedAt: "2026-12-22T01:00:00.000Z",
+    };
+    expect(
+      BotGraphRootTaskChoiceSchema.parse(baseChoice).subtreePendingRollupTasks,
+    ).toBeUndefined();
+    expect(
+      BotGraphRootTaskChoiceSchema.parse({ ...baseChoice, subtreePendingRollupTasks: -2 })
+        .subtreePendingRollupTasks,
+    ).toBe(0);
+    expect(
+      BotGraphRootTaskChoiceSchema.parse({ ...baseChoice, subtreePendingRollupTasks: 2 })
+        .subtreePendingRollupTasks,
+    ).toBe(2);
   });
 });

@@ -24,6 +24,7 @@ import {
   setPreviewBotGraphNavigationHandler,
   setPreviewBotNavigationHandler,
 } from "./host";
+import type { BotGraphViewMode, BotTaskListDirection } from "../shared/contracts";
 import {
   buildShowcaseCrossHostProbe,
   SHOWCASE_BOTS,
@@ -60,8 +61,23 @@ const activeBotParam = search.get("activeBot")?.trim() || null;
 const botIdParam = search.get("botId")?.trim() || null;
 const showHiddenBotsParam = search.get("showHiddenBots") === "1";
 const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
-const graphTabParam = search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
+const tasksDirectionRaw = search.get("tasksDirection")?.trim() || null;
+const tasksDirectionParam: BotTaskListDirection | undefined =
+  tasksDirectionRaw === "outbound" || tasksDirectionRaw === "received"
+    ? tasksDirectionRaw
+    : undefined;
+const graphTabParam: BotGraphViewMode =
+  search.get("tab")?.trim() === "topology" ? "topology" : "task_flow";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
+const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
+const graphRootTaskIdsParam = graphRootTaskIdsRaw
+  ? graphRootTaskIdsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(",")
+  : "";
+const graphTaskIdParam = search.get("taskId")?.trim() || null;
 const groupByParam = search.get("groupBy")?.trim() || null;
 if (view === "sidebar") {
   updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
@@ -126,12 +142,15 @@ function SingleView({
     botId: string;
     threadId?: string;
     inspectorTab?: string;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   };
   graphParams?: {
     hostId: string;
     tab?: string;
     rootTaskId?: string;
+    rootTaskIds?: string;
+    taskId?: string;
     focusBotId?: string;
   };
 }) {
@@ -169,6 +188,8 @@ function SingleView({
       hostId: "mac-studio-01",
       tab: graphTabParam,
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
+      ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
+      ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
     };
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
@@ -192,6 +213,9 @@ function SingleView({
         ? { hostId: matchedParamBot.hostId, botId: matchedParamBot.bot.id }
         : (botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" })),
       ...(inspectorTabParam && !botParams?.inspectorTab ? { inspectorTab: inspectorTabParam } : {}),
+      ...(tasksDirectionParam && !botParams?.tasksDirection
+        ? { tasksDirection: tasksDirectionParam }
+        : {}),
     };
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
@@ -329,20 +353,26 @@ function PreviewApp() {
     botId: string;
     threadId?: string;
     inspectorTab?: string;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }>({
     hostId: "mac-studio-01",
     botId: "release-conductor",
+    ...(tasksDirectionParam ? { tasksDirection: tasksDirectionParam } : {}),
   });
   const [graphTarget, setGraphTarget] = useState<{
     hostId: string;
     tab?: string;
     rootTaskId?: string;
+    rootTaskIds?: string;
+    taskId?: string;
     focusBotId?: string;
   }>({
     hostId: "mac-studio-01",
     tab: graphTabParam,
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
+    ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
+    ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
   });
 
   setPreviewBotNavigationHandler((target) => {
@@ -350,7 +380,14 @@ function PreviewApp() {
     setTab("bots");
   });
   setPreviewBotGraphNavigationHandler((target) => {
-    setGraphTarget(target);
+    setGraphTarget({
+      hostId: target.hostId,
+      ...(target.tab ? { tab: target.tab } : {}),
+      ...(target.rootTaskId ? { rootTaskId: target.rootTaskId } : {}),
+      ...(target.rootTaskIds?.length ? { rootTaskIds: target.rootTaskIds.join(",") } : {}),
+      ...(target.taskId ? { taskId: target.taskId } : {}),
+      ...(target.focusBotId ? { focusBotId: target.focusBotId } : {}),
+    });
     setTab("bot-graph");
   });
 

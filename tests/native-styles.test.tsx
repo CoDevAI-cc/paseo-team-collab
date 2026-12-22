@@ -838,6 +838,24 @@ describe("native-safe styles across all client UI surfaces", () => {
         moreBtn!.props.onPress();
       });
       assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[more-menu](${platform})`);
+      const expandBtn = tasksPanelTree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-task-expand-btn-") &&
+          typeof n.props?.onPress === "function",
+      )[0];
+      expect(expandBtn).toBeDefined();
+      await act(async () => {
+        expandBtn!.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[expanded](${platform})`);
+      const outboundBtn = tasksPanelTree.root.find(
+        (n) => n.props?.testID === "bot-tasks-direction-outbound",
+      );
+      await act(async () => {
+        outboundBtn.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[outbound](${platform})`);
 
       const taskEditorTree = await renderAndFlush(
         <BotTaskEditorModal
@@ -940,6 +958,139 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(graphDrawerTree.root, `BotGraphDetailDrawer(${platform})`);
       assertNoSvg(graphDrawerTree.root, "BotGraphDetailDrawer");
+
+      const graphScreenDefaultFlowTree = await renderAndFlush(
+        <BotGraphScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ hostId: "mac-studio-01", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(
+        graphScreenDefaultFlowTree.root,
+        `BotGraphScreen[default-task-flow](${platform})`,
+      );
+      assertNoSvg(graphScreenDefaultFlowTree.root, "BotGraphScreen[default-task-flow]");
+
+      const secondRootNode = {
+        ...showcaseFlow.tasks[0]!,
+        taskId: "tsk_native_root_2",
+        rootTaskId: "tsk_native_root_2",
+        parentTaskId: null,
+        title: "Second Root Native Check",
+        executorKind: "bot" as const,
+        executorKinds: ["bot" as const, "agent" as const],
+        delegationRunCount: 2,
+        reopenCount: 1,
+        delegationDepth: 2,
+        delegationDepthLimitReached: true,
+        driftState: "pending_confirm" as const,
+        driftReason: "subtree_finished_unconfirmed" as const,
+        progress: {
+          self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+          subtree: {
+            total: 2,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 2,
+            cancelled: 0,
+            failed: 0,
+            effectiveTotal: 2,
+            blockedReasons: [],
+            settled: true,
+            stuck: false,
+          },
+          execution: {
+            agentActive: 0,
+            agentTerminal: 1,
+            agentFailed: 0,
+            delegationActive: 0,
+            delegationSettled: 1,
+            delegationFailed: 0,
+            handoffActive: 0,
+            handoffSettled: 0,
+            pendingPermissions: 0,
+          },
+        },
+      };
+      const multiRootFlowPayload = {
+        ...showcaseFlow,
+        rootTaskIds: ["tsk_checkout_cutover", "tsk_native_root_2"],
+        tasks: [...showcaseFlow.tasks, secondRootNode],
+        rootGroups: [
+          {
+            rootTaskId: "tsk_checkout_cutover",
+            rootTask: showcaseFlow.rootTask,
+            tasks: showcaseFlow.tasks,
+            lanes: showcaseFlow.lanes,
+            edges: showcaseFlow.edges,
+          },
+          {
+            rootTaskId: "tsk_native_root_2",
+            rootTask: secondRootNode,
+            tasks: [secondRootNode],
+            lanes: [showcaseFlow.lanes[0]!],
+            edges: [],
+          },
+        ],
+        crossRootEdges: [
+          {
+            edgeKey: "depends_on:tsk_checkout_cutover->tsk_native_root_2",
+            kind: "depends_on" as const,
+            fromTaskId: "tsk_checkout_cutover",
+            toTaskId: "tsk_native_root_2",
+            satisfied: false,
+            crossBot: false,
+          },
+        ],
+        truncatedTaskCount: 3,
+      };
+      const multiFlowTree = await renderAndFlush(
+        <BotTaskFlowView
+          rootTaskChoices={showcaseTopo.rootTaskChoices}
+          selectedRootTaskIds={["tsk_checkout_cutover", "tsk_native_root_2"]}
+          maxRootsHintVisible
+          flow={multiRootFlowPayload}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId="tsk_native_root_2"
+          containerWidth={360}
+          compactLayout
+          theme={previewHost.theme}
+          onToggleRootTask={() => {}}
+          onRemoveRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      assertNativeSafeTree(multiFlowTree.root, `BotTaskFlowView[multi-root-compact](${platform})`);
+      assertNoSvg(multiFlowTree.root, "BotTaskFlowView[multi-root-compact]");
+
+      const taskDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: secondRootNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={showcaseTopo}
+          flow={multiRootFlowPayload}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[task_node](${platform})`);
+      assertNoSvg(taskDrawerTree.root, "BotGraphDetailDrawer[task_node]");
 
       // 10. WorkspaceOwnerBadge
       const ownerBadgeTree = await renderAndFlush(
@@ -2174,6 +2325,214 @@ describe("native-safe styles across all client UI surfaces", () => {
         />,
       );
       assertNativeSafeTree(tasksPopoverTree.root, `TasksHeaderPopover(${platform})`);
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders 4-stage first-class BotTopologyView and thread/task/handoff BotGraphDetailDrawer safely on %s with zero svg elements",
+    async (platform) => {
+      setPlatformOs(platform);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const layout = makeLayout(platform);
+      const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+      const threadNode = {
+        nodeKey: "thread:thr_native_1",
+        threadId: "thr_native_1",
+        botId: "release-conductor",
+        agentId: "ag_native_1",
+        title: "Native Thread",
+        kind: "human" as const,
+        triggerSource: "member" as const,
+        lifecycleState: "active" as const,
+        runtimeStatus: "running" as const,
+        isPrimary: true,
+        needsReply: false,
+        waitingSince: null,
+        waitingDurationMs: null,
+        lastActivityAt: "2026-12-21T10:00:00.000Z",
+        taskCount: 1,
+        outboundCount: 1,
+        foldedTaskCount: 0,
+        isExpanded: true,
+        relatedRootTaskIds: ["root_native_1"],
+      };
+      const taskNode = {
+        nodeKey: "task:tsk_native_1",
+        taskId: "tsk_native_1",
+        rootTaskId: "root_native_1",
+        threadId: "thr_native_1",
+        ownerBotId: "release-conductor",
+        title: "Native Task",
+        status: "in_progress" as const,
+        driftState: "pending_confirm" as const,
+        driftReason: "subtree_finished_unconfirmed" as const,
+        executorKind: "bot" as const,
+        delegationDepth: 2,
+        delegationDepthLimitReached: true,
+        delegationRunCount: 1,
+        reopenCount: 1,
+        isExpanded: true,
+      };
+      const handoffNode = {
+        nodeKey: "handoff_team:ops",
+        targetKind: "team" as const,
+        targetId: "ops",
+        label: "Ops Team",
+        activeCount: 1,
+        relatedTaskIds: ["tsk_native_1"],
+        relatedRootTaskIds: ["root_native_1"],
+      };
+      const firstClassTopo = {
+        ...baseTopo,
+        bots: baseTopo.bots.slice(0, 2),
+        threads: [threadNode],
+        tasks: [taskNode],
+        handoffTargets: [handoffNode],
+        edges: [
+          {
+            edgeKey: "handoff:active:task:tsk_native_1->handoff_team:ops",
+            kind: "handoff" as const,
+            layer: "active" as const,
+            fromNodeKey: "task:tsk_native_1",
+            toNodeKey: "handoff_team:ops",
+            count: 1,
+            severity: "normal" as const,
+            rootTaskIds: ["root_native_1"],
+            items: [
+              {
+                kind: "handoff" as const,
+                id: "ho_n1",
+                title: "Native handoff",
+                status: "active",
+                rootTaskId: "root_native_1",
+                createdAt: "2026-12-21T10:00:00.000Z",
+              },
+            ],
+          },
+          {
+            edgeKey: "delegation:history_30d:thread:thr_native_1->bot:qa-triage",
+            kind: "delegation" as const,
+            layer: "history_30d" as const,
+            fromNodeKey: "thread:thr_native_1",
+            toNodeKey: "bot:qa-triage",
+            count: 2,
+            severity: "normal" as const,
+            rootTaskIds: [],
+            items: [],
+          },
+        ],
+        rootTaskChoices: [
+          {
+            rootTaskId: "root_native_1",
+            title: "Native Root",
+            status: "in_progress" as const,
+            priority: "normal" as const,
+            ownerBotId: "release-conductor",
+            ownerBotName: "Release Conductor",
+            totalTasks: 2,
+            activeTasks: 1,
+            blockedTasks: 0,
+            driftAlertTasks: 0,
+            pendingConfirmTasks: 1,
+            subtreePendingRollupTasks: 1,
+            updatedAt: "2026-12-21T10:00:00.000Z",
+          },
+        ],
+        autoFolded: true,
+        hiddenHistoryEdgeCount: 2,
+      };
+
+      const topoWideTree = await renderAndFlush(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId="root_native_1"
+          focusRootTaskIds={["root_native_1"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(topoWideTree.root, `BotTopologyView[4-stage-wide](${platform})`);
+      expect(topoWideTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+
+      const topoNarrowTree = await renderAndFlush(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId="root_native_1"
+          focusRootTaskIds={["root_native_1"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={390}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(topoNarrowTree.root, `BotTopologyView[4-stage-narrow](${platform})`);
+      expect(topoNarrowTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+
+      const threadDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "thread", thread: threadNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(threadDrawerTree.root, `BotGraphDetailDrawer[thread](${platform})`);
+
+      const taskDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "topology_task", task: taskNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[topology_task](${platform})`);
+
+      const handoffDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "handoff_target", target: handoffNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(
+        handoffDrawerTree.root,
+        `BotGraphDetailDrawer[handoff_target](${platform})`,
+      );
     },
   );
 });

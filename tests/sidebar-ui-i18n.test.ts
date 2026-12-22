@@ -623,5 +623,91 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect("sortDirectionDesc" in en.sidebarView).toBe(false);
     expect("sortDirectionAsc" in zhCN.sidebarView).toBe(false);
     expect("sortDirectionDesc" in zhCN.sidebarView).toBe(false);
+
+    const requiredBatch4BotKeys: ReadonlyArray<keyof typeof en.bots> = [
+      "tasksDirectionReceived",
+      "tasksDirectionOutbound",
+      "tasksTriggerUser",
+      "tasksTriggerDelegation",
+      "tasksTriggerSchedule",
+      "tasksTriggerEvent",
+      "tasksExecutorSelf",
+      "tasksExecutorBot",
+      "tasksExecutorAgent",
+      "tasksExecutorMember",
+      "tasksLegacyUnattachedGroup",
+      "tasksLegacyAttachRootAction",
+      "tasksDelegationRunsSection",
+      "tasksDelegationAttempt",
+      "tasksReopenHistoryCount",
+      "tasksDepthLimitBadge",
+      "tasksAutoBackfillBadge",
+      "tasksJumpToCallerBot",
+      "tasksJumpToTargetBot",
+      "tasksLinkedThreadsMore",
+      "tasksProgressSummary",
+      "tasksProgressPendingRollup",
+      "tasksProgressCancelledChip",
+      "tasksProgressSelfChip",
+      "tasksProgressSubtreeChip",
+      "tasksChecklistProgress",
+      "tasksProgressNoteAction",
+      "tasksProgressNotePlaceholder",
+      "tasksCompletedItemsSection",
+      "tasksPriorDeliveryBadge",
+    ];
+    for (const key of requiredBatch4BotKeys) {
+      expect(en.bots[key], `Missing en.bots.${key}`).toBeTruthy();
+      expect(zhCN.bots[key], `Missing zh-CN.bots.${key}`).toBeTruthy();
+    }
+
+    const requiredBatch5BotGraphKeys: ReadonlyArray<keyof typeof en.botGraph> = [
+      "subtreePendingConfirmBadge",
+      "drawerSectionSelf",
+      "drawerSectionSubtree",
+      "drawerSectionCompleted",
+      "flowRootSelectorLabel",
+      "flowMaxRootsHint",
+      "flowTruncatedNodesHint",
+      "flowCrossRootDepLegend",
+      "flowRootSelectedCount",
+      "flowRootBlockSummary",
+      "flowRootBlockCollapseA11y",
+      "flowRootBlockRemoveA11y",
+      "flowDepthLimitShort",
+      "focusMultiRootsCount",
+    ];
+    for (const key of requiredBatch5BotGraphKeys) {
+      expect(en.botGraph[key], `Missing en.botGraph.${key}`).toBeTruthy();
+      expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
+    }
+
+    const requiredBatch6BotGraphKeys: ReadonlyArray<keyof typeof en.botGraph> = [
+      "edgeKindMemberThread",
+      "edgeKindTriggerThread",
+      "edgeKindThreadTask",
+      "edgeKindDelegation",
+      "edgeKindCrossBotTask",
+      "edgeKindTaskEvent",
+      "edgeKindAgentDispatch",
+      "edgeKindWorkspaceLink",
+      "edgeKindHandoff",
+      "filterEdgeAll",
+      "hiddenHistoryHint",
+      "topologyAutoFoldedBanner",
+      "handoffTargetMember",
+      "handoffTargetTeam",
+      "threadNodeTitle",
+      "tierTasksHeader",
+      "tierOutboundHeader",
+      "threadLinkedTasksSection",
+      "threadOutboundLinksSection",
+      "handoffRelatedWorkspacesSection",
+      "handoffLinksSection",
+    ];
+    for (const key of requiredBatch6BotGraphKeys) {
+      expect(en.botGraph[key], `Missing en.botGraph.${key}`).toBeTruthy();
+      expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
+    }
   });
 });

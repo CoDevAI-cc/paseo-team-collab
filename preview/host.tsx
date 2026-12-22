@@ -41,7 +41,9 @@ import {
   sanitizeAllowedDelegateBotIds,
   type BotGraphViewMode,
   type BotRuntimeSummary,
+  type BotTaskEvent,
   type BotTaskListCounts,
+  type BotTaskListDirection,
   type BotTaskRecord,
   type BotTaskThreadBrief,
   type BotThreadSummary,
@@ -51,6 +53,7 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskDetail,
   buildShowcaseHubBlueprintPreview,
   buildShowcaseHubPromoteResult,
   buildShowcasePendingEvolutions,
@@ -68,6 +71,7 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
+  SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_ONE_LINE_BOT_CREATE,
   SHOWCASE_PROJECTS,
   SHOWCASE_ROSTER_MEMBERS,
@@ -137,6 +141,7 @@ let previewBotNavigationHandler:
       botId: string;
       threadId?: string;
       inspectorTab?: string;
+      tasksDirection?: BotTaskListDirection;
       focusTaskId?: string;
     }) => void)
   | null = null;
@@ -148,6 +153,7 @@ export function setPreviewBotNavigationHandler(
         botId: string;
         threadId?: string;
         inspectorTab?: string;
+        tasksDirection?: BotTaskListDirection;
         focusTaskId?: string;
       }) => void)
     | null,
@@ -160,6 +166,8 @@ let previewBotGraphNavigationHandler:
       hostId: string;
       tab?: BotGraphViewMode;
       rootTaskId?: string;
+      rootTaskIds?: string[];
+      taskId?: string;
       focusBotId?: string;
     }) => void)
   | null = null;
@@ -170,6 +178,8 @@ export function setPreviewBotGraphNavigationHandler(
         hostId: string;
         tab?: BotGraphViewMode;
         rootTaskId?: string;
+        rootTaskIds?: string[];
+        taskId?: string;
         focusBotId?: string;
       }) => void)
     | null,
@@ -460,8 +470,21 @@ export function initShowcaseHostRegistry(): void {
     let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
       hostBotIds.has(t.ownerBotId),
     ).map((t) => ({ ...t }));
+    const previewExtraEventsByTask = new Map<string, BotTaskEvent[]>();
     const computePreviewTaskCounts = (botId?: string): BotTaskListCounts => {
       const scoped = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
+      const outboundActive = previewTasks.filter((task) => {
+        if (task.status === "done" || task.status === "cancelled") return false;
+        if (botId) {
+          return (
+            (task.ownerBotId === botId && (task.executorKind ?? "self") !== "self") ||
+            (task.requesterId === `bot:${botId}` && task.outboundGroupKind === "unattached_legacy")
+          );
+        }
+        return (
+          (task.executorKind ?? "self") !== "self" || task.outboundGroupKind === "unattached_legacy"
+        );
+      }).length;
       let active = 0;
       let pending = 0;
       let inProgress = 0;
@@ -512,6 +535,8 @@ export function initShowcaseHostRegistry(): void {
         driftAlert,
         pendingConfirm,
         waitingPermission,
+        receivedActive: active,
+        outboundActive,
       };
     };
     const isPreviewTerminalTaskStatus = (status: BotTaskRecord["status"]): boolean =>
@@ -1670,7 +1695,34 @@ export function initShowcaseHostRegistry(): void {
       },
       listBotTasks: async (input) => {
         const botId = input?.botId;
-        let items = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : [...previewTasks];
+        const direction: BotTaskListDirection = input?.direction ?? "received";
+        const received = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
+        const outbound = previewTasks.filter((t) =>
+          botId
+            ? (t.ownerBotId === botId && (t.executorKind ?? "self") !== "self") ||
+              (t.requesterId === `bot:${botId}` && t.outboundGroupKind === "unattached_legacy")
+            : (t.executorKind ?? "self") !== "self" || t.outboundGroupKind === "unattached_legacy",
+        );
+        let items: BotTaskRecord[];
+        if (direction === "outbound") {
+          items = [...outbound];
+        } else if (direction === "all") {
+          const seen = new Set<string>();
+          items = [];
+          for (const task of [...received, ...outbound]) {
+            if (seen.has(task.taskId)) continue;
+            seen.add(task.taskId);
+            items.push(task);
+          }
+        } else {
+          items = [...received];
+        }
+        if (input?.rootTaskId) {
+          items = items.filter((t) => t.rootTaskId === input.rootTaskId);
+        }
+        if (input?.sourceThreadId) {
+          items = items.filter((t) => t.sourceThreadId === input.sourceThreadId);
+        }
         if (
           input?.onlyDriftAlert ||
           (input?.driftStates?.length ?? 0) > 0 ||
@@ -1704,10 +1756,18 @@ export function initShowcaseHostRegistry(): void {
           );
         }
         const limit = input?.limit ?? 50;
+        const legacyUnlinkedDelegations =
+          direction === "outbound" || direction === "all"
+            ? SHOWCASE_LEGACY_UNLINKED_DELEGATIONS.filter(
+                (run) =>
+                  hostBotIds.has(run.callerBotId ?? "") && (!botId || run.callerBotId === botId),
+              )
+            : [];
         return {
           hostId,
           tasks: items.slice(0, limit),
           counts: computePreviewTaskCounts(botId),
+          ...(direction === "outbound" || direction === "all" ? { legacyUnlinkedDelegations } : {}),
           nextCursor: null,
         };
       },
@@ -1716,12 +1776,11 @@ export function initShowcaseHostRegistry(): void {
         return {
           found: Boolean(found),
           detail: found
-            ? {
-                task: found,
-                events: [],
-                parentTask: null,
-                childTasks: [],
-              }
+            ? buildShowcaseBotTaskDetail(
+                found,
+                previewTasks,
+                previewExtraEventsByTask.get(found.taskId) ?? [],
+              )
             : null,
           canEdit: Boolean(found && input.actorMemberId),
         };
@@ -1816,6 +1875,63 @@ export function initShowcaseHostRegistry(): void {
                   ),
               )
             : existing.links;
+        const nextParentTaskId =
+          input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId;
+        const attachedParent = nextParentTaskId
+          ? (previewTasks.find((t) => t.taskId === nextParentTaskId) ?? null)
+          : null;
+        let nextRootTaskId = existing.rootTaskId;
+        let nextRootTaskTitle = existing.rootTaskTitle;
+        if (attachedParent) {
+          nextRootTaskId = attachedParent.rootTaskId;
+          nextRootTaskTitle = attachedParent.rootTaskTitle ?? attachedParent.title;
+        } else if (input.parentTaskId === null) {
+          nextRootTaskId = existing.taskId;
+          nextRootTaskTitle = input.title ?? existing.title;
+        }
+        const nextOutboundGroupKind =
+          existing.outboundGroupKind === "unattached_legacy" && attachedParent
+            ? "root"
+            : existing.outboundGroupKind;
+        const nextAcceptanceCriteria =
+          input.acceptanceCriteria !== undefined
+            ? normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+                existing: existing.acceptanceCriteria,
+              })
+            : existing.acceptanceCriteria;
+        const noteText = input.progressNote?.trim() || "";
+        if (noteText) {
+          const prevEvents = previewExtraEventsByTask.get(existing.taskId) ?? [];
+          previewExtraEventsByTask.set(existing.taskId, [
+            {
+              eventId: `ev_prev_note_${Date.now().toString(36)}`,
+              taskId: existing.taskId,
+              eventKind: "progress_note",
+              actorKind: "member",
+              actorId: input.actorMemberId,
+              fromStatus: null,
+              toStatus: null,
+              fromBotId: null,
+              toBotId: null,
+              summary: noteText,
+              detailJson: null,
+              createdAt: now,
+            },
+            ...prevEvents,
+          ]);
+        }
+        const nextProgress = existing.progress
+          ? {
+              ...existing.progress,
+              self: {
+                acceptanceTotal: nextAcceptanceCriteria.length,
+                acceptanceDone: nextAcceptanceCriteria.filter((c) => c.done).length,
+                lastNote: noteText
+                  ? { at: now, by: input.actorMemberId, text: noteText }
+                  : existing.progress.self.lastNote,
+              },
+            }
+          : existing.progress;
         const nextTask: BotTaskRecord = {
           ...existing,
           title: input.title ?? existing.title,
@@ -1824,18 +1940,16 @@ export function initShowcaseHostRegistry(): void {
           priority: input.priority ?? existing.priority,
           ownerBotId: nextOwnerBotId,
           sourceThreadId: nextSourceThreadId,
-          parentTaskId:
-            input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,
+          parentTaskId: nextParentTaskId,
+          rootTaskId: nextRootTaskId,
+          rootTaskTitle: nextRootTaskTitle,
+          outboundGroupKind: nextOutboundGroupKind,
           dependsOn: input.dependsOn ?? existing.dependsOn,
           blockedReason:
             input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason,
           openspecRef: input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
-          acceptanceCriteria:
-            input.acceptanceCriteria !== undefined
-              ? normalizeAcceptanceCriteria(input.acceptanceCriteria, {
-                  existing: existing.acceptanceCriteria,
-                })
-              : existing.acceptanceCriteria,
+          acceptanceCriteria: nextAcceptanceCriteria,
+          ...(nextProgress ? { progress: nextProgress } : {}),
           links: nextLinks,
           deliverables: [
             ...existing.deliverables.filter((d) => !removeIds.has(d.deliverableId)),
@@ -1917,8 +2031,22 @@ export function initShowcaseHostRegistry(): void {
         };
       },
       getBotTopology: async (input) =>
-        buildShowcaseBotTopology(hostId, { includeHistory30d: input?.includeHistory30d }),
-      getBotTaskFlow: async (input) => buildShowcaseBotTaskFlow(hostId, input.rootTaskId),
+        buildShowcaseBotTopology(hostId, {
+          includeHistory30d: input?.includeHistory30d,
+          focusRootTaskId: input?.focusRootTaskId,
+          focusRootTaskIds: input?.focusRootTaskIds,
+        }),
+      getBotTaskFlow: async (input) => {
+        let rootIds: string[];
+        if (input.rootTaskIds && input.rootTaskIds.length > 0) {
+          rootIds = input.rootTaskIds;
+        } else if (input.rootTaskId) {
+          rootIds = [input.rootTaskId];
+        } else {
+          rootIds = ["tsk_checkout_cutover"];
+        }
+        return buildShowcaseBotTaskFlow(hostId, rootIds);
+      },
       optimizeText: async (input) => {
         if (input.fieldKind === "bot_soul") {
           return {
@@ -1952,6 +2080,8 @@ export function initShowcaseHostRegistry(): void {
           hostId: targetHost,
           tab: params.tab,
           rootTaskId: params.rootTaskId,
+          rootTaskIds: params.rootTaskIds,
+          taskId: params.taskId,
           focusBotId: params.focusBotId,
         });
       },
@@ -2112,6 +2242,7 @@ export function initShowcaseHostRegistry(): void {
             hostId: targetHost,
             botId: params.botId,
             taskId: params.focusTaskId,
+            ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
           });
         }
         previewBotNavigationHandler?.({
@@ -2119,6 +2250,7 @@ export function initShowcaseHostRegistry(): void {
           botId: params.botId,
           threadId: params.threadId,
           inspectorTab: params.inspectorTab,
+          tasksDirection: params.tasksDirection,
           focusTaskId: params.focusTaskId,
         });
       },

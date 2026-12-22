@@ -333,3 +333,27 @@ sequenceDiagram
   - `shared/bot-contracts.ts`、`server/bot-runtime.ts`、`index.server.ts`：新增 `team_collab.bots.hub_detach.request` RPC（`confirmed: z.literal(true)`，先 `assertCanEdit` 再 `patchBot`，幂等且不改动本地文件，记脱敏 `bot.hub.detach` 审计），并为 `apply` / `promote` RPC 入参补齐可选 `confirmed: z.literal(true).optional()`（向后兼容旧调用，schema 层拒绝 `false`）。
   - `client/bot-hub-blueprint-panel.tsx`（集成在「设定」Tab 顶部）：展示 `Standalone` / `Detached` / `Attached` 状态、短摘要与更新提示（不展示任何凭据或 URL userinfo），支持只读「预览差异」、`304` 强制刷新、显式冲突警告与手动编辑解决（`hasUnresolvedConflictMarkers` 校验）、两步确认「应用合并」与 `stale_preview` 重试，以及独立「脱离 Hub」二次确认弹窗。
   - `client/bot-hub-promote-modal.tsx`、`client/bot-evolution-proposals.tsx`、`client/bot-skills-triggers-panels.tsx`、`client/bot-knowledge-panel.tsx`：纯函数 `isEvolutionProposalPromotableToHub` 仅允许已采纳的 `private_skill` 与合法 `.md` `knowledge`（排除 `pending`/`rejected`/`soul`/`agents`/`user_override`/`MEMORY.md`/`USER.md`/`memory/`/`profiles/`）展示「推回 Hub PR」；弹窗对 `scripts/` 执行主动与被动显式勾选门禁，提交携带 `confirmed: true` 与 `idempotencyKey`，并区分展示可点击 Git PR URL（校验 `https?://`）、`staged_hub_local` 与脱敏 `422` / `409` / `blocked_local` 诊断。
+
+---
+
+## 十三、线程一等本体、统一派出账本、三段式进展与多根推进图（Step 4a / 4a.1 / 4b）
+
+- **统一派出主账本与 SQLite `v13` 迁移（`server/bot-memory.ts`、`shared/bot-tasks.ts`、`shared/bots.ts`）**：
+  - `BOT_MEMORY_SCHEMA_VERSION` 推进至 `13`，通过 `PRAGMA table_info` + `ALTER TABLE` 幂等追加 `bot_delegations.caller_thread_id` 与 `bot_delegations.caller_task_id`，并创建 5 个查询索引（`idx_bot_tasks_requester_status`、`idx_bot_task_links_relation_target_bot`、`idx_bot_delegations_task_created`、`idx_bot_delegations_caller_task`、`idx_bot_delegations_caller_bot_orphan`）。
+  - 启动一次性幂等回填覆盖两类存量孤儿委派：**Class O2**（`task_id` 指向无父任务）仅在存在唯一活跃候选时自动挂载并级联 `root_task_id`，0 候选且仍活跃时补建 `delegation_caller_backfill`；歧义 O2 与 **Class O1**（`task_id IS NULL`）禁止猜测，保持原状归入「未挂载的历史委派」分组（Class O2 提供手动挂载根任务操作）。
+  - 复用既有的 `callbackAttempts`、`callbackLastError`、`lastNotifiedTaskStatus` 与实时 `bot_busy` 守卫，不新建 attempt / 进展 / 完成项表。
+- **4 步确定性消歧、去重重开与深度上限防环（`server/bot-delegation.ts`、`server/bot-task-service.ts`）**：
+  - `resolveManagedCallerContext` 优先采用 `turnOwnerByAgentId` 归属返回 `callerThreadId`，并按 `显式 parentTaskId/taskId → 30m TTL 回合变更映射 activeTurnMutatedTaskIdsByAgent → 线程唯一活跃任务 → 自动补建 delegation_caller_backfill` 解析调用方父任务 `P`；候选集严格限定 `owner_bot_id = callerBot.id` 防止泄露他 Bot 任务 ID。
+  - 目标侧去重（60s 内同键复用）与终态重开（写入 `status_changed` `{ reopen: true, delegationId }` 并触发 `reopenTasksCompletedThreadsForTaskTree`）严格放在实时 `bot_busy` 守卫放行之后。
+  - `MAX_BOT_DELEGATION_DEPTH = 2` 防环加固覆盖已结案委派线程追问窗口（回查线程最新 `bot_delegations` 行继承 `depth` 与 `delegationChain`）以及 `validateDelegationTaskRefs` 沿 `parentTaskId` 的跨 Bot 祖先链检查。
+- **`bot_task_list` 线程级默认收口（Batch 3c / Step 4a.1）**：
+  - `scope` 扩展为 `"thread" | "mine" | "related"`（移除 `.default("mine")`），线程上下文内省略时默认解析为 `"thread"`，无线程时回退 `"mine"`，并 fail-fast 拒绝非法组合。
+  - `BotMemoryStore.listThreadScopedTasks` 采用两阶段递归 CTE（`UNION` 防环、深度上限 `6`、`MAX_VISITED = 2000`），团队 Bot 按 `canBotViewTask ∩ isTaskVisibleToMember` 与线程/Bot 视角交集 fail-closed 脱敏。
+- **三段式任务进展模型（`shared/bot-tasks.ts`、`server/bot-task-service.ts`、`server/bot-graph-service.ts`）**：
+  - `acceptance_criteria_json` 同列演进为 `{ id, text, done, doneAt, doneBy }` 对象数组并 union 兼容旧 `string[]`（提示词通过 `formatAcceptanceCriteriaForPrompt()` 渲染）；`BotTaskEventKindSchema` 与 `BotTaskTimelineCardActionSchema` 新增 `"progress_note"`。
+  - 零 IO 纯函数 `computeTaskProgress` 仅沿 `parent_task_id` 实时派生双泳道 `subtree`（Task 节点计 1 次、`cancelled` 排除出分母、`blockedReasons` fail-closed 脱敏、500 节点上限 `truncated: true`）与 `execution`（按 link kind 分桶统计运行态与失败数），永不物化计数列或合成单一百分比；`completedItems` 在读取期合并 `bot_task_deliverables`、已完成 `bot_delegations` 与去重 `openspec_ref` 并派生 `isPriorAttempt`（重开前条目标记「上次交付」）。
+  - `BotTaskDriftReasonSchema` 新增 `"subtree_finished_unconfirmed"`：作为独立于直接 `execLinkSummaries` 的并列分支推导中性 `pending_confirm`，不自动改写父任务为 `done`（全取消不触发）。
+- **三层 Task List、4 段线程一等拓扑与多根推进图（Step 4b / Batch 4–6）**：
+  - **三层 Task List UI**：`Received / Outbound` 主轴切换（`listTasksForMember` 支持 `direction: "received" | "outbound" | "all"`、`receivedActive`/`outboundActive` 与 `legacyUnlinkedDelegations`），`deriveBotTaskExecutorKind` 按 `member > bot > agent > self` 优先级派生主执行体并透出复合 `executorKinds`；详情区固定三段分区并渲染 `bot_delegations` 明细与重开历史。
+  - **4 段线程一等拓扑（`BotTopologyView`）**：`BotGraphTopologyPayload` 新增一等 `threads`、`tasks` 与 `handoffTargets` 节点，将协作边拆分为 9 种语义边（`member_thread`、`trigger_thread`、`thread_task`、`delegation`、`cross_bot_task`、`task_event`、`agent_dispatch`、`workspace_link`、`handoff`）与正交 `layer: "active" | "history_30d"`；工具栏提供 7 项链路过滤 chips，`botGraphShowHistory30d` 默认 `false` 并显示可点击隐藏历史提示；超过阈值（`3 线程/Bot、24 线程、3 任务/线程、40 任务、120 边`）自动折叠为 Bot 聚合视图；聚焦根 chip 复用 `BotGraphRootTaskChoice.progress` 统一口径。
+  - **多根任务推进图默认视图（`BotTaskFlowView`）**：`BotGraphScreen` 默认打开 `task_flow`（保留 `tab=topology` 覆写），`teamCollabBotsTaskFlowRpc` 支持 `rootTaskIds`（1..6 根，默认自动选 `<= 3` 个活跃根，按宿主机持久化于 `botGraphLastRootTaskIdsByHost`，180 节点上限），按根分块垂直堆叠并绘制跨根 `depends_on` 边；卡片高度已调整为 `188px`（宽度 `272px`）并对标题启用 `flexShrink: 0` 防止高密度徽标卡片压缩标题，推进图内不渲染独立 Thread 节点。
