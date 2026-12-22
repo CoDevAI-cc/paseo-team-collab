@@ -694,6 +694,41 @@ export class BotTaskService {
     return { thread: this.memoryStore.getThread(thread.threadId) ?? thread, needsReopen };
   }
 
+  private async resolveBestEffortThreadBindingBeforeWrite(params: {
+    thread: BotThreadSummary;
+    expectedBotId: string;
+    isTaskActive: boolean;
+    paseo?: PaseoApi | null;
+  }): Promise<{ thread: BotThreadSummary; needsReopen: boolean } | null> {
+    if (
+      params.thread.botId !== params.expectedBotId ||
+      params.thread.archivedReason === "paseo_archived"
+    ) {
+      return null;
+    }
+    try {
+      const bindRes = await this.validateSourceThreadBindingBeforeWrite({
+        threadId: params.thread.threadId,
+        expectedBotId: params.expectedBotId,
+        isTaskActive: params.isTaskActive,
+        paseo: params.paseo,
+      });
+      if (
+        bindRes.thread.botId !== params.expectedBotId ||
+        bindRes.thread.archivedReason === "paseo_archived"
+      ) {
+        return null;
+      }
+      return bindRes;
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Best-effort source thread binding skipped (threadId=${params.thread.threadId}, botId=${params.expectedBotId}):`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    }
+  }
+
   private async resolveImplicitSourceThreadByAgentId(params: {
     sourceAgentId?: string | null;
     expectedBotId: string;
@@ -703,15 +738,9 @@ export class BotTaskService {
     const cleanAgentId = params.sourceAgentId?.trim();
     if (!cleanAgentId) return null;
     const candidate = this.memoryStore.getUniqueThreadByAgentId(cleanAgentId);
-    if (
-      !candidate ||
-      candidate.botId !== params.expectedBotId ||
-      candidate.archivedReason === "paseo_archived"
-    ) {
-      return null;
-    }
-    return this.validateSourceThreadBindingBeforeWrite({
-      threadId: candidate.threadId,
+    if (!candidate) return null;
+    return this.resolveBestEffortThreadBindingBeforeWrite({
+      thread: candidate,
       expectedBotId: params.expectedBotId,
       isTaskActive: params.isTaskActive,
       paseo: params.paseo,
@@ -791,6 +820,22 @@ export class BotTaskService {
       paseo: params.paseo,
     });
     return res.reopenedBotIds;
+  }
+
+  private async commitBestEffortThreadReopenAfterWrite(params: {
+    threadId: string;
+    expectedBotId: string;
+    paseo?: PaseoApi | null;
+  }): Promise<string[]> {
+    try {
+      return await this.commitExplicitThreadReopenAfterWrite(params);
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Best-effort thread reopen after task write failed (threadId=${params.threadId}, botId=${params.expectedBotId}):`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return [];
+    }
   }
 
   private async reopenTasksCompletedThreadsForTaskTree(
@@ -3990,6 +4035,7 @@ export class BotTaskService {
     const isTaskActive = isBotTaskActiveStatus(nextStatus);
     let boundThread: BotThreadSummary | null = null;
     let boundThreadNeedsReopen = false;
+    let boundThreadIsBestEffort = false;
     const reopenedBotIds: string[] = [];
     if (params.sourceThreadId?.trim()) {
       const bindRes = await this.validateSourceThreadBindingBeforeWrite({
@@ -4000,6 +4046,7 @@ export class BotTaskService {
       });
       boundThread = bindRes.thread;
       boundThreadNeedsReopen = bindRes.needsReopen;
+      boundThreadIsBestEffort = false;
     } else if (params.sourceAgentId?.trim()) {
       const bindRes = await this.resolveImplicitSourceThreadByAgentId({
         sourceAgentId: params.sourceAgentId,
@@ -4010,6 +4057,7 @@ export class BotTaskService {
       if (bindRes) {
         boundThread = bindRes.thread;
         boundThreadNeedsReopen = bindRes.needsReopen;
+        boundThreadIsBestEffort = true;
       }
     }
 
@@ -4048,11 +4096,17 @@ export class BotTaskService {
 
     if (boundThread && boundThreadNeedsReopen) {
       reopenedBotIds.push(
-        ...(await this.commitExplicitThreadReopenAfterWrite({
-          threadId: boundThread.threadId,
-          expectedBotId: ownerBot.id,
-          paseo: params.paseo,
-        })),
+        ...(boundThreadIsBestEffort
+          ? await this.commitBestEffortThreadReopenAfterWrite({
+              threadId: boundThread.threadId,
+              expectedBotId: ownerBot.id,
+              paseo: params.paseo,
+            })
+          : await this.commitExplicitThreadReopenAfterWrite({
+              threadId: boundThread.threadId,
+              expectedBotId: ownerBot.id,
+              paseo: params.paseo,
+            })),
       );
     }
 
@@ -4863,6 +4917,7 @@ export class BotTaskService {
     const reopenedBotIds: string[] = [];
     let resolvedSourceThread: BotThreadSummary | null = null;
     let boundThreadNeedsReopen = false;
+    let boundThreadIsBestEffort = false;
     let callerOriginThread: BotThreadSummary | null = null;
     let callerOriginNeedsReopen = false;
     if (!isCrossBot) {
@@ -4875,6 +4930,7 @@ export class BotTaskService {
         });
         resolvedSourceThread = bindRes.thread;
         boundThreadNeedsReopen = bindRes.needsReopen;
+        boundThreadIsBestEffort = false;
       } else if (params.sourceAgentId?.trim()) {
         const bindRes = await this.resolveImplicitSourceThreadByAgentId({
           sourceAgentId: params.sourceAgentId,
@@ -4885,23 +4941,22 @@ export class BotTaskService {
         if (bindRes) {
           resolvedSourceThread = bindRes.thread;
           boundThreadNeedsReopen = bindRes.needsReopen;
+          boundThreadIsBestEffort = true;
         }
       }
     } else if (params.sourceThreadId?.trim()) {
       const explicit = this.memoryStore.getThread(params.sourceThreadId.trim());
-      if (
-        explicit &&
-        explicit.botId === params.callerBot.id &&
-        explicit.archivedReason !== "paseo_archived"
-      ) {
-        const bindRes = await this.validateSourceThreadBindingBeforeWrite({
-          threadId: explicit.threadId,
+      if (explicit) {
+        const bindRes = await this.resolveBestEffortThreadBindingBeforeWrite({
+          thread: explicit,
           expectedBotId: params.callerBot.id,
           isTaskActive,
           paseo: params.paseo,
         });
-        callerOriginThread = bindRes.thread;
-        callerOriginNeedsReopen = bindRes.needsReopen;
+        if (bindRes) {
+          callerOriginThread = bindRes.thread;
+          callerOriginNeedsReopen = bindRes.needsReopen;
+        }
       }
     } else if (params.sourceAgentId?.trim()) {
       const bindRes = await this.resolveImplicitSourceThreadByAgentId({
@@ -4953,15 +5008,21 @@ export class BotTaskService {
 
     if (resolvedSourceThread && boundThreadNeedsReopen) {
       reopenedBotIds.push(
-        ...(await this.commitExplicitThreadReopenAfterWrite({
-          threadId: resolvedSourceThread.threadId,
-          expectedBotId: targetBot.id,
-          paseo: params.paseo,
-        })),
+        ...(boundThreadIsBestEffort
+          ? await this.commitBestEffortThreadReopenAfterWrite({
+              threadId: resolvedSourceThread.threadId,
+              expectedBotId: targetBot.id,
+              paseo: params.paseo,
+            })
+          : await this.commitExplicitThreadReopenAfterWrite({
+              threadId: resolvedSourceThread.threadId,
+              expectedBotId: targetBot.id,
+              paseo: params.paseo,
+            })),
       );
     } else if (callerOriginThread && callerOriginNeedsReopen) {
       reopenedBotIds.push(
-        ...(await this.commitExplicitThreadReopenAfterWrite({
+        ...(await this.commitBestEffortThreadReopenAfterWrite({
           threadId: callerOriginThread.threadId,
           expectedBotId: params.callerBot.id,
           paseo: params.paseo,
