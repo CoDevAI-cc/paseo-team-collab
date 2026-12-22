@@ -2780,6 +2780,27 @@
     "flowRootBlockCollapseA11y": "Toggle root section",
     "flowRootBlockRemoveA11y": "Remove root from view",
     "flowDepthLimitShort": "Depth 2/2",
-    "focusMultiRootsCount": "{{count}} root tasks"
+    "focusMultiRootsCount": "{{count}} root tasks",
+    "edgeKindMemberThread": "Member",
+    "edgeKindTriggerThread": "Trigger",
+    "edgeKindThreadTask": "Thread Task",
+    "edgeKindDelegation": "Delegation",
+    "edgeKindCrossBotTask": "Cross-Bot Task",
+    "edgeKindTaskEvent": "Task Event",
+    "edgeKindAgentDispatch": "Agent Dispatch",
+    "edgeKindWorkspaceLink": "Workspace",
+    "edgeKindHandoff": "Handoff",
+    "filterEdgeAll": "All Links",
+    "hiddenHistoryHint": "{{count}} 30d history edges hidden",
+    "topologyAutoFoldedBanner": "High density: auto-folded to Bot summary view",
+    "handoffTargetMember": "Handed off to Member",
+    "handoffTargetTeam": "Handed off to Team",
+    "threadNodeTitle": "Thread Details",
+    "tierTasksHeader": "Bot Tasks",
+    "tierOutboundHeader": "Outbound & Workspaces",
+    "threadLinkedTasksSection": "Linked Tasks ({{count}})",
+    "threadOutboundLinksSection": "Outbound Links ({{count}})",
+    "handoffRelatedWorkspacesSection": "Related Workspaces ({{count}})",
+    "handoffLinksSection": "Handoff Records ({{count}})"
   }
 }

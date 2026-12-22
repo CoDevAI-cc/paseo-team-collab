@@ -681,5 +681,33 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       expect(en.botGraph[key], `Missing en.botGraph.${key}`).toBeTruthy();
       expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
     }
+
+    const requiredBatch6BotGraphKeys: ReadonlyArray<keyof typeof en.botGraph> = [
+      "edgeKindMemberThread",
+      "edgeKindTriggerThread",
+      "edgeKindThreadTask",
+      "edgeKindDelegation",
+      "edgeKindCrossBotTask",
+      "edgeKindTaskEvent",
+      "edgeKindAgentDispatch",
+      "edgeKindWorkspaceLink",
+      "edgeKindHandoff",
+      "filterEdgeAll",
+      "hiddenHistoryHint",
+      "topologyAutoFoldedBanner",
+      "handoffTargetMember",
+      "handoffTargetTeam",
+      "threadNodeTitle",
+      "tierTasksHeader",
+      "tierOutboundHeader",
+      "threadLinkedTasksSection",
+      "threadOutboundLinksSection",
+      "handoffRelatedWorkspacesSection",
+      "handoffLinksSection",
+    ];
+    for (const key of requiredBatch6BotGraphKeys) {
+      expect(en.botGraph[key], `Missing en.botGraph.${key}`).toBeTruthy();
+      expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
+    }
   });
 });

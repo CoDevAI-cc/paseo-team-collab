@@ -2780,6 +2780,27 @@
     "flowRootBlockCollapseA11y": "折叠或展开根需求块",
     "flowRootBlockRemoveA11y": "移出此根需求",
     "flowDepthLimitShort": "深度 2/2",
-    "focusMultiRootsCount": "{{count}} 个根需求"
+    "focusMultiRootsCount": "{{count}} 个根需求",
+    "edgeKindMemberThread": "成员发起",
+    "edgeKindTriggerThread": "触发线程",
+    "edgeKindThreadTask": "线程任务",
+    "edgeKindDelegation": "Bot 委派",
+    "edgeKindCrossBotTask": "跨 Bot 任务",
+    "edgeKindTaskEvent": "任务事件",
+    "edgeKindAgentDispatch": "派给 Agent",
+    "edgeKindWorkspaceLink": "关联工作区",
+    "edgeKindHandoff": "已交还",
+    "filterEdgeAll": "全部链路",
+    "hiddenHistoryHint": "已隐藏 {{count}} 条 30 天历史连线",
+    "topologyAutoFoldedBanner": "节点较多，已自动折叠为 Bot 聚合视图",
+    "handoffTargetMember": "已交还成员",
+    "handoffTargetTeam": "已交还团队",
+    "threadNodeTitle": "线程详情",
+    "tierTasksHeader": "Bot 任务",
+    "tierOutboundHeader": "派出对象与工作区",
+    "threadLinkedTasksSection": "关联任务（{{count}}）",
+    "threadOutboundLinksSection": "派出链路（{{count}}）",
+    "handoffRelatedWorkspacesSection": "关联工作区（{{count}}）",
+    "handoffLinksSection": "交还记录（{{count}}）"
   }
 }

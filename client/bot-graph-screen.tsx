@@ -118,6 +118,9 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (!selection) return null;
   if (selection.kind === "edge") return selection.edge.edgeKey;
   if (selection.kind === "task_node") return selection.task.taskId;
+  if (selection.kind === "thread") return selection.thread.nodeKey;
+  if (selection.kind === "topology_task") return selection.task.nodeKey;
+  if (selection.kind === "handoff_target") return selection.target.nodeKey;
   if (selection.kind === "workspace" || selection.kind === "archived_agents") {
     return selection.workspace.nodeKey;
   }
@@ -607,6 +610,23 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     [],
   );
 
+  const handleToggleTopologyFocusRoot = useCallback((rootTaskId: string) => {
+    const cleanId = rootTaskId.trim();
+    if (!cleanId) return;
+    const prev = focusRootTaskIdsRef.current;
+    let next: string[];
+    if (prev.includes(cleanId)) {
+      next = prev.filter((id) => id !== cleanId);
+    } else if (prev.length >= BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
+      next = [...prev.slice(1), cleanId];
+    } else {
+      next = [...prev, cleanId];
+    }
+    focusRootTaskIdsRef.current = next;
+    setFocusRootTaskIds(next);
+    setFocusNodeKey(null);
+  }, []);
+
   const handleCanvasLayout = useCallback((ev: LayoutChangeEvent) => {
     const nextWidth = Math.round(ev.nativeEvent.layout.width);
     if (nextWidth > 0) {
@@ -674,6 +694,22 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     if (selection.kind === "bot") {
       const fresh = topology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot", bot: fresh } : null;
+    }
+    if (selection.kind === "thread") {
+      const fresh = (topology.threads ?? []).find(
+        (thr) => thr.nodeKey === selection.thread.nodeKey,
+      );
+      return fresh ? { kind: "thread", thread: fresh } : null;
+    }
+    if (selection.kind === "topology_task") {
+      const fresh = (topology.tasks ?? []).find((t) => t.nodeKey === selection.task.nodeKey);
+      return fresh ? { kind: "topology_task", task: fresh } : null;
+    }
+    if (selection.kind === "handoff_target") {
+      const fresh = (topology.handoffTargets ?? []).find(
+        (ht) => ht.nodeKey === selection.target.nodeKey,
+      );
+      return fresh ? { kind: "handoff_target", target: fresh } : null;
     }
     if (selection.kind === "workspace" || selection.kind === "archived_agents") {
       const fresh = topology.workspaceGroups.find(
@@ -852,6 +888,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
                 focusRootTaskIdsRef.current = [];
                 setFocusNodeKey(null);
               }}
+              onToggleFocusRoot={handleToggleTopologyFocusRoot}
+              onEnableHistory30d={() => updateSidebarPreferences({ botGraphShowHistory30d: true })}
             />
           ) : null}
 
