@@ -40,11 +40,12 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     name: "bot_task_list",
     title: "List Bot Tasks",
     description:
-      "List structured tasks for this bot ('mine') or related cross-bot task trees ('related'), including factual runtime status and drift alerts.",
+      'List structured tasks including factual runtime status and drift alerts. Defaults to the current thread\'s task tree ("thread") when running in a thread context (falls back to "mine" when no thread context exists). Pass scope="mine" for all tasks owned by this bot across threads, or scope="related" for related cross-bot task trees. Optional threadId is only supported when scope is "thread" or omitted.',
     input: z.object({
       statuses: z.union([BotTaskStatusSchema, z.array(BotTaskStatusSchema).max(6)]).optional(),
       includeClosed: z.boolean().optional().default(false),
-      scope: z.enum(["mine", "related"]).optional().default("mine"),
+      scope: z.enum(["thread", "mine", "related"]).optional(),
+      threadId: z.string().trim().min(1).max(128).optional(),
       limit: z.number().int().min(1).max(50).optional().default(20),
     }),
     execute: async (input, context) => {
@@ -53,18 +54,27 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
         if (input.statuses) {
           statuses = Array.isArray(input.statuses) ? input.statuses : [input.statuses];
         }
-        const tasks = await botTaskService.listTasksForBotTool({
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
+        const res = await botTaskService.listTasksForBotToolWithMeta({
           bot: getLiveBot(),
           statuses,
           includeClosed: input.includeClosed,
           scope: input.scope,
+          threadId: input.threadId,
+          callerThreadId: sourceThreadId ?? null,
+          callerAgentId,
           limit: input.limit,
           paseo: context.paseo as never,
         });
+        const tasks = res.tasks;
         if (tasks.length === 0) {
           return {
             text: "No matching tasks found.",
-            structuredContent: { tasks: [] },
+            structuredContent: { tasks: [], scope: res.scope, threadId: res.threadId },
           };
         }
         const summary = tasks
@@ -88,7 +98,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           .join("\n");
         return {
           text: summary,
-          structuredContent: { tasks },
+          structuredContent: { tasks, scope: res.scope, threadId: res.threadId },
         };
       } catch (err) {
         return toErrResult(err);

@@ -218,3 +218,32 @@ Each task SHALL expose realtime-derived three-part progress without new tables o
 
 - **WHEN** Member A reads a visible parent task whose `blocked` descendant is hidden by `canMemberViewBot` or task-level `canViewTask`
 - **THEN** `progress.subtree.blockedReasons` omits that invisible descendant's `taskId`, `title`, `ownerBotName`, and `reason` completely so no private metadata leaks
+
+### Requirement: Thread-Scoped Default for bot_task_list
+
+`bot_task_list` SHALL accept `scope?: "thread" | "mine" | "related"` (no `.default("mine")`) and optional `threadId`. In a thread context, omitting `scope` SHALL default to `"thread"`, otherwise `"mine"`. Conflicting `scope` + `threadId` or context-less `"thread"` MUST fail fast. `scope: "thread"` SHALL expand thread task closures (depth `6`, cap `2000`, schema `v13` unchanged), fail closed for unauthorized threads, and intersect human-actor visibility on `team` Bots.
+
+#### Scenario: Default scope resolves to thread in thread context and falls back to mine without context
+
+- **WHEN** a Bot invokes `bot_task_list` omitting `scope` with `callerThreadId`, with only `sourceAgentId`/`context.agent.id` mapped to a thread via `getThreadByAgentId`, with an explicit `threadId`, or with no thread context at all
+- **THEN** the first three cases resolve `scope = "thread"` with the corresponding `threadId`, the no-context case falls back to `scope = "mine"` and `threadId = null`, and `structuredContent` always returns `{ tasks, scope, threadId }` for both empty and non-empty results
+
+#### Scenario: Conflicting scope and threadId or missing thread context fails fast
+
+- **WHEN** a Bot invokes `bot_task_list` with `scope: "mine"` or `"related"` alongside `threadId`, OR invokes `scope: "thread"` with neither active thread context nor `threadId`
+- **THEN** the tool rejects the request immediately with `isError: true` and an explicit error message
+
+#### Scenario: Multi-human thread isolation and delegation subtree expansion with depth and cycle guards
+
+- **WHEN** a shared `team` Bot handles separate human threads `thr_alice` and `thr_bob` (with delegated subtasks, grandchildren, `bot_task_links(kind='thread')` continuations, a `done` root with active child, depth 6/7 chains, and a synthetic `A <-> B` parent cycle)
+- **THEN** default `scope: "thread"` isolates `thr_alice` and `thr_bob` (while `scope: "mine"` returns both), includes reachable subtasks and continuations up to depth 6 while truncating depth 7, terminates safely on `A <-> B` cycles, keeps active children visible when `includeClosed: false`, and allows explicit `statuses: ["done"]` to override `includeClosed: false`
+
+#### Scenario: Cross-bot private threadId fails closed and team bot redacts private subtasks and thread metadata
+
+- **WHEN** a personal Bot or a `team` Bot (operating in Bob's thread) passes Alice's private personal Bot `threadId` or a nonexistent `threadId`, OR views a `team` thread task tree containing a blocked private subtask, unmet dependency, or `kind='thread'` link owned by Alice's private personal Bot
+- **THEN** inaccessible or missing `threadId` queries fail closed returning `{ tasks: [], scope: "thread", threadId }` with `isError` falsy, and same-tree reads intersect `canBotViewTask` with `isTaskVisibleToMember` plus intersected `canViewThreadBot` so private subtasks, `kind='thread'` links, unmet dependencies, and `progress.subtree.blockedReasons` are completely omitted
+
+#### Scenario: Active tasks prompt truncation footer and tooling conventions align on scope="mine"
+
+- **WHEN** `formatActiveBotTasksPromptBlock` truncates tasks (either normally or under a narrow `maxBytes` cap) and `[Bot Tooling Conventions]` or `bot_task_list` description is rendered
+- **THEN** every truncation footer instructs `call bot_task_list(scope="mine") for full list`, `bot_task_list` description documents `"thread"` default alongside `"mine"` / `"related"` / `threadId`, and `[Bot Tooling Conventions]` documents `scope="thread"` default with `scope="mine"` and `scope="related"`
