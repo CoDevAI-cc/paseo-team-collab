@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -124,6 +124,8 @@ export function BotEditorModal({
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const isZh = locale.toLowerCase().startsWith("zh");
+  const webNoOutlineStyle: ViewStyle | undefined =
+    Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
 
   const capableHosts = useMemo(
     () => hosts.filter((h) => h.hostId && typeof h.createBot === "function"),
@@ -1289,6 +1291,7 @@ export function BotEditorModal({
                     onPress={() => handlePickStarterPreset(preset.id)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1354,6 +1357,7 @@ export function BotEditorModal({
                   onPress={() => setAvatarKind(kind)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1387,6 +1391,7 @@ export function BotEditorModal({
                     onPress={() => setAvatarPresetId(presetGlyph)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1432,6 +1437,7 @@ export function BotEditorModal({
                     onPress={() => setLucideName(icon)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1452,6 +1458,7 @@ export function BotEditorModal({
                 onPress={() => void handleUploadAvatar()}
                 style={[
                   styles.chipBtn,
+                  webNoOutlineStyle,
                   { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
                 ]}
               >
@@ -1468,6 +1475,7 @@ export function BotEditorModal({
                   }}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
                   ]}
                 >
@@ -1547,6 +1555,7 @@ export function BotEditorModal({
                   onPress={() => handleSelectScope(nextScope)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1574,6 +1583,7 @@ export function BotEditorModal({
                 onPress={() => setTeamSlug(null)}
                 style={[
                   styles.chipBtn,
+                  webNoOutlineStyle,
                   {
                     backgroundColor:
                       teamSlug === null ? theme.colors.surface2 : theme.colors.surface1,
@@ -1600,6 +1610,7 @@ export function BotEditorModal({
                     onPress={() => setTeamSlug(team)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1632,6 +1643,7 @@ export function BotEditorModal({
                     onPress={() => setSelectedHostId(hid)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1671,6 +1683,7 @@ export function BotEditorModal({
                   onPress={() => setAutoAttachToAgents(nextAutoMode)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1705,6 +1718,7 @@ export function BotEditorModal({
                   onPress={() => setDefaultAttachmentRole(nextRoleOpt)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1738,6 +1752,7 @@ export function BotEditorModal({
                   onPress={() => setPlanGateEnabled(nextGate)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1791,6 +1806,7 @@ export function BotEditorModal({
                         }}
                         style={[
                           styles.chipBtn,
+                          webNoOutlineStyle,
                           {
                             backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                             borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1840,6 +1856,7 @@ export function BotEditorModal({
                       }}
                       style={[
                         styles.chipBtn,
+                        webNoOutlineStyle,
                         {
                           backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                           borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1886,6 +1903,7 @@ export function BotEditorModal({
                       onPress={() => handleToggleDelegateTarget(candidate.bot.id)}
                       style={[
                         styles.chipBtn,
+                        webNoOutlineStyle,
                         {
                           backgroundColor: checked ? theme.colors.surface2 : theme.colors.surface1,
                           borderColor: checked ? theme.colors.accent : theme.colors.border,
@@ -1931,6 +1949,7 @@ export function BotEditorModal({
                       onPress={() => handleToggleToolGroup(group)}
                       style={[
                         styles.chipBtn,
+                        webNoOutlineStyle,
                         {
                           backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                           borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -1969,6 +1988,7 @@ export function BotEditorModal({
                           onPress={() => handleToggleEventPreset(preset.id)}
                           style={[
                             styles.chipBtn,
+                            webNoOutlineStyle,
                             {
                               backgroundColor: checked
                                 ? theme.colors.surface2
@@ -2042,6 +2062,7 @@ export function BotEditorModal({
                   onPress={() => handleSelectModelMode(nextMode)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -2099,6 +2120,7 @@ export function BotEditorModal({
                           onPress={() => handleSelectProvider(opt.provider)}
                           style={[
                             styles.chipBtn,
+                            webNoOutlineStyle,
                             {
                               backgroundColor: active
                                 ? theme.colors.surface2
@@ -2128,6 +2150,7 @@ export function BotEditorModal({
                         onPress={() => setShowUnavailableProviders((prev) => !prev)}
                         style={[
                           styles.chipBtn,
+                          webNoOutlineStyle,
                           {
                             backgroundColor: theme.colors.surface0,
                             borderColor: theme.colors.border,
@@ -2390,6 +2413,7 @@ export function BotEditorModal({
                       onPress={() => setSelectedThinkingOptionId("")}
                       style={[
                         styles.chipBtn,
+                        webNoOutlineStyle,
                         {
                           backgroundColor: !trimmedThinking
                             ? theme.colors.surface2
@@ -2419,6 +2443,7 @@ export function BotEditorModal({
                           onPress={() => setSelectedThinkingOptionId(opt.id)}
                           style={[
                             styles.chipBtn,
+                            webNoOutlineStyle,
                             {
                               backgroundColor: active
                                 ? theme.colors.surface2
@@ -2529,6 +2554,7 @@ export function BotEditorModal({
                   onPress={() => setMemoryMode(mode)}
                   style={[
                     styles.chipBtn,
+                    webNoOutlineStyle,
                     {
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -2559,6 +2585,7 @@ export function BotEditorModal({
                     onPress={() => handleToggleMcpTemplate(tpl.id)}
                     style={[
                       styles.chipBtn,
+                      webNoOutlineStyle,
                       {
                         backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                         borderColor: active ? theme.colors.accent : theme.colors.border,
@@ -2862,9 +2889,13 @@ const styles = StyleSheet.create({
   chipRow: {
     flexDirection: "row",
     flexWrap: "wrap",
+    alignItems: "center",
     gap: 6,
   },
   chipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
