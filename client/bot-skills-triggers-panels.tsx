@@ -1561,6 +1561,12 @@ export function BotSkillsTriggersPanels({
           </View>
         ) : null}
 
+        <Text
+          testID="bot-guardrails-write-policy-heading"
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
+        >
+          {t("bots.writePolicyHeading")}
+        </Text>
         <View style={styles.chipRow}>
           {(["confirm", "safe-auto", "auto"] as const).map((pol) => {
             const active = writePolicy === pol;

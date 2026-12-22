@@ -49,6 +49,14 @@ import {
 } from "./workspace-store.js";
 
 const IOS_SHEET_CLOSE_DELAY_MS = 250;
+let pendingIosCloseNavTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function clearPendingOwnerPopoverIosNavTimerForTests(): void {
+  if (pendingIosCloseNavTimer !== null) {
+    clearTimeout(pendingIosCloseNavTimer);
+    pendingIosCloseNavTimer = null;
+  }
+}
 
 type AssigningTarget = string | null;
 
@@ -388,11 +396,23 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
     return buildOwnerCredentialBadges(ownerMemberDetail.credentials, ownerMemberDetail.gitProvider);
   }, [buildOwnerCredentialBadges, ownerMemberDetail]);
 
+  let credentialSummaryIconColor = theme.colors.foregroundMuted;
+  if (ownerCredentialBadges.some((b) => b.tone === "success")) {
+    credentialSummaryIconColor = theme.colors.statusSuccess;
+  } else if (ownerCredentialBadges.some((b) => b.tone === "warning")) {
+    credentialSummaryIconColor = theme.colors.statusWarning;
+  }
+
   const runAfterClose = useCallback(
     (action: () => void) => {
+      if (pendingIosCloseNavTimer !== null) {
+        clearTimeout(pendingIosCloseNavTimer);
+        pendingIosCloseNavTimer = null;
+      }
       close();
       if (layout.platform === "ios") {
-        setTimeout(() => {
+        pendingIosCloseNavTimer = setTimeout(() => {
+          pendingIosCloseNavTimer = null;
           action();
         }, IOS_SHEET_CLOSE_DELAY_MS);
         return;
@@ -759,18 +779,24 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
             </View>
 
             {owner.kind === "member" && ownerCredentialBadges.length > 0 ? (
-              <View style={styles.tagRow}>
-                {ownerCredentialBadges.map((badge) => (
-                  <StatusTag
-                    key={badge.key}
-                    icon={badge.icon}
-                    label={badge.label}
-                    tone={badge.tone}
-                    mono={badge.mono}
-                    platform={layout.platform}
-                    theme={theme}
+              <View testID="owner-credentials-summary" style={styles.credentialSummaryRow}>
+                {ownerCredentialBadges[0]?.icon ? (
+                  <Icon
+                    name={ownerCredentialBadges[0].icon}
+                    size={12}
+                    color={credentialSummaryIconColor}
                   />
-                ))}
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[
+                    styles.credentialSummaryText,
+                    { color: theme.colors.foregroundMuted, fontFamily: mono },
+                  ]}
+                >
+                  {ownerCredentialBadges.map((badge) => badge.label).join(" · ")}
+                </Text>
               </View>
             ) : null}
 
@@ -1128,10 +1154,11 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
             }
             icon={soundOverride?.muted ? "VolumeX" : "Volume2"}
             variant={soundOverride?.muted ? "primary" : "outline"}
-            compactSize
+            compactSize={!layout.compact}
             disabled={savingSound || !host?.id}
             theme={theme}
             compactLayout={layout.compact}
+            style={layout.compact ? styles.mobileSoundBtn : undefined}
             onPress={() => {
               if (soundOverride?.muted) {
                 const { muted: _ignored, ...rest } = soundOverride;
@@ -1145,10 +1172,11 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
             <ActionButton
               label={t("popover.soundResetAction")}
               variant="ghost"
-              compactSize
+              compactSize={!layout.compact}
               disabled={savingSound || !host?.id}
               theme={theme}
               compactLayout={layout.compact}
+              style={layout.compact ? styles.mobileSoundBtn : undefined}
               onPress={() => void handleUpdateWorkspaceSound(null)}
             />
           ) : null}
@@ -1170,9 +1198,11 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
                 ]}
               >
                 <Pressable
+                  testID={`owner-sound-pack-select-${packId}`}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
                   disabled={savingSound || !host?.id}
+                  hitSlop={layout.compact ? 2 : undefined}
                   onPress={() => {
                     if (selected) {
                       const { packId: _ignored, ...rest } = soundOverride ?? {};
@@ -1184,7 +1214,11 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
                       void handleUpdateWorkspaceSound({ ...rest, packId });
                     }
                   }}
-                  style={({ pressed }) => [styles.soundPackSelectBtn, pressed && { opacity: 0.78 }]}
+                  style={({ pressed }) => [
+                    styles.soundPackSelectBtn,
+                    layout.compact && styles.mobileSoundPackBtn,
+                    pressed && { opacity: 0.78 },
+                  ]}
                 >
                   <Text
                     numberOfLines={1}
@@ -1197,11 +1231,14 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
                   </Text>
                 </Pressable>
                 <Pressable
+                  testID={`owner-sound-pack-preview-${packId}`}
                   accessibilityRole="button"
                   accessibilityLabel={t("popover.soundPreviewLabel", { pack: packLabel })}
+                  hitSlop={layout.compact ? 2 : undefined}
                   onPress={() => void previewSoundPack(packId)}
                   style={({ pressed }) => [
                     styles.soundPackPlayBtn,
+                    layout.compact && styles.mobileSoundPackBtn,
                     { borderLeftColor: theme.colors.border },
                     pressed && { opacity: 0.78 },
                   ]}
@@ -1284,6 +1321,27 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8,
+  },
+  credentialSummaryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+  },
+  credentialSummaryText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    fontWeight: "400",
+  },
+  mobileSoundBtn: {
+    minHeight: 44,
+    minWidth: 44,
+  },
+  mobileSoundPackBtn: {
+    minHeight: 44,
+    minWidth: 44,
+    justifyContent: "center",
   },
   inlineActionRow: {
     flexDirection: "row",

@@ -6,9 +6,7 @@ import {
   Modal,
   SettingsAction,
   SettingsCard,
-  SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
   TextInput,
   useToast,
@@ -37,6 +35,7 @@ import {
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { ResponsiveSettingsRow, ResponsiveSettingsSelect } from "./settings-layout-primitives.js";
 import {
   ActionButton,
   monoFontFamily,
@@ -712,7 +711,12 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
           </View>
         ) : (
           <>
-            <SettingsRow label={t("naming.targetLangLabel")} hint={t("naming.targetLangHint")}>
+            <ResponsiveSettingsRow
+              label={t("naming.targetLangLabel")}
+              hint={t("naming.targetLangHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<NamingTargetLanguage>
                 options={targetLanguageOptions}
                 value={rule.language}
@@ -728,7 +732,7 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 compactLayout={layout.compact}
                 disabled={controlsDisabled}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
             <View style={styles.blockPad}>
               <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
@@ -927,7 +931,12 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
           }
         />
 
-        <SettingsRow label={t("naming.defaultLangLabel")} hint={t("naming.defaultLangHint")}>
+        <ResponsiveSettingsRow
+          label={t("naming.defaultLangLabel")}
+          hint={t("naming.defaultLangHint")}
+          compact={layout.compact}
+          theme={theme}
+        >
           <SegmentedTabs<NamingLanguage>
             options={languageOptions}
             value={hostNamingSettings.language}
@@ -941,14 +950,17 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
             compactLayout={layout.compact}
             disabled={controlsDisabled}
           />
-        </SettingsRow>
+        </ResponsiveSettingsRow>
 
-        <SettingsSelect
+        <ResponsiveSettingsSelect
+          testID="naming-model-select"
           label={t("naming.modelLabel")}
           hint={t("naming.modelHint")}
           value={encodeModelChoice(hostNamingSettings.modelOverride)}
           options={modelOptions}
           disabled={controlsDisabled}
+          compact={layout.compact}
+          theme={theme}
           onValueChange={(val) =>
             void commitNamingSettings({
               ...hostNamingSettings,
@@ -1324,7 +1336,11 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
               />
             </View>
 
-            <SettingsRow label={t("naming.overrideEnableLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.overrideEnableLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<"inherit" | "enabled" | "disabled">
                 options={[
                   { value: "inherit", label: t("naming.stateInherit") },
@@ -1339,9 +1355,13 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
-            <SettingsRow label={t("naming.targetLangLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.targetLangLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<NamingTargetLanguage>
                 options={targetLanguageOptions}
                 value={overrideDraft.language}
@@ -1352,19 +1372,25 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
-            <SettingsSelect
+            <ResponsiveSettingsSelect
               label={t("naming.modelLabel")}
               value={overrideDraft.modelChoice}
               options={modelOptions}
               disabled={controlsDisabled}
+              compact={layout.compact}
+              theme={theme}
               onValueChange={(val) =>
                 setOverrideDraft((prev) => (prev ? { ...prev, modelChoice: val } : prev))
               }
             />
 
-            <SettingsRow label={t("naming.overrideWsEnabledLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.overrideWsEnabledLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<"inherit" | "enabled" | "disabled">
                 options={[
                   { value: "inherit", label: t("naming.stateInherit") },
@@ -1379,7 +1405,7 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
             <View style={styles.fieldBlock}>
               <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
@@ -1430,7 +1456,11 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
               />
             </View>
 
-            <SettingsRow label={t("naming.overrideAgEnabledLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.overrideAgEnabledLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<"inherit" | "enabled" | "disabled">
                 options={[
                   { value: "inherit", label: t("naming.stateInherit") },
@@ -1445,9 +1475,13 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
-            <SettingsRow label={t("naming.overrideAgInheritWsLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.overrideAgInheritWsLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<"inherit" | "yes" | "no">
                 options={[
                   { value: "inherit", label: t("naming.stateInherit") },
@@ -1462,9 +1496,13 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
-            <SettingsRow label={t("naming.overrideAgSubagentsLabel")}>
+            <ResponsiveSettingsRow
+              label={t("naming.overrideAgSubagentsLabel")}
+              compact={layout.compact}
+              theme={theme}
+            >
               <SegmentedTabs<"inherit" | "yes" | "no">
                 options={[
                   { value: "inherit", label: t("naming.stateInherit") },
@@ -1479,7 +1517,7 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
+            </ResponsiveSettingsRow>
 
             <View style={styles.fieldBlock}>
               <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>

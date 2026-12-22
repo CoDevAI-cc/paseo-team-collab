@@ -157,6 +157,7 @@ export function BotEditorModal({
   const [hidden, setHidden] = useState(false);
   const [isPrimaryPersonalBot, setIsPrimaryPersonalBot] = useState(false);
   const [allowedDelegateBotIds, setAllowedDelegateBotIds] = useState<string[]>([]);
+  const [delegateAllowlistMode, setDelegateAllowlistMode] = useState<"all" | "specific">("all");
   const [sameHostBots, setSameHostBots] = useState<BotRuntimeSummary[]>([]);
   const [selectedToolGroups, setSelectedToolGroups] = useState<BotBuiltinToolGroup[]>([]);
   const [selectedEventPresetIds, setSelectedEventPresetIds] = useState<string[]>([]);
@@ -295,7 +296,9 @@ export function BotEditorModal({
       setHidden(
         Boolean(bot.hidden) && !(bot.scope === "personal" && Boolean(bot.isPrimaryPersonalBot)),
       );
-      setAllowedDelegateBotIds(sanitizeAllowedDelegateBotIds(bot.allowedDelegateBotIds, bot.id));
+      const initDelegateIds = sanitizeAllowedDelegateBotIds(bot.allowedDelegateBotIds, bot.id);
+      setAllowedDelegateBotIds(initDelegateIds);
+      setDelegateAllowlistMode(initDelegateIds.length > 0 ? "specific" : "all");
       setSelectedToolGroups([...bot.enabledBuiltinToolGroups]);
       setSelectedEventPresetIds([]);
       setModelMode(initProvider ? "custom" : "auto");
@@ -339,6 +342,7 @@ export function BotEditorModal({
     setHidden(preset.hidden);
     setIsPrimaryPersonalBot(false);
     setAllowedDelegateBotIds([]);
+    setDelegateAllowlistMode("all");
     setSelectedToolGroups([...preset.recommendedToolGroups]);
     setSelectedEventPresetIds([]);
     setModelMode("auto");
@@ -956,11 +960,15 @@ export function BotEditorModal({
   );
 
   const handleToggleDelegateTarget = (targetBotId: string) => {
-    setAllowedDelegateBotIds((prev) =>
-      prev.includes(targetBotId)
-        ? prev.filter((id) => id !== targetBotId)
-        : sanitizeAllowedDelegateBotIds([...prev, targetBotId], editingSummary?.bot.id ?? null),
-    );
+    if (!allowedDelegateBotIds.includes(targetBotId)) {
+      setDelegateAllowlistMode("specific");
+    }
+    setAllowedDelegateBotIds((prev) => {
+      if (prev.includes(targetBotId)) {
+        return prev.filter((id) => id !== targetBotId);
+      }
+      return sanitizeAllowedDelegateBotIds([...prev, targetBotId], editingSummary?.bot.id ?? null);
+    });
   };
 
   const handleSelectScope = (nextScope: BotScope) => {
@@ -1254,43 +1262,114 @@ export function BotEditorModal({
       }
       icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
     >
-      <Modal.Content>
-        {!actorMemberId ? (
-          <View
-            style={[
-              styles.noticeBox,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusWarning },
-            ]}
-          >
-            <Text style={[styles.noticeText, { color: theme.colors.foreground }]}>
-              {t("bots.needActorNotice")}
-            </Text>
-          </View>
-        ) : null}
+      <Modal.Content scrollable={false} style={styles.modalContentWrap}>
+        <ScrollView
+          testID="bot-editor-scroll-body"
+          style={styles.modalScroll}
+          contentContainerStyle={styles.modalScrollContent}
+        >
+          {!actorMemberId ? (
+            <View
+              style={[
+                styles.noticeBox,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusWarning },
+              ]}
+            >
+              <Text style={[styles.noticeText, { color: theme.colors.foreground }]}>
+                {t("bots.needActorNotice")}
+              </Text>
+            </View>
+          ) : null}
 
-        {!isEditing ? (
-          <View testID="bot-editor-starter-presets" style={styles.section}>
+          {!isEditing ? (
+            <View testID="bot-editor-starter-presets" style={styles.section}>
+              <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.starterPresetsLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {BOT_CREATE_STARTER_PRESETS.map((preset) => {
+                  const active = starterPresetId === preset.id;
+                  let label = t("bots.starterPresetCustom");
+                  if (preset.id === "reviewer") {
+                    label = t("bots.starterPresetReviewer");
+                  } else if (preset.id === "ops") {
+                    label = t("bots.starterPresetOps");
+                  } else if (preset.id === "conductor") {
+                    label = t("bots.starterPresetCoordinator");
+                  }
+                  return (
+                    <Pressable
+                      key={preset.id}
+                      testID={`bot-editor-starter-${preset.id}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => handlePickStarterPreset(preset.id)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "400",
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                {t("bots.starterPresetsHint")}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.section}>
             <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.starterPresetsLabel")}
+              {t("bots.avatarSection")}
             </Text>
+
+            <View style={styles.previewRow}>
+              <BotAvatar
+                avatar={previewAvatar}
+                avatarDataUri={avatarKind === "image" ? avatarDataUri : null}
+                size={52}
+                scope={scope}
+                hostId={selectedHostId || null}
+                theme={theme}
+              />
+            </View>
+
             <View style={styles.chipRow}>
-              {BOT_CREATE_STARTER_PRESETS.map((preset) => {
-                const active = starterPresetId === preset.id;
-                let label = t("bots.starterPresetCustom");
-                if (preset.id === "reviewer") {
-                  label = t("bots.starterPresetReviewer");
-                } else if (preset.id === "ops") {
-                  label = t("bots.starterPresetOps");
-                } else if (preset.id === "conductor") {
-                  label = t("bots.starterPresetCoordinator");
+              {(
+                (Platform.OS === "web"
+                  ? ["preset", "emoji", "lucide", "image"]
+                  : ["preset", "emoji", "lucide"]) as ReadonlyArray<
+                  "preset" | "emoji" | "lucide" | "image"
+                >
+              ).map((kind) => {
+                const active = avatarKind === kind;
+                let label = t("bots.avatarKindImage");
+                if (kind === "preset") {
+                  label = t("bots.avatarKindPreset");
+                } else if (kind === "emoji") {
+                  label = t("bots.avatarKindEmoji");
+                } else if (kind === "lucide") {
+                  label = t("bots.avatarKindLucide");
                 }
                 return (
                   <Pressable
-                    key={preset.id}
-                    testID={`bot-editor-starter-${preset.id}`}
+                    key={kind}
                     accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => handlePickStarterPreset(preset.id)}
+                    onPress={() => setAvatarKind(kind)}
                     style={[
                       styles.chipBtn,
                       webNoOutlineStyle,
@@ -1303,8 +1382,7 @@ export function BotEditorModal({
                     <Text
                       style={{
                         color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: active ? "600" : "400",
+                        fontSize: 11,
                       }}
                     >
                       {label}
@@ -1313,497 +1391,485 @@ export function BotEditorModal({
                 );
               })}
             </View>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-              {t("bots.starterPresetsHint")}
-            </Text>
-          </View>
-        ) : null}
 
-        <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-            {t("bots.avatarSection")}
-          </Text>
+            {avatarKind === "preset" ? (
+              <View style={styles.chipRow}>
+                {(["conductor", "ops", "messenger"] as const).map((presetGlyph, idx) => {
+                  const active = avatarPresetId === presetGlyph;
+                  return (
+                    <Pressable
+                      key={presetGlyph}
+                      testID={`bot-editor-avatar-preset-${presetGlyph}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("bots.avatarPresetIconA11y", { index: idx + 1 })}
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setAvatarPresetId(presetGlyph)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        icon={{ svg: BOT_PRESET_SVGS[presetGlyph] }}
+                        size={15}
+                        color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
 
-          <View style={styles.previewRow}>
-            <BotAvatar
-              avatar={previewAvatar}
-              avatarDataUri={avatarKind === "image" ? avatarDataUri : null}
-              size={52}
-              scope={scope}
-              hostId={selectedHostId || null}
-              theme={theme}
-            />
-          </View>
+            {avatarKind === "emoji" ? (
+              <TextInput
+                value={emojiText}
+                onChangeText={setEmojiText}
+                placeholder={t("bots.avatarEmojiPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              />
+            ) : null}
 
-          <View style={styles.chipRow}>
-            {(
-              (Platform.OS === "web"
-                ? ["preset", "emoji", "lucide", "image"]
-                : ["preset", "emoji", "lucide"]) as ReadonlyArray<
-                "preset" | "emoji" | "lucide" | "image"
-              >
-            ).map((kind) => {
-              const active = avatarKind === kind;
-              let label = t("bots.avatarKindImage");
-              if (kind === "preset") {
-                label = t("bots.avatarKindPreset");
-              } else if (kind === "emoji") {
-                label = t("bots.avatarKindEmoji");
-              } else if (kind === "lucide") {
-                label = t("bots.avatarKindLucide");
-              }
-              return (
+            {avatarKind === "lucide" ? (
+              <View style={styles.chipRow}>
+                {LUCIDE_BOT_ICONS.map((icon) => {
+                  const active = lucideName === icon;
+                  return (
+                    <Pressable
+                      key={icon}
+                      accessibilityRole="button"
+                      onPress={() => setLucideName(icon)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon name={icon} size={14} color={theme.colors.foreground} />
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+
+            {avatarKind === "image" && Platform.OS === "web" ? (
+              <View style={styles.chipRow}>
                 <Pressable
-                  key={kind}
                   accessibilityRole="button"
-                  onPress={() => setAvatarKind(kind)}
+                  onPress={() => void handleUploadAvatar()}
                   style={[
                     styles.chipBtn,
                     webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
+                    { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
                   ]}
                 >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                    }}
-                  >
-                    {label}
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {t("bots.avatarUploadAction")}
                   </Text>
                 </Pressable>
-              );
-            })}
-          </View>
-
-          {avatarKind === "preset" ? (
-            <View style={styles.chipRow}>
-              {(["conductor", "ops", "messenger"] as const).map((presetGlyph, idx) => {
-                const active = avatarPresetId === presetGlyph;
-                return (
+                {avatarDataUri ? (
                   <Pressable
-                    key={presetGlyph}
-                    testID={`bot-editor-avatar-preset-${presetGlyph}`}
                     accessibilityRole="button"
-                    accessibilityLabel={t("bots.avatarPresetIconA11y", { index: idx + 1 })}
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setAvatarPresetId(presetGlyph)}
+                    onPress={() => {
+                      setAvatarDataUri(null);
+                      setAvatarKind("preset");
+                    }}
                     style={[
                       styles.chipBtn,
                       webNoOutlineStyle,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {t("bots.avatarClearImageAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+
+            <View style={styles.colorRow}>
+              {IDENTITY_COLOR_NAMES.map((colorName) => {
+                const selected = avatarColor === colorName;
+                return (
+                  <Pressable
+                    key={colorName}
+                    testID={`bot-editor-color-${colorName}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={colorName}
+                    accessibilityState={{ selected }}
+                    onPress={() => setAvatarColor(colorName)}
+                    style={[
+                      styles.colorSwatchRing,
                       {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        borderColor: selected ? theme.colors.foreground : "transparent",
                       },
                     ]}
                   >
-                    <Icon
-                      icon={{ svg: BOT_PRESET_SVGS[presetGlyph] }}
-                      size={15}
-                      color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    <View
+                      testID={`bot-editor-color-dot-${colorName}`}
+                      style={[
+                        styles.colorSwatchDot,
+                        {
+                          backgroundColor: resolveIdentityBaseColor(colorName),
+                        },
+                      ]}
                     />
                   </Pressable>
                 );
               })}
             </View>
-          ) : null}
-
-          {avatarKind === "emoji" ? (
-            <TextInput
-              value={emojiText}
-              onChangeText={setEmojiText}
-              placeholder={t("bots.avatarEmojiPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.input,
-                {
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            />
-          ) : null}
-
-          {avatarKind === "lucide" ? (
-            <View style={styles.chipRow}>
-              {LUCIDE_BOT_ICONS.map((icon) => {
-                const active = lucideName === icon;
-                return (
-                  <Pressable
-                    key={icon}
-                    accessibilityRole="button"
-                    onPress={() => setLucideName(icon)}
-                    style={[
-                      styles.chipBtn,
-                      webNoOutlineStyle,
-                      {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Icon name={icon} size={14} color={theme.colors.foreground} />
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-
-          {avatarKind === "image" && Platform.OS === "web" ? (
-            <View style={styles.chipRow}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void handleUploadAvatar()}
-                style={[
-                  styles.chipBtn,
-                  webNoOutlineStyle,
-                  { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
-                ]}
-              >
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                  {t("bots.avatarUploadAction")}
-                </Text>
-              </Pressable>
-              {avatarDataUri ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    setAvatarDataUri(null);
-                    setAvatarKind("preset");
-                  }}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {t("bots.avatarClearImageAction")}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-
-          <View style={styles.colorRow}>
-            {IDENTITY_COLOR_NAMES.map((colorName) => {
-              const selected = avatarColor === colorName;
-              return (
-                <Pressable
-                  key={colorName}
-                  accessibilityRole="button"
-                  accessibilityLabel={colorName}
-                  onPress={() => setAvatarColor(colorName)}
-                  style={[
-                    styles.colorSwatch,
-                    {
-                      backgroundColor: resolveIdentityBaseColor(colorName),
-                      borderColor: selected ? theme.colors.foreground : "transparent",
-                      borderWidth: selected ? 2 : 0,
-                    },
-                  ]}
-                />
-              );
-            })}
-          </View>
-        </View>
-
-        <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-            {t("bots.identitySection")}
-          </Text>
-
-          <TextInput
-            value={name}
-            onChangeText={setName}
-            placeholder={t("bots.namePlaceholder")}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.input,
-              {
-                color: theme.colors.foreground,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-              },
-            ]}
-          />
-
-          <TextInput
-            value={shortName}
-            onChangeText={setShortName}
-            placeholder={t("bots.shortNamePlaceholder")}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.input,
-              {
-                color: theme.colors.foreground,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-              },
-            ]}
-          />
-
-          <View style={styles.chipRow}>
-            {(["personal", "team"] as const).map((nextScope) => {
-              const active = scope === nextScope;
-              return (
-                <Pressable
-                  key={nextScope}
-                  accessibilityRole="button"
-                  onPress={() => handleSelectScope(nextScope)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 12,
-                      fontWeight: active ? "600" : "400",
-                    }}
-                  >
-                    {nextScope === "personal" ? t("bots.scopePersonal") : t("bots.scopeTeam")}
-                  </Text>
-                </Pressable>
-              );
-            })}
           </View>
 
-          {scope === "team" ? (
-            <View style={styles.chipRow}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setTeamSlug(null)}
+          <View style={styles.section}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.identitySection")}
+            </Text>
+
+            <View style={styles.fieldBlock}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.nameLabel")}
+              </Text>
+              <TextInput
+                testID="bot-editor-name-input"
+                accessibilityLabel={t("bots.nameLabel")}
+                value={name}
+                onChangeText={setName}
+                placeholder={t("bots.namePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
                 style={[
-                  styles.chipBtn,
-                  webNoOutlineStyle,
+                  styles.input,
                   {
-                    backgroundColor:
-                      teamSlug === null ? theme.colors.surface2 : theme.colors.surface1,
-                    borderColor: teamSlug === null ? theme.colors.accent : theme.colors.border,
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
                   },
                 ]}
+              />
+            </View>
+
+            <View style={styles.fieldBlock}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.shortNameLabel")}
+              </Text>
+              <TextInput
+                testID="bot-editor-short-name-input"
+                accessibilityLabel={t("bots.shortNameLabel")}
+                value={shortName}
+                onChangeText={setShortName}
+                placeholder={t("bots.shortNamePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              />
+            </View>
+
+            <View style={styles.pickerSubBlock}>
+              <Text
+                testID="bot-editor-scope-label"
+                style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}
               >
-                <Text
-                  style={{
-                    color:
-                      teamSlug === null ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: 11,
-                  }}
-                >
-                  {t("bots.scopeHostWide")}
-                </Text>
-              </Pressable>
-              {availableTeams.map((team) => {
-                const active = teamSlug === team;
-                return (
-                  <Pressable
-                    key={team}
-                    accessibilityRole="button"
-                    onPress={() => setTeamSlug(team)}
-                    style={[
-                      styles.chipBtn,
-                      webNoOutlineStyle,
-                      {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 11,
-                      }}
+                {t("bots.scopeLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {(["personal", "team"] as const).map((nextScope) => {
+                  const active = scope === nextScope;
+                  return (
+                    <Pressable
+                      key={nextScope}
+                      accessibilityRole="button"
+                      onPress={() => handleSelectScope(nextScope)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
                     >
-                      @{team}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "400",
+                        }}
+                      >
+                        {nextScope === "personal" ? t("bots.scopePersonal") : t("bots.scopeTeam")}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
-          ) : null}
 
-          {!isEditing && capableHosts.length > 0 ? (
-            <View style={styles.chipRow}>
-              {capableHosts.map((host) => {
-                const hid = host.hostId ?? "";
-                const active = selectedHostId === hid;
-                return (
-                  <Pressable
-                    key={hid}
-                    accessibilityRole="button"
-                    onPress={() => setSelectedHostId(hid)}
-                    style={[
-                      styles.chipBtn,
-                      webNoOutlineStyle,
-                      {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 11,
-                      }}
-                    >
-                      {hid}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {t("bots.autoAttachLabel")}
-          </Text>
-          <View style={styles.chipRow}>
-            {(["off", "allowed_projects", "all"] as const).map((nextAutoMode) => {
-              const active = autoAttachToAgents === nextAutoMode;
-              let autoLabel = t("bots.autoAttachOff");
-              if (nextAutoMode === "allowed_projects") {
-                autoLabel = t("bots.autoAttachAllowedProjects");
-              } else if (nextAutoMode === "all") {
-                autoLabel = t("bots.autoAttachAll");
-              }
-              return (
-                <Pressable
-                  key={nextAutoMode}
-                  accessibilityRole="button"
-                  onPress={() => setAutoAttachToAgents(nextAutoMode)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                    }}
-                  >
-                    {autoLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {t("bots.defaultRoleLabel")}
-          </Text>
-          <View style={styles.chipRow}>
-            {(["collaborator", "approver"] as const).map((nextRoleOpt) => {
-              const active = defaultAttachmentRole === nextRoleOpt;
-              const roleLabel =
-                nextRoleOpt === "approver" ? t("bots.roleApprover") : t("bots.roleCollaborator");
-              return (
-                <Pressable
-                  key={nextRoleOpt}
-                  accessibilityRole="button"
-                  onPress={() => setDefaultAttachmentRole(nextRoleOpt)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                    }}
-                  >
-                    {roleLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {t("bots.planGateLabel")}
-          </Text>
-          <View style={styles.chipRow}>
-            {([true, false] as const).map((nextGate) => {
-              const active = planGateEnabled === nextGate;
-              const gateLabel = nextGate ? t("bots.planGateEnabled") : t("bots.planGateDisabled");
-              return (
-                <Pressable
-                  key={nextGate ? "plan-gate-on" : "plan-gate-off"}
-                  accessibilityRole="button"
-                  onPress={() => setPlanGateEnabled(nextGate)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                    }}
-                  >
-                    {gateLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-            {t("bots.planGateHint")}
-          </Text>
-
-          {(() => {
-            const effectiveIsPrimaryPersonalBot = scope === "personal" && isPrimaryPersonalBot;
-            const effectiveHidden = effectiveIsPrimaryPersonalBot ? false : hidden;
-            return (
+            {scope === "team" ? (
               <View style={styles.pickerSubBlock}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  {t("bots.hiddenLabel")}
+                <Text
+                  testID="bot-editor-team-label"
+                  style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("bots.sharedTeamLabel")}
                 </Text>
                 <View style={styles.chipRow}>
-                  {([false, true] as const).map((nextHidden) => {
-                    const active = effectiveHidden === nextHidden;
-                    const optionLabel = nextHidden
-                      ? t("bots.hiddenOptionBackground")
-                      : t("bots.hiddenOptionVisible");
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setTeamSlug(null)}
+                    style={[
+                      styles.chipBtn,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor:
+                          teamSlug === null ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: teamSlug === null ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color:
+                          teamSlug === null
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                      }}
+                    >
+                      {t("bots.scopeHostWide")}
+                    </Text>
+                  </Pressable>
+                  {availableTeams.map((team) => {
+                    const active = teamSlug === team;
                     return (
                       <Pressable
-                        key={nextHidden ? "hidden-mode-on" : "hidden-mode-off"}
-                        testID={nextHidden ? "bot-editor-hidden-on" : "bot-editor-hidden-off"}
+                        key={team}
                         accessibilityRole="button"
-                        accessibilityState={{
-                          selected: active,
-                          disabled: effectiveIsPrimaryPersonalBot,
-                        }}
-                        disabled={effectiveIsPrimaryPersonalBot}
+                        onPress={() => setTeamSlug(team)}
+                        style={[
+                          styles.chipBtn,
+                          webNoOutlineStyle,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          @{team}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {!isEditing && capableHosts.length > 0 ? (
+              <View style={styles.pickerSubBlock}>
+                <Text
+                  testID="bot-editor-host-label"
+                  style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("bots.hostSelectorLabel")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {capableHosts.map((host) => {
+                    const hid = host.hostId ?? "";
+                    const active = selectedHostId === hid;
+                    return (
+                      <Pressable
+                        key={hid}
+                        accessibilityRole="button"
+                        onPress={() => setSelectedHostId(hid)}
+                        style={[
+                          styles.chipBtn,
+                          webNoOutlineStyle,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          {hid}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("bots.autoAttachLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {(["off", "allowed_projects", "all"] as const).map((nextAutoMode) => {
+                const active = autoAttachToAgents === nextAutoMode;
+                let autoLabel = t("bots.autoAttachOff");
+                if (nextAutoMode === "allowed_projects") {
+                  autoLabel = t("bots.autoAttachAllowedProjects");
+                } else if (nextAutoMode === "all") {
+                  autoLabel = t("bots.autoAttachAll");
+                }
+                return (
+                  <Pressable
+                    key={nextAutoMode}
+                    accessibilityRole="button"
+                    onPress={() => setAutoAttachToAgents(nextAutoMode)}
+                    style={[
+                      styles.chipBtn,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                      }}
+                    >
+                      {autoLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("bots.defaultRoleLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {(["collaborator", "approver"] as const).map((nextRoleOpt) => {
+                const active = defaultAttachmentRole === nextRoleOpt;
+                const roleLabel =
+                  nextRoleOpt === "approver" ? t("bots.roleApprover") : t("bots.roleCollaborator");
+                return (
+                  <Pressable
+                    key={nextRoleOpt}
+                    accessibilityRole="button"
+                    onPress={() => setDefaultAttachmentRole(nextRoleOpt)}
+                    style={[
+                      styles.chipBtn,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                      }}
+                    >
+                      {roleLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("bots.planGateLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {([true, false] as const).map((nextGate) => {
+                const active = planGateEnabled === nextGate;
+                const gateLabel = nextGate ? t("bots.planGateEnabled") : t("bots.planGateDisabled");
+                return (
+                  <Pressable
+                    key={nextGate ? "plan-gate-on" : "plan-gate-off"}
+                    accessibilityRole="button"
+                    onPress={() => setPlanGateEnabled(nextGate)}
+                    style={[
+                      styles.chipBtn,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                      }}
+                    >
+                      {gateLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.planGateHint")}
+            </Text>
+            {defaultAttachmentRole === "collaborator" ? (
+              <Text
+                testID="bot-editor-plan-gate-collaborator-hint"
+                style={{
+                  color: planGateEnabled
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted,
+                  fontSize: 10,
+                }}
+              >
+                {t("bots.planGateCollaboratorDowngradeHint")}
+              </Text>
+            ) : null}
+
+            {scope === "personal" ? (
+              <View testID="bot-editor-primary-section" style={styles.pickerSubBlock}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.primaryBotToggleLabel")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {([true, false] as const).map((nextPrimary) => {
+                    const active = isPrimaryPersonalBot === nextPrimary;
+                    return (
+                      <Pressable
+                        key={nextPrimary ? "primary-personal-on" : "primary-personal-off"}
+                        testID={nextPrimary ? "bot-editor-primary-on" : "bot-editor-primary-off"}
+                        accessibilityRole="button"
                         onPress={() => {
-                          if (!effectiveIsPrimaryPersonalBot) {
-                            setHidden(nextHidden);
+                          setIsPrimaryPersonalBot(nextPrimary);
+                          if (nextPrimary) {
+                            setHidden(false);
                           }
                         }}
                         style={[
@@ -1812,7 +1878,61 @@ export function BotEditorModal({
                           {
                             backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
                             borderColor: active ? theme.colors.accent : theme.colors.border,
-                            opacity: effectiveIsPrimaryPersonalBot ? 0.5 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          {nextPrimary
+                            ? t("bots.primaryBotToggleEnabled")
+                            : t("bots.primaryBotToggleDisabled")}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                  {t("bots.primaryBotToggleHint")}
+                </Text>
+                {isPrimaryPersonalBot ? (
+                  <Text
+                    testID="bot-editor-primary-cannot-hide-hint"
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+                  >
+                    {t("bots.primaryCannotHideHint")}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {!(scope === "personal" && isPrimaryPersonalBot) ? (
+              <View testID="bot-editor-hidden-section" style={styles.pickerSubBlock}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.hiddenLabel")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {([false, true] as const).map((nextHidden) => {
+                    const active = hidden === nextHidden;
+                    const optionLabel = nextHidden
+                      ? t("bots.hiddenOptionBackground")
+                      : t("bots.hiddenOptionVisible");
+                    return (
+                      <Pressable
+                        key={nextHidden ? "hidden-mode-on" : "hidden-mode-off"}
+                        testID={nextHidden ? "bot-editor-hidden-on" : "bot-editor-hidden-off"}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setHidden(nextHidden)}
+                        style={[
+                          styles.chipBtn,
+                          webNoOutlineStyle,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
                           },
                         ]}
                       >
@@ -1829,165 +1949,89 @@ export function BotEditorModal({
                   })}
                 </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                  {effectiveIsPrimaryPersonalBot
-                    ? t("bots.primaryCannotHideHint")
-                    : t("bots.hiddenHint")}
+                  {t("bots.hiddenHint")}
                 </Text>
               </View>
-            );
-          })()}
+            ) : null}
 
-          {scope === "personal" ? (
             <View style={styles.pickerSubBlock}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {t("bots.primaryBotToggleLabel")}
+                {t("bots.delegateAllowlistLabel")}
               </Text>
-              <View style={styles.chipRow}>
-                {([true, false] as const).map((nextPrimary) => {
-                  const active = isPrimaryPersonalBot === nextPrimary;
-                  return (
-                    <Pressable
-                      key={nextPrimary ? "primary-personal-on" : "primary-personal-off"}
-                      testID={nextPrimary ? "bot-editor-primary-on" : "bot-editor-primary-off"}
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setIsPrimaryPersonalBot(nextPrimary);
-                        if (nextPrimary) {
-                          setHidden(false);
+              {scope === "personal" && isPrimaryPersonalBot ? (
+                <View style={styles.chipRow}>
+                  {(["all", "specific"] as const).map((mode) => {
+                    const active =
+                      mode === "specific"
+                        ? delegateAllowlistMode === "specific" || allowedDelegateBotIds.length > 0
+                        : delegateAllowlistMode === "all" && allowedDelegateBotIds.length === 0;
+                    return (
+                      <Pressable
+                        key={mode}
+                        testID={
+                          mode === "all"
+                            ? "bot-editor-delegate-mode-all"
+                            : "bot-editor-delegate-mode-specific"
                         }
-                      }}
-                      style={[
-                        styles.chipBtn,
-                        webNoOutlineStyle,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontSize: 11,
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => {
+                          setDelegateAllowlistMode(mode);
+                          if (mode === "all") {
+                            setAllowedDelegateBotIds([]);
+                          }
                         }}
+                        style={[
+                          styles.chipBtn,
+                          webNoOutlineStyle,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
                       >
-                        {nextPrimary
-                          ? t("bots.primaryBotToggleEnabled")
-                          : t("bots.primaryBotToggleDisabled")}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                {t("bots.primaryBotToggleHint")}
-              </Text>
-            </View>
-          ) : null}
-
-          <View style={styles.pickerSubBlock}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("bots.delegateAllowlistLabel")}
-            </Text>
-            {eligibleDelegateTargets.length === 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                {t("bots.delegateAllowlistEmpty")}
-              </Text>
-            ) : (
-              <View style={styles.chipRow}>
-                {eligibleDelegateTargets.map((candidate) => {
-                  const checked = allowedDelegateBotIds.includes(candidate.bot.id);
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                          }}
+                        >
+                          {mode === "all"
+                            ? t("bots.delegateAllowlistModeAll")
+                            : t("bots.delegateAllowlistModeSpecific")}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+              {(() => {
+                const isPrimaryMode = scope === "personal" && isPrimaryPersonalBot;
+                const showSpecificList =
+                  !isPrimaryMode ||
+                  delegateAllowlistMode === "specific" ||
+                  allowedDelegateBotIds.length > 0;
+                if (!showSpecificList) {
+                  return null;
+                }
+                if (eligibleDelegateTargets.length === 0) {
                   return (
-                    <Pressable
-                      key={candidate.bot.id}
-                      testID={`bot-editor-delegate-${candidate.bot.id}`}
-                      accessibilityRole="button"
-                      onPress={() => handleToggleDelegateTarget(candidate.bot.id)}
-                      style={[
-                        styles.chipBtn,
-                        webNoOutlineStyle,
-                        {
-                          backgroundColor: checked ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: checked ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      {checked ? <Icon name="Check" size={11} color={theme.colors.accent} /> : null}
-                      <Text
-                        style={{
-                          color: checked ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontSize: 11,
-                        }}
-                      >
-                        {candidate.bot.name}
-                      </Text>
-                    </Pressable>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                      {t("bots.delegateAllowlistEmpty")}
+                    </Text>
                   );
-                })}
-              </View>
-            )}
-            <Text
-              testID="bot-editor-delegate-hint"
-              style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
-            >
-              {scope === "personal" && isPrimaryPersonalBot
-                ? t("bots.delegateAllowlistPrimaryHint")
-                : t("bots.delegateAllowlistHint")}
-            </Text>
-          </View>
-
-          {!isEditing ? (
-            <>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {t("bots.toolGroupsLabel")}
-              </Text>
-              <View style={styles.chipRow}>
-                {EDITOR_TOOL_GROUPS.map((group) => {
-                  const active = selectedToolGroups.includes(group);
-                  return (
-                    <Pressable
-                      key={group}
-                      accessibilityRole="button"
-                      onPress={() => handleToggleToolGroup(group)}
-                      style={[
-                        styles.chipBtn,
-                        webNoOutlineStyle,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontSize: 11,
-                        }}
-                      >
-                        {t(getEditorToolGroupLabelKey(group))}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              {(getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ?? [])
-                .length > 0 ? (
-                <View style={styles.pickerSubBlock}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("bots.recommendedEventsLabel")}
-                  </Text>
+                }
+                return (
                   <View style={styles.chipRow}>
-                    {(
-                      getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ??
-                      []
-                    ).map((preset) => {
-                      const checked = selectedEventPresetIds.includes(preset.id);
+                    {eligibleDelegateTargets.map((candidate) => {
+                      const checked = allowedDelegateBotIds.includes(candidate.bot.id);
                       return (
                         <Pressable
-                          key={preset.id}
+                          key={candidate.bot.id}
+                          testID={`bot-editor-delegate-${candidate.bot.id}`}
                           accessibilityRole="button"
-                          onPress={() => handleToggleEventPreset(preset.id)}
+                          onPress={() => handleToggleDelegateTarget(candidate.bot.id)}
                           style={[
                             styles.chipBtn,
                             webNoOutlineStyle,
@@ -2010,581 +2054,646 @@ export function BotEditorModal({
                               fontSize: 11,
                             }}
                           >
-                            {isZh ? preset.labelZh : preset.labelEn}
+                            {candidate.bot.name}
                           </Text>
                         </Pressable>
                       );
                     })}
                   </View>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                    {t("bots.recommendedEventsHint")}
-                  </Text>
-                </View>
-              ) : null}
-            </>
-          ) : null}
-
-          <View style={styles.pickerHeaderRow}>
-            <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.providerLabel")}
-            </Text>
-            {canRefreshCatalog ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={refreshingProviders}
-                onPress={() => void handleRefreshCatalog()}
-                style={[
-                  styles.smallActionBtn,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    opacity: refreshingProviders ? 0.5 : 1,
-                  },
-                ]}
+                );
+              })()}
+              <Text
+                testID="bot-editor-delegate-hint"
+                style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
               >
-                <Icon name="RefreshCw" size={11} color={theme.colors.foregroundMuted} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  {refreshingProviders
-                    ? t("bots.modelRefreshingCatalog")
-                    : t("bots.modelRefreshCatalog")}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          <View style={styles.chipRow}>
-            {(["auto", "custom"] as const).map((nextMode) => {
-              const active = modelMode === nextMode;
-              const modeLabel =
-                nextMode === "auto" ? t("bots.modelModeAuto") : t("bots.modelModeCustom");
-              return (
-                <Pressable
-                  key={nextMode}
-                  accessibilityRole="button"
-                  onPress={() => handleSelectModelMode(nextMode)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: active ? "600" : "400",
-                    }}
-                  >
-                    {modeLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          {providerCatalogError ? (
-            <View
-              style={[
-                styles.errorBanner,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.statusDanger,
-                },
-              ]}
-            >
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}>
-                {providerCatalogError}
+                {scope === "personal" && isPrimaryPersonalBot
+                  ? t("bots.delegateAllowlistPrimaryHint")
+                  : t("bots.delegateAllowlistHint")}
               </Text>
             </View>
-          ) : null}
 
-          {modelMode === "auto" ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("bots.modelModeAutoHint")}
-            </Text>
-          ) : (
-            <View style={styles.pickerBody}>
-              {displayedProviders.length > 0 || hiddenUnavailableCount > 0 ? (
-                <>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("bots.modelProvidersLabel")}
-                  </Text>
-                  <View style={styles.chipRow}>
-                    {displayedProviders.map((opt) => {
-                      const active = trimmedProvider === opt.provider;
-                      return (
-                        <Pressable
-                          key={opt.provider}
-                          accessibilityRole="button"
-                          onPress={() => handleSelectProvider(opt.provider)}
-                          style={[
-                            styles.chipBtn,
-                            webNoOutlineStyle,
-                            {
-                              backgroundColor: active
-                                ? theme.colors.surface2
-                                : theme.colors.surface1,
-                              borderColor: active ? theme.colors.accent : theme.colors.border,
-                              opacity: opt.available ? 1 : 0.72,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: active
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                              fontSize: 11,
-                              fontWeight: active ? "600" : "400",
-                            }}
-                          >
-                            {opt.label || opt.provider}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                    {hiddenUnavailableCount > 0 || showUnavailableProviders ? (
+            {!isEditing ? (
+              <>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.toolGroupsLabel")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {EDITOR_TOOL_GROUPS.map((group) => {
+                    const active = selectedToolGroups.includes(group);
+                    return (
                       <Pressable
+                        key={group}
                         accessibilityRole="button"
-                        onPress={() => setShowUnavailableProviders((prev) => !prev)}
+                        onPress={() => handleToggleToolGroup(group)}
                         style={[
                           styles.chipBtn,
                           webNoOutlineStyle,
                           {
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: theme.colors.border,
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
                           },
                         ]}
                       >
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          {showUnavailableProviders
-                            ? t("bots.modelUnavailableHide")
-                            : t("bots.modelUnavailableShow", { count: hiddenUnavailableCount })}
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          {t(getEditorToolGroupLabelKey(group))}
                         </Text>
                       </Pressable>
-                    ) : null}
-                  </View>
-                </>
-              ) : null}
+                    );
+                  })}
+                </View>
 
-              {isEditingModelCustomOrUnavailable ? (
-                <View
+                {(getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ?? [])
+                  .length > 0 ? (
+                  <View style={styles.pickerSubBlock}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {t("bots.recommendedEventsLabel")}
+                    </Text>
+                    <View style={styles.chipRow}>
+                      {(
+                        getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ??
+                        []
+                      ).map((preset) => {
+                        const checked = selectedEventPresetIds.includes(preset.id);
+                        return (
+                          <Pressable
+                            key={preset.id}
+                            accessibilityRole="button"
+                            onPress={() => handleToggleEventPreset(preset.id)}
+                            style={[
+                              styles.chipBtn,
+                              webNoOutlineStyle,
+                              {
+                                backgroundColor: checked
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                borderColor: checked ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            {checked ? (
+                              <Icon name="Check" size={11} color={theme.colors.accent} />
+                            ) : null}
+                            <Text
+                              style={{
+                                color: checked
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                                fontSize: 11,
+                              }}
+                            >
+                              {isZh ? preset.labelZh : preset.labelEn}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                      {t("bots.recommendedEventsHint")}
+                    </Text>
+                  </View>
+                ) : null}
+              </>
+            ) : null}
+
+            <View style={styles.pickerHeaderRow}>
+              <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.providerLabel")}
+              </Text>
+              {canRefreshCatalog ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={refreshingProviders}
+                  onPress={() => void handleRefreshCatalog()}
                   style={[
-                    styles.noticeBox,
+                    styles.smallActionBtn,
                     {
                       backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.statusWarning,
+                      borderColor: theme.colors.border,
+                      opacity: refreshingProviders ? 0.5 : 1,
                     },
                   ]}
                 >
-                  <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
-                    {t("bots.modelConfiguredUnavailable", { spec: configuredSpecLabel })}
-                  </Text>
-                </View>
-              ) : null}
-
-              {trimmedProvider ? (
-                <View style={styles.pickerSubBlock}>
+                  <Icon name="RefreshCw" size={11} color={theme.colors.foregroundMuted} />
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("bots.modelSelectLabel")}
+                    {refreshingProviders
+                      ? t("bots.modelRefreshingCatalog")
+                      : t("bots.modelRefreshCatalog")}
                   </Text>
+                </Pressable>
+              ) : null}
+            </View>
 
-                  {isLoadingSelectedModels ? (
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                      {t("bots.modelLoadingModels")}
-                    </Text>
-                  ) : null}
-
-                  {!isLoadingSelectedModels && selectedProviderError ? (
-                    <View
-                      style={[
-                        styles.errorBanner,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.statusDanger,
-                        },
-                      ]}
+            <View style={styles.chipRow}>
+              {(["auto", "custom"] as const).map((nextMode) => {
+                const active = modelMode === nextMode;
+                const modeLabel =
+                  nextMode === "auto" ? t("bots.modelModeAuto") : t("bots.modelModeCustom");
+                return (
+                  <Pressable
+                    key={nextMode}
+                    accessibilityRole="button"
+                    onPress={() => handleSelectModelMode(nextMode)}
+                    style={[
+                      styles.chipBtn,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                      }}
                     >
-                      <Text
-                        style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}
-                        numberOfLines={2}
-                      >
-                        {t("bots.modelLoadError", { error: selectedProviderError })}
-                      </Text>
-                      {selectedHostId && targetHostEntry?.listProviderModels ? (
+                      {modeLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {providerCatalogError ? (
+              <View
+                style={[
+                  styles.errorBanner,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <Text style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}>
+                  {providerCatalogError}
+                </Text>
+              </View>
+            ) : null}
+
+            {modelMode === "auto" ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.modelModeAutoHint")}
+              </Text>
+            ) : (
+              <View style={styles.pickerBody}>
+                {displayedProviders.length > 0 || hiddenUnavailableCount > 0 ? (
+                  <>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {t("bots.modelProvidersLabel")}
+                    </Text>
+                    <View style={styles.chipRow}>
+                      {displayedProviders.map((opt) => {
+                        const active = trimmedProvider === opt.provider;
+                        return (
+                          <Pressable
+                            key={opt.provider}
+                            accessibilityRole="button"
+                            onPress={() => handleSelectProvider(opt.provider)}
+                            style={[
+                              styles.chipBtn,
+                              webNoOutlineStyle,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                borderColor: active ? theme.colors.accent : theme.colors.border,
+                                opacity: opt.available ? 1 : 0.72,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: active
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                                fontSize: 11,
+                                fontWeight: active ? "600" : "400",
+                              }}
+                            >
+                              {opt.label || opt.provider}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                      {hiddenUnavailableCount > 0 || showUnavailableProviders ? (
                         <Pressable
+                          testID="bot-editor-unavailable-providers-toggle"
                           accessibilityRole="button"
-                          onPress={() =>
-                            void loadModelsForProvider(selectedHostId, trimmedProvider, {
-                              force: true,
-                            })
-                          }
-                          style={[
-                            styles.smallActionBtn,
-                            {
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: theme.colors.accent,
-                            },
-                          ]}
+                          onPress={() => setShowUnavailableProviders((prev) => !prev)}
+                          style={[styles.textLinkBtn, webNoOutlineStyle]}
                         >
-                          <Text style={{ color: theme.colors.accent, fontSize: 11 }}>
-                            {t("bots.modelRetryLoad")}
+                          <Text
+                            style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}
+                          >
+                            {showUnavailableProviders
+                              ? t("bots.modelUnavailableHide")
+                              : t("bots.modelUnavailableShow", { count: hiddenUnavailableCount })}
                           </Text>
                         </Pressable>
                       ) : null}
                     </View>
-                  ) : null}
+                  </>
+                ) : null}
 
-                  {!isLoadingSelectedModels && !selectedProviderError ? (
-                    <>
-                      {showModelSearch ? (
-                        <TextInput
-                          value={modelSearchQuery}
-                          onChangeText={setModelSearchQuery}
-                          placeholder={t("bots.modelSearchPlaceholder")}
-                          placeholderTextColor={theme.colors.foregroundMuted}
-                          style={[
-                            styles.input,
-                            {
-                              color: theme.colors.foreground,
-                              borderColor: theme.colors.border,
-                              backgroundColor: theme.colors.surface1,
-                            },
-                          ]}
-                        />
-                      ) : null}
+                {isEditingModelCustomOrUnavailable ? (
+                  <View
+                    style={[
+                      styles.noticeBox,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.statusWarning,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.noticeText, { color: theme.colors.statusWarning }]}>
+                      {t("bots.modelConfiguredUnavailable", { spec: configuredSpecLabel })}
+                    </Text>
+                  </View>
+                ) : null}
 
-                      {filteredModels.totalCount === 0 ? (
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          {t("bots.modelEmptyCatalog")}
-                        </Text>
-                      ) : null}
+                {trimmedProvider ? (
+                  <View style={styles.pickerSubBlock}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {t("bots.modelSelectLabel")}
+                    </Text>
 
-                      {filteredModels.totalCount > 0 && filteredModels.visible.length === 0 ? (
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          {t("bots.modelNoSearchMatches", { query: modelSearchQuery.trim() })}
-                        </Text>
-                      ) : null}
+                    {isLoadingSelectedModels ? (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {t("bots.modelLoadingModels")}
+                      </Text>
+                    ) : null}
 
-                      {filteredModels.visible.length > 0 ? (
-                        <ScrollView
-                          nestedScrollEnabled
-                          style={[
-                            styles.modelScroll,
-                            {
-                              borderColor: theme.colors.border,
-                              backgroundColor: theme.colors.surface0,
-                            },
-                          ]}
-                          contentContainerStyle={styles.modelScrollContent}
+                    {!isLoadingSelectedModels && selectedProviderError ? (
+                      <View
+                        style={[
+                          styles.errorBanner,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.statusDanger,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}
+                          numberOfLines={2}
                         >
-                          {filteredModels.visible.map((modelOpt) => {
-                            const activeModel = trimmedModel === modelOpt.id;
-                            const showRawIdSubline = Boolean(
-                              modelOpt.label && modelOpt.label !== modelOpt.id,
-                            );
-                            return (
-                              <Pressable
-                                key={modelOpt.id}
-                                accessibilityRole="button"
-                                onPress={() => handleSelectModel(modelOpt)}
-                                style={[
-                                  styles.modelRow,
-                                  {
-                                    backgroundColor: activeModel
-                                      ? theme.colors.surface2
-                                      : theme.colors.surface1,
-                                    borderColor: activeModel
-                                      ? theme.colors.accent
-                                      : theme.colors.border,
-                                  },
-                                ]}
-                              >
-                                <View style={styles.modelRowTop}>
-                                  <Text
-                                    numberOfLines={1}
-                                    style={[
-                                      styles.modelRowLabel,
-                                      {
-                                        color: activeModel
-                                          ? theme.colors.foreground
-                                          : theme.colors.foregroundMuted,
-                                        fontWeight: activeModel ? "600" : "400",
-                                      },
-                                    ]}
-                                  >
-                                    {modelOpt.label || modelOpt.id}
-                                  </Text>
-                                  <View style={styles.modelBadgeGroup}>
-                                    {modelOpt.isDefault ? (
-                                      <View
-                                        style={[
-                                          styles.inlineTag,
-                                          {
-                                            backgroundColor: theme.colors.surface0,
-                                            borderColor: theme.colors.accent,
-                                          },
-                                        ]}
-                                      >
-                                        <Text style={{ color: theme.colors.accent, fontSize: 10 }}>
-                                          {t("bots.modelDefaultBadge")}
-                                        </Text>
-                                      </View>
-                                    ) : null}
-                                    {modelOpt.legacy ? (
-                                      <View
-                                        style={[
-                                          styles.inlineTag,
-                                          {
-                                            backgroundColor: theme.colors.surface0,
-                                            borderColor: theme.colors.border,
-                                          },
-                                        ]}
-                                      >
-                                        <Text
-                                          style={{
-                                            color: theme.colors.foregroundMuted,
-                                            fontSize: 10,
-                                          }}
-                                        >
-                                          {t("bots.modelLegacyBadge")}
-                                        </Text>
-                                      </View>
-                                    ) : null}
-                                    {activeModel ? (
-                                      <Icon name="Check" size={12} color={theme.colors.accent} />
-                                    ) : null}
-                                  </View>
-                                </View>
-                                {showRawIdSubline ? (
-                                  <Text
-                                    numberOfLines={1}
-                                    style={{
-                                      color: theme.colors.foregroundMuted,
-                                      fontSize: 10,
-                                    }}
-                                  >
-                                    {modelOpt.id}
-                                  </Text>
-                                ) : null}
-                              </Pressable>
-                            );
-                          })}
-                        </ScrollView>
-                      ) : null}
-
-                      {showLegacyToggle ? (
-                        <View style={styles.chipRow}>
+                          {t("bots.modelLoadError", { error: selectedProviderError })}
+                        </Text>
+                        {selectedHostId && targetHostEntry?.listProviderModels ? (
                           <Pressable
                             accessibilityRole="button"
-                            onPress={() => setShowLegacyModels((prev) => !prev)}
+                            onPress={() =>
+                              void loadModelsForProvider(selectedHostId, trimmedProvider, {
+                                force: true,
+                              })
+                            }
                             style={[
                               styles.smallActionBtn,
                               {
-                                backgroundColor: theme.colors.surface1,
-                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.accent,
                               },
                             ]}
                           >
-                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                              {showLegacyModels
-                                ? t("bots.modelLegacyHide")
-                                : t("bots.modelLegacyShow", {
-                                    count: filteredModels.hiddenLegacyCount,
-                                  })}
+                            <Text style={{ color: theme.colors.accent, fontSize: 11 }}>
+                              {t("bots.modelRetryLoad")}
                             </Text>
                           </Pressable>
-                        </View>
-                      ) : null}
-                    </>
-                  ) : null}
-                </View>
-              ) : null}
+                        ) : null}
+                      </View>
+                    ) : null}
 
-              {trimmedProvider && thinkingOptions.length > 0 ? (
-                <View style={styles.pickerSubBlock}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("bots.modelThinkingLabel")}
-                  </Text>
+                    {!isLoadingSelectedModels && !selectedProviderError ? (
+                      <>
+                        {showModelSearch ? (
+                          <TextInput
+                            value={modelSearchQuery}
+                            onChangeText={setModelSearchQuery}
+                            placeholder={t("bots.modelSearchPlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.input,
+                              {
+                                color: theme.colors.foreground,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          />
+                        ) : null}
+
+                        {filteredModels.totalCount === 0 ? (
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                            {t("bots.modelEmptyCatalog")}
+                          </Text>
+                        ) : null}
+
+                        {filteredModels.totalCount > 0 && filteredModels.visible.length === 0 ? (
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                            {t("bots.modelNoSearchMatches", { query: modelSearchQuery.trim() })}
+                          </Text>
+                        ) : null}
+
+                        {filteredModels.visible.length > 0 ? (
+                          <ScrollView
+                            nestedScrollEnabled
+                            style={[
+                              styles.modelScroll,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              },
+                            ]}
+                            contentContainerStyle={styles.modelScrollContent}
+                          >
+                            {filteredModels.visible.map((modelOpt) => {
+                              const activeModel = trimmedModel === modelOpt.id;
+                              const showRawIdSubline = Boolean(
+                                modelOpt.label && modelOpt.label !== modelOpt.id,
+                              );
+                              return (
+                                <Pressable
+                                  key={modelOpt.id}
+                                  accessibilityRole="button"
+                                  onPress={() => handleSelectModel(modelOpt)}
+                                  style={[
+                                    styles.modelRow,
+                                    {
+                                      backgroundColor: activeModel
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface1,
+                                      borderColor: activeModel
+                                        ? theme.colors.accent
+                                        : theme.colors.border,
+                                    },
+                                  ]}
+                                >
+                                  <View style={styles.modelRowTop}>
+                                    <Text
+                                      numberOfLines={1}
+                                      style={[
+                                        styles.modelRowLabel,
+                                        {
+                                          color: activeModel
+                                            ? theme.colors.foreground
+                                            : theme.colors.foregroundMuted,
+                                          fontWeight: activeModel ? "600" : "400",
+                                        },
+                                      ]}
+                                    >
+                                      {modelOpt.label || modelOpt.id}
+                                    </Text>
+                                    <View style={styles.modelBadgeGroup}>
+                                      {modelOpt.isDefault ? (
+                                        <View
+                                          style={[
+                                            styles.inlineTag,
+                                            {
+                                              backgroundColor: theme.colors.surface0,
+                                              borderColor: theme.colors.accent,
+                                            },
+                                          ]}
+                                        >
+                                          <Text
+                                            style={{ color: theme.colors.accent, fontSize: 10 }}
+                                          >
+                                            {t("bots.modelDefaultBadge")}
+                                          </Text>
+                                        </View>
+                                      ) : null}
+                                      {modelOpt.legacy ? (
+                                        <View
+                                          style={[
+                                            styles.inlineTag,
+                                            {
+                                              backgroundColor: theme.colors.surface0,
+                                              borderColor: theme.colors.border,
+                                            },
+                                          ]}
+                                        >
+                                          <Text
+                                            style={{
+                                              color: theme.colors.foregroundMuted,
+                                              fontSize: 10,
+                                            }}
+                                          >
+                                            {t("bots.modelLegacyBadge")}
+                                          </Text>
+                                        </View>
+                                      ) : null}
+                                      {activeModel ? (
+                                        <Icon name="Check" size={12} color={theme.colors.accent} />
+                                      ) : null}
+                                    </View>
+                                  </View>
+                                  {showRawIdSubline ? (
+                                    <Text
+                                      numberOfLines={1}
+                                      style={{
+                                        color: theme.colors.foregroundMuted,
+                                        fontSize: 10,
+                                      }}
+                                    >
+                                      {modelOpt.id}
+                                    </Text>
+                                  ) : null}
+                                </Pressable>
+                              );
+                            })}
+                          </ScrollView>
+                        ) : null}
+
+                        {showLegacyToggle ? (
+                          <View style={styles.chipRow}>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => setShowLegacyModels((prev) => !prev)}
+                              style={[
+                                styles.smallActionBtn,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {showLegacyModels
+                                  ? t("bots.modelLegacyHide")
+                                  : t("bots.modelLegacyShow", {
+                                      count: filteredModels.hiddenLegacyCount,
+                                    })}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {trimmedProvider && thinkingOptions.length > 0 ? (
+                  <View style={styles.pickerSubBlock}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {t("bots.modelThinkingLabel")}
+                    </Text>
+                    <View style={styles.chipRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setSelectedThinkingOptionId("")}
+                        style={[
+                          styles.chipBtn,
+                          webNoOutlineStyle,
+                          {
+                            backgroundColor: !trimmedThinking
+                              ? theme.colors.surface2
+                              : theme.colors.surface1,
+                            borderColor: !trimmedThinking
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: !trimmedThinking
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                            fontWeight: !trimmedThinking ? "600" : "400",
+                          }}
+                        >
+                          {t("bots.modelThinkingDefault")}
+                        </Text>
+                      </Pressable>
+                      {thinkingOptions.map((opt) => {
+                        const active = trimmedThinking === opt.id;
+                        return (
+                          <Pressable
+                            key={opt.id}
+                            accessibilityRole="button"
+                            onPress={() => setSelectedThinkingOptionId(opt.id)}
+                            style={[
+                              styles.chipBtn,
+                              webNoOutlineStyle,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                borderColor: active ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: active
+                                  ? theme.colors.foreground
+                                  : theme.colors.foregroundMuted,
+                                fontSize: 11,
+                                fontWeight: active ? "600" : "400",
+                              }}
+                            >
+                              {opt.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                {!forceManualSection ? (
                   <View style={styles.chipRow}>
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => setSelectedThinkingOptionId("")}
+                      onPress={() => setShowManualModelInput((prev) => !prev)}
                       style={[
-                        styles.chipBtn,
-                        webNoOutlineStyle,
+                        styles.smallActionBtn,
                         {
-                          backgroundColor: !trimmedThinking
-                            ? theme.colors.surface2
-                            : theme.colors.surface1,
-                          borderColor: !trimmedThinking ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
                         },
                       ]}
                     >
-                      <Text
-                        style={{
-                          color: !trimmedThinking
-                            ? theme.colors.foreground
-                            : theme.colors.foregroundMuted,
-                          fontSize: 11,
-                          fontWeight: !trimmedThinking ? "600" : "400",
-                        }}
-                      >
-                        {t("bots.modelThinkingDefault")}
+                      <Icon
+                        name="SlidersHorizontal"
+                        size={11}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {showManualModelInput
+                          ? t("bots.modelManualToggleHide")
+                          : t("bots.modelManualToggleShow")}
                       </Text>
                     </Pressable>
-                    {thinkingOptions.map((opt) => {
-                      const active = trimmedThinking === opt.id;
-                      return (
-                        <Pressable
-                          key={opt.id}
-                          accessibilityRole="button"
-                          onPress={() => setSelectedThinkingOptionId(opt.id)}
-                          style={[
-                            styles.chipBtn,
-                            webNoOutlineStyle,
-                            {
-                              backgroundColor: active
-                                ? theme.colors.surface2
-                                : theme.colors.surface1,
-                              borderColor: active ? theme.colors.accent : theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: active
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                              fontSize: 11,
-                              fontWeight: active ? "600" : "400",
-                            }}
-                          >
-                            {opt.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
                   </View>
-                </View>
-              ) : null}
+                ) : null}
 
-              {!forceManualSection ? (
-                <View style={styles.chipRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => setShowManualModelInput((prev) => !prev)}
-                    style={[
-                      styles.smallActionBtn,
-                      {
-                        backgroundColor: theme.colors.surface1,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Icon name="SlidersHorizontal" size={11} color={theme.colors.foregroundMuted} />
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                      {showManualModelInput
-                        ? t("bots.modelManualToggleHide")
-                        : t("bots.modelManualToggleShow")}
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : null}
-
-              {showManualSection ? (
-                <View style={styles.pickerSubBlock}>
-                  <TextInput
-                    value={selectedProvider}
-                    onChangeText={handleManualProviderChange}
-                    placeholder={t("bots.modelManualProviderPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                  />
-                  <TextInput
-                    value={selectedModel}
-                    onChangeText={handleManualModelChange}
-                    placeholder={t("bots.modelManualIdPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                  />
-                  {!trimmedProvider && trimmedModel ? (
-                    <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
-                      {t("bots.modelManualProviderRequiredHint")}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-          )}
-        </View>
-
-        <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-            {t("bots.memorySection")}
-          </Text>
-          <View style={styles.chipRow}>
-            {(["local", "mcp", "hybrid"] as const).map((mode) => {
-              const active = memoryMode === mode;
-              let label = t("bots.memoryModeHybrid");
-              if (mode === "local") {
-                label = t("bots.memoryModeLocal");
-              } else if (mode === "mcp") {
-                label = t("bots.memoryModeMcp");
-              }
-              return (
-                <Pressable
-                  key={mode}
-                  accessibilityRole="button"
-                  onPress={() => setMemoryMode(mode)}
-                  style={[
-                    styles.chipBtn,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+                {showManualSection ? (
+                  <View style={styles.pickerSubBlock}>
+                    <TextInput
+                      value={selectedProvider}
+                      onChangeText={handleManualProviderChange}
+                      placeholder={t("bots.modelManualProviderPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[
+                        styles.input,
+                        {
+                          color: theme.colors.foreground,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    />
+                    <TextInput
+                      value={selectedModel}
+                      onChangeText={handleManualModelChange}
+                      placeholder={t("bots.modelManualIdPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[
+                        styles.input,
+                        {
+                          color: theme.colors.foreground,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    />
+                    {!trimmedProvider && trimmedModel ? (
+                      <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                        {t("bots.modelManualProviderRequiredHint")}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            )}
           </View>
 
-          {mcpTemplates.length > 0 ? (
+          <View style={styles.section}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.memorySection")}
+            </Text>
             <View style={styles.chipRow}>
-              {mcpTemplates.map((tpl) => {
-                const active = selectedMcpIds.includes(tpl.id);
+              {(["local", "mcp", "hybrid"] as const).map((mode) => {
+                const active = memoryMode === mode;
+                let label = t("bots.memoryModeHybrid");
+                if (mode === "local") {
+                  label = t("bots.memoryModeLocal");
+                } else if (mode === "mcp") {
+                  label = t("bots.memoryModeMcp");
+                }
                 return (
                   <Pressable
-                    key={tpl.id}
+                    key={mode}
                     accessibilityRole="button"
-                    onPress={() => handleToggleMcpTemplate(tpl.id)}
+                    onPress={() => setMemoryMode(mode)}
                     style={[
                       styles.chipBtn,
                       webNoOutlineStyle,
@@ -2600,234 +2709,279 @@ export function BotEditorModal({
                         fontSize: 11,
                       }}
                     >
-                      {tpl.name}
-                      {tpl.role === "memory" ? ` (${t("bots.mcpRoleMemory")})` : ""}
+                      {label}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
-          ) : null}
 
-          {!isEditing ? (
-            <>
-              <Pressable
-                testID="bot-editor-periodic-learning-toggle"
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: enablePeriodicLearning }}
-                onPress={() => setEnablePeriodicLearning((prev) => !prev)}
-                style={styles.checkboxRow}
-              >
-                <View
-                  style={[
-                    styles.checkboxBox,
-                    {
-                      borderColor: enablePeriodicLearning
-                        ? theme.colors.accent
-                        : theme.colors.border,
-                      backgroundColor: enablePeriodicLearning
-                        ? theme.colors.accent
-                        : theme.colors.surface1,
-                    },
-                  ]}
+            {mcpTemplates.length > 0 ? (
+              <View style={styles.chipRow}>
+                {mcpTemplates.map((tpl) => {
+                  const active = selectedMcpIds.includes(tpl.id);
+                  return (
+                    <Pressable
+                      key={tpl.id}
+                      accessibilityRole="button"
+                      onPress={() => handleToggleMcpTemplate(tpl.id)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {tpl.name}
+                        {tpl.role === "memory" ? ` (${t("bots.mcpRoleMemory")})` : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+
+            {!isEditing ? (
+              <>
+                <Pressable
+                  testID="bot-editor-periodic-learning-toggle"
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: enablePeriodicLearning }}
+                  onPress={() => setEnablePeriodicLearning((prev) => !prev)}
+                  style={styles.checkboxRow}
                 >
-                  {enablePeriodicLearning ? <Icon name="Check" size={11} color={accentFg} /> : null}
-                </View>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
-                  {t("bots.enablePeriodicLearningCheckbox")}
-                </Text>
-              </Pressable>
-              {targetHostEntry?.optimizeText ? (
-                <View
-                  style={[
-                    styles.oneLineCard,
-                    {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <View style={styles.oneLineHeader}>
-                    <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-                    <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
-                      {t("bots.oneLineCreateLabel")}
+                  <View
+                    style={[
+                      styles.checkboxBox,
+                      {
+                        borderColor: enablePeriodicLearning
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                        backgroundColor: enablePeriodicLearning
+                          ? theme.colors.accent
+                          : theme.colors.surface1,
+                      },
+                    ]}
+                  >
+                    {enablePeriodicLearning ? (
+                      <Icon name="Check" size={11} color={accentFg} />
+                    ) : null}
+                  </View>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+                    {t("bots.enablePeriodicLearningCheckbox")}
+                  </Text>
+                </Pressable>
+                {targetHostEntry?.optimizeText ? (
+                  <View
+                    style={[
+                      styles.oneLineCard,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.oneLineHeader}>
+                      <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                      <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
+                        {t("bots.oneLineCreateLabel")}
+                      </Text>
+                    </View>
+                    <View style={styles.oneLineInputRow}>
+                      <TextInput
+                        testID="bot-editor-one-line-input"
+                        value={oneLinePrompt}
+                        onChangeText={setOneLinePrompt}
+                        editable={!oneLineGenerating && !submitting}
+                        placeholder={t("bots.oneLineCreatePlaceholder")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        onSubmitEditing={() => {
+                          if (
+                            !oneLineImeRef.current &&
+                            !oneLineGenerating &&
+                            !submitting &&
+                            oneLinePrompt.trim()
+                          ) {
+                            void handleOneLineGenerate();
+                          }
+                        }}
+                        {...(Platform.OS === "web"
+                          ? ({
+                              onCompositionStart: () => {
+                                oneLineImeRef.current = true;
+                              },
+                              onCompositionEnd: () => {
+                                oneLineImeRef.current = false;
+                              },
+                            } as object)
+                          : {})}
+                        style={[
+                          styles.input,
+                          styles.oneLineInput,
+                          {
+                            color: theme.colors.foreground,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                          },
+                        ]}
+                      />
+                      <Pressable
+                        testID="bot-editor-one-line-generate"
+                        accessibilityRole="button"
+                        disabled={oneLineGenerating || submitting || !oneLinePrompt.trim()}
+                        onPress={() => void handleOneLineGenerate()}
+                        style={[
+                          styles.oneLineBtn,
+                          {
+                            backgroundColor: theme.colors.accent,
+                            opacity:
+                              oneLineGenerating || submitting || !oneLinePrompt.trim() ? 0.55 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
+                          {oneLineGenerating
+                            ? t("bots.oneLineCreateRunning")
+                            : t("bots.oneLineCreateAction")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
+                {soulAiDraft ? (
+                  <View
+                    testID="bot-editor-soul-ai-draft-badge"
+                    style={[
+                      styles.inlineTag,
+                      { borderColor: theme.colors.accent, alignSelf: "flex-start" },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                      {t("bots.oneLineAiDraftBadge")}
                     </Text>
                   </View>
-                  <View style={styles.oneLineInputRow}>
-                    <TextInput
-                      testID="bot-editor-one-line-input"
-                      value={oneLinePrompt}
-                      onChangeText={setOneLinePrompt}
-                      editable={!oneLineGenerating && !submitting}
-                      placeholder={t("bots.oneLineCreatePlaceholder")}
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      onSubmitEditing={() => {
-                        if (
-                          !oneLineImeRef.current &&
-                          !oneLineGenerating &&
-                          !submitting &&
-                          oneLinePrompt.trim()
-                        ) {
-                          void handleOneLineGenerate();
-                        }
+                ) : null}
+                <AgentTextAssist
+                  theme={theme}
+                  fieldKind="bot_soul"
+                  value={soulMarkdown}
+                  onApply={setSoulMarkdown}
+                  onOptimize={targetHostEntry?.optimizeText}
+                  actorMemberId={actorMemberId}
+                  resetKey={`${open ? 1 : 0}:${starterPresetId}`}
+                  contextHints={{
+                    botName: name.trim(),
+                    templateId: starterPresetId,
+                    scope,
+                  }}
+                  label={t("bots.soulLabel")}
+                />
+                <TextInput
+                  value={soulMarkdown}
+                  onChangeText={setSoulMarkdown}
+                  multiline
+                  placeholder={t("bots.soulLabel")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.textarea,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowAgentsEditor((prev) => !prev)}
+                  style={[
+                    styles.smallActionBtn,
+                    {
+                      backgroundColor: showAgentsEditor
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                      borderColor: showAgentsEditor ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}
+                  >
+                    {`${showAgentsEditor ? "▾" : "▸"} ${t("bots.editorAgentsSectionToggle")}`}
+                  </Text>
+                </Pressable>
+                {showAgentsEditor ? (
+                  <>
+                    {agentsAiDraft ? (
+                      <View
+                        testID="bot-editor-agents-ai-draft-badge"
+                        style={[
+                          styles.inlineTag,
+                          { borderColor: theme.colors.accent, alignSelf: "flex-start" },
+                        ]}
+                      >
+                        <Text
+                          style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}
+                        >
+                          {t("bots.oneLineAiDraftBadge")}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <AgentTextAssist
+                      theme={theme}
+                      fieldKind="bot_agents"
+                      value={agentsMarkdown}
+                      onApply={setAgentsMarkdown}
+                      onOptimize={targetHostEntry?.optimizeText}
+                      actorMemberId={actorMemberId}
+                      resetKey={`${open ? 1 : 0}:${starterPresetId}`}
+                      contextHints={{
+                        botName: name.trim(),
+                        templateId: starterPresetId,
+                        scope,
                       }}
-                      {...(Platform.OS === "web"
-                        ? ({
-                            onCompositionStart: () => {
-                              oneLineImeRef.current = true;
-                            },
-                            onCompositionEnd: () => {
-                              oneLineImeRef.current = false;
-                            },
-                          } as object)
-                        : {})}
+                      label={t("bots.agentsLabel")}
+                    />
+                    <TextInput
+                      value={agentsMarkdown}
+                      onChangeText={setAgentsMarkdown}
+                      multiline
+                      placeholder={t("bots.agentsLabel")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
                       style={[
-                        styles.input,
-                        styles.oneLineInput,
+                        styles.textarea,
                         {
                           color: theme.colors.foreground,
                           borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface0,
+                          backgroundColor: theme.colors.surface1,
                         },
                       ]}
                     />
-                    <Pressable
-                      testID="bot-editor-one-line-generate"
-                      accessibilityRole="button"
-                      disabled={oneLineGenerating || submitting || !oneLinePrompt.trim()}
-                      onPress={() => void handleOneLineGenerate()}
-                      style={[
-                        styles.oneLineBtn,
-                        {
-                          backgroundColor: theme.colors.accent,
-                          opacity:
-                            oneLineGenerating || submitting || !oneLinePrompt.trim() ? 0.55 : 1,
-                        },
-                      ]}
-                    >
-                      <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
-                        {oneLineGenerating
-                          ? t("bots.oneLineCreateRunning")
-                          : t("bots.oneLineCreateAction")}
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : null}
-              {soulAiDraft ? (
-                <View
-                  testID="bot-editor-soul-ai-draft-badge"
-                  style={[
-                    styles.inlineTag,
-                    { borderColor: theme.colors.accent, alignSelf: "flex-start" },
-                  ]}
-                >
-                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                    {t("bots.oneLineAiDraftBadge")}
-                  </Text>
-                </View>
-              ) : null}
-              <AgentTextAssist
-                theme={theme}
-                fieldKind="bot_soul"
-                value={soulMarkdown}
-                onApply={setSoulMarkdown}
-                onOptimize={targetHostEntry?.optimizeText}
-                actorMemberId={actorMemberId}
-                resetKey={`${open ? 1 : 0}:${starterPresetId}`}
-                contextHints={{
-                  botName: name.trim(),
-                  templateId: starterPresetId,
-                  scope,
-                }}
-                label={t("bots.soulLabel")}
-              />
-              <TextInput
-                value={soulMarkdown}
-                onChangeText={setSoulMarkdown}
-                multiline
-                placeholder={t("bots.soulLabel")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.textarea,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  },
-                ]}
-              />
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setShowAgentsEditor((prev) => !prev)}
-                style={[
-                  styles.smallActionBtn,
-                  {
-                    backgroundColor: showAgentsEditor
-                      ? theme.colors.surface2
-                      : theme.colors.surface1,
-                    borderColor: showAgentsEditor ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}
-                >
-                  {`${showAgentsEditor ? "▾" : "▸"} ${t("bots.editorAgentsSectionToggle")}`}
-                </Text>
-              </Pressable>
-              {showAgentsEditor ? (
-                <>
-                  {agentsAiDraft ? (
-                    <View
-                      testID="bot-editor-agents-ai-draft-badge"
-                      style={[
-                        styles.inlineTag,
-                        { borderColor: theme.colors.accent, alignSelf: "flex-start" },
-                      ]}
-                    >
-                      <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                        {t("bots.oneLineAiDraftBadge")}
-                      </Text>
-                    </View>
-                  ) : null}
-                  <AgentTextAssist
-                    theme={theme}
-                    fieldKind="bot_agents"
-                    value={agentsMarkdown}
-                    onApply={setAgentsMarkdown}
-                    onOptimize={targetHostEntry?.optimizeText}
-                    actorMemberId={actorMemberId}
-                    resetKey={`${open ? 1 : 0}:${starterPresetId}`}
-                    contextHints={{
-                      botName: name.trim(),
-                      templateId: starterPresetId,
-                      scope,
-                    }}
-                    label={t("bots.agentsLabel")}
-                  />
-                  <TextInput
-                    value={agentsMarkdown}
-                    onChangeText={setAgentsMarkdown}
-                    multiline
-                    placeholder={t("bots.agentsLabel")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.textarea,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                  />
-                </>
-              ) : null}
-            </>
-          ) : null}
-        </View>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </View>
+        </ScrollView>
 
-        <View style={styles.footerRow}>
+        <View
+          testID="bot-editor-sticky-footer"
+          style={[
+            styles.stickyFooterRow,
+            {
+              borderTopColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            },
+          ]}
+        >
           <Pressable
             accessibilityRole="button"
             onPress={() => onOpenChange(false)}
@@ -2862,6 +3016,20 @@ export function BotEditorModal({
 }
 
 const styles = StyleSheet.create({
+  modalContentWrap: {
+    flex: 1,
+    flexShrink: 1,
+    minHeight: 0,
+  },
+  modalScroll: {
+    flex: 1,
+    flexShrink: 1,
+    minHeight: 0,
+  },
+  modalScrollContent: {
+    padding: 16,
+    gap: 12,
+  },
   noticeBox: {
     borderWidth: 1,
     borderRadius: 8,
@@ -2876,6 +3044,19 @@ const styles = StyleSheet.create({
   sectionLabel: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  fieldBlock: {
+    gap: 4,
+  },
+  fieldLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  textLinkBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+    borderWidth: 0,
+    backgroundColor: "transparent",
   },
   previewRow: {
     flexDirection: "row",
@@ -2976,10 +3157,19 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 2,
   },
-  colorSwatch: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+  colorSwatchRing: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 2,
+    padding: 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  colorSwatchDot: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
   },
   input: {
     borderWidth: 1,
@@ -3037,11 +3227,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  footerRow: {
+  stickyFooterRow: {
     flexDirection: "row",
     justifyContent: "flex-end",
+    alignItems: "center",
     gap: 8,
-    marginTop: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
   },
   footerBtn: {
     paddingHorizontal: 14,

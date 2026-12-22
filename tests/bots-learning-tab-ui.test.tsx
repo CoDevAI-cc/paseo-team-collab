@@ -27,6 +27,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
 });
 
+import { StyleSheet } from "react-native";
+import { withColorAlpha } from "../client/appearance.js";
+import { formatProposalDiffLineText } from "../client/bot-evolution-proposals.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { BotLearningTab } from "../client/bot-learning-tab.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
@@ -278,9 +281,15 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
         },
       ]);
 
-      // High-risk soul item: Accept disabled before diff expand; pressing does not call resolve
+      // High-risk soul item: Accept disabled & neutral muted gray before diff expand; pressing does not call resolve
       const soulAcceptBefore = findDirectByTestId(renderer!.root, "evolution-accept-p_soul")[0]!;
       expect(soulAcceptBefore.props.disabled).toBe(true);
+      const soulAcceptBeforeStyle = StyleSheet.flatten(soulAcceptBefore.props.style) as {
+        backgroundColor?: string;
+        borderColor?: string;
+      };
+      expect(soulAcceptBeforeStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
+      expect(soulAcceptBeforeStyle.borderColor).toBe(TEST_THEME.colors.border);
       await act(async () => {
         soulAcceptBefore.props.onPress();
       });
@@ -292,18 +301,52 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
       expect(skillAcceptBefore.props.disabled).toBe(true);
       expect(skillRejectBefore.props.disabled).toBe(false);
 
-      // Expand diff on soul -> renders diff body and enables Accept
+      // Expand diff on soul -> ChevronDown flips to ChevronUp, renders 14px sign gutter + 8% tint + mono, and enables Adopt with accent fill
       const soulToggle = findDirectByTestId(renderer!.root, "evolution-diff-toggle-p_soul")[0]!;
+      const toggleIconsBefore = soulToggle.findAll(
+        (n) => typeof n.props?.accessibilityLabel === "string",
+      );
+      expect(toggleIconsBefore[0]?.props.accessibilityLabel).toBe("icon:ChevronDown");
       await act(async () => {
         soulToggle.props.onPress();
       });
-      const diffBody = findDirectByTestId(renderer!.root, "evolution-diff-body-p_soul")[0]!;
-      const diffText = collectTextContent(diffBody).join("\n");
-      expect(diffText).toContain("- # Old Soul");
-      expect(diffText).toContain("+ # New Soul");
+      const soulToggleAfter = findDirectByTestId(
+        renderer!.root,
+        "evolution-diff-toggle-p_soul",
+      )[0]!;
+      const toggleIconsAfter = soulToggleAfter.findAll(
+        (n) => typeof n.props?.accessibilityLabel === "string",
+      );
+      expect(toggleIconsAfter[0]?.props.accessibilityLabel).toBe("icon:ChevronUp");
+
+      const removeLine = findDirectByTestId(renderer!.root, "evolution-diff-line-p_soul-0")[0]!;
+      const addLine = findDirectByTestId(renderer!.root, "evolution-diff-line-p_soul-1")[0]!;
+      expect(
+        (StyleSheet.flatten(removeLine.props.style) as { backgroundColor?: string })
+          .backgroundColor,
+      ).toBe(withColorAlpha(TEST_THEME.colors.statusDanger, 0.08));
+      expect(
+        (StyleSheet.flatten(addLine.props.style) as { backgroundColor?: string }).backgroundColor,
+      ).toBe(withColorAlpha(TEST_THEME.colors.statusSuccess, 0.08));
+      const removeGutter = findDirectByTestId(renderer!.root, "evolution-diff-gutter-p_soul-0")[0]!;
+      const removeText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_soul-0")[0]!;
+      expect(collectTextContent(removeGutter).join("")).toBe("-");
+      expect((StyleSheet.flatten(removeGutter.props.style) as { width?: number }).width).toBe(14);
+      expect(collectTextContent(removeText).join("")).toBe("# Old Soul");
+      const addGutter = findDirectByTestId(renderer!.root, "evolution-diff-gutter-p_soul-1")[0]!;
+      const addText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_soul-1")[0]!;
+      expect(collectTextContent(addGutter).join("")).toBe("+");
+      expect(collectTextContent(addText).join("")).toBe("# New Soul");
+      expect(
+        (StyleSheet.flatten(addText.props.style) as { fontFamily?: string }).fontFamily,
+      ).toMatch(/monospace|Menlo/);
 
       const soulAcceptAfter = findDirectByTestId(renderer!.root, "evolution-accept-p_soul")[0]!;
       expect(soulAcceptAfter.props.disabled).toBe(false);
+      expect(
+        (StyleSheet.flatten(soulAcceptAfter.props.style) as { backgroundColor?: string })
+          .backgroundColor,
+      ).toBe(TEST_THEME.colors.accent);
       await act(async () => {
         await soulAcceptAfter.props.onPress();
       });
@@ -535,6 +578,97 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
         await batchBtnAfter.props.onPress();
       });
       expect(batchCalls).toHaveLength(2);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("stacks proposal header onto two rows on mobile and strips double prefixes in diff lines", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+
+    expect(
+      formatProposalDiffLineText({
+        kind: "add",
+        text: "- Verify billing-api DB migrations are backward-compatible.",
+      }),
+    ).toBe("Verify billing-api DB migrations are backward-compatible.");
+    expect(formatProposalDiffLineText({ kind: "remove", text: "+ - Old bullet" })).toBe(
+      "Old bullet",
+    );
+    expect(formatProposalDiffLineText({ kind: "context", text: "- Keep bullet" })).toBe(
+      "- Keep bullet",
+    );
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listPendingBotEvolutions: async () => ({
+        hostId: "m4",
+        items: [
+          {
+            proposalId: "p_mobile",
+            botId: "alpha",
+            botName: "Alpha Bot",
+            target: "agents",
+            skillId: null,
+            targetPath: null,
+            relPath: "AGENTS.md",
+            title: "Require backward-compatible DB migration checks before production cutover",
+            rationale: "Prevent breaking deploys",
+            createdAt: "2026-12-21T03:00:00.000Z",
+            riskTier: "high",
+            currentMarkdown: "# AGENTS.md\n- Run smoke test.",
+            proposedMarkdown:
+              "# AGENTS.md\n- Run smoke test.\n- Verify billing-api DB migrations are backward-compatible.",
+            canEdit: true,
+          },
+        ],
+      }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotLearningTab
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" }}
+            layout={{ compact: true, platform: "ios" }}
+            params={{}}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      const header = findDirectByTestId(renderer!.root, "evolution-header-p_mobile")[0]!;
+      expect(
+        (StyleSheet.flatten(header.props.style) as { flexDirection?: string }).flexDirection,
+      ).toBe("column");
+      const titleNode = findDirectByTestId(renderer!.root, "evolution-title-p_mobile")[0]!;
+      expect(titleNode.props.numberOfLines).toBe(2);
+      expect(findDirectByTestId(renderer!.root, "evolution-meta-row-p_mobile")).toHaveLength(1);
+
+      const toggle = findDirectByTestId(renderer!.root, "evolution-diff-toggle-p_mobile")[0]!;
+      await act(async () => {
+        toggle.props.onPress();
+      });
+      const addedText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_mobile-2")[0]!;
+      expect(collectTextContent(addedText).join("")).toBe(
+        "Verify billing-api DB migrations are backward-compatible.",
+      );
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();

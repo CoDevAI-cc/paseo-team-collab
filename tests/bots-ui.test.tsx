@@ -208,6 +208,12 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
             status: "paused",
             theme: TEST_THEME,
           }),
+          React.createElement(BotAvatar, {
+            avatar: { kind: "lucide", iconName: "Bot", color: "sky" },
+            status: "running",
+            pinned: true,
+            theme: TEST_THEME,
+          }),
         ),
       );
     });
@@ -216,23 +222,21 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       (n) =>
         n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
     );
-    expect(avatarFrames).toHaveLength(4);
-    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.accent,
-    );
-    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderWidth).toBe(2);
-    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.statusDanger,
-    );
-    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderWidth).toBe(2);
-    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.border,
-    );
-    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderWidth).toBe(1);
-    expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.border,
-    );
+    expect(avatarFrames).toHaveLength(5);
+    for (const frame of avatarFrames) {
+      expect(StyleSheet.flatten(frame.props.style)?.borderColor).toBe(TEST_THEME.colors.border);
+      expect(StyleSheet.flatten(frame.props.style)?.borderWidth).toBe(StyleSheet.hairlineWidth);
+    }
     expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.opacity).toBe(0.6);
+    // At most 1 primary status indicator: running + unreadCount=2 shows ONLY unread pill; running alone shows dot & suppresses pinned
+    const runningDots = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "bot-avatar-running-dot" &&
+        n.parent?.props?.testID !== "bot-avatar-running-dot",
+    );
+    expect(runningDots).toHaveLength(1);
+    const pinIcons = renderer.root.findAll((n) => n.props?.accessibilityLabel === "icon:Pin");
+    expect(pinIcons).toHaveLength(0);
     // Single-host default hides hostDot; explicit showHostDot renders it
     expect(
       renderer.root.findAll(
@@ -1627,10 +1631,10 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
       )[0]!;
       const opsFrameStyle = StyleSheet.flatten(opsAvatarFrame.props.style);
-      expect(opsFrameStyle?.borderColor).toBe(TEST_THEME.colors.statusWarning);
-      expect(opsFrameStyle?.borderWidth).toBe(2);
+      expect(opsFrameStyle?.borderColor).toBe(TEST_THEME.colors.border);
+      expect(opsFrameStyle?.borderWidth).toBe(StyleSheet.hairlineWidth);
 
-      // Color discipline: unread bot (bot-3) uses statusDanger text & neutral border (no colored ring); idle uses border=1
+      // Color discipline: all avatar tiles use neutral hairline border; unread bot (bot-3) uses statusDanger text
       const liaisonTile = renderer!.root
         .findAll((n) => typeof n.props?.onPress === "function")
         .find((n) => n.props?.accessibilityLabel === "Liaison Gamma")!;
@@ -1642,7 +1646,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         )[0]!.props.style,
       );
       expect(liaisonAvatarStyle?.borderColor).toBe(TEST_THEME.colors.border);
-      expect(liaisonAvatarStyle?.borderWidth).toBe(1);
+      expect(liaisonAvatarStyle?.borderWidth).toBe(StyleSheet.hairlineWidth);
       const unreadStatusNode = liaisonTile.findAll(
         (n) =>
           n.props?.numberOfLines === 1 &&

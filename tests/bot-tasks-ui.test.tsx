@@ -2091,6 +2091,35 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_act_1"),
     ).toHaveLength(1);
+    // Archived threads are hidden by default behind Show archived toggle
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_soft"),
+    ).toHaveLength(0);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_dead"),
+    ).toHaveLength(0);
+
+    // Demoted Cancel text link & transparent hairline Advanced options row
+    const cancelBtnStyle = StyleSheet.flatten(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-cancel-btn")[0]!.props.style,
+    ) as { borderWidth?: number; backgroundColor?: string };
+    expect(cancelBtnStyle.borderWidth).toBe(0);
+    expect(cancelBtnStyle.backgroundColor).toBe("transparent");
+    const advStyle = StyleSheet.flatten(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-advanced-toggle")[0]!.props.style,
+    ) as { borderWidth?: number; borderBottomWidth?: number; backgroundColor?: string };
+    expect(advStyle.borderWidth).toBe(0);
+    expect(advStyle.borderBottomWidth).toBe(StyleSheet.hairlineWidth);
+    expect(advStyle.backgroundColor).toBe("transparent");
+
+    // Toggle Show archived reveals soft-archived thread (paseo_archived stays excluded)
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-show-archived-toggle",
+        )
+        .props.onPress();
+    });
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_soft"),
     ).toHaveLength(1);
@@ -2305,7 +2334,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     ).toHaveLength(1);
     await act(async () => modalRenderer.unmount());
 
-    // M2 case 2: editing task already bound to user-archived thread hides reopen hint
+    // M2 case 2: editing task already bound to user-archived thread keeps bound thread visible even before toggle, and hides reopen hint
     const taskOnUserArch = makeTask({
       taskId: "tsk_m2_ua",
       status: "in_progress",
@@ -2328,11 +2357,17 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     await flushUi();
     expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_user_arch"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_done_arch"),
+    ).toHaveLength(0);
+    expect(
       findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
     ).toHaveLength(0);
     await act(async () => modalRenderer.unmount());
 
-    // M2 case 3: reopening terminal task on user-archived thread (no rebind) hides hint; rebinding to completed shows hint
+    // M2 case 3: reopening terminal task on user-archived thread (no rebind) hides hint; revealing archived and rebinding to completed shows hint
     const doneOnUserArch = makeTask({
       taskId: "tsk_m2_done_ua",
       status: "done",
@@ -2367,6 +2402,13 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(
       findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
     ).toHaveLength(0);
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-show-archived-toggle",
+        )
+        .props.onPress();
+    });
     await act(async () => {
       modalRenderer.root
         .find(
@@ -4048,6 +4090,17 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     ).toHaveLength(0);
     expect(collectText(rootCard)).not.toContain(privateSecretText);
 
+    // Single unified Tasks progress bar + plain-text Runs subtitle
+    expect(findAllByTestIdUnique(rootCard, "bot-task-progress-bar-tsk_prog_root")).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(rootCard, "bot-task-progress-tasks-label-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(rootCard, "bot-task-progress-runs-subtitle-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksProgressRunsSubtitle");
+
     // Child row Self + Subtree chips
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-progress-child-tsk_prog_child"),
@@ -4056,22 +4109,13 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       findAllByTestIdUnique(panelRenderer.root, "bot-task-child-subtree-chip-tsk_prog_child"),
     ).toHaveLength(1);
 
-    // Expand root completed preview -> displays Prior delivery
-    await act(async () => {
-      panelRenderer.root
-        .find(
-          (n) =>
-            n.type === Pressable &&
-            n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
-        )
-        .props.onPress();
-    });
-    await flushUi();
+    // 3-level nested Completed Items toggle and Auto-backfilled jargon are hidden in collapsed state
     expect(
-      collectText(
-        findAllByTestIdUnique(panelRenderer.root, "bot-task-root-completed-list-tsk_prog_root")[0]!,
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
       ),
-    ).toContain("bots.tasksPriorDeliveryBadge");
+    ).toHaveLength(0);
+    expect(collectText(rootCard)).not.toContain("bots.tasksAutoBackfillBadge");
 
     // Expand full 3-section detail view
     await act(async () => {
@@ -4091,6 +4135,11 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root"),
     ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksPriorDeliveryBadge");
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
     ).toHaveLength(1);

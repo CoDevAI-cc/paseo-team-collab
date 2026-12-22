@@ -12,6 +12,7 @@ import {
   type BatchArchiveRiskReason,
 } from "../shared/batch-archive.js";
 import type { SidebarWorkspaceItem } from "../shared/sidebar-model.js";
+import { withColorAlpha } from "./appearance.js";
 import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton } from "./ui-primitives.js";
@@ -182,6 +183,7 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
   const hosts = useHosts();
 
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [quickSelectOpen, setQuickSelectOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [renameConfirmOpen, setRenameConfirmOpen] = useState(false);
   const [renamingBatch, setRenamingBatch] = useState(false);
@@ -614,11 +616,11 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
                     {entry.riskReasons.map((reason) => (
                       <View
                         key={reason}
+                        testID={`batch-archive-risk-pill-${entry.item.key}-${reason}`}
                         style={[
                           styles.riskReasonPill,
                           {
-                            backgroundColor: theme.colors.surface2,
-                            borderColor: theme.colors.statusDanger,
+                            backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
                           },
                         ]}
                       >
@@ -660,64 +662,117 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
       ) : null}
 
       {!renameConfirmOpen && !confirmOpen ? (
-        <View style={styles.selectionControlsRow}>
-          <View style={styles.selectionLeftActions}>
-            <ActionButton
-              label={t("batchArchive.selectSafeMergedAction")}
-              variant="outline"
-              compactSize
-              disabled={busy}
-              theme={theme}
-              compactLayout={compactLayout}
-              onPress={handleSelectSafeMerged}
-            />
-            <ActionButton
-              label={t("batchArchive.selectIdleOver7dAction")}
-              variant="outline"
-              compactSize
-              disabled={busy}
-              theme={theme}
-              compactLayout={compactLayout}
-              onPress={handleSelectIdleOver7Days}
-            />
-            {selectedKeys.size > 0 ? (
+        <View style={styles.selectionControlsStack}>
+          <View style={styles.selectionControlsRow}>
+            <View style={styles.selectionLeftActions}>
+              <Pressable
+                testID="batch-archive-quick-select-trigger"
+                accessibilityRole="button"
+                accessibilityState={{ expanded: quickSelectOpen, disabled: busy }}
+                disabled={busy}
+                hitSlop={compactLayout ? 4 : 2}
+                onPress={() => setQuickSelectOpen((prev) => !prev)}
+                style={({ pressed }) => [
+                  styles.quickSelectTrigger,
+                  {
+                    minHeight: compactLayout ? 36 : 28,
+                    backgroundColor: quickSelectOpen
+                      ? theme.colors.surface2
+                      : theme.colors.surface0,
+                    borderColor: quickSelectOpen ? theme.colors.accent : theme.colors.border,
+                    opacity: busy ? 0.5 : 1,
+                  },
+                  pressed && !busy && { opacity: 0.78 },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.quickSelectTriggerText, { color: theme.colors.foreground }]}
+                >
+                  {t("batchArchive.quickSelectTrigger")}
+                </Text>
+              </Pressable>
+            </View>
+            <View style={styles.selectionRightActions}>
               <ActionButton
-                label={t("batchArchive.clearSelectionAction")}
-                variant="ghost"
+                label={t("batchRename.triggerAction", { count: renameCount })}
+                variant="outline"
+                compactSize
+                disabled={busy || renameCount === 0}
+                theme={theme}
+                compactLayout={compactLayout}
+                onPress={() => {
+                  setQuickSelectOpen(false);
+                  setConfirmOpen(false);
+                  setRenameConfirmOpen(true);
+                }}
+              />
+              <ActionButton
+                label={t("batchArchive.archiveCountAction", { count: executableCount })}
+                variant={hasRisks ? "danger" : "primary"}
+                compactSize
+                disabled={busy || executableCount === 0}
+                theme={theme}
+                compactLayout={compactLayout}
+                onPress={() => {
+                  setQuickSelectOpen(false);
+                  setRenameConfirmOpen(false);
+                  setConfirmOpen(true);
+                }}
+              />
+            </View>
+          </View>
+          {quickSelectOpen ? (
+            <View
+              testID="batch-archive-quick-select-menu"
+              style={[
+                styles.quickSelectMenu,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <ActionButton
+                label={t("batchArchive.selectSafeMergedAction")}
+                variant="outline"
                 compactSize
                 disabled={busy}
                 theme={theme}
                 compactLayout={compactLayout}
-                onPress={() => onChangeSelectedKeys([])}
+                onPress={() => {
+                  setQuickSelectOpen(false);
+                  handleSelectSafeMerged();
+                }}
               />
-            ) : null}
-          </View>
-          <View style={styles.selectionRightActions}>
-            <ActionButton
-              label={t("batchRename.triggerAction", { count: renameCount })}
-              variant="outline"
-              compactSize
-              disabled={busy || renameCount === 0}
-              theme={theme}
-              compactLayout={compactLayout}
-              onPress={() => {
-                setConfirmOpen(false);
-                setRenameConfirmOpen(true);
-              }}
-            />
-            <ActionButton
-              label={t("batchArchive.archiveCountAction", { count: executableCount })}
-              variant={hasRisks ? "danger" : "primary"}
-              compactSize
-              disabled={busy || executableCount === 0}
-              theme={theme}
-              compactLayout={compactLayout}
-              onPress={() => {
-                setRenameConfirmOpen(false);
-                setConfirmOpen(true);
-              }}
-            />
-          </View>
+              <ActionButton
+                label={t("batchArchive.selectIdleOver7dAction")}
+                variant="outline"
+                compactSize
+                disabled={busy}
+                theme={theme}
+                compactLayout={compactLayout}
+                onPress={() => {
+                  setQuickSelectOpen(false);
+                  handleSelectIdleOver7Days();
+                }}
+              />
+              {selectedKeys.size > 0 ? (
+                <ActionButton
+                  label={t("batchArchive.clearSelectionAction")}
+                  variant="ghost"
+                  compactSize
+                  disabled={busy}
+                  theme={theme}
+                  compactLayout={compactLayout}
+                  onPress={() => {
+                    setQuickSelectOpen(false);
+                    onChangeSelectedKeys([]);
+                  }}
+                />
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -756,6 +811,9 @@ const styles = StyleSheet.create({
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
   },
+  selectionControlsStack: {
+    gap: 6,
+  },
   selectionControlsRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -768,6 +826,27 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 4,
+  },
+  quickSelectTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  quickSelectTriggerText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  quickSelectMenu: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    padding: 6,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   confirmBlock: {
     gap: 8,
@@ -807,14 +886,14 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   riskReasonPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: 4,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 0,
   },
   riskReasonText: {
-    fontSize: 10,
-    fontWeight: "400",
+    fontSize: 12,
+    fontWeight: "500",
   },
   actionsRowRight: {
     flexDirection: "row",

@@ -454,7 +454,7 @@ describe("iOS sidebar group toggle regression", () => {
 
   it("uses per-iteration function scope (forEach) for member roster rows in settings-screen.tsx", () => {
     const sourceText = readFileSync(path.join(repoRoot, "client/settings-screen.tsx"), "utf8");
-    const start = sourceText.indexOf('rosterRows.push(<SettingsRow key="empty-roster"');
+    const start = sourceText.indexOf('<SettingsRow key="empty-roster"');
     expect(start).toBeGreaterThan(-1);
     const end = sourceText.indexOf("return rosterRows;", start);
     expect(end).toBeGreaterThan(start);

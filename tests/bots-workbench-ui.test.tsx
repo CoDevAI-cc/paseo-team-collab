@@ -853,6 +853,10 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     });
     expect(collectNativeViolations(skillsRenderer.root)).toEqual([]);
     const triggersText = collectText(skillsRenderer.root);
+    expect(
+      skillsRenderer.root.find((n) => n.props?.testID === "bot-guardrails-write-policy-heading"),
+    ).toBeDefined();
+    expect(triggersText).toContain("bots.writePolicyHeading");
     expect(triggersText).toContain("bots.writePolicyConfirm");
     expect(triggersText).toContain("bots.writePolicySafeAuto");
     expect(triggersText).toContain("bots.writePolicyAuto");

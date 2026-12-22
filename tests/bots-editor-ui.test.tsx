@@ -477,6 +477,20 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
 
     // 2. Restart rollover notice renders and clicking action triggers onRolloverThread
     expect(collectText(mcpRenderer.root)).toContain("bots.mcpRestartNotice");
+    const legacyMcpSwitch = mcpRenderer.root.find(
+      (n) => n.props?.testID === "bot-mcp-binding-switch-legacy-mcp",
+    );
+    expect(legacyMcpSwitch.props.value).toBe(false);
+    expect(collectText(mcpRenderer.root)).not.toMatch(/\b(ON|OFF)\b/);
+    await act(async () => {
+      await legacyMcpSwitch.props.onValueChange(true);
+    });
+    expect(updateCalls[updateCalls.length - 1]).toEqual(
+      expect.objectContaining({
+        botId: "conductor-1",
+        mcpBindings: expect.arrayContaining([{ templateId: "legacy-mcp", enabled: true }]),
+      }),
+    );
     await act(async () => {
       await mcpRenderer.root
         .findAll((n) => typeof n.props?.onPress === "function")
@@ -1780,17 +1794,18 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       expect(createCalls).toHaveLength(1);
       expect(createCalls[0]?.hidden).toBe(true);
 
-      // 2. Enabling primary personal bot disables hidden chips and resets hidden to false
+      // 2. Enabling primary personal bot hides Background mode and resets hidden to false
       const primaryOnBtn = renderer!.root.findAll(
         (n) => n.type === Pressable && n.props?.testID === "bot-editor-primary-on",
       )[0]!;
       await act(async () => {
         primaryOnBtn.props.onPress();
       });
-      const disabledHiddenOn = renderer!.root.findAll(
-        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
-      )[0]!;
-      expect(disabledHiddenOn.props.disabled).toBe(true);
+      expect(
+        renderer!.root.findAll(
+          (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+        ),
+      ).toHaveLength(0);
       expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
 
       await act(async () => {
@@ -1800,7 +1815,7 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       expect(createCalls[1]?.isPrimaryPersonalBot).toBe(true);
       expect(createCalls[1]?.hidden).toBe(false);
 
-      // 3. Edit mode on existing primary bot keeps toggle disabled and submits hidden=false
+      // 3. Edit mode on existing primary bot hides Background mode and submits hidden=false
       await act(async () => renderer!.unmount());
       renderer = null;
       const primarySummary: BotRuntimeSummary = {
@@ -1826,10 +1841,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         );
         await new Promise((r) => setTimeout(r, 25));
       });
-      const editHiddenOn = renderer!.root.findAll(
-        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
-      )[0]!;
-      expect(editHiddenOn.props.disabled).toBe(true);
+      expect(
+        renderer!.root.findAll(
+          (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+        ),
+      ).toHaveLength(0);
       expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
 
       const saveBtn = renderer!.root.findAll(
@@ -2429,6 +2445,215 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       });
       expect(iosStyle.outlineStyle).toBeUndefined();
       expect(collectNativeViolations(renderer!.root)).toEqual([]);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("renders visible field labels, sticky footer, equal color swatch dots, section labels, collaborator plan gate hint, allowlist mode toggle, and frameless unavailable providers link", async () => {
+    setPlatformOs("ios");
+    const peerBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "peer-1", name: "Peer One", scope: "team" },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: {
+        hostId: "m4",
+        members: [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 30,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      },
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [peerBot] }),
+      listProviders: async () => [
+        { provider: "claude", available: true, models: ["sonnet"] },
+        { provider: "ollama", available: false, models: [] },
+      ],
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="custom"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Sticky footer with scrollable={false} Modal.Content + inner ScrollView
+      expect(renderer!.root.findAll((n) => n.props?.scrollable === false).length).toBeGreaterThan(
+        0,
+      );
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-scroll-body").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-sticky-footer").length,
+      ).toBeGreaterThan(0);
+
+      // Visible labels & accessibilityLabel on name and short-name inputs
+      const allText = collectTextContent(renderer!.root).join(" ");
+      expect(allText).toContain("bots.nameLabel");
+      expect(allText).toContain("bots.shortNameLabel");
+      const nameInput = renderer!.root.findAll(
+        (n) => n.props?.testID === "bot-editor-name-input",
+      )[0]!;
+      const shortNameInput = renderer!.root.findAll(
+        (n) => n.props?.testID === "bot-editor-short-name-input",
+      )[0]!;
+      expect(nameInput.props.accessibilityLabel).toBe("bots.nameLabel");
+      expect(shortNameInput.props.accessibilityLabel).toBe("bots.shortNameLabel");
+
+      // Subheadings for scope & host selector (and team when scope=team)
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-scope-label").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-host-label").length,
+      ).toBeGreaterThan(0);
+
+      // All 10 color swatch inner dots share identical 20x20 dimensions; selected ring uses foreground border
+      const dots = renderer!.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-editor-color-dot-") &&
+          n.parent?.props?.testID !== n.props.testID,
+      );
+      expect(dots).toHaveLength(10);
+      for (const dot of dots) {
+        const flat = StyleSheet.flatten(dot.props.style) as { width?: number; height?: number };
+        expect(flat.width).toBe(20);
+        expect(flat.height).toBe(20);
+      }
+      const selectedRing = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-color-indigo",
+      )[0]!;
+      expect(
+        (StyleSheet.flatten(selectedRing.props.style) as { borderColor?: string }).borderColor,
+      ).toBe(TEST_THEME.colors.foreground);
+
+      // Primary personal bot appears ABOVE Background mode
+      const jsonStr = JSON.stringify(renderer!.toJSON());
+      expect(jsonStr.indexOf("bot-editor-primary-section")).toBeLessThan(
+        jsonStr.indexOf("bot-editor-hidden-section"),
+      );
+
+      // Collaborator plan gate downgrade hint shows, hidden when switched to approver
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-plan-gate-collaborator-hint")
+          .length,
+      ).toBeGreaterThan(0);
+      const approverBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.roleApprover"),
+      )[0]!;
+      await act(async () => {
+        approverBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-plan-gate-collaborator-hint"),
+      ).toHaveLength(0);
+
+      // Primary personal bot exposes explicit All vs Specific allowlist toggle
+      const primaryOn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-primary-on",
+      )[0]!;
+      await act(async () => {
+        primaryOn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-mode-all").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1"),
+      ).toHaveLength(0);
+      const specificBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-delegate-mode-specific",
+      )[0]!;
+      await act(async () => {
+        specificBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1").length,
+      ).toBeGreaterThan(0);
+      const allBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-delegate-mode-all",
+      )[0]!;
+      await act(async () => {
+        allBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1"),
+      ).toHaveLength(0);
+
+      // Switch to team scope to verify shared team subheading
+      const teamScopeBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && collectTextContent(n).join(" ").includes("bots.scopeTeam"),
+      )[0]!;
+      await act(async () => {
+        teamScopeBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-team-label").length,
+      ).toBeGreaterThan(0);
+
+      // Unavailable providers toggle is a frameless text link
+      const customModeBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.modelModeCustom"),
+      )[0]!;
+      await act(async () => {
+        customModeBtn.props.onPress();
+      });
+      const unavailToggle = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && n.props?.testID === "bot-editor-unavailable-providers-toggle",
+      )[0]!;
+      const unavailStyle = StyleSheet.flatten(unavailToggle.props.style) as {
+        borderWidth?: number;
+        backgroundColor?: string;
+      };
+      expect(unavailStyle.borderWidth).toBe(0);
+      expect(unavailStyle.backgroundColor).toBe("transparent");
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();

@@ -206,10 +206,11 @@ export const PrLinksScreen = memo(function PrLinksScreen({
 
         <View style={styles.controlsRow}>
           <View
+            testID="pr-links-search-shell"
             style={[
               styles.searchInputShell,
               {
-                minHeight: layout.compact ? 40 : 34,
+                minHeight: layout.compact ? 44 : 34,
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
               },
@@ -237,11 +238,16 @@ export const PrLinksScreen = memo(function PrLinksScreen({
             />
             {query.length > 0 ? (
               <Pressable
+                testID="pr-links-clear-search"
                 accessibilityRole="button"
                 accessibilityLabel={t("prLinks.clearSearch")}
-                hitSlop={6}
+                hitSlop={layout.compact ? 4 : 10}
                 onPress={() => setQuery("")}
-                style={({ pressed }) => [styles.clearBtn, pressed && styles.pressedDim]}
+                style={({ pressed }) => [
+                  styles.clearBtn,
+                  layout.compact && styles.clearBtnCompact,
+                  pressed && styles.pressedDim,
+                ]}
               >
                 <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
               </Pressable>
@@ -486,7 +492,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
           {cr ? (
             <InteractiveLinkChip
               label={cr.title ? `${prDisplayId} · ${cr.title}` : prDisplayId}
-              accessibilityLabel={`${t("prLinks.openExternalAction")}: ${prDisplayId}`}
+              accessibilityLabel={t("prLinks.openExternalLabel", { target: prDisplayId })}
               icon={prIcon}
               iconColor={prColor}
               trailingIcon="ExternalLink"
@@ -518,7 +524,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
                 <InteractiveLinkChip
                   key={`${iss.kind}:${iss.number}`}
                   label={iss.label}
-                  accessibilityLabel={`${t("prLinks.openExternalAction")}: ${iss.label}`}
+                  accessibilityLabel={t("prLinks.openExternalLabel", { target: iss.label })}
                   icon="Hash"
                   trailingIcon="ExternalLink"
                   textColor={theme.colors.foreground}
@@ -553,7 +559,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
                 <InteractiveLinkChip
                   key={`${svc.scriptName}:${svc.port}`}
                   label={portLabel}
-                  accessibilityLabel={`${t("prLinks.openExternalAction")}: ${portLabel}`}
+                  accessibilityLabel={t("prLinks.openExternalLabel", { target: portLabel })}
                   icon="Radio"
                   iconColor={portColor}
                   trailingIcon="ExternalLink"
@@ -656,6 +662,11 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
+  },
+  clearBtnCompact: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
   },
   scopeBarRight: {
     flexDirection: "row",

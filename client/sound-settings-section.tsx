@@ -6,9 +6,7 @@ import {
   Modal,
   SettingsAction,
   SettingsCard,
-  SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
   TextInput,
   useToast,
@@ -38,6 +36,7 @@ import {
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { ResponsiveSettingsRow, ResponsiveSettingsSelect } from "./settings-layout-primitives.js";
 import { previewSoundPack, previewSoundTone } from "./sound-engine.js";
 import {
   ActionButton,
@@ -662,543 +661,534 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
   return (
     <>
       <SettingsSection title={t("sound.sectionTitle")} info={t("sound.sectionInfo")}>
-        <SettingsCard>
-          <View style={styles.groupHeaderRow}>
-            <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
-              {t("sound.deviceGroupHeading")}
-            </Text>
-          </View>
+        <View style={styles.cardsStack}>
+          <SettingsCard>
+            <View style={styles.groupHeaderRow}>
+              <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
+                {t("sound.deviceGroupHeading")}
+              </Text>
+            </View>
 
-          <SettingsSwitch
-            label={t("sound.enabledLabel")}
-            hint={t("sound.enabledHint")}
-            value={soundPrefs.enabled}
-            onValueChange={(val) => updateSoundPrefs({ enabled: val })}
-          />
+            <SettingsSwitch
+              label={t("sound.enabledLabel")}
+              hint={t("sound.enabledHint")}
+              value={soundPrefs.enabled}
+              onValueChange={(val) => updateSoundPrefs({ enabled: val })}
+            />
 
-          <SettingsSwitch
-            label={t("sound.mutedLabel")}
-            hint={t("sound.mutedHint")}
-            value={soundPrefs.muted}
-            onValueChange={(val) => updateSoundPrefs({ muted: val })}
-          />
+            <SettingsSwitch
+              label={t("sound.mutedLabel")}
+              hint={t("sound.mutedHint")}
+              value={soundPrefs.muted}
+              onValueChange={(val) => updateSoundPrefs({ muted: val })}
+            />
 
-          <SettingsRow
-            label={t("sound.dndLabel")}
-            hint={
-              dndActive
-                ? t("sound.dndActiveHint", { minutes: dndRemainingMinutes })
-                : t("sound.dndInactiveHint")
-            }
-          >
-            <View style={styles.inlineBtnGroup}>
-              <ActionButton
-                label={t("sound.dnd30mAction")}
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => {
-                  setSoundDndMinutes(30);
-                  setNowMs(Date.now());
-                }}
-              />
-              <ActionButton
-                label={t("sound.dnd1hAction")}
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => {
-                  setSoundDndMinutes(60);
-                  setNowMs(Date.now());
-                }}
-              />
-              {dndActive ? (
+            <ResponsiveSettingsRow
+              label={t("sound.dndLabel")}
+              hint={
+                dndActive
+                  ? t("sound.dndActiveHint", { minutes: dndRemainingMinutes })
+                  : t("sound.dndInactiveHint")
+              }
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={styles.inlineBtnGroup}>
                 <ActionButton
-                  label={t("sound.dndResumeAction")}
-                  variant="primary"
+                  label={t("sound.dnd30mAction")}
+                  variant="outline"
                   compactSize
                   theme={theme}
                   compactLayout={layout.compact}
                   onPress={() => {
-                    setSoundDndMinutes(null);
+                    setSoundDndMinutes(30);
                     setNowMs(Date.now());
                   }}
                 />
-              ) : null}
-            </View>
-          </SettingsRow>
+                <ActionButton
+                  label={t("sound.dnd1hAction")}
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => {
+                    setSoundDndMinutes(60);
+                    setNowMs(Date.now());
+                  }}
+                />
+                {dndActive ? (
+                  <ActionButton
+                    label={t("sound.dndResumeAction")}
+                    variant="primary"
+                    compactSize
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => {
+                      setSoundDndMinutes(null);
+                      setNowMs(Date.now());
+                    }}
+                  />
+                ) : null}
+              </View>
+            </ResponsiveSettingsRow>
 
-          <SettingsRow
-            label={t("sound.volumeLabel")}
-            hint={t("sound.volumeHint", { percent: volumePercent })}
-          >
-            <View style={styles.inlineBtnGroup}>
-              <ActionButton
-                accessibilityLabel={t("sound.volumeDownLabel")}
-                icon="Minus"
-                variant="outline"
-                compactSize
+            <ResponsiveSettingsRow
+              label={t("sound.volumeLabel")}
+              hint={t("sound.volumeHint", { percent: volumePercent })}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={styles.inlineBtnGroup}>
+                <ActionButton
+                  accessibilityLabel={t("sound.volumeDownLabel")}
+                  icon="Minus"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() =>
+                    updateSoundPrefs({
+                      volume: Math.max(0, Math.round((soundPrefs.volume - 0.1) * 100) / 100),
+                    })
+                  }
+                />
+                {VOLUME_PRESETS.map((preset) => {
+                  const pct = Math.round(preset * 100);
+                  const selected = Math.abs(soundPrefs.volume - preset) < 0.03;
+                  return (
+                    <Pressable
+                      key={pct}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${pct}%`}
+                      accessibilityState={{ selected }}
+                      onPress={() => updateSoundPrefs({ volume: preset })}
+                      style={({ pressed }) => [
+                        styles.presetChip,
+                        {
+                          minHeight: layout.compact ? 36 : 28,
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                        pressed && styles.pressedDim,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetChipText,
+                          {
+                            color: selected
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                            fontFamily: mono,
+                          },
+                        ]}
+                      >
+                        {pct}%
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                <ActionButton
+                  accessibilityLabel={t("sound.volumeUpLabel")}
+                  icon="Plus"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() =>
+                    updateSoundPrefs({
+                      volume: Math.min(1, Math.round((soundPrefs.volume + 0.1) * 100) / 100),
+                    })
+                  }
+                />
+              </View>
+            </ResponsiveSettingsRow>
+
+            <ResponsiveSettingsRow
+              label={t("sound.voiceModeLabel")}
+              hint={t("sound.voiceModeHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<SoundVoiceMode>
+                options={voiceModeOptions}
+                value={soundPrefs.voiceMode}
+                onChange={(val) => updateSoundPrefs({ voiceMode: val })}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={() =>
-                  updateSoundPrefs({
-                    volume: Math.max(0, Math.round((soundPrefs.volume - 0.1) * 100) / 100),
-                  })
-                }
               />
-              {VOLUME_PRESETS.map((preset) => {
-                const pct = Math.round(preset * 100);
-                const selected = Math.abs(soundPrefs.volume - preset) < 0.03;
-                return (
-                  <Pressable
-                    key={pct}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${pct}%`}
-                    accessibilityState={{ selected }}
-                    onPress={() => updateSoundPrefs({ volume: preset })}
-                    style={({ pressed }) => [
-                      styles.presetChip,
-                      {
-                        minHeight: layout.compact ? 36 : 28,
-                        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
-                        borderColor: selected ? theme.colors.accent : theme.colors.border,
-                      },
-                      pressed && styles.pressedDim,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.presetChipText,
+            </ResponsiveSettingsRow>
+
+            <ResponsiveSettingsRow
+              label={t("sound.focusPolicyLabel")}
+              hint={t("sound.focusPolicyHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<SoundFocusPolicy>
+                options={focusPolicyOptions}
+                value={soundPrefs.focusPolicy}
+                onChange={(val) => updateSoundPrefs({ focusPolicy: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+
+            <ResponsiveSettingsRow
+              label={t("sound.subagentPolicyLabel")}
+              hint={t("sound.subagentPolicyHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<SoundSubagentPolicy>
+                options={subagentPolicyOptions}
+                value={soundPrefs.subagentPolicy}
+                onChange={(val) => updateSoundPrefs({ subagentPolicy: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+
+            <ResponsiveSettingsRow
+              label={t("sound.scopeModeLabel")}
+              hint={t("sound.scopeModeHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<SoundScopeMode>
+                options={scopeModeOptions}
+                value={soundPrefs.scopeMode}
+                onChange={(val) => updateSoundPrefs({ scopeMode: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+
+            {soundPrefs.scopeMode === "custom" ? (
+              <>
+                <ResponsiveSettingsRow
+                  label={t("sound.customScopeModeLabel")}
+                  compact={layout.compact}
+                  theme={theme}
+                >
+                  <SegmentedTabs<"all" | "selected">
+                    options={customScopeModeOptions}
+                    value={soundPrefs.customScope.mode}
+                    onChange={(val) => updateSoundPrefs({ customScope: { mode: val } })}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                  />
+                </ResponsiveSettingsRow>
+
+                {soundPrefs.customScope.mode === "selected" ? (
+                  <>
+                    <View style={styles.chipsBlock}>
+                      <View style={styles.chipsWrap}>
+                        {customMemberChoices.map((choice) => {
+                          const selected = soundPrefs.customScope.ownerIds.includes(choice.id);
+                          return (
+                            <Pressable
+                              key={choice.id}
+                              accessibilityRole="button"
+                              accessibilityLabel={choice.label}
+                              accessibilityState={{ selected }}
+                              onPress={() => handleToggleCustomOwner(choice.id)}
+                              style={({ pressed }) => [
+                                styles.chipBtn,
+                                {
+                                  minHeight: layout.compact ? 36 : 28,
+                                  backgroundColor: selected
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                  borderColor: selected ? theme.colors.accent : theme.colors.border,
+                                },
+                                pressed && styles.pressedDim,
+                              ]}
+                            >
+                              <Icon
+                                name={selected ? "Check" : "UserCheck"}
+                                size={12}
+                                color={
+                                  selected ? theme.colors.accent : theme.colors.foregroundMuted
+                                }
+                              />
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.chipText,
+                                  {
+                                    color: selected
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  },
+                                ]}
+                              >
+                                {choice.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+
+                    <SettingsSwitch
+                      label={t("sound.customScopeIncludeUnclaimed")}
+                      value={soundPrefs.customScope.includeUnclaimed}
+                      onValueChange={(val) =>
+                        updateSoundPrefs({ customScope: { includeUnclaimed: val } })
+                      }
+                    />
+                    <SettingsSwitch
+                      label={t("sound.customScopeIncludeBot")}
+                      value={soundPrefs.customScope.includeSystemBot}
+                      onValueChange={(val) =>
+                        updateSoundPrefs({ customScope: { includeSystemBot: val } })
+                      }
+                    />
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </SettingsCard>
+
+          {/* Host-scoped Member Voice Profiles */}
+          <SettingsCard>
+            <View
+              style={[
+                styles.groupHeaderRow,
+                styles.groupHeaderBorder,
+                { borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.groupHeaderTextCol}>
+                <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
+                  {t("sound.memberVoiceHeading")}
+                </Text>
+                <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
+                  {t("sound.memberVoiceHint")}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.memberSectionBody}>
+              {/* Member selector tabs */}
+              <View style={styles.chipsWrap}>
+                {voiceTargetChoices.map((choice) => {
+                  const selected = choice.id === selectedVoiceMemberId;
+                  return (
+                    <Pressable
+                      key={choice.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={choice.label}
+                      accessibilityState={{ selected }}
+                      onPress={() => {
+                        hasUserPickedVoiceMemberRef.current = true;
+                        setSelectedVoiceMemberId(choice.id);
+                      }}
+                      style={({ pressed }) => [
+                        styles.chipBtn,
                         {
-                          color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontFamily: mono,
+                          minHeight: layout.compact ? 36 : 28,
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                        pressed && styles.pressedDim,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.chipText,
+                          {
+                            color: selected
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                          },
+                        ]}
+                      >
+                        {choice.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {/* Effective pack summary */}
+              <View style={styles.effectivePackRow}>
+                <Text style={[styles.effectivePackText, { color: theme.colors.foreground }]}>
+                  {t("sound.memberEffectivePack", {
+                    pack: `${t(`sound.pack.${effectiveMemberPack}.label`)}${
+                      selectedMemberConfig.packId ? "" : ` · ${t("sound.memberDefaultPackSuffix")}`
+                    }`,
+                  })}
+                </Text>
+                {selectedMemberConfig.packId ? (
+                  <ActionButton
+                    label={t("sound.memberResetPackAction")}
+                    variant="ghost"
+                    compactSize
+                    disabled={!hostEditable || hostSaving}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() =>
+                      updateMemberConfig(selectedVoiceMemberId, (prev) => ({
+                        ...prev,
+                        packId: null,
+                      }))
+                    }
+                  />
+                ) : null}
+              </View>
+
+              {/* 6 Built-in Sound Packs */}
+              <View style={styles.packGrid}>
+                {SOUND_PACK_IDS.map((packId) => {
+                  const packLabel = t(`sound.pack.${packId}.label`);
+                  const packDesc = t(`sound.pack.${packId}.description`);
+                  const isSelected = effectiveMemberPack === packId;
+                  return (
+                    <View
+                      key={packId}
+                      style={[
+                        styles.packCard,
+                        {
+                          width: layout.compact ? "100%" : "48%",
+                          backgroundColor: isSelected
+                            ? theme.colors.surface2
+                            : theme.colors.surface0,
+                          borderColor: isSelected ? theme.colors.accent : theme.colors.border,
                         },
                       ]}
                     >
-                      {pct}%
-                    </Text>
-                  </Pressable>
-                );
-              })}
-              <ActionButton
-                accessibilityLabel={t("sound.volumeUpLabel")}
-                icon="Plus"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() =>
-                  updateSoundPrefs({
-                    volume: Math.min(1, Math.round((soundPrefs.volume + 0.1) * 100) / 100),
-                  })
-                }
-              />
-            </View>
-          </SettingsRow>
-
-          <SettingsRow label={t("sound.voiceModeLabel")} hint={t("sound.voiceModeHint")}>
-            <SegmentedTabs<SoundVoiceMode>
-              options={voiceModeOptions}
-              value={soundPrefs.voiceMode}
-              onChange={(val) => updateSoundPrefs({ voiceMode: val })}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-
-          <SettingsRow label={t("sound.focusPolicyLabel")} hint={t("sound.focusPolicyHint")}>
-            <SegmentedTabs<SoundFocusPolicy>
-              options={focusPolicyOptions}
-              value={soundPrefs.focusPolicy}
-              onChange={(val) => updateSoundPrefs({ focusPolicy: val })}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-
-          <SettingsRow label={t("sound.subagentPolicyLabel")} hint={t("sound.subagentPolicyHint")}>
-            <SegmentedTabs<SoundSubagentPolicy>
-              options={subagentPolicyOptions}
-              value={soundPrefs.subagentPolicy}
-              onChange={(val) => updateSoundPrefs({ subagentPolicy: val })}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-
-          <SettingsRow label={t("sound.scopeModeLabel")} hint={t("sound.scopeModeHint")}>
-            <SegmentedTabs<SoundScopeMode>
-              options={scopeModeOptions}
-              value={soundPrefs.scopeMode}
-              onChange={(val) => updateSoundPrefs({ scopeMode: val })}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-
-          {soundPrefs.scopeMode === "custom" ? (
-            <>
-              <SettingsRow label={t("sound.customScopeModeLabel")}>
-                <SegmentedTabs<"all" | "selected">
-                  options={customScopeModeOptions}
-                  value={soundPrefs.customScope.mode}
-                  onChange={(val) => updateSoundPrefs({ customScope: { mode: val } })}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                />
-              </SettingsRow>
-
-              {soundPrefs.customScope.mode === "selected" ? (
-                <>
-                  <View style={styles.chipsBlock}>
-                    <View style={styles.chipsWrap}>
-                      {customMemberChoices.map((choice) => {
-                        const selected = soundPrefs.customScope.ownerIds.includes(choice.id);
-                        return (
-                          <Pressable
-                            key={choice.id}
-                            accessibilityRole="button"
-                            accessibilityLabel={choice.label}
-                            accessibilityState={{ selected }}
-                            onPress={() => handleToggleCustomOwner(choice.id)}
-                            style={({ pressed }) => [
-                              styles.chipBtn,
-                              {
-                                minHeight: layout.compact ? 36 : 28,
-                                backgroundColor: selected
-                                  ? theme.colors.surface2
-                                  : theme.colors.surface0,
-                                borderColor: selected ? theme.colors.accent : theme.colors.border,
-                              },
-                              pressed && styles.pressedDim,
-                            ]}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={packLabel}
+                        accessibilityState={{ selected: isSelected, disabled: !hostEditable }}
+                        disabled={!hostEditable || hostSaving}
+                        onPress={() =>
+                          updateMemberConfig(selectedVoiceMemberId, (prev) => ({
+                            ...prev,
+                            packId,
+                          }))
+                        }
+                        style={({ pressed }) => [
+                          styles.packCardMainBtn,
+                          pressed && styles.pressedDim,
+                        ]}
+                      >
+                        <View style={styles.packCardTitleRow}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.packCardTitle, { color: theme.colors.foreground }]}
                           >
-                            <Icon
-                              name={selected ? "Check" : "UserCheck"}
-                              size={12}
-                              color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
-                            />
+                            {packLabel}
+                          </Text>
+                          {isSelected ? (
+                            <Icon name="Check" size={14} color={theme.colors.accent} />
+                          ) : null}
+                        </View>
+                        <Text
+                          numberOfLines={2}
+                          style={[styles.packCardDesc, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {packDesc}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`${t("sound.previewAction")} ${packLabel}`}
+                        onPress={() => void previewSoundPack(packId)}
+                        style={({ pressed }) => [
+                          styles.packPreviewBtn,
+                          {
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                          pressed && styles.pressedDim,
+                        ]}
+                      >
+                        <Icon name="Play" size={12} color={theme.colors.foregroundMuted} />
+                        <Text style={[styles.packPreviewText, { color: theme.colors.foreground }]}>
+                          {t("sound.previewAction")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+
+              {/* Collapsible 11-Event Tone Overrides */}
+              <View style={[styles.overridesBox, { borderColor: theme.colors.border }]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: overridesExpanded }}
+                  onPress={() => setOverridesExpanded((prev) => !prev)}
+                  style={({ pressed }) => [styles.overridesHeaderBtn, pressed && styles.pressedDim]}
+                >
+                  <Icon
+                    name={overridesExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={[styles.overridesHeaderText, { color: theme.colors.foreground }]}>
+                    {t("sound.eventOverridesToggle", { count: overrideCount })}
+                  </Text>
+                </Pressable>
+
+                {overridesExpanded ? (
+                  <View style={styles.overridesList}>
+                    {SOUND_ALERT_EVENT_KINDS.map((eventKind, idx) => {
+                      const customToneId = selectedMemberConfig.eventTones?.[eventKind] ?? null;
+                      const effectiveToneId =
+                        customToneId ?? getDefaultToneForEvent(effectiveMemberPack, eventKind).id;
+                      return (
+                        <View
+                          key={eventKind}
+                          style={[
+                            styles.overrideRow,
+                            {
+                              borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
+                              borderTopColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <View style={styles.overrideInfoCol}>
                             <Text
                               numberOfLines={1}
                               style={[
-                                styles.chipText,
+                                styles.overrideEventTitle,
+                                { color: theme.colors.foreground },
+                              ]}
+                            >
+                              {t(`sound.tone.${eventKind}`)}
+                            </Text>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.overrideToneSub,
                                 {
-                                  color: selected
-                                    ? theme.colors.foreground
+                                  color: customToneId
+                                    ? theme.colors.accent
                                     : theme.colors.foregroundMuted,
                                 },
                               ]}
                             >
-                              {choice.label}
+                              {customToneId
+                                ? formatToneLabel(customToneId)
+                                : t("sound.toneFollowPack")}
                             </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </View>
+                          </View>
 
-                  <SettingsSwitch
-                    label={t("sound.customScopeIncludeUnclaimed")}
-                    value={soundPrefs.customScope.includeUnclaimed}
-                    onValueChange={(val) =>
-                      updateSoundPrefs({ customScope: { includeUnclaimed: val } })
-                    }
-                  />
-                  <SettingsSwitch
-                    label={t("sound.customScopeIncludeBot")}
-                    value={soundPrefs.customScope.includeSystemBot}
-                    onValueChange={(val) =>
-                      updateSoundPrefs({ customScope: { includeSystemBot: val } })
-                    }
-                  />
-                </>
-              ) : null}
-            </>
-          ) : null}
-        </SettingsCard>
-
-        {/* Host-scoped Member Voice Profiles */}
-        <SettingsCard>
-          <View
-            style={[
-              styles.groupHeaderRow,
-              styles.groupHeaderBorder,
-              { borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.groupHeaderTextCol}>
-              <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
-                {t("sound.memberVoiceHeading")}
-              </Text>
-              <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
-                {t("sound.memberVoiceHint")}
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.memberSectionBody}>
-            {/* Member selector tabs */}
-            <View style={styles.chipsWrap}>
-              {voiceTargetChoices.map((choice) => {
-                const selected = choice.id === selectedVoiceMemberId;
-                return (
-                  <Pressable
-                    key={choice.id}
-                    accessibilityRole="button"
-                    accessibilityLabel={choice.label}
-                    accessibilityState={{ selected }}
-                    onPress={() => {
-                      hasUserPickedVoiceMemberRef.current = true;
-                      setSelectedVoiceMemberId(choice.id);
-                    }}
-                    style={({ pressed }) => [
-                      styles.chipBtn,
-                      {
-                        minHeight: layout.compact ? 36 : 28,
-                        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
-                        borderColor: selected ? theme.colors.accent : theme.colors.border,
-                      },
-                      pressed && styles.pressedDim,
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.chipText,
-                        {
-                          color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        },
-                      ]}
-                    >
-                      {choice.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Effective pack summary */}
-            <View style={styles.effectivePackRow}>
-              <Text style={[styles.effectivePackText, { color: theme.colors.foreground }]}>
-                {t("sound.memberEffectivePack", {
-                  pack: `${t(`sound.pack.${effectiveMemberPack}.label`)}${
-                    selectedMemberConfig.packId ? "" : ` · ${t("sound.memberDefaultPackSuffix")}`
-                  }`,
-                })}
-              </Text>
-              {selectedMemberConfig.packId ? (
-                <ActionButton
-                  label={t("sound.memberResetPackAction")}
-                  variant="ghost"
-                  compactSize
-                  disabled={!hostEditable || hostSaving}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() =>
-                    updateMemberConfig(selectedVoiceMemberId, (prev) => ({
-                      ...prev,
-                      packId: null,
-                    }))
-                  }
-                />
-              ) : null}
-            </View>
-
-            {/* 6 Built-in Sound Packs */}
-            <View style={styles.packGrid}>
-              {SOUND_PACK_IDS.map((packId) => {
-                const packLabel = t(`sound.pack.${packId}.label`);
-                const packDesc = t(`sound.pack.${packId}.description`);
-                const isSelected = effectiveMemberPack === packId;
-                return (
-                  <View
-                    key={packId}
-                    style={[
-                      styles.packCard,
-                      {
-                        width: layout.compact ? "100%" : "48%",
-                        backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface0,
-                        borderColor: isSelected ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={packLabel}
-                      accessibilityState={{ selected: isSelected, disabled: !hostEditable }}
-                      disabled={!hostEditable || hostSaving}
-                      onPress={() =>
-                        updateMemberConfig(selectedVoiceMemberId, (prev) => ({
-                          ...prev,
-                          packId,
-                        }))
-                      }
-                      style={({ pressed }) => [
-                        styles.packCardMainBtn,
-                        pressed && styles.pressedDim,
-                      ]}
-                    >
-                      <View style={styles.packCardTitleRow}>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.packCardTitle, { color: theme.colors.foreground }]}
-                        >
-                          {packLabel}
-                        </Text>
-                        {isSelected ? (
-                          <Icon name="Check" size={14} color={theme.colors.accent} />
-                        ) : null}
-                      </View>
-                      <Text
-                        numberOfLines={2}
-                        style={[styles.packCardDesc, { color: theme.colors.foregroundMuted }]}
-                      >
-                        {packDesc}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`${t("sound.previewAction")} ${packLabel}`}
-                      onPress={() => void previewSoundPack(packId)}
-                      style={({ pressed }) => [
-                        styles.packPreviewBtn,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                        },
-                        pressed && styles.pressedDim,
-                      ]}
-                    >
-                      <Icon name="Play" size={12} color={theme.colors.foregroundMuted} />
-                      <Text style={[styles.packPreviewText, { color: theme.colors.foreground }]}>
-                        {t("sound.previewAction")}
-                      </Text>
-                    </Pressable>
-                  </View>
-                );
-              })}
-            </View>
-
-            {/* Collapsible 11-Event Tone Overrides */}
-            <View style={[styles.overridesBox, { borderColor: theme.colors.border }]}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: overridesExpanded }}
-                onPress={() => setOverridesExpanded((prev) => !prev)}
-                style={({ pressed }) => [styles.overridesHeaderBtn, pressed && styles.pressedDim]}
-              >
-                <Icon
-                  name={overridesExpanded ? "ChevronDown" : "ChevronRight"}
-                  size={14}
-                  color={theme.colors.foregroundMuted}
-                />
-                <Text style={[styles.overridesHeaderText, { color: theme.colors.foreground }]}>
-                  {t("sound.eventOverridesToggle", { count: overrideCount })}
-                </Text>
-              </Pressable>
-
-              {overridesExpanded ? (
-                <View style={styles.overridesList}>
-                  {SOUND_ALERT_EVENT_KINDS.map((eventKind, idx) => {
-                    const customToneId = selectedMemberConfig.eventTones?.[eventKind] ?? null;
-                    const effectiveToneId =
-                      customToneId ?? getDefaultToneForEvent(effectiveMemberPack, eventKind).id;
-                    return (
-                      <View
-                        key={eventKind}
-                        style={[
-                          styles.overrideRow,
-                          {
-                            borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
-                            borderTopColor: theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <View style={styles.overrideInfoCol}>
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.overrideEventTitle, { color: theme.colors.foreground }]}
-                          >
-                            {t(`sound.tone.${eventKind}`)}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              styles.overrideToneSub,
-                              {
-                                color: customToneId
-                                  ? theme.colors.accent
-                                  : theme.colors.foregroundMuted,
-                              },
-                            ]}
-                          >
-                            {customToneId
-                              ? formatToneLabel(customToneId)
-                              : t("sound.toneFollowPack")}
-                          </Text>
-                        </View>
-
-                        <View style={styles.overrideActions}>
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={t(`sound.tone.${eventKind}`)}
-                            disabled={!hostEditable || hostSaving}
-                            onPress={() =>
-                              setTonePickerContext({
-                                kind: "memberEvent",
-                                memberId: selectedVoiceMemberId,
-                                eventKind,
-                              })
-                            }
-                            style={({ pressed }) => [
-                              styles.smallPillBtn,
-                              {
-                                borderColor: theme.colors.border,
-                                backgroundColor: theme.colors.surface0,
-                              },
-                              pressed && styles.pressedDim,
-                            ]}
-                          >
-                            <Icon
-                              name="SlidersHorizontal"
-                              size={12}
-                              color={theme.colors.foregroundMuted}
-                            />
-                            <Icon
-                              name="ChevronDown"
-                              size={12}
-                              color={theme.colors.foregroundMuted}
-                            />
-                          </Pressable>
-
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={t("sound.tonePreviewLabel")}
-                            onPress={() => void previewSoundTone(effectiveToneId)}
-                            style={({ pressed }) => [
-                              styles.smallIconBtn,
-                              {
-                                borderColor: theme.colors.border,
-                                backgroundColor: theme.colors.surface0,
-                              },
-                              pressed && styles.pressedDim,
-                            ]}
-                          >
-                            <Icon name="Play" size={12} color={theme.colors.foreground} />
-                          </Pressable>
-
-                          {customToneId ? (
+                          <View style={styles.overrideActions}>
                             <Pressable
                               accessibilityRole="button"
-                              accessibilityLabel={t("sound.toneResetAction")}
+                              accessibilityLabel={t(`sound.tone.${eventKind}`)}
                               disabled={!hostEditable || hostSaving}
                               onPress={() =>
-                                updateMemberConfig(selectedVoiceMemberId, (prev) => {
-                                  const nextTones = { ...prev.eventTones };
-                                  delete nextTones[eventKind];
-                                  return { ...prev, eventTones: nextTones };
+                                setTonePickerContext({
+                                  kind: "memberEvent",
+                                  memberId: selectedVoiceMemberId,
+                                  eventKind,
                                 })
                               }
                               style={({ pressed }) => [
@@ -1210,280 +1200,339 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
                                 pressed && styles.pressedDim,
                               ]}
                             >
-                              <Text
-                                style={[
-                                  styles.smallPillBtnText,
-                                  { color: theme.colors.foregroundMuted },
+                              <Icon
+                                name="SlidersHorizontal"
+                                size={12}
+                                color={theme.colors.foregroundMuted}
+                              />
+                              <Icon
+                                name="ChevronDown"
+                                size={12}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </Pressable>
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={t("sound.tonePreviewLabel")}
+                              onPress={() => void previewSoundTone(effectiveToneId)}
+                              style={({ pressed }) => [
+                                styles.smallIconBtn,
+                                {
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface0,
+                                },
+                                pressed && styles.pressedDim,
+                              ]}
+                            >
+                              <Icon name="Play" size={12} color={theme.colors.foreground} />
+                            </Pressable>
+
+                            {customToneId ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={t("sound.toneResetAction")}
+                                disabled={!hostEditable || hostSaving}
+                                onPress={() =>
+                                  updateMemberConfig(selectedVoiceMemberId, (prev) => {
+                                    const nextTones = { ...prev.eventTones };
+                                    delete nextTones[eventKind];
+                                    return { ...prev, eventTones: nextTones };
+                                  })
+                                }
+                                style={({ pressed }) => [
+                                  styles.smallPillBtn,
+                                  {
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface0,
+                                  },
+                                  pressed && styles.pressedDim,
                                 ]}
                               >
-                                {t("sound.toneResetAction")}
-                              </Text>
-                            </Pressable>
-                          ) : null}
+                                <Text
+                                  style={[
+                                    styles.smallPillBtnText,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {t("sound.toneResetAction")}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
                         </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
+                      );
+                    })}
+                  </View>
+                ) : null}
+              </View>
             </View>
-          </View>
-        </SettingsCard>
+          </SettingsCard>
 
-        {/* Duration Tiering */}
-        <SettingsCard>
-          <View
-            style={[
-              styles.groupHeaderRow,
-              styles.groupHeaderBorder,
-              { borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.groupHeaderTextCol}>
-              <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
-                {t("sound.durationHeading")}
-              </Text>
-              <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
-                {t("sound.durationHint")}
-              </Text>
+          {/* Duration Tiering */}
+          <SettingsCard>
+            <View
+              style={[
+                styles.groupHeaderRow,
+                styles.groupHeaderBorder,
+                { borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.groupHeaderTextCol}>
+                <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
+                  {t("sound.durationHeading")}
+                </Text>
+                <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
+                  {t("sound.durationHint")}
+                </Text>
+              </View>
             </View>
-          </View>
 
-          <SettingsSelect
-            label={t("sound.shortTaskMaxLabel")}
-            hint={t("sound.shortTaskMaxHint")}
-            value={String(hostSoundSettings.shortTaskMaxMs)}
-            options={shortThresholdOptions}
-            disabled={!hostEditable || hostSaving}
-            onValueChange={(val) => {
-              const parsed = Number.parseInt(val, 10);
-              if (Number.isFinite(parsed) && parsed >= 0) {
-                void commitHostSettings({
-                  ...hostSoundSettings,
-                  shortTaskMaxMs: parsed,
-                });
-              }
-            }}
-          />
-
-          <SettingsRow label={t("sound.shortTaskModeLabel")} hint={t("sound.shortTaskModeHint")}>
-            <SegmentedTabs<ShortTaskSoundMode>
-              options={shortTaskModeOptions}
-              value={hostSoundSettings.shortTaskMode}
+            <ResponsiveSettingsSelect
+              label={t("sound.shortTaskMaxLabel")}
+              hint={t("sound.shortTaskMaxHint")}
+              value={String(hostSoundSettings.shortTaskMaxMs)}
+              options={shortThresholdOptions}
               disabled={!hostEditable || hostSaving}
-              onChange={(val) =>
-                void commitHostSettings({
-                  ...hostSoundSettings,
-                  shortTaskMode: val,
-                })
-              }
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
+              onValueChange={(val) => {
+                const parsed = Number.parseInt(val, 10);
+                if (Number.isFinite(parsed) && parsed >= 0) {
+                  void commitHostSettings({
+                    ...hostSoundSettings,
+                    shortTaskMaxMs: parsed,
+                  });
+                }
+              }}
             />
-          </SettingsRow>
 
-          <SettingsSelect
-            label={t("sound.longTaskMinLabel")}
-            hint={t("sound.longTaskMinHint")}
-            value={String(hostSoundSettings.longTaskMinMs)}
-            options={longThresholdOptions}
-            disabled={!hostEditable || hostSaving}
-            onValueChange={(val) => {
-              const parsed = Number.parseInt(val, 10);
-              if (Number.isFinite(parsed) && parsed >= 0) {
-                void commitHostSettings({
-                  ...hostSoundSettings,
-                  longTaskMinMs: parsed,
-                });
-              }
-            }}
-          />
-        </SettingsCard>
+            <ResponsiveSettingsRow
+              label={t("sound.shortTaskModeLabel")}
+              hint={t("sound.shortTaskModeHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<ShortTaskSoundMode>
+                options={shortTaskModeOptions}
+                value={hostSoundSettings.shortTaskMode}
+                disabled={!hostEditable || hostSaving}
+                onChange={(val) =>
+                  void commitHostSettings({
+                    ...hostSoundSettings,
+                    shortTaskMode: val,
+                  })
+                }
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
 
-        {/* Structured Task Rules */}
-        <SettingsCard>
-          <View
-            style={[
-              styles.groupHeaderRow,
-              styles.groupHeaderBorder,
-              { borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.groupHeaderTextCol}>
-              <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
-                {t("sound.rulesHeading")}
-              </Text>
-              <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
-                {t("sound.rulesHint")}
-              </Text>
-            </View>
-            <ActionButton
-              label={t("sound.addRuleAction")}
-              icon="Plus"
-              variant="secondary"
-              compactSize
+            <ResponsiveSettingsSelect
+              label={t("sound.longTaskMinLabel")}
+              hint={t("sound.longTaskMinHint")}
+              value={String(hostSoundSettings.longTaskMinMs)}
+              options={longThresholdOptions}
               disabled={!hostEditable || hostSaving}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
-              onPress={handleOpenAddRule}
+              onValueChange={(val) => {
+                const parsed = Number.parseInt(val, 10);
+                if (Number.isFinite(parsed) && parsed >= 0) {
+                  void commitHostSettings({
+                    ...hostSoundSettings,
+                    longTaskMinMs: parsed,
+                  });
+                }
+              }}
             />
-          </View>
+          </SettingsCard>
 
-          {(hostSoundSettings.rules ?? []).length === 0 ? (
-            <View style={styles.emptyRulesBox}>
-              <Text style={[styles.emptyRulesText, { color: theme.colors.foregroundMuted }]}>
-                {t("sound.rulesEmpty")}
-              </Text>
+          {/* Structured Task Rules */}
+          <SettingsCard>
+            <View
+              style={[
+                styles.groupHeaderRow,
+                styles.groupHeaderBorder,
+                { borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.groupHeaderTextCol}>
+                <Text style={[styles.groupHeaderTitle, { color: theme.colors.foreground }]}>
+                  {t("sound.rulesHeading")}
+                </Text>
+                <Text style={[styles.groupHeaderHint, { color: theme.colors.foregroundMuted }]}>
+                  {t("sound.rulesHint")}
+                </Text>
+              </View>
+              <ActionButton
+                label={t("sound.addRuleAction")}
+                icon="Plus"
+                variant="secondary"
+                compactSize
+                disabled={!hostEditable || hostSaving}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={handleOpenAddRule}
+              />
             </View>
-          ) : (
-            (hostSoundSettings.rules ?? []).map((rule, index) => {
-              const condTags = formatRuleSummaryTags(rule);
-              let actionLabel = t("sound.ruleActionMute");
-              if (rule.action === "pack" && rule.packId) {
-                actionLabel = t("sound.ruleActionPack", {
-                  pack: t(`sound.pack.${rule.packId}.label`),
-                });
-              } else if (rule.action === "tone" && rule.toneId) {
-                actionLabel = t("sound.ruleActionTone", {
-                  tone: formatToneLabel(rule.toneId),
-                });
-              }
 
-              return (
-                <View
-                  key={rule.id}
-                  style={[
-                    styles.ruleRow,
-                    {
-                      borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
-                      borderTopColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <View style={styles.ruleMainCol}>
-                    <View style={styles.ruleTopLine}>
-                      <Switch
-                        value={rule.enabled}
-                        disabled={!hostEditable || hostSaving}
-                        onValueChange={(val) => handleToggleRuleEnabled(rule.id, val)}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.ruleNameText,
-                          {
-                            color: rule.enabled
-                              ? theme.colors.foreground
-                              : theme.colors.foregroundMuted,
-                          },
-                        ]}
-                      >
-                        {rule.name}
-                      </Text>
-                    </View>
+            {(hostSoundSettings.rules ?? []).length === 0 ? (
+              <View style={styles.emptyRulesBox}>
+                <Text style={[styles.emptyRulesText, { color: theme.colors.foregroundMuted }]}>
+                  {t("sound.rulesEmpty")}
+                </Text>
+              </View>
+            ) : (
+              (hostSoundSettings.rules ?? []).map((rule, index) => {
+                const condTags = formatRuleSummaryTags(rule);
+                let actionLabel = t("sound.ruleActionMute");
+                if (rule.action === "pack" && rule.packId) {
+                  actionLabel = t("sound.ruleActionPack", {
+                    pack: t(`sound.pack.${rule.packId}.label`),
+                  });
+                } else if (rule.action === "tone" && rule.toneId) {
+                  actionLabel = t("sound.ruleActionTone", {
+                    tone: formatToneLabel(rule.toneId),
+                  });
+                }
 
-                    <View style={styles.ruleTagsWrap}>
-                      <View
-                        style={[
-                          styles.ruleTagChip,
-                          {
-                            backgroundColor: theme.colors.surface2,
-                            borderColor: theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.ruleTagText, { color: theme.colors.foreground }]}>
-                          {actionLabel}
+                return (
+                  <View
+                    key={rule.id}
+                    style={[
+                      styles.ruleRow,
+                      {
+                        borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
+                        borderTopColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.ruleMainCol}>
+                      <View style={styles.ruleTopLine}>
+                        <Switch
+                          value={rule.enabled}
+                          disabled={!hostEditable || hostSaving}
+                          onValueChange={(val) => handleToggleRuleEnabled(rule.id, val)}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.ruleNameText,
+                            {
+                              color: rule.enabled
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            },
+                          ]}
+                        >
+                          {rule.name}
                         </Text>
                       </View>
-                      {condTags.map((tag) => (
+
+                      <View style={styles.ruleTagsWrap}>
                         <View
-                          key={tag}
                           style={[
                             styles.ruleTagChip,
                             {
-                              backgroundColor: theme.colors.surface0,
+                              backgroundColor: theme.colors.surface2,
                               borderColor: theme.colors.border,
                             },
                           ]}
                         >
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.ruleTagText, { color: theme.colors.foregroundMuted }]}
-                          >
-                            {tag}
+                          <Text style={[styles.ruleTagText, { color: theme.colors.foreground }]}>
+                            {actionLabel}
                           </Text>
                         </View>
-                      ))}
+                        {condTags.map((tag) => (
+                          <View
+                            key={tag}
+                            style={[
+                              styles.ruleTagChip,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.ruleTagText, { color: theme.colors.foregroundMuted }]}
+                            >
+                              {tag}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+
+                    <View style={styles.ruleBtnsCol}>
+                      <ActionButton
+                        accessibilityLabel={t("sound.ruleMoveUpLabel")}
+                        icon="ArrowUp"
+                        variant="ghost"
+                        compactSize
+                        disabled={!hostEditable || hostSaving || index === 0}
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleMoveRule(index, -1)}
+                      />
+                      <ActionButton
+                        accessibilityLabel={t("sound.ruleMoveDownLabel")}
+                        icon="ArrowDown"
+                        variant="ghost"
+                        compactSize
+                        disabled={
+                          !hostEditable ||
+                          hostSaving ||
+                          index >= (hostSoundSettings.rules?.length ?? 0) - 1
+                        }
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleMoveRule(index, 1)}
+                      />
+                      <ActionButton
+                        accessibilityLabel={t("sound.ruleEditAction")}
+                        icon="Pencil"
+                        variant="outline"
+                        compactSize
+                        disabled={!hostEditable || hostSaving}
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleOpenEditRule(rule)}
+                      />
+                      <ActionButton
+                        accessibilityLabel={t("sound.ruleDeleteAction")}
+                        icon="Trash2"
+                        variant="ghost"
+                        compactSize
+                        disabled={!hostEditable || hostSaving}
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleDeleteRule(rule.id)}
+                      />
                     </View>
                   </View>
-
-                  <View style={styles.ruleBtnsCol}>
-                    <ActionButton
-                      accessibilityLabel={t("sound.ruleMoveUpLabel")}
-                      icon="ArrowUp"
-                      variant="ghost"
-                      compactSize
-                      disabled={!hostEditable || hostSaving || index === 0}
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => handleMoveRule(index, -1)}
-                    />
-                    <ActionButton
-                      accessibilityLabel={t("sound.ruleMoveDownLabel")}
-                      icon="ArrowDown"
-                      variant="ghost"
-                      compactSize
-                      disabled={
-                        !hostEditable ||
-                        hostSaving ||
-                        index >= (hostSoundSettings.rules?.length ?? 0) - 1
-                      }
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => handleMoveRule(index, 1)}
-                    />
-                    <ActionButton
-                      accessibilityLabel={t("sound.ruleEditAction")}
-                      icon="Pencil"
-                      variant="outline"
-                      compactSize
-                      disabled={!hostEditable || hostSaving}
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => handleOpenEditRule(rule)}
-                    />
-                    <ActionButton
-                      accessibilityLabel={t("sound.ruleDeleteAction")}
-                      icon="Trash2"
-                      variant="ghost"
-                      compactSize
-                      disabled={!hostEditable || hostSaving}
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => handleDeleteRule(rule.id)}
-                    />
-                  </View>
-                </View>
-              );
-            })
-          )}
-        </SettingsCard>
-
-        {/* Multi-host sync */}
-        {syncableSoundHosts.length > 1 ? (
-          <SettingsCard>
-            <SettingsAction
-              label={t("sound.syncHostsLabel")}
-              hint={t("sound.syncHostsHint")}
-              actionLabel={
-                syncingAllHosts ? t("sound.syncingHostsAction") : t("sound.syncHostsAction")
-              }
-              disabled={!hostEditable || hostSaving || syncingAllHosts}
-              onPress={() => void handleSyncAllHosts()}
-            />
+                );
+              })
+            )}
           </SettingsCard>
-        ) : null}
+
+          {/* Multi-host sync */}
+          {syncableSoundHosts.length > 1 ? (
+            <SettingsCard>
+              <SettingsAction
+                label={t("sound.syncHostsLabel")}
+                hint={t("sound.syncHostsHint")}
+                actionLabel={
+                  syncingAllHosts ? t("sound.syncingHostsAction") : t("sound.syncHostsAction")
+                }
+                disabled={!hostEditable || hostSaving || syncingAllHosts}
+                onPress={() => void handleSyncAllHosts()}
+              />
+            </SettingsCard>
+          ) : null}
+        </View>
       </SettingsSection>
 
       {/* Rule Editor Modal (single modal with inline tone picker subview) */}
@@ -1746,10 +1795,12 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
                   </View>
                 </View>
 
-                <SettingsSelect
+                <ResponsiveSettingsSelect
                   label={t("sound.ruleFieldEventScope")}
                   value={ruleDraft.eventScope}
                   options={ruleEventScopeOptions}
+                  compact={layout.compact}
+                  theme={theme}
                   onValueChange={(eventScope) =>
                     setRuleDraft((prev) => (prev ? { ...prev, eventScope } : prev))
                   }
@@ -1811,10 +1862,12 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
 
                 {ruleDraft.action === "pack" ? (
                   <View style={styles.fieldBlock}>
-                    <SettingsSelect
+                    <ResponsiveSettingsSelect
                       label={t("sound.ruleFieldPack")}
                       value={ruleDraft.packId}
                       options={rulePackOptions}
+                      compact={layout.compact}
+                      theme={theme}
                       onValueChange={(packId) =>
                         setRuleDraft((prev) => (prev ? { ...prev, packId } : prev))
                       }
@@ -1935,6 +1988,9 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
 });
 
 const styles = StyleSheet.create({
+  cardsStack: {
+    gap: 16,
+  },
   groupHeaderRow: {
     flexDirection: "row",
     alignItems: "center",

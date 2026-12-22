@@ -30,6 +30,14 @@ import { ActionButton } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
 
 const IOS_SHEET_CLOSE_DELAY_MS = 250;
+let pendingIosCloseNavTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function clearPendingTasksHeaderIosNavTimerForTests(): void {
+  if (pendingIosCloseNavTimer !== null) {
+    clearTimeout(pendingIosCloseNavTimer);
+    pendingIosCloseNavTimer = null;
+  }
+}
 
 export interface TasksHeaderInterventionItem extends BotInboxNeedsInputItem {
   hostId: string;
@@ -284,9 +292,14 @@ export function TasksHeaderPopover({
 
   const runAfterClose = useCallback(
     (action: () => void) => {
+      if (pendingIosCloseNavTimer !== null) {
+        clearTimeout(pendingIosCloseNavTimer);
+        pendingIosCloseNavTimer = null;
+      }
       close();
       if (layout.platform === "ios") {
-        setTimeout(() => {
+        pendingIosCloseNavTimer = setTimeout(() => {
+          pendingIosCloseNavTimer = null;
           action();
         }, IOS_SHEET_CLOSE_DELAY_MS);
         return;
@@ -330,18 +343,18 @@ export function TasksHeaderPopover({
 
   const openDriftTask = useCallback(
     (entry: TasksHeaderDriftTaskItem) => {
+      const ownerBotName =
+        summariesRef.current
+          .find((s) => s.hostId === entry.hostId && s.bot.id === entry.task.ownerBotId)
+          ?.bot.name?.trim() ||
+        getCachedBotName(entry.hostId, entry.task.ownerBotId) ||
+        undefined;
       runAfterClose(() => {
         requestFocusBotTask({
           hostId: entry.hostId,
           botId: entry.task.ownerBotId,
           taskId: entry.task.taskId,
         });
-        const ownerBotName =
-          summariesRef.current
-            .find((s) => s.hostId === entry.hostId && s.bot.id === entry.task.ownerBotId)
-            ?.bot.name?.trim() ||
-          getCachedBotName(entry.hostId, entry.task.ownerBotId) ||
-          undefined;
         openHostBotWorkbench({
           hostId: entry.hostId,
           botId: entry.task.ownerBotId,
@@ -554,11 +567,11 @@ const styles = StyleSheet.create({
   },
   iconBadgePill: {
     position: "absolute",
-    top: 0,
-    right: 0,
-    minWidth: 14,
-    height: 14,
-    borderRadius: 7,
+    top: -3,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
     paddingHorizontal: 3,
     borderWidth: 1,
     alignItems: "center",

@@ -175,6 +175,7 @@ export function BotTaskEditorModal({
   const [delivLabel, setDelivLabel] = useState("");
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [showArchivedThreads, setShowArchivedThreads] = useState(false);
 
   const [botOptions, setBotOptions] = useState<Array<{ id: string; name: string }>>([
     { id: bot.id, name: bot.name },
@@ -222,6 +223,7 @@ export function BotTaskEditorModal({
     submittingRef.current = false;
     setSubmittingMode(null);
     setAdvancedOpen(false);
+    setShowArchivedThreads(false);
     if (editingTask) {
       const cleanParent = (editingTask.parentTaskId ?? "").trim();
       const cleanBlocked = (editingTask.blockedReason ?? "").trim();
@@ -408,6 +410,25 @@ export function BotTaskEditorModal({
 
   const visibleExistingDeliverables = existingDeliverables.filter(
     (d) => !removedDeliverableIds.includes(d.deliverableId),
+  );
+
+  const archivedThreadChoices = useMemo(
+    () => threadChoices.filter((thr) => Boolean(thr.archivedAt)),
+    [threadChoices],
+  );
+  const hiddenArchivedCount = useMemo(
+    () =>
+      showArchivedThreads
+        ? 0
+        : archivedThreadChoices.filter((thr) => thr.threadId !== selectedThreadId).length,
+    [archivedThreadChoices, selectedThreadId, showArchivedThreads],
+  );
+  const visibleThreadChoices = useMemo(
+    () =>
+      showArchivedThreads
+        ? threadChoices
+        : threadChoices.filter((thr) => !thr.archivedAt || thr.threadId === selectedThreadId),
+    [selectedThreadId, showArchivedThreads, threadChoices],
   );
 
   const handleAddDeliverable = () => {
@@ -697,9 +718,26 @@ export function BotTaskEditorModal({
           </View>
 
           <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksLinkedThreadLabel")}
-            </Text>
+            <View style={styles.labelBetweenRow}>
+              <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.tasksLinkedThreadLabel")}
+              </Text>
+              {hiddenArchivedCount > 0 ||
+              (showArchivedThreads && archivedThreadChoices.length > 0) ? (
+                <Pressable
+                  testID="bot-task-editor-show-archived-toggle"
+                  accessibilityRole="button"
+                  onPress={() => setShowArchivedThreads((prev) => !prev)}
+                  style={styles.inlineTextLink}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>
+                    {showArchivedThreads
+                      ? t("bots.tasksHideArchivedThreads")
+                      : t("bots.tasksShowArchivedThreads", { count: hiddenArchivedCount })}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
             <View style={styles.chipRow}>
               <Pressable
                 testID="bot-task-editor-thread-none"
@@ -729,7 +767,7 @@ export function BotTaskEditorModal({
                   {t("bots.tasksLinkedThreadNone")}
                 </Text>
               </Pressable>
-              {threadChoices.map((thr) => {
+              {visibleThreadChoices.map((thr) => {
                 const active = selectedThreadId === thr.threadId;
                 const kind = resolveBotThreadKind(thr);
                 let kindKey:
@@ -823,8 +861,7 @@ export function BotTaskEditorModal({
             style={[
               styles.advancedToggle,
               {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
+                borderBottomColor: theme.colors.border,
               },
             ]}
           >
@@ -969,6 +1006,7 @@ export function BotTaskEditorModal({
                           if (opt.id !== ownerBotId) {
                             setOwnerBotId(opt.id);
                             setSelectedThreadId(null);
+                            setShowArchivedThreads(false);
                           }
                         }}
                         style={[
@@ -1249,10 +1287,8 @@ export function BotTaskEditorModal({
               disabled={submitting}
               onPress={() => handleModalOpenChange(false)}
               style={[
-                styles.footerBtn,
+                styles.footerCancelLink,
                 {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
                   opacity: submitting ? 0.5 : 1,
                 },
               ]}
@@ -1331,6 +1367,18 @@ const styles = StyleSheet.create({
   field: {
     gap: 5,
   },
+  labelBetweenRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  inlineTextLink: {
+    paddingHorizontal: 2,
+    paddingVertical: 2,
+    backgroundColor: "transparent",
+    borderWidth: 0,
+  },
   label: {
     fontSize: 11,
     fontWeight: "600",
@@ -1399,10 +1447,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderRadius: 0,
+    paddingHorizontal: 2,
+    paddingVertical: 8,
   },
   hintChip: {
     marginLeft: "auto",
@@ -1437,6 +1487,14 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 14,
     paddingVertical: 8,
+  },
+  footerCancelLink: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    justifyContent: "center",
+    alignItems: "center",
   },
   footerPrimaryWithIcon: {
     flexDirection: "row",

@@ -29,15 +29,17 @@ function makeSyncNonce(): string {
   return `ab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
+export function AgentBotComposerItem({ theme, host, layout }: PluginComposerItemProps) {
   const composer = useComposer();
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const [actorMemberId] = useDefaultMemberId();
+  const isCompact = Boolean(layout?.compact || (layout?.platform && layout.platform !== "web"));
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [openMoreBotId, setOpenMoreBotId] = useState<string | null>(null);
   const [availableBots, setAvailableBots] = useState<BotRuntimeSummary[]>([]);
   const [loadingBots, setLoadingBots] = useState(false);
   const [savingBotId, setSavingBotId] = useState<string | null>(null);
@@ -109,7 +111,10 @@ export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
   }, [hostEntry, actorMemberId]);
 
   useEffect(() => {
-    if (!modalOpen) return;
+    if (!modalOpen) {
+      setOpenMoreBotId(null);
+      return;
+    }
     void loadAvailableBots();
   }, [modalOpen, loadAvailableBots]);
 
@@ -284,9 +289,11 @@ export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("bots.composerBtnA11y")}
+        hitSlop={isCompact ? 4 : undefined}
         onPress={() => setModalOpen(true)}
         style={[
           styles.triggerBtn,
+          isCompact && styles.compactTouchBtn,
           {
             backgroundColor: hasAttached ? theme.colors.surface2 : theme.colors.surface1,
             borderColor: hasAttached ? theme.colors.accent : theme.colors.border,
@@ -338,126 +345,197 @@ export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
             {availableBots.map((summary) => {
               const isAttached = attachedIds.includes(summary.bot.id);
               const anyBusy = Boolean(savingBotId);
+              const moreOpen = openMoreBotId === summary.bot.id;
+              const roleLabel =
+                resolveSummaryRole(summary) === "approver"
+                  ? t("bots.roleApprover")
+                  : t("bots.roleCollaborator");
+              const isApprover = resolveSummaryRole(summary) === "approver";
+              const renderRoleBtn = () => (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={anyBusy}
+                  hitSlop={isCompact ? 4 : undefined}
+                  onPress={() => {
+                    setOpenMoreBotId(null);
+                    void handleToggleRole(summary);
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    isCompact && styles.compactTouchBtn,
+                    {
+                      backgroundColor: isApprover ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: isApprover ? theme.colors.accent : theme.colors.border,
+                      opacity: anyBusy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.actionBtnText,
+                      {
+                        color: isApprover ? theme.colors.accent : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {roleLabel}
+                  </Text>
+                </Pressable>
+              );
+              const renderMentionBtn = () => (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={anyBusy}
+                  hitSlop={isCompact ? 4 : undefined}
+                  onPress={() => {
+                    setOpenMoreBotId(null);
+                    void handleMentionBot(summary);
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    isCompact && styles.compactTouchBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      opacity: anyBusy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.actionBtnText, { color: theme.colors.foreground }]}>
+                    {t("bots.mentionAction")}
+                  </Text>
+                </Pressable>
+              );
+              const renderToggleBotBtn = () => (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={anyBusy}
+                  hitSlop={isCompact ? 4 : undefined}
+                  onPress={() => {
+                    setOpenMoreBotId(null);
+                    void handleToggleBot(summary);
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    isCompact && styles.compactTouchBtn,
+                    {
+                      backgroundColor: isAttached ? theme.colors.surface2 : theme.colors.accent,
+                      borderColor: isAttached ? theme.colors.border : theme.colors.accent,
+                      opacity: anyBusy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.actionBtnText,
+                      { color: isAttached ? theme.colors.foreground : accentFg },
+                    ]}
+                  >
+                    {isAttached ? t("bots.detachAction") : t("bots.attachAction")}
+                  </Text>
+                </Pressable>
+              );
               return (
                 <View
                   key={summary.bot.id}
                   style={[
-                    styles.botRow,
+                    styles.botCard,
                     {
                       backgroundColor: theme.colors.surface1,
                       borderColor: isAttached ? theme.colors.accent : theme.colors.border,
                     },
                   ]}
                 >
-                  <BotAvatar
-                    avatar={summary.bot.avatar}
-                    avatarDataUri={summary.avatarDataUri}
-                    size={28}
-                    status={summary.status}
-                    showBadges={false}
-                    theme={theme}
-                  />
-                  <View style={styles.botMeta}>
-                    <View style={styles.botTitleRow}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.botName, { color: theme.colors.foreground }]}
-                      >
-                        {summary.bot.name}
-                      </Text>
-                      <Text style={[styles.scopeTag, { color: theme.colors.foregroundMuted }]}>
-                        {summary.bot.scope === "team"
-                          ? t("bots.scopeTeam")
-                          : t("bots.scopePersonal")}
-                      </Text>
-                    </View>
-                    {summary.bot.description ? (
-                      <Text
-                        numberOfLines={2}
-                        style={[styles.botDesc, { color: theme.colors.foregroundMuted }]}
-                      >
-                        {summary.bot.description}
-                      </Text>
-                    ) : null}
-                  </View>
-                  <View style={styles.botActions}>
-                    {isAttached ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={anyBusy}
-                        onPress={() => void handleToggleRole(summary)}
-                        style={[
-                          styles.actionBtn,
-                          {
-                            backgroundColor:
-                              resolveSummaryRole(summary) === "approver"
-                                ? theme.colors.surface2
-                                : theme.colors.surface0,
-                            borderColor:
-                              resolveSummaryRole(summary) === "approver"
-                                ? theme.colors.accent
-                                : theme.colors.border,
-                            opacity: anyBusy ? 0.5 : 1,
-                          },
-                        ]}
-                      >
+                  <View style={styles.botRow}>
+                    <BotAvatar
+                      avatar={summary.bot.avatar}
+                      avatarDataUri={summary.avatarDataUri}
+                      size={28}
+                      status={summary.status}
+                      showBadges={false}
+                      theme={theme}
+                    />
+                    <View style={styles.botMeta}>
+                      <View style={styles.botTitleRow}>
                         <Text
-                          style={[
-                            styles.actionBtnText,
-                            {
-                              color:
-                                resolveSummaryRole(summary) === "approver"
-                                  ? theme.colors.accent
-                                  : theme.colors.foregroundMuted,
-                            },
-                          ]}
+                          numberOfLines={1}
+                          style={[styles.botName, { color: theme.colors.foreground }]}
                         >
-                          {resolveSummaryRole(summary) === "approver"
-                            ? t("bots.roleApprover")
-                            : t("bots.roleCollaborator")}
+                          {summary.bot.name}
                         </Text>
-                      </Pressable>
-                    ) : null}
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={Boolean(savingBotId)}
-                      onPress={() => void handleMentionBot(summary)}
-                      style={[
-                        styles.actionBtn,
-                        {
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: theme.colors.border,
-                          opacity: anyBusy ? 0.5 : 1,
-                        },
-                      ]}
-                    >
-                      <Text style={[styles.actionBtnText, { color: theme.colors.foreground }]}>
-                        {t("bots.mentionAction")}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={Boolean(savingBotId)}
-                      onPress={() => void handleToggleBot(summary)}
-                      style={[
-                        styles.actionBtn,
-                        {
-                          backgroundColor: isAttached ? theme.colors.surface2 : theme.colors.accent,
-                          borderColor: isAttached ? theme.colors.border : theme.colors.accent,
-                          opacity: anyBusy ? 0.5 : 1,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.actionBtnText,
-                          { color: isAttached ? theme.colors.foreground : accentFg },
-                        ]}
-                      >
-                        {isAttached ? t("bots.detachAction") : t("bots.attachAction")}
-                      </Text>
-                    </Pressable>
+                        <Text style={[styles.scopeTag, { color: theme.colors.foregroundMuted }]}>
+                          {summary.bot.scope === "team"
+                            ? t("bots.scopeTeam")
+                            : t("bots.scopePersonal")}
+                        </Text>
+                      </View>
+                      {summary.bot.description ? (
+                        <Text
+                          numberOfLines={2}
+                          style={[styles.botDesc, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {summary.bot.description}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View style={styles.botActions}>
+                      {isCompact ? (
+                        <>
+                          {isAttached ? renderMentionBtn() : renderToggleBotBtn()}
+                          <Pressable
+                            testID={`composer-bot-menu-${summary.bot.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={t("bots.moreActions")}
+                            accessibilityState={{ expanded: moreOpen }}
+                            disabled={anyBusy}
+                            hitSlop={4}
+                            onPress={() =>
+                              setOpenMoreBotId((prev) =>
+                                prev === summary.bot.id ? null : summary.bot.id,
+                              )
+                            }
+                            style={[
+                              styles.iconTouchBtn,
+                              {
+                                backgroundColor: moreOpen
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: moreOpen ? theme.colors.accent : theme.colors.border,
+                                opacity: anyBusy ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <Icon
+                              name="MoreHorizontal"
+                              size={16}
+                              color={moreOpen ? theme.colors.accent : theme.colors.foregroundMuted}
+                            />
+                          </Pressable>
+                        </>
+                      ) : (
+                        <>
+                          {isAttached ? renderRoleBtn() : null}
+                          {renderMentionBtn()}
+                          {renderToggleBotBtn()}
+                        </>
+                      )}
+                    </View>
                   </View>
+                  {isCompact && moreOpen ? (
+                    <View
+                      testID={`composer-bot-menu-items-${summary.bot.id}`}
+                      style={[styles.compactMenuRow, { borderTopColor: theme.colors.border }]}
+                    >
+                      {isAttached ? (
+                        <>
+                          {renderRoleBtn()}
+                          {renderToggleBotBtn()}
+                        </>
+                      ) : (
+                        renderMentionBtn()
+                      )}
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
@@ -500,13 +578,16 @@ const styles = StyleSheet.create({
   listContent: {
     gap: 8,
   },
+  botCard: {
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    gap: 8,
+  },
   botRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    padding: 10,
-    borderRadius: 10,
-    borderWidth: 1,
   },
   botMeta: {
     flex: 1,
@@ -544,5 +625,27 @@ const styles = StyleSheet.create({
   actionBtnText: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  compactTouchBtn: {
+    minHeight: 36,
+    justifyContent: "center",
+    paddingHorizontal: 12,
+  },
+  iconTouchBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactMenuRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });

@@ -1090,4 +1090,91 @@ describe("Batch 2B Step 5: Triage/Usage 4-state, monotonic race guards, and card
       regMac.dispose();
     }
   });
+
+  it("renders single openAgentAction, single-line brief without duplicate badges, and horizontal mobile filter pills in TriageView", async () => {
+    const snap = buildShowcaseTriageSnapshot("mac-studio-01");
+    const handoffItem = snap.handoffs[0];
+    const matchingItem =
+      snap.items.find((it) => it.workspaceId === handoffItem?.workspaceId) ?? snap.items[0]!;
+    const triageData = {
+      items: [
+        {
+          ...matchingItem,
+          hostId: "mac-studio-01",
+          hostLabel: "mac-studio-01",
+          basicMode: false,
+        },
+      ],
+      handoffs: handoffItem
+        ? [{ ...handoffItem, hostId: "mac-studio-01", hostLabel: "mac-studio-01" }]
+        : [],
+      cacheWarmth: [],
+      budgetStatuses: [],
+      counts: snap.counts,
+      hostStatuses: [],
+      degradedHosts: [],
+      snapshotsByHost: new Map(),
+    };
+
+    // Desktop: single openAgentAction + single-line · brief
+    let desktopTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      desktopTree = TestRenderer.create(
+        React.createElement(TriageView, {
+          data: triageData,
+          loading: false,
+          actingMemberId: null,
+          showHostBadge: true,
+          navigation: NAV,
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          onRefresh: () => {},
+        }),
+      );
+      await flush();
+    });
+    const openAgentButtons = desktopTree.root.findAll(
+      (n) =>
+        typeof n.props?.onPress === "function" &&
+        n.props?.accessibilityLabel === enMessages.triage.openAgentAction &&
+        n.parent?.props?.accessibilityLabel !== enMessages.triage.openAgentAction,
+    );
+    expect(openAgentButtons).toHaveLength(1);
+    if (handoffItem) {
+      const briefLine = findByTestId(desktopTree.root, "triage-right-brief-line");
+      expect(briefLine.props.numberOfLines).toBe(1);
+      expect(collectText(briefLine)).toContain(" · ");
+      const rightBrief = findByTestId(desktopTree.root, "triage-right-brief");
+      expect(
+        rightBrief.findAll(
+          (n) =>
+            typeof n.props?.onPress === "function" &&
+            n.props?.accessibilityLabel === enMessages.handoff.openPanelAction,
+        ),
+      ).toHaveLength(0);
+    }
+    await act(async () => desktopTree.unmount());
+
+    // Mobile: horizontal ScrollView without scroll indicator
+    let mobileTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTree = TestRenderer.create(
+        React.createElement(TriageView, {
+          data: triageData,
+          loading: false,
+          actingMemberId: null,
+          showHostBadge: true,
+          navigation: NAV,
+          theme: MOCK_THEME,
+          layout: MOBILE_LAYOUT,
+          onRefresh: () => {},
+        }),
+      );
+      await flush();
+    });
+    const filterScroll = findByTestId(mobileTree.root, "triage-filter-scroll");
+    expect(filterScroll.props.horizontal).toBe(true);
+    expect(filterScroll.props.showsHorizontalScrollIndicator).toBe(false);
+    await act(async () => mobileTree.unmount());
+  });
 });

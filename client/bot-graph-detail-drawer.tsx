@@ -33,7 +33,7 @@ import {
   type TriagePermissionSummary,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
-import { pickReadableForeground } from "./appearance.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   buildMemberLifecycleSegments,
@@ -461,13 +461,11 @@ export function BotGraphDetailDrawer({
                     }
                   />
                   <Text
+                    testID={`bot-graph-drawer-criterion-${criterion.id}`}
                     style={{
                       flex: 1,
                       fontSize: 11,
-                      color: criterion.done
-                        ? theme.colors.foregroundMuted
-                        : theme.colors.foreground,
-                      textDecorationLine: criterion.done ? "line-through" : "none",
+                      color: theme.colors.foreground,
                     }}
                   >
                     {criterion.text}
@@ -618,11 +616,11 @@ export function BotGraphDetailDrawer({
               {subtree.blockedReasons.map((blocker) => (
                 <View
                   key={blocker.taskId}
+                  testID={`bot-graph-drawer-subtree-blocker-${blocker.taskId}`}
                   style={[
-                    styles.alertBox,
+                    styles.blockerCallout,
                     {
-                      borderColor: theme.colors.statusDanger,
-                      backgroundColor: theme.colors.surface1,
+                      backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
                     },
                   ]}
                 >
@@ -639,10 +637,9 @@ export function BotGraphDetailDrawer({
             <View
               testID="bot-graph-drawer-subtree-blocked-generic"
               style={[
-                styles.alertBox,
+                styles.blockerCallout,
                 {
-                  borderColor: theme.colors.statusDanger,
-                  backgroundColor: theme.colors.surface1,
+                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
                 },
               ]}
             >
@@ -1876,8 +1873,8 @@ export function BotGraphDetailDrawer({
           {effectiveDriftState === "needs_review" ? (
             <View
               style={[
-                styles.alertBox,
-                { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+                styles.blockerCallout,
+                { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
               ]}
             >
               <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
@@ -2514,9 +2511,10 @@ export function BotGraphDetailDrawer({
 
         {task.blockedReason ? (
           <View
+            testID="bot-graph-drawer-blocked-reason"
             style={[
-              styles.alertBox,
-              { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+              styles.blockerCallout,
+              { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
             ]}
           >
             <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
@@ -2529,8 +2527,8 @@ export function BotGraphDetailDrawer({
         {task.driftState === "needs_review" ? (
           <View
             style={[
-              styles.alertBox,
-              { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+              styles.blockerCallout,
+              { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
             ]}
           >
             <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
@@ -2911,6 +2909,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
     borderWidth: 1,
+    borderRadius: 7,
+    padding: 8,
+  },
+  blockerCallout: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     borderRadius: 7,
     padding: 8,
   },

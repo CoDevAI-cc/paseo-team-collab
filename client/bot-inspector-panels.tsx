@@ -1298,26 +1298,14 @@ export function BotInspectorPanels({
                       >
                         <Icon name="Pencil" size={13} color={theme.colors.foregroundMuted} />
                       </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => void handleToggleMcpTemplate(tpl)}
-                        style={[
-                          styles.chipBtn,
-                          {
-                            backgroundColor: isBound ? theme.colors.accent : theme.colors.surface0,
-                            borderColor: isBound ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            color: isBound ? accentFg : theme.colors.foreground,
-                            fontSize: 11,
-                          }}
-                        >
-                          {isBound ? "ON" : "OFF"}
-                        </Text>
-                      </Pressable>
+                      <Switch
+                        testID={`bot-mcp-binding-switch-${tpl.id}`}
+                        value={isBound}
+                        disabled={saving}
+                        onValueChange={() => void handleToggleMcpTemplate(tpl)}
+                        accessibilityLabel={`${tpl.name} (${tpl.id})`}
+                        trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                      />
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => void handleRemoveMcpTemplate(tpl.id)}
