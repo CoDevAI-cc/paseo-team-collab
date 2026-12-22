@@ -8,7 +8,7 @@ Define task-driven completion evaluation, permanent primary/pinned exemptions, c
 
 ### Requirement: Full Subtask-Tree Completion and Ready-to-Archive State Derivation
 
-The system SHALL derive each `human` thread's completion state from directly linked tasks (`source_thread_id` or `bot_task_links.kind = 'thread'`) plus descendants traversed via `parent_task_id` (cycle-safe, depth `<= 6`) using chunked 2-SQL queries (`<= 400` IDs/batch). Zero-task threads MUST stay manual-only. Completion MUST use real status across all subtasks, while UI/RPC payloads MUST redact invisible cross-bot task details.
+The system SHALL derive each `human` thread completion from directly linked tasks (`source_thread_id` or `kind = 'thread'`, including `delegation_caller_backfill`) plus `parent_task_id` descendants (cycle-safe, depth `<= 6`) via chunked 2-SQL queries (`<= 400` IDs/batch). Zero-task threads MUST stay manual-only. Completion MUST use real subtask status, while UI/RPC payloads MUST redact invisible cross-bot task details.
 
 #### Scenario: Direct and descendant tasks all terminal triggers readyToArchive
 
@@ -34,6 +34,11 @@ The system SHALL derive each `human` thread's completion state from directly lin
 
 - **WHEN** `bot_tasks` contains malformed cyclic `parent_task_id` edges or a chain deeper than `6` levels
 - **THEN** `queryThreadTaskClosures` terminates deterministically via SQL `UNION` with `depth < 6` and in-memory BFS `visited` guards without throwing or looping
+
+#### Scenario: Auto-backfilled caller task keeps caller thread active until confirmation
+
+- **WHEN** a caller `human` thread triggers `team_bot_delegate`, producing a `delegation_caller_backfill` task `P` (`status = 'in_progress'`) and delegated child task `C`
+- **THEN** `queryThreadTaskClosures` counts both `P` and `C`, keeping `taskSummary.allTasksTerminal = false` and preventing auto-archive until both `C` and `P` reach terminal status
 
 ### Requirement: Primary and Pinned Thread Permanent Auto-Archive Exemption
 
@@ -75,7 +80,7 @@ Cooldown SHALL default to `24` hours via `team-collab.botThreadTaskAutoArchiveHo
 
 ### Requirement: Reverse Auto-Reopen Matrix for Soft-Archived Threads
 
-`"paseo_archived"` threads MUST never auto-reopen. `"tasks_completed"` threads SHALL auto-reopen on user reply, active task bind/dispatch, task reopen, or active descendant add/reparent. `"user"`-archived threads SHALL auto-reopen only on user reply or explicit active task bind/dispatch, never on task reopen or ancestor descendant changes. Binding terminal tasks MUST NOT reopen any thread. Reopen MUST verify agent liveness and preserve `idx_bot_threads_single_primary`.
+`"paseo_archived"` threads MUST never auto-reopen. `"tasks_completed"` threads SHALL auto-reopen on user reply, active bind/dispatch, task reopen (including `team_bot_delegate(taskId)` rework), or active descendant add/reparent. `"user"`-archived threads SHALL auto-reopen only on user reply or active bind/dispatch, never on task reopen or descendant changes. Terminal binds MUST NOT reopen. Reopen MUST verify agent liveness and preserve `idx_bot_threads_single_primary`.
 
 #### Scenario: Reopening a terminal task revives tasks_completed thread but leaves user-archived thread archived
 
@@ -97,6 +102,11 @@ Cooldown SHALL default to `24` hours via `team-collab.botThreadTaskAutoArchiveHo
 - **WHEN** a new active child task is created or reparented under a task whose ancestor is linked to a `"tasks_completed"` archived thread
 - **THEN** the ancestor thread is automatically restored to the active list while any `"user"`-archived ancestor thread stays archived
 
+#### Scenario: Follow-up delegation reopening a completed child task revives tasks_completed caller thread
+
+- **WHEN** `team_bot_delegate(taskId=...)` reopens a completed child task `C` whose caller/ancestor thread `T1` is archived with `"tasks_completed"` and another linked thread `T2` is archived with `"user"`
+- **THEN** `reopenTasksCompletedThreadsForTaskTree` restores `T1` (if its agent is alive) while keeping `T2` archived
+
 #### Scenario: Cross-bot ancestor system reopen is not blocked by child actor permissions
 
 - **WHEN** Member B reopens or adds an active subtask under a cross-bot parent task whose visible-only-to-Member-A ancestor thread is archived with `"tasks_completed"`
@@ -110,7 +120,7 @@ Cooldown SHALL default to `24` hours via `team-collab.botThreadTaskAutoArchiveHo
 #### Scenario: Dead or paseo_archived underlying agent refuses reopen
 
 - **WHEN** a reopen trigger targets a thread whose `archivedReason` is `"paseo_archived"` or whose underlying agent is found archived/deleted on refresh
-- **THEN** the thread is kept as `"paseo_archived"` and explicit user actions fail loudly telling the user to open a new thread (while implicit `dispatchTaskToBot` fallback from a `paseo_archived` `sourceThreadId` routes to the active primary thread)
+- **THEN** the thread is kept as `"paseo_archived"` and explicit user actions fail loudly telling the user to open a new thread (while implicit `dispatchTaskToBot` fallback from an archived/un-reopenable `sourceThreadId` creates a new non-primary replacement thread titled after the task per PR #65, syncing `sourceThreadId` and the `origin` link, and fails loudly if creation fails without falling back to primary)
 
 ### Requirement: Workbench Thread Lifecycle UI, Quick Actions, and Archived Navigation
 

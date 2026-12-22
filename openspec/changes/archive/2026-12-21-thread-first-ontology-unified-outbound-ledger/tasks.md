@@ -127,6 +127,6 @@
 - [x] 7.2 执行 `npm run preview:verify`（确保 280px 暗/亮侧栏与 Workbench/Graph 0 控制台报错），并用 `scripts/capture-screenshots.mjs` 更新 `bots-workbench.png`、`bot-graph-topology.png`、`bot-graph-flow.png`
 - [x] 7.3 更新 `docs/guide.md`、`docs/guide.zh-CN.md`、`docs/team-bots-2026-architecture.md`、`README*.md`、`OVERVIEW*.md`（遵守 `RELEASING.md` §3，`OVERVIEW*.md` 不含安装命令与徽章）
 - [x] 7.4 运行完整 CI 等价门禁：`npm run check:agent`、`npm run preview:verify` 与 `npm run test:agent -- tests/manifest-assets.test.ts`
-- [ ] 7.5 发起 PR 并完成 Tier 2 双轴审查后，**仅在合入 `main` 前**执行 `openspec archive 2026-12-21-thread-first-ontology-unified-outbound-ledger -y --skip-specs`（或常规 archive 同步 `openspec/specs/*`）；本设计稿分支不归档
+- [x] 7.5 发起 PR 并完成 Tier 2 双轴审查后，**仅在合入 `main` 前**执行 `openspec archive 2026-12-21-thread-first-ontology-unified-outbound-ledger -y --skip-specs`（或常规 archive 同步 `openspec/specs/*`）；本设计稿分支不归档
 - **验收标准**：`npm run check:agent`、`npm run preview:verify`、`tests/manifest-assets.test.ts` 全部通过；截图脱敏且无真实工作区/成员信息
 - **验证命令**：`npm run check:agent && npm run preview:verify && npm run test:agent -- tests/manifest-assets.test.ts`
