@@ -143,7 +143,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
 
     // 30d History toggle defaults to hidden; toggling on shows history_30d edge & persists preference
     const histEdgeBefore = tree.root.findAll(
-      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
     );
     expect(histEdgeBefore).toHaveLength(0);
 
@@ -154,7 +156,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     });
     expect(getSidebarPreferences().botGraphShowHistory30d).toBe(true);
     const histEdgeShown = tree.root.findAll(
-      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
     );
     expect(histEdgeShown.length).toBeGreaterThan(0);
 
@@ -164,7 +168,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     });
     expect(getSidebarPreferences().botGraphShowHistory30d).toBe(false);
     const histEdgeAfter = tree.root.findAll(
-      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
     );
     expect(histEdgeAfter).toHaveLength(0);
 
@@ -195,7 +201,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     // Click edge -> drawer localizes edge item kind and status
     const activeEdgeBtn = findByTestIdUnique(
       tree.root,
-      "graph-edge-bot_bot_active:release-conductor->qa-triage",
+      "graph-edge-delegation:active:task:tsk_checkout_cutover->thread:thr-qa-pay-del",
     );
     await act(async () => {
       (activeEdgeBtn.props as { onPress: () => void }).onPress();
@@ -918,6 +924,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const baseBot = topo.bots.find((b) => b.botId === "release-conductor")!;
     const expandedTopo = {
       ...topo,
+      threads: [],
+      tasks: [],
+      handoffTargets: [],
       bots: topo.bots.map((b) =>
         b.botId !== "release-conductor"
           ? b
@@ -927,7 +936,10 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
               needsReplyThreadCount: 1,
               threadSummaries: [
                 ...baseBot.threadSummaries.slice(0, 3),
-                mkExtra("thr-cond-4", "Canary Metrics Check", 4),
+                {
+                  ...mkExtra("thr-cond-4", "Canary Metrics Check", 4),
+                  lifecycleState: "ready_to_archive" as const,
+                },
                 mkExtra("thr-cond-5", "EU Rollout Sync", 5),
               ],
               extraThreads: [
@@ -1054,6 +1066,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     // 1. Legacy member with activeBotCount: 2 and lifecycleSummary.totalBots === 0 skips Idle
     const legacyTopo = {
       ...baseTopo,
+      threads: [],
+      tasks: [],
+      handoffTargets: [],
       members: [
         {
           nodeKey: "member:legacy",
