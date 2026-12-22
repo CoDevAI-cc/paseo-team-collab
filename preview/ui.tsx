@@ -467,6 +467,7 @@ export function AgentChat({ agentId }: { agentId: string; composer?: unknown }) 
 
   return (
     <RNScrollView
+      testID="preview-agent-chat"
       style={{ flex: 1 }}
       contentContainerStyle={{ padding: 16, gap: 12 }}
       accessibilityLabel={`Preview AgentChat (${agentId})`}

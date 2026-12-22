@@ -139,6 +139,7 @@ let previewBotNavigationHandler:
   | ((target: {
       hostId: string;
       botId: string;
+      botName?: string;
       threadId?: string;
       inspectorTab?: string;
       tasksDirection?: BotTaskListDirection;
@@ -151,6 +152,7 @@ export function setPreviewBotNavigationHandler(
     | ((target: {
         hostId: string;
         botId: string;
+        botName?: string;
         threadId?: string;
         inspectorTab?: string;
         tasksDirection?: BotTaskListDirection;
@@ -2248,6 +2250,7 @@ export function initShowcaseHostRegistry(): void {
         previewBotNavigationHandler?.({
           hostId: targetHost,
           botId: params.botId,
+          ...(params.botName ? { botName: params.botName } : {}),
           threadId: params.threadId,
           inspectorTab: params.inspectorTab,
           tasksDirection: params.tasksDirection,
