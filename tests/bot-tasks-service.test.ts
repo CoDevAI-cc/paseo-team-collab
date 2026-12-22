@@ -33,6 +33,7 @@ import {
   BotTaskOutboundGroupKindSchema,
   BotTaskRecordSchema,
   deriveBotTaskExecutorKind,
+  formatActiveBotTasksPromptBlock,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_BOT_ID_META_KEY,
@@ -5118,5 +5119,660 @@ describe("Batch 2: validateDelegationTaskRefs cross-bot depth/cycle guards & own
       expect(err).toBeInstanceOf(DelegationTaskRefError);
       expect((err as DelegationTaskRefError).errorCode).toBe("depth_limit_exceeded");
     }
+  });
+});
+
+describe("Batch 3c: bot_task_list thread-scoped default, isolation, closure, and redaction", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let taskService: BotTaskService;
+  let sharedTeamBot: BotDefinition;
+  let secBot: BotDefinition;
+  let personalAliceBot: BotDefinition;
+  let personalBobBot: BotDefinition;
+
+  const roster: TeamMemberProfile[] = [
+    {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.example",
+      teams: ["release", "fe"],
+      enabled: true,
+    },
+    {
+      id: "bob",
+      name: "Bob",
+      email: "bob@acme.example",
+      teams: ["infra"],
+      enabled: true,
+    },
+  ];
+
+  const seedThread = (params: {
+    threadId: string;
+    botId: string;
+    agentId: string;
+    title: string;
+    createdByMemberId: string;
+    isPrimary?: boolean;
+  }) => {
+    memoryStore.upsertThread({
+      threadId: params.threadId,
+      botId: params.botId,
+      agentId: params.agentId,
+      title: params.title,
+      isPrimary: params.isPrimary ?? false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: params.createdByMemberId,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:01:00.000Z",
+    });
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-tasks-batch3c-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => roster,
+    });
+    secBot = botStore.upsertBot(
+      makeBot({
+        id: "sec-3c",
+        name: "Security 3c",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        maintainerMemberIds: ["alice", "bob"],
+        primaryAgentId: "ag_sec_3c",
+        allowedDelegateBotIds: [],
+      }),
+    );
+    personalAliceBot = botStore.upsertBot(
+      makeBot({
+        id: "alice-priv-3c",
+        name: "Alice Private 3c",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        maintainerMemberIds: [],
+        primaryAgentId: "ag_alice_priv_3c",
+        allowedDelegateBotIds: [],
+      }),
+    );
+    personalBobBot = botStore.upsertBot(
+      makeBot({
+        id: "bob-priv-3c",
+        name: "Bob Private 3c",
+        scope: "personal",
+        ownerMemberId: "bob",
+        teamSlug: null,
+        maintainerMemberIds: [],
+        primaryAgentId: "ag_bob_priv_3c",
+        allowedDelegateBotIds: [],
+      }),
+    );
+    sharedTeamBot = botStore.upsertBot(
+      makeBot({
+        id: "shared-team-3c",
+        name: "Shared Team 3c",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        maintainerMemberIds: ["alice", "bob"],
+        primaryAgentId: "ag_shared_main_3c",
+        allowedDelegateBotIds: [secBot.id, personalAliceBot.id],
+      }),
+    );
+    seedThread({
+      threadId: "thr_alice",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_alice",
+      title: "Alice Thread",
+      createdByMemberId: "alice",
+    });
+    seedThread({
+      threadId: "thr_bob",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_bob",
+      title: "Bob Thread",
+      createdByMemberId: "bob",
+    });
+    seedThread({
+      threadId: "thr_alice_priv",
+      botId: personalAliceBot.id,
+      agentId: "ag_thr_alice_priv",
+      title: "ALICE PRIVATE THREAD",
+      createdByMemberId: "alice",
+      isPrimary: true,
+    });
+    seedThread({
+      threadId: "thr_empty_3c",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_empty_3c",
+      title: "Empty Thread",
+      createdByMemberId: "alice",
+    });
+  });
+
+  afterEach(() => {
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("resolves default scope from thread context, agentId lookup, or mine fallback and fails fast on invalid args", async () => {
+    const tAlice = memoryStore.createTask({
+      title: "Alice task",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_alice",
+      status: "in_progress",
+    });
+    const tBob = memoryStore.createTask({
+      title: "Bob task",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_bob",
+      status: "in_progress",
+    });
+
+    const withSourceThread = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_alice",
+    }).find((t) => t.name === "bot_task_list")!;
+    // Zod schema must NOT default scope to "mine".
+    expect((withSourceThread.input.parse({}) as { scope?: string }).scope).toBeUndefined();
+
+    const defaultThreadRes = await withSourceThread.execute({ includeClosed: false, limit: 20 }, {
+      paseo: undefined,
+    } as never);
+    expect(defaultThreadRes.isError).toBeFalsy();
+    const sc1 = defaultThreadRes.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(sc1.scope).toBe("thread");
+    expect(sc1.threadId).toBe("thr_alice");
+    expect(sc1.tasks.map((t) => t.taskId)).toEqual([tAlice.taskId]);
+
+    // Empty thread result still includes scope + threadId.
+    const emptyThreadTool = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_empty_3c",
+    }).find((t) => t.name === "bot_task_list")!;
+    const emptyRes = await emptyThreadTool.execute({ includeClosed: false, limit: 20 }, {
+      paseo: undefined,
+    } as never);
+    expect(emptyRes.isError).toBeFalsy();
+    expect(emptyRes.structuredContent).toEqual({
+      tasks: [],
+      scope: "thread",
+      threadId: "thr_empty_3c",
+    });
+
+    // sourceAgentId fallback resolves via getThreadByAgentId.
+    const withSourceAgent = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceAgentId: "ag_thr_bob",
+    }).find((t) => t.name === "bot_task_list")!;
+    const agentFallbackRes = await withSourceAgent.execute({ includeClosed: false, limit: 20 }, {
+      paseo: undefined,
+    } as never);
+    const scAgent = agentFallbackRes.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(scAgent.scope).toBe("thread");
+    expect(scAgent.threadId).toBe("thr_bob");
+    expect(scAgent.tasks.map((t) => t.taskId)).toEqual([tBob.taskId]);
+
+    // context.agent.id fallback resolves via getThreadByAgentId.
+    const noBindingTool = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+    }).find((t) => t.name === "bot_task_list")!;
+    const ctxAgentRes = await noBindingTool.execute({ includeClosed: false, limit: 20 }, {
+      agent: { id: "ag_thr_alice" },
+      paseo: undefined,
+    } as never);
+    const scCtxAgent = ctxAgentRes.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(scCtxAgent.scope).toBe("thread");
+    expect(scCtxAgent.threadId).toBe("thr_alice");
+    expect(scCtxAgent.tasks.map((t) => t.taskId)).toEqual([tAlice.taskId]);
+
+    // No thread context falls back to "mine".
+    const noCtxRes = await noBindingTool.execute({ includeClosed: false, limit: 20 }, {
+      paseo: undefined,
+    } as never);
+    const scNoCtx = noCtxRes.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(scNoCtx.scope).toBe("mine");
+    expect(scNoCtx.threadId).toBeNull();
+    expect(scNoCtx.tasks.map((t) => t.taskId).sort()).toEqual([tAlice.taskId, tBob.taskId].sort());
+
+    // Omitted scope + explicit threadId resolves to "thread".
+    const explicitTidRes = await noBindingTool.execute(
+      { threadId: "thr_bob", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    const scExplicit = explicitTidRes.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(scExplicit.scope).toBe("thread");
+    expect(scExplicit.threadId).toBe("thr_bob");
+    expect(scExplicit.tasks.map((t) => t.taskId)).toEqual([tBob.taskId]);
+
+    // Conflicting explicit scopes with threadId fail fast.
+    const mineWithTid = await noBindingTool.execute(
+      { scope: "mine", threadId: "thr_alice", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(mineWithTid.isError).toBe(true);
+
+    const relatedWithTid = await noBindingTool.execute(
+      { scope: "related", threadId: "thr_alice", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(relatedWithTid.isError).toBe(true);
+
+    // Explicit scope="thread" with neither context nor threadId fails fast.
+    const threadNoTid = await noBindingTool.execute(
+      { scope: "thread", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(threadNoTid.isError).toBe(true);
+  });
+
+  it("isolates multiple human threads on a shared team bot under default scope while mine shows both", async () => {
+    const tAlice = memoryStore.createTask({
+      title: "Alice only",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_alice",
+      status: "in_progress",
+    });
+    const tBob = memoryStore.createTask({
+      title: "Bob only",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_bob",
+      status: "waiting",
+    });
+
+    const aliceList = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_alice",
+    });
+    expect(aliceList.scope).toBe("thread");
+    expect(aliceList.threadId).toBe("thr_alice");
+    expect(aliceList.tasks.map((t) => t.taskId)).toEqual([tAlice.taskId]);
+
+    const bobList = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_bob",
+    });
+    expect(bobList.scope).toBe("thread");
+    expect(bobList.threadId).toBe("thr_bob");
+    expect(bobList.tasks.map((t) => t.taskId)).toEqual([tBob.taskId]);
+
+    const mineList = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      scope: "mine",
+      callerThreadId: "thr_alice",
+    });
+    expect(mineList.scope).toBe("mine");
+    expect(mineList.threadId).toBeNull();
+    expect(mineList.tasks.map((t) => t.taskId).sort()).toEqual([tAlice.taskId, tBob.taskId].sort());
+  });
+
+  it("expands delegated subtrees, link continuations, status overrides, depth 6/7 cutoff, cycles, and Pass 2 fallback", async () => {
+    const rootDone = memoryStore.createTask({
+      title: "Done root",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_alice",
+      status: "done",
+    });
+    const delegatedChild = memoryStore.createTask({
+      title: "Delegated child",
+      ownerBotId: secBot.id,
+      parentTaskId: rootDone.taskId,
+      requesterKind: "bot",
+      requesterId: `bot:${sharedTeamBot.id}`,
+      status: "in_progress",
+    });
+    const grandChild = memoryStore.createTask({
+      title: "Grandchild",
+      ownerBotId: secBot.id,
+      parentTaskId: delegatedChild.taskId,
+      status: "pending",
+    });
+    const linkedCont = memoryStore.createTask({
+      title: "Linked continuation",
+      ownerBotId: sharedTeamBot.id,
+      status: "waiting",
+      initialLinks: [
+        {
+          kind: "thread",
+          targetId: "thr_alice",
+          targetBotId: sharedTeamBot.id,
+          relation: "origin",
+        },
+      ],
+    });
+
+    // includeClosed=false still returns active children of a done root + thread-linked continuation.
+    const activeRes = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_alice",
+      includeClosed: false,
+    });
+    expect(activeRes.tasks.map((t) => t.taskId).sort()).toEqual(
+      [delegatedChild.taskId, grandChild.taskId, linkedCont.taskId].sort(),
+    );
+
+    // Explicit statuses overrides includeClosed=false.
+    const doneOnly = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_alice",
+      statuses: ["done"],
+      includeClosed: false,
+    });
+    expect(doneOnly.tasks.map((t) => t.taskId)).toEqual([rootDone.taskId]);
+
+    // Depth 6 hit / depth 7 truncated.
+    seedThread({
+      threadId: "thr_depth",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_depth",
+      title: "Depth thread",
+      createdByMemberId: "alice",
+    });
+    const chain: string[] = [];
+    for (let i = 0; i <= BOT_TASK_MAX_TREE_DEPTH + 1; i += 1) {
+      const row = memoryStore.createTask({
+        title: `Depth ${i}`,
+        ownerBotId: sharedTeamBot.id,
+        status: "in_progress",
+        ...(i === 0 ? { sourceThreadId: "thr_depth" } : {}),
+      });
+      chain.push(row.taskId);
+    }
+
+    // Cycle A <-> B.
+    seedThread({
+      threadId: "thr_cycle_3c",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_cycle_3c",
+      title: "Cycle thread",
+      createdByMemberId: "alice",
+    });
+    const cycA = memoryStore.createTask({
+      title: "Cycle A",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_cycle_3c",
+      status: "in_progress",
+    });
+    const cycB = memoryStore.createTask({
+      title: "Cycle B",
+      ownerBotId: sharedTeamBot.id,
+      parentTaskId: cycA.taskId,
+      status: "in_progress",
+    });
+
+    // Pass 2 fallback: corrupt root_task_id pointing to nonexistent row.
+    seedThread({
+      threadId: "thr_corrupt_root",
+      botId: sharedTeamBot.id,
+      agentId: "ag_thr_corrupt_root",
+      title: "Corrupt root thread",
+      createdByMemberId: "alice",
+    });
+    const corruptSeed = memoryStore.createTask({
+      title: "Corrupt root seed",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_corrupt_root",
+      status: "in_progress",
+    });
+    const corruptChild = memoryStore.createTask({
+      title: "Corrupt root child",
+      ownerBotId: sharedTeamBot.id,
+      parentTaskId: corruptSeed.taskId,
+      status: "in_progress",
+    });
+
+    const rawDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+    for (let i = 1; i < chain.length; i += 1) {
+      rawDb
+        .prepare(`UPDATE bot_tasks SET parent_task_id = ?, root_task_id = ? WHERE task_id = ?`)
+        .run(chain[i - 1]!, chain[0]!, chain[i]!);
+    }
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(cycB.taskId, cycA.taskId);
+    rawDb
+      .prepare(`UPDATE bot_tasks SET root_task_id = ? WHERE task_id IN (?, ?)`)
+      .run("tsk_missing_root", corruptSeed.taskId, corruptChild.taskId);
+    rawDb.close();
+
+    const depthRes = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_depth",
+      limit: 20,
+    });
+    const depthIds = new Set(depthRes.tasks.map((t) => t.taskId));
+    expect(depthIds.has(chain[BOT_TASK_MAX_TREE_DEPTH]!)).toBe(true);
+    expect(depthIds.has(chain[BOT_TASK_MAX_TREE_DEPTH + 1]!)).toBe(false);
+    expect(depthRes.tasks).toHaveLength(BOT_TASK_MAX_TREE_DEPTH + 1);
+
+    const cycleRes = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_cycle_3c",
+    });
+    expect(cycleRes.tasks.map((t) => t.taskId).sort()).toEqual([cycA.taskId, cycB.taskId].sort());
+
+    const corruptRes = await taskService.listTasksForBotToolWithMeta({
+      bot: sharedTeamBot,
+      callerThreadId: "thr_corrupt_root",
+    });
+    expect(corruptRes.tasks.map((t) => t.taskId).sort()).toEqual(
+      [corruptSeed.taskId, corruptChild.taskId].sort(),
+    );
+  });
+
+  it("fails closed with empty tasks for inaccessible cross-bot private threadId or missing threadId", async () => {
+    memoryStore.createTask({
+      title: "Alice private secret task",
+      ownerBotId: personalAliceBot.id,
+      sourceThreadId: "thr_alice_priv",
+      status: "in_progress",
+    });
+
+    const bobTool = createBotTaskTools({
+      bot: personalBobBot,
+      botStore,
+      botTaskService: taskService,
+    }).find((t) => t.name === "bot_task_list")!;
+    const bobCross = await bobTool.execute(
+      { threadId: "thr_alice_priv", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(bobCross.isError).toBeFalsy();
+    expect(bobCross.structuredContent).toEqual({
+      tasks: [],
+      scope: "thread",
+      threadId: "thr_alice_priv",
+    });
+
+    // Even though sharedTeamBot allowlists personalAliceBot, acting in Bob's thread fails closed.
+    const teamInBobTool = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_bob",
+    }).find((t) => t.name === "bot_task_list")!;
+    const teamCross = await teamInBobTool.execute(
+      { threadId: "thr_alice_priv", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(teamCross.isError).toBeFalsy();
+    expect(teamCross.structuredContent).toEqual({
+      tasks: [],
+      scope: "thread",
+      threadId: "thr_alice_priv",
+    });
+
+    const missingThread = await teamInBobTool.execute(
+      { threadId: "thr_does_not_exist", includeClosed: false, limit: 20 },
+      { paseo: undefined } as never,
+    );
+    expect(missingThread.isError).toBeFalsy();
+    expect(missingThread.structuredContent).toEqual({
+      tasks: [],
+      scope: "thread",
+      threadId: "thr_does_not_exist",
+    });
+  });
+
+  it("redacts private subtasks, thread links, unmetDependencies, and blockedReasons inside a team bot thread", async () => {
+    const bobRoot = memoryStore.createTask({
+      title: "Bob visible root",
+      ownerBotId: sharedTeamBot.id,
+      sourceThreadId: "thr_bob",
+      status: "in_progress",
+      initialLinks: [
+        {
+          kind: "thread",
+          targetId: "thr_alice_priv",
+          targetBotId: personalAliceBot.id,
+          relation: "observes",
+          label: "ALICE PRIVATE THREAD",
+        },
+      ],
+    });
+    const privChild = memoryStore.createTask({
+      title: "ALICE PRIVATE SUBTASK",
+      ownerBotId: personalAliceBot.id,
+      parentTaskId: bobRoot.taskId,
+      requesterKind: "bot",
+      requesterId: `bot:${sharedTeamBot.id}`,
+      status: "blocked",
+      blockedReason: "ALICE PRIVATE BLOCKER",
+    });
+    memoryStore.updateTask(bobRoot.taskId, {
+      dependsOn: [privChild.taskId],
+    });
+
+    const teamInBobTool = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_bob",
+    }).find((t) => t.name === "bot_task_list")!;
+    const res = await teamInBobTool.execute({ includeClosed: false, limit: 20 }, {
+      paseo: undefined,
+    } as never);
+    expect(res.isError).toBeFalsy();
+    const sc = res.structuredContent as {
+      tasks: BotTaskRecord[];
+      scope: string;
+      threadId: string | null;
+    };
+    expect(sc.scope).toBe("thread");
+    expect(sc.threadId).toBe("thr_bob");
+    expect(sc.tasks.map((t) => t.taskId)).toEqual([bobRoot.taskId]);
+    const hydratedRoot = sc.tasks[0]!;
+    expect(hydratedRoot.unmetDependencies).toEqual([]);
+    expect(hydratedRoot.progress?.subtree?.blockedReasons).toEqual([]);
+    expect(hydratedRoot.links.some((l) => l.targetId === "thr_alice_priv")).toBe(false);
+    expect((hydratedRoot.linkedThreads ?? []).some((t) => t.threadId === "thr_alice_priv")).toBe(
+      false,
+    );
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain("thr_alice_priv");
+    expect(serialized).not.toContain("ALICE PRIVATE THREAD");
+    expect(serialized).not.toContain("ALICE PRIVATE SUBTASK");
+    expect(serialized).not.toContain("ALICE PRIVATE BLOCKER");
+  });
+
+  it("aligns prompt truncation footers and bot_task_list description on scope='thread' and scope='mine'", () => {
+    const sampleTasks: BotTaskRecord[] = Array.from({ length: 5 }, (_, idx) =>
+      BotTaskRecordSchema.parse({
+        taskId: `tsk_prompt_${idx}`,
+        rootTaskId: `tsk_prompt_${idx}`,
+        parentTaskId: null,
+        title: `Prompt truncation task ${idx} ${"detail-".repeat(16)}`,
+        summary: "",
+        status: "in_progress",
+        priority: "normal",
+        ownerBotId: sharedTeamBot.id,
+        ownerBotName: sharedTeamBot.name,
+        requesterKind: "member",
+        requesterId: "alice",
+        sourceThreadId: "thr_alice",
+        sourceAgentId: null,
+        blockedReason: null,
+        openspecRef: null,
+        acceptanceCriteria: [],
+        autoCreated: false,
+        autoCreateSource: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+        completedAt: null,
+        dependsOn: [],
+        unmetDependencies: [],
+        links: [],
+        deliverables: [],
+        executionSummary: {
+          activeCount: 0,
+          terminalCount: 0,
+          failedCount: 0,
+          lastTerminalAt: null,
+          links: [],
+        },
+        driftState: "none",
+        driftReason: null,
+      }),
+    );
+
+    const normalTruncated = formatActiveBotTasksPromptBlock(sampleTasks, "thr_alice", {
+      maxItems: 2,
+    });
+    expect(normalTruncated).toContain('call bot_task_list(scope="mine") for full list');
+
+    const narrowTruncated = formatActiveBotTasksPromptBlock(sampleTasks, "thr_alice", {
+      maxBytes: 256,
+      lineMaxBytes: 256,
+    });
+    expect(narrowTruncated).toContain('call bot_task_list(scope="mine") for full list');
+
+    const listTool = createBotTaskTools({
+      bot: sharedTeamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: "thr_alice",
+    }).find((t) => t.name === "bot_task_list")!;
+    expect(listTool.description).toContain('"thread"');
+    expect(listTool.description).toContain('scope="mine"');
+    expect(listTool.description).toContain('scope="related"');
+    expect(listTool.description).toContain("threadId");
   });
 });

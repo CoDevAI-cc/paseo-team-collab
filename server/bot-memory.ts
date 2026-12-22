@@ -2472,6 +2472,100 @@ export class BotMemoryStore {
     return this.queryThreadTaskClosuresInner(threadIds);
   }
 
+  listThreadScopedTasks(threadId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): BotTaskDbRow[] {
+    if (this.closed) return [];
+    const cleanThreadId = threadId.trim();
+    if (!cleanThreadId) return [];
+
+    const seedIdRows = this.db
+      .prepare(
+        `SELECT DISTINCT task_id
+         FROM bot_tasks
+         WHERE source_thread_id = ?
+         UNION
+         SELECT DISTINCT task_id
+         FROM bot_task_links
+         WHERE kind = 'thread' AND target_id = ?`,
+      )
+      .all(cleanThreadId, cleanThreadId) as Array<{ task_id?: unknown }>;
+
+    const seedIdSet = new Set<string>();
+    for (const row of seedIdRows) {
+      const id = typeof row.task_id === "string" ? row.task_id.trim() : "";
+      if (id) seedIdSet.add(id);
+    }
+    if (seedIdSet.size === 0) return [];
+
+    const BATCH_SIZE = 400;
+    const seedIds = Array.from(seedIdSet);
+    const seedRows: BotTaskDbRow[] = [];
+    for (let i = 0; i < seedIds.length; i += BATCH_SIZE) {
+      const chunk = seedIds.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rawRows = this.db
+        .prepare(`SELECT * FROM bot_tasks WHERE task_id IN (${placeholders})`)
+        .all(...chunk) as Record<string, unknown>[];
+      for (const rawRow of rawRows) {
+        seedRows.push(this.mapBotTaskRow(rawRow));
+      }
+    }
+    if (seedRows.length === 0) return [];
+
+    const boundedDepth = Math.max(0, Math.floor(maxDepth));
+    const MAX_VISITED = 2000;
+    const collected = new Map<string, BotTaskDbRow>();
+
+    const expandFromIds = (startIds: readonly string[]) => {
+      for (let i = 0; i < startIds.length && collected.size < MAX_VISITED; i += BATCH_SIZE) {
+        const chunk = startIds.slice(i, i + BATCH_SIZE);
+        const valuesSql = chunk.map(() => "(?)").join(", ");
+        const rawRows = this.db
+          .prepare(
+            `WITH RECURSIVE
+               seed(task_id) AS (VALUES ${valuesSql}),
+               tree(task_id, depth) AS (
+                 SELECT t.task_id, 0
+                 FROM seed
+                 INNER JOIN bot_tasks t ON t.task_id = seed.task_id
+                 UNION
+                 SELECT c.task_id, tree.depth + 1
+                 FROM bot_tasks c
+                 INNER JOIN tree ON c.parent_task_id = tree.task_id
+                 WHERE tree.depth < ?
+               )
+             SELECT DISTINCT t.*
+             FROM tree
+             INNER JOIN bot_tasks t ON t.task_id = tree.task_id
+             LIMIT ?`,
+          )
+          .all(...chunk, boundedDepth, MAX_VISITED) as Record<string, unknown>[];
+        for (const rawRow of rawRows) {
+          const mapped = this.mapBotTaskRow(rawRow);
+          if (!collected.has(mapped.taskId)) {
+            if (collected.size >= MAX_VISITED) break;
+            collected.set(mapped.taskId, mapped);
+          }
+        }
+      }
+    };
+
+    // Pass 1: expand from deduplicated root_task_id values that actually exist in bot_tasks.
+    const rootIds = Array.from(new Set(seedRows.map((r) => r.rootTaskId.trim()).filter(Boolean)));
+    if (rootIds.length > 0) {
+      expandFromIds(rootIds);
+    }
+
+    // Pass 2: fallback for seeds unreachable from root_task_id (e.g. corrupt/missing root or cycles).
+    if (collected.size < MAX_VISITED) {
+      const unvisitedSeedIds = seedRows.map((r) => r.taskId).filter((id) => !collected.has(id));
+      if (unvisitedSeedIds.length > 0) {
+        expandFromIds(unvisitedSeedIds);
+      }
+    }
+
+    return Array.from(collected.values());
+  }
+
   listAncestorTaskIds(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): string[] {
     if (this.closed || !taskId.trim()) return [];
     const ancestors: string[] = [];
@@ -6742,7 +6836,7 @@ export function buildBotPromptInstructions(params: {
   sections.push(
     [
       "[Bot Tooling Conventions]",
-      "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
+      '- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations. In a thread context, bot_task_list defaults to the current thread\'s task tree (scope="thread"); pass scope="mine" to list all of this bot\'s tasks across threads, or scope="related" for cross-bot task trees.',
       '- Dispatching agents: Prefer bot_dispatch_agent for workspace dispatches — it runs in the foreground (background=false), supports provider, modeId, thinkingOptionId, systemPrompt, and labels, stamps paseo.parent-agent-id automatically, and auto-creates/links taskId within allowedProjectKeys. Only fall back to Paseo native create_agent when cross-server placement (serverId) or attached subagent archive-cascade is explicitly needed; when doing so, call bot_task_create first and pass labels as a plain JSON object { "team-collab.task-id": "<taskId>" } (never embed literal quotes inside key names; if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (pass allowInteractiveMode: true on bot_dispatch_agent, or labels: { "team-collab.allow-interactive-mode": "true" } on create_agent).',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",

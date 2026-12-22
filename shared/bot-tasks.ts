@@ -1358,7 +1358,7 @@ export function formatActiveBotTasksPromptBlock(
     const remaining = sorted.length - nextLines.length;
     const footer =
       remaining > 0
-        ? `...(+${remaining} more active tasks; call bot_task_list for full list)`
+        ? `...(+${remaining} more active tasks; call bot_task_list(scope="mine") for full list)`
         : null;
     const candidateText = [header, ...nextLines, ...(footer ? [footer] : [])].join("\n");
     if (computeUtf8ByteLength(candidateText) <= maxBytes) {
@@ -1369,7 +1369,9 @@ export function formatActiveBotTasksPromptBlock(
     if (lines.length === 0) {
       const rem1 = sorted.length - 1;
       const footer1 =
-        rem1 > 0 ? `...(+${rem1} more active tasks; call bot_task_list for full list)` : null;
+        rem1 > 0
+          ? `...(+${rem1} more active tasks; call bot_task_list(scope="mine") for full list)`
+          : null;
       const reserved = computeUtf8ByteLength(
         [header, "", ...(footer1 ? [footer1] : [])].join("\n"),
       );
@@ -1382,7 +1384,7 @@ export function formatActiveBotTasksPromptBlock(
   const remaining = sorted.length - lines.length;
   const finalParts = [header, ...lines];
   if (remaining > 0) {
-    const footer = `...(+${remaining} more active tasks; call bot_task_list for full list)`;
+    const footer = `...(+${remaining} more active tasks; call bot_task_list(scope="mine") for full list)`;
     const candidate = [...finalParts, footer].join("\n");
     if (computeUtf8ByteLength(candidate) <= maxBytes) {
       finalParts.push(footer);

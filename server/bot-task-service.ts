@@ -127,6 +127,53 @@ export class DelegationTaskRefError extends Error {
   }
 }
 
+export type BotTaskToolListScope = "thread" | "mine" | "related";
+
+export interface ListTasksForBotToolParams {
+  bot: BotDefinition;
+  statuses?: readonly BotTaskStatus[];
+  includeClosed?: boolean;
+  scope?: BotTaskToolListScope;
+  threadId?: string | null;
+  callerThreadId?: string | null;
+  callerAgentId?: string | null;
+  limit?: number;
+  paseo?: PaseoApi | null;
+}
+
+export interface ListTasksForBotToolResult {
+  tasks: BotTaskRecord[];
+  scope: BotTaskToolListScope;
+  threadId: string | null;
+}
+
+const BOT_TASK_ROW_STATUS_ORDER: Readonly<Record<BotTaskStatus, number>> = {
+  in_progress: 0,
+  blocked: 1,
+  waiting: 2,
+  pending: 3,
+  done: 4,
+  cancelled: 5,
+};
+
+const BOT_TASK_ROW_PRIORITY_ORDER: Readonly<Record<BotTaskPriority, number>> = {
+  urgent: 0,
+  high: 1,
+  normal: 2,
+  low: 3,
+};
+
+function compareBotTaskDbRows(a: BotTaskDbRow, b: BotTaskDbRow): number {
+  const stDiff = BOT_TASK_ROW_STATUS_ORDER[a.status] - BOT_TASK_ROW_STATUS_ORDER[b.status];
+  if (stDiff !== 0) return stDiff;
+  const prioDiff =
+    BOT_TASK_ROW_PRIORITY_ORDER[a.priority] - BOT_TASK_ROW_PRIORITY_ORDER[b.priority];
+  if (prioDiff !== 0) return prioDiff;
+  const updDiff = b.updatedAt.localeCompare(a.updatedAt);
+  if (updDiff !== 0) return updDiff;
+  return b.createdAt.localeCompare(a.createdAt);
+}
+
 export interface CachedTreeProgressEntry {
   rows: BotTaskDbRow[];
   rawById: Map<string, BotTaskDbRow>;
@@ -4477,32 +4524,129 @@ export class BotTaskService {
 
   // ======================== Bot Tool Operations ========================
 
-  async listTasksForBotTool(params: {
-    bot: BotDefinition;
-    statuses?: readonly BotTaskStatus[];
-    includeClosed?: boolean;
-    scope?: "mine" | "related";
-    limit?: number;
-    paseo?: PaseoApi | null;
-  }): Promise<BotTaskRecord[]> {
-    const scope = params.scope ?? "mine";
+  async listTasksForBotToolWithMeta(
+    params: ListTasksForBotToolParams,
+  ): Promise<ListTasksForBotToolResult> {
+    const explicitThreadId = params.threadId?.trim() || null;
+    const callerAgentId = params.callerAgentId?.trim() || null;
+    const resolvedCallerThreadId =
+      params.callerThreadId?.trim() ||
+      (callerAgentId
+        ? (this.memoryStore.getThreadByAgentId(callerAgentId)?.threadId ?? null)
+        : null);
+
+    let effectiveScope: BotTaskToolListScope;
+    let effectiveThreadId: string | null;
+    if (params.scope === "mine" || params.scope === "related") {
+      if (explicitThreadId) {
+        throw new Error(
+          `threadId is only supported when scope is "thread" (got scope="${params.scope}").`,
+        );
+      }
+      effectiveScope = params.scope;
+      effectiveThreadId = null;
+    } else if (params.scope === "thread") {
+      effectiveThreadId = explicitThreadId ?? resolvedCallerThreadId;
+      if (!effectiveThreadId) {
+        throw new Error(
+          'scope="thread" requires an active thread context or an explicit threadId.',
+        );
+      }
+      effectiveScope = "thread";
+    } else {
+      effectiveThreadId = explicitThreadId ?? resolvedCallerThreadId;
+      effectiveScope = effectiveThreadId ? "thread" : "mine";
+    }
+
     const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+
+    if (effectiveScope === "thread") {
+      const targetThreadId = effectiveThreadId!;
+      const targetThread = this.memoryStore.getThread(targetThreadId);
+      if (!targetThread) {
+        return { tasks: [], scope: "thread", threadId: targetThreadId };
+      }
+      const threadOwnerBot = this.botStore.getBot(targetThread.botId);
+      if (!threadOwnerBot || !this.canBotAccessTargetBot(params.bot, threadOwnerBot)) {
+        return { tasks: [], scope: "thread", threadId: targetThreadId };
+      }
+
+      let effectiveActorMemberId: string | null = null;
+      if (params.bot.scope === "team") {
+        const callerThread = resolvedCallerThreadId
+          ? this.memoryStore.getThread(resolvedCallerThreadId)
+          : null;
+        effectiveActorMemberId =
+          callerThread?.createdByMemberId?.trim() || targetThread.createdByMemberId?.trim() || null;
+        if (
+          effectiveActorMemberId &&
+          !canMemberViewBot(
+            threadOwnerBot,
+            effectiveActorMemberId,
+            this.resolveMemberTeams(effectiveActorMemberId),
+          )
+        ) {
+          return { tasks: [], scope: "thread", threadId: targetThreadId };
+        }
+      }
+
+      const canViewRow = (row: BotTaskDbRow) =>
+        this.canBotViewTask(params.bot, row) &&
+        (!effectiveActorMemberId || this.isTaskVisibleToMember(row, effectiveActorMemberId));
+      const baseBotThreadViewer = this.makeBotThreadBotViewer(params.bot);
+      const memberThreadViewer = effectiveActorMemberId
+        ? this.makeMemberThreadBotViewer(effectiveActorMemberId)
+        : null;
+      const canViewThreadBot = memberThreadViewer
+        ? (botId: string) => baseBotThreadViewer(botId) && memberThreadViewer(botId)
+        : baseBotThreadViewer;
+
+      const closureRows = this.memoryStore.listThreadScopedTasks(
+        targetThreadId,
+        BOT_TASK_MAX_TREE_DEPTH,
+      );
+      const filtered = closureRows
+        .filter((r) => {
+          if (!canViewRow(r)) return false;
+          if (params.statuses && params.statuses.length > 0) {
+            return params.statuses.includes(r.status);
+          }
+          return Boolean(params.includeClosed) || isBotTaskActiveStatus(r.status);
+        })
+        .sort(compareBotTaskDbRows)
+        .slice(0, limit);
+
+      if (filtered.length === 0) {
+        return { tasks: [], scope: "thread", threadId: targetThreadId };
+      }
+      const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+      const hydrated = this.hydrateTaskRecords({
+        rows: filtered,
+        liveMap,
+        nowMs: Date.now(),
+        canViewTask: canViewRow,
+        canViewThreadBot,
+      });
+      return { tasks: hydrated, scope: "thread", threadId: targetThreadId };
+    }
+
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
 
-    if (scope === "mine") {
+    if (effectiveScope === "mine") {
       const queried = this.memoryStore.listTasks({
         ownerBotIds: [params.bot.id],
         statuses: params.statuses,
         includeClosed: params.includeClosed ?? false,
         limit,
       });
-      return this.hydrateTaskRecords({
+      const tasks = this.hydrateTaskRecords({
         rows: queried.rows,
         liveMap,
         nowMs: Date.now(),
         canViewTask: (row) => this.canBotViewTask(params.bot, row),
         canViewThreadBot: this.makeBotThreadBotViewer(params.bot),
       });
+      return { tasks, scope: "mine", threadId: null };
     }
 
     // "related": tasks owned by bot OR requested by bot OR sharing a rootTaskId with its tasks, filtered by bot access.
@@ -4550,38 +4694,20 @@ export class BotTaskService {
         }
       }
     }
-    const statusOrder: Readonly<Record<BotTaskStatus, number>> = {
-      in_progress: 0,
-      blocked: 1,
-      waiting: 2,
-      pending: 3,
-      done: 4,
-      cancelled: 5,
-    };
-    const priorityOrder: Readonly<Record<BotTaskPriority, number>> = {
-      urgent: 0,
-      high: 1,
-      normal: 2,
-      low: 3,
-    };
-    const merged = Array.from(collected.values())
-      .sort((a, b) => {
-        const stDiff = statusOrder[a.status] - statusOrder[b.status];
-        if (stDiff !== 0) return stDiff;
-        const prioDiff = priorityOrder[a.priority] - priorityOrder[b.priority];
-        if (prioDiff !== 0) return prioDiff;
-        const updDiff = b.updatedAt.localeCompare(a.updatedAt);
-        if (updDiff !== 0) return updDiff;
-        return b.createdAt.localeCompare(a.createdAt);
-      })
-      .slice(0, limit);
-    return this.hydrateTaskRecords({
+    const merged = Array.from(collected.values()).sort(compareBotTaskDbRows).slice(0, limit);
+    const tasks = this.hydrateTaskRecords({
       rows: merged,
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.canBotViewTask(params.bot, row),
       canViewThreadBot: this.makeBotThreadBotViewer(params.bot),
     });
+    return { tasks, scope: "related", threadId: null };
+  }
+
+  async listTasksForBotTool(params: ListTasksForBotToolParams): Promise<BotTaskRecord[]> {
+    const res = await this.listTasksForBotToolWithMeta(params);
+    return res.tasks;
   }
 
   async getTaskForBotTool(params: {
