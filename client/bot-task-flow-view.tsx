@@ -818,14 +818,20 @@ export function BotTaskFlowView({
               const active = selectedRootIdSet.has(rc.rootTaskId);
               const hasAlert = rc.blockedTasks > 0 || rc.driftAlertTasks > 0;
               const choiceSubtree = rc.progress?.subtree;
+              const choiceRootGroup = rawRootGroupById.get(rc.rootTaskId);
               const choiceHasPendingRollup =
-                (rc.pendingConfirmTasks ?? 0) > 0 ||
-                Boolean(
-                  choiceSubtree?.settled &&
-                  !choiceSubtree.stuck &&
-                  choiceSubtree.done > 0 &&
-                  isBotTaskActiveStatus(rc.status),
-                );
+                (rc.subtreePendingRollupTasks ?? 0) > 0 ||
+                (rc.status !== "done" &&
+                  rc.status !== "cancelled" &&
+                  Boolean(
+                    choiceSubtree &&
+                    choiceSubtree.settled &&
+                    !choiceSubtree.stuck &&
+                    choiceSubtree.done > 0,
+                  )) ||
+                Boolean(choiceRootGroup?.tasks.some((task) => isSubtreePendingRollup(task)));
+              const choiceHasPendingConfirm =
+                !choiceHasPendingRollup && (rc.pendingConfirmTasks ?? 0) > 0;
               let borderColor = active ? theme.colors.accent : theme.colors.border;
               if (!active && hasAlert) {
                 borderColor = theme.colors.statusDanger;
@@ -872,9 +878,14 @@ export function BotTaskFlowView({
                       ? `${choiceSubtree.done}/${choiceSubtree.effectiveTotal}`
                       : `(${rc.totalTasks})`}
                   </Text>
-                  {choiceHasPendingRollup ? (
-                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                      {t("botGraph.subtreePendingConfirmBadge")}
+                  {choiceHasPendingRollup || choiceHasPendingConfirm ? (
+                    <Text
+                      testID={`bot-flow-root-choice-pending-${rc.rootTaskId}`}
+                      style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                    >
+                      {choiceHasPendingRollup
+                        ? t("botGraph.subtreePendingConfirmBadge")
+                        : t("botGraph.pendingConfirmBadge")}
                     </Text>
                   ) : null}
                 </Pressable>

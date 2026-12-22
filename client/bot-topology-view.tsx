@@ -1181,7 +1181,9 @@ export function BotTopologyView({
               testID={`graph-task-pending-confirm-${task.taskId}`}
               style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
             >
-              {t("botGraph.subtreePendingConfirmBadge")}
+              {task.driftReason === "subtree_finished_unconfirmed"
+                ? t("botGraph.subtreePendingConfirmBadge")
+                : t("botGraph.pendingConfirmBadge")}
             </Text>
           ) : null}
         </View>
@@ -1229,15 +1231,11 @@ export function BotTopologyView({
     const subtree = rc.progress?.subtree;
     const execTotals = computeExecutionTotals(rc.progress?.execution);
     const isPendingRollup =
-      (rc.pendingConfirmTasks ?? 0) > 0 ||
-      Boolean(
-        subtree &&
-        subtree.settled &&
-        !subtree.stuck &&
-        subtree.done > 0 &&
-        rc.status !== "done" &&
-        rc.status !== "cancelled",
-      );
+      (rc.subtreePendingRollupTasks ?? 0) > 0 ||
+      (rc.status !== "done" &&
+        rc.status !== "cancelled" &&
+        Boolean(subtree && subtree.settled && !subtree.stuck && subtree.done > 0));
+    const isPendingConfirm = !isPendingRollup && (rc.pendingConfirmTasks ?? 0) > 0;
     const showGenericBlocked = Boolean(
       subtree && subtree.blocked > 0 && subtree.blockedReasons.length === 0,
     );
@@ -1281,7 +1279,7 @@ export function BotTopologyView({
             })}
           </Text>
         ) : null}
-        {isPendingRollup ? (
+        {isPendingRollup || isPendingConfirm ? (
           <View
             testID={`bot-topology-focus-root-pending-${rc.rootTaskId}`}
             style={[
@@ -1290,7 +1288,9 @@ export function BotTopologyView({
             ]}
           >
             <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-              {t("botGraph.subtreePendingConfirmBadge")}
+              {isPendingRollup
+                ? t("botGraph.subtreePendingConfirmBadge")
+                : t("botGraph.pendingConfirmBadge")}
             </Text>
           </View>
         ) : null}

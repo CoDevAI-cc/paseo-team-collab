@@ -1739,7 +1739,7 @@ export function BotGraphDetailDrawer({
       const effectiveProgress = activeDetail?.task.progress;
       const subtree = effectiveProgress?.subtree;
       const effectiveDriftState = activeDetail?.task.driftState ?? task.driftState;
-      const effectiveDriftReason = activeDetail?.task.driftReason ?? null;
+      const effectiveDriftReason = activeDetail?.task.driftReason ?? task.driftReason ?? null;
       const isSubtreePendingRollup =
         effectiveDriftState === "pending_confirm" &&
         (effectiveDriftReason === "subtree_finished_unconfirmed" ||

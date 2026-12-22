@@ -2151,4 +2151,119 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(topo.autoFolded).toBe(true);
     expect(topo.foldedThreadCount).toBe(26);
   });
+
+  it("populates topology task driftReason and separates pendingConfirmTasks from subtreePendingRollupTasks", async () => {
+    const bot = makeTeamBot("bot-drift", "Drift Bot", "alice");
+    botStore.upsertBot(bot);
+    const botTarget = makeTeamBot("bot-drift-sub", "Drift Sub", "alice");
+    botStore.upsertBot(botTarget);
+
+    const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+    const isoAt = (offsetMs: number) => new Date(t0 + offsetMs).toISOString();
+    const nowMs = t0 + 60_000;
+
+    // Root A: completed delegation (>15s ago) + blocked child -> execution_finished_unconfirmed (NOT rollup)
+    const rootA = memoryStore.createTask({
+      taskId: "tsk_root_exec_drift",
+      title: "Root A exec finish",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: isoAt(0),
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_root_exec_done",
+      callerAgentId: "ag_bot-drift",
+      callerWorkspaceId: null,
+      callerBotId: bot.id,
+      callerTaskId: rootA.taskId,
+      callerTitle: "Main",
+      botId: botTarget.id,
+      botName: botTarget.name,
+      botThreadId: "thr_drift_sub",
+      botAgentId: "ag_bot-drift-sub",
+      actorMemberId: "alice",
+      taskSummary: "Finished delegation",
+      intent: "task",
+      mode: "auto",
+      status: "completed",
+      resultSummary: "Done",
+      callbackDelivered: true,
+      taskId: null,
+      createdAt: isoAt(0),
+      updatedAt: isoAt(1_000),
+      completedAt: isoAt(1_000),
+    });
+    memoryStore.addTaskLink({
+      taskId: rootA.taskId,
+      kind: "delegation",
+      targetId: "del_root_exec_done",
+      targetBotId: botTarget.id,
+      relation: "delegates",
+      label: "Finished delegation",
+      nowIso: isoAt(0),
+    });
+    const childBlocked = memoryStore.createTask({
+      taskId: "tsk_root_exec_blocked_child",
+      parentTaskId: rootA.taskId,
+      title: "Blocked child",
+      ownerBotId: bot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${bot.id}`,
+      status: "blocked",
+      nowIso: isoAt(2_000),
+    });
+
+    // Root B: 2 done child subtasks (>15s ago) -> subtree_finished_unconfirmed (rollup!)
+    const rootB = memoryStore.createTask({
+      taskId: "tsk_root_subtree_drift",
+      title: "Root B subtree done",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: isoAt(0),
+    });
+    for (const id of ["tsk_root_sub_done_1", "tsk_root_sub_done_2"]) {
+      memoryStore.createTask({
+        taskId: id,
+        parentTaskId: rootB.taskId,
+        title: `Done ${id}`,
+        ownerBotId: bot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${bot.id}`,
+        status: "in_progress",
+        nowIso: isoAt(0),
+      });
+      memoryStore.updateTask(id, { status: "done", nowIso: isoAt(1_000) });
+    }
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphSvc.getTopology({ actorMemberId: "alice", nowMs });
+    const taskNodeA = topo.tasks?.find((t) => t.taskId === rootA.taskId);
+    const taskNodeB = topo.tasks?.find((t) => t.taskId === rootB.taskId);
+    const taskNodeBlocked = topo.tasks?.find((t) => t.taskId === childBlocked.taskId);
+    expect(taskNodeA?.driftState).toBe("pending_confirm");
+    expect(taskNodeA?.driftReason).toBe("execution_finished_unconfirmed");
+    expect(taskNodeB?.driftState).toBe("pending_confirm");
+    expect(taskNodeB?.driftReason).toBe("subtree_finished_unconfirmed");
+    expect(taskNodeBlocked?.driftState).toBe("none");
+    expect(taskNodeBlocked?.driftReason).toBeNull();
+
+    const choiceA = topo.rootTaskChoices.find((c) => c.rootTaskId === rootA.taskId);
+    const choiceB = topo.rootTaskChoices.find((c) => c.rootTaskId === rootB.taskId);
+    expect(choiceA?.pendingConfirmTasks).toBe(1);
+    expect(choiceA?.subtreePendingRollupTasks).toBe(0);
+    expect(choiceB?.pendingConfirmTasks).toBe(1);
+    expect(choiceB?.subtreePendingRollupTasks).toBe(1);
+  });
 });

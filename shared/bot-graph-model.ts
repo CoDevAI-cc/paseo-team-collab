@@ -338,6 +338,7 @@ export const BotGraphTopologyTaskNodeSchema = z.object({
   title: z.string().min(1),
   status: BotTaskStatusSchema,
   driftState: BotTaskDriftStateSchema.catch("none").default("none"),
+  driftReason: BotTaskDriftReasonSchema.nullable().catch(null).optional(),
   executorKind: BotTaskExecutorKindSchema.catch("self").default("self"),
   executorKinds: z.array(BotTaskExecutorKindSchema).optional(),
   delegationDepth: z.number().int().min(0).max(8).catch(0).default(0),
@@ -439,6 +440,7 @@ export const BotGraphRootTaskChoiceSchema = z.object({
   blockedTasks: z.number().int().nonnegative().default(0),
   driftAlertTasks: z.number().int().nonnegative().default(0),
   pendingConfirmTasks: z.number().int().nonnegative().catch(0).optional(),
+  subtreePendingRollupTasks: z.number().int().nonnegative().catch(0).optional(),
   updatedAt: z.string(),
   progress: BotTaskProgressSchema.optional(),
 });

@@ -1637,6 +1637,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       blockedTasks: 0,
       driftAlertTasks: 0,
       pendingConfirmTasks: i === 0 ? 1 : 0,
+      subtreePendingRollupTasks: i === 0 ? 1 : 0,
       updatedAt: "2026-12-20T10:00:00.000Z",
     }));
 
@@ -1693,6 +1694,11 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     ).toContain("botGraph.flowDepthLimitShort");
     expect(
       collectTextContent(findByTestIdUnique(tree.root, "bot-flow-pending-confirm-r1")).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-root-choice-pending-r1")).join(
+        " ",
+      ),
     ).toContain("botGraph.subtreePendingConfirmBadge");
 
     // Pending Rollup keeps default border (NOT red), while needs_review keeps red border
@@ -2263,6 +2269,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
           title: "Cutover Release Task",
           status: "in_progress" as const,
           driftState: "pending_confirm" as const,
+          driftReason: "subtree_finished_unconfirmed" as const,
           executorKind: "bot" as const,
           delegationDepth: 2,
           delegationDepthLimitReached: true,
@@ -2279,6 +2286,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
           title: "QA Drift Task",
           status: "waiting" as const,
           driftState: "needs_review" as const,
+          driftReason: "execution_failed_or_closed" as const,
           executorKind: "agent" as const,
           delegationDepth: 0,
           delegationDepthLimitReached: false,
@@ -2439,6 +2447,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
           blockedTasks: 0,
           driftAlertTasks: 0,
           pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
           updatedAt: "2026-12-21T10:00:00.000Z",
           progress: {
             self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
@@ -2570,8 +2579,15 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       ).join(" "),
     ).toContain("bots.tasksProgressSummary");
     expect(
-      findByTestIdUnique(wideTree.root, "bot-topology-focus-root-pending-root_1"),
-    ).toBeDefined();
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "graph-task-pending-confirm-tsk_1"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "bot-topology-focus-root-pending-root_1"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
     expect(
       collectTextContent(
         findByTestIdUnique(wideTree.root, "bot-topology-focus-root-blocked-root_2"),
@@ -3057,5 +3073,344 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(findByTestIdUnique(handoffDrawer.root, "bot-graph-drawer-handoff-roots")).toBeDefined();
     await act(async () => handoffDrawer.unmount());
     topoDrawerReg.dispose();
+  });
+
+  it("distinguishes Pending Confirm from Pending Rollup across topology and flow views", async () => {
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const mkSubtree = (done: number, blocked: number, settled: boolean, stuck: boolean) => ({
+      self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+      subtree: {
+        total: done + blocked,
+        pending: 0,
+        inProgress: 0,
+        waiting: 0,
+        blocked,
+        done,
+        cancelled: 0,
+        failed: 0,
+        effectiveTotal: done + blocked,
+        blockedReasons: [],
+        settled,
+        stuck,
+      },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 1,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 1,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    });
+
+    const topo = {
+      ...baseTopo,
+      tasks: [
+        {
+          nodeKey: "task:tsk_exec_only",
+          taskId: "tsk_exec_only",
+          rootTaskId: "root_exec",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Exec Finish Only",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: "execution_finished_unconfirmed" as const,
+          executorKind: "bot" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 1,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_null_reason",
+          taskId: "tsk_null_reason",
+          rootTaskId: "root_exec",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Null Reason Pending",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: null,
+          executorKind: "self" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_rollup",
+          taskId: "tsk_rollup",
+          rootTaskId: "root_rollup",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Subtree Rollup Ready",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: "subtree_finished_unconfirmed" as const,
+          executorKind: "bot" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 1,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      edges: [],
+      rootTaskChoices: [
+        {
+          rootTaskId: "root_exec",
+          title: "Blocked Exec Root",
+          status: "in_progress" as const,
+          priority: "high" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 2,
+          activeTasks: 2,
+          blockedTasks: 1,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 0,
+          updatedAt: "2026-12-22T01:00:00.000Z",
+          progress: mkSubtree(0, 1, false, true),
+        },
+        {
+          rootTaskId: "root_rollup",
+          title: "Settled Subtree Root",
+          status: "in_progress" as const,
+          priority: "normal" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 3,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
+          updatedAt: "2026-12-22T01:01:00.000Z",
+          progress: mkSubtree(2, 0, true, false),
+        },
+        {
+          rootTaskId: "root_group_fallback",
+          title: "Group Fallback Root",
+          status: "in_progress" as const,
+          priority: "normal" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 2,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 0,
+          updatedAt: "2026-12-22T01:02:00.000Z",
+        },
+      ],
+    };
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // execution_finished_unconfirmed & null reason -> Pending Confirm (NOT Pending Rollup)
+    const execRootBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "bot-topology-focus-root-pending-root_exec"),
+    ).join(" ");
+    expect(execRootBadge).toContain("botGraph.pendingConfirmBadge");
+    expect(execRootBadge).not.toContain("botGraph.subtreePendingConfirmBadge");
+
+    for (const taskId of ["tsk_exec_only", "tsk_null_reason"]) {
+      const taskBadge = collectTextContent(
+        findByTestIdUnique(topoTree.root, `graph-task-pending-confirm-${taskId}`),
+      ).join(" ");
+      expect(taskBadge).toContain("botGraph.pendingConfirmBadge");
+      expect(taskBadge).not.toContain("botGraph.subtreePendingConfirmBadge");
+    }
+
+    // subtree_finished_unconfirmed -> Pending Rollup
+    const rollupRootBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "bot-topology-focus-root-pending-root_rollup"),
+    ).join(" ");
+    expect(rollupRootBadge).toContain("botGraph.subtreePendingConfirmBadge");
+    const rollupTaskBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "graph-task-pending-confirm-tsk_rollup"),
+    ).join(" ");
+    expect(rollupTaskBadge).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => topoTree.unmount());
+
+    // Verify BotTaskFlowView root selector chips + task cards bidirectionally
+    const execFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_exec_only",
+      rootTaskId: "root_exec",
+      parentTaskId: null,
+      title: "Exec Finish Only",
+      driftState: "pending_confirm" as const,
+      driftReason: "execution_finished_unconfirmed" as const,
+      progress: mkSubtree(0, 1, false, true),
+    };
+    const rollupFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_rollup",
+      rootTaskId: "root_rollup",
+      parentTaskId: null,
+      title: "Subtree Rollup Ready",
+      driftState: "pending_confirm" as const,
+      driftReason: "subtree_finished_unconfirmed" as const,
+      progress: mkSubtree(2, 0, true, false),
+    };
+    const fallbackFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_group_fallback",
+      rootTaskId: "root_group_fallback",
+      parentTaskId: null,
+      title: "Loaded Group Rollup",
+      driftState: "pending_confirm" as const,
+      driftReason: "execution_finished_unconfirmed" as const,
+      progress: mkSubtree(2, 0, true, false),
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "root_exec",
+      rootTask: execFlowNode,
+      rootTaskIds: ["root_exec", "root_rollup", "root_group_fallback"],
+      tasks: [execFlowNode, rollupFlowNode, fallbackFlowNode],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "root_exec",
+          rootTask: execFlowNode,
+          tasks: [execFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "root_rollup",
+          rootTask: rollupFlowNode,
+          tasks: [rollupFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "root_group_fallback",
+          rootTask: fallbackFlowNode,
+          tasks: [fallbackFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={topo.rootTaskChoices}
+          selectedRootTaskIds={["root_exec", "root_rollup", "root_group_fallback"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const flowExecChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_exec"),
+    ).join(" ");
+    expect(flowExecChip).toContain("botGraph.pendingConfirmBadge");
+    expect(flowExecChip).not.toContain("botGraph.subtreePendingConfirmBadge");
+    const flowExecCard = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-pending-confirm-tsk_exec_only"),
+    ).join(" ");
+    expect(flowExecCard).toContain("botGraph.pendingConfirmBadge");
+    expect(flowExecCard).not.toContain("botGraph.subtreePendingConfirmBadge");
+
+    const flowRollupChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_rollup"),
+    ).join(" ");
+    expect(flowRollupChip).toContain("botGraph.subtreePendingConfirmBadge");
+    const flowRollupCard = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-pending-confirm-tsk_rollup"),
+    ).join(" ");
+    expect(flowRollupCard).toContain("botGraph.subtreePendingConfirmBadge");
+
+    const flowFallbackChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_group_fallback"),
+    ).join(" ");
+    expect(flowFallbackChip).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => flowTree.unmount());
+
+    // Showcase fixture sanity: tsk_checkout_cutover has NO pending badge, tsk_release_notes_prep has Pending Rollup
+    let showcaseTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      showcaseTree = TestRenderer.create(
+        <BotTopologyView
+          topology={baseTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      showcaseTree.root.findAll(
+        (n) =>
+          n.props?.testID === "bot-topology-focus-root-pending-tsk_checkout_cutover" ||
+          n.props?.testID === "graph-task-pending-confirm-tsk_checkout_cutover",
+      ),
+    ).toHaveLength(0);
+    expect(
+      collectTextContent(
+        findByTestIdUnique(
+          showcaseTree.root,
+          "bot-topology-focus-root-pending-tsk_release_notes_prep",
+        ),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(showcaseTree.root, "graph-task-pending-confirm-tsk_release_notes_prep"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => showcaseTree.unmount());
   });
 });
