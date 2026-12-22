@@ -345,6 +345,99 @@ function buildCompactSummarySnippet(raw: string | null | undefined): string | nu
   return clean.length > 240 ? `${clean.slice(0, 239)}…` : clean;
 }
 
+const READONLY_OR_SUBAGENT_ROLE_KEYS = new Set([
+  "role",
+  "paseo.role",
+  "team-collab.role",
+  "agent.role",
+  "subagent.role",
+  "paseo.agent-role",
+]);
+
+const READONLY_OR_SUBAGENT_ROLES = new Set([
+  "review",
+  "reviewer",
+  "code-reviewer",
+  "code_reviewer",
+  "readonly",
+  "read-only",
+  "read_only",
+  "audit",
+  "auditor",
+  "subagent",
+  "qa",
+  "verifier",
+  "qa-verifier",
+  "critic",
+  "spec-critic",
+  "scout",
+  "research",
+  "researcher",
+]);
+
+const READONLY_OR_SUBAGENT_FLAG_KEYS = new Set([
+  "readonly",
+  "read-only",
+  "read_only",
+  "subagent",
+  "issubagent",
+  "paseo.readonly",
+  "paseo.subagent",
+  "team-collab.readonly",
+]);
+
+const READONLY_OR_SUBAGENT_TITLE_EN_RE =
+  /\b(code[- ]?review(?:er)?|read[- ]?only|audit|spec[- ]?critic|qa[- ]?verif(?:y|ier)|subagent)\b/i;
+const READONLY_OR_SUBAGENT_TITLE_ZH_RE = /(?:只读|独立)?复审|代码审查|只读审[查核]|子代理/;
+
+function isSubagentOrReadOnlyReviewDerivative(params: {
+  agent: {
+    title?: string | null;
+    metadata?: Record<string, unknown> | null;
+    labels?: Record<string, unknown> | null;
+  };
+  fallbackLabels: Record<string, unknown> | null;
+  parentThread: BotThreadSummary | null;
+  hasParentAgentTask: boolean;
+}): boolean {
+  if (!params.parentThread && params.hasParentAgentTask) {
+    return true;
+  }
+  const sources = [params.agent.labels, params.fallbackLabels, params.agent.metadata];
+  for (const source of sources) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) {
+      continue;
+    }
+    for (const [rawKey, rawVal] of Object.entries(source)) {
+      const normalizedKey = rawKey
+        .trim()
+        .replace(/^["']+|["']+$/g, "")
+        .toLowerCase();
+      if (READONLY_OR_SUBAGENT_ROLE_KEYS.has(normalizedKey) && typeof rawVal === "string") {
+        if (READONLY_OR_SUBAGENT_ROLES.has(rawVal.trim().toLowerCase())) {
+          return true;
+        }
+      }
+      if (READONLY_OR_SUBAGENT_FLAG_KEYS.has(normalizedKey)) {
+        if (
+          rawVal === true ||
+          (typeof rawVal === "string" && rawVal.trim().toLowerCase() === "true")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  const title = params.agent.title?.trim() || "";
+  if (
+    title &&
+    (READONLY_OR_SUBAGENT_TITLE_EN_RE.test(title) || READONLY_OR_SUBAGENT_TITLE_ZH_RE.test(title))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -1453,6 +1546,55 @@ export class BotTaskService {
       return false;
     }
     return this.canBotAccessTargetBot(callerBot, targetBot);
+  }
+
+  private pickPreferredActiveParentTask(
+    tasks: readonly BotTaskDbRow[],
+    ownerBot: BotDefinition,
+    options: { allowMultiHeuristic: boolean },
+  ): BotTaskDbRow | null {
+    const seen = new Set<string>();
+    const eligible: BotTaskDbRow[] = [];
+    for (const task of tasks) {
+      if (seen.has(task.taskId)) continue;
+      seen.add(task.taskId);
+      if (task.ownerBotId !== ownerBot.id || !isBotTaskActiveStatus(task.status)) {
+        continue;
+      }
+      try {
+        this.assertBotCanMutateTask(ownerBot, task);
+      } catch {
+        continue;
+      }
+      eligible.push(task);
+    }
+    if (eligible.length === 0) {
+      return null;
+    }
+    const manualActive = eligible.filter((t) => !t.autoCreated);
+    if (manualActive.length === 1) {
+      return manualActive[0]!;
+    }
+    if (manualActive.length === 0 && eligible.length === 1) {
+      return eligible[0]!;
+    }
+    if (!options.allowMultiHeuristic) {
+      return null;
+    }
+    const ranked = [...eligible].sort((a, b) => {
+      const aInProgress = a.status === "in_progress" ? 0 : 1;
+      const bInProgress = b.status === "in_progress" ? 0 : 1;
+      if (aInProgress !== bInProgress) return aInProgress - bInProgress;
+      const aHook = a.autoCreateSource === "native_create_agent_hook" ? 1 : 0;
+      const bHook = b.autoCreateSource === "native_create_agent_hook" ? 1 : 0;
+      if (aHook !== bHook) return aHook - bHook;
+      const updCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (updCmp !== 0) return updCmp;
+      const creCmp = b.createdAt.localeCompare(a.createdAt);
+      if (creCmp !== 0) return creCmp;
+      return a.taskId.localeCompare(b.taskId);
+    });
+    return ranked[0] ?? null;
   }
 
   private assertBotCanMutateTask(callerBot: BotDefinition, task: BotTaskDbRow): void {
@@ -5980,14 +6122,40 @@ export class BotTaskService {
         : "") ||
       null;
     const parentThread = parentAgentId ? this.memoryStore.getThreadByAgentId(parentAgentId) : null;
-    const parentLinkedTaskId = parentAgentId
-      ? (this.memoryStore.findTaskIdsByLink("agent", parentAgentId)[0] ?? null)
-      : null;
+    const parentAgentLinkTaskIds = parentAgentId
+      ? this.memoryStore.findTaskIdsByLink("agent", parentAgentId)
+      : [];
+    const parentDispatchTaskIds = parentAgentId
+      ? this.memoryStore
+          .listDispatchesByTargetAgentId(parentAgentId, 20)
+          .map((d) => d.taskId)
+          .filter((id): id is string => Boolean(id))
+      : [];
+    const parentDelegationTaskIds = parentAgentId
+      ? this.memoryStore
+          .listActiveDelegationsByBotAgentId(parentAgentId)
+          .filter((d) => d.status === "running")
+          .map((d) => d.taskId)
+          .filter((id): id is string => Boolean(id))
+      : [];
+    const parentAgentDirectTaskIds = Array.from(
+      new Set([...parentAgentLinkTaskIds, ...parentDispatchTaskIds, ...parentDelegationTaskIds]),
+    );
+    const parentAgentDirectTasks =
+      parentAgentDirectTaskIds.length > 0
+        ? this.memoryStore.getTasksByIds(parentAgentDirectTaskIds)
+        : [];
+    const parentLinkedTaskId = parentAgentLinkTaskIds[0] ?? null;
     const parentLinkedTask = parentLinkedTaskId
       ? this.memoryStore.getTask(parentLinkedTaskId)
       : null;
 
-    const ownerBotId = parentThread?.botId ?? parentLinkedTask?.ownerBotId ?? null;
+    const ownerBotId =
+      parentThread?.botId ??
+      parentLinkedTask?.ownerBotId ??
+      parentAgentDirectTasks.find((t) => isBotTaskActiveStatus(t.status))?.ownerBotId ??
+      parentAgentDirectTasks[0]?.ownerBotId ??
+      null;
 
     const wsKey = agent.workspaceId?.trim() || "";
     if (
@@ -6064,29 +6232,88 @@ export class BotTaskService {
     }
 
     if (!taskRow && !explicitTaskId && ownerBot) {
+      const bindMatchedParentTask = (matched: BotTaskDbRow): BotTaskDbRow =>
+        matched.status === "pending"
+          ? this.memoryStore.updateTask(matched.taskId, {
+              status: "in_progress",
+              eventActorKind: "hook",
+              eventActorId: agent.id,
+              eventSummary: `Bound native create_agent child ${agent.id}`,
+            }).task
+          : matched;
+      const parentThreadKind = parentThread ? resolveBotThreadKind(parentThread) : null;
+      const isDerivative = isSubagentOrReadOnlyReviewDerivative({
+        agent,
+        fallbackLabels,
+        parentThread,
+        hasParentAgentTask: parentAgentDirectTasks.length > 0,
+      });
       const cleanWorkspaceId = agent.workspaceId?.trim() || "";
-      if (cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
+
+      // Priority A: parent agent direct active tasks (agent link / dispatch / running delegation).
+      const allowMultiA = !parentThread || isDerivative || parentThreadKind === "delegation";
+      const matchedA = this.pickPreferredActiveParentTask(parentAgentDirectTasks, ownerBot, {
+        allowMultiHeuristic: allowMultiA,
+      });
+      if (matchedA) {
+        taskRow = bindMatchedParentTask(matchedA);
+      }
+
+      // Priority B: workspace active tasks (non-bot: workspaces).
+      let hadAmbiguousWorkspaceTasks = false;
+      if (!taskRow && cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
         const wsTaskIds = this.memoryStore.findTaskIdsByLink("workspace", cleanWorkspaceId);
-        const activeWsTasks = this.memoryStore
-          .getTasksByIds(wsTaskIds)
-          .filter((t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status));
-        const manualActive = activeWsTasks.filter((t) => !t.autoCreated);
-        let matchedWsTask: BotTaskDbRow | null = null;
-        if (manualActive.length === 1) {
-          matchedWsTask = manualActive[0]!;
-        } else if (manualActive.length === 0 && activeWsTasks.length === 1) {
-          matchedWsTask = activeWsTasks[0]!;
+        const wsTasks = wsTaskIds.length > 0 ? this.memoryStore.getTasksByIds(wsTaskIds) : [];
+        const activeWsTasks = wsTasks.filter(
+          (t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status),
+        );
+        const matchedB = this.pickPreferredActiveParentTask(activeWsTasks, ownerBot, {
+          allowMultiHeuristic: isDerivative,
+        });
+        if (matchedB) {
+          taskRow = bindMatchedParentTask(matchedB);
+        } else if (activeWsTasks.length > 1) {
+          hadAmbiguousWorkspaceTasks = true;
         }
-        if (matchedWsTask) {
-          taskRow =
-            matchedWsTask.status === "pending"
-              ? this.memoryStore.updateTask(matchedWsTask.taskId, {
-                  status: "in_progress",
-                  eventActorKind: "hook",
-                  eventActorId: agent.id,
-                  eventSummary: `Bound native create_agent child ${agent.id}`,
-                }).task
-              : matchedWsTask;
+      }
+
+      // Priority C: parent thread direct active tasks (with primary-thread cross-workspace isolation).
+      if (
+        !taskRow &&
+        parentThread &&
+        !(hadAmbiguousWorkspaceTasks && parentThread.isPrimary && !isDerivative)
+      ) {
+        const directThreadTaskIds = this.memoryStore.findDirectTaskIdsByThreadId(
+          parentThread.threadId,
+        );
+        let candidateThreadTasks =
+          directThreadTaskIds.length > 0
+            ? this.memoryStore
+                .getTasksByIds(directThreadTaskIds)
+                .filter((t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status))
+            : [];
+        if (parentThread.isPrimary && !isDerivative && candidateThreadTasks.length > 0) {
+          const linksByTaskId = this.memoryStore.listTaskLinksForTasks(
+            candidateThreadTasks.map((t) => t.taskId),
+          );
+          candidateThreadTasks = candidateThreadTasks.filter((t) => {
+            const wsLinks = (linksByTaskId.get(t.taskId) ?? []).filter(
+              (l) => l.kind === "workspace",
+            );
+            if (wsLinks.length === 0) {
+              return true;
+            }
+            if (!cleanWorkspaceId) {
+              return false;
+            }
+            return wsLinks.some((l) => l.targetId === cleanWorkspaceId);
+          });
+        }
+        const matchedC = this.pickPreferredActiveParentTask(candidateThreadTasks, ownerBot, {
+          allowMultiHeuristic: parentThreadKind === "delegation" || isDerivative,
+        });
+        if (matchedC) {
+          taskRow = bindMatchedParentTask(matchedC);
         }
       }
     }

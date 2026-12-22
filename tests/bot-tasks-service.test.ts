@@ -1391,7 +1391,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     // Finished only 5s ago (< 15s idle grace) -> should be "settling", not prematurely "needs_review"
     expect(hydratedFallback.driftState).toBe("settling");
 
-    // MEDIUM #11: handleNativeCreateAgentAfter degrades smoothly without parentTaskId when parent depth === MAX
+    // MEDIUM #11: active deepTask is reused without creating a new task; terminal deepTask at MAX depth degrades parentTaskId to null
     let deepTask = memoryStore.createTask({
       title: "Depth 1 root",
       status: "in_progress",
@@ -1415,6 +1415,22 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       targetId: "ag_at_max_depth",
       relation: "executes",
     });
+    const reusedActive = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_child_reuse_active",
+      title: "Reuse active max depth child",
+      parentAgentId: "ag_at_max_depth",
+      background: true,
+    });
+    expect(reusedActive).toEqual({
+      captured: true,
+      taskId: deepTask.taskId,
+      autoCreated: false,
+    });
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_child_reuse_active")).toContain(
+      deepTask.taskId,
+    );
+
+    memoryStore.updateTask(deepTask.taskId, { status: "done" });
     const degradedCapture = await taskService.handleNativeCreateAgentAfter({
       id: "ag_child_beyond_max",
       title: "Beyond depth child",
@@ -1422,6 +1438,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       background: true,
     });
     expect(degradedCapture.captured).toBe(true);
+    expect(degradedCapture.autoCreated).toBe(true);
+    expect(degradedCapture.taskId).not.toBe(deepTask.taskId);
     expect(memoryStore.getTask(degradedCapture.taskId!)?.parentTaskId).toBeNull();
 
     // LOW #15: >200 in_progress tasks paginate cleanly when computing drift counts and onlyDriftAlert
@@ -6722,5 +6740,330 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       taskCountBefore,
     );
     expect(warnSpy).toHaveBeenCalled();
+  });
+
+  it("reuses active parent tasks across agent links, dispatches, delegations, derivative review subagents, and parent threads in handleNativeCreateAgentAfter", async () => {
+    const now = "2026-12-20T10:00:00.000Z";
+    const earlier = "2026-12-20T09:00:00.000Z";
+
+    // Priority A1: parent agent link (pending -> in_progress, waiting/blocked stay unchanged)
+    const pendingTask = memoryStore.createTask({
+      title: "Agent link pending",
+      status: "pending",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: pendingTask.taskId,
+      kind: "agent",
+      targetId: "ag_pa_pending",
+      relation: "executes",
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_pending_child",
+        title: "Worker",
+        parentAgentId: "ag_pa_pending",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: pendingTask.taskId, autoCreated: false });
+    expect(memoryStore.getTask(pendingTask.taskId)?.status).toBe("in_progress");
+
+    const waitingTask = memoryStore.createTask({
+      title: "Agent link waiting",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: waitingTask.taskId,
+      kind: "agent",
+      targetId: "ag_pa_waiting",
+      relation: "executes",
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_waiting_child",
+        title: "Worker",
+        parentAgentId: "ag_pa_waiting",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: waitingTask.taskId, autoCreated: false });
+    expect(memoryStore.getTask(waitingTask.taskId)?.status).toBe("waiting");
+
+    // Priority A2: parent dispatch target_agent_id (without agent task link)
+    const dispatchTask = memoryStore.createTask({
+      title: "Dispatch parent task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_parent_bind_1",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch",
+      workspaceId: "ws-pa-dsp",
+      action: "create",
+      taskId: dispatchTask.taskId,
+      createdAt: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_dispatch_child",
+        title: "Sub-worker",
+        parentAgentId: "ag_pa_dispatch",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: dispatchTask.taskId, autoCreated: false });
+
+    // Priority A3: active delegation bot_agent_id (without agent task link)
+    const delTask = memoryStore.createTask({
+      title: "Delegation parent task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_del_pa_1",
+      botId: teamBot.id,
+      agentId: "ag_pa_delegated",
+      title: "Delegate · Task",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_parent_bind_1",
+      callerAgentId: "ag_caller_ext",
+      callerWorkspaceId: "ws-caller",
+      callerTitle: "Caller",
+      botId: teamBot.id,
+      botName: teamBot.name,
+      botThreadId: "thr_del_pa_1",
+      botAgentId: "ag_pa_delegated",
+      actorMemberId: "alice",
+      taskSummary: "Handle PR",
+      mode: "async",
+      taskId: delTask.taskId,
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      completedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_delegated_child",
+        title: "Helper",
+        parentAgentId: "ag_pa_delegated",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: delTask.taskId, autoCreated: false });
+
+    // Priority A4: multi-active grandchild prefers in_progress non-hook over waiting / native hook
+    const grandHook = memoryStore.createTask({
+      title: "Hook task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const grandWaiting = memoryStore.createTask({
+      title: "Waiting non-hook",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: now,
+    });
+    const grandPreferred = memoryStore.createTask({
+      title: "In-progress dispatch",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: earlier,
+    });
+    for (const t of [grandHook, grandWaiting, grandPreferred]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "agent",
+        targetId: "ag_pa_multi",
+        relation: "executes",
+      });
+    }
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_multi_grandchild",
+        title: "Grandchild",
+        parentAgentId: "ag_pa_multi",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: grandPreferred.taskId, autoCreated: false });
+
+    // Priority B: multi-active workspace binds read-only/review derivative by title or labels/metadata
+    memoryStore.upsertThread({
+      threadId: "thr_b2_human",
+      botId: teamBot.id,
+      agentId: "ag_b2_human",
+      title: "Topic",
+      kind: "human",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    const wsHook = memoryStore.createTask({
+      title: "WS hook auto",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const wsManualOlder = memoryStore.createTask({
+      title: "WS manual older",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+      nowIso: earlier,
+    });
+    const wsManualNewer = memoryStore.createTask({
+      title: "WS manual newer",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+      nowIso: now,
+    });
+    for (const t of [wsHook, wsManualOlder, wsManualNewer]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "workspace",
+        targetId: "ws-b2-multi",
+        relation: "observes",
+      });
+    }
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_en",
+        title: "Code Reviewer",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_zh",
+        title: "独立复审",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_label",
+        title: "Check diff",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        labels: { "paseo.role": "readonly" },
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_ws_review_meta",
+        title: "Check diff 2",
+        workspaceId: "ws-b2-multi",
+        parentAgentId: "ag_b2_human",
+        metadata: { readOnly: true },
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: wsManualNewer.taskId, autoCreated: false });
+
+    // Priority C: parent human topic thread & delegation thread (no workspace links)
+    const topicTask = memoryStore.createTask({
+      title: "Topic sole task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_b2_human",
+      nowIso: now,
+    });
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_topic_child",
+        title: "Implementation worker",
+        workspaceId: "ws-no-link",
+        parentAgentId: "ag_b2_human",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: topicTask.taskId, autoCreated: false });
+
+    memoryStore.upsertThread({
+      threadId: "thr_del_multi_c",
+      botId: teamBot.id,
+      agentId: "ag_del_multi_c",
+      title: "Delegate · Multi",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    const delC1 = memoryStore.createTask({
+      title: "Del C1 hook",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_del_multi_c",
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+      nowIso: now,
+    });
+    const delC2 = memoryStore.createTask({
+      title: "Del C2 manual",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      sourceThreadId: "thr_del_multi_c",
+      autoCreated: false,
+      nowIso: earlier,
+    });
+    expect(delC1.taskId).not.toBe(delC2.taskId);
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_del_c_child",
+        title: "Worker in del thread",
+        workspaceId: "ws-del-c",
+        parentAgentId: "ag_del_multi_c",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: delC2.taskId, autoCreated: false });
+
+    // Priority D: terminal parent task still falls back to auto-create
+    const doneParent = memoryStore.createTask({
+      title: "Terminal parent",
+      status: "done",
+      ownerBotId: teamBot.id,
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: doneParent.taskId,
+      kind: "agent",
+      targetId: "ag_pa_terminal",
+      relation: "executes",
+    });
+    const fallbackRes = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_pa_terminal_child",
+      title: "New child after done",
+      parentAgentId: "ag_pa_terminal",
+      background: true,
+    });
+    expect(fallbackRes.captured).toBe(true);
+    expect(fallbackRes.autoCreated).toBe(true);
+    expect(fallbackRes.taskId).not.toBe(doneParent.taskId);
   });
 });

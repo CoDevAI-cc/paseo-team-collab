@@ -2557,6 +2557,29 @@ export class BotMemoryStore {
     return this.queryThreadTaskClosuresInner(threadIds);
   }
 
+  findDirectTaskIdsByThreadId(threadId: string): string[] {
+    if (this.closed || !threadId.trim()) return [];
+    const cleanId = threadId.trim();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT task_id
+         FROM bot_tasks
+         WHERE source_thread_id = ?
+         UNION
+         SELECT DISTINCT task_id
+         FROM bot_task_links
+         WHERE kind = 'thread' AND target_id = ?`,
+      )
+      .all(cleanId, cleanId) as Array<{ task_id?: unknown }>;
+    const out: string[] = [];
+    for (const row of rows) {
+      if (typeof row.task_id === "string" && row.task_id.trim()) {
+        out.push(row.task_id.trim());
+      }
+    }
+    return out;
+  }
+
   listThreadScopedTasks(threadId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): BotTaskDbRow[] {
     if (this.closed) return [];
     const cleanThreadId = threadId.trim();
