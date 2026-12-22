@@ -3184,6 +3184,7 @@ export type TeamCollabUsageBackfillCostOutput = z.infer<
   typeof teamCollabUsageBackfillCostRpc.output
 >;
 
+export * from "./model-routing.js";
 export * from "./bots.js";
 export * from "./bot-tasks.js";
 export * from "./bot-graph-model.js";

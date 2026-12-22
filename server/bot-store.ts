@@ -14,6 +14,7 @@ import {
   type BotKnowledgeScope,
   type BotMcpServerEntry,
   type BotMemoryDocSummary,
+  type BotRoutingPolicy,
 } from "../shared/contracts.js";
 import {
   ensurePrivateDir,
@@ -408,8 +409,14 @@ export class BotStore {
     return this.readRegistry().bots.find((b) => b.id === validId.data) ?? null;
   }
 
-  upsertBot(bot: BotDefinition): BotDefinition {
-    const parsed = BotDefinitionSchema.parse(bot);
+  upsertBot(
+    bot: Omit<BotDefinition, "routingPolicy"> & { routingPolicy?: BotRoutingPolicy | null },
+  ): BotDefinition {
+    const rawCandidate = { ...bot };
+    if (rawCandidate.routingPolicy === null) {
+      delete rawCandidate.routingPolicy;
+    }
+    const parsed = BotDefinitionSchema.parse(rawCandidate);
     const normalized =
       parsed.scope === "team" && parsed.isPrimaryPersonalBot
         ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
@@ -432,7 +439,9 @@ export class BotStore {
 
   patchBot(
     botId: string,
-    updater: (current: BotDefinition) => BotDefinition,
+    updater: (
+      current: BotDefinition,
+    ) => Omit<BotDefinition, "routingPolicy"> & { routingPolicy?: BotRoutingPolicy | null },
   ): BotDefinition | null {
     const validId = BotIdSchema.safeParse(botId);
     if (!validId.success) {
@@ -444,8 +453,11 @@ export class BotStore {
       return null;
     }
     const existing = current.bots[idx]!;
-    const candidate = updater(existing);
-    const parsed = BotDefinitionSchema.parse({ ...candidate, id: existing.id });
+    const candidate = { ...updater(existing), id: existing.id };
+    if (candidate.routingPolicy === null) {
+      delete candidate.routingPolicy;
+    }
+    const parsed = BotDefinitionSchema.parse(candidate);
     const normalized =
       parsed.scope === "team" && parsed.isPrimaryPersonalBot
         ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
@@ -458,6 +470,14 @@ export class BotStore {
     nextBots[idx] = valid;
     this.writeRegistry(nextBots, current.mcpTemplates);
     return valid;
+  }
+
+  setBotRoutingPolicy(botId: string, routingPolicy: BotRoutingPolicy | null): BotDefinition | null {
+    return this.patchBot(botId, (current) => ({
+      ...current,
+      routingPolicy,
+      updatedAt: new Date().toISOString(),
+    }));
   }
 
   upsertBotWithPrimaryExclusivity(bot: BotDefinition): {

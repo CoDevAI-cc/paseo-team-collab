@@ -1,0 +1,826 @@
+import path from "node:path";
+import type { PluginHookPayload } from "@getpaseo/plugin/server";
+import {
+  isManagedBotDirectory,
+  isManagedBotMetadata,
+  parseAgentRoutingMetadata,
+  TEAM_COLLAB_DISPATCH_LEAF_ENV,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  type AgentRoutingMetadata,
+  type RepoTeamCollabConfig,
+} from "../shared/contracts.js";
+import { redactSecrets } from "../shared/turn-classifier.js";
+import {
+  extractCommandFromPermissionRequest,
+  MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS,
+  type PermissionHookBlockingDecision,
+} from "./attribution-guard.js";
+import { sanitizeLazyToolConfig, type ModelRouter } from "./model-router.js";
+import type { UsageLedger } from "./usage-ledger.js";
+
+export const DISPATCH_LEAF_STRIPPED_TOOLS: ReadonlySet<string> = new Set([
+  "bot_dispatch_agent",
+  "team_bot_delegate",
+  "bot_create_workspace",
+  "bot_handoff_workspace",
+  "bot_assign_workspace",
+  "create_agent",
+]);
+
+const WRITE_TOOL_NAME_TOKENS: ReadonlySet<string> = new Set([
+  "write",
+  "write_file",
+  "writefile",
+  "edit",
+  "edit_file",
+  "editfile",
+  "multi_edit",
+  "multiedit",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "patch",
+  "apply_patch",
+  "delete",
+  "delete_file",
+  "deletefile",
+  "create_file",
+  "createfile",
+  "notebook_edit",
+  "notebookedit",
+  "str_replace_editor",
+  "rm",
+  "mv",
+]);
+
+const WRITE_ACTION_WORD_TOKENS: ReadonlySet<string> = new Set([
+  "write",
+  "edit",
+  "patch",
+  "delete",
+  "remove",
+  "unlink",
+  "create",
+  "mkdir",
+  "rename",
+  "move",
+  "truncate",
+  "save",
+  "append",
+  "replace",
+  "writefile",
+  "editfile",
+  "deletefile",
+  "createfile",
+  "multiedit",
+  "applypatch",
+  "notebookedit",
+]);
+
+const SHELL_WORD_TOKENS: ReadonlySet<string> = new Set(["terminal", "exec", "shell", "bash"]);
+
+const WRITE_DETAIL_TYPES: ReadonlySet<string> = new Set(["edit", "write", "delete", "patch"]);
+
+const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "bash",
+  "shell",
+  "run_command",
+  "execute_command",
+  "terminal",
+  "exec",
+  "command",
+]);
+
+const SAFE_SIMPLE_BINS: ReadonlySet<string> = new Set([
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "grep",
+  "pwd",
+  "which",
+  "stat",
+]);
+
+const SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "rev-parse",
+  "rev-list",
+  "branch",
+]);
+
+const SAFE_GIT_GLOBAL_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  "--no-pager",
+  "--no-optional-locks",
+  "--bare",
+]);
+
+const SAFE_GIT_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "--git-dir",
+  "--work-tree",
+]);
+
+const MUTATING_GIT_BRANCH_FLAGS: ReadonlySet<string> = new Set([
+  "-d",
+  "-D",
+  "--delete",
+  "-m",
+  "-M",
+  "--move",
+  "-c",
+  "-C",
+  "--copy",
+  "-f",
+  "--force",
+  "-u",
+  "--set-upstream-to",
+  "--unset-upstream",
+  "--edit-description",
+  "--create-reflog",
+]);
+
+const READONLY_GIT_BRANCH_FILTER_FLAGS: ReadonlySet<string> = new Set([
+  "-l",
+  "--list",
+  "--contains",
+  "--no-contains",
+  "--merged",
+  "--no-merged",
+  "--points-at",
+  "--show-current",
+]);
+
+const SAFE_NPM_RUN_SCRIPTS: ReadonlySet<string> = new Set(["typecheck", "lint", "format:check"]);
+const SAFE_OPENSPEC_SUBCOMMANDS: ReadonlySet<string> = new Set(["validate", "list", "show"]);
+
+function recordGuardAudit(
+  usageLedger: UsageLedger | undefined,
+  params: {
+    action: "bot.dispatch.leaf_blocked" | "bot.dispatch.readonly_blocked";
+    riskLevel: "medium" | "high";
+    agentId?: string | null;
+    workspaceId?: string | null;
+    summary: string;
+    detail?: string | null;
+  },
+): void {
+  if (!usageLedger) return;
+  try {
+    usageLedger.recordAuditEvent({
+      category: "policy_guard",
+      action: params.action,
+      riskLevel: params.riskLevel,
+      actorSource: "policy_guard",
+      actorId: params.agentId ?? "dispatch-guard",
+      workspaceId: params.workspaceId ?? null,
+      agentId: params.agentId ?? null,
+      summary: redactSecrets(params.summary),
+      detail: params.detail ? redactSecrets(params.detail) : null,
+    });
+  } catch {
+    // Never break guard decision on audit failure
+  }
+}
+
+export function isCallerMarkedDispatchLeaf(params: {
+  agentId?: string | null;
+  env?: Readonly<Record<string, string | undefined>> | null;
+  metadata?: unknown;
+  labels?: Readonly<Record<string, string | undefined>> | null;
+  modelRouter?: ModelRouter;
+}): boolean {
+  if (params.env?.[TEAM_COLLAB_DISPATCH_LEAF_ENV] === "1") {
+    return true;
+  }
+  if (params.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY] === "true") {
+    return true;
+  }
+  const metaRouting = parseAgentRoutingMetadata(params.metadata);
+  if (metaRouting?.leaf === true) {
+    return true;
+  }
+  if (params.agentId && params.modelRouter?.getActiveRouting(params.agentId)?.leaf === true) {
+    return true;
+  }
+  return false;
+}
+
+function formatRepoGuidanceBlock(repoConfig: RepoTeamCollabConfig | null): string | null {
+  if (!repoConfig) return null;
+  const lines: string[] = [];
+  if (repoConfig.reviewGateMode) {
+    lines.push(`- Review gate mode: ${repoConfig.reviewGateMode}`);
+  }
+  if (repoConfig.docsFocus && repoConfig.docsFocus.length > 0) {
+    lines.push(`- Focus docs: ${repoConfig.docsFocus.join(", ")}`);
+  }
+  if (repoConfig.highRiskPaths && repoConfig.highRiskPaths.length > 0) {
+    lines.push(`- High-risk paths: ${repoConfig.highRiskPaths.join(", ")}`);
+  }
+  if (lines.length === 0) return null;
+  return ["[Repo Team Collab Guidance]", ...lines].join("\n");
+}
+
+function hasDispatchedByBotFlag(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return false;
+  }
+  const val = (metadata as Record<string, unknown>)[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY];
+  return typeof val === "string" && val.trim().length > 0;
+}
+
+export interface DispatchOpenBeforeRequestLike {
+  agentId?: string;
+  cwd?: string | null;
+  workspaceId?: string | null;
+  purpose?: string;
+  internal?: boolean;
+  metadata?: Readonly<Record<string, unknown>>;
+  labels?: Readonly<Record<string, string>>;
+  env?: Readonly<Record<string, string>>;
+  tools?: ReadonlyArray<{ name: string }>;
+  appendSystemPrompt?: readonly string[];
+  capabilities?: {
+    appendSystemPrompt?: boolean;
+    tools?: boolean;
+  };
+}
+
+/** Applies Scheme B `leaf` tool stripping, `LAZY_TOOL_CONFIG` injection, repo guidance, and read-only prompt guard on `agent.open.before`. */
+export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequestLike>(params: {
+  request: T;
+  modelRouter: ModelRouter;
+  usageLedger?: UsageLedger;
+}): T | undefined {
+  const { request, modelRouter, usageLedger } = params;
+  if (
+    request.purpose === "history" ||
+    request.internal === true ||
+    isManagedBotMetadata(request.metadata) ||
+    isManagedBotDirectory(request.cwd)
+  ) {
+    return undefined;
+  }
+
+  const agentId = typeof request.agentId === "string" ? request.agentId : null;
+  const metaRouting = parseAgentRoutingMetadata(request.metadata);
+  const registryRouting = agentId ? modelRouter.getActiveRouting(agentId) : null;
+  const routingMeta: AgentRoutingMetadata | null = metaRouting ?? registryRouting;
+
+  if (agentId && metaRouting && !registryRouting) {
+    modelRouter.registerActiveRouting(agentId, metaRouting);
+  }
+
+  const isLeaf = isCallerMarkedDispatchLeaf({
+    agentId,
+    env: request.env,
+    metadata: request.metadata,
+    labels: request.labels,
+    modelRouter,
+  });
+  const isReadonly =
+    routingMeta?.readonly === true ||
+    request.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
+
+  const isDispatchedChild =
+    Boolean(routingMeta) || isLeaf || isReadonly || hasDispatchedByBotFlag(request.metadata);
+
+  if (!isDispatchedChild) {
+    return undefined;
+  }
+
+  let changed = false;
+  const nextEnv: Record<string, string> = { ...request.env };
+  if (isLeaf && nextEnv[TEAM_COLLAB_DISPATCH_LEAF_ENV] !== "1") {
+    nextEnv[TEAM_COLLAB_DISPATCH_LEAF_ENV] = "1";
+    changed = true;
+  }
+
+  if (routingMeta?.lazyToolConfig) {
+    const sanitized = sanitizeLazyToolConfig(routingMeta.lazyToolConfig);
+    if (sanitized.ok && sanitized.value) {
+      nextEnv.LAZY_TOOL_CONFIG = sanitized.value;
+      changed = true;
+    }
+  }
+
+  let nextTools = request.tools;
+  if (isLeaf && Array.isArray(request.tools)) {
+    const strippedNames: string[] = [];
+    const filtered = request.tools.filter((tool) => {
+      if (DISPATCH_LEAF_STRIPPED_TOOLS.has(tool.name)) {
+        strippedNames.push(tool.name);
+        return false;
+      }
+      return true;
+    });
+    if (strippedNames.length > 0) {
+      nextTools = filtered;
+      changed = true;
+      recordGuardAudit(usageLedger, {
+        action: "bot.dispatch.leaf_blocked",
+        riskLevel: "medium",
+        agentId,
+        workspaceId: request.workspaceId ?? null,
+        summary: `Stripped nested dispatch tools on leaf child '${agentId ?? "unknown"}': ${strippedNames.join(", ")}`,
+        detail: JSON.stringify({ strippedTools: strippedNames }),
+      });
+    }
+  }
+
+  let nextAppendPrompt = request.appendSystemPrompt;
+  const allowPrompt = request.capabilities?.appendSystemPrompt !== false;
+  if (allowPrompt) {
+    const guidanceBlocks: string[] = [];
+    const repoConfig = modelRouter.loadRepoConfig(request.cwd);
+    const repoBlock = formatRepoGuidanceBlock(repoConfig);
+    if (repoBlock) {
+      guidanceBlocks.push(repoBlock);
+    }
+    if (isReadonly) {
+      guidanceBlocks.push(
+        "[Read-Only Dispatch Guard]\nThis session is strictly read-only. File writes, edits, patches, deletions, redirections, and mutating shell commands are blocked.",
+      );
+    }
+    if (guidanceBlocks.length > 0) {
+      nextAppendPrompt = [...(request.appendSystemPrompt ?? []), ...guidanceBlocks];
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return undefined;
+  }
+
+  return {
+    ...request,
+    env: nextEnv,
+    ...(nextTools !== undefined ? { tools: nextTools } : {}),
+    ...(nextAppendPrompt !== undefined ? { appendSystemPrompt: nextAppendPrompt } : {}),
+  };
+}
+
+function tokenizeReadonlyShellSegments(raw: string): string[][] | null {
+  const segments: string[][] = [];
+  let currentSeg: string[] = [];
+  let currentWord = "";
+  let hasWord = false;
+  let inSingle = false;
+  let inDouble = false;
+  let i = 0;
+
+  const flushWord = () => {
+    if (hasWord) {
+      currentSeg.push(currentWord);
+      currentWord = "";
+      hasWord = false;
+    }
+  };
+  const flushSeg = () => {
+    flushWord();
+    if (currentSeg.length === 0) {
+      return false;
+    }
+    segments.push(currentSeg);
+    currentSeg = [];
+    return true;
+  };
+
+  while (i < raw.length) {
+    const ch = raw[i]!;
+
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        currentWord += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) {
+          return null;
+        }
+        currentWord += raw[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        return null;
+      }
+      if (ch === "$" && (raw[i + 1] === "(" || raw[i + 1] === "{")) {
+        return null;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      } else {
+        currentWord += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Unquoted mode
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) {
+        return null;
+      }
+      hasWord = true;
+      currentWord += raw[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      hasWord = true;
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      hasWord = true;
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "`" || ch === ">" || ch === "<") {
+      return null;
+    }
+    if (ch === "$" && (raw[i + 1] === "(" || raw[i + 1] === "{")) {
+      return null;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (!flushSeg()) {
+        return null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      if (!flushSeg()) {
+        return null;
+      }
+      i += raw[i + 1] === "|" ? 2 : 1;
+      continue;
+    }
+    if (ch === "&") {
+      if (raw[i + 1] !== "&") {
+        return null;
+      }
+      if (!flushSeg()) {
+        return null;
+      }
+      i += 2;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flushWord();
+      i += 1;
+      continue;
+    }
+
+    hasWord = true;
+    currentWord += ch;
+    i += 1;
+  }
+
+  if (inSingle || inDouble) {
+    return null;
+  }
+  if (!flushSeg()) {
+    return null;
+  }
+  return segments;
+}
+
+function isAllowedGitSegment(args: readonly string[]): boolean {
+  let i = 0;
+  let subcommand: string | null = null;
+  while (i < args.length) {
+    const tok = args[i]!;
+    if (SAFE_GIT_GLOBAL_BOOL_FLAGS.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (SAFE_GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
+      if (i + 1 >= args.length) return false;
+      i += 2;
+      continue;
+    }
+    if (
+      tok.startsWith("--git-dir=") ||
+      tok.startsWith("--work-tree=") ||
+      (tok.startsWith("-C") && tok.length > 2)
+    ) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      return false;
+    }
+    subcommand = tok;
+    i += 1;
+    break;
+  }
+  if (!subcommand || !SAFE_GIT_SUBCOMMANDS.has(subcommand)) {
+    return false;
+  }
+  const rest = args.slice(i);
+
+  if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
+    for (const arg of rest) {
+      if (arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (subcommand === "branch") {
+    let hasListFilter = false;
+    let endOfFlags = false;
+    let hasPositional = false;
+    for (const arg of rest) {
+      if (!endOfFlags && arg === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && arg.startsWith("-")) {
+        if (
+          MUTATING_GIT_BRANCH_FLAGS.has(arg) ||
+          arg.startsWith("--set-upstream-to=") ||
+          (/^-[a-zA-Z]+$/.test(arg) && /[dDmMcCfu]/.test(arg.slice(1)))
+        ) {
+          return false;
+        }
+        if (
+          READONLY_GIT_BRANCH_FILTER_FLAGS.has(arg) ||
+          arg.startsWith("--contains=") ||
+          arg.startsWith("--no-contains=") ||
+          arg.startsWith("--merged=") ||
+          arg.startsWith("--no-merged=") ||
+          arg.startsWith("--points-at=")
+        ) {
+          hasListFilter = true;
+        }
+        continue;
+      }
+      hasPositional = true;
+    }
+    if (hasPositional && !hasListFilter) {
+      return false;
+    }
+    return true;
+  }
+
+  return true;
+}
+
+function isAllowedReadonlySegment(segment: readonly string[]): boolean {
+  if (segment.length === 0) return false;
+  const cmd = segment[0]!;
+  if (cmd.includes("/") || cmd.includes("\\")) {
+    return false;
+  }
+  const bin = path.posix.basename(cmd).toLowerCase();
+  const args = segment.slice(1);
+
+  if (SAFE_SIMPLE_BINS.has(bin)) {
+    return true;
+  }
+  if (bin === "file") {
+    for (const arg of args) {
+      if (
+        arg === "-C" ||
+        arg === "--compile" ||
+        (/^-[a-zA-Z]+$/.test(arg) && arg.slice(1).includes("C"))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (bin === "rg") {
+    for (const arg of args) {
+      if (
+        arg === "--pre" ||
+        arg.startsWith("--pre=") ||
+        arg === "--pre-glob" ||
+        arg.startsWith("--pre-glob=")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (bin === "git") {
+    return isAllowedGitSegment(args);
+  }
+  if (bin === "npm") {
+    if (args[0] !== "run" || !args[1] || !SAFE_NPM_RUN_SCRIPTS.has(args[1])) {
+      return false;
+    }
+    for (const arg of args.slice(2)) {
+      if (
+        arg === "--fix" ||
+        arg === "--write" ||
+        arg === "--output" ||
+        arg.startsWith("--output=")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (bin === "npx") {
+    if (args[0] === "vitest" && args[1] === "run") {
+      for (const arg of args.slice(2)) {
+        if (
+          arg === "-u" ||
+          arg === "--update" ||
+          arg.startsWith("--update=") ||
+          arg === "--update-snapshots" ||
+          arg === "--updateSnapshots" ||
+          arg === "--write" ||
+          arg === "--outputFile" ||
+          arg.startsWith("--outputFile=") ||
+          arg === "--coverage" ||
+          arg.startsWith("--coverage=") ||
+          arg === "--cache" ||
+          arg.startsWith("--cache=")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (args[0] === "tsc") {
+      let hasNoEmit = false;
+      for (const arg of args.slice(1)) {
+        if (arg === "--noEmit") {
+          hasNoEmit = true;
+          continue;
+        }
+        if (
+          arg === "--outDir" ||
+          arg.startsWith("--outDir=") ||
+          arg === "--outFile" ||
+          arg.startsWith("--outFile=") ||
+          arg === "-b" ||
+          arg === "--build" ||
+          arg === "-d" ||
+          arg === "--declaration" ||
+          arg === "--emitDeclarationOnly" ||
+          arg === "--incremental" ||
+          arg.startsWith("--incremental=") ||
+          arg === "-i" ||
+          arg === "--generateTrace" ||
+          arg.startsWith("--generateTrace=") ||
+          arg === "--tsBuildInfoFile" ||
+          arg.startsWith("--tsBuildInfoFile=")
+        ) {
+          return false;
+        }
+      }
+      return hasNoEmit;
+    }
+    return false;
+  }
+  if (bin === "openspec") {
+    return Boolean(args[0] && SAFE_OPENSPEC_SUBCOMMANDS.has(args[0]));
+  }
+  return false;
+}
+
+/** Returns true ONLY if every pipe/chain segment matches the strict read-only allowlist with no redirections or substitutions. */
+export function isStrictlyReadonlyShellCommand(rawCommand: string): boolean {
+  if (typeof rawCommand !== "string") {
+    return false;
+  }
+  const trimmed = rawCommand.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const segments = tokenizeReadonlyShellSegments(trimmed);
+  if (!segments || segments.length === 0) {
+    return false;
+  }
+  return segments.every((seg) => isAllowedReadonlySegment(seg));
+}
+
+function isWriteToolName(name: string | undefined): boolean {
+  if (!name) return false;
+  const lower = name.trim().toLowerCase();
+  if (WRITE_TOOL_NAME_TOKENS.has(lower)) {
+    return true;
+  }
+  const segments = lower.split(/[.:/]|__/);
+  const last = segments[segments.length - 1] ?? lower;
+  if (WRITE_TOOL_NAME_TOKENS.has(last)) {
+    return true;
+  }
+  return last.split(/[_-]+/).some((tok) => WRITE_ACTION_WORD_TOKENS.has(tok));
+}
+
+function isShellToolName(name: string | undefined): boolean {
+  if (!name) return false;
+  const lower = name.trim().toLowerCase();
+  if (SHELL_TOOL_NAMES.has(lower)) {
+    return true;
+  }
+  const segments = lower.split(/[.:/]|__/);
+  const last = segments[segments.length - 1] ?? lower;
+  if (SHELL_TOOL_NAMES.has(last)) {
+    return true;
+  }
+  if (
+    last.includes("run_command") ||
+    last.includes("run-command") ||
+    last.includes("send_text") ||
+    last.includes("send-text")
+  ) {
+    return true;
+  }
+  return last.split(/[_-]+/).some((tok) => SHELL_WORD_TOKENS.has(tok));
+}
+
+/** Evaluates read-only guard on `agent.permission.before`. Unconditionally returns `undefined` when `kind === "plan"`. */
+export function evaluateReadonlyDispatchPermissionGuard(params: {
+  payload: PluginHookPayload<"agent.permission.before">;
+  modelRouter: ModelRouter;
+  usageLedger?: UsageLedger;
+  agentMetadata?: unknown;
+  agentLabels?: Readonly<Record<string, string | undefined>> | null;
+}): PermissionHookBlockingDecision | undefined {
+  const { payload, modelRouter, usageLedger } = params;
+  // Never block Plan Gate.
+  if (payload.request?.kind === "plan") {
+    return undefined;
+  }
+
+  const agentId = payload.agent?.id ?? null;
+  const effectiveMeta = params.agentMetadata ?? payload.agent?.metadata;
+  const metaRouting = parseAgentRoutingMetadata(effectiveMeta);
+  const registryRouting = agentId ? modelRouter.getActiveRouting(agentId) : null;
+  const isReadonly =
+    metaRouting?.readonly === true ||
+    registryRouting?.readonly === true ||
+    params.agentLabels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
+
+  if (!isReadonly) {
+    return undefined;
+  }
+
+  const req = payload.request;
+  const toolName = req?.name ?? "";
+  const detailType =
+    req?.detail && typeof req.detail === "object" && typeof req.detail.type === "string"
+      ? req.detail.type.toLowerCase()
+      : "";
+
+  const deny = (reason: string, detailText: string): PermissionHookBlockingDecision => {
+    const safeMessage = redactSecrets(reason).slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS);
+    recordGuardAudit(usageLedger, {
+      action: "bot.dispatch.readonly_blocked",
+      riskLevel: "high",
+      agentId,
+      workspaceId: payload.agent?.workspaceId ?? null,
+      summary: reason,
+      detail: detailText,
+    });
+    return { type: "deny", message: safeMessage };
+  };
+
+  const reqKind = (req?.kind as string | undefined) ?? "";
+  if (
+    reqKind === "write" ||
+    reqKind === "edit" ||
+    WRITE_DETAIL_TYPES.has(detailType) ||
+    isWriteToolName(toolName)
+  ) {
+    return deny(
+      `Read-only dispatch blocked write/edit tool '${toolName || detailType || reqKind}'.`,
+      JSON.stringify({ toolName, detailType, kind: reqKind }),
+    );
+  }
+
+  const extractedCommand = req ? extractCommandFromPermissionRequest(req) : null;
+  if (detailType === "shell" || isShellToolName(toolName) || extractedCommand !== null) {
+    if (!extractedCommand || !isStrictlyReadonlyShellCommand(extractedCommand)) {
+      return deny(
+        `Read-only dispatch blocked non-allowlisted shell command: ${(extractedCommand ?? "(empty)").slice(0, 180)}`,
+        JSON.stringify({ toolName, command: extractedCommand ?? "" }),
+      );
+    }
+  }
+
+  return undefined;
+}

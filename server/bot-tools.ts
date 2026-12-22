@@ -21,6 +21,7 @@ import {
   BotTaskIdSchema,
   computeScheduleNextRunAt,
   evaluateUnattendedChildModeGuard,
+  formatRoutingDecisionSummary,
   getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
@@ -31,13 +32,20 @@ import {
   isValidSimpleCronExpr,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
+  RoutingCapabilityRequirementSchema,
+  RoutingRiskLevelSchema,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_MODE_GUARD_META_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  type AgentRoutingMetadata,
   type BotDefinition,
   type BotSchedule,
+  type HostModelRoutingSettings,
   type ModelUsageDetail,
   type TeamCollabHandoffCreateOutput,
   type TeamMemberProfile,
@@ -51,6 +59,8 @@ import {
   type BotStore,
 } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
+import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
+import { ModelRouter } from "./model-router.js";
 import {
   addWorkspaceHandoffAnnotation as runSharedWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff as runSharedWorkspaceHandoff,
@@ -98,6 +108,8 @@ export interface BotBuiltinToolsOptions {
     paseo: PaseoApi,
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   disabledTools?: ReadonlySet<string>;
+  modelRouter?: ModelRouter;
+  getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
 }
 
 function getWorkspaceDirPath(ws: {
@@ -354,6 +366,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     executeWorkspaceHandoff,
     addWorkspaceHandoffAnnotation,
     disabledTools,
+    modelRouter,
+    getHostModelRoutingSettings,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
   const providerModeCapsReader = createProviderModeCapabilitiesReader();
@@ -1256,6 +1270,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         systemPrompt: z.string().trim().min(1).max(16384).optional(),
         labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
         allowInteractiveMode: z.boolean().optional(),
+        profile: z.string().trim().min(1).max(64).optional(),
+        risk: RoutingRiskLevelSchema.optional(),
+        targetPaths: z.array(z.string().trim().min(1).max(400)).max(64).optional(),
+        producerProvider: z.string().trim().min(1).max(160).optional(),
+        producerFamily: z.string().trim().min(1).max(64).optional(),
+        readonly: z.boolean().optional(),
+        leaf: z.boolean().optional(),
+        lazyToolConfig: z.string().max(256).optional(),
+        requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
         taskId: BotTaskIdSchema.optional(),
         taskTitle: z.string().trim().min(1).max(160).optional(),
         notifyOnComplete: z.boolean().default(true),
@@ -1263,6 +1286,45 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       }),
       execute: async (input, context) => {
         const liveBot = getLiveBot();
+        const callerId =
+          context.agent?.id?.trim() ||
+          (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+          null;
+        const callerSnap =
+          callerId && context.paseo?.agents?.ref
+            ? (context.paseo.agents.ref(callerId).current?.() ?? null)
+            : null;
+        const callerRec = context.agent as
+          | {
+              env?: Readonly<Record<string, string | undefined>>;
+              metadata?: unknown;
+              labels?: Readonly<Record<string, string | undefined>>;
+            }
+          | undefined;
+        if (
+          isCallerMarkedDispatchLeaf({
+            agentId: callerId,
+            env:
+              callerRec?.env ??
+              (callerSnap as { env?: Readonly<Record<string, string | undefined>> } | null)?.env,
+            metadata: callerRec?.metadata ?? callerSnap?.metadata,
+            labels: callerRec?.labels ?? callerSnap?.labels,
+            modelRouter,
+          })
+        ) {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: "bot.dispatch.leaf_blocked",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId ?? null,
+            agentId: callerId,
+            summary: `Blocked nested bot_dispatch_agent(${input.action}) from leaf agent '${callerId ?? "unknown"}'`,
+          });
+          return {
+            text: "Refused: leaf dispatched agents are forbidden from calling bot_dispatch_agent.",
+            isError: true,
+          };
+        }
         const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
         if (gateErr) {
           return gateErr;
@@ -1400,40 +1462,117 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
 
-        const providerSpec = await resolveDefaultDispatchProvider(
-          input.provider,
-          liveBot,
-          context.paseo,
+        const hasExplicitRoutingParams = Boolean(
+          input.profile ||
+          input.risk ||
+          (input.targetPaths && input.targetPaths.length > 0) ||
+          input.producerProvider ||
+          input.producerFamily ||
+          input.readonly !== undefined ||
+          input.leaf !== undefined ||
+          input.lazyToolConfig !== undefined ||
+          (input.requiredCaps && input.requiredCaps.length > 0),
         );
-        const providerCaps = await providerModeCapsReader.get(context.paseo as never, providerSpec);
-        const guardEval = evaluateUnattendedChildModeGuard({
-          writePolicy: liveBot.guardrails.writePolicy,
-          guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
-          requestedModeId: input.modeId ?? null,
-          capabilities: providerCaps,
-          allowInteractiveOverride: input.allowInteractiveMode === true,
-        });
-        if (guardEval.outcome === "block") {
-          recordBotAudit(usageLedger, liveBot, {
-            category: "policy_guard",
-            action: "bot.child_mode_guard.blocked",
-            riskLevel: "medium",
-            workspaceId: input.workspaceId,
-            summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${guardEval.reason})`,
+        const activeModelRouter =
+          modelRouter ??
+          (hasExplicitRoutingParams ? new ModelRouter({ getHostModelRoutingSettings }) : undefined);
+
+        let providerSpec: string;
+        let guardEval: ReturnType<typeof evaluateUnattendedChildModeGuard>;
+        let modeCandidates: Array<string | undefined>;
+        let effectiveThinkingOptionId: string | undefined = input.thinkingOptionId;
+        let routingDecision: AgentRoutingMetadata | null = null;
+
+        if (activeModelRouter) {
+          let fallbackBotProvider: string | undefined;
+          const trimmedBotProvider = liveBot.provider?.trim();
+          if (trimmedBotProvider) {
+            const trimmedBotModel = liveBot.model?.trim();
+            fallbackBotProvider =
+              trimmedBotModel && !trimmedBotProvider.includes("/")
+                ? `${trimmedBotProvider}/${trimmedBotModel}`
+                : trimmedBotProvider;
+          }
+          const routeRes = await activeModelRouter.resolve({
+            bot: liveBot,
+            paseo: context.paseo as never,
+            cwd: getWorkspaceDirPath(resolvedWs.wsLike),
+            explicitProvider: input.provider ?? null,
+            explicitModeId: input.modeId ?? null,
+            explicitThinkingOptionId: input.thinkingOptionId ?? null,
+            allowInteractiveOverride: input.allowInteractiveMode === true,
+            profile: input.profile ?? null,
+            triggerSource: "dispatch",
+            risk: input.risk,
+            targetPaths: input.targetPaths,
+            producerProvider: input.producerProvider ?? null,
+            producerFamily: input.producerFamily ?? null,
+            readonly: input.readonly,
+            leaf: input.leaf,
+            lazyToolConfig: input.lazyToolConfig,
+            requiredCaps: input.requiredCaps,
+            fallbackDefaultProvider: fallbackBotProvider,
           });
-          return {
-            text: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' on unattended child agent (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
-            isError: true,
-          };
+          if (!routeRes.ok) {
+            if (routeRes.reason === "mode_blocked" && routeRes.modeGuard) {
+              recordBotAudit(usageLedger, liveBot, {
+                category: "policy_guard",
+                action: "bot.child_mode_guard.blocked",
+                riskLevel: "medium",
+                workspaceId: input.workspaceId,
+                summary: `Blocked interactive mode '${routeRes.modeGuard.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${routeRes.modeGuard.reason})`,
+              });
+            }
+            return {
+              text: routeRes.message,
+              isError: true,
+            };
+          }
+          routingDecision = routeRes.decision;
+          providerSpec = routeRes.decision.actualProvider;
+          guardEval = routeRes.adapted.modeGuard;
+          modeCandidates = routeRes.adapted.modeCandidates;
+          effectiveThinkingOptionId = routeRes.adapted.thinkingOptionId;
+        } else {
+          providerSpec = await resolveDefaultDispatchProvider(
+            input.provider,
+            liveBot,
+            context.paseo,
+          );
+          const providerCaps = await providerModeCapsReader.get(
+            context.paseo as never,
+            providerSpec,
+          );
+          guardEval = evaluateUnattendedChildModeGuard({
+            writePolicy: liveBot.guardrails.writePolicy,
+            guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
+            requestedModeId: input.modeId ?? null,
+            capabilities: providerCaps,
+            allowInteractiveOverride: input.allowInteractiveMode === true,
+          });
+          if (guardEval.outcome === "block") {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.child_mode_guard.blocked",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${guardEval.reason})`,
+            });
+            return {
+              text: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' on unattended child agent (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
+              isError: true,
+            };
+          }
+          modeCandidates =
+            guardEval.outcome === "coerce" && guardEval.effectiveModeId
+              ? [
+                  guardEval.effectiveModeId,
+                  ...guardEval.candidates.filter((id) => id !== guardEval.effectiveModeId),
+                  undefined,
+                ]
+              : [input.modeId?.trim() || undefined];
         }
-        const modeCandidates: Array<string | undefined> =
-          guardEval.outcome === "coerce" && guardEval.effectiveModeId
-            ? [
-                guardEval.effectiveModeId,
-                ...guardEval.candidates.filter((id) => id !== guardEval.effectiveModeId),
-                undefined,
-              ]
-            : [input.modeId?.trim() || undefined];
+
         const parentAgentId =
           context.agent?.id?.trim() ||
           (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
@@ -1442,6 +1581,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const mergedLabels: Record<string, string> = {
           ...input.labels,
           ...(parentAgentId ? { "paseo.parent-agent-id": parentAgentId } : {}),
+          ...(routingDecision?.leaf ? { [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true" } : {}),
+          ...(routingDecision?.readonly
+            ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" }
+            : {}),
         };
         botTaskService?.beginPluginDispatchCreate(input.workspaceId);
         let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
@@ -1476,6 +1619,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 botId: liveBot.id,
               });
             }
+            const attemptRoutingMeta: AgentRoutingMetadata | null = routingDecision
+              ? (() => {
+                  const nextMeta: AgentRoutingMetadata = { ...routingDecision };
+                  if (candidateMode) {
+                    nextMeta.modeId = candidateMode;
+                  } else {
+                    delete nextMeta.modeId;
+                  }
+                  return nextMeta;
+                })()
+              : null;
             const attemptMetadata: Record<string, string> = {
               [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
               ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
@@ -1485,13 +1639,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ...(attemptModeGuardMeta
                 ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: attemptModeGuardMeta }
                 : {}),
+              ...(attemptRoutingMeta
+                ? { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptRoutingMeta) }
+                : {}),
             };
             try {
               created = await resolvedWs.wsRef.agents.create({
                 config: {
                   provider: providerSpec,
                   ...(candidateMode ? { modeId: candidateMode } : {}),
-                  ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+                  ...(effectiveThinkingOptionId
+                    ? { thinkingOptionId: effectiveThinkingOptionId }
+                    : {}),
                   ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
                 },
                 prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
@@ -1531,6 +1690,40 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           });
         } finally {
           botTaskService?.endPluginDispatchCreate(input.workspaceId);
+        }
+        const finalRoutingDecision: AgentRoutingMetadata | null = routingDecision
+          ? (() => {
+              const nextDecision: AgentRoutingMetadata = { ...routingDecision };
+              if (appliedMode) {
+                nextDecision.modeId = appliedMode;
+              } else {
+                delete nextDecision.modeId;
+              }
+              return nextDecision;
+            })()
+          : null;
+        if (finalRoutingDecision && activeModelRouter) {
+          activeModelRouter.registerActiveRouting(handle.id, finalRoutingDecision);
+          recordBotAudit(usageLedger, liveBot, {
+            category: "workspace_lifecycle",
+            action: "bot.routing.selected",
+            riskLevel: "info",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: formatRoutingDecisionSummary(finalRoutingDecision),
+            detail: JSON.stringify(finalRoutingDecision),
+          });
+          if (finalRoutingDecision.fallbackUsed || finalRoutingDecision.heterogeneousDegraded) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.routing.fallback",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              agentId: handle.id,
+              summary: formatRoutingDecisionSummary(finalRoutingDecision),
+              detail: JSON.stringify(finalRoutingDecision),
+            });
+          }
         }
         if (guardEval.outcome === "coerce") {
           recordBotAudit(usageLedger, liveBot, {
@@ -1582,8 +1775,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           hostId,
           paseo: context.paseo as never,
         });
+        const routingSummaryText = finalRoutingDecision
+          ? `\n${formatRoutingDecisionSummary(finalRoutingDecision)}`
+          : "";
         return {
-          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
+          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.${routingSummaryText}`,
           structuredContent: {
             action: "create",
             agentId: handle.id,
@@ -1592,6 +1788,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
               : {}),
             ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
+            ...(finalRoutingDecision ? { routing: finalRoutingDecision } : {}),
           },
         };
       },
