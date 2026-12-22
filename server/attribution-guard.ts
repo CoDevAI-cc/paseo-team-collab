@@ -46,6 +46,48 @@ import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-
 type PaseoApiType = PluginHandlerContext["paseo"];
 type PermissionRequestType = PluginHookPayload<"agent.permission.before">["request"];
 
+export const MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS = 400;
+
+export interface PermissionHookBlockingDecision {
+  type: "deny";
+  message: string;
+}
+
+export interface HandleAgentPermissionBeforeOptions {
+  blockingDecision?: boolean;
+  refreshTimeoutMs?: number;
+}
+
+interface WorkspaceLookupOptions {
+  preferCurrentSnapshot?: boolean;
+  refreshTimeoutMs?: number;
+  timedOutWorkspaceIds?: Set<string>;
+}
+
+const DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS = 150;
+
+async function awaitWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 const MANAGED_SESSION_ENV_KEYS = [
   "GIT_AUTHOR_NAME",
   "GIT_AUTHOR_EMAIL",
@@ -1344,6 +1386,7 @@ export class AttributionGuard {
   private async lookupWorkspaceById(
     workspaceId: string,
     paseo?: PaseoApiType | null,
+    options?: WorkspaceLookupOptions,
   ): Promise<CachedWorkspaceEntry | null> {
     const cached = this.workspaceById.get(workspaceId);
     if (cached) {
@@ -1354,7 +1397,26 @@ export class AttributionGuard {
     }
     try {
       const handle = paseo.workspaces.ref(workspaceId);
-      const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+      let snap = options?.preferCurrentSnapshot ? (handle.current?.() ?? null) : null;
+      if (!snap && !options?.timedOutWorkspaceIds?.has(workspaceId)) {
+        const refreshPromise = handle.refresh().catch(() => null);
+        if (options?.preferCurrentSnapshot) {
+          const raced = await awaitWithTimeout(
+            refreshPromise,
+            options.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+          );
+          if (raced.timedOut) {
+            options.timedOutWorkspaceIds?.add(workspaceId);
+          } else {
+            snap = raced.value;
+          }
+        } else {
+          snap = await refreshPromise;
+        }
+      }
+      if (!snap && !options?.preferCurrentSnapshot) {
+        snap = handle.current?.() ?? null;
+      }
       if (!snap || snap.archivingAt) return null;
       const cwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
       const owner = parseWorkspaceOwnerMetadata(snap.metadata);
@@ -1370,6 +1432,7 @@ export class AttributionGuard {
   private async lookupWorkspaceByCwd(
     cwd: string | undefined | null,
     paseo?: PaseoApiType | null,
+    options?: WorkspaceLookupOptions,
   ): Promise<CachedWorkspaceEntry | null> {
     if (!cwd) return null;
     const normTarget = normalizeFsPath(cwd);
@@ -1385,7 +1448,20 @@ export class AttributionGuard {
     if (negExpiresAt !== undefined) {
       this.negativeCwdCache.delete(normTarget);
     }
-    await this.syncWorkspacesFromDaemon(paseo, { syncLabels: false });
+    if (options?.preferCurrentSnapshot) {
+      if (options.timedOutWorkspaceIds && options.timedOutWorkspaceIds.size > 0) {
+        return null;
+      }
+      const raced = await awaitWithTimeout(
+        this.syncWorkspacesFromDaemon(paseo, { syncLabels: false }),
+        options.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+      );
+      if (raced.timedOut) {
+        return null;
+      }
+    } else {
+      await this.syncWorkspacesFromDaemon(paseo, { syncLabels: false });
+    }
     const resolved = this.pickCachedWorkspaceForCwd(normTarget);
     if (!resolved) {
       if (this.negativeCwdCache.size >= 500) {
@@ -1425,6 +1501,7 @@ export class AttributionGuard {
     parentAgentId: string | null | undefined,
     paseo?: PaseoApiType | null,
     visited: Set<string> = new Set<string>(),
+    options?: WorkspaceLookupOptions,
   ): Promise<WorkspaceOwnerMetadata | null> {
     const normalizedId = asNonEmptyString(parentAgentId);
     if (!normalizedId || visited.has(normalizedId) || visited.size >= 5) {
@@ -1444,8 +1521,19 @@ export class AttributionGuard {
     if (paseo?.agents?.ref) {
       try {
         const handle = paseo.agents.ref(normalizedId);
-        const raw =
-          handle.current?.() ?? (await handle.refresh?.().catch(() => null))?.agent ?? null;
+        let raw = handle.current?.() ?? null;
+        if (!raw && handle.refresh) {
+          const refreshPromise = handle.refresh().catch(() => null);
+          if (options?.preferCurrentSnapshot) {
+            const raced = await awaitWithTimeout(
+              refreshPromise,
+              options.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+            );
+            raw = raced.timedOut ? null : (raced.value?.agent ?? null);
+          } else {
+            raw = (await refreshPromise)?.agent ?? null;
+          }
+        }
         if (raw) {
           snap = {
             workspaceId: raw.workspaceId ?? null,
@@ -1471,17 +1559,17 @@ export class AttributionGuard {
       const cachedLabels = this.agentLabelsById.get(normalizedId) ?? null;
       const grandParentId = asNonEmptyString(cachedLabels?.["paseo.parent-agent-id"]);
       if (grandParentId) {
-        return this.resolveParentAgentOwner(grandParentId, paseo, visited);
+        return this.resolveParentAgentOwner(grandParentId, paseo, visited, options);
       }
       return null;
     }
 
     let ws: CachedWorkspaceEntry | null = null;
     if (snap.workspaceId) {
-      ws = await this.lookupWorkspaceById(snap.workspaceId, paseo);
+      ws = await this.lookupWorkspaceById(snap.workspaceId, paseo, options);
     }
     if (!ws && snap.cwd) {
-      ws = await this.lookupWorkspaceByCwd(snap.cwd, paseo);
+      ws = await this.lookupWorkspaceByCwd(snap.cwd, paseo, options);
     }
     if (ws?.owner) {
       return ws.owner;
@@ -1513,7 +1601,7 @@ export class AttributionGuard {
       asNonEmptyString(snap.parentAgentId) ??
       asNonEmptyString(effectiveLabels?.["paseo.parent-agent-id"]);
     if (grandParentId) {
-      return this.resolveParentAgentOwner(grandParentId, paseo, visited);
+      return this.resolveParentAgentOwner(grandParentId, paseo, visited, options);
     }
 
     return null;
@@ -1530,6 +1618,7 @@ export class AttributionGuard {
       labels?: Readonly<Record<string, string>> | null;
     },
     paseo?: PaseoApiType | null,
+    options?: WorkspaceLookupOptions,
   ): Promise<{
     owner: WorkspaceOwnerMetadata | null;
     workspaceId: string | null;
@@ -1545,13 +1634,13 @@ export class AttributionGuard {
 
     let ws: CachedWorkspaceEntry | null = null;
     if (resolvedWorkspaceId) {
-      ws = await this.lookupWorkspaceById(resolvedWorkspaceId, paseo);
+      ws = await this.lookupWorkspaceById(resolvedWorkspaceId, paseo, options);
       if (ws && !resolvedCwd && ws.cwd) {
         resolvedCwd = ws.cwd;
       }
     }
     if (!ws && resolvedCwd) {
-      ws = await this.lookupWorkspaceByCwd(resolvedCwd, paseo);
+      ws = await this.lookupWorkspaceByCwd(resolvedCwd, paseo, options);
       if (ws && !resolvedWorkspaceId) {
         resolvedWorkspaceId = ws.workspaceId;
       }
@@ -1587,7 +1676,12 @@ export class AttributionGuard {
         asNonEmptyString(effectiveLabels?.["paseo.parent-agent-id"]);
       if (parentAgentId) {
         const visited = new Set<string>([agent.id]);
-        const parentOwner = await this.resolveParentAgentOwner(parentAgentId, paseo, visited);
+        const parentOwner = await this.resolveParentAgentOwner(
+          parentAgentId,
+          paseo,
+          visited,
+          options,
+        );
         if (parentOwner) {
           this.agentOwnerById.set(agent.id, parentOwner);
           return {
@@ -2625,23 +2719,66 @@ export class AttributionGuard {
     workspaceId: string | null | undefined,
     cwd: string | null | undefined,
     paseo?: PaseoApiType | null,
+    options?: WorkspaceLookupOptions,
   ): Promise<MigratedToMetadata | null> {
     if (workspaceId) {
       if (paseo?.workspaces?.ref) {
         try {
           const handle = paseo.workspaces.ref(workspaceId);
-          const snap = (await handle.refresh?.().catch(() => null)) ?? handle.current?.() ?? null;
-          if (snap && !snap.archivingAt) {
-            const migrated = parseWorkspaceMigratedToMetadata(snap.metadata);
-            const snapCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? cwd ?? "";
-            this.cacheWorkspace(
-              workspaceId,
-              snapCwd,
-              parseWorkspaceOwnerMetadata(snap.metadata),
-              parseWorkspacePendingTeamMetadata(snap.metadata),
-              migrated,
-            );
-            return migrated;
+          if (options?.preferCurrentSnapshot) {
+            const currentSnap = handle.current?.() ?? null;
+            if (currentSnap && !currentSnap.archivingAt) {
+              const migrated = parseWorkspaceMigratedToMetadata(currentSnap.metadata);
+              const snapCwd =
+                currentSnap.workspaceDirectory ?? currentSnap.projectRootPath ?? cwd ?? "";
+              this.cacheWorkspace(
+                workspaceId,
+                snapCwd,
+                parseWorkspaceOwnerMetadata(currentSnap.metadata),
+                parseWorkspacePendingTeamMetadata(currentSnap.metadata),
+                migrated,
+              );
+              return migrated;
+            }
+            const cached = this.workspaceById.get(workspaceId);
+            if (cached) {
+              return cached.migratedTo;
+            }
+            if (!options.timedOutWorkspaceIds?.has(workspaceId) && handle.refresh) {
+              const raced = await awaitWithTimeout(
+                handle.refresh().catch(() => null),
+                options.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+              );
+              if (raced.timedOut) {
+                options.timedOutWorkspaceIds?.add(workspaceId);
+              } else if (raced.value && !raced.value.archivingAt) {
+                const snap = raced.value;
+                const migrated = parseWorkspaceMigratedToMetadata(snap.metadata);
+                const snapCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? cwd ?? "";
+                this.cacheWorkspace(
+                  workspaceId,
+                  snapCwd,
+                  parseWorkspaceOwnerMetadata(snap.metadata),
+                  parseWorkspacePendingTeamMetadata(snap.metadata),
+                  migrated,
+                );
+                return migrated;
+              }
+            }
+          } else {
+            const snap = (await handle.refresh?.().catch(() => null)) ?? handle.current?.() ?? null;
+            if (snap && !snap.archivingAt) {
+              const migrated = parseWorkspaceMigratedToMetadata(snap.metadata);
+              const snapCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? cwd ?? "";
+              this.cacheWorkspace(
+                workspaceId,
+                snapCwd,
+                parseWorkspaceOwnerMetadata(snap.metadata),
+                parseWorkspacePendingTeamMetadata(snap.metadata),
+                migrated,
+              );
+              return migrated;
+            }
           }
         } catch {
           // Fall back to cache
@@ -2653,7 +2790,7 @@ export class AttributionGuard {
       }
     }
     if (cwd) {
-      const ws = await this.lookupWorkspaceByCwd(cwd, paseo);
+      const ws = await this.lookupWorkspaceByCwd(cwd, paseo, options);
       if (ws) {
         return ws.migratedTo;
       }
@@ -3030,11 +3167,22 @@ export class AttributionGuard {
   async handleAgentPermissionBefore(
     payload: PluginHookPayload<"agent.permission.before">,
     context: PluginHookContext,
-  ): Promise<void> {
+    options?: HandleAgentPermissionBeforeOptions,
+  ): Promise<PermissionHookBlockingDecision | undefined> {
     const command = extractCommandFromPermissionRequest(payload.request);
     if (!command || !isProtectedGitWriteCommand(command)) {
-      return;
+      return undefined;
     }
+
+    const blockingDecision = options?.blockingDecision === true;
+    const lookupOptions: WorkspaceLookupOptions | undefined = blockingDecision
+      ? {
+          preferCurrentSnapshot: true,
+          refreshTimeoutMs:
+            options?.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+          timedOutWorkspaceIds: new Set<string>(),
+        }
+      : undefined;
 
     const agent: PluginHookAgent = payload.agent;
     let labels = this.agentLabelsById.get(agent.id);
@@ -3043,8 +3191,19 @@ export class AttributionGuard {
     if (!labels && context.paseo?.agents?.ref) {
       try {
         const handle = context.paseo.agents.ref(agent.id);
-        const snap =
-          handle.current?.() ?? (await handle.refresh().catch(() => null))?.agent ?? null;
+        let snap = handle.current?.() ?? null;
+        if (!snap) {
+          const refreshPromise = handle.refresh().catch(() => null);
+          if (blockingDecision && lookupOptions) {
+            const raced = await awaitWithTimeout(
+              refreshPromise,
+              lookupOptions.refreshTimeoutMs ?? DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS,
+            );
+            snap = raced.timedOut ? null : (raced.value?.agent ?? null);
+          } else {
+            snap = (await refreshPromise)?.agent ?? null;
+          }
+        }
         if (snap?.labels && Object.keys(snap.labels).length > 0) {
           labels = snap.labels;
           this.agentLabelsById.set(agent.id, { ...snap.labels });
@@ -3072,22 +3231,18 @@ export class AttributionGuard {
         labels,
       },
       context.paseo,
+      lookupOptions,
     );
 
     const migratedTo = await this.resolveWorkspaceMigratedTo(
       workspaceId ?? agent.workspaceId,
       cwd ?? agent.cwd,
       context.paseo,
+      lookupOptions,
     );
-    if (migratedTo && context.paseo?.agents?.ref) {
-      try {
-        await context.paseo.agents.ref(agent.id).respondToPermission({
-          requestId: payload.request.id,
-          response: {
-            behavior: "deny",
-            message: buildMigratedPermissionDenyMessage(migratedTo),
-          },
-        });
+    if (migratedTo) {
+      const denyMessage = buildMigratedPermissionDenyMessage(migratedTo);
+      if (blockingDecision) {
         this.onPermissionBlocked?.({
           requestId: payload.request.id,
           agentId: agent.id,
@@ -3097,19 +3252,43 @@ export class AttributionGuard {
           command,
           denyReason: "migrated",
         });
-      } catch {
-        // Ignore permission race if already resolved
+        return {
+          type: "deny",
+          message: denyMessage.slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS),
+        };
       }
-      return;
+      if (context.paseo?.agents?.ref) {
+        try {
+          await context.paseo.agents.ref(agent.id).respondToPermission({
+            requestId: payload.request.id,
+            response: {
+              behavior: "deny",
+              message: denyMessage,
+            },
+          });
+          this.onPermissionBlocked?.({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: workspaceId ?? agent.workspaceId,
+            ownerId: owner?.id ?? null,
+            ownerName: owner?.name ?? null,
+            command,
+            denyReason: "migrated",
+          });
+        } catch {
+          // Ignore permission race if already resolved
+        }
+      }
+      return undefined;
     }
 
     const policies = this.getPolicies();
     if (!policies.blockUnclaimedGitCommitPush) {
-      return;
+      return undefined;
     }
 
     if (owner?.kind === "bot") {
-      return;
+      return undefined;
     }
 
     let denyReason: "unclaimed" | "shared_main_checkout" | null = null;
@@ -3122,8 +3301,29 @@ export class AttributionGuard {
       }
     }
 
-    if (!denyReason || !context.paseo?.agents?.ref) {
-      return;
+    if (!denyReason) {
+      return undefined;
+    }
+
+    const denyMessage = buildPermissionDenyMessage(denyReason);
+    if (blockingDecision) {
+      this.onPermissionBlocked?.({
+        requestId: payload.request.id,
+        agentId: agent.id,
+        workspaceId: workspaceId ?? agent.workspaceId,
+        ownerId: owner?.id ?? null,
+        ownerName: owner?.name ?? null,
+        command,
+        denyReason,
+      });
+      return {
+        type: "deny",
+        message: denyMessage.slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS),
+      };
+    }
+
+    if (!context.paseo?.agents?.ref) {
+      return undefined;
     }
 
     try {
@@ -3131,7 +3331,7 @@ export class AttributionGuard {
         requestId: payload.request.id,
         response: {
           behavior: "deny",
-          message: buildPermissionDenyMessage(denyReason),
+          message: denyMessage,
         },
       });
       this.onPermissionBlocked?.({
@@ -3146,6 +3346,7 @@ export class AttributionGuard {
     } catch {
       // Ignore permission race if already resolved
     }
+    return undefined;
   }
 
   async evaluateWorkspaceGuardState(
