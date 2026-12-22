@@ -428,6 +428,7 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
+    excludeDataDir: secretStore.dataDir,
   });
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
@@ -496,6 +497,7 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     estimateTurnCost: (input) => modelsDevPricing.estimateTurnCost(input),
   });
+  botTaskService.setUsageLedger(usageLedger);
 
   const recordPolicyDiffAudit = (prev: TeamCollabSettings, next: TeamCollabSettings): void => {
     const policyKeys = [
@@ -1034,10 +1036,14 @@ export default function contribute(
   };
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
   const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
+  const WAITING_PR_RECONCILE_INTERVAL_MS = 30 * 60_000;
+  const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
+  let lastWaitingPrReconcileMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
+  let waitingPrReconcileInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -1085,6 +1091,21 @@ export default function contribute(
           console.warn("[TeamCollab] Task-completed human thread sweep failed:", err);
         } finally {
           taskCompletedSweepInFlight = false;
+        }
+      }
+      const waitingPrDue =
+        lastWaitingPrReconcileMs === 0
+          ? nowMs - daemonStartedAtMs >= WAITING_PR_RECONCILE_INITIAL_DELAY_MS
+          : nowMs - lastWaitingPrReconcileMs >= WAITING_PR_RECONCILE_INTERVAL_MS;
+      if (paseo && !waitingPrReconcileInFlight && waitingPrDue) {
+        waitingPrReconcileInFlight = true;
+        lastWaitingPrReconcileMs = nowMs;
+        try {
+          await botTaskService.reconcileWaitingPrTasks({ paseo, nowMs });
+        } catch (err) {
+          console.warn("[TeamCollab] Waiting PR task reconciliation failed:", err);
+        } finally {
+          waitingPrReconcileInFlight = false;
         }
       }
     },

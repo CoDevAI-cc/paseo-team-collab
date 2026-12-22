@@ -5681,6 +5681,26 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
+  listWaitingTasksForPrReconcile(limit = 50): BotTaskDbRow[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*
+         FROM bot_tasks t
+         WHERE t.status = 'waiting'
+           AND EXISTS (
+             SELECT 1
+             FROM bot_task_deliverables d
+             WHERE d.task_id = t.task_id AND d.kind = 'pr'
+           )
+         ORDER BY t.updated_at ASC, t.task_id ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBotTaskRow(r));
+  }
+
   listTasks(filters: {
     ownerBotIds?: readonly string[];
     requesterId?: string;
