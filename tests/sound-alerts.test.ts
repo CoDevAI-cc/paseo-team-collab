@@ -1172,6 +1172,7 @@ describe("shared/sound-alerts", () => {
 
       // 4. Permission hooks: tool + question + plan + guard-blocked high risk
       const permBefore = hookHandlers.get("agent.permission.before")!;
+      const flushPermissionAlert = () => new Promise<void>((resolve) => setImmediate(resolve));
       await permBefore(
         {
           agent,
@@ -1184,6 +1185,7 @@ describe("shared/sound-alerts", () => {
         },
         ctx,
       );
+      await flushPermissionAlert();
       await permBefore(
         {
           agent,
@@ -1191,6 +1193,7 @@ describe("shared/sound-alerts", () => {
         },
         ctx,
       );
+      await flushPermissionAlert();
       await permBefore(
         {
           agent,
@@ -1198,6 +1201,7 @@ describe("shared/sound-alerts", () => {
         },
         ctx,
       );
+      await flushPermissionAlert();
       await permBefore(
         {
           agent: { ...agent, id: "ag_unclaimed", workspaceId: "ws_unclaimed" },
@@ -1210,6 +1214,7 @@ describe("shared/sound-alerts", () => {
         },
         ctx,
       );
+      await flushPermissionAlert();
       expect(permissionResponses.some((r) => r.requestId === "req_blocked_commit")).toBe(true);
 
       // 5. Handoff create RPC -> waiting.handoff

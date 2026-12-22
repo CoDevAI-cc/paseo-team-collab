@@ -1,4 +1,4 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { definePermittedRpc, definePermittedSubscription } from "./rpc-permissions.js";
 import { z } from "zod";
 import {
   BotTaskAcceptanceCriterionInputSchema,
@@ -66,8 +66,9 @@ const SecretValuesMapInput = z
   .record(z.string().trim().min(1).max(128), z.string().max(8192))
   .optional();
 
-export const teamCollabBotsListRpc = defineRpc({
+export const teamCollabBotsListRpc = definePermittedRpc({
   name: "team_collab.bots.list.request",
+  permissions: ["daemon.read", "workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -82,8 +83,9 @@ export const teamCollabBotsListRpc = defineRpc({
 export type TeamCollabBotsListInput = z.infer<typeof teamCollabBotsListRpc.input>;
 export type TeamCollabBotsListOutput = z.infer<typeof teamCollabBotsListRpc.output>;
 
-export const teamCollabBotsInboxRpc = defineRpc({
+export const teamCollabBotsInboxRpc = definePermittedRpc({
   name: "team_collab.bots.inbox.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -101,8 +103,9 @@ export const teamCollabBotsInboxRpc = defineRpc({
 export type TeamCollabBotsInboxInput = z.infer<typeof teamCollabBotsInboxRpc.input>;
 export type TeamCollabBotsInboxOutput = z.infer<typeof teamCollabBotsInboxRpc.output>;
 
-export const teamCollabBotsGetRpc = defineRpc({
+export const teamCollabBotsGetRpc = definePermittedRpc({
   name: "team_collab.bots.get.request",
+  permissions: ["daemon.read", "workspace.read"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: ActorMemberIdInput,
@@ -157,8 +160,9 @@ export const TeamCollabBotsCreateInputSchema = z.object({
   inlineSecretValues: SecretValuesMapInput,
 });
 
-export const teamCollabBotsCreateRpc = defineRpc({
+export const teamCollabBotsCreateRpc = definePermittedRpc({
   name: "team_collab.bots.create.request",
+  permissions: ["daemon.manage"],
   input: TeamCollabBotsCreateInputSchema,
   output: z.object({
     ok: z.boolean(),
@@ -168,8 +172,9 @@ export const teamCollabBotsCreateRpc = defineRpc({
 export type TeamCollabBotsCreateInput = z.infer<typeof teamCollabBotsCreateRpc.input>;
 export type TeamCollabBotsCreateOutput = z.infer<typeof teamCollabBotsCreateRpc.output>;
 
-export const teamCollabBotsUpdateRpc = defineRpc({
+export const teamCollabBotsUpdateRpc = definePermittedRpc({
   name: "team_collab.bots.update.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -208,8 +213,9 @@ export const teamCollabBotsUpdateRpc = defineRpc({
 export type TeamCollabBotsUpdateInput = z.infer<typeof teamCollabBotsUpdateRpc.input>;
 export type TeamCollabBotsUpdateOutput = z.infer<typeof teamCollabBotsUpdateRpc.output>;
 
-export const teamCollabBotsDeleteRpc = defineRpc({
+export const teamCollabBotsDeleteRpc = definePermittedRpc({
   name: "team_collab.bots.delete.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -223,8 +229,9 @@ export const teamCollabBotsDeleteRpc = defineRpc({
 export type TeamCollabBotsDeleteInput = z.infer<typeof teamCollabBotsDeleteRpc.input>;
 export type TeamCollabBotsDeleteOutput = z.infer<typeof teamCollabBotsDeleteRpc.output>;
 
-export const teamCollabBotsEnsurePrimaryRpc = defineRpc({
+export const teamCollabBotsEnsurePrimaryRpc = definePermittedRpc({
   name: "team_collab.bots.ensure_primary.request",
+  permissions: ["workspace.write"],
   input: z.object({
     actorMemberId: z.string().trim().min(1).max(64),
     claimBotId: BotIdSchema.nullable().optional(),
@@ -244,8 +251,9 @@ export type TeamCollabBotsEnsurePrimaryOutput = z.infer<
   typeof teamCollabBotsEnsurePrimaryRpc.output
 >;
 
-export const teamCollabBotsBrainReadRpc = defineRpc({
+export const teamCollabBotsBrainReadRpc = definePermittedRpc({
   name: "team_collab.bots.brain_read.request",
+  permissions: ["workspace.read"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: ActorMemberIdInput,
@@ -278,8 +286,9 @@ export const teamCollabBotsBrainReadRpc = defineRpc({
 export type TeamCollabBotsBrainReadInput = z.infer<typeof teamCollabBotsBrainReadRpc.input>;
 export type TeamCollabBotsBrainReadOutput = z.infer<typeof teamCollabBotsBrainReadRpc.output>;
 
-export const teamCollabBotsBrainSaveRpc = defineRpc({
+export const teamCollabBotsBrainSaveRpc = definePermittedRpc({
   name: "team_collab.bots.brain_save.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -302,8 +311,9 @@ export const teamCollabBotsBrainSaveRpc = defineRpc({
 export type TeamCollabBotsBrainSaveInput = z.infer<typeof teamCollabBotsBrainSaveRpc.input>;
 export type TeamCollabBotsBrainSaveOutput = z.infer<typeof teamCollabBotsBrainSaveRpc.output>;
 
-export const teamCollabBotsMemorySearchRpc = defineRpc({
+export const teamCollabBotsMemorySearchRpc = definePermittedRpc({
   name: "team_collab.bots.memory_search.request",
+  permissions: ["workspace.read"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: ActorMemberIdInput,
@@ -324,8 +334,9 @@ export const teamCollabBotsMemorySearchRpc = defineRpc({
 export type TeamCollabBotsMemorySearchInput = z.infer<typeof teamCollabBotsMemorySearchRpc.input>;
 export type TeamCollabBotsMemorySearchOutput = z.infer<typeof teamCollabBotsMemorySearchRpc.output>;
 
-export const teamCollabBotsMemoryDeleteRpc = defineRpc({
+export const teamCollabBotsMemoryDeleteRpc = definePermittedRpc({
   name: "team_collab.bots.memory_delete.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -340,8 +351,9 @@ export const teamCollabBotsMemoryDeleteRpc = defineRpc({
 export type TeamCollabBotsMemoryDeleteInput = z.infer<typeof teamCollabBotsMemoryDeleteRpc.input>;
 export type TeamCollabBotsMemoryDeleteOutput = z.infer<typeof teamCollabBotsMemoryDeleteRpc.output>;
 
-export const teamCollabBotsAvatarUploadRpc = defineRpc({
+export const teamCollabBotsAvatarUploadRpc = definePermittedRpc({
   name: "team_collab.bots.avatar_upload.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -359,8 +371,9 @@ export const teamCollabBotsAvatarUploadRpc = defineRpc({
 export type TeamCollabBotsAvatarUploadInput = z.infer<typeof teamCollabBotsAvatarUploadRpc.input>;
 export type TeamCollabBotsAvatarUploadOutput = z.infer<typeof teamCollabBotsAvatarUploadRpc.output>;
 
-export const teamCollabBotsThreadCreateRpc = defineRpc({
+export const teamCollabBotsThreadCreateRpc = definePermittedRpc({
   name: "team_collab.bots.thread_create.request",
+  permissions: ["workspace.write"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -375,8 +388,9 @@ export const teamCollabBotsThreadCreateRpc = defineRpc({
 export type TeamCollabBotsThreadCreateInput = z.infer<typeof teamCollabBotsThreadCreateRpc.input>;
 export type TeamCollabBotsThreadCreateOutput = z.infer<typeof teamCollabBotsThreadCreateRpc.output>;
 
-export const teamCollabBotsSendRpc = defineRpc({
+export const teamCollabBotsSendRpc = definePermittedRpc({
   name: "team_collab.bots.send.request",
+  permissions: ["workspace.write"],
   input: z.object({
     botId: BotIdSchema,
     threadId: z.string().trim().min(1).max(128).optional(),
@@ -392,8 +406,9 @@ export const teamCollabBotsSendRpc = defineRpc({
 export type TeamCollabBotsSendInput = z.infer<typeof teamCollabBotsSendRpc.input>;
 export type TeamCollabBotsSendOutput = z.infer<typeof teamCollabBotsSendRpc.output>;
 
-export const teamCollabMcpRegistryListRpc = defineRpc({
+export const teamCollabMcpRegistryListRpc = definePermittedRpc({
   name: "team_collab.mcp.registry_list.request",
+  permissions: ["daemon.read", "workspace.read"],
   input: z.object({}).optional().default({}),
   output: z.object({
     templates: z.array(BotMcpServerEntrySchema),
@@ -402,8 +417,9 @@ export const teamCollabMcpRegistryListRpc = defineRpc({
 });
 export type TeamCollabMcpRegistryListOutput = z.infer<typeof teamCollabMcpRegistryListRpc.output>;
 
-export const teamCollabMcpRegistryUpsertRpc = defineRpc({
+export const teamCollabMcpRegistryUpsertRpc = definePermittedRpc({
   name: "team_collab.mcp.registry_upsert.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     template: BotMcpServerEntrySchema,
     secretValues: SecretValuesMapInput,
@@ -419,8 +435,9 @@ export type TeamCollabMcpRegistryUpsertOutput = z.infer<
   typeof teamCollabMcpRegistryUpsertRpc.output
 >;
 
-export const teamCollabMcpRegistryRemoveRpc = defineRpc({
+export const teamCollabMcpRegistryRemoveRpc = definePermittedRpc({
   name: "team_collab.mcp.registry_remove.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     templateId: BotIdSchema,
     deleteSecretKeys: z.array(z.string().trim().min(1).max(128)).max(20).optional(),
@@ -437,8 +454,9 @@ export type TeamCollabMcpRegistryRemoveOutput = z.infer<
   typeof teamCollabMcpRegistryRemoveRpc.output
 >;
 
-export const teamCollabMcpRegistryTestRpc = defineRpc({
+export const teamCollabMcpRegistryTestRpc = definePermittedRpc({
   name: "team_collab.mcp.registry_test.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     templateId: BotIdSchema,
   }),
@@ -457,8 +475,9 @@ export const teamCollabMcpRegistryTestRpc = defineRpc({
 export type TeamCollabMcpRegistryTestInput = z.infer<typeof teamCollabMcpRegistryTestRpc.input>;
 export type TeamCollabMcpRegistryTestOutput = z.infer<typeof teamCollabMcpRegistryTestRpc.output>;
 
-export const teamCollabBotsSkillSaveRpc = defineRpc({
+export const teamCollabBotsSkillSaveRpc = definePermittedRpc({
   name: "team_collab.bots.skill_save.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -473,8 +492,9 @@ export const teamCollabBotsSkillSaveRpc = defineRpc({
 export type TeamCollabBotsSkillSaveInput = z.infer<typeof teamCollabBotsSkillSaveRpc.input>;
 export type TeamCollabBotsSkillSaveOutput = z.infer<typeof teamCollabBotsSkillSaveRpc.output>;
 
-export const teamCollabBotsSkillDeleteRpc = defineRpc({
+export const teamCollabBotsSkillDeleteRpc = definePermittedRpc({
   name: "team_collab.bots.skill_delete.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -489,8 +509,9 @@ export const teamCollabBotsSkillDeleteRpc = defineRpc({
 export type TeamCollabBotsSkillDeleteInput = z.infer<typeof teamCollabBotsSkillDeleteRpc.input>;
 export type TeamCollabBotsSkillDeleteOutput = z.infer<typeof teamCollabBotsSkillDeleteRpc.output>;
 
-export const teamCollabBotsTriggerRunRpc = defineRpc({
+export const teamCollabBotsTriggerRunRpc = definePermittedRpc({
   name: "team_collab.bots.trigger_run.request",
+  permissions: ["automation.manage", "daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -508,8 +529,9 @@ export const teamCollabBotsTriggerRunRpc = defineRpc({
 export type TeamCollabBotsTriggerRunInput = z.infer<typeof teamCollabBotsTriggerRunRpc.input>;
 export type TeamCollabBotsTriggerRunOutput = z.infer<typeof teamCollabBotsTriggerRunRpc.output>;
 
-export const teamCollabBotsGuardrailResetRpc = defineRpc({
+export const teamCollabBotsGuardrailResetRpc = definePermittedRpc({
   name: "team_collab.bots.guardrail_reset.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -527,8 +549,9 @@ export type TeamCollabBotsGuardrailResetOutput = z.infer<
   typeof teamCollabBotsGuardrailResetRpc.output
 >;
 
-export const teamCollabBotsWebhookTestRpc = defineRpc({
+export const teamCollabBotsWebhookTestRpc = definePermittedRpc({
   name: "team_collab.bots.webhook_test.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -544,8 +567,9 @@ export const teamCollabBotsWebhookTestRpc = defineRpc({
 export type TeamCollabBotsWebhookTestInput = z.infer<typeof teamCollabBotsWebhookTestRpc.input>;
 export type TeamCollabBotsWebhookTestOutput = z.infer<typeof teamCollabBotsWebhookTestRpc.output>;
 
-export const teamCollabBotsThreadUpdateRpc = defineRpc({
+export const teamCollabBotsThreadUpdateRpc = definePermittedRpc({
   name: "team_collab.bots.thread_update.request",
+  permissions: ["workspace.write"],
   input: z.object({
     botId: BotIdSchema,
     threadId: z.string().trim().min(1).max(128),
@@ -566,8 +590,9 @@ export const teamCollabBotsThreadUpdateRpc = defineRpc({
 export type TeamCollabBotsThreadUpdateInput = z.infer<typeof teamCollabBotsThreadUpdateRpc.input>;
 export type TeamCollabBotsThreadUpdateOutput = z.infer<typeof teamCollabBotsThreadUpdateRpc.output>;
 
-export const teamCollabBotsThreadsBatchArchiveRpc = defineRpc({
+export const teamCollabBotsThreadsBatchArchiveRpc = definePermittedRpc({
   name: "team_collab.bots.threads_batch_archive.request",
+  permissions: ["workspace.write"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -602,8 +627,9 @@ export type TeamCollabBotsThreadsBatchArchiveOutput = z.infer<
   typeof teamCollabBotsThreadsBatchArchiveRpc.output
 >;
 
-export const teamCollabBotsEvolutionResolveRpc = defineRpc({
+export const teamCollabBotsEvolutionResolveRpc = definePermittedRpc({
   name: "team_collab.bots.evolution_resolve.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     proposalId: z.string().trim().min(1).max(64),
@@ -625,8 +651,9 @@ export type TeamCollabBotsEvolutionResolveOutput = z.infer<
   typeof teamCollabBotsEvolutionResolveRpc.output
 >;
 
-export const teamCollabBotsEvolutionListPendingRpc = defineRpc({
+export const teamCollabBotsEvolutionListPendingRpc = definePermittedRpc({
   name: "team_collab.bots.evolution_list_pending.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -646,8 +673,9 @@ export type TeamCollabBotsEvolutionListPendingOutput = z.infer<
   typeof teamCollabBotsEvolutionListPendingRpc.output
 >;
 
-export const teamCollabBotsEvolutionBatchAcceptRpc = defineRpc({
+export const teamCollabBotsEvolutionBatchAcceptRpc = definePermittedRpc({
   name: "team_collab.bots.evolution_batch_accept.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     proposalIds: z.array(z.string().trim().min(1).max(64)).min(1).max(100),
@@ -667,8 +695,9 @@ export type TeamCollabBotsEvolutionBatchAcceptOutput = z.infer<
   typeof teamCollabBotsEvolutionBatchAcceptRpc.output
 >;
 
-export const teamCollabTextOptimizeRpc = defineRpc({
+export const teamCollabTextOptimizeRpc = definePermittedRpc({
   name: "team_collab.text.optimize.request",
+  permissions: ["workspace.write"],
   input: z.object({
     fieldKind: TextOptimizeFieldKindSchema,
     currentText: z.string().max(65536).default(""),
@@ -692,8 +721,9 @@ export const teamCollabTextOptimizeRpc = defineRpc({
 export type TeamCollabTextOptimizeInput = z.infer<typeof teamCollabTextOptimizeRpc.input>;
 export type TeamCollabTextOptimizeOutput = z.infer<typeof teamCollabTextOptimizeRpc.output>;
 
-export const teamCollabBotsMarkReadRpc = defineRpc({
+export const teamCollabBotsMarkReadRpc = definePermittedRpc({
   name: "team_collab.bots.mark_read.request",
+  permissions: ["workspace.write"],
   input: z.object({
     botId: BotIdSchema,
     threadId: z.string().trim().min(1).max(128).optional(),
@@ -707,8 +737,9 @@ export const teamCollabBotsMarkReadRpc = defineRpc({
 export type TeamCollabBotsMarkReadInput = z.infer<typeof teamCollabBotsMarkReadRpc.input>;
 export type TeamCollabBotsMarkReadOutput = z.infer<typeof teamCollabBotsMarkReadRpc.output>;
 
-export const teamCollabAgentBotsGetRpc = defineRpc({
+export const teamCollabAgentBotsGetRpc = definePermittedRpc({
   name: "team_collab.agent_bots.get.request",
+  permissions: ["workspace.read"],
   input: z.object({
     agentId: z.string().trim().min(1).max(128),
     actorMemberId: ActorMemberIdInput,
@@ -728,8 +759,9 @@ export const teamCollabAgentBotsGetRpc = defineRpc({
 export type TeamCollabAgentBotsGetInput = z.infer<typeof teamCollabAgentBotsGetRpc.input>;
 export type TeamCollabAgentBotsGetOutput = z.infer<typeof teamCollabAgentBotsGetRpc.output>;
 
-export const teamCollabAgentBotsSetRpc = defineRpc({
+export const teamCollabAgentBotsSetRpc = definePermittedRpc({
   name: "team_collab.agent_bots.set.request",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().trim().min(1).max(128).optional(),
     syncNonce: z.string().trim().min(1).max(128).optional(),
@@ -757,8 +789,9 @@ export const teamCollabAgentBotsSetRpc = defineRpc({
 export type TeamCollabAgentBotsSetInput = z.infer<typeof teamCollabAgentBotsSetRpc.input>;
 export type TeamCollabAgentBotsSetOutput = z.infer<typeof teamCollabAgentBotsSetRpc.output>;
 
-export const teamCollabBotsProfileGetRpc = defineRpc({
+export const teamCollabBotsProfileGetRpc = definePermittedRpc({
   name: "team_collab.bots.profile_get.request",
+  permissions: ["workspace.read"],
   input: z.object({
     scope: BotProfileScopeSchema,
     targetId: z.string().trim().min(1).max(64),
@@ -775,8 +808,9 @@ export const teamCollabBotsProfileGetRpc = defineRpc({
 export type TeamCollabBotsProfileGetInput = z.infer<typeof teamCollabBotsProfileGetRpc.input>;
 export type TeamCollabBotsProfileGetOutput = z.infer<typeof teamCollabBotsProfileGetRpc.output>;
 
-export const teamCollabBotsProfileSaveRpc = defineRpc({
+export const teamCollabBotsProfileSaveRpc = definePermittedRpc({
   name: "team_collab.bots.profile_save.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     scope: BotProfileScopeSchema,
     targetId: z.string().trim().min(1).max(64),
@@ -794,8 +828,9 @@ export const teamCollabBotsProfileSaveRpc = defineRpc({
 export type TeamCollabBotsProfileSaveInput = z.infer<typeof teamCollabBotsProfileSaveRpc.input>;
 export type TeamCollabBotsProfileSaveOutput = z.infer<typeof teamCollabBotsProfileSaveRpc.output>;
 
-export const teamCollabBotsKnowledgeReadRpc = defineRpc({
+export const teamCollabBotsKnowledgeReadRpc = definePermittedRpc({
   name: "team_collab.bots.knowledge_read.request",
+  permissions: ["workspace.read"],
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
@@ -817,8 +852,9 @@ export type TeamCollabBotsKnowledgeReadOutput = z.infer<
   typeof teamCollabBotsKnowledgeReadRpc.output
 >;
 
-export const teamCollabBotsKnowledgeSaveRpc = defineRpc({
+export const teamCollabBotsKnowledgeSaveRpc = definePermittedRpc({
   name: "team_collab.bots.knowledge_save.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
@@ -837,8 +873,9 @@ export type TeamCollabBotsKnowledgeSaveOutput = z.infer<
   typeof teamCollabBotsKnowledgeSaveRpc.output
 >;
 
-export const teamCollabBotsKnowledgeDeleteRpc = defineRpc({
+export const teamCollabBotsKnowledgeDeleteRpc = definePermittedRpc({
   name: "team_collab.bots.knowledge_delete.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
@@ -858,8 +895,9 @@ export type TeamCollabBotsKnowledgeDeleteOutput = z.infer<
   typeof teamCollabBotsKnowledgeDeleteRpc.output
 >;
 
-export const teamCollabBotsSkillFileReadRpc = defineRpc({
+export const teamCollabBotsSkillFileReadRpc = definePermittedRpc({
   name: "team_collab.bots.skill_file_read.request",
+  permissions: ["workspace.read"],
   input: z.object({
     botId: BotIdSchema,
     skillId: BotIdSchema,
@@ -880,8 +918,9 @@ export type TeamCollabBotsSkillFileReadOutput = z.infer<
   typeof teamCollabBotsSkillFileReadRpc.output
 >;
 
-export const teamCollabBotsSkillFileSaveRpc = defineRpc({
+export const teamCollabBotsSkillFileSaveRpc = definePermittedRpc({
   name: "team_collab.bots.skill_file_save.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     skillId: BotIdSchema,
@@ -899,8 +938,9 @@ export type TeamCollabBotsSkillFileSaveOutput = z.infer<
   typeof teamCollabBotsSkillFileSaveRpc.output
 >;
 
-export const teamCollabBotsSkillFileDeleteRpc = defineRpc({
+export const teamCollabBotsSkillFileDeleteRpc = definePermittedRpc({
   name: "team_collab.bots.skill_file_delete.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     skillId: BotIdSchema,
@@ -920,8 +960,9 @@ export type TeamCollabBotsSkillFileDeleteOutput = z.infer<
   typeof teamCollabBotsSkillFileDeleteRpc.output
 >;
 
-export const teamCollabBotsMemoryFoldRpc = defineRpc({
+export const teamCollabBotsMemoryFoldRpc = definePermittedRpc({
   name: "team_collab.bots.memory_fold.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -940,8 +981,9 @@ export const teamCollabBotsMemoryFoldRpc = defineRpc({
 export type TeamCollabBotsMemoryFoldInput = z.infer<typeof teamCollabBotsMemoryFoldRpc.input>;
 export type TeamCollabBotsMemoryFoldOutput = z.infer<typeof teamCollabBotsMemoryFoldRpc.output>;
 
-export const teamCollabBotsTasksListRpc = defineRpc({
+export const teamCollabBotsTasksListRpc = definePermittedRpc({
   name: "team_collab.bots.tasks_list.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -974,8 +1016,9 @@ export const teamCollabBotsTasksListRpc = defineRpc({
 export type TeamCollabBotsTasksListInput = z.infer<typeof teamCollabBotsTasksListRpc.input>;
 export type TeamCollabBotsTasksListOutput = z.infer<typeof teamCollabBotsTasksListRpc.output>;
 
-export const teamCollabBotsTaskGetRpc = defineRpc({
+export const teamCollabBotsTaskGetRpc = definePermittedRpc({
   name: "team_collab.bots.task_get.request",
+  permissions: ["workspace.read"],
   input: z.object({
     actorMemberId: ActorMemberIdInput,
     taskId: BotTaskIdSchema,
@@ -989,8 +1032,9 @@ export const teamCollabBotsTaskGetRpc = defineRpc({
 export type TeamCollabBotsTaskGetInput = z.infer<typeof teamCollabBotsTaskGetRpc.input>;
 export type TeamCollabBotsTaskGetOutput = z.infer<typeof teamCollabBotsTaskGetRpc.output>;
 
-export const teamCollabBotsTaskCreateRpc = defineRpc({
+export const teamCollabBotsTaskCreateRpc = definePermittedRpc({
   name: "team_collab.bots.task_create.request",
+  permissions: ["workspace.write"],
   input: z.object({
     actorMemberId: z.string().trim().min(1).max(64),
     ownerBotId: BotIdSchema,
@@ -1014,8 +1058,9 @@ export const teamCollabBotsTaskCreateRpc = defineRpc({
 export type TeamCollabBotsTaskCreateInput = z.infer<typeof teamCollabBotsTaskCreateRpc.input>;
 export type TeamCollabBotsTaskCreateOutput = z.infer<typeof teamCollabBotsTaskCreateRpc.output>;
 
-export const teamCollabBotsTaskUpdateRpc = defineRpc({
+export const teamCollabBotsTaskUpdateRpc = definePermittedRpc({
   name: "team_collab.bots.task_update.request",
+  permissions: ["workspace.write"],
   input: z.object({
     actorMemberId: z.string().trim().min(1).max(64),
     taskId: BotTaskIdSchema,
@@ -1044,8 +1089,9 @@ export const teamCollabBotsTaskUpdateRpc = defineRpc({
 export type TeamCollabBotsTaskUpdateInput = z.infer<typeof teamCollabBotsTaskUpdateRpc.input>;
 export type TeamCollabBotsTaskUpdateOutput = z.infer<typeof teamCollabBotsTaskUpdateRpc.output>;
 
-export const teamCollabBotsTaskLinkRpc = defineRpc({
+export const teamCollabBotsTaskLinkRpc = definePermittedRpc({
   name: "team_collab.bots.task_link.request",
+  permissions: ["workspace.write"],
   input: z.object({
     actorMemberId: z.string().trim().min(1).max(64),
     taskId: BotTaskIdSchema,
@@ -1067,8 +1113,9 @@ export const teamCollabBotsTaskLinkRpc = defineRpc({
 export type TeamCollabBotsTaskLinkInput = z.infer<typeof teamCollabBotsTaskLinkRpc.input>;
 export type TeamCollabBotsTaskLinkOutput = z.infer<typeof teamCollabBotsTaskLinkRpc.output>;
 
-export const teamCollabBotsTaskDispatchRpc = defineRpc({
+export const teamCollabBotsTaskDispatchRpc = definePermittedRpc({
   name: "team_collab.bots.task_dispatch.request",
+  permissions: ["workspace.write"],
   input: z.object({
     actorMemberId: z.string().trim().min(1).max(64),
     taskId: BotTaskIdSchema,
@@ -1086,8 +1133,9 @@ export const teamCollabBotsTaskDispatchRpc = defineRpc({
 export type TeamCollabBotsTaskDispatchInput = z.infer<typeof teamCollabBotsTaskDispatchRpc.input>;
 export type TeamCollabBotsTaskDispatchOutput = z.infer<typeof teamCollabBotsTaskDispatchRpc.output>;
 
-export const teamCollabBotsTasksEventsSubscription = defineSubscription({
+export const teamCollabBotsTasksEventsSubscription = definePermittedSubscription({
   name: "team_collab.bots.tasks.events",
+  permissions: ["workspace.read"],
   input: z
     .object({
       botId: BotIdSchema.optional(),
@@ -1100,8 +1148,9 @@ export type TeamCollabBotsTasksEventsSubscriptionEvent = z.infer<
   typeof teamCollabBotsTasksEventsSubscription.event
 >;
 
-export const teamCollabBotsTopologyRpc = defineRpc({
+export const teamCollabBotsTopologyRpc = definePermittedRpc({
   name: "team_collab.bots.topology.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -1116,8 +1165,9 @@ export const teamCollabBotsTopologyRpc = defineRpc({
 export type TeamCollabBotsTopologyInput = z.input<typeof teamCollabBotsTopologyRpc.input>;
 export type TeamCollabBotsTopologyOutput = z.infer<typeof teamCollabBotsTopologyRpc.output>;
 
-export const teamCollabBotsTaskFlowRpc = defineRpc({
+export const teamCollabBotsTaskFlowRpc = definePermittedRpc({
   name: "team_collab.bots.task_flow.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
@@ -1237,8 +1287,9 @@ const HubBlueprintErrorBranches = [
   }),
 ] as const;
 
-export const teamCollabBotsHubBlueprintPreviewRpc = defineRpc({
+export const teamCollabBotsHubBlueprintPreviewRpc = definePermittedRpc({
   name: "team_collab.bots.hub_blueprint_preview.request",
+  permissions: ["workspace.read"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: ActorMemberIdInput,
@@ -1298,8 +1349,9 @@ export type TeamCollabBotsHubBlueprintPreviewOutput = z.infer<
   typeof teamCollabBotsHubBlueprintPreviewRpc.output
 >;
 
-export const teamCollabBotsHubBlueprintApplyRpc = defineRpc({
+export const teamCollabBotsHubBlueprintApplyRpc = definePermittedRpc({
   name: "team_collab.bots.hub_blueprint_apply.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -1352,8 +1404,9 @@ export type TeamCollabBotsHubBlueprintApplyOutput = z.infer<
   typeof teamCollabBotsHubBlueprintApplyRpc.output
 >;
 
-export const teamCollabBotsHubDetachRpc = defineRpc({
+export const teamCollabBotsHubDetachRpc = definePermittedRpc({
   name: "team_collab.bots.hub_detach.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
@@ -1378,8 +1431,9 @@ const HubSkillDiagnosticContractSchema = z.object({
   message: z.string(),
 });
 
-export const teamCollabBotsHubPromoteSkillRpc = defineRpc({
+export const teamCollabBotsHubPromoteSkillRpc = definePermittedRpc({
   name: "team_collab.bots.hub_promote_skill.request",
+  permissions: ["daemon.manage"],
   input: z
     .object({
       botId: BotIdSchema,
