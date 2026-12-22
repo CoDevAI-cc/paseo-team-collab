@@ -380,6 +380,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const mountedRef = useRef(true);
   const activeTargetKeyRef = useRef(targetKey);
   activeTargetKeyRef.current = targetKey;
+  const canEditRef = useRef(Boolean(brain?.canEdit));
+  canEditRef.current = Boolean(brain?.canEdit);
   const prevTargetKeyRef = useRef(targetKey);
   const markedReadKeyRef = useRef("");
   const appliedReqThreadRef = useRef("");
@@ -1367,6 +1369,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   };
 
   const handleSyncActiveThreadMode = async () => {
+    if (!brain?.canEdit || !canEditRef.current) return;
     if (!hostEntry?.updateBotThread || !summary || !activeThread) return;
     if (!effectiveActorMemberId) {
       toast.error(t("bots.needActorNotice"));
@@ -1585,7 +1588,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }
   const showCompactMoreDriftDot = Boolean(
     layout.compact &&
-    (hasStricterModeDrift ||
+    ((Boolean(brain?.canEdit) && hasStricterModeDrift) ||
       (hasUndismissedModelDrift && compactContextRibbonKind !== "model_drift")),
   );
   let compactAvatarStatusColor = theme.colors.foregroundMuted;

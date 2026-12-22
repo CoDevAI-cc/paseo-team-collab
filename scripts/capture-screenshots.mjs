@@ -231,6 +231,24 @@ const VERIFY_SHOTS = [
     width: 1280,
     height: 820,
   },
+  {
+    query: "view=bot-graph&tab=topology&compact=1&lang=en",
+    file: "bot-graph-topology-compact-en.png",
+    width: 390,
+    height: 844,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&compact=1&lang=zh-CN",
+    file: "bot-graph-task-flow-compact-zh.png",
+    width: 390,
+    height: 844,
+  },
+  {
+    query: "view=bots&compact=1",
+    file: "bots-compact.png",
+    width: 390,
+    height: 844,
+  },
 ];
 
 async function waitForServer(url, serverState, timeoutMs = 15000) {

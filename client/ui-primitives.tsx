@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type PressableProps,
   type StyleProp,
   type TextStyle,
   type ViewStyle,
@@ -258,6 +259,7 @@ export interface ActionButtonProps {
   variant?: ActionButtonVariant;
   compactSize?: boolean;
   disabled?: boolean;
+  hitSlop?: PressableProps["hitSlop"];
   theme: PluginTheme;
   compactLayout: boolean;
   onPress(): void;
@@ -272,6 +274,7 @@ export const ActionButton = memo(function ActionButton({
   variant = "secondary",
   compactSize = false,
   disabled = false,
+  hitSlop,
   theme,
   compactLayout,
   onPress,
@@ -346,6 +349,7 @@ export const ActionButton = memo(function ActionButton({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label ?? icon ?? "Action"}
       disabled={disabled}
+      hitSlop={hitSlop}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={onPress}

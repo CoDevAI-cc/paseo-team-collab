@@ -1548,7 +1548,7 @@ export function BotTopologyView({
   };
 
   const renderLegendAndZoomBar = () => (
-    <View style={styles.legendAndZoomRow}>
+    <View testID="bot-topology-legend-bar" style={styles.legendAndZoomRow}>
       <View testID="bot-topology-legend" style={styles.legendRow}>
         <View style={styles.legendItem}>
           <View style={[styles.legendLine, { backgroundColor: theme.colors.accent }]} />
@@ -3019,12 +3019,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+    maxWidth: "100%",
   },
   legendRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: 12,
+    maxWidth: "100%",
+    flexShrink: 1,
   },
   legendItem: {
     flexDirection: "row",

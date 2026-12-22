@@ -5739,4 +5739,209 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("hides compact mode-drift dot and no-ops sync handler when canEdit is false", async () => {
+    setPlatformOs("ios");
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    let canEditMode = false;
+    let currentLiveModel = "gemini-4-neon";
+    let currentTaskSummary: BotThreadSummary["taskSummary"] = undefined;
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+
+    const buildBot = () => ({
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "ro-mode-drift-bot",
+      name: "Read Only Drift Bot",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      guardrails: {
+        ...SAMPLE_BOT_SUMMARY.bot.guardrails,
+        writePolicy: "auto" as const,
+      },
+    });
+
+    const buildThread = () => ({
+      ...SAMPLE_BOT_SUMMARY.threads[0]!,
+      botId: "ro-mode-drift-bot",
+      threadId: "thr_ro_mode",
+      title: "Main Thread",
+      liveProvider: "antigravity",
+      liveModel: currentLiveModel,
+      liveModeId: "default",
+      liveAvailableModeIds: ["default", "full-access"],
+      ...(currentTaskSummary ? { taskSummary: currentTaskSummary } : {}),
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [
+        {
+          provider: "antigravity",
+          label: "Antigravity",
+          available: true,
+          models: ["gemini-4-neon", "gemini-4-hydrogen"],
+          modelOptions: [
+            { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+            { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
+          ],
+        },
+      ],
+      getBot: async () => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: buildBot(),
+          canEdit: canEditMode,
+          threads: [buildThread()],
+        },
+      }),
+      readBotBrain: async () =>
+        ({
+          bot: buildBot(),
+          hostId: "m4",
+          canEdit: canEditMode,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: [buildThread()],
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }) as never,
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          thread: buildThread(),
+          activeThreads: [buildThread()],
+          archivedThreads: [],
+        };
+      },
+    });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    const mountOrRefresh = async () => {
+      const el = (
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: true, width: 390, height: 844, platform: "ios" } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{
+            hostId: "m4",
+            botId: "ro-mode-drift-bot",
+            threadId: "thr_ro_mode",
+            actorMemberId: "viewer",
+          }}
+        />
+      );
+      if (!wbRenderer) {
+        await act(async () => {
+          wbRenderer = TestRenderer.create(el);
+          await new Promise((r) => setTimeout(r, 40));
+        });
+      } else {
+        await act(async () => {
+          wbRenderer!.update(el);
+          notifyTeamBotsChanged();
+          await new Promise((r) => setTimeout(r, 40));
+        });
+      }
+    };
+
+    const countTestId = (id: string) =>
+      wbRenderer!.root.findAll((n) => n.props?.testID === id).length;
+
+    const openMoreMenu = async () => {
+      const moreBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-more-btn",
+      );
+      await act(async () => {
+        moreBtn.props.onPress();
+      });
+    };
+
+    try {
+      // 1. Read-only viewer with stricter mode drift only: dot & menu sync action are hidden
+      await mountOrRefresh();
+      expect(countTestId("bot-workbench-compact-more-drift-dot")).toBe(0);
+      await openMoreMenu();
+      expect(countTestId("bot-workbench-menu-mode-drift-action")).toBe(0);
+      expect(updateThreadCalls).toHaveLength(0);
+
+      // 2. Capture sync callback while canEdit=true, revoke canEdit, invoke stale callback -> no-op
+      canEditMode = true;
+      await mountOrRefresh();
+      expect(countTestId("bot-workbench-compact-more-drift-dot")).toBe(1);
+      await openMoreMenu();
+      const syncBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-menu-mode-drift-action",
+      );
+      const staleOnPress = syncBtn.props.onPress as () => Promise<void> | void;
+
+      canEditMode = false;
+      await mountOrRefresh();
+      expect(countTestId("bot-workbench-compact-more-drift-dot")).toBe(0);
+
+      toastMocks.show.mockClear();
+      toastMocks.error.mockClear();
+      await act(async () => {
+        await staleOnPress();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(updateThreadCalls).toHaveLength(0);
+      expect(toastMocks.show).not.toHaveBeenCalledWith(
+        "bots.toastThreadModeSynced",
+        expect.anything(),
+      );
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      // 3. Read-only viewer still sees dot for undismissed model drift hidden behind linked tasks ribbon
+      currentLiveModel = "gemini-4-hydrogen";
+      currentTaskSummary = {
+        totalCount: 1,
+        activeCount: 1,
+        terminalCount: 0,
+        allTasksTerminal: false,
+        readyToArchive: false,
+        cooldownBaseAt: null,
+        cooldownHours: 24,
+        autoArchiveAt: null,
+        autoArchivePausedReason: null,
+        directTasks: [
+          {
+            taskId: "tsk_ro_1",
+            title: "RO task",
+            status: "in_progress",
+            ownerBotId: "ro-mode-drift-bot",
+            isDirect: true,
+          },
+        ],
+      };
+      await mountOrRefresh();
+      expect(countTestId("bot-workbench-linked-tasks-strip")).toBeGreaterThan(0);
+      expect(countTestId("bot-workbench-compact-more-drift-dot")).toBe(1);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });
