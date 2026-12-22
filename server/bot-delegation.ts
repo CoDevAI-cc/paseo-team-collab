@@ -1535,6 +1535,9 @@ export class BotDelegationCoordinator {
                 callerCurrentDepth,
                 callerCurrentChain,
                 actorTeams: callerTeams,
+                isCallerInDelegationThread: Boolean(
+                  callerThread && resolveBotThreadKind(callerThread) === "delegation",
+                ),
               });
               spawnsChild = refPlan.spawnsChild;
               if (refPlan.nextDepth !== undefined) nextDepth = refPlan.nextDepth;
@@ -1633,6 +1636,9 @@ export class BotDelegationCoordinator {
                   callerCurrentDepth,
                   callerCurrentChain,
                   actorTeams: callerTeams,
+                  isCallerInDelegationThread: Boolean(
+                    callerThread && resolveBotThreadKind(callerThread) === "delegation",
+                  ),
                 });
                 if (refPlan.nextDepth !== undefined) nextDepth = refPlan.nextDepth;
                 if (refPlan.nextChain !== undefined) nextChain = refPlan.nextChain;

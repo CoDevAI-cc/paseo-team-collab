@@ -5120,6 +5120,147 @@ describe("Batch 2: validateDelegationTaskRefs cross-bot depth/cycle guards & own
       expect((err as DelegationTaskRefError).errorCode).toBe("depth_limit_exceeded");
     }
   });
+
+  it("avoids false cycle_detected for human coordinator sibling subtasks while preserving fail-closed ancestry checks", async () => {
+    const ctoBot = makeLocalBot("cto-91cc85");
+    const workerBot = makeLocalBot("bot-1d4ae3");
+    const coordBot = makeLocalBot("lark-c8a5d3", [ctoBot.id, workerBot.id]);
+    const thirdPartyBot = makeLocalBot("bot-x", [ctoBot.id]);
+
+    const rootTask = memoryStore.createTask({
+      title: "Coordinator root",
+      ownerBotId: ctoBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${coordBot.id}`,
+      status: "in_progress",
+    });
+
+    // 1. Human coordinator thread delegating sibling subtasks under its requested root task
+    const ctoSibling = taskService.validateDelegationTaskRefs({
+      callerBot: coordBot,
+      actorMemberId: "alice",
+      actorTeams: ["core"],
+      targetBotId: ctoBot.id,
+      requestedParentTaskId: rootTask.taskId,
+      callerCurrentDepth: 0,
+      callerCurrentChain: [coordBot.id],
+      isCallerInDelegationThread: false,
+    });
+    expect(ctoSibling).toEqual({
+      spawnsChild: false,
+      existingTaskId: null,
+      nextDepth: 1,
+      nextChain: ["lark-c8a5d3", "cto-91cc85"],
+    });
+
+    const workerSibling = taskService.validateDelegationTaskRefs({
+      callerBot: coordBot,
+      actorMemberId: "alice",
+      actorTeams: ["core"],
+      targetBotId: workerBot.id,
+      requestedParentTaskId: rootTask.taskId,
+      callerCurrentDepth: 0,
+      callerCurrentChain: [coordBot.id],
+      isCallerInDelegationThread: false,
+    });
+    expect(workerSibling).toEqual({
+      spawnsChild: false,
+      existingTaskId: null,
+      nextDepth: 1,
+      nextChain: ["lark-c8a5d3", "bot-1d4ae3"],
+    });
+
+    // 2. Same root task from a delegation thread must still block cto -> coord -> cto cycle
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: coordBot,
+        actorMemberId: "alice",
+        actorTeams: ["core"],
+        targetBotId: ctoBot.id,
+        requestedParentTaskId: rootTask.taskId,
+        callerCurrentDepth: 0,
+        callerCurrentChain: [coordBot.id],
+        isCallerInDelegationThread: true,
+      });
+      expect.unreachable("Expected delegation thread cycle_detected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
+    }
+
+    // 3. Third-party bot hanging under root task (requesterId !== bot:bot-x) must merge ancestry
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: thirdPartyBot,
+        actorMemberId: "alice",
+        actorTeams: ["core"],
+        targetBotId: ctoBot.id,
+        requestedParentTaskId: rootTask.taskId,
+        callerCurrentDepth: 0,
+        callerCurrentChain: [thirdPartyBot.id],
+        isCallerInDelegationThread: false,
+      });
+      expect.unreachable("Expected third-party bot cycle_detected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
+    }
+
+    // 4. Same-owner parent task must still merge ancestry even in a human thread
+    const sameOwnerChild = memoryStore.createTask({
+      title: "Coord child under CTO root",
+      parentTaskId: rootTask.taskId,
+      ownerBotId: coordBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${coordBot.id}`,
+      status: "in_progress",
+    });
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: coordBot,
+        actorMemberId: "alice",
+        actorTeams: ["core"],
+        targetBotId: ctoBot.id,
+        requestedParentTaskId: sameOwnerChild.taskId,
+        callerCurrentDepth: 0,
+        callerCurrentChain: [coordBot.id],
+        isCallerInDelegationThread: false,
+      });
+      expect.unreachable("Expected same-owner cycle_detected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
+    }
+
+    // 5. ensureTaskForDelegation propagates isCallerInDelegationThread from callerThread kind
+    await expect(
+      taskService.ensureTaskForDelegation({
+        callerBot: coordBot,
+        callerAgentId: "ag_coord_del",
+        targetBot: ctoBot,
+        targetThreadId: "thr_target_del",
+        targetAgentId: "ag_target_del",
+        delegationId: "del_prop_check",
+        actorMemberId: "alice",
+        taskSummary: "Should fail cycle detection",
+        requestedParentTaskId: rootTask.taskId,
+        callerThread: {
+          threadId: "thr_del_caller",
+          botId: coordBot.id,
+          agentId: "ag_coord_del",
+          title: "Delegate · caller",
+          isPrimary: false,
+          createdByMemberId: "alice",
+          kind: "delegation",
+          createdAt: "2026-12-22T00:00:00.000Z",
+          lastActivityAt: "2026-12-22T00:00:00.000Z",
+        },
+      }),
+    ).rejects.toMatchObject({
+      name: "DelegationTaskRefError",
+      errorCode: "cycle_detected",
+    });
+  });
 });
 
 describe("Batch 3c: bot_task_list thread-scoped default, isolation, closure, and redaction", () => {
