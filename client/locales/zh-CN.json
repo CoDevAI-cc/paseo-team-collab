@@ -2890,6 +2890,16 @@
     "handoffRelatedWorkspacesSection": "关联工作区（{{count}}）",
     "handoffLinksSection": "交还记录（{{count}}）",
     "flowUnassignedBotLabel": "未分配",
-    "flowBotGroupToggleA11y": "折叠或展开 Bot 任务分组"
+    "flowBotGroupToggleA11y": "折叠或展开 Bot 任务分组",
+    "topologyLegendDelegation": "委派 / 跨 Bot",
+    "topologyLegendAgent": "派给 Agent",
+    "topologyLegendHandoff": "触发 / 交还",
+    "topologyLegendAlert": "告警 / 阻塞",
+    "zoomFitAction": "适应",
+    "zoomOutA11y": "缩小拓扑图",
+    "zoomInA11y": "放大拓扑图",
+    "zoomFitA11y": "缩放拓扑图适应视口",
+    "flowPendingApprovalBadge": "待审批",
+    "flowNeedsReviewBadge": "需复核"
   }
 }

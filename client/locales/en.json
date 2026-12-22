@@ -2890,6 +2890,16 @@
     "handoffRelatedWorkspacesSection": "Related Workspaces ({{count}})",
     "handoffLinksSection": "Handoff Records ({{count}})",
     "flowUnassignedBotLabel": "Unassigned",
-    "flowBotGroupToggleA11y": "Toggle bot task section"
+    "flowBotGroupToggleA11y": "Toggle bot task section",
+    "topologyLegendDelegation": "Delegation / Task",
+    "topologyLegendAgent": "Agent Dispatch",
+    "topologyLegendHandoff": "Trigger / Handoff",
+    "topologyLegendAlert": "Attention / Blocked",
+    "zoomFitAction": "Fit",
+    "zoomOutA11y": "Zoom out topology",
+    "zoomInA11y": "Zoom in topology",
+    "zoomFitA11y": "Fit topology to viewport",
+    "flowPendingApprovalBadge": "Pending approval",
+    "flowNeedsReviewBadge": "Needs review"
   }
 }

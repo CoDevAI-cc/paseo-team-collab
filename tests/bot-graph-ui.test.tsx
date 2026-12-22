@@ -39,7 +39,11 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskFlowView, groupFlowTasksByBot } from "../client/bot-task-flow-view.js";
-import { BotTopologyView } from "../client/bot-topology-view.js";
+import {
+  BotTopologyView,
+  resolveTopologyEdgeCapsulePositions,
+} from "../client/bot-topology-view.js";
+import { withColorAlpha } from "../client/appearance.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
 import {
@@ -2560,7 +2564,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(findByTestIdUnique(wideTree.root, "graph-node-handoff_team:payments")).toBeDefined();
     expect(wideTree.root.findAll((n) => n.type === "svg").length).toBeGreaterThanOrEqual(1);
 
-    // Pending Rollup keeps neutral border; needs_review keeps danger border
+    // Pending Rollup and needs_review both keep neutral borders; needs_review uses top accent bar
     const tsk1Style = StyleSheet.flatten(
       findByTestIdUnique(wideTree.root, "graph-node-task:tsk_1").props.style as never,
     ) as { borderColor?: string };
@@ -2568,7 +2572,12 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       findByTestIdUnique(wideTree.root, "graph-node-task:tsk_2").props.style as never,
     ) as { borderColor?: string };
     expect(tsk1Style.borderColor).toBe(TEST_THEME.colors.border);
-    expect(tsk2Style.borderColor).toBe(TEST_THEME.colors.statusDanger);
+    expect(tsk2Style.borderColor).toBe(TEST_THEME.colors.border);
+    const tsk2AccentStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-node-accent-task:tsk_2").props.style as never,
+    ) as { backgroundColor?: string; height?: number };
+    expect(tsk2AccentStyle.backgroundColor).toBe(TEST_THEME.colors.statusDanger);
+    expect(tsk2AccentStyle.height).toBe(2);
     expect(
       collectTextContent(findByTestIdUnique(wideTree.root, "graph-task-depth-limit-tsk_1")).join(
         " ",
@@ -3515,5 +3524,479 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       regMac.dispose();
       regEu.dispose();
     }
+  });
+
+  it("dims non-adjacent topology edges to 0.12 on hover/selection, offsets overlapping edge capsules by 24px, and adapts zoom to viewport", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseEdge = topo.edges[0]!;
+    const collidingPositions = resolveTopologyEdgeCapsulePositions([
+      {
+        edge: { ...baseEdge, edgeKey: "cap_a", kind: "delegation", count: 2 },
+        midX: 200,
+        midY: 120,
+      },
+      {
+        edge: { ...baseEdge, edgeKey: "cap_b", kind: "handoff", count: 3 },
+        midX: 204,
+        midY: 124,
+      },
+      {
+        edge: { ...baseEdge, edgeKey: "cap_c", kind: "cross_bot_task", count: 1 },
+        midX: 200,
+        midY: 120,
+      },
+    ]);
+    expect(collidingPositions.get("cap_a")?.top).toBe(110);
+    expect(collidingPositions.get("cap_c")?.top).toBe(134);
+    expect(collidingPositions.get("cap_b")?.top).toBe(162);
+
+    const idleTopo = {
+      ...topo,
+      edges: [
+        {
+          ...baseEdge,
+          edgeKey: "adj_edge",
+          kind: "delegation" as const,
+          fromNodeKey: topo.bots[0]!.nodeKey,
+          toNodeKey: topo.bots[1]!.nodeKey,
+          layer: "active" as const,
+          count: 2,
+          severity: "normal" as const,
+        },
+        {
+          ...baseEdge,
+          edgeKey: "other_edge",
+          kind: "handoff" as const,
+          fromNodeKey: topo.members[0]?.nodeKey ?? "member:alice",
+          toNodeKey: topo.triggers[0]?.nodeKey ?? "trigger:daily",
+          layer: "active" as const,
+          count: 1,
+          severity: "warning" as const,
+        },
+      ],
+    };
+
+    let wideTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wideTree = TestRenderer.create(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={960}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestIdUnique(wideTree.root, "bot-topology-legend")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "bot-topology-zoom-controls")).toBeDefined();
+    const fitTextBefore = collectTextContent(
+      findByTestIdUnique(wideTree.root, "bot-topology-zoom-fit"),
+    ).join(" ");
+    expect(fitTextBefore).toContain("botGraph.zoomFitAction");
+
+    const zoomOutBtn = findByTestIdUnique(wideTree.root, "bot-topology-zoom-out");
+    const zoomInBtn = findByTestIdUnique(wideTree.root, "bot-topology-zoom-in");
+    await act(async () => {
+      zoomOutBtn.props.onPress();
+      await flush();
+    });
+    const viewportAfterOut = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "bot-topology-canvas-viewport").props.style as never,
+    ) as { width?: number };
+    await act(async () => {
+      zoomInBtn.props.onPress();
+      await flush();
+    });
+    const viewportAfterIn = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "bot-topology-canvas-viewport").props.style as never,
+    ) as { width?: number };
+    expect(viewportAfterIn.width!).toBeGreaterThan(viewportAfterOut.width!);
+
+    // Hovering first bot highlights adj_edge and dims other_edge SVG + capsule to 0.12
+    const bot0Node = findByTestIdUnique(wideTree.root, `graph-node-${topo.bots[0]!.nodeKey}`);
+    await act(async () => {
+      bot0Node.props.onHoverIn();
+      await flush();
+    });
+    const otherCapsuleStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-other_edge").props.style as never,
+    ) as { opacity?: number };
+    const adjCapsuleStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-adj_edge").props.style as never,
+    ) as { opacity?: number };
+    expect(otherCapsuleStyle.opacity).toBe(0.12);
+    expect(adjCapsuleStyle.opacity).toBe(1);
+
+    const svgPaths = wideTree.root.findAll((n) => n.type === "path");
+    const opacities = svgPaths.map((p) => p.props.opacity);
+    expect(opacities).toContain(0.12);
+    expect(opacities).toContain(0.95);
+
+    // Selecting first bot keeps the exact same dimming without hover
+    await act(async () => {
+      bot0Node.props.onHoverOut();
+      wideTree.update(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={topo.bots[0]!.nodeKey}
+          containerWidth={960}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const otherCapsuleSelected = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-other_edge").props.style as never,
+    ) as { opacity?: number };
+    expect(otherCapsuleSelected.opacity).toBe(0.12);
+
+    await act(async () => wideTree.unmount());
+
+    // Mobile width shows legend and avoids desktop zoom controls
+    let mobileTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTree = TestRenderer.create(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestIdUnique(mobileTree.root, "bot-topology-legend")).toBeDefined();
+    expect(
+      mobileTree.root.findAll((n) => n.props?.testID === "bot-topology-zoom-controls"),
+    ).toHaveLength(0);
+    await act(async () => mobileTree.unmount());
+  });
+
+  it("removes line-through from completed drawer criteria and uses soft tinted blocker callouts without red perimeter borders", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const flow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskNode = {
+      ...flow.tasks[0]!,
+      blockedReason: "Waiting on schema approval",
+      progress: {
+        self: {
+          acceptanceDone: 1,
+          acceptanceTotal: 1,
+          lastNote: null,
+        },
+        subtree: {
+          total: 1,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 1,
+          done: 0,
+          cancelled: 0,
+          failed: 0,
+          effectiveTotal: 1,
+          settled: false,
+          stuck: true,
+          truncated: false,
+          blockedReasons: [
+            {
+              taskId: "blk_1",
+              title: "DB Migration",
+              ownerBotName: "Release Conductor",
+              reason: "Pending review",
+            },
+          ],
+        },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTask: async () => ({
+        found: true,
+        canEdit: false,
+        detail: {
+          task: {
+            ...taskNode,
+            taskId: taskNode.taskId,
+            rootTaskId: taskNode.rootTaskId,
+            ownerBotId: taskNode.ownerBotId,
+            title: taskNode.title,
+            summary: "",
+            status: "blocked",
+            priority: "high",
+            createdByMemberId: "alice",
+            parentTaskId: null,
+            dependsOn: [],
+            openspecRef: null,
+            blockedReason: taskNode.blockedReason,
+            acceptanceCriteria: [
+              { id: "c1", text: "Smoke test green", done: true, doneAt: null, doneBy: null },
+            ],
+            deliverables: [],
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          } as never,
+          parentTask: null,
+          events: [],
+          childTasks: [],
+          completedItems: [],
+          delegations: [],
+          outboundDelegations: [],
+        },
+      }),
+    });
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        drawerTree = TestRenderer.create(
+          <BotGraphDetailDrawer
+            selection={{ kind: "task_node", task: taskNode }}
+            hostId="mac-studio-01"
+            actorMemberId="alice"
+            topology={topo}
+            flow={flow}
+            wideDesktop
+            theme={TEST_THEME}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            onClose={() => {}}
+            onOpenTaskFlow={() => {}}
+            onLocateInTopology={() => {}}
+            onPermissionCompleted={() => {}}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+
+      const criterionStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-criterion-c1").props.style as never,
+      ) as { textDecorationLine?: string };
+      expect(criterionStyle.textDecorationLine).not.toBe("line-through");
+
+      const blockerStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-subtree-blocker-blk_1").props
+          .style as never,
+      ) as { backgroundColor?: string; borderWidth?: number };
+      expect(blockerStyle.backgroundColor).toBe(
+        withColorAlpha(TEST_THEME.colors.statusDanger, 0.08),
+      );
+      expect(blockerStyle.borderWidth).toBeUndefined();
+
+      const blockedReasonStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-blocked-reason").props.style as never,
+      ) as { backgroundColor?: string; borderWidth?: number };
+      expect(blockedReasonStyle.backgroundColor).toBe(
+        withColorAlpha(TEST_THEME.colors.statusDanger, 0.08),
+      );
+      expect(blockedReasonStyle.borderWidth).toBeUndefined();
+
+      await act(async () => drawerTree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("renders 3-layer task flow cards, pending/drift header badges, cross-root destination labels, and 12px legend text", async () => {
+    setPlatformOs("web");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskA = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_a",
+      rootTaskId: "t_a",
+      title: "Root Alpha",
+      status: "in_progress" as const,
+      driftState: "needs_review" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [
+        {
+          nodeKey: "agent:ag_perm",
+          agentId: "ag_perm",
+          workspaceId: "ws_1",
+          ownerBotId: baseFlow.tasks[0]!.ownerBotId,
+          isArchived: false,
+          title: "Deployer",
+          runtimeStatus: "waiting_permission" as const,
+          lastActivityAt: null,
+          relatedTaskIds: ["t_a"],
+          pendingPermissions: [
+            {
+              requestId: "perm_1",
+              kind: "tool" as const,
+              name: "shell",
+              title: "Run migrate",
+              description: null,
+              command: null,
+              filePath: null,
+              canApproveInPlace: true,
+              actions: [],
+            },
+          ],
+        },
+      ],
+    };
+    const taskB = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_b",
+      rootTaskId: "t_b",
+      title: "Release Gate",
+      status: "pending" as const,
+      driftState: "none" as const,
+      columnIndex: 1,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "t_a",
+      rootTaskIds: ["t_a", "t_b"],
+      rootTask: taskA,
+      tasks: [taskA, taskB],
+      lanes: [baseFlow.lanes[0]!],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "t_a",
+          rootTask: taskA,
+          tasks: [taskA],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_b",
+          rootTask: taskB,
+          tasks: [taskB],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [
+        {
+          edgeKey: "cross_a_b",
+          kind: "depends_on" as const,
+          fromTaskId: "t_a",
+          toTaskId: "t_b",
+          crossBot: false,
+          satisfied: false,
+        },
+      ],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={[
+            {
+              rootTaskId: "t_a",
+              title: "Root Alpha",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskA.ownerBotId,
+              ownerBotName: taskA.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 1,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_b",
+              title: "Release Gate",
+              status: "pending",
+              priority: "normal",
+              ownerBotId: taskB.ownerBotId,
+              ownerBotName: taskB.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ]}
+          selectedRootTaskIds={["t_a", "t_b"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer1-t_a")).toBeDefined();
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer2-t_a")).toBeDefined();
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer3-t_a")).toBeDefined();
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-header-pending-approval-t_a"),
+      ).join(" "),
+    ).toContain("botGraph.flowPendingApprovalBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-header-needs-review-t_a"),
+      ).join(" "),
+    ).toContain("botGraph.flowNeedsReviewBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_a_b"),
+      ).join(" "),
+    ).toContain("→ Release Gate");
+
+    const legendRow = findByTestIdUnique(flowTree.root, "bot-flow-legend-row");
+    const legendTexts = legendRow.findAll(
+      (n) => n.props?.style && collectTextContent(n).length > 0,
+    );
+    const fontSizes = legendTexts
+      .map((n) => (StyleSheet.flatten(n.props.style as never) as { fontSize?: number })?.fontSize)
+      .filter((s): s is number => typeof s === "number");
+    expect(fontSizes.length).toBeGreaterThanOrEqual(4);
+    expect(fontSizes.every((s) => s === 12)).toBe(true);
+
+    await act(async () => flowTree.unmount());
   });
 });
