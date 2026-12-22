@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import {
+  Keyboard,
   type LayoutChangeEvent,
   Platform,
   Pressable,
@@ -69,6 +70,22 @@ import {
 import { useTeamCollabTranslation } from "./messages.js";
 
 type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
+
+const MORE_SUB_TABS = ["setup", "knowledge", "memory", "capabilities", "runtime"] as const;
+type MoreSubTab = (typeof MORE_SUB_TABS)[number];
+
+function isMoreSubTab(tab: WorkbenchMobileTab): tab is MoreSubTab {
+  return (MORE_SUB_TABS as readonly string[]).includes(tab);
+}
+
+type CompactContextRibbonKind =
+  | "archived"
+  | "paused_guardrail"
+  | "hidden"
+  | "ready_to_archive"
+  | "linked_tasks"
+  | "model_drift"
+  | null;
 
 export const MAX_TOPBAR_BOT_ACTIONS = 4;
 export const DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH = 820;
@@ -194,6 +211,50 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [brain, setBrain] = useState<TeamCollabBotsBrainReadOutput | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string>(() => requestedThreadId);
   const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
+  const [lastMoreSubTab, setLastMoreSubTab] = useState<MoreSubTab>("setup");
+  const [botOverviewOpen, setBotOverviewOpen] = useState(false);
+  const [dismissedModelDriftKeys, setDismissedModelDriftKeys] = useState<Record<string, true>>({});
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const mobileSubTabScrollRef = useRef<RNScrollView | null>(null);
+  const mobileSubTabsViewportWidthRef = useRef(0);
+  const mobileSubTabLayoutsRef = useRef<Partial<Record<MoreSubTab, { x: number; width: number }>>>(
+    {},
+  );
+  const scrollMobileSubTabToCenter = useCallback((tabId: MoreSubTab) => {
+    const viewportWidth = mobileSubTabsViewportWidthRef.current;
+    const rect = mobileSubTabLayoutsRef.current[tabId];
+    if (!rect || viewportWidth <= 0) return;
+    mobileSubTabScrollRef.current?.scrollTo?.({
+      x: Math.max(0, rect.x + rect.width / 2 - viewportWidth / 2),
+      animated: false,
+    });
+  }, []);
+  useEffect(() => {
+    if (isMoreSubTab(mobileTab)) {
+      setLastMoreSubTab(mobileTab);
+      scrollMobileSubTabToCenter(mobileTab);
+    }
+  }, [mobileTab, scrollMobileSubTabToCenter]);
+  useEffect(() => {
+    if (!layout.compact || layout.platform === "web" || mobileTab !== "chat") {
+      setKeyboardVisible(false);
+      return;
+    }
+    if (typeof Keyboard?.addListener !== "function") {
+      return;
+    }
+    const subscriptions = [
+      Keyboard.addListener("keyboardWillShow", () => setKeyboardVisible(true)),
+      Keyboard.addListener("keyboardDidShow", () => setKeyboardVisible(true)),
+      Keyboard.addListener("keyboardWillHide", () => setKeyboardVisible(false)),
+      Keyboard.addListener("keyboardDidHide", () => setKeyboardVisible(false)),
+    ];
+    return () => {
+      subscriptions.forEach((sub) => {
+        sub?.remove?.();
+      });
+    };
+  }, [layout.compact, layout.platform, mobileTab]);
   const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(() =>
     requestedFocusTaskId ? "tasks" : (requestedInspectorTab ?? persistedInspectorTab),
   );
@@ -233,6 +294,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     setThreadActionsOpen(false);
     setThreadPickerOpen(false);
     setRenamingThread(null);
+    setBotOverviewOpen(false);
   }, [botId, targetHostId]);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
   const [viewingArchivedThreadId, setViewingArchivedThreadId] = useState<string | null>(null);
@@ -1315,6 +1377,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const pendingSkillCount = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "private_skill",
   ).length;
+  const pendingMoreCount = pendingSetupCount + pendingKnowledgeCount + pendingSkillCount;
+  const hideChromeForKeyboard = Boolean(keyboardVisible && layout.compact && mobileTab === "chat");
   let statusLabel = t("bots.statusIdle");
   if (summary.status === "waiting_permission") {
     statusLabel = t("bots.statusWaitingPermission");
@@ -1369,13 +1433,65 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           availableModeIds: activeThread.liveAvailableModeIds,
         })
       : { drifted: false, direction: null, liveModeId: null };
+  const hasModelDrift = Boolean(
+    !viewingArchivedThread &&
+    activeThread &&
+    activeThreadModelDrift.drifted &&
+    activeThreadModelDrift.liveSummary &&
+    activeThreadModelDrift.configuredSummary,
+  );
+  const modelDriftDismissKey =
+    activeThread && activeThreadModelDrift.configuredSummary
+      ? `${activeThread.threadId}::${activeThreadModelDrift.configuredSummary}`
+      : "";
+  const hasUndismissedModelDrift = Boolean(
+    hasModelDrift && (!modelDriftDismissKey || !dismissedModelDriftKeys[modelDriftDismissKey]),
+  );
+  const hasStricterModeDrift = Boolean(
+    !viewingArchivedThread &&
+    activeThreadModeDrift.drifted &&
+    activeThreadModeDrift.direction === "stricter" &&
+    activeThreadModeDrift.liveModeId,
+  );
+  const guardrail = brain.guardrailStatus ?? null;
+  const isBotHidden = !isBotFrontstageVisible({ bot });
+  let compactContextRibbonKind: CompactContextRibbonKind = null;
+  if (viewingArchivedThread) {
+    compactContextRibbonKind = "archived";
+  } else if (guardrail?.pausedByGuardrail) {
+    compactContextRibbonKind = "paused_guardrail";
+  } else if (isBotHidden) {
+    compactContextRibbonKind = "hidden";
+  } else if (activeThread?.taskSummary?.readyToArchive === true) {
+    compactContextRibbonKind = "ready_to_archive";
+  } else if (activeThread?.taskSummary && activeThread.taskSummary.totalCount > 0) {
+    compactContextRibbonKind = "linked_tasks";
+  } else if (hasUndismissedModelDrift) {
+    compactContextRibbonKind = "model_drift";
+  }
+  const showCompactMoreDriftDot = Boolean(
+    layout.compact &&
+    (hasStricterModeDrift ||
+      (hasUndismissedModelDrift && compactContextRibbonKind !== "model_drift")),
+  );
+  let compactAvatarStatusColor = theme.colors.foregroundMuted;
+  if (summary.status === "running") {
+    compactAvatarStatusColor = theme.colors.accent;
+  } else if (
+    summary.status === "waiting_permission" ||
+    summary.status === "needs_input" ||
+    summary.status === "paused"
+  ) {
+    compactAvatarStatusColor = theme.colors.statusWarning;
+  } else if (summary.status === "error" || summary.status === "unread") {
+    compactAvatarStatusColor = theme.colors.statusDanger;
+  }
   let activePolicyLabel = t("bots.writePolicyAuto");
   if (bot.guardrails.writePolicy === "confirm") {
     activePolicyLabel = t("bots.writePolicyConfirm");
   } else if (bot.guardrails.writePolicy === "safe-auto") {
     activePolicyLabel = t("bots.writePolicySafeAuto");
   }
-  const guardrail = brain.guardrailStatus ?? null;
   const budgetRatio =
     guardrail && guardrail.dailyBudgetUsd > 0
       ? guardrail.dailySpentUsd / guardrail.dailyBudgetUsd
@@ -1436,275 +1552,209 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   };
 
-  const renderChatPane = () => (
-    <View style={styles.chatPane}>
-      {!isBotFrontstageVisible({ bot }) ? (
+  const renderReadyToArchiveBanner = (compactMode: boolean) => {
+    if (viewingArchivedThread || !activeThread?.taskSummary?.readyToArchive) {
+      return null;
+    }
+    const ts = activeThread.taskSummary;
+    let remaining = t("bots.threadCountdownSoon");
+    if (!ts.autoArchivePausedReason && ts.cooldownHours > 0 && ts.autoArchiveAt) {
+      const targetMs = Date.parse(ts.autoArchiveAt);
+      const diffMins = Number.isFinite(targetMs)
+        ? Math.max(0, Math.floor((targetMs - countdownNowMs) / 60_000))
+        : 0;
+      if (diffMins >= 60) {
+        remaining = t("bots.threadCountdownHoursMinutes", {
+          hours: Math.floor(diffMins / 60),
+          minutes: diffMins % 60,
+        });
+      } else if (diffMins >= 1) {
+        remaining = t("bots.threadCountdownMinutes", { minutes: diffMins });
+      }
+    }
+    let bannerText = compactMode
+      ? t("bots.threadReadyCompactManual")
+      : t("bots.threadReadyBannerManual");
+    if (ts.autoArchivePausedReason) {
+      const reason = t(getAutoArchivePauseReasonLabelKey(ts.autoArchivePausedReason));
+      bannerText = compactMode
+        ? t("bots.threadReadyCompactPaused", { reason })
+        : t("bots.threadReadyBannerPaused", { reason });
+    } else if (ts.cooldownHours > 0 && ts.autoArchiveAt) {
+      bannerText = compactMode
+        ? t("bots.threadReadyCompactCountdown", { remaining })
+        : t("bots.threadReadyBannerCountdown", { remaining });
+    }
+    if (compactMode) {
+      return (
         <View
-          testID="bot-workbench-hidden-banner"
+          testID="bot-workbench-ready-to-archive-banner"
           style={[
-            styles.archivedBanner,
+            styles.compactRibbonRow,
+            styles.compactRibbonReady,
             { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
           ]}
         >
-          <Icon name="Layers" size={12} color={theme.colors.foregroundMuted} />
+          <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
           <Text
-            numberOfLines={2}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}
+            numberOfLines={1}
+            style={{ color: theme.colors.foreground, fontSize: 11, flex: 1, minWidth: 0 }}
           >
-            {t("bots.workbenchHiddenBanner")}
-          </Text>
-          {brain.canEdit && hostEntry?.updateBot ? (
-            <Pressable
-              testID="bot-workbench-unhide-btn"
-              accessibilityRole="button"
-              disabled={unhiding}
-              onPress={() => void handleUnhideBot()}
-              style={[
-                styles.smallPillBtn,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                  opacity: unhiding ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                {t("bots.workbenchUnhideAction")}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
-      {viewingArchivedThread ? (
-        <View
-          style={[
-            styles.archivedBanner,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="Archive" size={12} color={theme.colors.statusWarning} />
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
-            {(() => {
-              let reasonBadge = "";
-              if (viewingArchivedThread.archivedReason === "paseo_archived") {
-                reasonBadge = ` · ${t("bots.threadPaseoArchivedBadge")}`;
-              } else if (viewingArchivedThread.archivedReason === "tasks_completed") {
-                reasonBadge = ` · ${t("bots.threadTasksCompletedBadge")}`;
-              } else if (viewingArchivedThread.archivedReason === "auto_stale") {
-                reasonBadge = ` · ${t("bots.threadAutoStaleBadge")}`;
-              }
-              return `${t("bots.threadArchivedBanner", { title: viewingArchivedThread.title })}${reasonBadge}`;
-            })()}
-          </Text>
-          {viewingArchivedThread.archivedReason !== "paseo_archived" ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={threadBusy}
-              onPress={() => void handleRestoreThread(viewingArchivedThread)}
-              style={[
-                styles.smallPillBtn,
-                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
-              ]}
-            >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-                {t("bots.restoreThreadAction")}
-              </Text>
-            </Pressable>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setViewingArchivedThreadId(null)}
-            style={[
-              styles.smallPillBtn,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.backToActiveAction")}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      {!viewingArchivedThread && guardrail?.pausedByGuardrail ? (
-        <View
-          style={[
-            styles.archivedBanner,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="ShieldAlert" size={12} color={theme.colors.statusDanger} />
-          <Text
-            numberOfLines={2}
-            style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}
-          >
-            {t("bots.pausedAutoOnlyBanner")}
+            {bannerText}
           </Text>
           <Pressable
-            accessibilityRole="button"
-            onPress={openTriggersInspector}
-            style={[
-              styles.smallPillBtn,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.openTriggersAction")}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      {!viewingArchivedThread &&
-      activeThreadModelDrift.drifted &&
-      activeThreadModelDrift.liveSummary &&
-      activeThreadModelDrift.configuredSummary ? (
-        <View
-          style={[
-            styles.archivedBanner,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="Cpu" size={12} color={theme.colors.statusWarning} />
-          <Text numberOfLines={3} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
-            {t("bots.threadModelDriftBanner", {
-              live: activeThreadModelDrift.liveSummary,
-              configured: activeThreadModelDrift.configuredSummary,
-            })}
-          </Text>
-          <Pressable
+            testID="bot-workbench-archive-now-btn"
             accessibilityRole="button"
             disabled={threadBusy}
             hitSlop={4}
-            onPress={() => void handleRolloverThread()}
+            onPress={() => void handleArchiveThread(activeThread)}
             style={[
-              styles.smallPillBtn,
-              styles.compactPillBtn,
+              styles.compactRibbonBtn,
               {
-                backgroundColor: theme.colors.accent,
-                borderColor: theme.colors.accent,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.statusWarning,
                 opacity: threadBusy ? 0.5 : 1,
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-              {t("bots.threadModelDriftApply")}
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}
+            >
+              {t("bots.threadArchiveCompactAction")}
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="bot-workbench-pin-keep-btn"
+            accessibilityRole="button"
+            disabled={threadBusy}
+            hitSlop={4}
+            onPress={() => void handleTogglePinThread(activeThread)}
+            style={[
+              styles.compactRibbonBtn,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+                opacity: threadBusy ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+              {t("bots.threadKeepCompactAction")}
             </Text>
           </Pressable>
         </View>
-      ) : null}
-
-      {!viewingArchivedThread &&
-      activeThreadModeDrift.drifted &&
-      activeThreadModeDrift.direction === "stricter" &&
-      activeThreadModeDrift.liveModeId ? (
-        <View
-          style={[
-            styles.archivedBanner,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="ShieldAlert" size={12} color={theme.colors.statusWarning} />
-          <Text numberOfLines={3} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
-            {t("bots.threadModeDriftBanner", {
-              live: activeThreadModeDrift.liveModeId,
-              policy: activePolicyLabel,
-            })}
-          </Text>
-          {brain.canEdit ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={threadBusy}
-              hitSlop={4}
-              onPress={() => void handleSyncActiveThreadMode()}
-              style={[
-                styles.smallPillBtn,
-                styles.compactPillBtn,
-                {
-                  backgroundColor: theme.colors.accent,
-                  borderColor: theme.colors.accent,
-                  opacity: threadBusy ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-                {t("bots.threadModeDriftSync")}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
-      {!viewingArchivedThread && bot.scope === "team" ? (
-        <View
-          style={[
-            styles.teamBanner,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="Users" size={12} color={theme.colors.accent} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}>
-            {t("bots.teamAttributionHint", { id: effectiveActorMemberId ?? bot.ownerMemberId })}
+      );
+    }
+    return (
+      <View
+        testID="bot-workbench-ready-to-archive-banner"
+        style={[
+          styles.readyBanner,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderBottomColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={styles.readyBannerTextRow}>
+          <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
+          <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
+            {bannerText}
           </Text>
         </View>
-      ) : null}
-
-      {!viewingArchivedThread &&
-      activeThread?.taskSummary &&
-      activeThread.taskSummary.totalCount > 0 ? (
-        <View
-          testID="bot-workbench-linked-tasks-strip"
-          style={[
-            styles.linkedTasksStrip,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.linkedTasksStripContent}
+        <View style={styles.readyBannerActions}>
+          <Pressable
+            testID="bot-workbench-archive-now-btn"
+            accessibilityRole="button"
+            disabled={threadBusy}
+            hitSlop={4}
+            onPress={() => void handleArchiveThread(activeThread)}
+            style={[
+              styles.smallPillBtn,
+              styles.readyActionBtn,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.statusWarning,
+                opacity: threadBusy ? 0.5 : 1,
+              },
+            ]}
           >
+            <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
+            <Text
+              style={{
+                color: theme.colors.statusWarning,
+                fontSize: 11,
+                fontWeight: "600",
+              }}
+            >
+              {t("bots.threadArchiveNowAction")}
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="bot-workbench-pin-keep-btn"
+            accessibilityRole="button"
+            disabled={threadBusy}
+            hitSlop={4}
+            onPress={() => void handleTogglePinThread(activeThread)}
+            style={[
+              styles.smallPillBtn,
+              styles.readyActionBtn,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+                opacity: threadBusy ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Icon name="Pin" size={11} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+              {t("bots.threadPinToKeepAction")}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  };
+
+  const renderLinkedTasksStrip = (compactMode: boolean) => {
+    if (
+      viewingArchivedThread ||
+      !activeThread?.taskSummary ||
+      activeThread.taskSummary.totalCount <= 0
+    ) {
+      return null;
+    }
+    return (
+      <View
+        testID="bot-workbench-linked-tasks-strip"
+        style={[
+          compactMode ? styles.compactLinkedTasksStrip : styles.linkedTasksStrip,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.linkedTasksStripContent}
+        >
+          {compactMode ? (
+            <Icon name="List" size={12} color={theme.colors.foregroundMuted} />
+          ) : (
             <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
               {t("bots.threadLinkedTasksLabel")}
             </Text>
-            {activeThread.taskSummary.directTasks.slice(0, 4).map((item) => {
-              const dotColor = getBotTaskStatusTone(item.status, theme);
-              return (
-                <Pressable
-                  key={item.taskId}
-                  testID={`bot-workbench-linked-task-${item.taskId}`}
-                  accessibilityRole="button"
-                  hitSlop={4}
-                  onPress={() => {
-                    setFocusedTaskId(item.taskId);
-                    selectInspectorTab("tasks");
-                    setInspectorOpenPersisted(true);
-                    if (layout.compact) {
-                      setMobileTab("tasks");
-                    }
-                  }}
-                  style={[
-                    styles.linkedTaskChip,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <View style={[styles.linkedTaskDot, { backgroundColor: dotColor }]} />
-                  <Text
-                    numberOfLines={1}
-                    style={{ fontSize: 11, color: theme.colors.foreground, maxWidth: 140 }}
-                  >
-                    {item.title}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            {activeThread.taskSummary.directTasks.length > 4 ? (
+          )}
+          {activeThread.taskSummary.directTasks.slice(0, 4).map((item) => {
+            const dotColor = getBotTaskStatusTone(item.status, theme);
+            return (
               <Pressable
-                testID="bot-workbench-linked-tasks-overflow"
+                key={item.taskId}
+                testID={`bot-workbench-linked-task-${item.taskId}`}
                 accessibilityRole="button"
                 hitSlop={4}
                 onPress={() => {
+                  setFocusedTaskId(item.taskId);
                   selectInspectorTab("tasks");
                   setInspectorOpenPersisted(true);
                   if (layout.compact) {
@@ -1716,131 +1766,494 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
-                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                  {`+${activeThread.taskSummary.directTasks.length - 4}`}
+                <View style={[styles.linkedTaskDot, { backgroundColor: dotColor }]} />
+                <Text
+                  numberOfLines={1}
+                  style={{ fontSize: 11, color: theme.colors.foreground, maxWidth: 140 }}
+                >
+                  {item.title}
                 </Text>
               </Pressable>
-            ) : null}
-            {activeThread.taskSummary.activeCount > 0 &&
-            activeThread.taskSummary.directTasks.every(
-              (item) => item.status === "done" || item.status === "cancelled",
-            ) ? (
-              <View
-                testID="bot-workbench-subtasks-active-pill"
-                style={[
-                  styles.linkedTaskChip,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.threadSubtasksActivePill")}
-                </Text>
-              </View>
-            ) : null}
-          </ScrollView>
-        </View>
-      ) : null}
+            );
+          })}
+          {activeThread.taskSummary.directTasks.length > 4 ? (
+            <Pressable
+              testID="bot-workbench-linked-tasks-overflow"
+              accessibilityRole="button"
+              hitSlop={4}
+              onPress={() => {
+                selectInspectorTab("tasks");
+                setInspectorOpenPersisted(true);
+                if (layout.compact) {
+                  setMobileTab("tasks");
+                }
+              }}
+              style={[
+                styles.linkedTaskChip,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                {`+${activeThread.taskSummary.directTasks.length - 4}`}
+              </Text>
+            </Pressable>
+          ) : null}
+          {activeThread.taskSummary.activeCount > 0 &&
+          activeThread.taskSummary.directTasks.every(
+            (item) => item.status === "done" || item.status === "cancelled",
+          ) ? (
+            <View
+              testID="bot-workbench-subtasks-active-pill"
+              style={[
+                styles.linkedTaskChip,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("bots.threadSubtasksActivePill")}
+              </Text>
+            </View>
+          ) : null}
+        </ScrollView>
+      </View>
+    );
+  };
 
-      {!viewingArchivedThread && activeThread?.taskSummary?.readyToArchive
-        ? (() => {
-            const ts = activeThread.taskSummary!;
-            let bannerText = t("bots.threadReadyBannerManual");
-            if (ts.autoArchivePausedReason) {
-              bannerText = t("bots.threadReadyBannerPaused", {
-                reason: t(getAutoArchivePauseReasonLabelKey(ts.autoArchivePausedReason)),
-              });
-            } else if (ts.cooldownHours > 0 && ts.autoArchiveAt) {
-              const targetMs = Date.parse(ts.autoArchiveAt);
-              const diffMins = Number.isFinite(targetMs)
-                ? Math.max(0, Math.floor((targetMs - countdownNowMs) / 60_000))
-                : 0;
-              let remaining = t("bots.threadCountdownSoon");
-              if (diffMins >= 60) {
-                remaining = t("bots.threadCountdownHoursMinutes", {
-                  hours: Math.floor(diffMins / 60),
-                  minutes: diffMins % 60,
-                });
-              } else if (diffMins >= 1) {
-                remaining = t("bots.threadCountdownMinutes", { minutes: diffMins });
-              }
-              bannerText = t("bots.threadReadyBannerCountdown", { remaining });
-            }
-            return (
-              <View
-                testID="bot-workbench-ready-to-archive-banner"
+  const renderCompactContextRibbon = () => {
+    if (!layout.compact || hideChromeForKeyboard || compactContextRibbonKind === null) {
+      return null;
+    }
+    if (compactContextRibbonKind === "archived" && viewingArchivedThread) {
+      let reasonBadge = "";
+      if (viewingArchivedThread.archivedReason === "paseo_archived") {
+        reasonBadge = ` · ${t("bots.threadPaseoArchivedBadge")}`;
+      } else if (viewingArchivedThread.archivedReason === "tasks_completed") {
+        reasonBadge = ` · ${t("bots.threadTasksCompletedBadge")}`;
+      } else if (viewingArchivedThread.archivedReason === "auto_stale") {
+        reasonBadge = ` · ${t("bots.threadAutoStaleBadge")}`;
+      }
+      return (
+        <View
+          testID="bot-workbench-compact-context-ribbon"
+          style={[
+            styles.compactRibbonRow,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="Archive" size={12} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.colors.foreground, fontSize: 11, flex: 1, minWidth: 0 }}
+          >
+            {`${t("bots.threadArchivedBanner", { title: viewingArchivedThread.title })}${reasonBadge}`}
+          </Text>
+          {viewingArchivedThread.archivedReason !== "paseo_archived" ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={threadBusy}
+              hitSlop={4}
+              onPress={() => void handleRestoreThread(viewingArchivedThread)}
+              style={[
+                styles.compactRibbonBtn,
+                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+              ]}
+            >
+              <Text numberOfLines={1} style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                {t("bots.restoreThreadAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={() => setViewingArchivedThreadId(null)}
+            style={[
+              styles.compactRibbonBtn,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+              {t("bots.backToActiveCompactAction")}
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+    if (compactContextRibbonKind === "paused_guardrail") {
+      return (
+        <View
+          testID="bot-workbench-compact-context-ribbon"
+          style={[
+            styles.compactRibbonRow,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="ShieldAlert" size={12} color={theme.colors.statusDanger} />
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1, minWidth: 0 }}
+          >
+            {t("bots.pausedAutoOnlyCompactBanner")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={openTriggersInspector}
+            style={[
+              styles.compactRibbonBtn,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+              {t("bots.tabRuntime")}
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+    if (compactContextRibbonKind === "hidden") {
+      return (
+        <View
+          testID="bot-workbench-compact-context-ribbon"
+          style={[
+            styles.compactRibbonRow,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <View testID="bot-workbench-hidden-banner" style={styles.compactRibbonInnerRow}>
+            <Icon name="Layers" size={12} color={theme.colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1, minWidth: 0 }}
+            >
+              {t("bots.workbenchHiddenCompactBanner")}
+            </Text>
+            {brain.canEdit && hostEntry?.updateBot ? (
+              <Pressable
+                testID="bot-workbench-unhide-btn"
+                accessibilityRole="button"
+                disabled={unhiding}
+                hitSlop={4}
+                onPress={() => void handleUnhideBot()}
                 style={[
-                  styles.readyBanner,
+                  styles.compactRibbonBtn,
                   {
-                    backgroundColor: theme.colors.surface1,
-                    borderBottomColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: unhiding ? 0.5 : 1,
                   },
                 ]}
               >
-                <View style={styles.readyBannerTextRow}>
-                  <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
-                  <Text
-                    numberOfLines={2}
-                    style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
-                  >
-                    {bannerText}
-                  </Text>
-                </View>
-                <View style={styles.readyBannerActions}>
-                  <Pressable
-                    testID="bot-workbench-archive-now-btn"
-                    accessibilityRole="button"
-                    disabled={threadBusy}
-                    hitSlop={4}
-                    onPress={() => void handleArchiveThread(activeThread)}
-                    style={[
-                      styles.smallPillBtn,
-                      styles.readyActionBtn,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.statusWarning,
-                        opacity: threadBusy ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
-                    <Text
-                      style={{
-                        color: theme.colors.statusWarning,
-                        fontSize: 11,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {t("bots.threadArchiveNowAction")}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    testID="bot-workbench-pin-keep-btn"
-                    accessibilityRole="button"
-                    disabled={threadBusy}
-                    hitSlop={4}
-                    onPress={() => void handleTogglePinThread(activeThread)}
-                    style={[
-                      styles.smallPillBtn,
-                      styles.readyActionBtn,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        opacity: threadBusy ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Icon name="Pin" size={11} color={theme.colors.foreground} />
-                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                      {t("bots.threadPinToKeepAction")}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            );
-          })()
-        : null}
+                <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                  {t("bots.workbenchUnhideCompactAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      );
+    }
+    if (compactContextRibbonKind === "ready_to_archive") {
+      return (
+        <View testID="bot-workbench-compact-context-ribbon">
+          {renderReadyToArchiveBanner(true)}
+        </View>
+      );
+    }
+    if (compactContextRibbonKind === "linked_tasks") {
+      return (
+        <View testID="bot-workbench-compact-context-ribbon">{renderLinkedTasksStrip(true)}</View>
+      );
+    }
+    if (compactContextRibbonKind === "model_drift") {
+      return (
+        <View
+          testID="bot-workbench-compact-context-ribbon"
+          style={[
+            styles.compactRibbonRow,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <View testID="bot-workbench-model-drift-ribbon" style={styles.compactRibbonInnerRow}>
+            <Icon name="Cpu" size={12} color={theme.colors.statusWarning} />
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1, minWidth: 0 }}
+            >
+              {t("bots.threadModelDriftCompactBanner", {
+                live: activeThreadModelDrift.liveSummary!,
+                configured: activeThreadModelDrift.configuredSummary!,
+              })}
+            </Text>
+            <Pressable
+              testID="bot-workbench-model-drift-switch-btn"
+              accessibilityRole="button"
+              disabled={threadBusy}
+              hitSlop={4}
+              onPress={() => void handleRolloverThread()}
+              style={[
+                styles.compactRibbonBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: threadBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                {t("bots.threadModelDriftSwitchCompact")}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="bot-workbench-model-drift-dismiss-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.dismissAction")}
+              hitSlop={4}
+              onPress={() => {
+                if (!modelDriftDismissKey) return;
+                setDismissedModelDriftKeys((prev) => ({
+                  ...prev,
+                  [modelDriftDismissKey]: true,
+                }));
+              }}
+              style={styles.compactRibbonDismissBtn}
+            >
+              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+    return null;
+  };
 
-      <View style={styles.chatBody}>
+  const renderChatPane = () => (
+    <View style={styles.chatPane}>
+      {layout.compact ? (
+        renderCompactContextRibbon()
+      ) : (
+        <>
+          {!isBotFrontstageVisible({ bot }) ? (
+            <View
+              testID="bot-workbench-hidden-banner"
+              style={[
+                styles.archivedBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Layers" size={12} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={2}
+                style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}
+              >
+                {t("bots.workbenchHiddenBanner")}
+              </Text>
+              {brain.canEdit && hostEntry?.updateBot ? (
+                <Pressable
+                  testID="bot-workbench-unhide-btn"
+                  accessibilityRole="button"
+                  disabled={unhiding}
+                  onPress={() => void handleUnhideBot()}
+                  style={[
+                    styles.smallPillBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      opacity: unhiding ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                    {t("bots.workbenchUnhideAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
+          {viewingArchivedThread ? (
+            <View
+              style={[
+                styles.archivedBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Archive" size={12} color={theme.colors.statusWarning} />
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
+              >
+                {(() => {
+                  let reasonBadge = "";
+                  if (viewingArchivedThread.archivedReason === "paseo_archived") {
+                    reasonBadge = ` · ${t("bots.threadPaseoArchivedBadge")}`;
+                  } else if (viewingArchivedThread.archivedReason === "tasks_completed") {
+                    reasonBadge = ` · ${t("bots.threadTasksCompletedBadge")}`;
+                  } else if (viewingArchivedThread.archivedReason === "auto_stale") {
+                    reasonBadge = ` · ${t("bots.threadAutoStaleBadge")}`;
+                  }
+                  return `${t("bots.threadArchivedBanner", { title: viewingArchivedThread.title })}${reasonBadge}`;
+                })()}
+              </Text>
+              {viewingArchivedThread.archivedReason !== "paseo_archived" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={threadBusy}
+                  onPress={() => void handleRestoreThread(viewingArchivedThread)}
+                  style={[
+                    styles.smallPillBtn,
+                    { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                  ]}
+                >
+                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                    {t("bots.restoreThreadAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setViewingArchivedThreadId(null)}
+                style={[
+                  styles.smallPillBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                  {t("bots.backToActiveAction")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {!viewingArchivedThread && guardrail?.pausedByGuardrail ? (
+            <View
+              style={[
+                styles.archivedBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="ShieldAlert" size={12} color={theme.colors.statusDanger} />
+              <Text
+                numberOfLines={2}
+                style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}
+              >
+                {t("bots.pausedAutoOnlyBanner")}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={openTriggersInspector}
+                style={[
+                  styles.smallPillBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                  {t("bots.openTriggersAction")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {hasModelDrift ? (
+            <View
+              style={[
+                styles.archivedBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Cpu" size={12} color={theme.colors.statusWarning} />
+              <Text
+                numberOfLines={3}
+                style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
+              >
+                {t("bots.threadModelDriftBanner", {
+                  live: activeThreadModelDrift.liveSummary!,
+                  configured: activeThreadModelDrift.configuredSummary!,
+                })}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                disabled={threadBusy}
+                hitSlop={4}
+                onPress={() => void handleRolloverThread()}
+                style={[
+                  styles.smallPillBtn,
+                  styles.compactPillBtn,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                    opacity: threadBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                  {t("bots.threadModelDriftApply")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {hasStricterModeDrift ? (
+            <View
+              style={[
+                styles.archivedBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="ShieldAlert" size={12} color={theme.colors.statusWarning} />
+              <Text
+                numberOfLines={3}
+                style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
+              >
+                {t("bots.threadModeDriftBanner", {
+                  live: activeThreadModeDrift.liveModeId!,
+                  policy: activePolicyLabel,
+                })}
+              </Text>
+              {brain.canEdit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={threadBusy}
+                  hitSlop={4}
+                  onPress={() => void handleSyncActiveThreadMode()}
+                  style={[
+                    styles.smallPillBtn,
+                    styles.compactPillBtn,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      borderColor: theme.colors.accent,
+                      opacity: threadBusy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                    {t("bots.threadModeDriftSync")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
+          {!viewingArchivedThread && bot.scope === "team" ? (
+            <View
+              style={[
+                styles.teamBanner,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Users" size={12} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}>
+                {t("bots.teamAttributionHint", { id: effectiveActorMemberId ?? bot.ownerMemberId })}
+              </Text>
+            </View>
+          ) : null}
+
+          {renderLinkedTasksStrip(false)}
+          {renderReadyToArchiveBanner(false)}
+        </>
+      )}
+
+      <View style={[styles.chatBody, { backgroundColor: theme.colors.surface0 }]}>
         {OptionalAgentChat && displayedThread?.agentId ? (
           <OptionalAgentChat
             agentId={displayedThread.agentId}
@@ -2182,64 +2595,94 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     .filter((node): node is React.ReactElement => node !== null)
     .slice(0, MAX_TOPBAR_BOT_ACTIONS);
 
-  const hasCompactThreadActions = Boolean(
-    (activeThread && !viewingArchivedThread) || archivedThreads.length > 0,
-  );
-
   const renderHeader = () => {
     if (layout.compact) {
       return (
         <View
+          testID="bot-workbench-compact-control-bar"
           style={[
-            styles.headerBarCompact,
+            styles.compactControlBar,
             { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
           ]}
         >
-          <View style={styles.headerTopRowCompact}>
-            {renderHeaderIdentity(true)}
-            <View style={styles.headerCompactActions}>
-              {guardrail && guardrail.dailyBudgetUsd > 0 ? budgetPillNode : null}
-              {settingsBtnNode}
-            </View>
-          </View>
-
-          <View style={styles.mobileThreadsRow}>
-            {renderThreadPickerTrigger(true)}
-            <View style={styles.mobileThreadPinnedActions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("bots.newThreadAction")}
-                hitSlop={4}
-                onPress={() => setNewThreadOpen(true)}
+          <Pressable
+            testID="bot-workbench-compact-avatar-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.compactBotOverviewA11y", { name: bot.name })}
+            hitSlop={4}
+            onPress={() => setBotOverviewOpen(true)}
+            style={styles.compactAvatarBtn}
+          >
+            <View style={styles.compactAvatarFrame}>
+              <BotAvatar
+                avatar={bot.avatar}
+                avatarDataUri={summary.avatarDataUri}
+                size={24}
+                status={summary.status}
+                scope={bot.scope}
+                hostId={targetHostId}
+                showBadges={false}
+                theme={theme}
+              />
+              <View
+                testID="bot-workbench-compact-avatar-status-dot"
                 style={[
-                  styles.headerBtn,
-                  styles.headerBtnCompact,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  styles.compactAvatarStatusDot,
+                  {
+                    backgroundColor: compactAvatarStatusColor,
+                    borderColor: theme.colors.surface1,
+                  },
                 ]}
-              >
-                <Icon name="Plus" size={14} color={theme.colors.foreground} />
-              </Pressable>
-              {hasCompactThreadActions ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("bots.threadActionsMenu")}
-                  hitSlop={4}
-                  disabled={threadBusy}
-                  onPress={() => setThreadActionsOpen(true)}
+              />
+            </View>
+          </Pressable>
+
+          <View style={styles.compactThreadPickerWrap}>{renderThreadPickerTrigger(true)}</View>
+
+          <View style={styles.compactRightActions}>
+            <Pressable
+              testID="bot-workbench-compact-new-thread-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.newThreadAction")}
+              hitSlop={4}
+              onPress={() => setNewThreadOpen(true)}
+              style={[
+                styles.compactIconBtn,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Plus" size={15} color={theme.colors.foreground} />
+            </Pressable>
+            <Pressable
+              testID="bot-workbench-compact-more-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.threadActionsMenu")}
+              hitSlop={4}
+              disabled={threadBusy}
+              onPress={() => setThreadActionsOpen(true)}
+              style={[
+                styles.compactIconBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: threadBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="MoreHorizontal" size={15} color={theme.colors.foreground} />
+              {showCompactMoreDriftDot ? (
+                <View
+                  testID="bot-workbench-compact-more-drift-dot"
                   style={[
-                    styles.headerBtn,
-                    styles.headerBtnCompact,
+                    styles.compactMoreDriftDot,
                     {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      opacity: threadBusy ? 0.5 : 1,
+                      backgroundColor: theme.colors.statusDanger,
+                      borderColor: theme.colors.surface0,
                     },
                   ]}
-                >
-                  <Icon name="SlidersHorizontal" size={14} color={theme.colors.foreground} />
-                </Pressable>
+                />
               ) : null}
-            </View>
+            </Pressable>
           </View>
         </View>
       );
@@ -2415,57 +2858,27 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
       {layout.compact ? (
         <>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={[
-              styles.mobileTabsRow,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-            contentContainerStyle={styles.mobileTabsContent}
-          >
-            {(["chat", ...BOT_CANONICAL_INSPECTOR_TABS] as const).map((tabId) => {
-              const active = mobileTab === tabId;
-              let label = t("bots.tabRuntime");
-              const isTasksDrift = tabId === "tasks" && urgentTaskAlertCount > 0;
-              if (tabId === "chat") {
-                label = t("bots.tabChat");
-              } else if (tabId === "tasks") {
-                label =
-                  displayActiveTaskCount > 0
-                    ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
-                    : t("bots.tabTasks");
-              } else if (tabId === "setup") {
-                label =
-                  pendingSetupCount > 0
-                    ? `${t("bots.tabSetup")} (${pendingSetupCount})`
-                    : t("bots.tabSetup");
-              } else if (tabId === "knowledge") {
-                label =
-                  pendingKnowledgeCount > 0
-                    ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
-                    : t("bots.tabKnowledge");
-              } else if (tabId === "memory") {
-                label = t("bots.tabMemory");
-              } else if (tabId === "capabilities") {
-                label =
-                  pendingSkillCount > 0
-                    ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
-                    : t("bots.tabCapabilities");
-              }
-              const mobileTabTextColor = active
-                ? theme.colors.foreground
-                : theme.colors.foregroundMuted;
-              return (
+          {!hideChromeForKeyboard ? (
+            <>
+              <View
+                testID="bot-workbench-mobile-primary-tabs"
+                style={[
+                  styles.mobilePrimaryTabsRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderBottomColor: theme.colors.border,
+                  },
+                ]}
+              >
                 <Pressable
-                  key={tabId}
+                  testID="bot-workbench-mobile-tab-chat"
                   accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setMobileTab(tabId)}
+                  accessibilityState={{ selected: mobileTab === "chat" }}
+                  onPress={() => setMobileTab("chat")}
                   style={[
-                    styles.mobileTabBtn,
+                    styles.mobilePrimaryTabBtn,
                     webNoOutlineStyle,
-                    active
+                    mobileTab === "chat"
                       ? {
                           borderBottomColor: theme.colors.accent,
                           borderBottomWidth: 2,
@@ -2474,15 +2887,51 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   ]}
                 >
                   <Text
+                    numberOfLines={1}
                     style={{
                       fontSize: 12,
-                      fontWeight: active ? "600" : "400",
-                      color: mobileTabTextColor,
+                      fontWeight: mobileTab === "chat" ? "600" : "400",
+                      color:
+                        mobileTab === "chat"
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
                     }}
                   >
-                    {label}
+                    {t("bots.tabChat")}
                   </Text>
-                  {isTasksDrift ? (
+                </Pressable>
+                <Pressable
+                  testID="bot-workbench-mobile-tab-tasks"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: mobileTab === "tasks" }}
+                  onPress={() => setMobileTab("tasks")}
+                  style={[
+                    styles.mobilePrimaryTabBtn,
+                    webNoOutlineStyle,
+                    mobileTab === "tasks"
+                      ? {
+                          borderBottomColor: theme.colors.accent,
+                          borderBottomWidth: 2,
+                        }
+                      : null,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: mobileTab === "tasks" ? "600" : "400",
+                      color:
+                        mobileTab === "tasks"
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {displayActiveTaskCount > 0
+                      ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
+                      : t("bots.tabTasks")}
+                  </Text>
+                  {urgentTaskAlertCount > 0 ? (
                     <View
                       testID="bot-workbench-mobile-tasks-drift-dot"
                       style={[
@@ -2492,9 +2941,129 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     />
                   ) : null}
                 </Pressable>
-              );
-            })}
-          </ScrollView>
+                <Pressable
+                  testID="bot-workbench-mobile-tab-more"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isMoreSubTab(mobileTab) }}
+                  onPress={() => setMobileTab(lastMoreSubTab)}
+                  style={[
+                    styles.mobilePrimaryTabBtn,
+                    webNoOutlineStyle,
+                    isMoreSubTab(mobileTab)
+                      ? {
+                          borderBottomColor: theme.colors.accent,
+                          borderBottomWidth: 2,
+                        }
+                      : null,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: isMoreSubTab(mobileTab) ? "600" : "400",
+                      color: isMoreSubTab(mobileTab)
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {pendingMoreCount > 0
+                      ? `${t("bots.tabMoreCompact")} (${pendingMoreCount})`
+                      : t("bots.tabMoreCompact")}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {isMoreSubTab(mobileTab) ? (
+                <View
+                  testID="bot-workbench-mobile-sub-tabs"
+                  onLayout={(ev) => {
+                    const width = ev.nativeEvent.layout.width;
+                    if (width > 0) {
+                      mobileSubTabsViewportWidthRef.current = width;
+                      scrollMobileSubTabToCenter(mobileTab);
+                    }
+                  }}
+                  style={[
+                    styles.mobileSubTabsBar,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderBottomColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <RNScrollView
+                    ref={mobileSubTabScrollRef}
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.mobileSubTabsContent}
+                  >
+                    {MORE_SUB_TABS.map((tabId) => {
+                      const active = mobileTab === tabId;
+                      let label = t("bots.tabRuntime");
+                      if (tabId === "setup") {
+                        label =
+                          pendingSetupCount > 0
+                            ? `${t("bots.tabSetup")} (${pendingSetupCount})`
+                            : t("bots.tabSetup");
+                      } else if (tabId === "knowledge") {
+                        label =
+                          pendingKnowledgeCount > 0
+                            ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
+                            : t("bots.tabKnowledge");
+                      } else if (tabId === "memory") {
+                        label = t("bots.tabMemory");
+                      } else if (tabId === "capabilities") {
+                        label =
+                          pendingSkillCount > 0
+                            ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
+                            : t("bots.tabCapabilities");
+                      }
+                      return (
+                        <Pressable
+                          key={tabId}
+                          testID={`bot-workbench-mobile-subtab-${tabId}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          onLayout={(ev) => {
+                            const { x, width } = ev.nativeEvent.layout;
+                            mobileSubTabLayoutsRef.current[tabId] = { x, width };
+                            if (tabId === mobileTab) {
+                              scrollMobileSubTabToCenter(tabId);
+                            }
+                          }}
+                          onPress={() => setMobileTab(tabId)}
+                          style={[
+                            styles.mobileSubTabBtn,
+                            webNoOutlineStyle,
+                            active
+                              ? {
+                                  backgroundColor: theme.colors.surface2,
+                                  borderColor: theme.colors.border,
+                                }
+                              : { borderColor: "transparent" },
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? "600" : "400",
+                              color: active
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </RNScrollView>
+                </View>
+              ) : null}
+            </>
+          ) : null}
 
           <View style={styles.bodyFlex}>
             {mobileTab === "chat" ? (
@@ -2746,36 +3315,247 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       </Modal>
 
       <Modal
+        open={botOverviewOpen}
+        onOpenChange={setBotOverviewOpen}
+        title={bot.name}
+        icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
+      >
+        <Modal.Content>
+          <View testID="bot-workbench-overview-modal" style={styles.overviewBody}>
+            <View style={styles.overviewHeader}>
+              <BotAvatar
+                avatar={bot.avatar}
+                avatarDataUri={summary.avatarDataUri}
+                size={36}
+                status={summary.status}
+                scope={bot.scope}
+                hostId={targetHostId}
+                showBadges={false}
+                theme={theme}
+              />
+              <View style={styles.overviewMeta}>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}
+                >
+                  {bot.name}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                >
+                  {scopeLabel} · {hostDisplayName} · {statusLabel}
+                </Text>
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.overviewInfoCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.overviewInfoRow}>
+                <Icon name="Cpu" size={13} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+                  {modelBadgeText}
+                </Text>
+              </View>
+              {activeThreadModelDrift.drifted && activeThreadModelDrift.liveSummary ? (
+                <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                  {t("bots.compactOverviewLiveModel", {
+                    model: activeThreadModelDrift.liveSummary,
+                  })}
+                </Text>
+              ) : null}
+            </View>
+
+            {bot.scope === "team" ? (
+              <View
+                testID="bot-workbench-overview-team-hint"
+                style={[
+                  styles.overviewInfoCard,
+                  styles.overviewInfoRow,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Users" size={13} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}>
+                  {t("bots.teamAttributionHint", {
+                    id: effectiveActorMemberId ?? bot.ownerMemberId,
+                  })}
+                </Text>
+              </View>
+            ) : null}
+
+            <View
+              style={[
+                styles.overviewInfoCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.compactOverviewBudgetLabel")}
+              </Text>
+              {guardrail && guardrail.dailyBudgetUsd > 0 ? (
+                <Text style={{ color: budgetColor, fontSize: 14, fontWeight: "600" }}>
+                  {t("bots.budgetDailyPillLabel", {
+                    spent: guardrail.dailySpentUsd.toFixed(2),
+                    budget: guardrail.dailyBudgetUsd.toFixed(2),
+                  })}
+                </Text>
+              ) : (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {t("bots.compactOverviewRuntimeHint")}
+                </Text>
+              )}
+            </View>
+
+            <View style={styles.threadActionList}>
+              {brain.canEdit ? (
+                <Pressable
+                  testID="bot-workbench-overview-edit-btn"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setBotOverviewOpen(false);
+                    setEditorOpen(true);
+                  }}
+                  style={[
+                    styles.threadActionRow,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="Settings" size={14} color={theme.colors.accent} />
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                    {t("bots.compactEditBotAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                testID="bot-workbench-overview-runtime-btn"
+                accessibilityRole="button"
+                onPress={() => {
+                  setBotOverviewOpen(false);
+                  openTriggersInspector();
+                }}
+                style={[
+                  styles.threadActionRow,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Clock" size={14} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                  {t("bots.compactViewRuntimeAction")}
+                </Text>
+              </Pressable>
+              {displayedThread?.agentId && navigation?.openAgent ? (
+                <Pressable
+                  testID="bot-workbench-overview-native-btn"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setBotOverviewOpen(false);
+                    navigation.openAgent({
+                      agentId: displayedThread.agentId,
+                      serverId: targetHostId,
+                    });
+                  }}
+                  style={[
+                    styles.threadActionRow,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                    {t("bots.openNativeAgentAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
         open={threadActionsOpen}
         onOpenChange={setThreadActionsOpen}
         title={t("bots.threadActionsTitle")}
-        icon={<Icon name="SlidersHorizontal" size={16} color={theme.colors.accent} />}
+        icon={<Icon name="MoreHorizontal" size={16} color={theme.colors.accent} />}
       >
         <Modal.Content>
           <View style={styles.threadActionList}>
-            {displayedThread?.agentId && navigation?.openAgent ? (
+            <Text
+              style={[styles.threadActionSectionLabel, { color: theme.colors.foregroundMuted }]}
+            >
+              {t("bots.threadActionsSectionCurrent")}
+            </Text>
+            {hasModelDrift ? (
               <Pressable
-                testID="bot-workbench-open-native-action"
+                testID="bot-workbench-menu-model-drift-action"
                 accessibilityRole="button"
+                disabled={threadBusy}
                 onPress={() => {
                   setThreadActionsOpen(false);
-                  navigation.openAgent({
-                    agentId: displayedThread.agentId,
-                    serverId: targetHostId,
-                  });
+                  void handleRolloverThread();
                 }}
                 style={[
                   styles.threadActionRow,
                   {
                     backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
+                    borderColor: theme.colors.statusWarning,
+                    opacity: threadBusy ? 0.5 : 1,
                   },
                 ]}
               >
-                <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
-                  {t("bots.openNativeAgentAction")}
-                </Text>
+                <Icon name="Cpu" size={14} color={theme.colors.statusWarning} />
+                <View style={styles.threadActionRowText}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                    {t("bots.threadModelDriftSwitchCompact")}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {t("bots.threadModelDriftCompactBanner", {
+                      live: activeThreadModelDrift.liveSummary!,
+                      configured: activeThreadModelDrift.configuredSummary!,
+                    })}
+                  </Text>
+                </View>
+              </Pressable>
+            ) : null}
+            {hasStricterModeDrift && brain.canEdit ? (
+              <Pressable
+                testID="bot-workbench-menu-mode-drift-action"
+                accessibilityRole="button"
+                disabled={threadBusy}
+                onPress={() => {
+                  setThreadActionsOpen(false);
+                  void handleSyncActiveThreadMode();
+                }}
+                style={[
+                  styles.threadActionRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.statusWarning,
+                    opacity: threadBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="ShieldAlert" size={14} color={theme.colors.statusWarning} />
+                <View style={styles.threadActionRowText}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                    {t("bots.threadModeDriftSync")}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {t("bots.threadModeDriftBanner", {
+                      live: activeThreadModeDrift.liveModeId!,
+                      policy: activePolicyLabel,
+                    })}
+                  </Text>
+                </View>
               </Pressable>
             ) : null}
             <Pressable
@@ -2959,6 +3739,96 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 <Icon name="Archive" size={14} color={theme.colors.foregroundMuted} />
                 <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
                   {t("bots.archivedThreadsAction", { count: archivedThreads.length })}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <View
+              style={[styles.threadActionSectionDivider, { borderTopColor: theme.colors.border }]}
+            >
+              <Text
+                style={[styles.threadActionSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("bots.threadActionsSectionBot")}
+              </Text>
+            </View>
+            {brain.canEdit ? (
+              <Pressable
+                testID="bot-workbench-menu-edit-bot-action"
+                accessibilityRole="button"
+                onPress={() => {
+                  setThreadActionsOpen(false);
+                  setEditorOpen(true);
+                }}
+                style={[
+                  styles.threadActionRow,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Settings" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                  {t("bots.compactEditBotAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              testID="bot-workbench-menu-runtime-action"
+              accessibilityRole="button"
+              onPress={() => {
+                setThreadActionsOpen(false);
+                openTriggersInspector();
+              }}
+              style={[
+                styles.threadActionRow,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Clock" size={14} color={theme.colors.foreground} />
+              <View style={styles.threadActionRowText}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                  {t("bots.compactBudgetRuntimeAction")}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color:
+                      guardrail && guardrail.dailyBudgetUsd > 0
+                        ? budgetColor
+                        : theme.colors.foregroundMuted,
+                    fontSize: 11,
+                  }}
+                >
+                  {guardrail && guardrail.dailyBudgetUsd > 0
+                    ? t("bots.budgetDailyPillLabel", {
+                        spent: guardrail.dailySpentUsd.toFixed(2),
+                        budget: guardrail.dailyBudgetUsd.toFixed(2),
+                      })
+                    : t("bots.tabRuntime")}
+                </Text>
+              </View>
+            </Pressable>
+            {displayedThread?.agentId && navigation?.openAgent ? (
+              <Pressable
+                testID="bot-workbench-open-native-action"
+                accessibilityRole="button"
+                onPress={() => {
+                  setThreadActionsOpen(false);
+                  navigation.openAgent({
+                    agentId: displayedThread.agentId,
+                    serverId: targetHostId,
+                  });
+                }}
+                style={[
+                  styles.threadActionRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                  {t("bots.openNativeAgentAction")}
                 </Text>
               </Pressable>
             ) : null}
@@ -3206,11 +4076,186 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
   },
+  compactControlBar: {
+    height: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    gap: 8,
+    borderBottomWidth: 1,
+  },
+  compactAvatarBtn: {
+    width: 36,
+    height: 36,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  compactAvatarFrame: {
+    position: "relative",
+    width: 24,
+    height: 24,
+  },
+  compactAvatarStatusDot: {
+    position: "absolute",
+    right: -1,
+    bottom: -1,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    borderWidth: 1.5,
+  },
+  compactThreadPickerWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  compactRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  compactIconBtn: {
+    position: "relative",
+    width: 36,
+    height: 36,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactMoreDriftDot: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    borderWidth: 1.5,
+  },
   threadPickerBtnCompact: {
     flex: 1,
     maxWidth: "100%",
+    height: 36,
     minHeight: 36,
-    paddingVertical: 7,
+    paddingVertical: 0,
+  },
+  mobilePrimaryTabsRow: {
+    height: 36,
+    flexDirection: "row",
+    alignItems: "stretch",
+    borderBottomWidth: 1,
+  },
+  mobilePrimaryTabBtn: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+  },
+  mobileSubTabsBar: {
+    height: 34,
+    borderBottomWidth: 1,
+    justifyContent: "center",
+  },
+  mobileSubTabsContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    gap: 6,
+  },
+  mobileSubTabBtn: {
+    height: 24,
+    paddingHorizontal: 9,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactRibbonRow: {
+    height: 34,
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    gap: 6,
+    borderBottomWidth: 1,
+  },
+  compactRibbonReady: {
+    height: 34,
+  },
+  compactRibbonInnerRow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  compactRibbonBtn: {
+    height: 24,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  compactRibbonDismissBtn: {
+    width: 24,
+    height: 24,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  compactLinkedTasksStrip: {
+    height: 32,
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    borderBottomWidth: 1,
+  },
+  overviewBody: {
+    gap: 10,
+  },
+  overviewHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  overviewMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  overviewInfoCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  overviewInfoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  threadActionSectionDivider: {
+    marginTop: 4,
+    paddingTop: 10,
+    borderTopWidth: 1,
+  },
+  threadActionSectionLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    paddingHorizontal: 2,
+  },
+  threadActionRowText: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
   mobileThreadPinnedActions: {
     flexDirection: "row",

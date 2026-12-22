@@ -14,7 +14,13 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { Platform, Pressable, StyleSheet } from "react-native";
+import {
+  Keyboard,
+  Platform,
+  Pressable,
+  ScrollView as RNScrollView,
+  StyleSheet,
+} from "react-native";
 
 const hostsOverrideBox = vi.hoisted(() => ({
   current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
@@ -53,6 +59,8 @@ import {
   updateBotWorkbenchDraft,
   updateSidebarPreferences,
 } from "../client/web.js";
+import enLocale from "../client/locales/en.json";
+import zhCNLocale from "../client/locales/zh-CN.json";
 import { messages } from "../client/messages.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
@@ -333,6 +341,18 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         archived: false,
       }),
     );
+
+    const moreTabBtn = screenRenderer.root.find(
+      (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more",
+    );
+    expect(collectText(moreTabBtn)).toContain("bots.tabMoreCompact (1)");
+    await act(async () => {
+      moreTabBtn.props.onPress();
+    });
+    expect(
+      screenRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-mobile-sub-tabs")
+        .length,
+    ).toBeGreaterThan(0);
 
     const soulTabBtn = screenRenderer.root
       .findAll((n) => typeof n.props?.onPress === "function")
@@ -894,7 +914,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     }
   });
 
-  it("renders compact mobile Workbench in 2 rows without thread clipping, resolves host name, shows drift banner, and registers zh-Hans-CN locale aliases", async () => {
+  it("renders compact mobile Workbench in a single 44pt control bar with overview modal, grouped more menu, single drift ribbon, and zh-Hans-CN locale aliases", async () => {
     setPlatformOs("ios");
     hostsOverrideBox.current = [{ serverId: "srv_xZ0OKidiIshH", label: "m4" }];
     const createThreadCalls: Array<Record<string, unknown>> = [];
@@ -1132,11 +1152,41 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
 
       const renderedText = collectText(wbRenderer!.root);
-      // 1. Readable host display name resolved via useHosts(), not raw srv_... ID
-      expect(renderedText).toContain("m4");
-      expect(renderedText).not.toContain("srv_xZ0OKidiIshH");
+      // 1. Single-row 44pt compact control bar replaces duplicated header identity; host & budget live in avatar overview modal
+      const controlBar = wbRenderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-compact-control-bar",
+      );
+      expect(
+        (StyleSheet.flatten(controlBar.props.style as never) as Record<string, unknown>)?.height,
+      ).toBe(44);
+      const avatarBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-avatar-btn",
+      );
+      expect(
+        wbRenderer!.root.findAll(
+          (n) => n.props?.testID === "bot-workbench-compact-avatar-status-dot",
+        ).length,
+      ).toBe(1);
+      await act(async () => {
+        avatarBtn.props.onPress();
+      });
+      const overviewModal = wbRenderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-overview-modal",
+      );
+      const overviewText = collectText(overviewModal);
+      expect(overviewText).toContain("m4");
+      expect(overviewText).not.toContain("srv_xZ0OKidiIshH");
+      expect(overviewText).toContain("bots.budgetDailyPillLabel");
+      expect(overviewText).toContain("bots.workbenchModelBadgeLabel");
+      const overviewModalRoot = wbRenderer!.root.findAll(
+        (n) => n.props?.title === "产品CTO" && n.props?.open === true,
+      )[0];
+      expect(overviewModalRoot).toBeDefined();
+      await act(async () => {
+        overviewModalRoot!.props.onOpenChange(false);
+      });
 
-      // 2. Row 2 has Current Thread Picker trigger showing active thread & count; ThreadPicker groups all 3 threads cleanly
+      // 2. Center slot has Current Thread Picker trigger showing active thread & count; ThreadPicker groups all 3 threads cleanly
       expect(renderedText).toContain("产品CTO");
       expect(renderedText).toContain("(3)");
 
@@ -1170,54 +1220,78 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(pickerOpenText).toContain("Delegate · 诊断网站 UI/UX 问题");
       expect(pickerOpenText).toContain("Delegate · 清理 Gitea 分支");
 
-      // 3. Row 2 has pinned '+' (newThreadAction) and '⋯' (threadActionsMenu) with >= 32pt height
-      const plusBtn = wbRenderer!.root.findAll(
-        (n) =>
-          typeof n.props?.onPress === "function" &&
-          n.props?.accessibilityLabel === "bots.newThreadAction",
-      )[0];
-      const moreBtn = wbRenderer!.root.findAll(
-        (n) =>
-          typeof n.props?.onPress === "function" &&
-          n.props?.accessibilityLabel === "bots.threadActionsMenu",
-      )[0];
-      expect(plusBtn).toBeDefined();
-      expect(moreBtn).toBeDefined();
+      // 3. Right slot has pinned 36x36 '+' and '⋯' buttons (never hidden in compact mode)
+      const plusBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-new-thread-btn",
+      );
+      const moreBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-more-btn",
+      );
       expect(
-        (StyleSheet.flatten(moreBtn!.props.style as never) as Record<string, unknown>)?.minHeight,
-      ).toBeGreaterThanOrEqual(32);
+        (StyleSheet.flatten(plusBtn.props.style as never) as Record<string, unknown>)?.height,
+      ).toBe(36);
+      expect(
+        (StyleSheet.flatten(moreBtn.props.style as never) as Record<string, unknown>)?.height,
+      ).toBe(36);
 
-      // 4. Drift banner detects live opencode/subq-savant-1.4-free vs bot default antigravity/gemini-4-neon
-      // and stricter mode banner detects liveModeId="default" vs writePolicy="safe-auto"
-      expect(renderedText).toContain("bots.threadModelDriftBanner");
-      expect(renderedText).toContain("bots.threadModeDriftBanner");
-      const applyDriftBtn = wbRenderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => collectText(n).includes("bots.threadModelDriftApply"));
-      expect(applyDriftBtn).toBeDefined();
+      // 4. Only 1 Context Ribbon (Model Drift, secondary outline style); stricter mode drift surfaces as a dot on '⋯' and action inside menu
+      expect(renderedText).toContain("bots.threadModelDriftCompactBanner");
+      expect(renderedText).not.toContain("bots.threadModeDriftBanner");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-compact-more-drift-dot")
+          .length,
+      ).toBe(1);
+      const switchDriftBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-model-drift-switch-btn",
+      );
+      const switchDriftStyle = StyleSheet.flatten(switchDriftBtn.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(switchDriftStyle.backgroundColor).toBe(TEST_THEME.colors.surface0);
+      expect(switchDriftStyle.borderColor).toBe(TEST_THEME.colors.border);
 
-      const syncModeBtn = wbRenderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => collectText(n).includes("bots.threadModeDriftSync"));
-      expect(syncModeBtn).toBeDefined();
+      const openMoreMenu = async () => {
+        await act(async () => {
+          moreBtn.props.onPress();
+        });
+      };
 
-      // Failed sync surfaces error toast and keeps drift banner visible instead of faking success
+      // Open '⋯' menu and verify both sections + mode drift sync action
+      await openMoreMenu();
+      const menuTextBeforeSync = collectText(wbRenderer!.root);
+      expect(menuTextBeforeSync).toContain("bots.threadActionsSectionCurrent");
+      expect(menuTextBeforeSync).toContain("bots.threadActionsSectionBot");
+      expect(menuTextBeforeSync).toContain("bots.compactEditBotAction");
+      expect(menuTextBeforeSync).toContain("bots.compactBudgetRuntimeAction");
+      const syncModeBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-menu-mode-drift-action",
+      );
+
+      // Failed sync surfaces error toast and keeps drift dot visible instead of faking success
       rejectModeSyncOnce = true;
       toastMocks.error.mockClear();
       toastMocks.show.mockClear();
       await act(async () => {
-        await syncModeBtn!.props.onPress();
+        await syncModeBtn.props.onPress();
       });
       expect(toastMocks.error).toHaveBeenCalledTimes(1);
       expect(toastMocks.show).not.toHaveBeenCalledWith(
         "bots.toastThreadModeSynced",
         expect.anything(),
       );
-      expect(collectText(wbRenderer!.root)).toContain("bots.threadModeDriftBanner");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-compact-more-drift-dot")
+          .length,
+      ).toBe(1);
 
-      // Successful sync clears drift banner and shows success toast
+      // Successful sync clears drift dot and shows success toast
+      await openMoreMenu();
+      const syncModeBtnRetry = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-menu-mode-drift-action",
+      );
       await act(async () => {
-        await syncModeBtn!.props.onPress();
+        await syncModeBtnRetry.props.onPress();
       });
       expect(updateThreadCalls[1]).toEqual(
         expect.objectContaining({
@@ -1230,10 +1304,13 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadModeSynced", {
         variant: "success",
       });
-      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-compact-more-drift-dot")
+          .length,
+      ).toBe(0);
 
       // Switching to Delegate thread 2 with OpenCode ceiling (liveModeId="build", liveAvailableModeIds=["build","plan"])
-      // does not false-trigger mode drift banner even under auto/safe-auto policy
+      // does not false-trigger mode drift dot even under auto/safe-auto policy
       const openCodeCeilBtn = wbRenderer!.root.findAll(
         (n) =>
           typeof n.props?.onPress === "function" &&
@@ -1243,9 +1320,12 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         openCodeCeilBtn!.props.onPress();
       });
-      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-compact-more-drift-dot")
+          .length,
+      ).toBe(0);
 
-      // Switching to Delegate thread whose live model matches bot default & liveModeId is more permissive (full-access) hides both banners
+      // Switching to Delegate thread whose live model matches bot default & liveModeId is more permissive (full-access) hides ribbon & dot
       await openPickerAndExpandDelegation();
       const delegateBtn = wbRenderer!.root.findAll(
         (n) =>
@@ -1256,10 +1336,16 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         delegateBtn!.props.onPress();
       });
-      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModelDriftBanner");
-      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-model-drift-ribbon")
+          .length,
+      ).toBe(0);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-compact-more-drift-dot")
+          .length,
+      ).toBe(0);
 
-      // Switch back to main drifted thread and trigger 1-tap rollover
+      // Switch back to main drifted thread and trigger 1-tap rollover via secondary Switch button
       await openPickerAndExpandDelegation();
       const mainThreadBtn = wbRenderer!.root.findAll(
         (n) => typeof n.props?.onPress === "function" && n.props?.accessibilityLabel === "产品CTO",
@@ -1268,11 +1354,11 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         mainThreadBtn!.props.onPress();
       });
-      const driftRolloverBtn = wbRenderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => collectText(n).includes("bots.threadModelDriftApply"));
+      const driftRolloverBtn = wbRenderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-model-drift-switch-btn",
+      );
       await act(async () => {
-        await driftRolloverBtn!.props.onPress();
+        await driftRolloverBtn.props.onPress();
       });
       expect(createThreadCalls[0]).toEqual(
         expect.objectContaining({
@@ -1282,9 +1368,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       );
 
       // 5. Thread Actions menu opens touch-safe actions and transitions to Rename modal cleanly
-      await act(async () => {
-        moreBtn!.props.onPress();
-      });
+      await openMoreMenu();
       expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
       const menuText = collectText(wbRenderer!.root);
       expect(
@@ -4536,6 +4620,489 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     } finally {
       if (wbRenderer) await act(async () => wbRenderer!.unmount());
       vi.useRealTimers();
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("enforces compact Context Ribbon priority, model drift dismissal memory, primary/sub tab centering, and soft keyboard collapse", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    expect(enLocale.bots.threadModelDriftSwitchCompact).toBe("Switch");
+    expect(zhCNLocale.bots.threadModelDriftSwitchCompact).toBe("切新话题");
+
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join("");
+
+    let currentScope: "personal" | "team" = "team";
+    let currentHidden = false;
+    let currentPaused = false;
+    let currentConfiguredModel = "gemini-4-neon";
+    let currentActiveThreadId = "thr_pri_drift";
+    let currentTaskSummary: BotThreadSummary["taskSummary"] = undefined;
+    let currentArchivedThreads: BotThreadSummary[] = [];
+    const activeThreadsBase = (): BotThreadSummary[] => [
+      {
+        threadId: "thr_pri_drift",
+        botId: "mobile-chrome-bot",
+        agentId: "ag_mc_1",
+        title: "Drift A",
+        isPrimary: true,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-22T00:00:00.000Z",
+        lastActivityAt: "2026-12-22T00:00:00.000Z",
+        liveStatus: "idle",
+        liveProvider: "opencode",
+        liveModel: "opencode/subq-savant-1.4-free",
+        taskSummary: currentTaskSummary,
+      },
+      {
+        threadId: "thr_pri_drift_2",
+        botId: "mobile-chrome-bot",
+        agentId: "ag_mc_2",
+        title: "Drift B",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-22T00:01:00.000Z",
+        lastActivityAt: "2026-12-22T00:01:00.000Z",
+        liveStatus: "idle",
+        liveProvider: "opencode",
+        liveModel: "opencode/subq-savant-1.4-free",
+      },
+    ];
+
+    const buildBot = () => ({
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "mobile-chrome-bot",
+      name: "Mobile Chrome Bot",
+      scope: currentScope,
+      hidden: currentHidden,
+      provider: "antigravity",
+      model: currentConfiguredModel,
+      guardrails: {
+        ...SAMPLE_BOT_SUMMARY.bot.guardrails,
+        dailyBudgetUsd: 5,
+        pausedByGuardrail: currentPaused,
+      },
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [
+        {
+          provider: "antigravity",
+          label: "Antigravity",
+          available: true,
+          models: ["gemini-4-neon", "gemini-4-hydrogen"],
+          modelOptions: [
+            { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+            { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
+          ],
+        },
+        {
+          provider: "opencode",
+          label: "OpenCode",
+          available: true,
+          models: ["opencode/subq-savant-1.4-free"],
+          modelOptions: [{ id: "opencode/subq-savant-1.4-free", label: "SubQ Savant" }],
+        },
+      ],
+      getBot: async () => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot: buildBot(),
+          activeTaskCount: 3,
+          driftAlertTaskCount: 1,
+          threads: activeThreadsBase(),
+        },
+      }),
+      readBotBrain: async () =>
+        ({
+          bot: buildBot(),
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: activeThreadsBase(),
+          archivedThreads: currentArchivedThreads,
+          evolutionProposals: [
+            {
+              proposalId: "evo_s1",
+              botId: "mobile-chrome-bot",
+              target: "soul",
+              skillId: null,
+              title: "S1",
+              rationale: "R",
+              proposedMarkdown: "# S1",
+              status: "pending",
+              decisionNote: null,
+              decidedByMemberId: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+              decidedAt: null,
+            },
+            {
+              proposalId: "evo_k1",
+              botId: "mobile-chrome-bot",
+              target: "knowledge",
+              skillId: null,
+              title: "K1",
+              rationale: "R",
+              proposedMarkdown: "# K1",
+              status: "pending",
+              decisionNote: null,
+              decidedByMemberId: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+              decidedAt: null,
+            },
+          ],
+          skills: [],
+          recentRuns: [],
+          guardrailStatus: {
+            dailySpentUsd: 0.75,
+            dailyBudgetUsd: 5,
+            autoRunsLastHour: 0,
+            maxAutoRunsPerHour: 10,
+            pausedByGuardrail: currentPaused,
+            pauseReason: currentPaused ? "budget" : null,
+          },
+        }) as never,
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [],
+        counts: {
+          total: 3,
+          active: 3,
+          pending: 0,
+          inProgress: 3,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 1,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 3,
+          outboundActive: 0,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    const kbListeners = new Map<string, Array<(event?: unknown) => void>>();
+    const addListenerSpy = vi
+      .spyOn(Keyboard, "addListener")
+      .mockImplementation((eventName, handler) => {
+        const cb = handler as (event?: unknown) => void;
+        const list = kbListeners.get(eventName) ?? [];
+        list.push(cb);
+        kbListeners.set(eventName, list);
+        return {
+          remove: () => {
+            const cur = kbListeners.get(eventName) ?? [];
+            kbListeners.set(
+              eventName,
+              cur.filter((fn) => fn !== cb),
+            );
+          },
+        } as never;
+      });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    const mountOrRefresh = async (
+      threadId = currentActiveThreadId,
+      platform: "ios" | "web" = "ios",
+    ) => {
+      currentActiveThreadId = threadId;
+      const el = (
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          host={{ id: "m4", label: "m4" } as never}
+          layout={{ compact: true, platform, width: 390, height: 844 } as never}
+          params={{
+            hostId: "m4",
+            botId: "mobile-chrome-bot",
+            threadId,
+            actorMemberId: "jerry",
+          }}
+        />
+      );
+      const nodeMock = () => ({
+        setAttribute: vi.fn(),
+        removeAttribute: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        scrollLeft: 0,
+        scrollTop: 0,
+      });
+      if (!wbRenderer) {
+        await act(async () => {
+          wbRenderer = TestRenderer.create(el, { createNodeMock: nodeMock });
+          await new Promise((r) => setTimeout(r, 30));
+        });
+      } else {
+        await act(async () => {
+          wbRenderer!.update(el);
+          notifyTeamBotsChanged();
+          await new Promise((r) => setTimeout(r, 30));
+        });
+      }
+    };
+
+    const hasTestId = (id: string) =>
+      wbRenderer!.root.findAll((n) => n.props?.testID === id).length > 0;
+
+    try {
+      // A. Team attribution hint is moved into avatar overview modal, NOT rendered as top banner; Model Drift shows as sole ribbon
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(collectLocalText(wbRenderer!.root)).not.toContain("bots.teamAttributionHint");
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(true);
+      expect(hasTestId("bot-workbench-compact-more-drift-dot")).toBe(false);
+
+      // Verify team attribution hint inside overview modal
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-avatar-btn",
+          )
+          .props.onPress();
+      });
+      expect(hasTestId("bot-workbench-overview-team-hint")).toBe(true);
+      await act(async () => {
+        wbRenderer!.root
+          .findAll((n) => n.props?.title === "Mobile Chrome Bot" && n.props?.open === true)[0]!
+          .props.onOpenChange(false);
+      });
+
+      // B. Dismiss Model Drift per (threadId + configuredSummary); switching to another drifted thread still shows ribbon;
+      // returning to dismissed thread stays hidden; changing configured model makes it reappear
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) =>
+              n.type === Pressable && n.props?.testID === "bot-workbench-model-drift-dismiss-btn",
+          )
+          .props.onPress();
+      });
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(false);
+      expect(hasTestId("bot-workbench-compact-more-drift-dot")).toBe(false);
+
+      await mountOrRefresh("thr_pri_drift_2", "ios");
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(true);
+
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(false);
+
+      currentConfiguredModel = "gemini-4-hydrogen";
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(true);
+
+      // C. Linked tasks (Priority 3) replaces Model Drift ribbon and surfaces drift dot on '⋯'; uses List icon instead of text label
+      currentTaskSummary = {
+        totalCount: 1,
+        activeCount: 1,
+        terminalCount: 0,
+        allTasksTerminal: false,
+        readyToArchive: false,
+        cooldownBaseAt: null,
+        cooldownHours: 24,
+        autoArchiveAt: null,
+        autoArchivePausedReason: null,
+        directTasks: [
+          {
+            taskId: "tsk_mob_1",
+            title: "Mobile task",
+            status: "in_progress",
+            ownerBotId: "mobile-chrome-bot",
+            isDirect: true,
+          },
+        ],
+      };
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(hasTestId("bot-workbench-linked-tasks-strip")).toBe(true);
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(false);
+      expect(hasTestId("bot-workbench-compact-more-drift-dot")).toBe(true);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.accessibilityLabel === "icon:List").length,
+      ).toBeGreaterThan(0);
+      expect(collectLocalText(wbRenderer!.root)).not.toContain("bots.threadLinkedTasksLabel");
+
+      // D. Ready-to-archive (Priority 2) hides linkedTasksStrip & Model Drift
+      currentTaskSummary = {
+        ...currentTaskSummary,
+        activeCount: 0,
+        terminalCount: 1,
+        allTasksTerminal: true,
+        readyToArchive: true,
+        autoArchiveAt: "2026-12-23T00:00:00.000Z",
+      };
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(hasTestId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      expect(hasTestId("bot-workbench-linked-tasks-strip")).toBe(false);
+      expect(hasTestId("bot-workbench-model-drift-ribbon")).toBe(false);
+      expect(hasTestId("bot-workbench-archive-now-btn")).toBe(true);
+      expect(hasTestId("bot-workbench-pin-keep-btn")).toBe(true);
+
+      // E. Blocking (Priority 1) overrides Ready-to-archive (hidden -> paused -> archived)
+      currentHidden = true;
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(hasTestId("bot-workbench-hidden-banner")).toBe(true);
+      expect(hasTestId("bot-workbench-ready-to-archive-banner")).toBe(false);
+
+      currentPaused = true;
+      await mountOrRefresh("thr_pri_drift", "ios");
+      expect(collectLocalText(wbRenderer!.root)).toContain("bots.pausedAutoOnlyCompactBanner");
+      expect(hasTestId("bot-workbench-hidden-banner")).toBe(false);
+
+      currentArchivedThreads = [
+        {
+          threadId: "thr_pri_arch",
+          botId: "mobile-chrome-bot",
+          agentId: "ag_mc_arch",
+          title: "Archived Thread",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-20T00:00:00.000Z",
+          lastActivityAt: "2026-12-20T00:00:00.000Z",
+          archivedAt: "2026-12-21T00:00:00.000Z",
+          archivedReason: "user",
+        },
+      ];
+      await mountOrRefresh("thr_pri_arch", "ios");
+      expect(collectLocalText(wbRenderer!.root)).toContain("bots.threadArchivedBanner");
+      expect(hasTestId("bot-workbench-ready-to-archive-banner")).toBe(false);
+
+      // F. Keyboard show hides primary tabs & context ribbon while keeping 44pt control bar; hide restores
+      expect(hasTestId("bot-workbench-mobile-primary-tabs")).toBe(true);
+      expect(hasTestId("bot-workbench-compact-context-ribbon")).toBe(true);
+      await act(async () => {
+        (kbListeners.get("keyboardDidShow") ?? []).forEach((fn) => fn());
+      });
+      expect(hasTestId("bot-workbench-compact-control-bar")).toBe(true);
+      expect(hasTestId("bot-workbench-mobile-primary-tabs")).toBe(false);
+      expect(hasTestId("bot-workbench-compact-context-ribbon")).toBe(false);
+      await act(async () => {
+        (kbListeners.get("keyboardDidHide") ?? []).forEach((fn) => fn());
+      });
+      expect(hasTestId("bot-workbench-mobile-primary-tabs")).toBe(true);
+      expect(hasTestId("bot-workbench-compact-context-ribbon")).toBe(true);
+
+      // G. Primary 3-tab badges & More sub-tab auto-centering via scrollTo + lastMoreSubTab memory
+      expect(
+        collectLocalText(
+          wbRenderer!.root.find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-tasks",
+          ),
+        ),
+      ).toContain("bots.tabTasks (3)");
+      expect(hasTestId("bot-workbench-mobile-tasks-drift-dot")).toBe(true);
+      expect(
+        collectLocalText(
+          wbRenderer!.root.find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more",
+          ),
+        ),
+      ).toContain("bots.tabMoreCompact (2)");
+
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .props.onPress();
+      });
+      expect(hasTestId("bot-workbench-mobile-sub-tabs")).toBe(true);
+      const subTabsContainer = wbRenderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-mobile-sub-tabs",
+      );
+      const subScroll = subTabsContainer.find((n) => n.type === RNScrollView);
+      const subScrollInstance = subScroll.findAll(
+        (n) =>
+          n.instance !== null &&
+          typeof (n.instance as { getScrollableNode?: unknown }).getScrollableNode === "function",
+      )[0]?.instance as { getScrollableNode: () => { scrollTo?: unknown } | null } | undefined;
+      const scrollableNode = subScrollInstance?.getScrollableNode() ?? null;
+      expect(scrollableNode).not.toBeNull();
+      const scrollToSpy = vi.fn();
+      scrollableNode!.scrollTo = scrollToSpy;
+      await act(async () => {
+        subTabsContainer.props.onLayout({ nativeEvent: { layout: { width: 320, height: 34 } } });
+        wbRenderer!.root
+          .find(
+            (n) =>
+              n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
+          )
+          .props.onLayout({ nativeEvent: { layout: { x: 260, width: 80 } } });
+      });
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) =>
+              n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
+          )
+          .props.onPress();
+      });
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        x: Math.max(0, 260 + 80 / 2 - 320 / 2),
+        animated: false,
+      });
+
+      // Returning to Chat then back to More remembers lastMoreSubTab ("runtime")
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-chat")
+          .props.onPress();
+      });
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .props.onPress();
+      });
+      expect(
+        wbRenderer!.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
+        ).props.accessibilityState,
+      ).toEqual({ selected: true });
+
+      // H. platform: "web" does not subscribe Keyboard.addListener
+      addListenerSpy.mockClear();
+      await mountOrRefresh("thr_pri_drift", "web");
+      expect(addListenerSpy).not.toHaveBeenCalled();
+
+      // I. Missing Keyboard.addListener degrades safely without throwing
+      addListenerSpy.mockRestore();
+      const origAddListener = Keyboard.addListener;
+      Object.defineProperty(Keyboard, "addListener", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      try {
+        await mountOrRefresh("thr_pri_drift", "ios");
+        expect(hasTestId("bot-workbench-compact-control-bar")).toBe(true);
+      } finally {
+        Object.defineProperty(Keyboard, "addListener", {
+          configurable: true,
+          writable: true,
+          value: origAddListener,
+        });
+      }
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
       reg.dispose();
       resetTeamCollabHostRegistry();
       resetSidebarPreferencesForTests();
