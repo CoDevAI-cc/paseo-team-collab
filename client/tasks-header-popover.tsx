@@ -282,11 +282,26 @@ export function TasksHeaderPopover({
     void loadAlerts();
   }, [skipAutoLoad, capableHostIdsKey, loadAlerts]);
 
+  const iosCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (iosCloseTimerRef.current !== null) {
+        clearTimeout(iosCloseTimerRef.current);
+        iosCloseTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const runAfterClose = useCallback(
     (action: () => void) => {
       close();
       if (layout.platform === "ios") {
-        setTimeout(() => {
+        if (iosCloseTimerRef.current !== null) {
+          clearTimeout(iosCloseTimerRef.current);
+        }
+        iosCloseTimerRef.current = setTimeout(() => {
+          iosCloseTimerRef.current = null;
           action();
         }, IOS_SHEET_CLOSE_DELAY_MS);
         return;
@@ -554,11 +569,11 @@ const styles = StyleSheet.create({
   },
   iconBadgePill: {
     position: "absolute",
-    top: 0,
-    right: 0,
-    minWidth: 14,
-    height: 14,
-    borderRadius: 7,
+    top: -3,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
     paddingHorizontal: 3,
     borderWidth: 1,
     alignItems: "center",

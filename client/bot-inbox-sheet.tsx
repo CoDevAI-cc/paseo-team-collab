@@ -20,6 +20,7 @@ import {
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { fetchAcrossTeamCollabHosts } from "./bot-evolution-hooks.js";
+import { getAnyBotOrTaskStatusLabelKey } from "./bot-task-timeline-card.js";
 import {
   openHostBotLearning,
   requestFocusBotTask,
@@ -130,6 +131,7 @@ export function BotInboxSheet({
   const hosts = useTeamCollabHosts();
 
   const [sortMode, setSortMode] = useState<"urgency" | "dock">("urgency");
+  const [openOverflowDockKey, setOpenOverflowDockKey] = useState<string | null>(null);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [needsInputItems, setNeedsInputItems] = useState<HostInboxNeedsInputItem[]>([]);
   const [evolutionItems, setEvolutionItems] = useState<HostInboxEvolutionItem[]>([]);
@@ -147,6 +149,12 @@ export function BotInboxSheet({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setOpenOverflowDockKey(null);
+    }
+  }, [open]);
 
   const capableHosts = useMemo(
     () => hosts.filter((h) => h.hostId && typeof h.listBots === "function"),
@@ -708,6 +716,7 @@ export function BotInboxSheet({
                   activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
                 const itemAlerts = computeBotDockAlertSummary([item]);
                 const quickThreads = pickQuickJumpThreads(item.threads, 3);
+                const overflowOpen = openOverflowDockKey === dockKey;
                 return (
                   <View
                     key={dockKey}
@@ -814,83 +823,131 @@ export function BotInboxSheet({
 
                       <View style={styles.botRowActions}>
                         {!isPrimary ? (
-                          <>
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={
-                                isPinned ? t("bots.menuUnpin") : t("bots.menuPin")
-                              }
-                              onPress={() => onTogglePin(item)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: isPinned ? theme.colors.accent : theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon
-                                name="Pin"
-                                size={11}
-                                color={
-                                  isPinned ? theme.colors.accent : theme.colors.foregroundMuted
-                                }
-                              />
-                            </Pressable>
-
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
-                                name: item.bot.name,
-                              })}
-                              onPress={() => onMoveBot(item, -1)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon name="ArrowUp" size={11} color={theme.colors.foregroundMuted} />
-                            </Pressable>
-
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={t("bots.inboxMoveLaterA11y", {
-                                name: item.bot.name,
-                              })}
-                              onPress={() => onMoveBot(item, 1)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon
-                                name="ArrowDown"
-                                size={11}
-                                color={theme.colors.foregroundMuted}
-                              />
-                            </Pressable>
-                          </>
+                          <Pressable
+                            testID={`bot-inbox-pin-${item.bot.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={isPinned ? t("bots.menuUnpin") : t("bots.menuPin")}
+                            onPress={() => onTogglePin(item)}
+                            hitSlop={4}
+                            style={[
+                              styles.miniActionBtn,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: isPinned ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Icon
+                              name="Pin"
+                              size={14}
+                              color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+                            />
+                          </Pressable>
                         ) : null}
 
                         <Pressable
+                          testID={`bot-inbox-menu-${item.bot.id}`}
                           accessibilityRole="button"
                           accessibilityLabel={t("bots.tileActionsA11y", { name: item.bot.name })}
+                          accessibilityState={!isPrimary ? { expanded: overflowOpen } : undefined}
                           onPress={() => {
-                            onOpenChange(false);
-                            onOpenMenu(item);
+                            if (isPrimary) {
+                              onOpenChange(false);
+                              onOpenMenu(item);
+                              return;
+                            }
+                            setOpenOverflowDockKey((prev) => (prev === dockKey ? null : dockKey));
                           }}
                           hitSlop={4}
                           style={[
                             styles.miniActionBtn,
+                            {
+                              backgroundColor: overflowOpen
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              borderColor: overflowOpen ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="MoreHorizontal"
+                            size={14}
+                            color={
+                              overflowOpen ? theme.colors.accent : theme.colors.foregroundMuted
+                            }
+                          />
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {!isPrimary && overflowOpen ? (
+                      <View
+                        testID={`bot-inbox-overflow-${item.bot.id}`}
+                        style={[styles.overflowMenuRow, { borderTopColor: theme.colors.border }]}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
+                            name: item.bot.name,
+                          })}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onMoveBot(item, -1);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowUp" size={12} color={theme.colors.foregroundMuted} />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoveEarlierAction")}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveLaterA11y", {
+                            name: item.bot.name,
+                          })}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onMoveBot(item, 1);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowDown" size={12} color={theme.colors.foregroundMuted} />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoveLaterAction")}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoreBotActions")}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onOpenChange(false);
+                            onOpenMenu(item);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
                             {
                               backgroundColor: theme.colors.surface0,
                               borderColor: theme.colors.border,
@@ -899,12 +956,17 @@ export function BotInboxSheet({
                         >
                           <Icon
                             name="MoreHorizontal"
-                            size={11}
+                            size={12}
                             color={theme.colors.foregroundMuted}
                           />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoreBotActions")}
+                          </Text>
                         </Pressable>
                       </View>
-                    </View>
+                    ) : null}
 
                     {quickThreads.length > 0 ? (
                       <View style={styles.quickThreadsRow}>
@@ -967,6 +1029,10 @@ export function BotInboxSheet({
                   if (act.kind === "delegation") kindLabel = t("bots.inboxActivityKindDelegation");
                   else if (act.kind === "schedule") kindLabel = t("bots.inboxActivityKindSchedule");
                   else if (act.kind === "manual") kindLabel = t("bots.inboxActivityKindManual");
+                  const normalizedStatus =
+                    act.status.trim().toLowerCase() === "success" ? "completed" : act.status;
+                  const statusKey = getAnyBotOrTaskStatusLabelKey(normalizedStatus);
+                  const statusLabel = statusKey ? t(statusKey) : act.status;
                   return (
                     <Pressable
                       key={`act:${act.hostId}:${act.id}`}
@@ -1024,7 +1090,7 @@ export function BotInboxSheet({
                           ) : null}
                         </View>
                         <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
-                          {kindLabel} · {act.status} · {formatShortTime(act.at)}
+                          {kindLabel} · {statusLabel} · {formatShortTime(act.at)}
                         </Text>
                       </View>
                       <Text
@@ -1204,12 +1270,33 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   miniActionBtn: {
-    width: 24,
-    height: 24,
+    width: 36,
+    height: 36,
     borderRadius: 6,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+  },
+  overflowMenuRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  overflowMenuBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  overflowMenuText: {
+    fontSize: 11,
+    fontWeight: "500",
   },
   quickThreadsRow: {
     flexDirection: "row",

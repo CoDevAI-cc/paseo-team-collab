@@ -126,11 +126,12 @@ function resolveVerdictBadgeStyle(
   return { label: t("bots.verdictEscalate"), color: theme.colors.statusDanger };
 }
 
-export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
+export function AgentBotsPanel({ theme, host, params, layout }: PluginAgentPanelProps) {
   const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const [actorMemberId] = useDefaultMemberId();
+  const isCompact = Boolean(layout?.compact || (layout?.platform && layout.platform !== "web"));
 
   const agentId = params.agentId;
   const composers = useComposers({ agentId });
@@ -155,6 +156,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
   const [data, setData] = useState<TeamCollabAgentBotsGetOutput | null>(null);
   const [loading, setLoading] = useState(true);
   const [mutatingBotId, setMutatingBotId] = useState<string | null>(null);
+  const [openMoreBotId, setOpenMoreBotId] = useState<string | null>(null);
   const [deferredBgReload, setDeferredBgReload] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -202,6 +204,10 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
       }
     }
   }, [resolvedHostId, hasRpc, agentId, actorMemberId, targetKey]);
+
+  useEffect(() => {
+    setOpenMoreBotId(null);
+  }, [agentId]);
 
   useEffect(() => {
     if (loadedTargetKeyRef.current !== targetKey) {
@@ -326,6 +332,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
             <Pressable
               accessibilityRole="button"
               disabled={Boolean(mutatingBotId)}
+              hitSlop={isCompact ? 4 : undefined}
               onPress={() =>
                 void handleSetBots(
                   "__force_reload__",
@@ -336,6 +343,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
               }
               style={[
                 styles.pillBtn,
+                isCompact && styles.compactTouchBtn,
                 {
                   backgroundColor: theme.colors.surface0,
                   borderColor: theme.colors.accent,
@@ -378,6 +386,114 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
             const nextRole: BotAttachmentRole = role === "approver" ? "collaborator" : "approver";
             const roleLabel =
               role === "approver" ? t("bots.roleApprover") : t("bots.roleCollaborator");
+            const moreOpen = openMoreBotId === item.bot.id;
+            const hasComposer = Boolean(composers[0]);
+            const renderRoleBtn = () => (
+              <Pressable
+                accessibilityRole="button"
+                disabled={Boolean(mutatingBotId)}
+                hitSlop={isCompact ? 4 : undefined}
+                onPress={() => {
+                  setOpenMoreBotId(null);
+                  void handleSetBots(item.bot.id, data?.attachedBotIds ?? [], {
+                    ...attachedBotRoles,
+                    [item.bot.id]: nextRole,
+                  });
+                }}
+                style={[
+                  styles.pillBtn,
+                  isCompact && styles.compactTouchBtn,
+                  {
+                    backgroundColor:
+                      role === "approver" ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: role === "approver" ? theme.colors.accent : theme.colors.border,
+                    opacity: anyBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.pillBtnText,
+                    {
+                      color:
+                        role === "approver" ? theme.colors.accent : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {role === "approver"
+                    ? t("bots.roleSetCollaboratorAction")
+                    : t("bots.roleSetApproverAction")}
+                </Text>
+              </Pressable>
+            );
+            const renderMentionBtn = () => (
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={isCompact ? 4 : undefined}
+                onPress={() => {
+                  setOpenMoreBotId(null);
+                  handleMentionBot(item);
+                }}
+                style={[
+                  styles.pillBtn,
+                  isCompact && styles.compactTouchBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.pillBtnText, { color: theme.colors.foreground }]}>
+                  {t("bots.mentionAction")}
+                </Text>
+              </Pressable>
+            );
+            const renderOpenWorkbenchBtn = () => (
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={isCompact ? 4 : undefined}
+                onPress={() => {
+                  setOpenMoreBotId(null);
+                  handleOpenBot(item.bot.id, undefined, item.bot.name);
+                }}
+                style={[
+                  styles.pillBtn,
+                  isCompact && styles.compactTouchBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={[styles.pillBtnText, { color: theme.colors.foreground }]}>
+                  {t("bots.menuOpenWorkbench")}
+                </Text>
+              </Pressable>
+            );
+            const renderDetachBtn = () => (
+              <Pressable
+                accessibilityRole="button"
+                disabled={Boolean(mutatingBotId)}
+                hitSlop={isCompact ? 4 : undefined}
+                onPress={() => {
+                  setOpenMoreBotId(null);
+                  void handleSetBots(
+                    item.bot.id,
+                    (data?.attachedBotIds ?? []).filter((id) => id !== item.bot.id),
+                  );
+                }}
+                style={[
+                  styles.pillBtn,
+                  isCompact && styles.compactTouchBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: anyBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.pillBtnText, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.detachAction")}
+                </Text>
+              </Pressable>
+            );
             return (
               <View
                 key={item.bot.id}
@@ -418,94 +534,54 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                 ) : null}
 
                 <View style={styles.actionsRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={Boolean(mutatingBotId)}
-                    onPress={() =>
-                      void handleSetBots(item.bot.id, data?.attachedBotIds ?? [], {
-                        ...attachedBotRoles,
-                        [item.bot.id]: nextRole,
-                      })
-                    }
-                    style={[
-                      styles.pillBtn,
-                      {
-                        backgroundColor:
-                          role === "approver" ? theme.colors.surface2 : theme.colors.surface0,
-                        borderColor:
-                          role === "approver" ? theme.colors.accent : theme.colors.border,
-                        opacity: anyBusy ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.pillBtnText,
-                        {
-                          color:
-                            role === "approver"
-                              ? theme.colors.accent
-                              : theme.colors.foregroundMuted,
-                        },
-                      ]}
-                    >
-                      {role === "approver"
-                        ? t("bots.roleSetCollaboratorAction")
-                        : t("bots.roleSetApproverAction")}
-                    </Text>
-                  </Pressable>
-                  {composers[0] ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => handleMentionBot(item)}
-                      style={[
-                        styles.pillBtn,
-                        {
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={[styles.pillBtnText, { color: theme.colors.foreground }]}>
-                        {t("bots.mentionAction")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => handleOpenBot(item.bot.id, undefined, item.bot.name)}
-                    style={[
-                      styles.pillBtn,
-                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[styles.pillBtnText, { color: theme.colors.foreground }]}>
-                      {t("bots.menuOpenWorkbench")}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={Boolean(mutatingBotId)}
-                    onPress={() =>
-                      void handleSetBots(
-                        item.bot.id,
-                        (data?.attachedBotIds ?? []).filter((id) => id !== item.bot.id),
-                      )
-                    }
-                    style={[
-                      styles.pillBtn,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        opacity: anyBusy ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.pillBtnText, { color: theme.colors.foregroundMuted }]}>
-                      {t("bots.detachAction")}
-                    </Text>
-                  </Pressable>
+                  {isCompact ? (
+                    <>
+                      {hasComposer ? renderMentionBtn() : renderOpenWorkbenchBtn()}
+                      <Pressable
+                        testID={`agent-bot-more-${item.bot.id}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={t("bots.moreActions")}
+                        accessibilityState={{ expanded: moreOpen }}
+                        hitSlop={4}
+                        onPress={() =>
+                          setOpenMoreBotId((prev) => (prev === item.bot.id ? null : item.bot.id))
+                        }
+                        style={[
+                          styles.iconTouchBtn,
+                          {
+                            backgroundColor: moreOpen
+                              ? theme.colors.surface2
+                              : theme.colors.surface0,
+                            borderColor: moreOpen ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon
+                          name="MoreHorizontal"
+                          size={16}
+                          color={moreOpen ? theme.colors.accent : theme.colors.foregroundMuted}
+                        />
+                      </Pressable>
+                    </>
+                  ) : (
+                    <>
+                      {renderRoleBtn()}
+                      {hasComposer ? renderMentionBtn() : null}
+                      {renderOpenWorkbenchBtn()}
+                      {renderDetachBtn()}
+                    </>
+                  )}
                 </View>
+                {isCompact && moreOpen ? (
+                  <View
+                    testID={`agent-bot-menu-${item.bot.id}`}
+                    style={[styles.compactMenuRow, { borderTopColor: theme.colors.border }]}
+                  >
+                    {renderRoleBtn()}
+                    {hasComposer ? renderOpenWorkbenchBtn() : null}
+                    {renderDetachBtn()}
+                  </View>
+                ) : null}
               </View>
             );
           })}
@@ -527,6 +603,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                   key={item.bot.id}
                   accessibilityRole="button"
                   disabled={Boolean(mutatingBotId)}
+                  hitSlop={isCompact ? 4 : undefined}
                   onPress={() =>
                     void handleSetBots(
                       item.bot.id,
@@ -539,6 +616,7 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                   }
                   style={[
                     styles.addChip,
+                    isCompact && styles.compactTouchBtn,
                     {
                       backgroundColor: theme.colors.surface1,
                       borderColor: theme.colors.border,
@@ -635,9 +713,11 @@ export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
                 <View style={styles.actionsRow}>
                   <Pressable
                     accessibilityRole="button"
+                    hitSlop={isCompact ? 4 : undefined}
                     onPress={() => handleOpenBot(del.botId, del.botThreadId, del.botName)}
                     style={[
                       styles.pillBtn,
+                      isCompact && styles.compactTouchBtn,
                       {
                         backgroundColor: badge.requiresUserAction
                           ? theme.colors.statusWarning
@@ -785,5 +865,26 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "500",
     flexShrink: 1,
+  },
+  compactTouchBtn: {
+    minHeight: 36,
+    justifyContent: "center",
+    paddingHorizontal: 12,
+  },
+  iconTouchBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactMenuRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });
