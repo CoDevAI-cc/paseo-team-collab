@@ -7726,4 +7726,167 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("propagates isCallerInDelegationThread from human vs delegation caller threads in team_bot_delegate", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+      planGateTimeoutMs: 50,
+    });
+
+    try {
+      const ctoBot = (
+        await runtime.createBot(
+          {
+            id: "cto-91cc85",
+            name: "CTO",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const workerBot = (
+        await runtime.createBot(
+          {
+            id: "bot-1d4ae3",
+            name: "Worker",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const coordBot = (
+        await runtime.createBot(
+          {
+            id: "lark-c8a5d3",
+            name: "Coordinator",
+            templateId: "conductor",
+            scope: "personal",
+            actorMemberId: "jerry",
+            allowedDelegateBotIds: [ctoBot.id, workerBot.id],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const rootTask = memoryStore.createTask({
+        title: "Coordinator root",
+        ownerBotId: ctoBot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${coordBot.id}`,
+        status: "in_progress",
+      });
+
+      const humanThread = memoryStore.listThreads(coordBot.id)[0]!;
+      const humanAgent = harness.agents.get(humanThread.agentId)!;
+      const openCaller = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: humanAgent.id,
+            workspaceId: null,
+            cwd: humanAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: humanAgent.title,
+            background: false,
+            labels: humanAgent.labels,
+            metadata: humanAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const delegateTool = openCaller!.tools!.find((t) => t.name === "team_bot_delegate")!;
+
+      // Human caller thread propagates isCallerInDelegationThread: false
+      const ctoRes = (await delegateTool.execute(
+        {
+          botId: ctoBot.id,
+          task: "Subtask for CTO",
+          parentTaskId: rootTask.taskId,
+          mode: "async",
+        },
+        makeToolContext(humanAgent, harness.paseo) as never,
+      )) as { isError?: boolean; structuredContent: { delegationId: string; taskId: string } };
+      expect(ctoRes.isError).not.toBe(true);
+      const ctoDel = memoryStore.getDelegation(ctoRes.structuredContent.delegationId)!;
+      expect(ctoDel.depth).toBe(1);
+      expect(ctoDel.delegationChain).toEqual([coordBot.id, ctoBot.id]);
+      expect(memoryStore.getTask(ctoRes.structuredContent.taskId)?.parentTaskId).toBe(
+        rootTask.taskId,
+      );
+
+      const workerRes = (await delegateTool.execute(
+        {
+          botId: workerBot.id,
+          task: "Subtask for worker",
+          parentTaskId: rootTask.taskId,
+          mode: "async",
+        },
+        makeToolContext(humanAgent, harness.paseo) as never,
+      )) as { isError?: boolean; structuredContent: { delegationId: string } };
+      expect(workerRes.isError).not.toBe(true);
+      const workerDel = memoryStore.getDelegation(workerRes.structuredContent.delegationId)!;
+      expect(workerDel.depth).toBe(1);
+      expect(workerDel.delegationChain).toEqual([coordBot.id, workerBot.id]);
+
+      // Delegation caller thread propagates isCallerInDelegationThread: true
+      memoryStore.upsertThread({
+        threadId: "thr_del_coord_cycle",
+        botId: coordBot.id,
+        agentId: "ag_coord_del_cycle",
+        title: "Delegate · coord cycle check",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "delegation",
+        createdAt: "2026-12-22T00:00:00.000Z",
+        lastActivityAt: "2026-12-22T00:00:00.000Z",
+      });
+      const delAgent: MockAgentState = {
+        ...humanAgent,
+        id: "ag_coord_del_cycle",
+        metadata: {
+          ...humanAgent.metadata,
+          "team-collab.bot-thread-id": "thr_del_coord_cycle",
+        },
+      };
+      harness.registerAgent(delAgent);
+
+      const delCycleRes = (await delegateTool.execute(
+        {
+          botId: ctoBot.id,
+          task: "Cycle from delegation thread",
+          parentTaskId: rootTask.taskId,
+          mode: "async",
+        },
+        makeToolContext(delAgent, harness.paseo) as never,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(delCycleRes.isError).toBe(true);
+      expect(delCycleRes.structuredContent?.errorCode).toBe("cycle_detected");
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

@@ -941,6 +941,7 @@ export class BotTaskService {
     callerCurrentDepth?: number;
     callerCurrentChain?: readonly string[];
     actorTeams?: readonly string[];
+    isCallerInDelegationThread?: boolean;
   }): {
     spawnsChild: boolean;
     existingTaskId: string | null;
@@ -1012,6 +1013,7 @@ export class BotTaskService {
     let nextChain: string[] | undefined;
 
     if (effectiveParentTaskId && cleanTargetBotId) {
+      let effectiveParentRow: BotTaskDbRow | null = null;
       const rawOwners: string[] = [];
       const visited = new Set<string>();
       let cursor: string | null = effectiveParentTaskId;
@@ -1022,6 +1024,9 @@ export class BotTaskService {
         visited.add(cursor);
         const row = this.memoryStore.getTask(cursor);
         if (!row) break;
+        if (effectiveParentRow === null) {
+          effectiveParentRow = row;
+        }
         rawOwners.push(row.ownerBotId);
         cursor = row.parentTaskId?.trim() || null;
       }
@@ -1037,20 +1042,29 @@ export class BotTaskService {
       if (params.callerBot) {
         const targetBot = this.botStore.getBot(cleanTargetBotId);
         if (targetBot) {
+          const shouldMergeTaskAncestry =
+            params.isCallerInDelegationThread === true ||
+            !effectiveParentRow ||
+            effectiveParentRow.ownerBotId === params.callerBot.id ||
+            effectiveParentRow.requesterId !== `bot:${params.callerBot.id}`;
           const mergedSet = new Set<string>();
-          for (const id of taskOwnerChain) {
-            if (id) mergedSet.add(id);
+          if (shouldMergeTaskAncestry) {
+            for (const id of taskOwnerChain) {
+              if (id) mergedSet.add(id);
+            }
           }
           for (const id of params.callerCurrentChain ?? []) {
             if (id) mergedSet.add(id);
           }
           mergedSet.add(params.callerBot.id);
           const mergedChain = Array.from(mergedSet);
-          const mergedDepth = Math.max(
-            params.callerCurrentDepth ?? 0,
-            taskCrossBotDepth,
-            Math.max(0, mergedChain.length - 1),
-          );
+          const mergedDepth = shouldMergeTaskAncestry
+            ? Math.max(
+                params.callerCurrentDepth ?? 0,
+                taskCrossBotDepth,
+                Math.max(0, mergedChain.length - 1),
+              )
+            : Math.max(params.callerCurrentDepth ?? 0, Math.max(0, mergedChain.length - 1));
           const check = canBotDelegateToTarget({
             callerBot: params.callerBot,
             targetBot,
@@ -5406,6 +5420,9 @@ export class BotTaskService {
       targetBotId: params.targetBot.id,
       requestedTaskId: cleanTaskId,
       requestedParentTaskId: cleanParentId,
+      isCallerInDelegationThread: Boolean(
+        params.callerThread && resolveBotThreadKind(params.callerThread) === "delegation",
+      ),
     });
     let taskRow: BotTaskDbRow | null = null;
     let autoCreated = false;
