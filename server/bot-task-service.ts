@@ -1472,6 +1472,29 @@ export class BotTaskService {
     });
   }
 
+  async appendDecisionOverrideTimelineCard(params: {
+    taskId: string;
+    sourceThreadId: string;
+    summaryOverride: string;
+    paseo?: PaseoApi | null;
+  }): Promise<void> {
+    const raw = this.memoryStore.getTask(params.taskId.trim());
+    if (!raw) return;
+    const [hydrated] = this.hydrateTaskRecords({
+      rows: [raw],
+      liveMap: null,
+      nowMs: Date.now(),
+    });
+    if (!hydrated) return;
+    await this.appendTimelineCardSafe({
+      threadId: params.sourceThreadId,
+      task: hydrated,
+      action: "progress_note",
+      summaryOverride: params.summaryOverride,
+      paseo: params.paseo,
+    });
+  }
+
   canMemberViewBotRecord(
     bot: BotDefinition | null,
     actorMemberId: string | null | undefined,

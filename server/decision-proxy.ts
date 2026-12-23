@@ -6,6 +6,8 @@ import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { isWithinQuietHours } from "../shared/bots.js";
 import {
+  canMemberEditBot,
+  canMemberViewBot,
   codePointLength,
   DECISION_PROXY_LIMITS,
   DecisionRiskTierSchema,
@@ -19,16 +21,20 @@ import {
   type BotDefinition,
   type BotDelegationRecord,
   type BotReviewVerdict,
+  type BotTaskAutoDecisionSummary,
   type BotTaskDecision,
   type DecisionActor,
   type DecisionPrecedent,
   type DecisionProxyMode,
+  type DecisionProxyPolicy,
   type DecisionRiskTier,
   type DecisionRollbackCost,
   type DecisionStatus,
   type TeamCollabPolicies,
+  type TeamMemberProfile,
 } from "../shared/contracts.js";
-import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotMemoryStore, BotTaskDbRow } from "./bot-memory.js";
+import type { BotNotifier } from "./bot-notifier.js";
 import type { BotStore } from "./bot-store.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -605,11 +611,54 @@ function inferDomainFromText(text: string): string {
   return "general";
 }
 
+export function getLocalDayStartIso(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).toISOString();
+}
+
+export function resolveEffectiveDecisionProxyMode(
+  _policy?: Partial<DecisionProxyPolicy> | null,
+): DecisionProxyMode {
+  // PR-2 keeps runtime execution clamped to shadow mode; PR-3 unlocks auto_l1 / auto_l2_delayed.
+  return "shadow";
+}
+
 export interface DecisionProxyServiceOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   usageLedger?: UsageLedger;
   getPolicies: () => Partial<TeamCollabPolicies>;
+  getRosterMembers?: () => readonly TeamMemberProfile[];
+  botNotifier?: Pick<BotNotifier, "sendInAppNotification">;
+  getHostId?: () => string;
+  notifyDecisionUpdated?: (
+    taskId: string,
+    botId: string,
+    eventKind: "decision_recorded" | "decision_overridden",
+    updatedAt: string,
+  ) => void;
+  appendOverrideTimelineCard?: (params: {
+    taskId: string;
+    sourceThreadId: string;
+    summaryOverride: string;
+    paseo?: PaseoApi | null;
+  }) => Promise<void>;
+  sendThreadCorrection?: (
+    params: {
+      botId: string;
+      threadId: string;
+      actorMemberId: string;
+      text: string;
+    },
+    paseo: PaseoApi | null | undefined,
+  ) => Promise<unknown>;
+  onCircuitBreakerDowngrade?: (params: {
+    botId: string;
+    ownerMemberId: string;
+    dailyOverrideCount: number;
+    threshold: number;
+    previousMode: DecisionProxyMode;
+  }) => void;
   timeoutMs?: number;
   maxConcurrent?: number;
   now?: () => number;
@@ -638,6 +687,13 @@ export class DecisionProxyService {
   private readonly memoryStore: BotMemoryStore;
   private readonly usageLedger?: UsageLedger;
   private readonly getPolicies: () => Partial<TeamCollabPolicies>;
+  private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
+  private readonly botNotifier?: Pick<BotNotifier, "sendInAppNotification">;
+  private readonly getHostId?: () => string;
+  private readonly notifyDecisionUpdated?: DecisionProxyServiceOptions["notifyDecisionUpdated"];
+  private readonly appendOverrideTimelineCard?: DecisionProxyServiceOptions["appendOverrideTimelineCard"];
+  private readonly sendThreadCorrection?: DecisionProxyServiceOptions["sendThreadCorrection"];
+  private readonly onCircuitBreakerDowngrade?: DecisionProxyServiceOptions["onCircuitBreakerDowngrade"];
   private readonly timeoutMs: number;
   private readonly maxConcurrent: number;
   private readonly now: () => number;
@@ -652,9 +708,103 @@ export class DecisionProxyService {
     this.memoryStore = options.memoryStore;
     this.usageLedger = options.usageLedger;
     this.getPolicies = options.getPolicies;
+    this.getRosterMembers = options.getRosterMembers;
+    this.botNotifier = options.botNotifier;
+    this.getHostId = options.getHostId;
+    this.notifyDecisionUpdated = options.notifyDecisionUpdated;
+    this.appendOverrideTimelineCard = options.appendOverrideTimelineCard;
+    this.sendThreadCorrection = options.sendThreadCorrection;
+    this.onCircuitBreakerDowngrade = options.onCircuitBreakerDowngrade;
     this.timeoutMs = Math.max(10, options.timeoutMs ?? DECISION_PROXY_LIMITS.EVALUATOR_TIMEOUT_MS);
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
     this.now = options.now ?? (() => Date.now());
+  }
+
+  private resolveMemberTeams(memberId: string | null | undefined): string[] {
+    const clean = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
+    if (!clean) return [];
+    const roster = this.getRosterMembers?.() ?? [];
+    const matched = roster.find((m) => m.id.trim().toLowerCase() === clean);
+    return matched?.teams ? [...matched.teams] : [];
+  }
+
+  private canMemberViewBotRecord(
+    bot: BotDefinition | null,
+    actorMemberId: string | null | undefined,
+    taskRequesterId?: string | null,
+  ): boolean {
+    if (!bot) {
+      const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+      if (!actor) return false;
+      if (taskRequesterId && taskRequesterId.toLowerCase() === actor) return true;
+      const roster = this.getRosterMembers?.() ?? [];
+      return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+    }
+    return canMemberViewBot(bot, actorMemberId, this.resolveMemberTeams(actorMemberId));
+  }
+
+  private isTaskVisibleToMember(
+    taskRow: BotTaskDbRow,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    return this.canMemberViewBotRecord(
+      this.botStore.getBot(taskRow.ownerBotId),
+      actorMemberId,
+      taskRow.requesterId,
+    );
+  }
+
+  private canMemberWriteBot(bot: BotDefinition, actorMemberId: string | null | undefined): boolean {
+    const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    if (!actor) return false;
+    if (canMemberEditBot(bot, actorMemberId)) {
+      return true;
+    }
+    if (bot.scope !== "team") {
+      return false;
+    }
+    const teams = this.resolveMemberTeams(actorMemberId);
+    if (!canMemberViewBot(bot, actorMemberId, teams)) {
+      return false;
+    }
+    if (bot.teamSlug) {
+      return true;
+    }
+    const roster = this.getRosterMembers?.() ?? [];
+    return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+  }
+
+  private assertCanMutateDecision(decision: BotTaskDecision, actorMemberId: string): void {
+    const actor = actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required.");
+    }
+    const bot = this.botStore.getBot(decision.botId);
+    const task = decision.taskId ? this.memoryStore.getTask(decision.taskId) : null;
+    if (bot) {
+      if (!this.canMemberWriteBot(bot, actor)) {
+        throw new Error(`Permission denied: cannot modify decision '${decision.decisionId}'.`);
+      }
+    } else if (decision.ownerMemberId.trim().toLowerCase() !== actor.toLowerCase()) {
+      throw new Error(`Permission denied: cannot modify decision '${decision.decisionId}'.`);
+    }
+    if (task && !this.isTaskVisibleToMember(task, actor)) {
+      throw new Error(`Permission denied: cannot access task '${task.taskId}'.`);
+    }
+  }
+
+  getEffectiveProxyMode(botId: string, nowMs: number = this.now()): DecisionProxyMode {
+    const policy = this.getPolicies().decisionProxy ?? DEFAULT_DECISION_PROXY_POLICY;
+    const baseMode = resolveEffectiveDecisionProxyMode(policy);
+    const threshold =
+      policy.dailyOverrideCircuitBreaker ??
+      DECISION_PROXY_LIMITS.DAILY_OVERRIDE_CIRCUIT_BREAKER_THRESHOLD;
+    if (
+      this.memoryStore.countDailyOverridesForBot(botId, getLocalDayStartIso(nowMs)) >= threshold
+    ) {
+      return "shadow";
+    }
+    return baseMode;
   }
 
   private ensureDecisionProxyDir(): string {
@@ -844,21 +994,28 @@ export class DecisionProxyService {
         return cleanupPromise ?? Promise.resolve();
       }
       cleanupPromise = (async () => {
-        if (target.archive) {
-          await target.archive().catch(() => {});
-        }
-        if (target.workspaceId) {
-          if (paseo.workspaces?.ref) {
-            await paseo.workspaces
-              .ref(target.workspaceId)
-              .setMetadata({
-                [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
-              })
+        try {
+          if (target.archive) {
+            await Promise.resolve()
+              .then(() => target.archive!())
               .catch(() => {});
           }
-          await archiveWorkspaceWithOptions(paseo.workspaces, target.workspaceId, {
-            force: true,
-          }).catch(() => {});
+          if (target.workspaceId) {
+            if (typeof paseo.workspaces?.ref === "function") {
+              await Promise.resolve()
+                .then(() =>
+                  paseo.workspaces.ref(target.workspaceId!).setMetadata({
+                    [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+                  }),
+                )
+                .catch(() => {});
+            }
+            await archiveWorkspaceWithOptions(paseo.workspaces, target.workspaceId, {
+              force: true,
+            }).catch(() => {});
+          }
+        } catch {
+          // Ignore cleanup errors
         }
       })();
       return cleanupPromise;
@@ -938,8 +1095,11 @@ export class DecisionProxyService {
         }
         return { ok: false as const, hit: "fallback.eval_error" as const };
       } finally {
-        await cleanupHandleOnce(activeHandle);
-        releaseSlotOnce();
+        try {
+          await cleanupHandleOnce(activeHandle).catch(() => {});
+        } finally {
+          releaseSlotOnce();
+        }
       }
     })();
 
@@ -962,10 +1122,10 @@ export class DecisionProxyService {
         timer = null;
       }
       if (state.cancelled) {
-        if (activeHandle) {
-          await cleanupHandleOnce(activeHandle);
-        }
         releaseSlotOnce();
+        if (activeHandle) {
+          await cleanupHandleOnce(activeHandle).catch(() => {});
+        }
       }
     }
   }
@@ -984,11 +1144,9 @@ export class DecisionProxyService {
       };
     }
 
-    // PR-1 only executes shadow mode; PR-3 unlocks auto_l1/auto_l2_delayed.
-    const effectiveProxyMode: DecisionProxyMode = "shadow";
-
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
+    const effectiveProxyMode = this.getEffectiveProxyMode(params.delegation.botId, nowMs);
     const ownerMemberId =
       (params.bot?.ownerMemberId ?? params.delegation.actorMemberId ?? "unknown")
         .trim()
@@ -1227,6 +1385,307 @@ export class DecisionProxyService {
       passThroughToHuman: true,
       fallbackToHuman: status === "escalated_human",
       decision,
+    };
+  }
+
+  listTaskDecisionsForMember(params: {
+    actorMemberId?: string | null;
+    taskId: string;
+    limit?: number;
+  }): {
+    found: boolean;
+    canEdit: boolean;
+    summary: BotTaskAutoDecisionSummary | null;
+    decisions: BotTaskDecision[];
+  } {
+    const task = this.memoryStore.getTask(params.taskId.trim());
+    if (!task || !this.isTaskVisibleToMember(task, params.actorMemberId)) {
+      return { found: false, canEdit: false, summary: null, decisions: [] };
+    }
+    const ownerBot = this.botStore.getBot(task.ownerBotId);
+    const canEdit = ownerBot ? this.canMemberWriteBot(ownerBot, params.actorMemberId) : false;
+    const decisions = this.memoryStore.listTaskDecisions(
+      task.taskId,
+      params.limit ?? DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+    );
+    const summary =
+      this.memoryStore.getTaskAutoDecisionSummaries([task.taskId]).get(task.taskId) ?? null;
+    return { found: true, canEdit, summary, decisions };
+  }
+
+  confirmDecision(params: { actorMemberId: string; decisionId: string; note?: string }): {
+    ok: boolean;
+    decision: BotTaskDecision;
+    alreadyConfirmed: boolean;
+  } {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required.");
+    }
+    const existing = this.memoryStore.getTaskDecision(params.decisionId.trim());
+    if (!existing) {
+      throw new Error(`Decision '${params.decisionId.trim()}' not found`);
+    }
+    this.assertCanMutateDecision(existing, actor);
+
+    const nowIso = new Date(this.now()).toISOString();
+    const { decision, alreadyConfirmed } = this.memoryStore.confirmTaskDecision({
+      decisionId: existing.decisionId,
+      actorMemberId: actor,
+      note: params.note,
+      nowIso,
+    });
+
+    if (!alreadyConfirmed) {
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "decision_proxy",
+          action: "decision_proxy.confirmed",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: actor,
+          targetOwnerId: decision.ownerMemberId,
+          summary: `[Confirmed] ${decision.topic}: ${decision.conclusion}`,
+          detail: buildCompactDecisionAuditDetail({
+            decidedBy: decision.decidedBy,
+            decisionId: decision.decisionId,
+            taskId: decision.taskId,
+            riskTier: decision.riskTier,
+            proxyMode: decision.proxyMode,
+            status: decision.status,
+            delegationId: decision.delegationId,
+            ruleHits: decision.ruleHits,
+          }),
+        });
+      } catch {
+        // Non-fatal audit logging failure
+      }
+      if (decision.taskId) {
+        try {
+          this.notifyDecisionUpdated?.(
+            decision.taskId,
+            decision.botId,
+            "decision_recorded",
+            nowIso,
+          );
+        } catch {
+          // Non-fatal subscriber notification failure
+        }
+      }
+    }
+
+    return { ok: true, decision, alreadyConfirmed };
+  }
+
+  async overrideDecision(
+    params: {
+      actorMemberId: string;
+      decisionId: string;
+      overrideChoice: string;
+      overrideNote?: string;
+    },
+    paseo?: PaseoApi | null,
+  ): Promise<{
+    ok: boolean;
+    decision: BotTaskDecision;
+    precedent: DecisionPrecedent;
+    circuitBreakerTripped: boolean;
+    dailyOverrideCount: number;
+    effectiveProxyMode: DecisionProxyMode;
+    threadCorrectionSent: boolean;
+  }> {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required.");
+    }
+    const existing = this.memoryStore.getTaskDecision(params.decisionId.trim());
+    if (!existing) {
+      throw new Error(`Decision '${params.decisionId.trim()}' not found`);
+    }
+    this.assertCanMutateDecision(existing, actor);
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const inferredDomain = inferDomainFromText(`${existing.topic}\n${existing.conclusion}`);
+    const { decision, precedent, previousStatus } = this.memoryStore.overrideTaskDecision({
+      decisionId: existing.decisionId,
+      actorMemberId: actor,
+      overrideChoice: params.overrideChoice,
+      overrideNote: params.overrideNote,
+      domain: inferredDomain,
+      nowIso,
+    });
+
+    const overrideRiskLevel: "high" | "medium" =
+      previousStatus === "auto_applied" ||
+      previousStatus === "committed" ||
+      decision.riskTier === "L3"
+        ? "high"
+        : "medium";
+    const overrideSummary = `[Human Override · ${decision.decisionId}] ${decision.topic} → ${decision.overrideChoice ?? ""}${decision.overrideNote ? ` (${decision.overrideNote})` : ""}`;
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "decision_proxy",
+        action: "decision_proxy.overridden",
+        riskLevel: overrideRiskLevel,
+        actorSource: "plugin_rpc",
+        actorId: actor,
+        targetOwnerId: decision.ownerMemberId,
+        summary: overrideSummary,
+        detail: buildCompactDecisionAuditDetail({
+          decidedBy: decision.decidedBy,
+          decisionId: decision.decisionId,
+          taskId: decision.taskId,
+          riskTier: decision.riskTier,
+          proxyMode: decision.proxyMode,
+          status: decision.status,
+          delegationId: decision.delegationId,
+          ruleHits: decision.ruleHits,
+        }),
+      });
+    } catch {
+      // Non-fatal audit logging failure
+    }
+
+    if (decision.taskId) {
+      try {
+        this.notifyDecisionUpdated?.(
+          decision.taskId,
+          decision.botId,
+          "decision_overridden",
+          nowIso,
+        );
+      } catch {
+        // Non-fatal subscriber notification failure
+      }
+    }
+
+    const task = decision.taskId ? this.memoryStore.getTask(decision.taskId) : null;
+    if (task?.sourceThreadId && this.appendOverrideTimelineCard) {
+      await this.appendOverrideTimelineCard({
+        taskId: task.taskId,
+        sourceThreadId: task.sourceThreadId,
+        summaryOverride: overrideSummary,
+        paseo,
+      }).catch(() => {});
+    }
+
+    const delegation = decision.delegationId
+      ? this.memoryStore.getDelegation(decision.delegationId)
+      : null;
+    const targetThreadId = delegation?.botThreadId?.trim() || task?.sourceThreadId?.trim() || null;
+    const thread = targetThreadId ? this.memoryStore.getThread(targetThreadId) : null;
+    const threadLifecycle = (thread as { lifecycleState?: string } | null)?.lifecycleState;
+    const threadActive = Boolean(
+      thread &&
+      !thread.archivedAt &&
+      threadLifecycle !== "archived" &&
+      threadLifecycle !== "user_archived",
+    );
+    const taskActive = !task || (task.status !== "done" && task.status !== "cancelled");
+
+    let threadCorrectionSent = false;
+    if (targetThreadId && threadActive && taskActive && this.sendThreadCorrection) {
+      const correctionLines = [
+        `[Human Override · ${decision.decisionId}] ${decision.topic}`,
+        `Previous conclusion: ${existing.conclusion}`,
+        `Override choice: ${decision.overrideChoice ?? ""}`,
+        ...(decision.overrideNote ? [`Note: ${decision.overrideNote}`] : []),
+      ];
+      try {
+        await this.sendThreadCorrection(
+          {
+            botId: decision.botId,
+            threadId: targetThreadId,
+            actorMemberId: actor,
+            text: correctionLines.join("\n"),
+          },
+          paseo,
+        );
+        threadCorrectionSent = true;
+      } catch {
+        threadCorrectionSent = false;
+      }
+    }
+
+    const policy = this.getPolicies().decisionProxy ?? DEFAULT_DECISION_PROXY_POLICY;
+    const prevPolicyMode = policy.mode;
+    const threshold =
+      policy.dailyOverrideCircuitBreaker ??
+      DECISION_PROXY_LIMITS.DAILY_OVERRIDE_CIRCUIT_BREAKER_THRESHOLD;
+    const dailyOverrideCount = this.memoryStore.countDailyOverridesForBot(
+      decision.botId,
+      getLocalDayStartIso(nowMs),
+    );
+    const circuitBreakerTripped = dailyOverrideCount >= threshold;
+    const effectiveProxyMode: DecisionProxyMode = circuitBreakerTripped
+      ? "shadow"
+      : this.getEffectiveProxyMode(decision.botId, nowMs);
+
+    if (circuitBreakerTripped) {
+      try {
+        this.onCircuitBreakerDowngrade?.({
+          botId: decision.botId,
+          ownerMemberId: decision.ownerMemberId,
+          dailyOverrideCount,
+          threshold,
+          previousMode: prevPolicyMode,
+        });
+      } catch {
+        // Non-fatal downgrade callback failure
+      }
+      if (dailyOverrideCount === threshold || prevPolicyMode !== "shadow") {
+        try {
+          this.usageLedger?.recordAuditEvent({
+            timestamp: nowIso,
+            category: "decision_proxy",
+            action: "decision_proxy.circuit_breaker_tripped",
+            riskLevel: "high",
+            actorSource: "system",
+            actorId: decision.botId,
+            targetOwnerId: decision.ownerMemberId,
+            summary: `Decision proxy circuit breaker tripped (${dailyOverrideCount}/${threshold}), downgraded to shadow`,
+            detail: buildCompactDecisionAuditDetail({
+              decidedBy: decision.decidedBy,
+              decisionId: decision.decisionId,
+              taskId: decision.taskId,
+              riskTier: decision.riskTier,
+              proxyMode: "shadow",
+              status: decision.status,
+              delegationId: decision.delegationId,
+              ruleHits: [...decision.ruleHits, "circuit_breaker.daily_override"],
+            }),
+          });
+        } catch {
+          // Non-fatal audit logging failure
+        }
+        const bot = this.botStore.getBot(decision.botId);
+        await this.botNotifier
+          ?.sendInAppNotification({
+            hostId: this.getHostId?.() ?? "local",
+            botId: decision.botId,
+            botName: bot?.name ?? decision.botId,
+            title: `[Decision Proxy] Circuit breaker tripped (${bot?.name ?? decision.botId})`,
+            body: `Daily overrides reached ${dailyOverrideCount}/${threshold}. Proxy mode downgraded to shadow.`,
+            severity: "urgent",
+            targetMemberIds: [decision.ownerMemberId],
+            ...(targetThreadId ? { threadId: targetThreadId } : {}),
+          })
+          .catch(() => false);
+      }
+    }
+
+    return {
+      ok: true,
+      decision,
+      precedent,
+      circuitBreakerTripped,
+      dailyOverrideCount,
+      effectiveProxyMode,
+      threadCorrectionSent,
     };
   }
 }
