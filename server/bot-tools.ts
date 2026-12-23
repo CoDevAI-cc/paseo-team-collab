@@ -722,7 +722,9 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
             }
           } finally {
             if (created) {
-              routingFailover.transferConcurrencySlot(reservationKey, created.id);
+              routingFailover.transferConcurrencySlot(reservationKey, created.id, {
+                snapshot: (created as { current?: () => unknown }).current?.(),
+              });
             } else {
               routingFailover.releaseConcurrencySlot(reservationKey);
             }
@@ -2321,7 +2323,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               createErr = lastModeErr ?? new Error("Failed to create dispatched agent");
             } else {
               if (reservationKey && routingFailover) {
-                routingFailover.transferConcurrencySlot(reservationKey, createdHandle.id);
+                routingFailover.transferConcurrencySlot(reservationKey, createdHandle.id, {
+                  snapshot: (createdHandle as { current?: () => unknown }).current?.(),
+                });
               }
               handle = createdHandle;
               appliedMode = attemptAppliedMode;

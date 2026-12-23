@@ -1869,4 +1869,131 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
 
     failover.dispose();
   });
+
+  it("does not leak pi concurrency slot when agent.turn.after fires before transferConcurrencySlot and ranks exact modelTail above loose includes", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+
+    let nowMs = 1_000;
+    const defaultSettings = cloneDefaultHostModelRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      now: () => nowMs,
+      getCircuitBreakerSettings: () => defaultSettings.circuitBreaker,
+      getProviderConcurrencyLimits: () => defaultSettings.providerConcurrencyLimits,
+    });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => defaultSettings,
+      routingFailover: failover,
+    });
+
+    // 1. Exact tail match (pi/glm-5.4) strictly outscores loose substring (pi/glm-5.4-air)
+    const tieBreakPaseo = makeMultiProviderSnapshot([
+      { provider: "pi", models: [{ id: "glm-5.4-air" }, { id: "glm-5.4" }], modes: [] },
+      { provider: "antigravity", models: [{ id: "gemini-4-neon" }] },
+    ]);
+    const bot = botStore.upsertBot(
+      makeBotDefinition({ id: "race-slot-bot", ownerMemberId: "alex" }),
+    );
+    const exactTailRes = await router.resolve({
+      bot,
+      paseo: tieBreakPaseo,
+      profile: "review",
+      producerProvider: "antigravity/gemini-4-hydrogen",
+    });
+    expect(exactTailRes.ok).toBe(true);
+    if (exactTailRes.ok) {
+      expect(exactTailRes.decision.actualProvider).toBe("pi/glm-5.4");
+    }
+
+    // 2. Unit race: pending slot acquired -> turn ends (onTurnEnd) -> transferConcurrencySlot releases pending without re-acquiring agentId
+    expect(failover.acquireConcurrencySlot("pending:race:1", "pi/glm-5.4")).toBe(true);
+    expect(failover.getInFlightCount("pi")).toBe(1);
+    nowMs = 1_050;
+    failover.onTurnEnd("ag_fast_finish");
+    expect(failover.transferConcurrencySlot("pending:race:1", "ag_fast_finish")).toBe(false);
+    expect(failover.getInFlightCount("pi")).toBe(0);
+
+    // 3. Snapshot fallback race: handle.current() already shows idle + lastUsage (first turn completed)
+    expect(failover.acquireConcurrencySlot("pending:race:2", "pi/glm-5.4")).toBe(true);
+    expect(
+      failover.transferConcurrencySlot("pending:race:2", "ag_snap_done", {
+        snapshot: {
+          status: "idle",
+          activeTurn: null,
+          lastUsage: { inputTokens: 100, outputTokens: 20 },
+        },
+      }),
+    ).toBe(false);
+    expect(failover.getInFlightCount("pi")).toBe(0);
+
+    // 4. End-to-end bot_dispatch_agent: agents.create completes turn before resolving -> slot is 0, 3rd dispatch still gets pi
+    let seq = 0;
+    const dispatchedProviders: string[] = [];
+    const racePaseo = {
+      ...tieBreakPaseo,
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "ws_1", metadata: {} }),
+          current: () => ({ id: "ws_1", metadata: {} }),
+          agents: {
+            create: async (opts: { config?: { provider?: string } }) => {
+              seq += 1;
+              const id = `ag_fast_${seq}`;
+              dispatchedProviders.push(opts.config?.provider ?? "");
+              nowMs += 10;
+              failover.onTurnStart(id, opts.config?.provider);
+              nowMs += 10;
+              failover.onTurnEnd(id);
+              return { id };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: null }),
+          current: () => null,
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    };
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingFailover: failover,
+      getHostModelRoutingSettings: () => defaultSettings,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const toolCtx = {
+      agent: { id: "ag_coordinator" },
+      paseo: racePaseo,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof dispatchTool.execute>[1];
+
+    for (let i = 0; i < 3; i += 1) {
+      nowMs += 100;
+      const res = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws_1",
+          prompt: `Fast review ${i}`,
+          profile: "review",
+          producerProvider: "antigravity/gemini-4-hydrogen",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(res.isError).toBeUndefined();
+      expect(failover.getInFlightCount("pi")).toBe(0);
+    }
+    expect(dispatchedProviders).toEqual(["pi/glm-5.4", "pi/glm-5.4", "pi/glm-5.4"]);
+
+    failover.dispose();
+  });
 });

@@ -1303,7 +1303,9 @@ export class BotRuntime {
           }
         }
         if (handle && reservationKey && this.routingFailover) {
-          this.routingFailover.transferConcurrencySlot(reservationKey, handle.id);
+          this.routingFailover.transferConcurrencySlot(reservationKey, handle.id, {
+            snapshot: handle.current?.(),
+          });
         }
       } finally {
         if (!handle && reservationKey && this.routingFailover) {
@@ -1446,7 +1448,9 @@ export class BotRuntime {
             }
           }
           if (handle && reservationKey && this.routingFailover) {
-            this.routingFailover.transferConcurrencySlot(reservationKey, handle.id);
+            this.routingFailover.transferConcurrencySlot(reservationKey, handle.id, {
+              snapshot: handle.current?.(),
+            });
           }
         } finally {
           if (!handle && reservationKey && this.routingFailover) {
@@ -6207,7 +6211,9 @@ export class BotRuntime {
             }
           }
           if (created && reservationKey && this.routingFailover) {
-            this.routingFailover.transferConcurrencySlot(reservationKey, created.id);
+            this.routingFailover.transferConcurrencySlot(reservationKey, created.id, {
+              snapshot: (created as { current?: () => unknown }).current?.(),
+            });
           }
         } finally {
           if (!created && reservationKey && this.routingFailover) {

@@ -710,12 +710,11 @@ function scorePreferredPatternMatch(pattern: string, candidateSpec: string): num
       if (cand.model === pat.model) {
         return 100;
       }
-      if (
-        cand.model === pat.modelTail ||
-        cand.model.endsWith(`/${pat.modelTail}`) ||
-        cand.model.includes(pat.modelTail)
-      ) {
-        return 80;
+      if (cand.model === pat.modelTail || cand.model.endsWith(`/${pat.modelTail}`)) {
+        return 85;
+      }
+      if (cand.model.includes(pat.modelTail)) {
+        return 65;
       }
       return 0;
     }

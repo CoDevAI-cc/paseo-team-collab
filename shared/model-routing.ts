@@ -101,11 +101,58 @@ export const RoutingPresetSchema = z
     maxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
     stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
   })
-  .overwrite((preset) => ({
-    ...preset,
-    firstByteTimeoutSec: preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id),
-  }));
+  .overwrite((preset) => normalizeRoutingPresetDefaults(preset));
 export type RoutingPreset = z.infer<typeof RoutingPresetSchema>;
+
+function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
+  const defaultPreset = DEFAULT_ROUTING_PRESETS[preset.id];
+  if (!defaultPreset) {
+    return {
+      ...preset,
+      firstByteTimeoutSec:
+        preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id),
+    };
+  }
+
+  const isUntouchedLegacyReview =
+    preset.id === "review" &&
+    (preset.firstByteTimeoutSec === undefined || preset.firstByteTimeoutSec === 60) &&
+    preset.primary === undefined &&
+    preset.preferredModels === undefined &&
+    preset.maxToolCalls === undefined &&
+    preset.disallowedFallbacks === undefined &&
+    (!preset.fallbackChain || preset.fallbackChain.length === 0);
+
+  const firstByteTimeoutSec = isUntouchedLegacyReview
+    ? defaultPreset.firstByteTimeoutSec
+    : (preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id));
+
+  const fallbackChain = isUntouchedLegacyReview
+    ? defaultPreset.fallbackChain.map((cand) => ({ ...cand }))
+    : preset.fallbackChain;
+
+  let preferredModels = preset.preferredModels;
+  if (preferredModels === undefined && defaultPreset.preferredModels) {
+    preferredModels = [...defaultPreset.preferredModels];
+  }
+
+  const maxToolCalls =
+    preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset.maxToolCalls;
+
+  let disallowedFallbacks = preset.disallowedFallbacks;
+  if (disallowedFallbacks === undefined && defaultPreset.disallowedFallbacks) {
+    disallowedFallbacks = [...defaultPreset.disallowedFallbacks];
+  }
+
+  return {
+    ...preset,
+    ...(preferredModels !== undefined ? { preferredModels } : {}),
+    fallbackChain,
+    ...(disallowedFallbacks !== undefined ? { disallowedFallbacks } : {}),
+    firstByteTimeoutSec,
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+  };
+}
 
 export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
   return {

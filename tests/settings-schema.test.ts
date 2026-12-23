@@ -1038,5 +1038,76 @@ describe("persisted settings schemas & evolution guards", () => {
     });
     expect(legacyRouting.presets.review?.firstByteTimeoutSec).toBe(45);
     expect(legacyRouting.providerConcurrencyLimits).toEqual({ pi: 2 });
+
+    // Untouched UI-persisted legacy presets migrate review (60s, []) -> 45s/25/defaults while backfilling preferredModels
+    const uiSavedLegacy = HostModelRoutingSettingsSchema.parse({
+      presets: {
+        plan: {
+          id: "plan",
+          tier: "plan",
+          fallbackChain: [],
+          readonly: false,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: false,
+          firstByteTimeoutSec: 60,
+          stepDownOnPlanApprove: "impl",
+        },
+        impl: {
+          id: "impl",
+          tier: "standard",
+          fallbackChain: [],
+          readonly: false,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: false,
+          firstByteTimeoutSec: 60,
+        },
+        review: {
+          id: "review",
+          tier: "review",
+          fallbackChain: [],
+          readonly: true,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: true,
+          firstByteTimeoutSec: 60,
+        },
+      },
+    });
+    expect(uiSavedLegacy.presets.plan?.preferredModels).toEqual(["gemini-4-neon"]);
+    expect(uiSavedLegacy.presets.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
+    expect(uiSavedLegacy.presets.review?.firstByteTimeoutSec).toBe(45);
+    expect(uiSavedLegacy.presets.review?.maxToolCalls).toBe(25);
+    expect(uiSavedLegacy.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    expect(uiSavedLegacy.presets.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
+    expect(uiSavedLegacy.presets.review?.fallbackChain).toEqual([
+      { provider: "gemini-4-neon", strategy: "peer_first" },
+    ]);
+
+    // Explicitly customized review keeps 60s and custom fallbackChain while only filling undefined new fields
+    const customizedLegacyReview = HostModelRoutingSettingsSchema.parse({
+      presets: {
+        review: {
+          id: "review",
+          tier: "review",
+          fallbackChain: [{ provider: "claude/sonnet", strategy: "peer_first" }],
+          readonly: true,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: true,
+          firstByteTimeoutSec: 60,
+        },
+      },
+    });
+    expect(customizedLegacyReview.presets.review?.firstByteTimeoutSec).toBe(60);
+    expect(customizedLegacyReview.presets.review?.fallbackChain).toEqual([
+      { provider: "claude/sonnet", strategy: "peer_first" },
+    ]);
+    expect(customizedLegacyReview.presets.review?.maxToolCalls).toBe(25);
+    expect(customizedLegacyReview.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    expect(customizedLegacyReview.presets.review?.disallowedFallbacks).toEqual([
+      "orchestrator-neon",
+    ]);
   });
 });

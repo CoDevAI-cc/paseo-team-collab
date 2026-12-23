@@ -246,7 +246,39 @@ export function appendToolCallBudgetSystemPrompt(
 }
 
 const MAX_TOOL_CALL_TRACKER_ENTRIES = 500;
-const toolCallTrackerByAgentId = new Map<string, { count: number; seenRequestIds: Set<string> }>();
+const MAX_TRACKED_TURN_IDS_PER_AGENT = 100;
+
+interface ToolCallTrackerEntry {
+  count: number;
+  permissionCallsInCurrentTurn: number;
+  seenRequestIds: Set<string>;
+  seenTurnCounts: Map<string, number>;
+  overBudgetAudited: boolean;
+}
+
+const toolCallTrackerByAgentId = new Map<string, ToolCallTrackerEntry>();
+
+function getOrCreateToolCallTracker(agentId: string): ToolCallTrackerEntry {
+  const cleanAgentId = agentId.trim();
+  let tracker = toolCallTrackerByAgentId.get(cleanAgentId);
+  if (!tracker) {
+    if (toolCallTrackerByAgentId.size >= MAX_TOOL_CALL_TRACKER_ENTRIES) {
+      const oldest = toolCallTrackerByAgentId.keys().next().value;
+      if (oldest !== undefined) {
+        toolCallTrackerByAgentId.delete(oldest);
+      }
+    }
+    tracker = {
+      count: 0,
+      permissionCallsInCurrentTurn: 0,
+      seenRequestIds: new Set<string>(),
+      seenTurnCounts: new Map<string, number>(),
+      overBudgetAudited: false,
+    };
+    toolCallTrackerByAgentId.set(cleanAgentId, tracker);
+  }
+  return tracker;
+}
 
 export function clearDispatchToolCallBudget(agentId?: string | null): void {
   if (!agentId) {
@@ -254,6 +286,122 @@ export function clearDispatchToolCallBudget(agentId?: string | null): void {
     return;
   }
   toolCallTrackerByAgentId.delete(agentId.trim());
+}
+
+/** Resets per-turn permission-call delta before a new turn starts for `agentId`. */
+export function beginDispatchToolCallTurn(agentId?: string | null): void {
+  const cleanAgentId = agentId?.trim();
+  if (!cleanAgentId) return;
+  const tracker = toolCallTrackerByAgentId.get(cleanAgentId);
+  if (tracker) {
+    tracker.permissionCallsInCurrentTurn = 0;
+  }
+}
+
+/** Extracts an integer tool-call count from host snapshot `sessionMetrics` (e.g. `Tool calls`). */
+export function extractObservedToolCallCountFromSnapshot(snapshot: unknown): number | undefined {
+  if (!snapshot || typeof snapshot !== "object") {
+    return undefined;
+  }
+  const metrics = (snapshot as { sessionMetrics?: unknown }).sessionMetrics;
+  if (!Array.isArray(metrics)) {
+    return undefined;
+  }
+  for (const item of metrics) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const label = (item as { label?: unknown }).label;
+    const value = (item as { value?: unknown }).value;
+    if (typeof label !== "string" || typeof value !== "string") {
+      continue;
+    }
+    if (!/^(?:tool[\s_-]*calls?|tools?)$/i.test(label.trim())) {
+      continue;
+    }
+    const match = /^\s*(\d+)(?:\s*\/\s*\d+|\s+(?:calls?|tools?))?\s*$/i.exec(value);
+    if (!match) {
+      continue;
+    }
+    const parsed = Number(match[1]);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Reconciles timeline-observed tool calls on `agent.turn.after` so unprompted read-only or
+ * `full-access` tool invocations carry forward across turns and emit an audit warning if over budget.
+ */
+export function recordObservedTurnToolCalls(params: {
+  agentId: string;
+  turnId?: string | null;
+  toolCallCount: number;
+  maxToolCalls?: number | null;
+  workspaceId?: string | null;
+  usageLedger?: UsageLedger;
+}): { count: number; exceeded: boolean } {
+  const cleanAgentId = params.agentId.trim();
+  const observedTurnCount =
+    typeof params.toolCallCount === "number" && Number.isFinite(params.toolCallCount)
+      ? Math.max(0, Math.trunc(params.toolCallCount))
+      : 0;
+  if (!cleanAgentId) {
+    return { count: 0, exceeded: false };
+  }
+  const tracker = getOrCreateToolCallTracker(cleanAgentId);
+  const cleanTurnId = params.turnId?.trim() || "";
+  if (cleanTurnId && tracker.seenTurnCounts.has(cleanTurnId)) {
+    const prevCount = tracker.seenTurnCounts.get(cleanTurnId) ?? 0;
+    if (observedTurnCount > prevCount) {
+      tracker.count += observedTurnCount - prevCount;
+      tracker.seenTurnCounts.set(cleanTurnId, observedTurnCount);
+    }
+  } else {
+    const unpromptedDelta = Math.max(0, observedTurnCount - tracker.permissionCallsInCurrentTurn);
+    tracker.count += unpromptedDelta;
+    if (cleanTurnId) {
+      if (tracker.seenTurnCounts.size >= MAX_TRACKED_TURN_IDS_PER_AGENT) {
+        const oldestTurn = tracker.seenTurnCounts.keys().next().value;
+        if (oldestTurn !== undefined) {
+          tracker.seenTurnCounts.delete(oldestTurn);
+        }
+      }
+      tracker.seenTurnCounts.set(
+        cleanTurnId,
+        Math.max(observedTurnCount, tracker.permissionCallsInCurrentTurn),
+      );
+    }
+  }
+  tracker.permissionCallsInCurrentTurn = 0;
+
+  const cap =
+    typeof params.maxToolCalls === "number" &&
+    Number.isFinite(params.maxToolCalls) &&
+    params.maxToolCalls > 0
+      ? Math.trunc(params.maxToolCalls)
+      : null;
+  const exceeded = cap !== null && tracker.count > cap;
+  if (exceeded && !tracker.overBudgetAudited) {
+    tracker.overBudgetAudited = true;
+    recordGuardAudit(params.usageLedger, {
+      action: "bot.dispatch.readonly_blocked",
+      riskLevel: "high",
+      agentId: cleanAgentId,
+      workspaceId: params.workspaceId ?? null,
+      summary: `Observed turn tool calls exceeded budget (${tracker.count}/${cap} max tool calls).`,
+      detail: JSON.stringify({
+        turnId: cleanTurnId || null,
+        count: tracker.count,
+        maxToolCalls: cap,
+        source: "turn_after_timeline",
+      }),
+    });
+  }
+
+  return { count: tracker.count, exceeded };
 }
 
 function formatRepoGuidanceBlock(repoConfig: RepoTeamCollabConfig | null): string | null {
@@ -878,18 +1026,7 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
     effectiveMaxToolCalls > 0
   ) {
     const cap = Math.trunc(effectiveMaxToolCalls);
-    const cleanAgentId = agentId.trim();
-    let tracker = toolCallTrackerByAgentId.get(cleanAgentId);
-    if (!tracker) {
-      if (toolCallTrackerByAgentId.size >= MAX_TOOL_CALL_TRACKER_ENTRIES) {
-        const oldest = toolCallTrackerByAgentId.keys().next().value;
-        if (oldest !== undefined) {
-          toolCallTrackerByAgentId.delete(oldest);
-        }
-      }
-      tracker = { count: 0, seenRequestIds: new Set<string>() };
-      toolCallTrackerByAgentId.set(cleanAgentId, tracker);
-    }
+    const tracker = getOrCreateToolCallTracker(agentId);
     const observed =
       typeof params.observedToolCallCount === "number" &&
       Number.isFinite(params.observedToolCallCount)
@@ -900,12 +1037,14 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
     const alreadySeen = Boolean(reqId && tracker.seenRequestIds.has(reqId));
     if (!alreadySeen) {
       if (baselineCount >= cap) {
+        tracker.overBudgetAudited = true;
         return deny(
           `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final verdict now.`,
           JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap }),
         );
       }
       tracker.count = baselineCount + 1;
+      tracker.permissionCallsInCurrentTurn += 1;
       if (reqId) {
         if (tracker.seenRequestIds.size >= 1000) {
           tracker.seenRequestIds.clear();

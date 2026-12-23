@@ -1101,21 +1101,58 @@ function hasTurnProgressEvidence(snapshotRaw: unknown, timelineRaw: unknown): bo
   return false;
 }
 
+const MAX_RECENT_COMPLETED_TURNS = 500;
+
+function hasCompletedFirstTurnSnapshot(snapshotRaw: unknown): boolean {
+  if (!isRecord(snapshotRaw)) {
+    return false;
+  }
+  const snap = isRecord(snapshotRaw.agent) ? snapshotRaw.agent : snapshotRaw;
+  if (snap.archivedAt) {
+    return true;
+  }
+  const status = typeof snap.status === "string" ? snap.status.trim().toLowerCase() : "";
+  if (status === "closed") {
+    return true;
+  }
+  if (status === "initializing" || status === "running") {
+    return false;
+  }
+  if (snap.activeTurn !== undefined && snap.activeTurn !== null) {
+    return false;
+  }
+  if (
+    snap.lastUsage !== undefined &&
+    snap.lastUsage !== null &&
+    typeof snap.lastUsage === "object"
+  ) {
+    return true;
+  }
+  if (typeof snap.lastError === "string" && snap.lastError.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
 /** Manages first-byte timeout watchdogs, in-flight relay deduplication, and bounded relayDepth tracking. */
 export class RoutingFailoverManager {
   private readonly circuitBreaker: ProviderCircuitBreaker;
   private readonly getProviderConcurrencyLimits: () => Readonly<Record<string, number>>;
+  private readonly now: () => number;
   private readonly watches = new Map<string, WatchEntry>();
   private readonly inFlightRelays = new Set<string>();
   private readonly relayDepthByAgentId = new Map<string, number>();
   private readonly relayDepthByThreadId = new Map<string, number>();
   private readonly activeConcurrencyByAgentId = new Map<string, string>();
+  private readonly concurrencyAcquiredAtByAgentId = new Map<string, number>();
   private readonly concurrencyCountByProvider = new Map<string, number>();
+  private readonly recentCompletedTurns = new Map<string, number>();
   private readonly probeTimeoutMs: number;
   private nextWatchToken = 1;
   private disposed = false;
 
   constructor(options?: RoutingFailoverManagerOptions) {
+    this.now = options?.now ?? (() => Date.now());
     this.circuitBreaker =
       options?.circuitBreaker ??
       new ProviderCircuitBreaker({
@@ -1180,6 +1217,44 @@ export class RoutingFailoverManager {
     return active < limit;
   }
 
+  private recordCompletedTurnTimestamp(agentId: string, endedAtMs: number): void {
+    const cleanId = agentId.trim();
+    if (!cleanId) return;
+    if (this.recentCompletedTurns.has(cleanId)) {
+      this.recentCompletedTurns.delete(cleanId);
+    } else if (this.recentCompletedTurns.size >= MAX_RECENT_COMPLETED_TURNS) {
+      const oldestKey = this.recentCompletedTurns.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.recentCompletedTurns.delete(oldestKey);
+      }
+    }
+    this.recentCompletedTurns.set(cleanId, endedAtMs);
+  }
+
+  onTurnStart(agentId: string | null | undefined, providerSpec?: string | null): void {
+    const cleanId = agentId?.trim();
+    if (!cleanId || this.disposed) {
+      return;
+    }
+    this.recentCompletedTurns.delete(cleanId);
+    if (providerSpec?.trim()) {
+      this.acquireConcurrencySlot(cleanId, providerSpec, { enforceLimit: false });
+    }
+  }
+
+  onTurnEnd(agentId: string | null | undefined, endedAtMs?: number): boolean {
+    const cleanId = agentId?.trim();
+    if (!cleanId) {
+      return false;
+    }
+    this.markProgress(cleanId);
+    this.recordCompletedTurnTimestamp(
+      cleanId,
+      typeof endedAtMs === "number" && Number.isFinite(endedAtMs) ? endedAtMs : this.now(),
+    );
+    return this.releaseConcurrencySlot(cleanId);
+  }
+
   acquireConcurrencySlot(
     agentId: string | null | undefined,
     providerSpec: string | null | undefined,
@@ -1201,6 +1276,7 @@ export class RoutingFailoverManager {
       this.releaseConcurrencySlot(cleanId);
     }
     this.activeConcurrencyByAgentId.set(cleanId, key);
+    this.concurrencyAcquiredAtByAgentId.set(cleanId, this.now());
     this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
     return true;
   }
@@ -1208,6 +1284,7 @@ export class RoutingFailoverManager {
   transferConcurrencySlot(
     fromAgentId: string | null | undefined,
     toAgentId: string | null | undefined,
+    options?: { snapshot?: unknown },
   ): boolean {
     const cleanFrom = fromAgentId?.trim();
     const cleanTo = toAgentId?.trim();
@@ -1221,9 +1298,19 @@ export class RoutingFailoverManager {
     if (cleanFrom === cleanTo) {
       return true;
     }
+    const acquiredAtMs = this.concurrencyAcquiredAtByAgentId.get(cleanFrom) ?? 0;
+    const completedAtMs = this.recentCompletedTurns.get(cleanTo);
+    if (
+      (completedAtMs !== undefined && completedAtMs >= acquiredAtMs) ||
+      hasCompletedFirstTurnSnapshot(options?.snapshot)
+    ) {
+      this.releaseConcurrencySlot(cleanFrom);
+      return false;
+    }
     this.releaseConcurrencySlot(cleanFrom);
     this.releaseConcurrencySlot(cleanTo);
     this.activeConcurrencyByAgentId.set(cleanTo, key);
+    this.concurrencyAcquiredAtByAgentId.set(cleanTo, acquiredAtMs || this.now());
     this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
     return true;
   }
@@ -1238,6 +1325,7 @@ export class RoutingFailoverManager {
       return false;
     }
     this.activeConcurrencyByAgentId.delete(cleanId);
+    this.concurrencyAcquiredAtByAgentId.delete(cleanId);
     const next = (this.concurrencyCountByProvider.get(key) ?? 1) - 1;
     if (next <= 0) {
       this.concurrencyCountByProvider.delete(key);
@@ -1428,6 +1516,7 @@ export class RoutingFailoverManager {
     if (!cleanId) return;
     this.clearWatch(cleanId);
     this.relayDepthByAgentId.delete(cleanId);
+    this.recordCompletedTurnTimestamp(cleanId, this.now());
     this.releaseConcurrencySlot(cleanId);
   }
 
@@ -1442,6 +1531,8 @@ export class RoutingFailoverManager {
     this.relayDepthByAgentId.clear();
     this.relayDepthByThreadId.clear();
     this.activeConcurrencyByAgentId.clear();
+    this.concurrencyAcquiredAtByAgentId.clear();
     this.concurrencyCountByProvider.clear();
+    this.recentCompletedTurns.clear();
   }
 }

@@ -18,8 +18,10 @@ import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import {
   applyDispatchOpenBeforeGuard,
+  clearDispatchToolCallBudget,
   DISPATCH_LEAF_STRIPPED_TOOLS,
   evaluateReadonlyDispatchPermissionGuard,
+  extractObservedToolCallCountFromSnapshot,
   isStrictlyReadonlyShellCommand,
 } from "../server/dispatch-guards.js";
 import {
@@ -1356,5 +1358,167 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
         .queryAuditEvents({ category: "policy_guard", limit: 20 })
         .events.filter((e) => e.action === "bot.routing.fallback").length,
     ).toBe(1);
+  });
+
+  it("10. index.server.ts wires snapshot sessionMetrics Tool calls and turn.after timeline toolCallCount into maxToolCalls budget", async () => {
+    expect(
+      extractObservedToolCallCountFromSnapshot({
+        sessionMetrics: [
+          { label: "Tokens", value: "12k" },
+          { label: "Tool calls", value: "25" },
+        ],
+      }),
+    ).toBe(25);
+    expect(
+      extractObservedToolCallCountFromSnapshot({
+        sessionMetrics: [{ label: "Tools", value: "12 / 25" }],
+      }),
+    ).toBe(12);
+
+    const mock = createMockServer({ blockingPermission: true });
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const permHook = mock.registeredHooks.get("agent.permission.before")?.[0];
+    const turnBeforeHook = mock.registeredHooks.get("agent.turn.before")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(permHook).toBeTypeOf("function");
+    expect(turnBeforeHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
+
+    const reviewMeta = {
+      [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+        makeRoutingMetadata({
+          presetId: "review",
+          tier: "review",
+          readonly: true,
+          leaf: true,
+          maxToolCalls: 25,
+        }),
+      ),
+    };
+
+    // (a) Snapshot sessionMetrics "Tool calls: 25" triggers immediate denial in agent.permission.before
+    clearDispatchToolCallBudget("ag_metrics_cap");
+    const metricsCtx = {
+      paseo: {
+        agents: {
+          ref: () => ({
+            current: () => ({
+              metadata: reviewMeta,
+              labels: {},
+              sessionMetrics: [{ label: "Tool calls", value: "25" }],
+            }),
+            refresh: async () => ({ agent: null }),
+            respondToPermission: vi.fn().mockResolvedValue(undefined),
+          }),
+        },
+        workspaces: {
+          ref: () => ({ current: () => null, refresh: async () => null }),
+        },
+      },
+    };
+    const metricsDecision = (await permHook!(
+      makePermissionPayload({
+        id: "perm_metrics_26",
+        agentId: "ag_metrics_cap",
+        name: "read_file",
+        metadata: reviewMeta,
+      }),
+      metricsCtx,
+    )) as { type?: string; message?: string } | undefined;
+    expect(metricsDecision?.type).toBe("deny");
+    expect(metricsDecision?.message).toContain("25/25");
+    clearDispatchToolCallBudget("ag_metrics_cap");
+
+    // (b) Unprompted turn 1 timeline tool_calls accumulate via agent.turn.after and block turn 2 permission.before
+    clearDispatchToolCallBudget("ag_timeline_cap");
+    const timelineItems = Array.from({ length: 26 }, (_, idx) => ({
+      turnId: "turn_1",
+      type: "tool_call",
+      name: "read_file",
+      detail: { type: "read", filePath: `src/file_${idx}.ts` },
+    }));
+    const turnCtx = {
+      paseo: {
+        agents: {
+          ref: () => ({
+            current: () => ({ metadata: reviewMeta, labels: {} }),
+            refresh: async () => ({
+              agent: { metadata: reviewMeta, labels: {}, cwd: tmpDir, provider: "pi" },
+            }),
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  { turnId: "turn_1", type: "user_message", text: "Review diff" },
+                  ...timelineItems,
+                  { turnId: "turn_1", type: "assistant_message", text: "Partial" },
+                ],
+                pageInfo: { hasMore: false },
+              }),
+            },
+            respondToPermission: vi.fn().mockResolvedValue(undefined),
+          }),
+        },
+        workspaces: {
+          ref: () => ({ current: () => null, refresh: async () => null }),
+        },
+      },
+    };
+
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_timeline_cap",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "pi",
+          cwd: tmpDir,
+          title: "Review",
+          background: false,
+          metadata: reviewMeta,
+        },
+        turnId: "turn_1",
+      } as never,
+      turnCtx as never,
+    );
+    await turnAfterHook!(
+      {
+        agent: {
+          id: "ag_timeline_cap",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "pi",
+          cwd: tmpDir,
+          title: "Review",
+          background: false,
+          metadata: reviewMeta,
+        },
+        turnId: "turn_1",
+        outcome: { kind: "completed" },
+      } as never,
+      turnCtx as never,
+    );
+
+    const nextTurnPermDecision = (await permHook!(
+      makePermissionPayload({
+        id: "perm_turn2_blocked",
+        agentId: "ag_timeline_cap",
+        name: "read_file",
+        metadata: reviewMeta,
+      }),
+      turnCtx,
+    )) as { type?: string; message?: string } | undefined;
+    expect(nextTurnPermDecision?.type).toBe("deny");
+    expect(nextTurnPermDecision?.message).toContain("26/25");
+
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+    const overBudgetAudits = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.filter(
+        (e) => e.action === "bot.dispatch.readonly_blocked" && e.agentId === "ag_timeline_cap",
+      );
+    expect(overBudgetAudits.length).toBeGreaterThanOrEqual(1);
+    clearDispatchToolCallBudget("ag_timeline_cap");
   });
 });
