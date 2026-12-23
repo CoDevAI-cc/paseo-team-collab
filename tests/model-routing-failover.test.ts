@@ -11,6 +11,11 @@ import { BotRuntime } from "../server/bot-runtime.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
+import {
+  applyDispatchOpenBeforeGuard,
+  clearDispatchToolCallBudget,
+  evaluateReadonlyDispatchPermissionGuard,
+} from "../server/dispatch-guards.js";
 import { ModelRouter } from "../server/model-router.js";
 import {
   buildChildRelayKey,
@@ -1570,6 +1575,297 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     });
     expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("failed");
     expect(sentToParent.some((msg) => msg.includes("ag_parent_fix"))).toBe(true);
+
+    failover.dispose();
+  });
+
+  it("applies default tiered preferences, pi concurrency breaker (=2 -> gemini-4-neon), review 45s timeout, disallowed orchestrator-neon, and maxToolCalls<=25", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+
+    const defaultSettings = cloneDefaultHostModelRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      getCircuitBreakerSettings: () => defaultSettings.circuitBreaker,
+      getProviderConcurrencyLimits: () => defaultSettings.providerConcurrencyLimits,
+    });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => defaultSettings,
+      routingFailover: failover,
+    });
+
+    const multiPaseo = makeMultiProviderSnapshot([
+      { provider: "pi", models: [{ id: "custom/glm-5.4" }], modes: [] },
+      {
+        provider: "antigravity",
+        models: [
+          { id: "gemini-4-hydrogen" },
+          { id: "gemini-4-neon" },
+          { id: "gemini-pro-orchestrator-neon" },
+        ],
+      },
+    ]);
+    const bot = botStore.upsertBot(
+      makeBotDefinition({ id: "defaults-bot", ownerMemberId: "alex" }),
+    );
+
+    // 1. Default tier preferences
+    const planRes = await router.resolve({ bot, paseo: multiPaseo, profile: "plan" });
+    expect(planRes.ok).toBe(true);
+    if (planRes.ok) {
+      expect(planRes.decision.actualProvider).toBe("antigravity/gemini-4-neon");
+      expect(planRes.firstByteTimeoutSec).toBe(60);
+    }
+
+    const implRes = await router.resolve({ bot, paseo: multiPaseo, profile: "impl" });
+    expect(implRes.ok).toBe(true);
+    if (implRes.ok) {
+      expect(implRes.decision.actualProvider).toBe("antigravity/gemini-4-hydrogen");
+    }
+
+    const reviewRes = await router.resolve({
+      bot,
+      paseo: multiPaseo,
+      profile: "review",
+      producerProvider: "antigravity/gemini-4-hydrogen",
+    });
+    expect(reviewRes.ok).toBe(true);
+    if (reviewRes.ok) {
+      expect(reviewRes.decision.actualProvider).toBe("pi/custom/glm-5.4");
+      expect(reviewRes.firstByteTimeoutSec).toBe(45);
+      expect(reviewRes.decision.maxToolCalls).toBe(25);
+    }
+
+    // 2. Plan ultimate fallback allows orchestrator-neon only when other candidates are unavailable
+    const onlyOrchestratorPaseo = makeMultiProviderSnapshot([
+      { provider: "orchestrator-neon", models: [{ id: "default" }] },
+    ]);
+    const planUltimateFallback = await router.resolve({
+      bot: makeBotDefinition({
+        id: "plan-only-bot",
+        ownerMemberId: "alex",
+        provider: undefined,
+        model: undefined,
+      }),
+      paseo: onlyOrchestratorPaseo,
+      profile: "plan",
+    });
+    expect(planUltimateFallback.ok).toBe(true);
+    if (planUltimateFallback.ok) {
+      expect(planUltimateFallback.decision.actualProvider).toContain("orchestrator-neon");
+    }
+
+    // 3. Review explicitly forbids selecting or falling back to orchestrator-neon
+    const reviewNoOrchestrator = await router.resolve({
+      bot: makeBotDefinition({
+        id: "rev-only-bot",
+        ownerMemberId: "alex",
+        provider: undefined,
+        model: undefined,
+      }),
+      paseo: onlyOrchestratorPaseo,
+      profile: "review",
+      producerProvider: "claude/sonnet",
+    });
+    expect(reviewNoOrchestrator.ok).toBe(false);
+
+    // 4. pi concurrency breaker skips pi when in-flight >= 2 and routes to gemini-4-neon, then restores on release
+    let seq = 0;
+    const createdAgents: Array<{
+      id: string;
+      provider?: string;
+      systemPrompt?: string;
+      routing?: AgentRoutingMetadata | null;
+    }> = [];
+    const dispatchPaseo = {
+      ...multiPaseo,
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "ws_1", metadata: {} }),
+          current: () => ({ id: "ws_1", metadata: {} }),
+          agents: {
+            create: async (opts: {
+              config?: { provider?: string; systemPrompt?: string };
+              metadata?: Record<string, unknown>;
+            }) => {
+              seq += 1;
+              const id = `ag_pi_${seq}`;
+              createdAgents.push({
+                id,
+                provider: opts.config?.provider,
+                systemPrompt: opts.config?.systemPrompt,
+                routing: opts.metadata?.[TEAM_COLLAB_ROUTING_META_KEY]
+                  ? (JSON.parse(
+                      String(opts.metadata[TEAM_COLLAB_ROUTING_META_KEY]),
+                    ) as AgentRoutingMetadata)
+                  : null,
+              });
+              return { id };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: null }),
+          current: () => null,
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    };
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingFailover: failover,
+      getHostModelRoutingSettings: () => defaultSettings,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const toolCtx = {
+      agent: { id: "ag_coordinator" },
+      paseo: dispatchPaseo,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof dispatchTool.execute>[1];
+
+    const r1 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Review 1",
+        profile: "review",
+        producerProvider: "antigravity/gemini-4-hydrogen",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    const r2 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Review 2",
+        profile: "review",
+        producerProvider: "antigravity/gemini-4-hydrogen",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    const r3 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Review 3",
+        profile: "review",
+        producerProvider: "antigravity/gemini-4-hydrogen",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(r1.isError).toBeUndefined();
+    expect(r2.isError).toBeUndefined();
+    expect(r3.isError).toBeUndefined();
+    expect(createdAgents[0]?.provider).toBe("pi/custom/glm-5.4");
+    expect(createdAgents[0]?.systemPrompt).toContain("maxToolCalls=25");
+    expect(createdAgents[1]?.provider).toBe("pi/custom/glm-5.4");
+    expect(createdAgents[2]?.provider).toBe("antigravity/gemini-4-neon");
+    expect(failover.getInFlightCount("pi")).toBe(2);
+
+    // Release one slot via forgetAgent (simulating close/archive/turn.after) -> pi capacity recovers
+    failover.forgetAgent(createdAgents[0]!.id);
+    expect(failover.getInFlightCount("pi")).toBe(1);
+    const r4 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Review 4",
+        profile: "review",
+        producerProvider: "antigravity/gemini-4-hydrogen",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(r4.isError).toBeUndefined();
+    expect(createdAgents[3]?.provider).toBe("pi/custom/glm-5.4");
+
+    // 5. 45s first-byte timeout triggers failover from pi/custom/glm-5.4 to antigravity/gemini-4-neon and releases pi slot
+    vi.useFakeTimers();
+    try {
+      failover.forgetAgent(createdAgents[1]!.id);
+      failover.forgetAgent(createdAgents[3]!.id);
+      expect(failover.getInFlightCount("pi")).toBe(0);
+
+      const rTimeout = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws_1",
+          prompt: "Review timeout",
+          profile: "review",
+          producerProvider: "antigravity/gemini-4-hydrogen",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(rTimeout.isError).toBeUndefined();
+      const timedAgent = createdAgents[4]!;
+      expect(timedAgent.provider).toBe("pi/custom/glm-5.4");
+      expect(failover.getInFlightCount("pi")).toBe(1);
+
+      // Advance 44.9s: not timed out yet
+      await vi.advanceTimersByTimeAsync(44_900);
+      expect(createdAgents.length).toBe(5);
+
+      // Advance past 45s: triggers failover to antigravity/gemini-4-neon and releases pi slot
+      await vi.advanceTimersByTimeAsync(200);
+      expect(createdAgents.length).toBe(6);
+      expect(createdAgents[5]?.provider).toBe("antigravity/gemini-4-neon");
+      expect(failover.getInFlightCount("pi")).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 6. maxToolCalls=25 enforcement on open.before prompt & permission.before runtime count
+    const reviewRoutingMeta = createdAgents[0]!.routing!;
+    const openGuardRes = applyDispatchOpenBeforeGuard({
+      request: {
+        agentId: "ag_budget_1",
+        purpose: "interactive",
+        metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(reviewRoutingMeta) },
+        env: {},
+        appendSystemPrompt: [],
+      },
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(openGuardRes?.appendSystemPrompt?.join("\n")).toContain("maxToolCalls=25");
+
+    clearDispatchToolCallBudget("ag_budget_1");
+    for (let i = 1; i <= 25; i += 1) {
+      const decision = evaluateReadonlyDispatchPermissionGuard({
+        payload: {
+          agent: { id: "ag_budget_1", workspaceId: "ws_1", metadata: {} },
+          request: { id: `req_${i}`, kind: "read", name: "read_file" },
+        } as never,
+        modelRouter: router,
+        usageLedger,
+        agentMetadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(reviewRoutingMeta) },
+      });
+      expect(decision).toBeUndefined();
+    }
+    const overLimitDecision = evaluateReadonlyDispatchPermissionGuard({
+      payload: {
+        agent: { id: "ag_budget_1", workspaceId: "ws_1", metadata: {} },
+        request: { id: "req_26", kind: "read", name: "read_file" },
+      } as never,
+      modelRouter: router,
+      usageLedger,
+      agentMetadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(reviewRoutingMeta) },
+    });
+    expect(overLimitDecision?.type).toBe("deny");
+    expect(overLimitDecision?.message).toContain("25/25");
+    clearDispatchToolCallBudget("ag_budget_1");
 
     failover.dispose();
   });

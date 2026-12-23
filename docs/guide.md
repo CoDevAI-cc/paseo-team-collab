@@ -209,10 +209,12 @@ Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.d
 | `scheduled` | `fast`     | No               | Yes  | No            | —                               |
 | `peak`      | `max`      | No               | Yes  | No            | —                               |
 
+Built-in tier preferences (when not overridden by host `catalog` or `primary`): `plan`/`architect` prefer `gemini-4-neon` (allowing `orchestrator-neon` only as ultimate fallback), `impl` prefers `gemini-4-hydrogen`, and `review` prefers `pi/custom/glm-5.4` with `firstByteTimeoutSec: 45s`, `maxToolCalls: 25`, `fallbackChain` to `gemini-4-neon`, and `disallowedFallbacks: ["orchestrator-neon"]`.
+
 ### 9.3 Circuit Breaker, First-Byte Timeout, and Cross-Provider Rollover
 
-- Each provider tracks in-memory failure streaks (`circuitBreaker.failureThreshold`, default `2`), normal cooldown (`cooldownSec`, default `300s`), and quota backoff ceiling (`quotaMaxCooldownSec`, default `1800s`).
-- Exceeding a preset's `firstByteTimeoutSec` (default `60s`, range `5–600`) counts as a failure and fails over along `fallbackChain` (`peer_first` before `tier_down`).
+- Each provider tracks in-memory failure streaks (`circuitBreaker.failureThreshold`, default `2`), normal cooldown (`cooldownSec`, default `300s`), quota backoff ceiling (`quotaMaxCooldownSec`, default `1800s`), and `providerConcurrencyLimits` (default `{ pi: 2 }`, skipping saturated providers along fallback).
+- Exceeding a preset's `firstByteTimeoutSec` (default `60s`, `45s` for `review`, range `5–600`) counts as a failure and fails over along `fallbackChain` (`peer_first` before `tier_down`).
 - When a primary thread fails over across providers with `autoRolloverPrimaryThreads` enabled, original thread history stays intact and a continuation session starts with `[Routing] 原计划 X -> 实际 Y`.
 - For `heterogeneous: true` presets, the router prefers a different provider and family from the producer. When none is available, `allowHeterogeneousDegradation: true` falls back explicitly with `heterogeneous_degraded`; `false` blocks dispatch (`heterogeneous_unavailable`).
 

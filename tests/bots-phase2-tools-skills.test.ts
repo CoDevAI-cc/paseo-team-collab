@@ -21,6 +21,8 @@ import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools, resolveLocalDateWindow } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { GitConfigurator } from "../server/git-configurator.js";
+import { ModelRouter } from "../server/model-router.js";
+import { RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
 import { SoundAlertHub } from "../server/sound-alert-hub.js";
 import { TriageMonitor } from "../server/triage-monitor.js";
@@ -5153,5 +5155,132 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         permissionEvents: 2,
       },
     });
+  });
+
+  it("allows Managed Bot threads routed through ModelRouter to call bot_dispatch_agent without false leaf rejection", async () => {
+    const failover = new RoutingFailoverManager();
+    const router = new ModelRouter({ routingFailover: failover });
+    const routedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      modelRouter: router,
+      routingFailover: failover,
+      usageLedger,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: [], enabled: true },
+      ],
+    });
+
+    const createdAgents: Array<{
+      id: string;
+      metadata?: Record<string, unknown>;
+      labels?: Record<string, string>;
+    }> = [];
+    let seq = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "available",
+              models: [{ id: "gemini-4-hydrogen" }],
+              modes: [{ id: "auto", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      agents: {
+        create: async (opts: {
+          metadata?: Record<string, unknown>;
+          labels?: Record<string, string>;
+        }) => {
+          seq += 1;
+          const id = `ag_bot_thread_${seq}`;
+          createdAgents.push({ id, metadata: opts.metadata, labels: opts.labels });
+          return { id };
+        },
+        ref: (id: string) => ({
+          current: () => createdAgents.find((a) => a.id === id) ?? null,
+          refresh: async () => ({ agent: createdAgents.find((a) => a.id === id) ?? null }),
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          current: () => ({ id: "ws_1", metadata: {} }),
+          refresh: async () => ({ id: "ws_1", metadata: {} }),
+          agents: {
+            create: async () => ({ id: "ag_child_1" }),
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botRes = await routedRuntime.createBot(
+      {
+        name: "Delegator",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        enabledBuiltinToolGroups: ["ops", "orchestration"],
+      },
+      mockPaseo,
+    );
+    const bot = botRes.summary.bot;
+    const primaryAgentId = createdAgents[0]!.id;
+    expect(router.getActiveRouting(primaryAgentId)?.leaf).toBe(false);
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingFailover: failover,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const dispatchRes = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Implement feature",
+        confirmed: true,
+      },
+      {
+        agent: {
+          id: primaryAgentId,
+          metadata: createdAgents[0]!.metadata,
+          labels: createdAgents[0]!.labels,
+        },
+        paseo: mockPaseo,
+        signal: new AbortController().signal,
+      } as unknown as Parameters<typeof dispatchTool.execute>[1],
+    );
+    expect(dispatchRes.isError).toBeUndefined();
+    expect(dispatchRes.text).toContain("Created agent 'ag_child_1'");
+
+    // Child created via impl preset remains a leaf and cannot call bot_dispatch_agent recursively
+    const childBlocked = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_1",
+        prompt: "Nested",
+        confirmed: true,
+      },
+      {
+        agent: { id: "ag_child_1" },
+        paseo: mockPaseo,
+        signal: new AbortController().signal,
+      } as unknown as Parameters<typeof dispatchTool.execute>[1],
+    );
+    expect(childBlocked.isError).toBe(true);
+    expect(childBlocked.text).toContain("Refused: leaf dispatched agents");
+    failover.dispose();
   });
 });

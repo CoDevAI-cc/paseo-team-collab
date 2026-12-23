@@ -13,6 +13,8 @@ import {
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_HOST_NAMING_SETTINGS,
+  DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  DEFAULT_ROUTING_PRESETS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
@@ -21,9 +23,11 @@ import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   deriveBotTaskThreadLifecycleState,
+  HostModelRoutingSettingsSchema,
   isThreadTaskCooldownElapsed,
   MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   resolveEffectiveTaskAutoArchiveHours,
+  RoutingPresetSchema,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
   SidebarFieldPlacementsSchema,
@@ -997,5 +1001,42 @@ describe("persisted settings schemas & evolution guards", () => {
       name: "Legacy Bot",
     });
     expect(parsedLegacyNode.hidden).toBe(false);
+  });
+
+  it("sets tiered routing defaults, pi concurrency limits, review 45s/25-tool cap, and parses legacy presets backward-compatibly at v1", () => {
+    expect(teamCollabSettings.version).toBe(1);
+    expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual(
+      DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+    );
+    expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual({ pi: 2 });
+
+    expect(DEFAULT_ROUTING_PRESETS.plan?.preferredModels).toEqual(["gemini-4-neon"]);
+    expect(DEFAULT_ROUTING_PRESETS.plan?.fallbackChain).toEqual([
+      { provider: "orchestrator-neon", strategy: "tier_down" },
+    ]);
+    expect(DEFAULT_ROUTING_PRESETS.architect?.preferredModels).toEqual(["gemini-4-neon"]);
+    expect(DEFAULT_ROUTING_PRESETS.architect?.fallbackChain).toEqual([
+      { provider: "orchestrator-neon", strategy: "tier_down" },
+    ]);
+    expect(DEFAULT_ROUTING_PRESETS.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
+    expect(DEFAULT_ROUTING_PRESETS.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    expect(DEFAULT_ROUTING_PRESETS.review?.firstByteTimeoutSec).toBe(45);
+    expect(DEFAULT_ROUTING_PRESETS.review?.maxToolCalls).toBe(25);
+    expect(DEFAULT_ROUTING_PRESETS.review?.fallbackChain).toEqual([
+      { provider: "gemini-4-neon", strategy: "peer_first" },
+    ]);
+    expect(DEFAULT_ROUTING_PRESETS.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
+
+    expect(RoutingPresetSchema.parse({ id: "review" }).firstByteTimeoutSec).toBe(45);
+    expect(RoutingPresetSchema.parse({ id: "impl" }).firstByteTimeoutSec).toBe(60);
+
+    const legacyRouting = HostModelRoutingSettingsSchema.parse({
+      presets: {
+        review: { id: "review", tier: "review", readonly: true, leaf: true, heterogeneous: true },
+      },
+      providerConcurrencyLimits: "invalid" as never,
+    });
+    expect(legacyRouting.presets.review?.firstByteTimeoutSec).toBe(45);
+    expect(legacyRouting.providerConcurrencyLimits).toEqual({ pi: 2 });
   });
 });

@@ -206,10 +206,12 @@
 | `scheduled` | `fast`     | 否         | 是                 | 否                 | —                            |
 | `peak`      | `max`      | 否         | 是                 | 否                 | —                            |
 
+内置默认分层偏好（在宿主 `catalog` 或 `primary` 未显式覆盖时生效）：`plan`/`architect` 默认偏好 `gemini-4-neon`（仅终极 fallback 允许回退 `orchestrator-neon`）；`impl` 默认偏好 `gemini-4-hydrogen`；`review` 首选 `pi/custom/glm-5.4`（`firstByteTimeoutSec: 45s`、`maxToolCalls: 25`、`fallbackChain` 指向 `gemini-4-neon`，且显式禁止回退 `orchestrator-neon`）。
+
 ### 9.3 熔断、首字节超时与跨 Provider 延续会话
 
-- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`），触发后进入冷却 `cooldownSec`（默认 `300s`），配额类错误退避上限为 `quotaMaxCooldownSec`（默认 `1800s`）。
-- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
+- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`）、冷却 `cooldownSec`（默认 `300s`）、配额类退避上限 `quotaMaxCooldownSec`（默认 `1800s`），并支持 `providerConcurrencyLimits`（默认 `{ pi: 2 }`，达到并发上限时跳过并回退到备选模型）。
+- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，`review` 默认 `45s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
 - 开启 `autoRolloverPrimaryThreads` 后，主线程跨 Provider 故障转移会保留原线程历史，并新建首条消息标注 `[Routing] 原计划 X -> 实际 Y` 的延续会话。
 - 对 `heterogeneous: true` 的预设，路由器优先选择与产出方不同 provider 且不同家族的候选；无可用异构候选时，开启 `allowHeterogeneousDegradation` 会显式降级并标注 `heterogeneous_degraded`，关闭时直接拦截派发（`heterogeneous_unavailable`）。
 

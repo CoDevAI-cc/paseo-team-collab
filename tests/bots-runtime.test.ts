@@ -13,6 +13,8 @@ import {
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
+import { ModelRouter } from "../server/model-router.js";
+import { RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
@@ -42,6 +44,7 @@ import {
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  parseAgentRoutingMetadata,
   partitionBotsByVisibility,
   pickPrimaryBotThreadId,
   pickQuickJumpThreads,
@@ -62,6 +65,7 @@ import {
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
 } from "../shared/contracts.js";
@@ -6374,5 +6378,92 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         maxDueArchives: 1,
       }),
     ).toEqual({ archivedThreadIds: [d3.threadId] });
+  });
+
+  it("creates Managed Bot primary, secondary, and delegation threads with leaf=false when ModelRouter is active", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const failover = new RoutingFailoverManager();
+    const router = new ModelRouter({ routingFailover: failover });
+    const routedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      modelRouter: router,
+      routingFailover: failover,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: [], enabled: true },
+      ],
+    });
+
+    const createCalls: Array<{
+      labels?: Record<string, string>;
+      metadata?: Record<string, unknown>;
+    }> = [];
+    let seq = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "available",
+              models: [{ id: "gemini-4-hydrogen" }],
+              modes: [{ id: "auto", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      agents: {
+        create: async (opts: {
+          labels?: Record<string, string>;
+          metadata?: Record<string, unknown>;
+        }) => {
+          seq += 1;
+          createCalls.push(opts);
+          return { id: `ag_managed_${seq}` };
+        },
+        ref: () => ({
+          current: () => null,
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await routedRuntime.createBot(
+      {
+        name: "Coordinator",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+    await routedRuntime.createThread(
+      { botId: bot.id, title: "Secondary Thread", actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    await routedRuntime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_1",
+      taskSummary: "Delegation check",
+      threadMode: "new_thread",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+
+    expect(createCalls.length).toBeGreaterThanOrEqual(3);
+    for (const call of createCalls) {
+      const routing = parseAgentRoutingMetadata(call.metadata);
+      expect(routing?.leaf).toBe(false);
+      expect(call.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]).toBeUndefined();
+    }
+    failover.dispose();
   });
 });
