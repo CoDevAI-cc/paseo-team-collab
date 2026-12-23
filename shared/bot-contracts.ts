@@ -1610,3 +1610,26 @@ export type TeamCollabBotsDecisionOverrideInput = z.infer<
 export type TeamCollabBotsDecisionOverrideOutput = z.infer<
   typeof teamCollabBotsDecisionOverrideRpc.output
 >;
+
+export const teamCollabBotsProgressReportReadRpc = definePermittedRpc({
+  name: "team_collab.bots.progress_report_read.request",
+  permissions: ["workspace.read"],
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: ActorMemberIdInput,
+    fileName: z.string().trim().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    found: z.boolean(),
+    markdown: z.string(),
+    updatedAt: z.string().nullable(),
+    fileName: z.string(),
+    localPath: z.string().nullable(),
+  }),
+});
+export type TeamCollabBotsProgressReportReadInput = z.infer<
+  typeof teamCollabBotsProgressReportReadRpc.input
+>;
+export type TeamCollabBotsProgressReportReadOutput = z.infer<
+  typeof teamCollabBotsProgressReportReadRpc.output
+>;
