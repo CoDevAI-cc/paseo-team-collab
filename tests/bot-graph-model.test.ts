@@ -1,20 +1,30 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphRootTaskChoiceSchema,
+  BotGraphTopologyPayloadSchema,
+  BotGraphTopologyTaskNodeSchema,
+  buildSplitTopologyEdges,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
   filterTopologyEdgesByHistoryToggle,
+  filterTopologyEdgesByKind,
   foldArchivedAgentsByWorkspace,
   formatTaskDurationCompact,
   mergeDynamicBotToBotEdges,
+  sortBotGraphThreadSummaries,
+  sortBotGraphTopologyThreads,
+  summarizeMemberBotLifecycle,
+  type BotGraphBotThreadSummary,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyPayload,
+  type BotGraphTopologyThreadNode,
   type WorkspaceMetadataLike,
 } from "../shared/contracts.js";
 
@@ -206,7 +216,15 @@ describe("shared/bot-graph-model", () => {
           memberId: "alice",
           name: "Alice",
           activeBotCount: 2,
-          activeTaskCount: 1,
+          lifecycleSummary: {
+            totalBots: 2,
+            runningBots: 1,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 1,
+          },
         },
       ],
       triggers: [
@@ -225,6 +243,7 @@ describe("shared/bot-graph-model", () => {
           name: "Conductor",
           shortName: "Cond",
           scope: "team",
+          hidden: false,
           teamSlug: "release",
           avatar: { kind: "preset", presetId: "ops", color: "teal" },
           avatarDataUri: null,
@@ -232,6 +251,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 2,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-1",
           primaryAgentId: "ag-bot-1",
           pendingPermissions: [],
@@ -244,6 +267,7 @@ describe("shared/bot-graph-model", () => {
           name: "Reviewer",
           shortName: "Rev",
           scope: "team",
+          hidden: false,
           teamSlug: "release",
           avatar: { kind: "preset", presetId: "conductor", color: "blue" },
           avatarDataUri: null,
@@ -251,6 +275,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 1,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-2",
           primaryAgentId: "ag-bot-2",
           pendingPermissions: [],
@@ -443,7 +471,7 @@ describe("shared/bot-graph-model", () => {
         priority: "urgent",
         ownerBotId: "bot-cond",
         ownerBotName: "Conductor",
-        driftState: "needs_review",
+        driftState: "pending_confirm",
         driftReason: "execution_finished_unconfirmed",
         blockedReason: "Waiting on API merge",
         unmetDependencies: [],
@@ -565,6 +593,7 @@ describe("shared/bot-graph-model", () => {
           name: "Solo Bot",
           shortName: "Solo",
           scope: "team",
+          hidden: false,
           teamSlug: "release",
           avatar: { kind: "preset", presetId: "conductor", color: "blue" },
           avatarDataUri: null,
@@ -572,6 +601,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 1,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-solo",
           primaryAgentId: "ag-solo",
           pendingPermissions: [],
@@ -622,5 +655,627 @@ describe("shared/bot-graph-model", () => {
     expect(res.active).toBe(true);
     expect(res.highlightedNodeKeys.has("bot:solo-bot")).toBe(true);
     expect(res.highlightedNodeKeys.has("agent:ag-worker-solo")).toBe(true);
+  });
+
+  it("summarizes member bot lifecycle counts across all runtime statuses", () => {
+    const summary = summarizeMemberBotLifecycle([
+      { status: "running" },
+      { status: "needs_input" },
+      { status: "waiting_permission" },
+      { status: "error" },
+      { status: "paused" },
+      { status: "idle" },
+      { status: "unread" },
+    ]);
+    expect(summary).toEqual({
+      totalBots: 7,
+      runningBots: 1,
+      needsReplyBots: 1,
+      waitingPermissionBots: 1,
+      errorBots: 1,
+      pausedBots: 1,
+      idleBots: 2,
+    });
+  });
+
+  it("sorts bot thread summaries by urgency and waitingSince asc, and expands layout height without overlap", () => {
+    const mkThread = (
+      overrides: Partial<BotGraphBotThreadSummary> & { threadId: string },
+    ): BotGraphBotThreadSummary => ({
+      botId: "bot-1",
+      agentId: `ag-${overrides.threadId}`,
+      title: overrides.threadId,
+      kind: "human",
+      lifecycleState: "active",
+      runtimeStatus: "idle",
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-18T11:00:00.000Z",
+      ...overrides,
+    });
+
+    const sorted = sortBotGraphThreadSummaries([
+      mkThread({
+        threadId: "thr-ready",
+        lifecycleState: "ready_to_archive",
+        lastActivityAt: "2026-12-18T11:50:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-active-old",
+        lastActivityAt: "2026-12-18T10:00:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-active-new",
+        lastActivityAt: "2026-12-18T11:30:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-run",
+        runtimeStatus: "running",
+        lastActivityAt: "2026-12-18T11:20:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-error",
+        runtimeStatus: "error",
+        lastActivityAt: "2026-12-18T10:15:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-reply-newer",
+        runtimeStatus: "needs_input",
+        needsReply: true,
+        waitingSince: "2026-12-18T11:45:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-reply-oldest",
+        runtimeStatus: "needs_input",
+        needsReply: true,
+        waitingSince: "2026-12-18T11:10:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-perm",
+        runtimeStatus: "waiting_permission",
+        waitingSince: "2026-12-18T11:40:00.000Z",
+      }),
+    ]);
+
+    expect(sorted.map((t) => t.threadId)).toEqual([
+      "thr-perm",
+      "thr-reply-oldest",
+      "thr-reply-newer",
+      "thr-error",
+      "thr-run",
+      "thr-active-new",
+      "thr-active-old",
+      "thr-ready",
+    ]);
+
+    const payload: BotGraphTopologyPayload = {
+      hostId: "mac-studio-01",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:bot-1",
+          botId: "bot-1",
+          name: "Bot 1",
+          shortName: null,
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "ops", color: "teal" },
+          avatarDataUri: null,
+          status: "needs_input",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 7,
+          needsReplyThreadCount: 2,
+          threadSummaries: sorted.slice(0, 5),
+          extraThreads: sorted.slice(5),
+          primaryThreadId: "thr-active-new",
+          primaryAgentId: "ag-bot-1",
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+        {
+          nodeKey: "bot:bot-2",
+          botId: "bot-2",
+          name: "Bot 2",
+          shortName: null,
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "conductor", color: "blue" },
+          avatarDataUri: null,
+          status: "idle",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+      ],
+      workspaceGroups: [],
+      edges: [],
+      rootTaskChoices: [],
+    };
+
+    const collapsed = computeTopologyCanvasLayout(payload, { width: 1000, showHistory30d: true });
+    const expanded = computeTopologyCanvasLayout(payload, {
+      width: 1000,
+      showHistory30d: true,
+      expandedBotKeys: new Set(["bot:bot-1"]),
+    });
+    expect(expanded.botRects[0]!.height).toBeGreaterThan(collapsed.botRects[0]!.height);
+    expect(expanded.botRects[0]!.y + expanded.botRects[0]!.height).toBeLessThanOrEqual(
+      expanded.botRects[1]!.y,
+    );
+  });
+
+  it("parses legacy topology payloads with missing or null lifecycleSummary and thread fields safely", () => {
+    const emptyLifecycle = {
+      totalBots: 0,
+      runningBots: 0,
+      needsReplyBots: 0,
+      waitingPermissionBots: 0,
+      errorBots: 0,
+      pausedBots: 0,
+      idleBots: 0,
+    };
+
+    const parsedMissing = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [{ nodeKey: "member:alice", memberId: "alice", name: "Alice", activeBotCount: 2 }],
+      bots: [{ nodeKey: "bot:b1", botId: "b1", name: "Legacy Bot" }],
+    });
+    expect(parsedMissing.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedMissing.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedMissing.bots[0]?.extraThreads).toEqual([]);
+
+    const parsedNull = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob",
+          activeBotCount: 1,
+          lifecycleSummary: null,
+        },
+      ],
+      bots: [
+        {
+          nodeKey: "bot:b2",
+          botId: "b2",
+          name: "Null Fields Bot",
+          activeThreadCount: null,
+          needsReplyThreadCount: null,
+          threadSummaries: null,
+          extraThreads: null,
+        },
+      ],
+    });
+    expect(parsedNull.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedNull.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedNull.bots[0]?.extraThreads).toEqual([]);
+  });
+
+  it("splits semantic edges by kind and layer, filters by history/kind, and sorts topology threads by 7 urgency ranks", () => {
+    const split = buildSplitTopologyEdges([
+      {
+        kind: "delegation",
+        layer: "active",
+        fromNodeKey: "task:t1",
+        toNodeKey: "thread:thr_b",
+        severity: "normal",
+        rootTaskId: "r1",
+        item: {
+          kind: "delegation",
+          id: "d1",
+          title: "Review PR",
+          status: "running",
+          rootTaskId: "r1",
+          createdAt: "2026-12-20T10:00:00.000Z",
+        },
+      },
+      {
+        kind: "cross_bot_task",
+        layer: "active",
+        fromNodeKey: "task:t1",
+        toNodeKey: "task:t2",
+        severity: "warning",
+        rootTaskId: "r1",
+        item: {
+          kind: "task",
+          id: "t2",
+          title: "Child task",
+          status: "waiting",
+          rootTaskId: "r1",
+          createdAt: "2026-12-20T10:01:00.000Z",
+        },
+      },
+      {
+        kind: "delegation",
+        layer: "history_30d",
+        fromNodeKey: "task:t1",
+        toNodeKey: "thread:thr_b",
+        severity: "danger",
+        rootTaskId: "r1",
+        item: {
+          kind: "delegation",
+          id: "d_old",
+          title: "Old review",
+          status: "completed",
+          rootTaskId: "r1",
+          createdAt: "2026-12-01T10:00:00.000Z",
+        },
+      },
+      {
+        kind: "trigger_thread",
+        layer: "active",
+        fromNodeKey: "trig:schedule:b1:nightly",
+        toNodeKey: "thread:thr_a",
+      },
+    ]);
+    expect(split).toHaveLength(4);
+    expect(split.find((e) => e.kind === "delegation" && e.layer === "history_30d")?.severity).toBe(
+      "normal",
+    );
+    const activeOnly = filterTopologyEdgesByHistoryToggle(split, false);
+    expect(activeOnly).toHaveLength(3);
+    expect(filterTopologyEdgesByKind(activeOnly, "trigger").map((e) => e.kind)).toEqual([
+      "trigger_thread",
+    ]);
+    expect(filterTopologyEdgesByKind(activeOnly, "cross_bot_task").map((e) => e.kind)).toEqual([
+      "cross_bot_task",
+    ]);
+
+    const makeThr = (
+      id: string,
+      over: Partial<BotGraphTopologyThreadNode>,
+    ): BotGraphTopologyThreadNode => ({
+      nodeKey: `thread:${id}`,
+      threadId: id,
+      botId: "b1",
+      agentId: `ag_${id}`,
+      title: id,
+      kind: "human",
+      triggerSource: "member",
+      lifecycleState: "active",
+      runtimeStatus: "idle",
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-20T10:00:00.000Z",
+      taskCount: 0,
+      outboundCount: 0,
+      foldedTaskCount: 0,
+      isExpanded: true,
+      relatedRootTaskIds: [],
+      ...over,
+    });
+    const sorted = sortBotGraphTopologyThreads([
+      makeThr("ready", { lifecycleState: "ready_to_archive" }),
+      makeThr("active", {}),
+      makeThr("running", { runtimeStatus: "running" }),
+      makeThr("outbound", { outboundCount: 1 }),
+      makeThr("error", { runtimeStatus: "error" }),
+      makeThr("input", { runtimeStatus: "needs_input", needsReply: true }),
+      makeThr("perm", { runtimeStatus: "waiting_permission" }),
+    ]);
+    expect(sorted.map((t) => t.threadId)).toEqual([
+      "perm",
+      "input",
+      "error",
+      "outbound",
+      "running",
+      "active",
+      "ready",
+    ]);
+  });
+
+  it("computes 4-stage topology layout with anchor fallback, multi-root focus highlight, and stacked multi-root task flow layout", () => {
+    const payload: BotGraphTopologyPayload = {
+      hostId: "h1",
+      generatedAt: "2026-12-20T12:00:00.000Z",
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice",
+          activeBotCount: 1,
+          lifecycleSummary: {
+            totalBots: 1,
+            runningBots: 1,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 0,
+          },
+        },
+      ],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:b1",
+          botId: "b1",
+          name: "Bot 1",
+          shortName: "B1",
+          scope: "team",
+          hidden: false,
+          teamSlug: "eng",
+          avatar: { kind: "preset", presetId: "ops", color: "teal" },
+          avatarDataUri: null,
+          status: "running",
+          activeTaskCount: 1,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 2,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: "thr_1",
+          primaryAgentId: "ag_1",
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: ["tsk_1"],
+        },
+      ],
+      threads: [
+        {
+          nodeKey: "thread:thr_1",
+          threadId: "thr_1",
+          botId: "b1",
+          agentId: "ag_1",
+          title: "Expanded Thread",
+          kind: "human",
+          triggerSource: "member",
+          lifecycleState: "active",
+          runtimeStatus: "running",
+          isPrimary: true,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T12:00:00.000Z",
+          taskCount: 1,
+          outboundCount: 1,
+          foldedTaskCount: 0,
+          isExpanded: true,
+          relatedRootTaskIds: ["r1"],
+        },
+        {
+          nodeKey: "thread:thr_folded",
+          threadId: "thr_folded",
+          botId: "b1",
+          agentId: "ag_f",
+          title: "Folded Thread",
+          kind: "human",
+          triggerSource: "member",
+          lifecycleState: "active",
+          runtimeStatus: "idle",
+          isPrimary: false,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T11:00:00.000Z",
+          taskCount: 0,
+          outboundCount: 0,
+          foldedTaskCount: 0,
+          isExpanded: false,
+          relatedRootTaskIds: ["r2"],
+        },
+      ],
+      tasks: [
+        {
+          nodeKey: "task:tsk_1",
+          taskId: "tsk_1",
+          rootTaskId: "r1",
+          threadId: "thr_1",
+          ownerBotId: "b1",
+          title: "Task 1",
+          status: "in_progress",
+          driftState: "none",
+          executorKind: "member",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      handoffTargets: [
+        {
+          nodeKey: "handoff_member:bob",
+          targetKind: "member",
+          targetId: "bob",
+          label: "Bob",
+          activeCount: 1,
+          relatedTaskIds: ["tsk_1"],
+          relatedRootTaskIds: ["r1"],
+        },
+      ],
+      workspaceGroups: [],
+      edges: [
+        {
+          edgeKey: "member_thread:active:member:alice->thread:thr_folded",
+          kind: "member_thread",
+          layer: "active",
+          fromNodeKey: "member:alice",
+          toNodeKey: "thread:thr_folded",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["r2"],
+          items: [],
+        },
+        {
+          edgeKey: "handoff:history_30d:task:tsk_1->handoff_member:bob",
+          kind: "handoff",
+          layer: "history_30d",
+          fromNodeKey: "task:tsk_1",
+          toNodeKey: "handoff_member:bob",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["r1"],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [],
+    };
+
+    const layout = computeTopologyCanvasLayout(payload, { width: 1280, showHistory30d: true });
+    expect(layout.tierHeaders).toHaveLength(4);
+    expect(layout.threadRects).toHaveLength(1);
+    expect(layout.taskRects).toHaveLength(1);
+    expect(layout.handoffTargetRects).toHaveLength(1);
+    expect(layout.autoFolded).toBe(false);
+    // Folded thread edge falls back to owning bot:b1 rect
+    const fallbackEdge = layout.edgePaths.find((p) => p.edge.toNodeKey === "thread:thr_folded")!;
+    expect(fallbackEdge.endX).toBe(layout.botRects[0]!.x);
+    expect(layout.edgePaths.find((p) => p.edge.kind === "handoff")?.isDashed).toBe(true);
+
+    const hl = computeTopologyHighlightSubgraph(payload, { focusRootTaskIds: ["r1", "r2"] });
+    expect(hl.highlightedNodeKeys.has("thread:thr_1")).toBe(true);
+    expect(hl.highlightedNodeKeys.has("thread:thr_folded")).toBe(true);
+    expect(hl.highlightedNodeKeys.has("handoff_member:bob")).toBe(true);
+
+    const makeFlowNode = (taskId: string, rootTaskId: string): BotGraphTaskFlowNode => ({
+      taskId,
+      rootTaskId,
+      parentTaskId: null,
+      title: taskId,
+      summary: "",
+      status: "in_progress",
+      priority: "normal",
+      ownerBotId: "b1",
+      ownerBotName: "Bot 1",
+      driftState: "none",
+      driftReason: null,
+      blockedReason: null,
+      unmetDependencies: [],
+      links: [],
+      deliverables: [],
+      executionSummary: {
+        activeCount: 0,
+        terminalCount: 0,
+        failedCount: 0,
+        lastTerminalAt: null,
+        links: [],
+      },
+      startedAt: null,
+      completedAt: null,
+      createdAt: "2026-12-20T10:00:00.000Z",
+      updatedAt: "2026-12-20T10:00:00.000Z",
+      durationMs: null,
+      columnIndex: 0,
+      laneIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    });
+    const r1 = makeFlowNode("r1", "r1");
+    const r2 = makeFlowNode("r2", "r2");
+    const crossEdge: BotGraphTaskFlowEdge = {
+      edgeKey: "depends_on:r1->r2",
+      kind: "depends_on",
+      fromTaskId: "r1",
+      toTaskId: "r2",
+      satisfied: false,
+      crossBot: false,
+    };
+    const multiPayload: BotGraphTaskFlowPayload = {
+      hostId: "h1",
+      generatedAt: "2026-12-20T12:00:00.000Z",
+      rootTaskId: "r1",
+      rootTask: r1,
+      tasks: [r1, r2],
+      edges: [crossEdge],
+      lanes: [{ botId: "b1", botName: "Bot 1", laneIndex: 0 }],
+      rootTaskIds: ["r1", "r2"],
+      rootGroups: [
+        {
+          rootTaskId: "r1",
+          rootTask: r1,
+          tasks: [r1],
+          lanes: [{ botId: "b1", botName: "Bot 1", laneIndex: 0 }],
+          edges: [],
+        },
+        {
+          rootTaskId: "r2",
+          rootTask: r2,
+          tasks: [r2],
+          lanes: [{ botId: "b1", botName: "Bot 1", laneIndex: 0 }],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [crossEdge],
+    };
+    const stacked = computeTaskFlowCanvasLayout(multiPayload, { mode: "swimlane" });
+    expect(stacked.rootBlocks).toHaveLength(2);
+    expect(stacked.rootBlocks![0]!.headerHeight).toBe(44);
+    expect(stacked.rootBlocks![1]!.y).toBeGreaterThan(
+      stacked.rootBlocks![0]!.y + stacked.rootBlocks![0]!.height,
+    );
+    expect(stacked.edgePaths).toHaveLength(1);
+    expect(stacked.edgePaths[0]!.isDashed).toBe(true);
+  });
+
+  it("keeps topology driftReason and root subtreePendingRollupTasks optional and backward-compatible", () => {
+    const baseTask = {
+      nodeKey: "task:t1",
+      taskId: "t1",
+      rootTaskId: "t1",
+      ownerBotId: "b1",
+      title: "Task 1",
+      status: "in_progress",
+    };
+    expect(BotGraphTopologyTaskNodeSchema.parse(baseTask).driftReason).toBeUndefined();
+    expect(
+      BotGraphTopologyTaskNodeSchema.parse({ ...baseTask, driftReason: "invalid_reason" })
+        .driftReason,
+    ).toBeNull();
+    expect(
+      BotGraphTopologyTaskNodeSchema.parse({
+        ...baseTask,
+        driftReason: "subtree_finished_unconfirmed",
+      }).driftReason,
+    ).toBe("subtree_finished_unconfirmed");
+
+    const baseChoice = {
+      rootTaskId: "r1",
+      title: "Root 1",
+      status: "in_progress",
+      priority: "normal",
+      ownerBotId: "b1",
+      ownerBotName: "Bot 1",
+      updatedAt: "2026-12-22T01:00:00.000Z",
+    };
+    expect(
+      BotGraphRootTaskChoiceSchema.parse(baseChoice).subtreePendingRollupTasks,
+    ).toBeUndefined();
+    expect(
+      BotGraphRootTaskChoiceSchema.parse({ ...baseChoice, subtreePendingRollupTasks: -2 })
+        .subtreePendingRollupTasks,
+    ).toBe(0);
+    expect(
+      BotGraphRootTaskChoiceSchema.parse({ ...baseChoice, subtreePendingRollupTasks: 2 })
+        .subtreePendingRollupTasks,
+    ).toBe(2);
   });
 });

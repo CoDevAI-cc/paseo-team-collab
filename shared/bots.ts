@@ -1,20 +1,27 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import type { ProviderModeCapabilities } from "./bot-model-picker.js";
+import { fnv1aHash, IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import { BotRoutingPolicySchema } from "./model-routing.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
 import { redactSecrets } from "./turn-classifier.js";
 
 export const TEAM_COLLAB_BOT_ID_META_KEY = "team-collab.bot-id" as const;
 export const TEAM_COLLAB_BOT_SCOPE_META_KEY = "team-collab.bot-scope" as const;
 export const TEAM_COLLAB_BOT_THREAD_ID_META_KEY = "team-collab.bot-thread-id" as const;
+export const TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY = "team-collab.dispatched-by-bot" as const;
+export const TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY = "team-collab.allow-interactive-mode" as const;
+export const TEAM_COLLAB_MODE_GUARD_META_KEY = "team-collab.mode-guard" as const;
 export const TEAM_COLLAB_ATTACHED_BOTS_META_KEY = "team-collab.attached-bots" as const;
 export const TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY = "team-collab.attached-bot-roles" as const;
 export const TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY = "team-collab.attached-bots-sync" as const;
 export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const;
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
+export const TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE = "decision-proxy" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
+export const TEAM_BOT_LEARNING_SCREEN_ID = "team-collab-bot-learning" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
-export const BOT_LEARNING_PROMPT_VERSION = 3 as const;
+export const BOT_LEARNING_PROMPT_VERSION = 4 as const;
 
 export const BOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
@@ -222,6 +229,9 @@ const HHMM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const BotScheduleThreadModeSchema = z.enum(["primary", "dedicated"]);
 export type BotScheduleThreadMode = z.infer<typeof BotScheduleThreadModeSchema>;
 
+export const BotScheduleNotifySeveritySchema = z.enum(["info", "warning", "urgent"]);
+export type BotScheduleNotifySeverity = z.infer<typeof BotScheduleNotifySeveritySchema>;
+
 export const BotScheduleSchema = z.object({
   id: BotIdSchema,
   name: z.string().trim().min(1).max(80),
@@ -233,6 +243,12 @@ export const BotScheduleSchema = z.object({
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional(),
   quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional(),
   threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
+  notifyMemberIds: z
+    .array(z.string().trim().min(1).max(64))
+    .max(20)
+    .catch(() => [])
+    .optional(),
+  notifySeverity: BotScheduleNotifySeveritySchema.catch("info").optional(),
   enabled: z.boolean().catch(true).default(true),
 });
 export type BotSchedule = z.infer<typeof BotScheduleSchema>;
@@ -254,6 +270,7 @@ export const BotEventSubscriptionSchema = z.object({
   eventKind: BotEventKindSchema,
   promptTemplate: z.string().trim().min(1).max(4000),
   projectFilter: z.string().trim().max(120).optional(),
+  threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
   enabled: z.boolean().catch(true).default(true),
 });
 export type BotEventSubscription = z.infer<typeof BotEventSubscriptionSchema>;
@@ -297,12 +314,22 @@ export type BotDelegationStatus = z.infer<typeof BotDelegationStatusSchema>;
 export const BotDelegationModeSchema = z.enum(["auto", "sync", "async"]);
 export type BotDelegationMode = z.infer<typeof BotDelegationModeSchema>;
 
+export const BotDelegationThreadModeSchema = z.enum([
+  "auto",
+  "reuse_caller",
+  "per_task",
+  "new_thread",
+]);
+export type BotDelegationThreadMode = z.infer<typeof BotDelegationThreadModeSchema>;
+
 export const BotDelegationRecordSchema = z.object({
   delegationId: z.string().min(1),
   callerAgentId: z.string().min(1),
   callerWorkspaceId: z.string().nullable().default(null),
   callerTitle: z.string().nullable().default(null),
   callerBotId: BotIdSchema.nullable().catch(null).optional(),
+  callerThreadId: z.string().trim().min(1).nullable().catch(null).optional(),
+  callerTaskId: z.string().trim().min(1).nullable().catch(null).optional(),
   depth: z.number().int().min(0).max(8).catch(0).optional(),
   delegationChain: z
     .array(BotIdSchema)
@@ -321,6 +348,9 @@ export const BotDelegationRecordSchema = z.object({
   verdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
   resultSummary: z.string().nullable().default(null),
   callbackDelivered: z.boolean().default(false),
+  callbackAttempts: z.number().int().min(0).catch(0).optional(),
+  callbackLastError: z.string().nullable().catch(null).optional(),
+  lastNotifiedTaskStatus: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -339,6 +369,9 @@ export const BotTriggerRunStatusSchema = z.enum([
 ]);
 export type BotTriggerRunStatus = z.infer<typeof BotTriggerRunStatusSchema>;
 
+export const BotTriggerRunDeliverySchema = z.enum(["dedicated", "primary", "primary_fallback"]);
+export type BotTriggerRunDelivery = z.infer<typeof BotTriggerRunDeliverySchema>;
+
 export const BotTriggerRunRecordSchema = z.object({
   runId: z.string().min(1),
   botId: z.string().min(1),
@@ -346,6 +379,9 @@ export const BotTriggerRunRecordSchema = z.object({
   triggerId: z.string().nullable().default(null),
   status: BotTriggerRunStatusSchema,
   summary: z.string().max(400),
+  delivery: BotTriggerRunDeliverySchema.optional(),
+  fallbackReason: z.string().max(400).optional(),
+  threadId: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
 });
@@ -364,6 +400,12 @@ export type BotGuardrailStatus = z.infer<typeof BotGuardrailStatusSchema>;
 export const BotWritePolicySchema = z.enum(["confirm", "safe-auto", "auto"]);
 export type BotWritePolicy = z.infer<typeof BotWritePolicySchema>;
 
+export const DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS = 24 as const;
+export const MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS = 720 as const;
+
+export const BotUnattendedModeGuardSchema = z.enum(["coerce", "block", "warn", "off"]);
+export type BotUnattendedModeGuard = z.infer<typeof BotUnattendedModeGuardSchema>;
+
 export const BotGuardrailsSchema = z.object({
   dailyBudgetUsd: z.number().min(0).max(10000).catch(5).default(5),
   maxAutoRunsPerHour: z.number().int().min(1).max(120).catch(12).default(12),
@@ -374,6 +416,19 @@ export const BotGuardrailsSchema = z.object({
     .catch(() => [])
     .default(() => []),
   pausedByGuardrail: z.boolean().catch(false).default(false),
+  taskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .nullable()
+    .catch(null)
+    .optional(),
+  taskReconcileGraceMinutes: z.number().int().min(0).max(1440).catch(10).default(10),
+  unattendedChildModeGuard: BotUnattendedModeGuardSchema.catch("coerce").default("coerce"),
+  quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
+  quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
+  quietHoursTimezone: z.string().trim().max(64).optional().catch(undefined),
 });
 export type BotGuardrails = z.infer<typeof BotGuardrailsSchema>;
 
@@ -384,7 +439,67 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   writePolicy: "confirm",
   allowedProjectKeys: [],
   pausedByGuardrail: false,
+  taskReconcileGraceMinutes: 10,
+  unattendedChildModeGuard: "coerce",
 };
+
+export function normalizeHubBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export const BotHubBindingStateSchema = z.enum(["attached", "detached"]);
+export type BotHubBindingState = z.infer<typeof BotHubBindingStateSchema>;
+
+export const BotHubBindingSchema = z.object({
+  hubUrl: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((val) => normalizeHubBaseUrl(val) !== null, "Invalid Hub URL")
+    .transform((val) => normalizeHubBaseUrl(val)!),
+  envId: z.number().int().positive(),
+  envSlug: z.string().trim().min(1).max(64),
+  blueprintId: z.string().trim().min(1).max(128),
+  state: BotHubBindingStateSchema.catch("attached").default("attached"),
+  lastSyncedDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSyncedDetailDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSyncedAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => !Number.isNaN(Date.parse(val)), "Invalid ISO timestamp")
+    .nullable()
+    .catch(null)
+    .default(null),
+  lastSeenDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSeenAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => !Number.isNaN(Date.parse(val)), "Invalid ISO timestamp")
+    .nullable()
+    .catch(null)
+    .default(null),
+});
+export type BotHubBinding = z.infer<typeof BotHubBindingSchema>;
 
 export const BotDefinitionSchema = z.object({
   id: BotIdSchema,
@@ -442,12 +557,15 @@ export const BotDefinitionSchema = z.object({
   autoAttachToAgents: BotAutoAttachModeSchema.catch("off").optional(),
   defaultAttachmentRole: BotAttachmentRoleSchema.catch("collaborator").optional(),
   planGateEnabled: z.boolean().catch(true).default(true),
+  hidden: z.boolean().catch(false).default(false),
   isPrimaryPersonalBot: z.boolean().catch(false).optional(),
   allowedDelegateBotIds: z
     .array(BotIdSchema)
     .max(MAX_ALLOWED_DELEGATE_BOT_IDS)
     .catch(() => [])
     .optional(),
+  hubBinding: BotHubBindingSchema.optional().catch(undefined),
+  routingPolicy: BotRoutingPolicySchema.optional().catch(undefined),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });
@@ -470,8 +588,147 @@ export type BotThreadKind = z.infer<typeof BotThreadKindSchema>;
 export const BotThreadTitleSourceSchema = z.enum(["user", "auto", "default"]);
 export type BotThreadTitleSource = z.infer<typeof BotThreadTitleSourceSchema>;
 
-export const BotThreadArchivedReasonSchema = z.enum(["user", "paseo_archived", "auto_stale"]);
+export const BotThreadArchivedReasonSchema = z.enum([
+  "user",
+  "paseo_archived",
+  "auto_stale",
+  "tasks_completed",
+]);
 export type BotThreadArchivedReason = z.infer<typeof BotThreadArchivedReasonSchema>;
+
+export const BotThreadAutoArchivePauseReasonSchema = z.enum([
+  "running",
+  "waiting_on",
+  "pending_permission",
+  "requires_attention",
+  "active_delegation",
+  "asks_user",
+]);
+export type BotThreadAutoArchivePauseReason = z.infer<typeof BotThreadAutoArchivePauseReasonSchema>;
+
+export const BotThreadTaskBriefSchema = z.object({
+  taskId: z.string().trim().min(1).max(64),
+  title: z.string().min(1),
+  status: z.enum(["pending", "in_progress", "waiting", "blocked", "done", "cancelled"]),
+  ownerBotId: z.string().min(1),
+  isDirect: z.boolean().default(true),
+});
+export type BotThreadTaskBrief = z.infer<typeof BotThreadTaskBriefSchema>;
+
+export const BotThreadTaskSummarySchema = z.object({
+  totalCount: z.number().int().nonnegative().default(0),
+  activeCount: z.number().int().nonnegative().default(0),
+  terminalCount: z.number().int().nonnegative().default(0),
+  allTasksTerminal: z.boolean().default(false),
+  readyToArchive: z.boolean().default(false),
+  cooldownBaseAt: z.string().nullable().default(null),
+  cooldownHours: z.number().int().nonnegative().default(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS),
+  autoArchiveAt: z.string().nullable().default(null),
+  autoArchivePausedReason: BotThreadAutoArchivePauseReasonSchema.nullable().default(null),
+  directTasks: z.array(BotThreadTaskBriefSchema).max(8).default([]),
+});
+export type BotThreadTaskSummary = z.infer<typeof BotThreadTaskSummarySchema>;
+
+export const BotTaskThreadLifecycleStateSchema = z.enum(["active", "ready_to_archive", "archived"]);
+export type BotTaskThreadLifecycleState = z.infer<typeof BotTaskThreadLifecycleStateSchema>;
+
+export const BotTaskThreadBriefSchema = z.object({
+  threadId: z.string().min(1),
+  botId: z.string().min(1),
+  title: z.string().min(1),
+  kind: BotThreadKindSchema.catch("human").default("human"),
+  isPrimary: z.boolean().default(false),
+  pinned: z.boolean().default(false),
+  lifecycleState: BotTaskThreadLifecycleStateSchema.catch("active").default("active"),
+  archivedAt: z.string().nullable().default(null),
+  archivedReason: BotThreadArchivedReasonSchema.nullable().optional().catch("user"),
+  autoArchiveAt: z.string().nullable().default(null),
+  relation: z.enum(["source", "link"]).default("source"),
+});
+export type BotTaskThreadBrief = z.infer<typeof BotTaskThreadBriefSchema>;
+
+export function resolveEffectiveTaskAutoArchiveHours(
+  guardrails: Pick<BotGuardrails, "taskAutoArchiveHours"> | null | undefined,
+  hostDefaultHours: number = DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+): number {
+  const clampHours = (val: number): number =>
+    Math.max(0, Math.min(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS, Math.trunc(val)));
+  const botOverride = guardrails?.taskAutoArchiveHours;
+  if (typeof botOverride === "number" && Number.isFinite(botOverride)) {
+    return clampHours(botOverride);
+  }
+  if (typeof hostDefaultHours === "number" && Number.isFinite(hostDefaultHours)) {
+    return clampHours(hostDefaultHours);
+  }
+  return DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+}
+
+export function pickLaterIsoTimestamp(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): string | null {
+  const cleanA = typeof a === "string" && a.trim().length > 0 ? a.trim() : null;
+  const cleanB = typeof b === "string" && b.trim().length > 0 ? b.trim() : null;
+  if (!cleanA) return cleanB;
+  if (!cleanB) return cleanA;
+  const msA = Date.parse(cleanA);
+  const msB = Date.parse(cleanB);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msB > msA ? cleanB : cleanA;
+  }
+  return cleanB > cleanA ? cleanB : cleanA;
+}
+
+export function computeThreadAutoArchiveAt(
+  cooldownBaseAt: string | null | undefined,
+  cooldownHours: number,
+): string | null {
+  if (!cooldownBaseAt || !Number.isFinite(cooldownHours) || cooldownHours <= 0) {
+    return null;
+  }
+  const baseMs = Date.parse(cooldownBaseAt);
+  if (!Number.isFinite(baseMs)) {
+    return null;
+  }
+  return new Date(baseMs + Math.trunc(cooldownHours) * 3_600_000).toISOString();
+}
+
+export function isThreadTaskCooldownElapsed(
+  cooldownBaseAt: string | null | undefined,
+  cooldownHours: number,
+  nowMs: number,
+): boolean {
+  if (!cooldownBaseAt || !Number.isFinite(cooldownHours) || cooldownHours <= 0) {
+    return false;
+  }
+  const baseMs = Date.parse(cooldownBaseAt);
+  if (!Number.isFinite(baseMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  return nowMs >= baseMs + Math.trunc(cooldownHours) * 3_600_000;
+}
+
+export function deriveBotTaskThreadLifecycleState(params: {
+  thread: Pick<
+    BotThreadSummary,
+    "archivedAt" | "isPrimary" | "pinnedAt" | "kind" | "threadId" | "title"
+  >;
+  allTasksTerminal: boolean;
+}): BotTaskThreadLifecycleState {
+  const { thread, allTasksTerminal } = params;
+  if (thread.archivedAt) {
+    return "archived";
+  }
+  if (
+    resolveBotThreadKind(thread) === "human" &&
+    !thread.isPrimary &&
+    !thread.pinnedAt &&
+    allTasksTerminal
+  ) {
+    return "ready_to_archive";
+  }
+  return "active";
+}
 
 export const BotThreadSummarySchema = z.object({
   threadId: z.string().min(1),
@@ -501,10 +758,17 @@ export const BotThreadSummarySchema = z.object({
   liveThinkingOptionId: z.string().nullable().optional(),
   liveModeId: z.string().nullable().optional(),
   liveAvailableModeIds: z.array(z.string()).nullable().optional(),
+  taskSummary: BotThreadTaskSummarySchema.nullable().optional(),
 });
 export type BotThreadSummary = z.infer<typeof BotThreadSummarySchema>;
 
-export const BotEvolutionTargetSchema = z.enum(["soul", "agents", "private_skill", "knowledge"]);
+export const BotEvolutionTargetSchema = z.enum([
+  "soul",
+  "agents",
+  "user_override",
+  "private_skill",
+  "knowledge",
+]);
 export type BotEvolutionTarget = z.infer<typeof BotEvolutionTargetSchema>;
 
 export const BotEvolutionStatusSchema = z.enum(["pending", "accepted", "rejected"]);
@@ -558,6 +822,229 @@ export const BotInboxEvolutionItemSchema = z.object({
 });
 export type BotInboxEvolutionItem = z.infer<typeof BotInboxEvolutionItemSchema>;
 
+export const BotEvolutionRiskTierSchema = z.enum(["low", "medium", "high"]);
+export type BotEvolutionRiskTier = z.infer<typeof BotEvolutionRiskTierSchema>;
+
+export function resolveEvolutionRiskTier(target: BotEvolutionTarget): BotEvolutionRiskTier {
+  switch (target) {
+    case "knowledge":
+      return "low";
+    case "private_skill":
+      return "medium";
+    case "user_override":
+    case "agents":
+    case "soul":
+      return "high";
+    default: {
+      const _exhaustive: never = target;
+      return _exhaustive;
+    }
+  }
+}
+
+export function evolutionRiskTierRank(tier: BotEvolutionRiskTier): number {
+  switch (tier) {
+    case "low":
+      return 0;
+    case "medium":
+      return 1;
+    case "high":
+      return 2;
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
+}
+
+export function resolveEvolutionProposalRelPath(
+  proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+): string {
+  switch (proposal.target) {
+    case "soul":
+      return "SOUL.md";
+    case "agents":
+      return "AGENTS.md";
+    case "user_override":
+      return "USER.md";
+    case "knowledge":
+      return proposal.targetPath?.trim() || "knowledge/evolved-note.md";
+    case "private_skill": {
+      const skillId = proposal.skillId ?? "skill";
+      const targetPath = proposal.targetPath?.trim();
+      if (targetPath && targetPath !== "SKILL.md") {
+        return `skills/${skillId}/${targetPath}`;
+      }
+      return `skills/${skillId}/SKILL.md`;
+    }
+    default: {
+      const _exhaustive: never = proposal.target;
+      return _exhaustive;
+    }
+  }
+}
+
+export const BotEvolutionPendingItemSchema = z.object({
+  proposalId: z.string().trim().min(1).max(64),
+  botId: BotIdSchema,
+  botName: z.string(),
+  target: BotEvolutionTargetSchema,
+  skillId: BotIdSchema.nullable().default(null),
+  targetPath: z.string().trim().max(200).nullable().optional(),
+  relPath: z.string(),
+  title: z.string().trim().min(1).max(120),
+  rationale: z.string(),
+  createdAt: z.string(),
+  riskTier: BotEvolutionRiskTierSchema,
+  currentMarkdown: z.string(),
+  proposedMarkdown: z.string(),
+  canEdit: z.boolean().default(true),
+});
+export type BotEvolutionPendingItem = z.infer<typeof BotEvolutionPendingItemSchema>;
+
+export function sortPendingEvolutionItems<
+  T extends Pick<BotEvolutionPendingItem, "riskTier" | "createdAt" | "proposalId">,
+>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => {
+    const tierDiff = evolutionRiskTierRank(a.riskTier) - evolutionRiskTierRank(b.riskTier);
+    if (tierDiff !== 0) return tierDiff;
+    const timeDiff = b.createdAt.localeCompare(a.createdAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.proposalId.localeCompare(b.proposalId);
+  });
+}
+
+export type ProposalDiffLine =
+  | { kind: "context"; text: string }
+  | { kind: "add"; text: string }
+  | { kind: "remove"; text: string }
+  | { kind: "ellipsis"; hiddenCount: number };
+
+const MAX_LCS_DIFF_CELLS = 120_000;
+
+function collapseProposalDiffContext(raw: readonly ProposalDiffLine[]): ProposalDiffLine[] {
+  const out: ProposalDiffLine[] = [];
+  let idx = 0;
+  while (idx < raw.length) {
+    if (raw[idx]!.kind !== "context") {
+      out.push(raw[idx]!);
+      idx += 1;
+      continue;
+    }
+    let end = idx;
+    while (end < raw.length && raw[end]!.kind === "context") {
+      end += 1;
+    }
+    const runLen = end - idx;
+    if (runLen > 4) {
+      out.push(raw[idx]!, raw[idx + 1]!);
+      out.push({ kind: "ellipsis", hiddenCount: runLen - 4 });
+      out.push(raw[end - 2]!, raw[end - 1]!);
+    } else {
+      for (let k = idx; k < end; k += 1) {
+        out.push(raw[k]!);
+      }
+    }
+    idx = end;
+  }
+  return out;
+}
+
+export function computeProposalLineDiff(
+  currentMarkdown: string,
+  proposedMarkdown: string,
+): ProposalDiffLine[] {
+  const normCurrent = currentMarkdown.replace(/\r\n/g, "\n");
+  const normProposed = proposedMarkdown.replace(/\r\n/g, "\n");
+  if (normCurrent.length === 0) {
+    const addLines = normProposed.length === 0 ? [] : normProposed.split("\n");
+    return addLines.map((text) => ({ kind: "add", text }));
+  }
+  if (normCurrent === normProposed) {
+    return collapseProposalDiffContext(
+      normCurrent.split("\n").map((text) => ({ kind: "context", text })),
+    );
+  }
+
+  const oldLines = normCurrent.split("\n");
+  const newLines = normProposed.length === 0 ? [] : normProposed.split("\n");
+
+  if (oldLines.length * newLines.length > MAX_LCS_DIFF_CELLS) {
+    let prefix = 0;
+    while (
+      prefix < oldLines.length &&
+      prefix < newLines.length &&
+      oldLines[prefix] === newLines[prefix]
+    ) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (
+      suffix < oldLines.length - prefix &&
+      suffix < newLines.length - prefix &&
+      oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+    const raw: ProposalDiffLine[] = [];
+    for (let i = 0; i < prefix; i += 1) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+    }
+    for (let i = prefix; i < oldLines.length - suffix; i += 1) {
+      raw.push({ kind: "remove", text: oldLines[i]! });
+    }
+    for (let i = prefix; i < newLines.length - suffix; i += 1) {
+      raw.push({ kind: "add", text: newLines[i]! });
+    }
+    for (let i = oldLines.length - suffix; i < oldLines.length; i += 1) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+    }
+    return collapseProposalDiffContext(raw);
+  }
+
+  const m = oldLines.length;
+  const n = newLines.length;
+  const cols = n + 1;
+  const dp = new Int32Array((m + 1) * cols);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (oldLines[i] === newLines[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+      } else {
+        const down = dp[(i + 1) * cols + j]!;
+        const right = dp[i * cols + (j + 1)]!;
+        dp[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const raw: ProposalDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      raw.push({ kind: "context", text: oldLines[i]! });
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+      raw.push({ kind: "remove", text: oldLines[i]! });
+      i += 1;
+    } else {
+      raw.push({ kind: "add", text: newLines[j]! });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    raw.push({ kind: "remove", text: oldLines[i]! });
+    i += 1;
+  }
+  while (j < n) {
+    raw.push({ kind: "add", text: newLines[j]! });
+    j += 1;
+  }
+  return collapseProposalDiffContext(raw);
+}
+
 export const BotInboxNeedsInputStatusSchema = z.enum([
   "waiting_permission",
   "needs_input",
@@ -586,6 +1073,8 @@ export const BotInboxActivityItemSchema = z.object({
   kind: BotInboxActivityKindSchema,
   status: z.string(),
   summary: z.string(),
+  delivery: BotTriggerRunDeliverySchema.optional(),
+  fallbackReason: z.string().max(400).optional(),
   at: z.string(),
   threadId: z.string().nullable().default(null),
   triggerRunId: z.string().nullable().default(null),
@@ -605,6 +1094,8 @@ export const BotRuntimeSummarySchema = z.object({
   unreadThreadCount: z.number().int().nonnegative().optional(),
   activeTaskCount: z.number().int().nonnegative().catch(0).optional(),
   driftAlertTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  pendingConfirmTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  waitingPermissionTaskCount: z.number().int().nonnegative().catch(0).optional(),
   threads: z.array(BotThreadSummarySchema).default([]),
   canEdit: z.boolean().default(false),
 });
@@ -680,9 +1171,18 @@ export function normalizeBotInspectorTab(
 export function resolveEvolutionInspectorTab(
   target: BotEvolutionTarget | string | null | undefined,
 ): BotCanonicalInspectorTab {
-  if (target === "knowledge") return "knowledge";
-  if (target === "private_skill") return "capabilities";
-  return "setup";
+  switch (target) {
+    case "knowledge":
+      return "knowledge";
+    case "private_skill":
+      return "capabilities";
+    case "soul":
+    case "agents":
+    case "user_override":
+      return "setup";
+    default:
+      return "setup";
+  }
 }
 
 export const TeamBotsSettingsSchema = z.object({
@@ -1025,7 +1525,7 @@ const CUSTOM_DEFAULT_AGENTS_MD = [
   "",
   "## Boundaries",
   "- Confirm before destructive operations or modifying external shared assets.",
-  "- Submit rule or skill improvements via `bot_propose_evolution` instead of direct edits.",
+  "- Submit improvements to SOUL.md (soul), AGENTS.md (agents), bot-private USER.md (user_override), repeatable SOPs (private_skill), or stable reference docs (knowledge) via `bot_propose_evolution` instead of direct edits. Never propose edits to shared profiles/.",
 ].join("\n");
 
 const CUSTOM_DEFAULT_AGENTS_MD_ZH = [
@@ -1037,7 +1537,7 @@ const CUSTOM_DEFAULT_AGENTS_MD_ZH = [
   "",
   "## 协作红线",
   "- 破坏性变更或高风险动作前先请求确认。",
-  "- 规程、人设、私有技能或知识补充统一通过 `bot_propose_evolution` 提交审批。",
+  "- 人设（soul）、规程（agents）、本 Bot 私有画像补充（user_override）、可复用技能（private_skill）或稳定参考知识（knowledge）统一通过 `bot_propose_evolution` 提交审批，禁止直接改写受保护文件，也禁止提案修改共享画像（profiles/）。",
 ].join("\n");
 
 export function getDefaultAgentsMarkdown(
@@ -1083,6 +1583,7 @@ export interface BotCreateStarterPreset {
   readonly defaultNameEn: string;
   readonly defaultAttachmentRole: BotAttachmentRole;
   readonly planGateEnabled: boolean;
+  readonly hidden: boolean;
   readonly recommendedToolGroups: readonly BotBuiltinToolGroup[];
   readonly recommendedEventSubscriptions: readonly BotEventSubscriptionPreset[];
   readonly defaultSoulMarkdown: string;
@@ -1155,6 +1656,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "",
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: [],
       recommendedEventSubscriptions: [],
       defaultSoulMarkdown: "",
@@ -1170,6 +1672,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "Reviewer",
       defaultAttachmentRole: "approver",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: ["ops", "notify"],
       recommendedEventSubscriptions: [
         {
@@ -1193,6 +1696,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: opsTpl.defaultNameEn,
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: opsTpl.recommendedToolGroups,
       recommendedEventSubscriptions: opsTpl.recommendedEventSubscriptions,
       defaultSoulMarkdown: opsTpl.defaultSoulMarkdown,
@@ -1208,6 +1712,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "Coordinator",
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: conductorTpl.recommendedToolGroups,
       recommendedEventSubscriptions: conductorTpl.recommendedEventSubscriptions,
       defaultSoulMarkdown: conductorTpl.defaultSoulMarkdown,
@@ -1259,6 +1764,25 @@ export function isBotCreateStarterDefaultName(name: string): boolean {
 
 export function resolveBotPlanGateEnabled(bot: Pick<BotDefinition, "planGateEnabled">): boolean {
   return bot.planGateEnabled !== false;
+}
+
+export function isBotFrontstageVisible(summary: { bot: Pick<BotDefinition, "hidden"> }): boolean {
+  return summary.bot.hidden !== true;
+}
+
+export function partitionBotsByVisibility<T extends { bot: Pick<BotDefinition, "hidden"> }>(
+  summaries: readonly T[],
+): { visible: T[]; hidden: T[] } {
+  const visible: T[] = [];
+  const hidden: T[] = [];
+  for (const item of summaries) {
+    if (isBotFrontstageVisible(item)) {
+      visible.push(item);
+    } else {
+      hidden.push(item);
+    }
+  }
+  return { visible, hidden };
 }
 
 export interface ManagedBotMetadata {
@@ -1412,6 +1936,7 @@ export function parseAttachedBotsSyncNonce(raw: unknown): string | null {
 
 const MANAGED_BOT_DIR_PATTERN = /(?:^|[\\/])plugin-data[\\/]team-collab[\\/]bots(?:[\\/]|$)/i;
 const OPTIMIZER_DIR_PATTERN = /(?:^|[\\/])_optimizer(?:[\\/]|$)/i;
+const DECISION_PROXY_DIR_PATTERN = /(?:^|[\\/])_decision-proxy(?:[\\/]|$)/i;
 
 export function isManagedBotDirectory(dir: string | null | undefined): boolean {
   if (typeof dir !== "string") return false;
@@ -1423,6 +1948,12 @@ export function isOptimizerDirectory(dir: string | null | undefined): boolean {
   if (typeof dir !== "string") return false;
   const trimmed = dir.trim();
   return trimmed.length > 0 && OPTIMIZER_DIR_PATTERN.test(trimmed);
+}
+
+export function isDecisionProxyDirectory(dir: string | null | undefined): boolean {
+  if (typeof dir !== "string") return false;
+  const trimmed = dir.trim();
+  return trimmed.length > 0 && DECISION_PROXY_DIR_PATTERN.test(trimmed);
 }
 
 export function isInternalBotWorkspaceRecord(
@@ -1444,6 +1975,7 @@ export function isInternalBotWorkspaceRecord(
     ws.background === true ||
     isManagedBotMetadata(ws.metadata) ||
     isInternalOptimizerAgentRecord(ws) ||
+    isInternalDecisionProxyAgentRecord(ws) ||
     isManagedBotDirectory(ws.directory) ||
     isManagedBotDirectory(ws.workspaceDirectory) ||
     isManagedBotDirectory(ws.projectRootPath) ||
@@ -1489,6 +2021,40 @@ export function isInternalOptimizerAgentRecord(
   );
 }
 
+export function isInternalDecisionProxyAgentRecord(
+  ag:
+    | {
+        labels?: unknown;
+        metadata?: unknown;
+        cwd?: string | null;
+        directory?: string | null;
+        workspaceDirectory?: string | null;
+        projectRootPath?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!ag) return false;
+  const labelRec =
+    ag.labels && typeof ag.labels === "object" ? (ag.labels as Record<string, unknown>) : null;
+  if (labelRec?.[TEAM_COLLAB_INTERNAL_META_KEY] === TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE) {
+    return true;
+  }
+  const metaRec =
+    ag.metadata && typeof ag.metadata === "object"
+      ? (ag.metadata as Record<string, unknown>)
+      : null;
+  if (metaRec?.[TEAM_COLLAB_INTERNAL_META_KEY] === TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE) {
+    return true;
+  }
+  return (
+    isDecisionProxyDirectory(ag.cwd) ||
+    isDecisionProxyDirectory(ag.directory) ||
+    isDecisionProxyDirectory(ag.workspaceDirectory) ||
+    isDecisionProxyDirectory(ag.projectRootPath)
+  );
+}
+
 export function isInternalBotAgentRecord(
   ag:
     | {
@@ -1505,6 +2071,7 @@ export function isInternalBotAgentRecord(
     ag.background === true ||
     isManagedBotMetadata(ag.metadata) ||
     isInternalOptimizerAgentRecord(ag) ||
+    isInternalDecisionProxyAgentRecord(ag) ||
     isManagedBotDirectory(ag.cwd)
   );
 }
@@ -1975,6 +2542,12 @@ export function pickQuickJumpThreads(
     .slice(0, bounded);
 }
 
+export function computeDedicatedEventThreadId(botId: string, subId: string): string {
+  const h1 = fnv1aHash(`${botId}:${subId}`).toString(16).padStart(8, "0");
+  const h2 = fnv1aHash(`evt:${botId}\0${subId}`).toString(16).padStart(8, "0");
+  return `thr_evt_${(h1 + h2).slice(0, 12)}`;
+}
+
 /**
  * Resolve thread kind cleanly from explicit column or legacy deterministic ID/title prefixes.
  */
@@ -1987,7 +2560,12 @@ export function resolveBotThreadKind(
   if (thread.threadId.startsWith("thr_del_") || thread.title.startsWith("Delegate · ")) {
     return "delegation";
   }
-  if (thread.threadId.startsWith("thr_sched_") || thread.title.startsWith("Auto · ")) {
+  if (
+    thread.threadId.startsWith("thr_sched_") ||
+    thread.threadId.startsWith("thr_evt_") ||
+    thread.title.startsWith("Auto · ") ||
+    thread.title.startsWith("Event · ")
+  ) {
     return "schedule";
   }
   return "human";
@@ -2212,7 +2790,10 @@ export function groupAndSortBotThreads(
         const titleMatch = thr.title.toLowerCase().includes(needle);
         const creatorMatch = (thr.createdByMemberId ?? "").toLowerCase().includes(needle);
         const refMatch = (thr.sourceAgentRef ?? "").toLowerCase().includes(needle);
-        return titleMatch || creatorMatch || refMatch;
+        const taskMatch = (thr.taskSummary?.directTasks ?? []).some((t) =>
+          t.title.toLowerCase().includes(needle),
+        );
+        return titleMatch || creatorMatch || refMatch || taskMatch;
       })
     : active;
 
@@ -2885,6 +3466,26 @@ export function isWithinQuietHours(
   return current >= start || current < end;
 }
 
+export function isBotWithinQuietHours(
+  bot: Pick<BotDefinition, "guardrails" | "schedules">,
+  nowDate: Date,
+): boolean {
+  const gStart = bot.guardrails.quietHoursStart;
+  const gEnd = bot.guardrails.quietHoursEnd;
+  if (gStart && gEnd) {
+    return isWithinQuietHours(nowDate, gStart, gEnd, bot.guardrails.quietHoursTimezone);
+  }
+  for (const sched of bot.schedules) {
+    if (!sched.enabled || !sched.quietHoursStart || !sched.quietHoursEnd) {
+      continue;
+    }
+    if (isWithinQuietHours(nowDate, sched.quietHoursStart, sched.quietHoursEnd, sched.timezone)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isProjectAllowedByGuardrails(
   guardrails: Pick<BotGuardrails, "allowedProjectKeys">,
   candidates: readonly (string | null | undefined)[],
@@ -2918,19 +3519,30 @@ export function buildDefaultLearningSchedule(
     intervalMinutes: 1440,
     cronExpr: "0 23 * * 1-5",
     threadMode: "dedicated",
+    notifyMemberIds: [],
+    notifySeverity: "info",
     enabled: true,
     prompt: [
       `Run a focused periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION}) for bot '${bot.name}' (${bot.id}).`,
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
-      "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), and [Skills Index].",
+      "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), [User / Team Profile] (shared profile + USER.md), and [Skills Index].",
       "3. Summarize project details and session takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/<slug>.md) via bot_memory_write(target='archive').",
       "4. Auto-merge & deduplicate durable user preferences and active working context into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning stale items and avoiding rules already defined in SOUL.md or AGENTS.md to stay within coreMemoryMaxBytes.",
-      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
-      "   - target='soul' (SOUL.md): role identity, communication tone, values, judgment stance, or behavioral boundaries ONLY.",
+      "5. If a durable structural improvement or knowledge promotion emerges (and does not conflict with memory/anti-preferences.md), apply this routing order and submit COMPLETE updated Markdown via bot_propose_evolution (never edit protected files directly):",
+      "   Routing order: (1) owner/team facts -> shared profile (human-only, NEVER propose) -> (2) bot-private supplement/override to owner profile -> user_override -> (3) volatile context/logs/preferences -> MEMORY.md / memory/ (direct bot_memory_write) -> (4) who I am / tone / red lines -> soul -> (5) per-turn routines / tools / gates -> agents -> (6) multi-step playbook for a task class -> private_skill -> (7) stable read-only reference facts -> knowledge.",
+      "   7-layer definitions:",
+      "   - shared profile (profiles/members/<id>.md, profiles/teams/<slug>.md): cross-bot owner/team facts — human-only, NEVER propose.",
+      "   - target='user_override' (USER.md): ONLY this bot's private supplement/override to the inherited shared profile (do NOT duplicate shared profile facts).",
+      "   - MEMORY.md (+ memory/daily, memory/topics): volatile active context, project snapshots, preference merges (use bot_memory_write, no proposal).",
+      "   - target='soul' (SOUL.md): role identity, communication tone, values, judgment stance, or behavioral red lines ONLY.",
       "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols, tool usage conventions, verification gates, or output format rules ONLY.",
-      "   - target='private_skill' (skills/<skillId>/SKILL.md or references/*.md): repeatable multi-step SOPs or specialized playbooks (must set skillId).",
-      "   - target='knowledge' (knowledge/<slug>.md): stable read-only reference docs, architecture facts, or runbooks (include title and when_to_use frontmatter).",
-      "6. Skip bot_propose_evolution if no genuinely durable, non-duplicate improvement emerged.",
+      "   - target='private_skill' (skills/<skillId>/SKILL.md or references/*.md): repeatable multi-step SOPs or specialized playbooks (must set skillId; frontmatter name/description).",
+      "   - target='knowledge' (knowledge/<slug>.md): stable read-only reference docs, architecture facts, runbooks, schemas/commands/paths (frontmatter title/when_to_use).",
+      "   Positive triggers for target='knowledge' (propose whenever ANY holds):",
+      "   - (a) >=2 sessions this cycle repeatedly looked up the same stable fact (path, port, table schema, or CLI command);",
+      "   - (b) stable environment facts appeared in bot_recent_work_digest (hosts, repos, directory layout, runtime versions);",
+      "   - (c) a section in memory/daily or memory/topics was referenced >=2 times and unchanged for 30 days -> promote to knowledge/<slug>.md and leave a one-line pointer in the original memory doc.",
+      "6. Skip bot_propose_evolution only if no routing rule or knowledge trigger above yielded a durable, non-duplicate improvement.",
     ].join("\n"),
   };
 }
@@ -2940,16 +3552,26 @@ export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined)
   if (!trimmed) {
     return false;
   }
-  if (
-    trimmed.includes(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`) ||
-    trimmed.includes("target='agents' (AGENTS.md)")
-  ) {
+  if (trimmed.includes(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`)) {
     return false;
   }
-  if (
-    !trimmed.startsWith("Run a focused periodic learning cycle for bot '") ||
-    !trimmed.includes("bot_recent_work_digest(days=7)")
-  ) {
+  if (!trimmed.includes("bot_recent_work_digest(days=7)")) {
+    return false;
+  }
+  const versionedMatch = /^Run a focused periodic learning cycle \(v(\d+)\) for bot '/.exec(
+    trimmed,
+  );
+  if (versionedMatch) {
+    const version = Number.parseInt(versionedMatch[1] ?? "", 10);
+    if (!Number.isFinite(version) || version >= BOT_LEARNING_PROMPT_VERSION) {
+      return false;
+    }
+    return (
+      trimmed.includes("route it to the single right layer via bot_propose_evolution") &&
+      trimmed.includes("target='agents' (AGENTS.md)")
+    );
+  }
+  if (!trimmed.startsWith("Run a focused periodic learning cycle for bot '")) {
     return false;
   }
   return (
@@ -2957,6 +3579,15 @@ export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined)
     trimmed.includes("instead of editing SOUL.md directly") ||
     trimmed.includes("OR a rule improvement for AGENTS.md / SOUL.md / knowledge/")
   );
+}
+
+export function detectLegacyLearningPromptVersion(prompt: string | null | undefined): string {
+  const trimmed = typeof prompt === "string" ? prompt.trim() : "";
+  const match = /^Run a focused periodic learning cycle \(v(\d+)\) for bot '/.exec(trimmed);
+  if (match?.[1]) {
+    return `v${match[1]}`;
+  }
+  return "v1";
 }
 
 export function refreshLegacyLearningSchedule(
@@ -3126,12 +3757,13 @@ export function getBotModePermissivenessRank(modeId?: string | null): number | n
   ) {
     return 2;
   }
-  if (norm === "auto") {
+  if (norm === "auto" || norm === "auto-review" || norm === "auto_review") {
     return 3;
   }
   if (
     norm === "full-access" ||
     norm === "full_access" ||
+    norm === "full" ||
     norm === "bypass_permissions" ||
     norm === "bypasspermissions" ||
     norm === "yolo" ||
@@ -3140,6 +3772,175 @@ export function getBotModePermissivenessRank(modeId?: string | null): number | n
     return 4;
   }
   return null;
+}
+
+function isModeInteractive(
+  modeId: string,
+  capabilities?: ProviderModeCapabilities | null,
+): boolean {
+  const norm = modeId.trim();
+  if (!norm) {
+    return false;
+  }
+  const found = capabilities?.modes?.find((m) => m.id === norm);
+  if (typeof found?.isUnattended === "boolean") {
+    return !found.isUnattended;
+  }
+  const rank = getBotModePermissivenessRank(norm);
+  return rank === 0 || rank === 1;
+}
+
+/**
+ * Resolves safe unattended mode candidates for child agents dispatched by managed bots.
+ * Prefers native provider `modes[].isUnattended === true` metadata when exposed;
+ * falls back to known rank >= 2 mode IDs only when `isUnattended` is omitted.
+ */
+export function resolveUnattendedChildModeCandidates(
+  writePolicy: BotWritePolicy,
+  capabilities?: ProviderModeCapabilities | null,
+): readonly string[] {
+  const modes = capabilities?.modes;
+  if (!modes || modes.length === 0) {
+    return [];
+  }
+  const preferenceOrder = [...getBotWritePolicyModeCandidates(writePolicy), "auto-review", "full"];
+  const hasExplicitUnattendedMeta = modes.some((m) => typeof m.isUnattended === "boolean");
+  if (hasExplicitUnattendedMeta) {
+    const unattendedIds = modes.filter((m) => m.isUnattended === true).map((m) => m.id);
+    if (unattendedIds.length === 0) {
+      return [];
+    }
+    const unattendedSet = new Set(unattendedIds);
+    const out: string[] = [];
+    for (const id of preferenceOrder) {
+      if (unattendedSet.has(id) && !out.includes(id)) {
+        out.push(id);
+      }
+    }
+    for (const id of unattendedIds) {
+      if (!out.includes(id)) {
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  const availableSet = new Set(modes.map((m) => m.id));
+  const out: string[] = [];
+  for (const id of preferenceOrder) {
+    const rank = getBotModePermissivenessRank(id);
+    if (rank !== null && rank >= 2 && availableSet.has(id) && !out.includes(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export interface UnattendedChildModeGuardResult {
+  readonly outcome: "pass" | "coerce" | "block" | "warn";
+  readonly reason: string;
+  readonly requestedModeId: string | null;
+  readonly effectiveModeId?: string;
+  readonly candidates: readonly string[];
+}
+
+export function evaluateUnattendedChildModeGuard(params: {
+  writePolicy: BotWritePolicy;
+  guardAction: BotUnattendedModeGuard;
+  requestedModeId?: string | null;
+  capabilities?: ProviderModeCapabilities | null;
+  allowInteractiveOverride?: boolean;
+}): UnattendedChildModeGuardResult {
+  const requestedModeId = params.requestedModeId?.trim() || null;
+  if (params.allowInteractiveOverride) {
+    return {
+      outcome: "pass",
+      reason: "allow_interactive_override",
+      requestedModeId,
+      candidates: [],
+    };
+  }
+  if (params.guardAction === "off") {
+    return {
+      outcome: "pass",
+      reason: "guard_off",
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  const modes = params.capabilities?.modes;
+  let interactive = false;
+  let reason = "non_interactive_mode";
+  if (requestedModeId) {
+    if (isModeInteractive(requestedModeId, params.capabilities)) {
+      interactive = true;
+      reason = "requested_mode_interactive";
+    }
+  } else if (Array.isArray(modes) && modes.length === 0) {
+    return {
+      outcome: "pass",
+      reason: "provider_has_no_modes",
+      requestedModeId: null,
+      candidates: [],
+    };
+  } else if (params.capabilities?.defaultModeId) {
+    if (isModeInteractive(params.capabilities.defaultModeId, params.capabilities)) {
+      interactive = true;
+      reason = "default_mode_interactive";
+    }
+  }
+
+  if (!interactive) {
+    return {
+      outcome: "pass",
+      reason,
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  if (params.writePolicy === "confirm") {
+    return {
+      outcome: "warn",
+      reason: `${reason}:confirm_policy_warn_only`,
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  const candidates = resolveUnattendedChildModeCandidates(params.writePolicy, params.capabilities);
+  if (params.guardAction === "block") {
+    return {
+      outcome: "block",
+      reason,
+      requestedModeId,
+      candidates,
+    };
+  }
+  if (params.guardAction === "warn") {
+    return {
+      outcome: "warn",
+      reason,
+      requestedModeId,
+      candidates,
+    };
+  }
+  if (candidates.length > 0) {
+    return {
+      outcome: "coerce",
+      reason,
+      requestedModeId,
+      effectiveModeId: candidates[0],
+      candidates,
+    };
+  }
+  return {
+    outcome: "warn",
+    reason: `${reason}:no_unattended_candidate`,
+    requestedModeId,
+    candidates: [],
+  };
 }
 
 export function shouldSyncBotThreadMode(params: {

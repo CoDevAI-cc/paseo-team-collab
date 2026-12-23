@@ -8,6 +8,133 @@ import {
   type ModelPriceOverride,
 } from "./model-pricing.js";
 import {
+  AgentRoutingMetadataSchema,
+  BotRoutingPolicySchema,
+  BotRoutingPresetOverrideSchema,
+  bumpRoutingTier,
+  cloneDefaultHostModelRoutingSettings,
+  cloneDefaultRoutingPresets,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+  DEFAULT_ROUTING_PRESETS,
+  formatRoutingDecisionSummary,
+  HostModelRoutingSettingsSchema,
+  inferProviderFamily,
+  NOOP_BUDGET_ROUTING_ADVISOR,
+  parseAgentRoutingMetadata,
+  REPO_REVIEW_GATE_MODES,
+  RepoReviewGateModeSchema,
+  RepoTeamCollabConfigSchema,
+  ROUTING_CAPABILITY_REQUIREMENTS,
+  ROUTING_ESCALATION_MODES,
+  ROUTING_FALLBACK_STRATEGIES,
+  ROUTING_RISK_LEVELS,
+  ROUTING_TIERS,
+  ROUTING_TRIGGER_SOURCES,
+  RoutingCapabilityRequirementSchema,
+  RoutingCatalogEntrySchema,
+  RoutingCircuitBreakerSettingsSchema,
+  RoutingEscalationModeSchema,
+  RoutingEscalationSettingsSchema,
+  RoutingFallbackCandidateSchema,
+  RoutingFallbackStrategySchema,
+  RoutingModelCapabilitiesSchema,
+  RoutingPresetSchema,
+  RoutingRiskLevelSchema,
+  RoutingTierSchema,
+  RoutingTriggerRulesSchema,
+  RoutingTriggerSourceSchema,
+  TEAM_COLLAB_DISPATCH_LEAF_ENV,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
+  type AgentRoutingMetadata,
+  type BotRoutingPolicy,
+  type BotRoutingPresetOverride,
+  type BudgetRoutingAdvisor,
+  type BudgetRoutingAdvisorContext,
+  type BudgetRoutingAdvisorDecision,
+  type HostModelRoutingSettings,
+  type RepoReviewGateMode,
+  type RepoTeamCollabConfig,
+  type RoutingCapabilityRequirement,
+  type RoutingCatalogEntry,
+  type RoutingCircuitBreakerSettings,
+  type RoutingEscalationMode,
+  type RoutingEscalationSettings,
+  type RoutingFallbackCandidate,
+  type RoutingFallbackStrategy,
+  type RoutingModelCapabilities,
+  type RoutingPreset,
+  type RoutingRiskLevel,
+  type RoutingTier,
+  type RoutingTriggerRules,
+  type RoutingTriggerSource,
+} from "./model-routing.js";
+
+export {
+  AgentRoutingMetadataSchema,
+  BotRoutingPolicySchema,
+  BotRoutingPresetOverrideSchema,
+  bumpRoutingTier,
+  cloneDefaultHostModelRoutingSettings,
+  cloneDefaultRoutingPresets,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+  DEFAULT_ROUTING_PRESETS,
+  formatRoutingDecisionSummary,
+  HostModelRoutingSettingsSchema,
+  inferProviderFamily,
+  NOOP_BUDGET_ROUTING_ADVISOR,
+  parseAgentRoutingMetadata,
+  REPO_REVIEW_GATE_MODES,
+  RepoReviewGateModeSchema,
+  RepoTeamCollabConfigSchema,
+  ROUTING_CAPABILITY_REQUIREMENTS,
+  ROUTING_ESCALATION_MODES,
+  ROUTING_FALLBACK_STRATEGIES,
+  ROUTING_RISK_LEVELS,
+  ROUTING_TIERS,
+  ROUTING_TRIGGER_SOURCES,
+  RoutingCapabilityRequirementSchema,
+  RoutingCatalogEntrySchema,
+  RoutingCircuitBreakerSettingsSchema,
+  RoutingEscalationModeSchema,
+  RoutingEscalationSettingsSchema,
+  RoutingFallbackCandidateSchema,
+  RoutingFallbackStrategySchema,
+  RoutingModelCapabilitiesSchema,
+  RoutingPresetSchema,
+  RoutingRiskLevelSchema,
+  RoutingTierSchema,
+  RoutingTriggerRulesSchema,
+  RoutingTriggerSourceSchema,
+  TEAM_COLLAB_DISPATCH_LEAF_ENV,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
+  type AgentRoutingMetadata,
+  type BotRoutingPolicy,
+  type BotRoutingPresetOverride,
+  type BudgetRoutingAdvisor,
+  type BudgetRoutingAdvisorContext,
+  type BudgetRoutingAdvisorDecision,
+  type HostModelRoutingSettings,
+  type RepoReviewGateMode,
+  type RepoTeamCollabConfig,
+  type RoutingCapabilityRequirement,
+  type RoutingCatalogEntry,
+  type RoutingCircuitBreakerSettings,
+  type RoutingEscalationMode,
+  type RoutingEscalationSettings,
+  type RoutingFallbackCandidate,
+  type RoutingFallbackStrategy,
+  type RoutingModelCapabilities,
+  type RoutingPreset,
+  type RoutingRiskLevel,
+  type RoutingTier,
+  type RoutingTriggerRules,
+  type RoutingTriggerSource,
+};
+import {
   cloneDefaultHostSoundAlertSettings,
   cloneDefaultDeviceSoundPreferences,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
@@ -196,26 +323,31 @@ import {
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   extractDurablePreferenceCandidate,
   formatBotTeamAttributedMessage,
   getBotStarterTemplate,
   getRecommendedHostSkillIdsForTemplate,
+  isDecisionProxyDirectory,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   teamBotsSettings,
   TeamBotsSettingsSchema,
@@ -250,6 +382,9 @@ import {
   type TeamMcpRegistrySettings,
   type TextOptimizeFieldKind,
 } from "./bots.js";
+import { cloneDefaultDecisionProxyPolicy, DecisionProxyPolicySchema } from "./decision-proxy.js";
+
+export * from "./decision-proxy.js";
 
 export {
   BOT_AVATAR_MAX_BYTES,
@@ -289,26 +424,31 @@ export {
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   extractDurablePreferenceCandidate,
   formatBotTeamAttributedMessage,
   getBotStarterTemplate,
   getRecommendedHostSkillIdsForTemplate,
+  isDecisionProxyDirectory,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   teamBotsSettings,
   TeamBotsSettingsSchema,
@@ -496,6 +636,7 @@ export const TEAM_COLLAB_ICON_META_KEY = "team-collab.icon" as const;
 export const TEAM_COLLAB_COLOR_META_KEY = "team-collab.color" as const;
 export const TEAM_COLLAB_LINEAGE_ID_META_KEY = "team-collab.lineage-id" as const;
 export const TEAM_COLLAB_MIGRATED_TO_META_KEY = "team-collab.migrated-to" as const;
+export const TEAM_COLLAB_DISPATCHED_BOT_META_KEY = "team-collab.dispatched-bot" as const;
 export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
 export const TEAM_WORKSPACE_LABEL_PREFIX = "@team:" as const;
 
@@ -592,6 +733,27 @@ export const MigratedToMetadataSchema = z.object({
 });
 export type MigratedToMetadata = z.infer<typeof MigratedToMetadataSchema>;
 
+export const WorkspaceDispatchedBotSourceSchema = z.enum([
+  "create_workspace",
+  "dispatch",
+  "handoff",
+  "native_agent",
+]);
+export type WorkspaceDispatchedBotSource = z.infer<typeof WorkspaceDispatchedBotSourceSchema>;
+
+export const WorkspaceDispatchedBotMetadataSchema = z.object({
+  botId: BotIdSchema,
+  botName: z.string().trim().min(1).max(80).optional(),
+  botShortName: z.string().trim().min(1).max(24).optional(),
+  botScope: BotScopeSchema.optional(),
+  ownerMemberId: z.string().trim().min(1).max(64).optional(),
+  teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
+  originHostId: z.string().trim().min(1).max(128).optional(),
+  dispatchedAt: z.string().min(1),
+  source: WorkspaceDispatchedBotSourceSchema.catch("dispatch").default("dispatch"),
+});
+export type WorkspaceDispatchedBotMetadata = z.infer<typeof WorkspaceDispatchedBotMetadataSchema>;
+
 export const TeamMemberProfileSchema = z.object({
   id: TeamMemberIdSchema,
   name: z.string().trim().min(1),
@@ -620,6 +782,13 @@ export const TeamCollabPoliciesSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).optional(),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
+  decisionProxy: DecisionProxyPolicySchema.optional(),
+  botThreadTaskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .optional(),
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
@@ -644,6 +813,9 @@ export const TeamCollabSettingsSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
+  decisionProxy: DecisionProxyPolicySchema.catch(() => cloneDefaultDecisionProxyPolicy()).default(
+    () => cloneDefaultDecisionProxyPolicy(),
+  ),
   soundAlerts: HostSoundAlertSettingsSchema.catch(() =>
     cloneDefaultHostSoundAlertSettings(),
   ).default(() => cloneDefaultHostSoundAlertSettings()),
@@ -668,6 +840,16 @@ export const TeamCollabSettingsSchema = z.object({
     .array(ModelPriceOverrideSchema)
     .catch(() => [] as ModelPriceOverride[])
     .default(() => []),
+  botThreadTaskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .catch(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .default(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS),
+  modelRouting: HostModelRoutingSettingsSchema.catch(() =>
+    cloneDefaultHostModelRoutingSettings(),
+  ).default(() => cloneDefaultHostModelRoutingSettings()),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -680,11 +862,14 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   auditRetentionDays: 180,
   dailyMemberBudgetUsd: 0,
   dailyWorkspaceBudgetUsd: 0,
+  decisionProxy: cloneDefaultDecisionProxyPolicy(),
   soundAlerts: cloneDefaultHostSoundAlertSettings(),
   naming: cloneDefaultHostNamingSettings(),
   modelsDevEnabled: true,
   modelsDevEndpointUrl: DEFAULT_MODELS_DEV_ENDPOINT_URL,
   modelsDevPriceOverrides: [],
+  botThreadTaskAutoArchiveHours: DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  modelRouting: cloneDefaultHostModelRoutingSettings(),
 };
 
 export const teamCollabSettings = defineSettings({
@@ -880,8 +1065,27 @@ export function parseWorkspaceMigratedToMetadata(raw: unknown): MigratedToMetada
   return parsed.success ? parsed.data : null;
 }
 
+/** Extracts and validates `team-collab.dispatched-bot` from a workspace metadata map or object. */
+export function parseWorkspaceDispatchedBotMetadata(
+  raw: unknown,
+): WorkspaceDispatchedBotMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate =
+    TEAM_COLLAB_DISPATCHED_BOT_META_KEY in raw
+      ? (raw as Record<string, unknown>)[TEAM_COLLAB_DISPATCHED_BOT_META_KEY]
+      : raw;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return null;
+  }
+  const parsed = WorkspaceDispatchedBotMetadataSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
 export const SidebarGroupBySchema = z.enum([
   "owner",
+  "bot",
   "host",
   "project",
   "pr",
@@ -890,6 +1094,7 @@ export const SidebarGroupBySchema = z.enum([
   "none",
 ]);
 export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
+export const SidebarSortDirectionSchema = z.enum(["asc", "desc"]);
 export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
@@ -1037,6 +1242,7 @@ export const BotWorkbenchUiPreferencesSchema = z.object({
     .catch(() => ({}))
     .default(() => ({})),
   splitWidth: z.number().finite().int().min(240).max(4096).catch(1200).default(1200),
+  showHiddenBots: z.boolean().catch(false).default(false),
 });
 export type BotWorkbenchUiPreferences = z.infer<typeof BotWorkbenchUiPreferencesSchema>;
 
@@ -1046,6 +1252,7 @@ export function cloneDefaultBotWorkbenchUiPreferences(): BotWorkbenchUiPreferenc
     draftByThread: {},
     inspectorTabByBot: {},
     splitWidth: 1200,
+    showHiddenBots: false,
   };
 }
 
@@ -1057,6 +1264,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   defaultMemberId: z.string().nullable().catch(null).optional(),
   groupBy: SidebarGroupBySchema.catch("owner").default("owner"),
   sortBy: SidebarSortBySchema.catch("recent").default("recent"),
+  sortDirection: SidebarSortDirectionSchema.catch("asc").default("asc"),
   titleLines: SidebarTitleLinesSchema.catch(1).default(1),
   pinnedKeys: z
     .array(z.string())
@@ -1119,7 +1327,12 @@ export const SidebarDevicePreferencesSchema = z.object({
   primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
   syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
   offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
-  botGraphShowHistory30d: z.boolean().catch(true).default(true),
+  botGraphShowHistory30d: z.boolean().catch(false).default(false),
+  botGraphLastRootTaskIdsByHost: z
+    .record(z.string(), z.array(z.string()).max(6))
+    .catch(() => ({}))
+    .default(() => ({})),
+  showTasksHeaderButton: z.boolean().catch(false).default(false),
   languageOverride: LanguageOverrideSchema.catch("auto").default("auto"),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
@@ -1129,6 +1342,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     defaultMemberId: null,
     groupBy: "owner",
     sortBy: "recent",
+    sortDirection: "asc",
     titleLines: 1,
     pinnedKeys: [],
     pinnedOrder: [],
@@ -1164,7 +1378,9 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     primaryBotUpdatedAt: null,
     syncedPrefsMemberId: null,
     offlineMemberPrefsStash: {},
-    botGraphShowHistory30d: true,
+    botGraphShowHistory30d: false,
+    botGraphLastRootTaskIdsByHost: {},
+    showTasksHeaderButton: false,
     languageOverride: "auto",
   },
 );

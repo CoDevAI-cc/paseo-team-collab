@@ -8,15 +8,21 @@ import {
 import { z } from "zod";
 
 type PaseoApi = PluginHookContext["paseo"];
-import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import {
+  createProviderModeCapabilitiesReader,
+  extractProviderSnapshotEntries,
+} from "../shared/bot-model-picker.js";
 import {
   AuditCategorySchema,
   AuditRiskLevelSchema,
   BotEvolutionTargetSchema,
+  BotHubBindingSchema,
   BotIdSchema,
   BotScheduleSchema,
   BotTaskIdSchema,
   computeScheduleNextRunAt,
+  evaluateUnattendedChildModeGuard,
+  formatRoutingDecisionSummary,
   getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
@@ -27,15 +33,26 @@ import {
   isValidSimpleCronExpr,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
+  RoutingCapabilityRequirementSchema,
+  RoutingRiskLevelSchema,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_MODE_GUARD_META_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
+  TEAM_COLLAB_TASK_ID_META_KEY,
+  type AgentRoutingMetadata,
   type BotDefinition,
   type BotSchedule,
+  type HostModelRoutingSettings,
   type ModelUsageDetail,
   type TeamCollabHandoffCreateOutput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { AttributionGuard } from "./attribution-guard.js";
-import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
   normalizeKnowledgeRelPath,
@@ -43,6 +60,8 @@ import {
   type BotStore,
 } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
+import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
+import { ModelRouter } from "./model-router.js";
 import {
   addWorkspaceHandoffAnnotation as runSharedWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff as runSharedWorkspaceHandoff,
@@ -50,8 +69,21 @@ import {
   type AddWorkspaceHandoffAnnotationOutput,
   type ExecuteWorkspaceHandoffInput,
 } from "./handoff-executor.js";
+import { doesHubMatchBinding, syncBaselineForBot } from "./hub-baseline-client.js";
+import { applyBlueprintForBot, previewBlueprintForBot } from "./hub-blueprint-sync.js";
+import { loadHubCredentials, toHubIdentitySummary } from "./hub-credentials.js";
+import { promoteSkillForBot } from "./hub-skill-promoter.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import { formatLocalDate, type UsageLedger } from "./usage-ledger.js";
+
+function isUnsupportedModeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /\bmode(?:id)?\b[^.\n]*(?:unsupported|unknown|invalid|unrecognized|not\s+supported)/i.test(
+      msg,
+    ) || /(?:unsupported|unknown|invalid|unrecognized)\b[^.\n]*\bmode(?:id)?\b/i.test(msg)
+  );
+}
 
 export interface BotBuiltinToolsOptions {
   bot: BotDefinition;
@@ -67,6 +99,7 @@ export interface BotBuiltinToolsOptions {
   getPolicies?: () => { enforceWorktreeOnCreate: boolean };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   sourceThreadId?: string | null;
+  triggeredByMemberId?: string | null;
   executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -76,6 +109,8 @@ export interface BotBuiltinToolsOptions {
     paseo: PaseoApi,
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   disabledTools?: ReadonlySet<string>;
+  modelRouter?: ModelRouter;
+  getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
 }
 
 export function resolveLocalDateWindow(
@@ -135,7 +170,7 @@ function recordBotAudit(
   usageLedger: UsageLedger | undefined,
   bot: BotDefinition,
   params: {
-    category: "workspace_lifecycle" | "handoff" | "policy_change";
+    category: "workspace_lifecycle" | "handoff" | "policy_change" | "policy_guard";
     action: string;
     riskLevel: "info" | "medium" | "high";
     summary: string;
@@ -268,6 +303,67 @@ async function resolveDefaultDispatchProvider(
   return "claude";
 }
 
+export function normalizeNotifyMemberIds(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) {
+    return [];
+  }
+  return Array.from(new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))).slice(0, 20);
+}
+
+export function sameNotifyMemberIds(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const na = normalizeNotifyMemberIds(a);
+  const nb = normalizeNotifyMemberIds(b);
+  if (na.length !== nb.length) {
+    return false;
+  }
+  const setB = new Set(nb);
+  return na.every((id) => setB.has(id));
+}
+
+export function assertValidScheduleNotifyMemberIds(
+  notifyMemberIds: readonly string[] | undefined,
+  roster: readonly TeamMemberProfile[],
+  scheduleId: string,
+  botContext?: { scope: "personal" | "team"; ownerMemberId?: string | null },
+): void {
+  if (!notifyMemberIds || notifyMemberIds.length === 0) {
+    return;
+  }
+  if (botContext?.scope === "personal") {
+    const ownerId = botContext.ownerMemberId?.trim() ?? "";
+    if (!ownerId) {
+      throw new Error(
+        `Personal bot without ownerMemberId cannot configure notifyMemberIds for schedule '${scheduleId}'.`,
+      );
+    }
+    for (const rawId of notifyMemberIds) {
+      const memberId = rawId.trim();
+      if (memberId !== ownerId) {
+        throw new Error(
+          `Personal bot schedule '${scheduleId}' can only notify its owner '${ownerId}', not '${rawId}'.`,
+        );
+      }
+    }
+  }
+  const enabledMemberIds = new Set(
+    roster
+      .filter((m) => m.enabled !== false)
+      .map((m) => m.id.trim())
+      .filter((id) => id.length > 0),
+  );
+  for (const rawId of notifyMemberIds) {
+    const memberId = rawId.trim();
+    if (!memberId || !enabledMemberIds.has(memberId)) {
+      throw new Error(
+        `Unknown or disabled team member '${rawId}' in notifyMemberIds for schedule '${scheduleId}'.`,
+      );
+    }
+  }
+}
+
 export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToolDefinition[] {
   const {
     bot,
@@ -286,8 +382,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     executeWorkspaceHandoff,
     addWorkspaceHandoffAnnotation,
     disabledTools,
+    modelRouter,
+    getHostModelRoutingSettings,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
+  const providerModeCapsReader = createProviderModeCapabilitiesReader();
   const enabledGroups = new Set(bot.enabledBuiltinToolGroups);
   const tools: AgentToolDefinition[] = [];
 
@@ -307,7 +406,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_manage_schedule",
       title: "Manage Bot Recurring Schedules",
       description:
-        "List, create/update, pause, resume, or delete this bot's Team Collab schedules. Prefer this over Paseo create_heartbeat/create_schedule so runs respect bot budget, quiet hours, and rate limits.",
+        "List, create/update, pause, resume, or delete this bot's Team Collab schedules. Prefer this over Paseo create_heartbeat/create_schedule so runs respect bot budget, quiet hours, and rate limits. Optional notifyMemberIds and notifySeverity automatically notify teammates when a scheduled run finishes.",
       input: z.object({
         action: z.enum(["list", "upsert", "delete", "pause", "resume"]),
         scheduleId: z.string().trim().min(1).max(64).optional(),
@@ -320,6 +419,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         quietHoursStart: z.string().trim().min(1).max(10).optional(),
         quietHoursEnd: z.string().trim().min(1).max(10).optional(),
         threadMode: z.enum(["primary", "dedicated"]).optional(),
+        notifyMemberIds: z.array(z.string().trim().min(1).max(64)).max(20).nullable().optional(),
+        notifySeverity: z.enum(["info", "warning", "urgent"]).optional(),
         enabled: z.boolean().optional(),
         confirmed: z.boolean().default(false),
       }),
@@ -400,6 +501,55 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
+          let resolvedNotifyMemberIds = existing?.notifyMemberIds;
+          if (input.notifyMemberIds === null) {
+            resolvedNotifyMemberIds = undefined;
+          } else if (input.notifyMemberIds !== undefined) {
+            const normalized = normalizeNotifyMemberIds(input.notifyMemberIds);
+            resolvedNotifyMemberIds = normalized.length > 0 ? normalized : undefined;
+          }
+          const notifyChanged = !sameNotifyMemberIds(
+            existing?.notifyMemberIds,
+            resolvedNotifyMemberIds,
+          );
+          const resolvedNotifySeverity = input.notifySeverity ?? existing?.notifySeverity;
+          if (resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0 && notifyChanged) {
+            if (input.notifyMemberIds !== undefined) {
+              const liveEnabledGroups = new Set(liveBot.enabledBuiltinToolGroups);
+              if (!liveEnabledGroups.has("notify")) {
+                return {
+                  text: "notify tool group is disabled for this bot.",
+                  isError: true,
+                };
+              }
+            }
+            if (typeof getRosterMembers === "function") {
+              try {
+                assertValidScheduleNotifyMemberIds(
+                  resolvedNotifyMemberIds,
+                  getRosterMembers(),
+                  resolvedId,
+                  { scope: liveBot.scope, ownerMemberId: liveBot.ownerMemberId },
+                );
+              } catch (err) {
+                return {
+                  text: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                };
+              }
+            } else if (liveBot.scope === "personal") {
+              const ownerId = liveBot.ownerMemberId?.trim() ?? "";
+              const invalid = resolvedNotifyMemberIds.find((id) => id !== ownerId);
+              if (!ownerId || invalid) {
+                return {
+                  text: ownerId
+                    ? `Personal bot schedule '${resolvedId}' can only notify its owner '${ownerId}', not '${invalid}'.`
+                    : `Personal bot without ownerMemberId cannot configure notifyMemberIds for schedule '${resolvedId}'.`,
+                  isError: true,
+                };
+              }
+            }
+          }
           const candidate: Record<string, unknown> = {
             id: resolvedId,
             name: input.label?.trim() || existing?.name || "Scheduled Check",
@@ -415,6 +565,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ? { quietHoursEnd: input.quietHoursEnd?.trim() || existing?.quietHoursEnd }
               : {}),
             threadMode: input.threadMode ?? existing?.threadMode ?? "dedicated",
+            ...(resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0
+              ? { notifyMemberIds: resolvedNotifyMemberIds }
+              : {}),
+            ...(resolvedNotifySeverity ? { notifySeverity: resolvedNotifySeverity } : {}),
             enabled: input.enabled ?? existing?.enabled ?? true,
           };
           const parsed = BotScheduleSchema.safeParse(candidate);
@@ -531,6 +685,423 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     });
 
     tools.push(manageScheduleTool);
+
+    const hubStatusTool = defineAgentTool({
+      name: "bot_hub_status",
+      title: "Inspect Bot Hub Binding Status",
+      description:
+        "Inspect this bot's local Hub binding state and lazy credential availability without making any network requests or exposing credentials.",
+      input: z.object({}),
+      execute: async () => {
+        const liveBot = botStore.getBot(bot.id) ?? bot;
+        const binding = liveBot.hubBinding ?? null;
+        const cred = loadHubCredentials();
+        if (!cred.ok) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: cred.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
+            hub: null,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const hub = toHubIdentitySummary(cred.hub);
+        if (!binding) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: "no_binding" as const,
+            hub,
+            binding: null,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (binding.state === "detached") {
+          const payload = {
+            mode: "detached" as const,
+            hub,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (!doesHubMatchBinding(cred.hub, binding)) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: "binding_mismatch" as const,
+            hub,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const payload = {
+          mode: "attached" as const,
+          hub,
+          binding,
+        };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const hubAttachTool = defineAgentTool({
+      name: "bot_hub_attach",
+      title: "Attach Bot to Hub Blueprint",
+      description:
+        "Attach this bot's local metadata to a Hub blueprint ID using the locally configured environment credential. Local metadata write only; makes no network request and never stores credentials.",
+      input: z.object({
+        blueprintId: z.string().trim().min(1).max(128),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed === true, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        const cred = loadHubCredentials();
+        if (!cred.ok) {
+          const reason = cred.reason === "file_missing" ? "no_credentials" : "invalid_credentials";
+          return {
+            text: `Cannot attach Hub blueprint: ${reason}.`,
+            isError: true,
+            structuredContent: { ok: false, reason },
+          };
+        }
+        const binding = BotHubBindingSchema.parse({
+          hubUrl: cred.hub.hubUrl,
+          envId: cred.hub.envId,
+          envSlug: cred.hub.envSlug,
+          blueprintId: input.blueprintId,
+          state: "attached",
+          lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        });
+        const updated = botStore.patchBot(liveBot.id, (current) => ({
+          ...current,
+          hubBinding: binding,
+          updatedAt: new Date().toISOString(),
+        }));
+        if (!updated?.hubBinding) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        recordBotAudit(usageLedger, liveBot, {
+          category: "policy_change",
+          action: "bot.hub.attach",
+          riskLevel: "info",
+          summary: `Bot '${liveBot.id}' attached to Hub blueprint '${updated.hubBinding.blueprintId}'`,
+          detail: JSON.stringify({
+            hubUrl: updated.hubBinding.hubUrl,
+            envId: updated.hubBinding.envId,
+            envSlug: updated.hubBinding.envSlug,
+            blueprintId: updated.hubBinding.blueprintId,
+          }),
+        });
+        const payload = { ok: true as const, binding: updated.hubBinding };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const hubDetachTool = defineAgentTool({
+      name: "bot_hub_detach",
+      title: "Detach Bot from Hub Blueprint",
+      description:
+        "Detach this bot's Hub binding metadata without deleting or overwriting local SOUL.md, AGENTS.md, skills, knowledge, or memory files. Idempotent.",
+      input: z.object({
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed === true, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        if (!liveBot.hubBinding) {
+          const payload = { ok: true as const, detached: false, binding: null };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (liveBot.hubBinding.state === "detached") {
+          const payload = {
+            ok: true as const,
+            detached: true,
+            alreadyDetached: true,
+            binding: liveBot.hubBinding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const updated = botStore.patchBot(liveBot.id, (current) => {
+          if (!current.hubBinding) {
+            return current;
+          }
+          return {
+            ...current,
+            hubBinding: {
+              ...current.hubBinding,
+              state: "detached",
+            },
+            updatedAt: new Date().toISOString(),
+          };
+        });
+        if (!updated) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        recordBotAudit(usageLedger, liveBot, {
+          category: "policy_change",
+          action: "bot.hub.detach",
+          riskLevel: "info",
+          summary: `Bot '${liveBot.id}' detached from Hub blueprint binding`,
+          detail: updated.hubBinding
+            ? JSON.stringify({
+                hubUrl: updated.hubBinding.hubUrl,
+                envId: updated.hubBinding.envId,
+                envSlug: updated.hubBinding.envSlug,
+                blueprintId: updated.hubBinding.blueprintId,
+              })
+            : null,
+        });
+        const payload = {
+          ok: true as const,
+          detached: true,
+          alreadyDetached: false,
+          binding: updated.hubBinding ?? null,
+        };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const syncBaselineTool = defineAgentTool({
+      name: "bot_sync_baseline",
+      title: "Check Hub Blueprint Baseline Digest",
+      description:
+        "Fetch read-only Hub baseline summary digests for this bot's attached blueprint and update lastSeenDigest/lastSeenAt only. Intentionally does not require writePolicy confirmation (read-only fetch plus lastSeen* metadata write); never modifies SOUL.md, AGENTS.md, skills, knowledge, memory, or lastSyncedDigest.",
+      input: z.object({
+        memberId: z.string().trim().min(1).max(64).optional(),
+      }),
+      execute: async (input, context) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await syncBaselineForBot({
+          botId: liveBot.id,
+          botStore,
+          memberId: resolvedMemberId,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    const hubDiffBlueprintTool = defineAgentTool({
+      name: "bot_hub_diff_blueprint",
+      title: "Preview Hub Blueprint 3-Way Merge",
+      description:
+        "Fetch Hub H3a-detail blueprint content and preview a read-only three-way merge against local SOUL.md and AGENTS.md without writing any files or updating registry metadata.",
+      input: z.object({
+        memberId: z.string().trim().min(1).max(64).optional(),
+        forceRefresh: z.boolean().optional(),
+      }),
+      execute: async (input, context) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await previewBlueprintForBot({
+          botId: liveBot.id,
+          botStore,
+          memberId: resolvedMemberId,
+          forceRefresh: input.forceRefresh,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    const hubApplyBlueprintTool = defineAgentTool({
+      name: "bot_hub_apply_blueprint",
+      title: "Apply Hub Blueprint Merge",
+      description:
+        "Apply a previewed Hub blueprint to local SOUL.md and/or AGENTS.md and update the baseline snapshot. ALWAYS requires confirmed=true and expectedDetailDigest regardless of writePolicy. Never touches USER.md, MEMORY.md, memory/, profiles/, or guardrails.",
+      input: z.object({
+        expectedDetailDigest: z.string().trim().min(1).max(128),
+        soulStrategy: z.enum(["merge", "keep_local", "use_remote"]).default("merge"),
+        agentsStrategy: z.enum(["merge", "keep_local", "use_remote"]).default("merge"),
+        resolvedSoulMarkdown: z.string().max(131072).optional(),
+        resolvedAgentsMarkdown: z.string().max(131072).optional(),
+        memberId: z.string().trim().min(1).max(64).optional(),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input, context) => {
+        if (input.confirmed !== true) {
+          return {
+            text: "Confirmation required: bot_hub_apply_blueprint ALWAYS requires explicit human confirmation (confirmed=true) after reviewing bot_hub_diff_blueprint.",
+            structuredContent: { confirmationRequired: true },
+          };
+        }
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await applyBlueprintForBot({
+          botId: liveBot.id,
+          botStore,
+          usageLedger,
+          memberId: resolvedMemberId,
+          actorMemberId: options.triggeredByMemberId?.trim() || null,
+          expectedDetailDigest: input.expectedDetailDigest,
+          soulStrategy: input.soulStrategy,
+          agentsStrategy: input.agentsStrategy,
+          resolvedSoulMarkdown: input.resolvedSoulMarkdown,
+          resolvedAgentsMarkdown: input.resolvedAgentsMarkdown,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    const hubPromoteSkillTool = defineAgentTool({
+      name: "bot_hub_promote_skill",
+      title: "Promote Bot Skill to Hub (PR-only)",
+      description:
+        "Run local secret/PII preflight and promote an accepted private_skill/knowledge evolution proposal or local private skill to Hub (pull_request-only, never direct_push). ALWAYS requires confirmed=true regardless of writePolicy.",
+      input: z
+        .object({
+          proposalId: z.string().trim().min(1).max(64).optional(),
+          skillId: BotIdSchema.optional(),
+          skillSlug: z.string().trim().min(1).max(128).optional(),
+          title: z.string().trim().max(200).optional(),
+          summary: z.string().trim().max(2000).optional(),
+          sourceId: z.number().int().positive().nullable().optional(),
+          confirmScripts: z.boolean().default(false),
+          prTitle: z.string().trim().max(256).optional(),
+          prBody: z.string().trim().max(16000).optional(),
+          idempotencyKey: z.string().trim().min(1).max(128).optional(),
+          memberId: z.string().trim().min(1).max(64).optional(),
+          confirmed: z.boolean().default(false),
+        })
+        .refine((v) => Boolean(v.proposalId) !== Boolean(v.skillId), {
+          message: "Provide exactly one of proposalId or skillId",
+        }),
+      execute: async (input, context) => {
+        if (input.confirmed !== true) {
+          return {
+            text: "Confirmation required: bot_hub_promote_skill ALWAYS requires explicit human confirmation (confirmed=true) before running promotion.",
+            structuredContent: { confirmationRequired: true },
+          };
+        }
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await promoteSkillForBot({
+          botId: liveBot.id,
+          botStore,
+          memoryStore: options.memoryStore,
+          usageLedger,
+          memberId: resolvedMemberId,
+          actorMemberId: options.triggeredByMemberId?.trim() || null,
+          proposalId: input.proposalId,
+          skillId: input.skillId,
+          skillSlug: input.skillSlug,
+          title: input.title,
+          summary: input.summary,
+          sourceId: input.sourceId,
+          confirmScripts: input.confirmScripts,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          idempotencyKey: input.idempotencyKey,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    tools.push(
+      hubStatusTool,
+      hubAttachTool,
+      hubDetachTool,
+      syncBaselineTool,
+      hubDiffBlueprintTool,
+      hubApplyBlueprintTool,
+      hubPromoteSkillTool,
+    );
   }
 
   if (enabledGroups.has("orchestration")) {
@@ -710,6 +1281,20 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         prompt: z.string().trim().min(1).max(16384),
         title: z.string().trim().min(1).max(120).optional(),
         provider: z.string().trim().min(1).max(120).optional(),
+        modeId: z.string().trim().min(1).max(64).optional(),
+        thinkingOptionId: z.string().trim().min(1).max(120).optional(),
+        systemPrompt: z.string().trim().min(1).max(16384).optional(),
+        labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
+        allowInteractiveMode: z.boolean().optional(),
+        profile: z.string().trim().min(1).max(64).optional(),
+        risk: RoutingRiskLevelSchema.optional(),
+        targetPaths: z.array(z.string().trim().min(1).max(400)).max(64).optional(),
+        producerProvider: z.string().trim().min(1).max(160).optional(),
+        producerFamily: z.string().trim().min(1).max(64).optional(),
+        readonly: z.boolean().optional(),
+        leaf: z.boolean().optional(),
+        lazyToolConfig: z.string().max(256).optional(),
+        requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
         taskId: BotTaskIdSchema.optional(),
         taskTitle: z.string().trim().min(1).max(160).optional(),
         notifyOnComplete: z.boolean().default(true),
@@ -717,6 +1302,45 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       }),
       execute: async (input, context) => {
         const liveBot = getLiveBot();
+        const callerId =
+          context.agent?.id?.trim() ||
+          (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+          null;
+        const callerSnap =
+          callerId && context.paseo?.agents?.ref
+            ? (context.paseo.agents.ref(callerId).current?.() ?? null)
+            : null;
+        const callerRec = context.agent as
+          | {
+              env?: Readonly<Record<string, string | undefined>>;
+              metadata?: unknown;
+              labels?: Readonly<Record<string, string | undefined>>;
+            }
+          | undefined;
+        if (
+          isCallerMarkedDispatchLeaf({
+            agentId: callerId,
+            env:
+              callerRec?.env ??
+              (callerSnap as { env?: Readonly<Record<string, string | undefined>> } | null)?.env,
+            metadata: callerRec?.metadata ?? callerSnap?.metadata,
+            labels: callerRec?.labels ?? callerSnap?.labels,
+            modelRouter,
+          })
+        ) {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: "bot.dispatch.leaf_blocked",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId ?? null,
+            agentId: callerId,
+            summary: `Blocked nested bot_dispatch_agent(${input.action}) from leaf agent '${callerId ?? "unknown"}'`,
+          });
+          return {
+            text: "Refused: leaf dispatched agents are forbidden from calling bot_dispatch_agent.",
+            isError: true,
+          };
+        }
         const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
         if (gateErr) {
           return gateErr;
@@ -758,24 +1382,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
-          const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
-          try {
-            await ref.send(attributedPrompt, { activeTurnBehavior: "queue" } as never);
-          } catch (err) {
-            if (isUnsupportedActiveTurnBehaviorError(err)) {
-              await ref.send(attributedPrompt);
-            } else {
-              throw err;
-            }
+          const rawActiveTurn = (
+            ag as { activeTurn?: { turnId?: unknown; id?: unknown } | null } | null
+          )?.activeTurn;
+          let preexistingTurnId: string | null = null;
+          if (typeof rawActiveTurn?.turnId === "string" && rawActiveTurn.turnId.trim()) {
+            preexistingTurnId = rawActiveTurn.turnId.trim();
+          } else if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
+            preexistingTurnId = rawActiveTurn.id.trim();
           }
-          recordBotAudit(usageLedger, liveBot, {
-            category: "workspace_lifecycle",
-            action: "bot.dispatch_agent.send",
-            riskLevel: "medium",
-            workspaceId: ag?.workspaceId ?? null,
-            agentId: input.agentId,
-            summary: `Bot '${liveBot.id}' sent task to agent ${input.agentId}`,
-          });
           const dispatch = memoryStore?.createBotDispatch({
             sourceBotId: liveBot.id,
             sourceThreadId: sourceThreadId ?? null,
@@ -785,6 +1400,39 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             notifyOnComplete: input.notifyOnComplete,
             promptPreview: input.prompt,
             taskId: input.taskId ?? null,
+            queuedBehindTurnId: preexistingTurnId,
+          });
+          const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
+          try {
+            try {
+              await ref.send(attributedPrompt, { activeTurnBehavior: "queue" } as never);
+            } catch (err) {
+              if (isUnsupportedActiveTurnBehaviorError(err)) {
+                await ref.send(attributedPrompt);
+              } else {
+                throw err;
+              }
+            }
+          } catch (err) {
+            if (dispatch) {
+              const failedAt = new Date().toISOString();
+              const errMsg = err instanceof Error ? err.message : String(err);
+              memoryStore?.updateBotDispatchStatus(dispatch.dispatchId, {
+                status: "failed",
+                resultSummary: errMsg.slice(0, 2000),
+                completedAt: failedAt,
+                updatedAt: failedAt,
+              });
+            }
+            throw err;
+          }
+          recordBotAudit(usageLedger, liveBot, {
+            category: "workspace_lifecycle",
+            action: "bot.dispatch_agent.send",
+            riskLevel: "medium",
+            workspaceId: ag?.workspaceId ?? null,
+            agentId: input.agentId,
+            summary: `Bot '${liveBot.id}' sent task to agent ${input.agentId}`,
           });
           const taskRes =
             botTaskService && dispatch
@@ -800,6 +1448,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   paseo: context.paseo as never,
                 })
               : null;
+          if (ag?.workspaceId) {
+            await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+              workspaceId: ag.workspaceId,
+              bot: liveBot,
+              source: "dispatch",
+              hostId,
+              paseo: context.paseo as never,
+            });
+          }
           return {
             text: `Queued prompt on agent '${input.agentId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
             structuredContent: {
@@ -821,22 +1478,289 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
 
-        const providerSpec = await resolveDefaultDispatchProvider(
-          input.provider,
-          liveBot,
-          context.paseo,
+        const hasExplicitRoutingParams = Boolean(
+          input.profile ||
+          input.risk ||
+          (input.targetPaths && input.targetPaths.length > 0) ||
+          input.producerProvider ||
+          input.producerFamily ||
+          input.readonly !== undefined ||
+          input.leaf !== undefined ||
+          input.lazyToolConfig !== undefined ||
+          (input.requiredCaps && input.requiredCaps.length > 0),
         );
+        const activeModelRouter =
+          modelRouter ??
+          (hasExplicitRoutingParams ? new ModelRouter({ getHostModelRoutingSettings }) : undefined);
+
+        let providerSpec: string;
+        let guardEval: ReturnType<typeof evaluateUnattendedChildModeGuard>;
+        let modeCandidates: Array<string | undefined>;
+        let effectiveThinkingOptionId: string | undefined = input.thinkingOptionId;
+        let routingDecision: AgentRoutingMetadata | null = null;
+
+        if (activeModelRouter) {
+          let fallbackBotProvider: string | undefined;
+          const trimmedBotProvider = liveBot.provider?.trim();
+          if (trimmedBotProvider) {
+            const trimmedBotModel = liveBot.model?.trim();
+            fallbackBotProvider =
+              trimmedBotModel && !trimmedBotProvider.includes("/")
+                ? `${trimmedBotProvider}/${trimmedBotModel}`
+                : trimmedBotProvider;
+          }
+          const routeRes = await activeModelRouter.resolve({
+            bot: liveBot,
+            paseo: context.paseo as never,
+            cwd: getWorkspaceDirPath(resolvedWs.wsLike),
+            explicitProvider: input.provider ?? null,
+            explicitModeId: input.modeId ?? null,
+            explicitThinkingOptionId: input.thinkingOptionId ?? null,
+            allowInteractiveOverride: input.allowInteractiveMode === true,
+            profile: input.profile ?? null,
+            triggerSource: "dispatch",
+            risk: input.risk,
+            targetPaths: input.targetPaths,
+            producerProvider: input.producerProvider ?? null,
+            producerFamily: input.producerFamily ?? null,
+            readonly: input.readonly,
+            leaf: input.leaf,
+            lazyToolConfig: input.lazyToolConfig,
+            requiredCaps: input.requiredCaps,
+            fallbackDefaultProvider: fallbackBotProvider,
+          });
+          if (!routeRes.ok) {
+            if (routeRes.reason === "mode_blocked" && routeRes.modeGuard) {
+              recordBotAudit(usageLedger, liveBot, {
+                category: "policy_guard",
+                action: "bot.child_mode_guard.blocked",
+                riskLevel: "medium",
+                workspaceId: input.workspaceId,
+                summary: `Blocked interactive mode '${routeRes.modeGuard.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${routeRes.modeGuard.reason})`,
+              });
+            }
+            return {
+              text: routeRes.message,
+              isError: true,
+            };
+          }
+          routingDecision = routeRes.decision;
+          providerSpec = routeRes.decision.actualProvider;
+          guardEval = routeRes.adapted.modeGuard;
+          modeCandidates = routeRes.adapted.modeCandidates;
+          effectiveThinkingOptionId = routeRes.adapted.thinkingOptionId;
+        } else {
+          providerSpec = await resolveDefaultDispatchProvider(
+            input.provider,
+            liveBot,
+            context.paseo,
+          );
+          const providerCaps = await providerModeCapsReader.get(
+            context.paseo as never,
+            providerSpec,
+          );
+          guardEval = evaluateUnattendedChildModeGuard({
+            writePolicy: liveBot.guardrails.writePolicy,
+            guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
+            requestedModeId: input.modeId ?? null,
+            capabilities: providerCaps,
+            allowInteractiveOverride: input.allowInteractiveMode === true,
+          });
+          if (guardEval.outcome === "block") {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.child_mode_guard.blocked",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${guardEval.reason})`,
+            });
+            return {
+              text: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' on unattended child agent (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
+              isError: true,
+            };
+          }
+          modeCandidates =
+            guardEval.outcome === "coerce" && guardEval.effectiveModeId
+              ? [
+                  guardEval.effectiveModeId,
+                  ...guardEval.candidates.filter((id) => id !== guardEval.effectiveModeId),
+                  undefined,
+                ]
+              : [input.modeId?.trim() || undefined];
+        }
+
+        const parentAgentId =
+          context.agent?.id?.trim() ||
+          (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+          liveBot.primaryAgentId?.trim() ||
+          null;
+        const mergedLabels: Record<string, string> = {
+          ...input.labels,
+          ...(parentAgentId ? { "paseo.parent-agent-id": parentAgentId } : {}),
+          ...(routingDecision?.leaf ? { [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true" } : {}),
+          ...(routingDecision?.readonly
+            ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" }
+            : {}),
+        };
         botTaskService?.beginPluginDispatchCreate(input.workspaceId);
         let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
+        let dispatch: BotDispatchRecord | undefined;
+        let appliedMode: string | undefined;
         try {
-          handle = await resolvedWs.wsRef.agents.create({
-            config: { provider: providerSpec },
-            prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
-            background: false,
-            ...(input.title ? { title: input.title } : {}),
+          let created: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>> | null = null;
+          let lastModeErr: unknown;
+          for (let i = 0; i < modeCandidates.length; i += 1) {
+            const candidateMode = modeCandidates[i];
+            let attemptModeGuardMeta: string | null = null;
+            if (guardEval.outcome === "coerce") {
+              if (candidateMode) {
+                attemptModeGuardMeta = JSON.stringify({
+                  action: "coerced",
+                  from: guardEval.requestedModeId ?? "default",
+                  to: candidateMode,
+                  botId: liveBot.id,
+                });
+              } else {
+                attemptModeGuardMeta = JSON.stringify({
+                  action: "fallback",
+                  from: guardEval.requestedModeId ?? "default",
+                  reason: "all_candidates_unsupported",
+                  botId: liveBot.id,
+                });
+              }
+            } else if (guardEval.outcome === "warn") {
+              attemptModeGuardMeta = JSON.stringify({
+                action: "warned",
+                modeId: guardEval.requestedModeId ?? "default",
+                botId: liveBot.id,
+              });
+            }
+            const attemptRoutingMeta: AgentRoutingMetadata | null = routingDecision
+              ? (() => {
+                  const nextMeta: AgentRoutingMetadata = { ...routingDecision };
+                  if (candidateMode) {
+                    nextMeta.modeId = candidateMode;
+                  } else {
+                    delete nextMeta.modeId;
+                  }
+                  return nextMeta;
+                })()
+              : null;
+            const attemptMetadata: Record<string, string> = {
+              [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
+              ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
+              ...(input.allowInteractiveMode
+                ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+                : {}),
+              ...(attemptModeGuardMeta
+                ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: attemptModeGuardMeta }
+                : {}),
+              ...(attemptRoutingMeta
+                ? { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptRoutingMeta) }
+                : {}),
+            };
+            try {
+              created = await resolvedWs.wsRef.agents.create({
+                config: {
+                  provider: providerSpec,
+                  ...(candidateMode ? { modeId: candidateMode } : {}),
+                  ...(effectiveThinkingOptionId
+                    ? { thinkingOptionId: effectiveThinkingOptionId }
+                    : {}),
+                  ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+                },
+                prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
+                background: false,
+                ...(Object.keys(mergedLabels).length > 0 ? { labels: mergedLabels } : {}),
+                metadata: attemptMetadata,
+                ...(input.title ? { title: input.title } : {}),
+              });
+              appliedMode = candidateMode;
+              break;
+            } catch (err) {
+              if (
+                !candidateMode ||
+                !isUnsupportedModeError(err) ||
+                i === modeCandidates.length - 1
+              ) {
+                throw err;
+              }
+              lastModeErr = err;
+            }
+          }
+          if (!created) {
+            throw lastModeErr instanceof Error
+              ? lastModeErr
+              : new Error("Failed to create dispatched agent");
+          }
+          handle = created;
+          dispatch = memoryStore?.createBotDispatch({
+            sourceBotId: liveBot.id,
+            sourceThreadId: sourceThreadId ?? null,
+            targetAgentId: handle.id,
+            workspaceId: input.workspaceId,
+            action: "create",
+            notifyOnComplete: input.notifyOnComplete,
+            promptPreview: input.prompt,
+            taskId: input.taskId ?? null,
           });
         } finally {
           botTaskService?.endPluginDispatchCreate(input.workspaceId);
+        }
+        const finalRoutingDecision: AgentRoutingMetadata | null = routingDecision
+          ? (() => {
+              const nextDecision: AgentRoutingMetadata = { ...routingDecision };
+              if (appliedMode) {
+                nextDecision.modeId = appliedMode;
+              } else {
+                delete nextDecision.modeId;
+              }
+              return nextDecision;
+            })()
+          : null;
+        if (finalRoutingDecision && activeModelRouter) {
+          activeModelRouter.registerActiveRouting(handle.id, finalRoutingDecision);
+          recordBotAudit(usageLedger, liveBot, {
+            category: "workspace_lifecycle",
+            action: "bot.routing.selected",
+            riskLevel: "info",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: formatRoutingDecisionSummary(finalRoutingDecision),
+            detail: JSON.stringify(finalRoutingDecision),
+          });
+          if (finalRoutingDecision.fallbackUsed || finalRoutingDecision.heterogeneousDegraded) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.routing.fallback",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              agentId: handle.id,
+              summary: formatRoutingDecisionSummary(finalRoutingDecision),
+              detail: JSON.stringify(finalRoutingDecision),
+            });
+          }
+        }
+        if (guardEval.outcome === "coerce") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: appliedMode
+              ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
+              : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
+          });
+        } else if (guardEval.outcome === "warn") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: "bot.child_mode_guard.warned",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: `Warned on interactive dispatch mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' (${guardEval.reason})`,
+          });
         }
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",
@@ -845,16 +1769,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           workspaceId: input.workspaceId,
           agentId: handle.id,
           summary: `Bot '${liveBot.id}' started new agent ${handle.id} in workspace ${input.workspaceId}`,
-        });
-        const dispatch = memoryStore?.createBotDispatch({
-          sourceBotId: liveBot.id,
-          sourceThreadId: sourceThreadId ?? null,
-          targetAgentId: handle.id,
-          workspaceId: input.workspaceId,
-          action: "create",
-          notifyOnComplete: input.notifyOnComplete,
-          promptPreview: input.prompt,
-          taskId: input.taskId ?? null,
         });
         const taskRes =
           botTaskService && dispatch
@@ -870,8 +1784,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 paseo: context.paseo as never,
               })
             : null;
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: input.workspaceId,
+          bot: liveBot,
+          source: "dispatch",
+          hostId,
+          paseo: context.paseo as never,
+        });
+        const routingSummaryText = finalRoutingDecision
+          ? `\n${formatRoutingDecisionSummary(finalRoutingDecision)}`
+          : "";
         return {
-          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
+          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.${routingSummaryText}`,
           structuredContent: {
             action: "create",
             agentId: handle.id,
@@ -880,6 +1804,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
               : {}),
             ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
+            ...(finalRoutingDecision ? { routing: finalRoutingDecision } : {}),
           },
         };
       },
@@ -981,6 +1906,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 paseo: context.paseo as never,
               })
             : null;
+          await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+            workspaceId: input.workspaceId,
+            bot: liveBot,
+            source: "handoff",
+            hostId,
+            paseo: context.paseo as never,
+          });
           return {
             text: `Handed off workspace '${input.workspaceId}' (handoffId: ${finalHandoffId ?? "-"}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
             structuredContent: {
@@ -1068,6 +2000,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               paseo: context.paseo as never,
             })
           : null;
+
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: input.workspaceId,
+          bot: liveBot,
+          source: "handoff",
+          hostId,
+          paseo: context.paseo as never,
+        });
 
         return {
           text: `Handed off workspace '${input.workspaceId}' (handoffId: ${handoffId}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
@@ -1262,6 +2202,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
           onWorkspaceAssigned?.(handle.id, context.paseo);
         }
+
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: handle.id,
+          bot: liveBot,
+          source: "create_workspace",
+          hostId,
+          paseo: context.paseo as never,
+        });
 
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",
@@ -2724,12 +3672,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
   if (botStore && memoryStore) {
     const proposeEvolutionTool = defineAgentTool({
       name: "bot_propose_evolution",
-      title: "Propose SOUL, AGENTS, Skill, or Knowledge Evolution",
+      title: "Propose SOUL, AGENTS, USER Override, Skill, or Knowledge Evolution",
       description:
-        "Submit a complete replacement improvement to one of the 4 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc).",
+        "Submit a complete replacement improvement to one of the 5 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), user_override (USER.md: bot-private supplement/override to the inherited shared profile ONLY — never duplicate shared profile facts), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc). Shared profiles (profiles/members|teams) are human-owned and forbidden.",
       input: z.object({
         target: BotEvolutionTargetSchema.describe(
-          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc).",
+          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'user_override' (bot-private USER.md supplement/override to shared profile ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc). Shared profiles/ are human-owned — never propose them.",
         ),
         skillId: BotIdSchema.optional(),
         targetPath: z
@@ -2741,7 +3689,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             "Optional relative path for target='knowledge' (e.g. 'knowledge/runbook.md') or target='private_skill' (e.g. 'references/guide.md'). scripts/ and profiles/ are forbidden.",
           ),
         title: z.string().trim().min(1).max(120),
-        rationale: z.string().trim().min(1).max(2000),
+        rationale: z
+          .string()
+          .trim()
+          .min(1)
+          .max(2000)
+          .describe(
+            "Why this improvement belongs in the chosen layer. For target='user_override', state why it is specific to this bot rather than the shared profile and confirm it does not duplicate facts already in the shared profile.",
+          ),
         proposedMarkdown: z
           .string()
           .trim()
@@ -2812,29 +3767,49 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
         let currentContent = "";
         let matchesDefaultTemplate = false;
-        if (input.target === "soul") {
-          currentContent = botStore.readSoul(liveBot.id);
-        } else if (input.target === "agents") {
-          const agentsFile = botStore.readAgents(liveBot.id);
-          currentContent = agentsFile.exists ? agentsFile.content : "";
-          if (!agentsFile.exists) {
-            const defaultEn = normalizeEvolutionMarkdown(
-              getDefaultAgentsMarkdown(liveBot.templateId, "en"),
-            );
-            const defaultZh = normalizeEvolutionMarkdown(
-              getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
-            );
-            matchesDefaultTemplate =
-              proposedNormalized === defaultEn || proposedNormalized === defaultZh;
+        switch (input.target) {
+          case "soul":
+            currentContent = botStore.readSoul(liveBot.id);
+            break;
+          case "agents": {
+            const agentsFile = botStore.readAgents(liveBot.id);
+            currentContent = agentsFile.exists ? agentsFile.content : "";
+            if (!agentsFile.exists) {
+              const defaultEn = normalizeEvolutionMarkdown(
+                getDefaultAgentsMarkdown(liveBot.templateId, "en"),
+              );
+              const defaultZh = normalizeEvolutionMarkdown(
+                getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
+              );
+              matchesDefaultTemplate =
+                proposedNormalized === defaultEn || proposedNormalized === defaultZh;
+            }
+            break;
           }
-        } else if (input.target === "knowledge" && resolvedTargetPath) {
-          currentContent =
-            botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
-        } else if (input.target === "private_skill" && input.skillId) {
-          currentContent = resolvedTargetPath
-            ? (botStore.readPrivateSkillReference(liveBot.id, input.skillId, resolvedTargetPath) ??
-              "")
-            : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
+          case "user_override":
+            currentContent = botStore.readUserOverride(liveBot.id);
+            break;
+          case "knowledge":
+            if (resolvedTargetPath) {
+              currentContent =
+                botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
+            }
+            break;
+          case "private_skill":
+            if (input.skillId) {
+              currentContent = resolvedTargetPath
+                ? (botStore.readPrivateSkillReference(
+                    liveBot.id,
+                    input.skillId,
+                    resolvedTargetPath,
+                  ) ?? "")
+                : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
+            }
+            break;
+          default: {
+            const _exhaustive: never = input.target;
+            void _exhaustive;
+          }
         }
         const currentNormalized = normalizeEvolutionMarkdown(currentContent);
         if (

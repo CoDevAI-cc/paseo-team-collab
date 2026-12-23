@@ -10,9 +10,16 @@ import {
   type BotKnowledgeMode,
   type BotKnowledgeScope,
   type BotMcpServerEntry,
+  type BotSkillSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
-import { BotEvolutionProposalsCard } from "./bot-evolution-proposals.js";
+import {
+  BotEvolutionProposalsCard,
+  EvolutionProposalItem,
+  isEvolutionProposalPromotableToHub,
+} from "./bot-evolution-proposals.js";
+import { BotHubPromoteModal } from "./bot-hub-promote-modal.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -25,6 +32,7 @@ export interface BotKnowledgePanelProps {
   knowledgeDocs: readonly BotKnowledgeDocSummary[];
   mcpTemplates: readonly BotMcpServerEntry[];
   evolutionProposals: readonly BotEvolutionProposal[];
+  skills?: readonly BotSkillSummary[];
   onRefreshBrain(): Promise<void>;
   onResolveEvolution(proposal: BotEvolutionProposal, decision: "accept" | "reject"): Promise<void>;
 }
@@ -38,10 +46,12 @@ export function BotKnowledgePanel({
   knowledgeDocs,
   mcpTemplates,
   evolutionProposals,
+  skills,
   onRefreshBrain,
   onResolveEvolution,
 }: BotKnowledgePanelProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
 
   const initialPolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
@@ -52,6 +62,7 @@ export function BotKnowledgePanel({
   const [docContent, setDocContent] = useState("");
   const [resetNonce, setResetNonce] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
   const prevBotIdRef = useRef(bot.id);
 
   useEffect(() => {
@@ -63,6 +74,7 @@ export function BotKnowledgePanel({
       setDocScope("bot");
       setDocPath("");
       setDocContent("");
+      setPromoteProposal(null);
       setResetNonce((n) => n + 1);
     }
   }, [bot.id, bot.knowledgePolicy]);
@@ -82,6 +94,16 @@ export function BotKnowledgePanel({
   const pendingKnowledgeProposals = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "knowledge",
   );
+  const showPromotableKnowledge =
+    canEdit &&
+    Boolean(actorMemberId) &&
+    Boolean(hostEntry.promoteHubSkill) &&
+    bot.hubBinding?.state !== "detached";
+  const promotableKnowledgeProposals = showPromotableKnowledge
+    ? evolutionProposals.filter(
+        (p) => p.target === "knowledge" && isEvolutionProposalPromotableToHub(p),
+      )
+    : [];
 
   const persistKnowledgePolicy = async (nextMode: BotKnowledgeMode, nextIncludeShared: boolean) => {
     if (!canEdit || !actorMemberId || !hostEntry.saveBotBrain) return;
@@ -195,6 +217,46 @@ export function BotKnowledgePanel({
         canEdit={canEdit}
         busy={busy}
         onResolve={(proposal, decision) => void onResolveEvolution(proposal, decision)}
+      />
+
+      {promotableKnowledgeProposals.length > 0 ? (
+        <View
+          testID="hub-promotable-knowledge-section"
+          style={[
+            styles.card,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <Text style={[styles.sectionSubTitle, { color: theme.colors.foreground }]}>
+            {t("bots.hubPromotableSectionTitle", { count: promotableKnowledgeProposals.length })}
+          </Text>
+          {promotableKnowledgeProposals.map((proposal) => (
+            <EvolutionProposalItem
+              key={proposal.proposalId}
+              theme={theme}
+              proposal={proposal}
+              canEdit={canEdit}
+              busy={busy}
+              onPromoteToHub={(item) => {
+                const full = promotableKnowledgeProposals.find(
+                  (p) => p.proposalId === item.proposalId,
+                );
+                if (full) setPromoteProposal(full);
+              }}
+            />
+          ))}
+        </View>
+      ) : null}
+
+      <BotHubPromoteModal
+        open={promoteProposal !== null}
+        theme={theme}
+        hostEntry={hostEntry}
+        bot={bot}
+        actorMemberId={actorMemberId}
+        proposal={promoteProposal}
+        skills={skills}
+        onClose={() => setPromoteProposal(null)}
       />
 
       <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
@@ -421,7 +483,9 @@ export function BotKnowledgePanel({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.knowledgeSaveAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.knowledgeSaveAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -477,5 +541,5 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: "center",
   },
-  primaryBtnText: { color: "#ffffff", fontSize: 12, fontWeight: "600" },
+  primaryBtnText: { fontSize: 12, fontWeight: "600" },
 });

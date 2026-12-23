@@ -281,4 +281,185 @@ describe("buildWorkspaceDetailModel", () => {
     expect(blankModel.rows).toEqual([]);
     expect(blankModel.emptyHint).toBe("No extra status or details");
   });
+
+  it("includes dispatched-bot detail row listing primary and secondary bots", () => {
+    const model = buildWorkspaceDetailModel({
+      item: makeItem({
+        botAttribution: {
+          primaryBotId: "qa-triage",
+          primaryBot: {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: true,
+            hasActiveTask: false,
+            activeAtMs: 5_000,
+            firstSeenAtMs: 2_000,
+            lastActivityAtMs: 5_000,
+          },
+          otherBots: [
+            {
+              botId: "release-conductor",
+              name: "Release Conductor",
+              shortName: "RC",
+              color: "indigo",
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+            },
+          ],
+          allBots: [
+            {
+              botId: "qa-triage",
+              name: "QA Triage",
+              shortName: "QA",
+              color: "emerald",
+              isInitial: false,
+              hasActiveAgent: true,
+              hasActiveTask: false,
+              activeAtMs: 5_000,
+              firstSeenAtMs: 2_000,
+              lastActivityAtMs: 5_000,
+            },
+            {
+              botId: "release-conductor",
+              name: "Release Conductor",
+              shortName: "RC",
+              color: "indigo",
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+            },
+          ],
+          isSystemBotFallback: false,
+        },
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+
+    const botRow = model.rows.find((r) => r.id === "dispatched-bot");
+    expect(botRow).toBeDefined();
+    expect(botRow?.value).toContain("QA Triage");
+    expect(botRow?.subvalue).toContain("Release Conductor");
+
+    const deletedModel = buildWorkspaceDetailModel({
+      item: makeItem({
+        botAttribution: {
+          primaryBotId: "old-bot",
+          primaryBot: {
+            botId: "old-bot",
+            name: "Old Bot",
+            shortName: "Old",
+            color: null,
+            isInitial: true,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_000,
+            lastActivityAtMs: 1_000,
+            isDeleted: true,
+          },
+          otherBots: [],
+          allBots: [
+            {
+              botId: "old-bot",
+              name: "Old Bot",
+              shortName: "Old",
+              color: null,
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+              isDeleted: true,
+            },
+          ],
+          isSystemBotFallback: false,
+        },
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+    expect(deletedModel.rows.find((r) => r.id === "dispatched-bot")?.value).toBe(
+      "Old Bot (deleted) (initial)",
+    );
+  });
+
+  it("invokes each detail issue and service port onPress callback with its own URL", () => {
+    const openUrl = vi.fn();
+    const model = buildWorkspaceDetailModel({
+      item: makeItem({
+        linkedIssues: [
+          { kind: "issue", number: 1, label: "#1", url: "https://git.acme.dev/issues/1" },
+          { kind: "issue", number: 2, label: "#2", url: "https://git.acme.dev/issues/2" },
+          { kind: "issue", number: 3, label: "#3", url: "https://git.acme.dev/issues/3" },
+          { kind: "issue", number: 4, label: "#4", url: "https://git.acme.dev/issues/4" },
+          { kind: "issue", number: 5, label: "#5", url: "https://git.acme.dev/issues/5" },
+        ],
+        servicePorts: [
+          { scriptName: "web", port: 5173, proxyUrl: "https://web.acme.dev", status: "healthy" },
+          { scriptName: "api", port: 8080, proxyUrl: "https://api.acme.dev", status: "running" },
+          { scriptName: "docs", port: 4000, proxyUrl: "https://docs.acme.dev", status: "error" },
+        ],
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+      onOpenUrl: openUrl,
+    });
+
+    const linksRow = model.rows.find((r) => r.id === "links")!;
+    expect(linksRow.links?.map((l) => l.id)).toEqual(["issue:issue:4", "issue:issue:5"]);
+    for (const link of linksRow.links ?? []) {
+      link.onPress();
+    }
+    expect(openUrl.mock.calls.map(([url]) => url)).toEqual([
+      "https://git.acme.dev/issues/4",
+      "https://git.acme.dev/issues/5",
+    ]);
+
+    openUrl.mockClear();
+
+    const portsRow = model.rows.find((r) => r.id === "ports")!;
+    expect(portsRow.links?.map((l) => l.id)).toEqual([
+      "port:web:5173",
+      "port:api:8080",
+      "port:docs:4000",
+    ]);
+    for (const link of portsRow.links ?? []) {
+      link.onPress();
+    }
+    expect(openUrl.mock.calls.map(([url]) => url)).toEqual([
+      "https://web.acme.dev",
+      "https://api.acme.dev",
+      "https://docs.acme.dev",
+    ]);
+  });
 });

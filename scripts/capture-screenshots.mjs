@@ -20,6 +20,92 @@ const outDir = verifyMode
 const port = verifyMode ? 5191 : 5189;
 const baseUrl = `http://127.0.0.1:${port}`;
 
+const onlyArg = process.argv.find((arg) => arg.startsWith("--only="));
+const onlyFile = onlyArg ? onlyArg.slice("--only=".length).trim() : null;
+
+async function prepareScheduleTriggersShot() {
+  const clickChip = (selector) => {
+    const el = document.querySelector(selector);
+    if (el && typeof el.click === "function") {
+      el.click();
+    }
+  };
+  clickChip('[role="button"][aria-label^="Alice Chen"]');
+  clickChip('[role="button"][aria-label^="Carol Wu"]');
+  const buttons = Array.from(document.querySelectorAll('[role="button"], button'));
+  const warningBtn = buttons.find((el) => {
+    const text = (el.textContent || "").trim();
+    return text === "Warning" || text === "警告";
+  });
+  if (warningBtn && typeof warningBtn.click === "function") {
+    warningBtn.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const allEls = Array.from(document.querySelectorAll("div, span"));
+  const recentHeading = allEls.find((el) => {
+    const text = (el.textContent || "").trim();
+    return (
+      (text === "Recent Trigger Runs" || text === "最近触发与熔断记录") && el.children.length === 0
+    );
+  });
+  if (recentHeading && recentHeading.nextElementSibling) {
+    const lastCard =
+      recentHeading.nextElementSibling.lastElementChild || recentHeading.nextElementSibling;
+    lastCard.scrollIntoView({ block: "end", behavior: "instant" });
+    let node = lastCard.parentElement;
+    while (node && node !== document.body) {
+      if (node.scrollHeight > node.clientHeight + 2) {
+        node.scrollTop = node.scrollHeight;
+      }
+      node = node.parentElement;
+    }
+  }
+}
+
+async function prepareOneLineBotCreateShot() {
+  const input = document.querySelector('[data-testid="bot-editor-one-line-input"]');
+  if (input) {
+    const prompt =
+      "Review Acme TypeScript PRs for async race conditions, auth guards, and concise rollback notes.";
+    const inputSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    const textareaSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    if (input instanceof window.HTMLTextAreaElement && textareaSetter) {
+      textareaSetter.call(input, prompt);
+    } else if (inputSetter) {
+      inputSetter.call(input, prompt);
+    } else {
+      input.value = prompt;
+    }
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const btn = document.querySelector('[data-testid="bot-editor-one-line-generate"]');
+  if (btn && typeof btn.click === "function") {
+    btn.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  if (input) {
+    const card = input.closest("div")?.parentElement ?? input;
+    card.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+}
+
+async function prepareBotLearningTabShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const toggle = document.querySelector('[data-testid="evolution-diff-toggle-prop-acme-agents-1"]');
+  if (toggle && typeof toggle.click === "function") {
+    toggle.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
@@ -29,13 +115,34 @@ const SHOTS = [
     height: 820,
   },
   {
+    query: "view=bot-editor",
+    file: "bot-create-one-line.png",
+    width: 720,
+    height: 860,
+    beforeCapture: prepareOneLineBotCreateShot,
+  },
+  {
+    query: "view=bot-learning",
+    file: "bot-learning-tab.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningTabShot,
+  },
+  {
+    query: "view=bots&inspectorTab=runtime",
+    file: "bots-schedule-triggers.png",
+    width: 1280,
+    height: 1620,
+    beforeCapture: prepareScheduleTriggersShot,
+  },
+  {
     query: "view=bot-graph&tab=topology",
     file: "bot-graph-topology.png",
     width: 1280,
     height: 820,
   },
   {
-    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    query: "view=bot-graph&tab=task_flow",
     file: "bot-graph-flow.png",
     width: 1280,
     height: 820,
@@ -60,8 +167,58 @@ const VERIFY_SHOTS = [
     width: 340,
     height: 520,
   },
+  {
+    query: "view=sidebar&width=280&groupBy=bot",
+    file: "sidebar-280-bot-dark.png",
+    width: 340,
+    height: 620,
+  },
+  {
+    query: "view=sidebar&width=280&theme=light&groupBy=bot",
+    file: "sidebar-280-bot-light.png",
+    width: 340,
+    height: 620,
+  },
+  {
+    query: "view=sidebar&width=280&showHiddenBots=1",
+    file: "sidebar-280-hidden-dark.png",
+    width: 340,
+    height: 560,
+  },
+  {
+    query: "view=sidebar&width=280&theme=light&showHiddenBots=1",
+    file: "sidebar-280-hidden-light.png",
+    width: 340,
+    height: 560,
+  },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bot-editor",
+    file: "bot-create-one-line-dark.png",
+    width: 720,
+    height: 860,
+    beforeCapture: prepareOneLineBotCreateShot,
+  },
+  {
+    query: "view=bot-learning",
+    file: "bot-learning-tab-dark.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningTabShot,
+  },
+  {
+    query: "view=bots&botId=nightly-curator",
+    file: "bots-hidden-dark.png",
+    width: 1280,
+    height: 820,
+  },
   { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bots&inspectorTab=runtime",
+    file: "bots-runtime-dark.png",
+    width: 1280,
+    height: 1180,
+  },
   {
     query: "view=bot-graph&tab=topology",
     file: "bot-graph-topology-dark.png",
@@ -69,10 +226,28 @@ const VERIFY_SHOTS = [
     height: 820,
   },
   {
-    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    query: "view=bot-graph&tab=task_flow",
     file: "bot-graph-flow-dark.png",
     width: 1280,
     height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=topology&compact=1&lang=en",
+    file: "bot-graph-topology-compact-en.png",
+    width: 390,
+    height: 844,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&compact=1&lang=zh-CN",
+    file: "bot-graph-task-flow-compact-zh.png",
+    width: 390,
+    height: 844,
+  },
+  {
+    query: "view=bots&compact=1",
+    file: "bots-compact.png",
+    width: 390,
+    height: 844,
   },
 ];
 
@@ -181,6 +356,10 @@ async function captureWithPlaywrightPkg(playwrightPkg, shots) {
 
       await page.goto(`${baseUrl}/?${shot.query}`, { waitUntil: "networkidle" });
       await page.waitForTimeout(300);
+      if (typeof shot.beforeCapture === "function") {
+        await page.evaluate(shot.beforeCapture);
+        await page.waitForTimeout(250);
+      }
 
       const errOverlay = await page.evaluate(() => {
         const errEl = document.getElementById("err");
@@ -225,6 +404,15 @@ async function captureWithPlaywrightCli(cliBin, shots) {
       );
       await runPlaywrightCli(cliBin, session, ["reload"], outDir);
       await new Promise((r) => setTimeout(r, 350));
+      if (typeof shot.beforeCapture === "function") {
+        await runPlaywrightCli(
+          cliBin,
+          session,
+          ["eval", `async () => { await (${shot.beforeCapture.toString()})(); return 'ok'; }`],
+          outDir,
+        );
+        await new Promise((r) => setTimeout(r, 250));
+      }
 
       const evalRaw = await runPlaywrightCli(
         cliBin,
@@ -279,7 +467,11 @@ async function main() {
     throw new Error(`Vite CLI entry not found at ${viteEntry}. Run npm ci first.`);
   }
 
-  const shots = verifyMode ? VERIFY_SHOTS : SHOTS;
+  const allShots = verifyMode ? VERIFY_SHOTS : SHOTS;
+  const shots = onlyFile ? allShots.filter((s) => s.file === onlyFile) : allShots;
+  if (shots.length === 0) {
+    throw new Error(`No shot matched --only=${onlyFile}`);
+  }
   const playwrightPkg = await tryLoadPlaywright();
   const playwrightCliBin = !playwrightPkg ? await resolvePlaywrightCliBin() : null;
   if (!playwrightPkg && !playwrightCliBin) {

@@ -13,6 +13,7 @@ import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/u
 import type {
   IdentityColorName,
   SavedSidebarView,
+  SidebarBotCatalogEntry,
   SidebarFacetFilters,
   SidebarPrStateFacet,
   SidebarStatusFacet,
@@ -36,6 +37,8 @@ import {
 import {
   matchesQuickFilter,
   matchesSidebarSearch,
+  SIDEBAR_BOT_MANUAL_KEY,
+  SIDEBAR_BOT_SYSTEM_KEY,
   type SidebarFilterCounts,
   type SidebarGroupBy,
   type SidebarQuickFilter,
@@ -63,7 +66,8 @@ export function countActiveFacetSelections(filters: SidebarFacetFilters): number
     filters.hostIds.length +
     filters.projectKeys.length +
     filters.labels.length +
-    filters.prStates.length
+    filters.prStates.length +
+    (filters.botIds?.length ?? 0)
   );
 }
 
@@ -71,6 +75,8 @@ export interface SavedViewsQuickBarProps {
   savedViews: readonly SavedSidebarView[];
   activeSavedViewId: string | null;
   facetFilters: SidebarFacetFilters;
+  botCatalog?: readonly SidebarBotCatalogEntry[];
+  items?: readonly SidebarWorkspaceItem[];
   isCompactOrTouch: boolean;
   mono: string;
   theme: PluginTheme;
@@ -83,6 +89,8 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
   savedViews,
   activeSavedViewId,
   facetFilters,
+  botCatalog,
+  items,
   isCompactOrTouch,
   mono,
   theme,
@@ -146,15 +154,61 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
       chips.push({ key: `pr:${pr}`, dimension: "prStates", rawValue: pr, label });
     }
 
+    const botById = new Map((botCatalog ?? []).map((b) => [b.botId, b]));
+    const participantById = new Map<
+      string,
+      { name: string; shortName: string | null; isDeleted: boolean }
+    >();
+    for (const item of items ?? []) {
+      for (const participant of item.botAttribution?.allBots ?? []) {
+        if (!participantById.has(participant.botId)) {
+          participantById.set(participant.botId, {
+            name: participant.name,
+            shortName: participant.shortName ?? null,
+            isDeleted: Boolean(participant.isDeleted),
+          });
+        }
+      }
+    }
+    for (const botId of facetFilters.botIds ?? []) {
+      let label: string;
+      if (botId === SIDEBAR_BOT_SYSTEM_KEY) {
+        label = t("sidebarView.groupBot");
+      } else if (botId === SIDEBAR_BOT_MANUAL_KEY) {
+        label = t("filterSheet.botManual");
+      } else {
+        const matched = botById.get(botId);
+        const participant = participantById.get(botId);
+        const baseLabel =
+          matched?.shortName ||
+          matched?.name ||
+          participant?.shortName ||
+          participant?.name ||
+          botId;
+        label =
+          !matched && participant?.isDeleted
+            ? t("sidebarView.groupBotDeletedSuffix", { name: baseLabel })
+            : baseLabel;
+      }
+      chips.push({ key: `bot:${botId}`, dimension: "botIds", rawValue: botId, label });
+    }
+
     return chips;
-  }, [facetFilters, t]);
+  }, [botCatalog, facetFilters, items, t]);
 
   if (savedViews.length === 0 && activeFacetChips.length === 0) {
     return null;
   }
 
   return (
-    <View style={styles.quickBarWrap}>
+    <ScrollView
+      testID="sidebar-saved-views-quick-bar"
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      style={styles.quickBarScroll}
+      contentContainerStyle={styles.quickBarWrap}
+    >
       {savedViews.map((view) => {
         const selected = activeSavedViewId === view.id;
         return (
@@ -187,7 +241,7 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
             />
           ))
         : null}
-    </View>
+    </ScrollView>
   );
 });
 
@@ -306,6 +360,7 @@ export interface SidebarFilterSheetProps {
   savedViews: readonly SavedSidebarView[];
   activeSavedViewId: string | null;
   labelColorsByHost: ReadonlyMap<string, ReadonlyMap<string, IdentityColorName>>;
+  botCatalog?: readonly SidebarBotCatalogEntry[];
   compactLayout: boolean;
   isCompactOrTouch: boolean;
   maxScrollHeight?: number;
@@ -331,6 +386,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
   savedViews,
   activeSavedViewId,
   labelColorsByHost,
+  botCatalog,
   compactLayout,
   isCompactOrTouch,
   maxScrollHeight,
@@ -432,6 +488,40 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
     return Array.from(set);
   }, [facetFilters.labels, labelTaxonomy]);
 
+  const botOptions = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; isDeleted?: boolean }>();
+    for (const entry of botCatalog ?? []) {
+      map.set(entry.botId, {
+        id: entry.botId,
+        label: entry.shortName || entry.name,
+      });
+    }
+    for (const item of items) {
+      for (const participant of item.botAttribution?.allBots ?? []) {
+        if (!map.has(participant.botId)) {
+          map.set(participant.botId, {
+            id: participant.botId,
+            label: participant.shortName || participant.name,
+            isDeleted: participant.isDeleted,
+          });
+        }
+      }
+    }
+    for (const botId of facetFilters.botIds ?? []) {
+      if (botId !== SIDEBAR_BOT_SYSTEM_KEY && botId !== SIDEBAR_BOT_MANUAL_KEY && !map.has(botId)) {
+        map.set(botId, { id: botId, label: botId });
+      }
+    }
+    const dynamicEntries = Array.from(map.values()).sort(
+      (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+    );
+    return [
+      ...dynamicEntries,
+      { id: SIDEBAR_BOT_SYSTEM_KEY, label: t("sidebarView.groupBot") },
+      { id: SIDEBAR_BOT_MANUAL_KEY, label: t("filterSheet.botManual") },
+    ];
+  }, [botCatalog, facetFilters.botIds, items, t]);
+
   const facetCounts = useMemo(
     () =>
       computeFacetCounts(scopedItems, facetFilters, {
@@ -440,8 +530,9 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
         projectKeys: projectOptions,
         labels: allLabelCountTokens,
         prStates: ALL_PR_STATE_FACETS,
+        botIds: botOptions.map((b) => b.id),
       }),
-    [allLabelCountTokens, facetFilters, hostOptions, projectOptions, scopedItems],
+    [allLabelCountTokens, botOptions, facetFilters, hostOptions, projectOptions, scopedItems],
   );
 
   const hasAnyActiveFilter =
@@ -494,6 +585,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
         projectKeys: [...facetFilters.projectKeys],
         labels: [...facetFilters.labels],
         prStates: [...facetFilters.prStates],
+        botIds: [...(facetFilters.botIds ?? [])],
       },
       groupBy,
       updatedAt: nowIso,
@@ -590,7 +682,6 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
         id: "bot",
         label: t("sidebarView.filterBot"),
         count: quickFilterCounts.bot,
-        mono: true,
       },
     ],
     [quickFilterCounts, t],
@@ -641,8 +732,10 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
   return (
     <View
       ref={sheetRef}
+      testID="sidebar-filter-sheet"
       style={[
         styles.sheetContainer,
+        !isCompactOrTouch && styles.sheetContainerDesktop,
         {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
@@ -677,6 +770,8 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
       </View>
 
       <ScrollView
+        testID="sidebar-filter-sheet-scroll"
+        showsVerticalScrollIndicator={true}
         keyboardShouldPersistTaps="handled"
         style={[
           styles.sheetScroll,
@@ -911,6 +1006,49 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
                 </View>
               </View>
             ) : null}
+          </View>
+        ) : null}
+
+        {/* 6. Dispatched Bot Facets */}
+        {botOptions.length > 0 ? (
+          <View style={styles.dimensionBlock}>
+            <Text style={[styles.dimensionHeading, { color: theme.colors.foregroundMuted }]}>
+              {t("filterSheet.botSection")}
+            </Text>
+            <View style={styles.chipsWrap}>
+              {botOptions.map((bot) => {
+                const selected = (facetFilters.botIds ?? []).includes(bot.id);
+                const count = facetCounts.botIds?.[bot.id] ?? 0;
+                if (
+                  !selected &&
+                  count === 0 &&
+                  bot.id !== SIDEBAR_BOT_MANUAL_KEY &&
+                  bot.id !== SIDEBAR_BOT_SYSTEM_KEY
+                ) {
+                  return null;
+                }
+                return (
+                  <FacetOptionChip
+                    key={bot.id}
+                    label={
+                      bot.isDeleted
+                        ? t("sidebarView.groupBotDeletedSuffix", { name: bot.label })
+                        : bot.label
+                    }
+                    count={count}
+                    selected={selected}
+                    isCompactOrTouch={isCompactOrTouch}
+                    mono={mono}
+                    theme={theme}
+                    onPress={() =>
+                      updateFacets({
+                        botIds: toggleArrayToken(facetFilters.botIds ?? [], bot.id),
+                      })
+                    }
+                  />
+                );
+              })}
+            </View>
           </View>
         ) : null}
 
@@ -1154,9 +1292,12 @@ const SavedViewRowItem = memo(function SavedViewRowItem({
 export { EMPTY_SIDEBAR_FACET_FILTERS };
 
 const styles = StyleSheet.create({
+  quickBarScroll: {
+    flexGrow: 0,
+  },
   quickBarWrap: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     alignItems: "center",
     gap: 4,
     paddingTop: 2,
@@ -1176,7 +1317,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   sheetContainer: {
-    marginHorizontal: 8,
+    width: "100%",
     marginTop: 4,
     borderRadius: 8,
     borderWidth: 1,
@@ -1184,6 +1325,11 @@ const styles = StyleSheet.create({
     minHeight: 0,
     overflow: "hidden",
     zIndex: 45,
+  },
+  sheetContainerDesktop: {
+    width: 480,
+    maxWidth: "100%",
+    alignSelf: "flex-start",
   },
   sheetHeader: {
     flexDirection: "row",

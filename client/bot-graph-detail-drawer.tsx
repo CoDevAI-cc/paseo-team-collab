@@ -1,13 +1,15 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   openExternalUrl,
   type PluginHostProps,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Loading, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTaskDurationCompact,
+  normalizeAcceptanceCriteria,
+  resolveThreadWaitingDurationMs,
   SYSTEM_BOT_DEFAULT_EMAIL,
   type BotGraphPendingPermissionEntry,
   type BotGraphTaskFlowNode,
@@ -15,14 +17,30 @@ import {
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
+  type BotGraphTopologyHandoffTargetNode,
   type BotGraphTopologyMemberNode,
   type BotGraphTopologyPayload,
+  type BotGraphTopologyTaskNode,
+  type BotGraphTopologyThreadNode,
   type BotGraphTopologyTriggerNode,
   type BotGraphTopologyWorkspaceGroup,
+  type BotTaskCompletedItem,
+  type BotTaskDelegationRun,
+  type BotTaskDetail,
+  type BotTaskExecutionProgress,
+  type BotTaskExecutorKind,
+  type BotTaskProgress,
   type TriagePermissionSummary,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
+import {
+  buildMemberLifecycleSegments,
+  getGraphThreadKindLabelKey,
+  getGraphThreadLifecycleLabelKey,
+  getTopologyEdgeKindLabelKey,
+} from "./bot-topology-view.js";
 import {
   getAgentRuntimeStatusLabelKey,
   getAnyBotOrTaskStatusLabelKey,
@@ -31,7 +49,7 @@ import {
   getBotTaskStatusTone,
   getGraphEdgeItemKindLabelKey,
 } from "./bot-task-timeline-card.js";
-import { openHostBotWorkbench } from "./host-registry.js";
+import { getCachedBotName, getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
@@ -39,6 +57,9 @@ export type BotGraphSelection =
   | { kind: "member"; member: BotGraphTopologyMemberNode }
   | { kind: "trigger"; trigger: BotGraphTopologyTriggerNode }
   | { kind: "bot"; bot: BotGraphTopologyBotNode }
+  | { kind: "thread"; thread: BotGraphTopologyThreadNode }
+  | { kind: "topology_task"; task: BotGraphTopologyTaskNode }
+  | { kind: "handoff_target"; target: BotGraphTopologyHandoffTargetNode }
   | { kind: "workspace"; workspace: BotGraphTopologyWorkspaceGroup }
   | { kind: "agent"; agent: BotGraphTopologyAgentSummary }
   | { kind: "archived_agents"; workspace: BotGraphTopologyWorkspaceGroup }
@@ -56,13 +77,67 @@ export interface BotGraphDetailDrawerProps {
   layout: PluginHostProps["layout"];
   navigation?: PluginScreenProps["navigation"];
   onClose(): void;
-  onOpenTaskFlow(rootTaskId: string, taskId?: string | null): void;
-  onLocateInTopology(params: { rootTaskId?: string | null; nodeKey?: string | null }): void;
+  onOpenTaskFlow(rootTaskId: string | readonly string[], taskId?: string | null): void;
+  onLocateInTopology(params: {
+    rootTaskId?: string | null;
+    rootTaskIds?: readonly string[] | null;
+    nodeKey?: string | null;
+  }): void;
   onPermissionCompleted(): void;
 }
 
 function isHttpUrl(ref: string): boolean {
   return /^https?:\/\//i.test(ref.trim());
+}
+
+function computeExecutionTotals(exec: BotTaskExecutionProgress | undefined): {
+  active: number;
+  done: number;
+  failed: number;
+  total: number;
+} {
+  if (!exec) {
+    return { active: 0, done: 0, failed: 0, total: 0 };
+  }
+  const active = exec.agentActive + exec.delegationActive + exec.handoffActive;
+  const done = exec.agentTerminal + exec.delegationSettled + exec.handoffSettled;
+  const failed = exec.agentFailed + exec.delegationFailed;
+  return { active, done, failed, total: active + done };
+}
+
+function getRatioPct(done: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+}
+
+function getDrawerExecutorMeta(kind: BotTaskExecutorKind) {
+  if (kind === "bot") {
+    return { icon: "Bot" as const, labelKey: "bots.tasksExecutorBot" as const };
+  }
+  if (kind === "agent") {
+    return { icon: "Terminal" as const, labelKey: "bots.tasksExecutorAgent" as const };
+  }
+  if (kind === "member") {
+    return { icon: "Users" as const, labelKey: "bots.tasksExecutorMember" as const };
+  }
+  return { icon: "CheckSquare" as const, labelKey: "bots.tasksExecutorSelf" as const };
+}
+
+function getDrawerSecondaryExecutorLabelKey(kind: BotTaskExecutorKind) {
+  if (kind === "agent") return "bots.tasksExecutorSecondaryAgent" as const;
+  if (kind === "bot") return "bots.tasksExecutorSecondaryBot" as const;
+  if (kind === "member") return "bots.tasksExecutorSecondaryMember" as const;
+  return null;
+}
+
+function formatShortTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
 }
 
 export function BotGraphDetailDrawer({
@@ -81,7 +156,66 @@ export function BotGraphDetailDrawer({
   onPermissionCompleted,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
+
+  const [taskDetail, setTaskDetail] = useState<BotTaskDetail | null>(null);
+  const [taskDetailForKey, setTaskDetailForKey] = useState<string | null>(null);
+  const [loadingTaskDetail, setLoadingTaskDetail] = useState(false);
+
+  const mountedRef = useRef(true);
+  const taskDetailSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  let selectedTaskId: string | null = null;
+  if (selection?.kind === "task_node" || selection?.kind === "topology_task") {
+    selectedTaskId = selection.task.taskId;
+  }
+  const activeTaskKey = selectedTaskId ? `${hostId}:${selectedTaskId}` : null;
+
+  useEffect(() => {
+    const seq = ++taskDetailSeqRef.current;
+    setTaskDetail(null);
+    setTaskDetailForKey(null);
+    if (!selectedTaskId || !hostId) {
+      setLoadingTaskDetail(false);
+      return;
+    }
+    const hostEntry = getTeamCollabHostEntry(hostId);
+    if (!hostEntry?.getBotTask) {
+      setLoadingTaskDetail(false);
+      return;
+    }
+    setLoadingTaskDetail(true);
+    void hostEntry
+      .getBotTask({
+        actorMemberId: actorMemberId ?? undefined,
+        taskId: selectedTaskId,
+      })
+      .then((res) => {
+        if (!mountedRef.current || seq !== taskDetailSeqRef.current) return;
+        setTaskDetail(res.found && res.detail ? res.detail : null);
+        setTaskDetailForKey(activeTaskKey);
+      })
+      .catch(() => {
+        if (!mountedRef.current || seq !== taskDetailSeqRef.current) return;
+        setTaskDetail(null);
+        setTaskDetailForKey(activeTaskKey);
+      })
+      .finally(() => {
+        if (mountedRef.current && seq === taskDetailSeqRef.current) {
+          setLoadingTaskDetail(false);
+        }
+      });
+  }, [activeTaskKey, hostId, selectedTaskId, actorMemberId]);
+
+  const activeDetail = activeTaskKey && taskDetailForKey === activeTaskKey ? taskDetail : null;
 
   if (!selection) {
     return null;
@@ -95,6 +229,12 @@ export function BotGraphDetailDrawer({
   let headerTitle = t("botGraph.drawerTitle");
   if (selection.kind === "bot") {
     headerTitle = selection.bot.name;
+  } else if (selection.kind === "thread") {
+    headerTitle = selection.thread.title || t("botGraph.threadNodeTitle");
+  } else if (selection.kind === "topology_task") {
+    headerTitle = selection.task.title;
+  } else if (selection.kind === "handoff_target") {
+    headerTitle = selection.target.label;
   } else if (selection.kind === "member") {
     headerTitle = selection.member.name;
   } else if (selection.kind === "trigger") {
@@ -106,10 +246,9 @@ export function BotGraphDetailDrawer({
   } else if (selection.kind === "archived_agents") {
     headerTitle = `${selection.workspace.name} (+${selection.workspace.archivedCount})`;
   } else if (selection.kind === "edge") {
-    headerTitle =
-      selection.edge.kind === "bot_bot_history_30d"
-        ? t("botGraph.edgeHistoryTitle")
-        : t("botGraph.edgeActiveTitle");
+    const isHistEdge =
+      selection.edge.layer === "history_30d" || selection.edge.kind === "bot_bot_history_30d";
+    headerTitle = isHistEdge ? t("botGraph.edgeHistoryTitle") : t("botGraph.edgeActiveTitle");
   } else if (selection.kind === "task_node") {
     headerTitle = selection.task.title;
   }
@@ -163,42 +302,565 @@ export function BotGraphDetailDrawer({
       owner,
     );
 
+  const resolveBotName = (targetBotId: string): string | undefined => {
+    const cleanId = targetBotId.trim();
+    if (!cleanId) return undefined;
+    const fromTopo = topology?.bots.find((x) => x.botId === cleanId)?.name?.trim();
+    if (fromTopo) return fromTopo;
+    const fromLane = flow?.lanes.find((l) => l.botId === cleanId)?.botName?.trim();
+    if (fromLane) return fromLane;
+    const fromFlowTask = flow?.tasks.find((tk) => tk.ownerBotId === cleanId)?.ownerBotName?.trim();
+    if (fromFlowTask) return fromFlowTask;
+    return getCachedBotName(hostId, cleanId) ?? undefined;
+  };
+
+  const resolveGraphNodeLabel = (nodeKey: string): string => {
+    const matchedBot = topology?.bots.find((b) => b.nodeKey === nodeKey);
+    if (matchedBot) return matchedBot.name;
+    const matchedThread = (topology?.threads ?? []).find((thr) => thr.nodeKey === nodeKey);
+    if (matchedThread) return matchedThread.title;
+    const matchedTask = (topology?.tasks ?? []).find((tk) => tk.nodeKey === nodeKey);
+    if (matchedTask) return matchedTask.title;
+    const matchedHandoff = (topology?.handoffTargets ?? []).find((ht) => ht.nodeKey === nodeKey);
+    if (matchedHandoff) return matchedHandoff.label;
+    for (const wg of topology?.workspaceGroups ?? []) {
+      if (wg.nodeKey === nodeKey) return wg.name;
+      const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === nodeKey);
+      if (activeAg) return activeAg.title;
+      const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === nodeKey);
+      if (archivedAg) return archivedAg.title;
+    }
+    const matchedMember = topology?.members.find((m) => m.nodeKey === nodeKey);
+    if (matchedMember) return matchedMember.name;
+    const matchedTrigger = topology?.triggers.find((tr) => tr.nodeKey === nodeKey);
+    if (matchedTrigger) return matchedTrigger.label;
+    return nodeKey;
+  };
+
+  const renderDelegationRuns = (
+    runs: readonly BotTaskDelegationRun[],
+    labelKey: "bots.tasksDelegationInboundLabel" | "bots.tasksDelegationOutboundLabel",
+  ) =>
+    runs.map((run) => {
+      const isFailed = run.status === "failed" || run.status === "canceled";
+      return (
+        <View
+          key={`${labelKey}:${run.delegationId}`}
+          style={[
+            styles.itemCard,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: isFailed ? theme.colors.statusDanger : theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.metaChips}>
+            <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foreground }}>
+              {`${t(labelKey)} · ${t("bots.tasksDelegationAttempt", { index: run.attemptIndex })}`}
+            </Text>
+            <Text
+              style={{
+                fontSize: 10,
+                color: isFailed ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+              }}
+            >
+              {formatStatusText(run.status)}
+            </Text>
+            {run.verdict ? (
+              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.accent }}>
+                {run.verdict}
+              </Text>
+            ) : null}
+            {run.durationMs !== null && run.durationMs !== undefined ? (
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {formatTaskDurationCompact(run.durationMs)}
+              </Text>
+            ) : null}
+            <Text
+              style={{
+                fontSize: 10,
+                color: run.callbackDelivered
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted,
+              }}
+            >
+              {t(
+                run.callbackDelivered
+                  ? "bots.tasksDelegationCallbackDelivered"
+                  : "bots.tasksDelegationCallbackPending",
+              )}
+            </Text>
+          </View>
+          {run.resultSummary ? (
+            <Text numberOfLines={2} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {run.resultSummary}
+            </Text>
+          ) : null}
+        </View>
+      );
+    });
+
+  const renderThreeSectionProgress = (input: {
+    progress: BotTaskProgress | undefined;
+    isSubtreePendingRollup: boolean;
+    criteriaItems: ReturnType<typeof normalizeAcceptanceCriteria>;
+    progressNoteEvents: NonNullable<BotTaskDetail["events"]>;
+    childRows: ReadonlyArray<{
+      taskId: string;
+      title: string;
+      status: BotGraphTaskFlowNode["status"];
+      ownerBotId: string;
+      driftState?: BotGraphTaskFlowNode["driftState"];
+    }>;
+    completedItems: BotTaskCompletedItem[];
+    inboundRuns: readonly BotTaskDelegationRun[];
+    outboundRuns: readonly BotTaskDelegationRun[];
+  }) => {
+    const subtree = input.progress?.subtree;
+    const execTotals = computeExecutionTotals(input.progress?.execution);
+    return (
+      <>
+        {/* Fixed 3-Section Layout: 1. Self Progress */}
+        <View
+          testID="bot-graph-drawer-section-self"
+          style={[
+            styles.progressSectionCard,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.rowBetween}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <Icon name="ListChecks" size={12} color={theme.colors.accent} />
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.drawerSectionSelf")}
+              </Text>
+            </View>
+            {(input.progress?.self.acceptanceTotal ?? input.criteriaItems.length) > 0 ? (
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("bots.tasksChecklistProgress", {
+                  done:
+                    input.progress?.self.acceptanceDone ??
+                    input.criteriaItems.filter((c) => c.done).length,
+                  total: input.progress?.self.acceptanceTotal ?? input.criteriaItems.length,
+                })}
+              </Text>
+            ) : null}
+          </View>
+
+          {loadingTaskDetail && !activeDetail ? <Loading /> : null}
+
+          {input.criteriaItems.length > 0 ? (
+            <View style={styles.sectionListGap}>
+              {input.criteriaItems.map((criterion) => (
+                <View key={criterion.id} style={styles.criterionRow}>
+                  <Icon
+                    name={criterion.done ? "CheckSquare" : "Square"}
+                    size={12}
+                    color={
+                      criterion.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted
+                    }
+                  />
+                  <Text
+                    testID={`bot-graph-drawer-criterion-${criterion.id}`}
+                    style={{
+                      flex: 1,
+                      fontSize: 11,
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {criterion.text}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {input.progressNoteEvents.length > 0 ? (
+            <View style={styles.sectionListGap}>
+              {input.progressNoteEvents.map((ev) => (
+                <View
+                  key={ev.eventId}
+                  style={[
+                    styles.noteCard,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+                    {ev.summary}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {formatShortTime(ev.createdAt)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {input.progressNoteEvents.length === 0 && input.progress?.self.lastNote ? (
+            <View
+              style={[
+                styles.noteCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+                {input.progress.self.lastNote.text}
+              </Text>
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {formatShortTime(input.progress.self.lastNote.at)}
+              </Text>
+            </View>
+          ) : null}
+
+          {!loadingTaskDetail &&
+          input.criteriaItems.length === 0 &&
+          input.progressNoteEvents.length === 0 &&
+          !input.progress?.self.lastNote ? (
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptySelf")}
+            </Text>
+          ) : null}
+        </View>
+
+        {/* Fixed 3-Section Layout: 2. Subtree Progress (PR #69 R1 LOW: strictly server-filtered) */}
+        <View
+          testID="bot-graph-drawer-section-subtree"
+          style={[
+            styles.progressSectionCard,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.rowBetween}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <Icon name="Layers" size={12} color={theme.colors.accent} />
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.drawerSectionSubtree")}
+              </Text>
+            </View>
+            {input.isSubtreePendingRollup ? (
+              <View
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("botGraph.subtreePendingConfirmBadge")}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {subtree && subtree.total > 0 ? (
+            <View style={styles.sectionListGap}>
+              <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
+                {t("bots.tasksProgressSummary", {
+                  done: subtree.done,
+                  total: subtree.effectiveTotal,
+                  execDone: execTotals.done,
+                  execTotal: execTotals.total,
+                })}
+              </Text>
+              <View style={styles.dualTrackRow}>
+                <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
+                  <View
+                    style={[
+                      styles.progressFill,
+                      {
+                        width: `${getRatioPct(subtree.done, subtree.effectiveTotal)}%`,
+                        backgroundColor:
+                          subtree.blocked > 0
+                            ? theme.colors.statusDanger
+                            : theme.colors.statusSuccess,
+                      },
+                    ]}
+                  />
+                </View>
+                <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
+                  <View
+                    style={[
+                      styles.progressFill,
+                      {
+                        width: `${getRatioPct(execTotals.done, execTotals.total)}%`,
+                        backgroundColor:
+                          execTotals.failed > 0 ? theme.colors.statusDanger : theme.colors.accent,
+                      },
+                    ]}
+                  />
+                </View>
+              </View>
+              <View style={styles.metaChips}>
+                {subtree.cancelled > 0 ? (
+                  <View
+                    style={[
+                      styles.pill,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                      {t("bots.tasksProgressCancelledChip", { count: subtree.cancelled })}
+                    </Text>
+                  </View>
+                ) : null}
+                {subtree.truncated ? (
+                  <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                    {t("bots.tasksSubtreeTruncatedHint")}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+
+          {subtree && subtree.blockedReasons.length > 0 ? (
+            <View style={styles.sectionListGap}>
+              {subtree.blockedReasons.map((blocker) => (
+                <View
+                  key={blocker.taskId}
+                  testID={`bot-graph-drawer-subtree-blocker-${blocker.taskId}`}
+                  style={[
+                    styles.blockerCallout,
+                    {
+                      backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
+                    },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
+                  <Text style={{ fontSize: 11, color: theme.colors.statusDanger, flex: 1 }}>
+                    {`${blocker.ownerBotName} · ${blocker.title}: ${blocker.reason}`}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {subtree && subtree.blocked > 0 && subtree.blockedReasons.length === 0 ? (
+            <View
+              testID="bot-graph-drawer-subtree-blocked-generic"
+              style={[
+                styles.blockerCallout,
+                {
+                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
+                },
+              ]}
+            >
+              <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
+              <Text style={{ fontSize: 11, color: theme.colors.statusDanger, flex: 1 }}>
+                {t("bots.tasksSubtreeBlockedCount", { count: subtree.blocked })}
+              </Text>
+            </View>
+          ) : null}
+
+          {input.childRows.length > 0 ? (
+            <View style={styles.sectionListGap}>
+              {input.childRows.map((child) => {
+                const childTone = getBotTaskStatusTone(child.status, theme);
+                return (
+                  <View
+                    key={child.taskId}
+                    style={[
+                      styles.childRow,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <View style={[styles.statusDot, { backgroundColor: childTone }]} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ flex: 1, fontSize: 11, color: theme.colors.foreground }}
+                    >
+                      {child.title}
+                    </Text>
+                    <Text style={{ fontSize: 10, color: childTone }}>
+                      {t(getBotTaskStatusLabelKey(child.status))}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {(!subtree || subtree.total === 0) &&
+          input.childRows.length === 0 &&
+          !loadingTaskDetail ? (
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptySubtree")}
+            </Text>
+          ) : null}
+        </View>
+
+        {/* Fixed 3-Section Layout: 3. Completed Items */}
+        <View
+          testID="bot-graph-drawer-section-completed"
+          style={[
+            styles.progressSectionCard,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.rowBetween}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <Icon name="CheckSquare" size={12} color={theme.colors.statusSuccess} />
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.drawerSectionCompleted")}
+              </Text>
+            </View>
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {`(${input.completedItems.length})`}
+            </Text>
+          </View>
+
+          {loadingTaskDetail && !activeDetail && input.completedItems.length === 0 ? (
+            <Loading />
+          ) : null}
+
+          {input.completedItems.length > 0 ? (
+            <View style={styles.sectionListGap}>
+              {input.completedItems.map((item) => {
+                const isDelegation = item.source === "delegation";
+                const url = !isDelegation && isHttpUrl(item.ref);
+                let iconName: "ArrowRightLeft" | "GitPullRequest" | "FileText" = "FileText";
+                if (isDelegation) {
+                  iconName = "ArrowRightLeft";
+                } else if (item.kind === "pr") {
+                  iconName = "GitPullRequest";
+                }
+                return (
+                  <View
+                    key={item.id}
+                    style={[
+                      styles.itemCard,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <View style={styles.rowBetween}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
+                        <Icon name={iconName} size={11} color={theme.colors.accent} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "500",
+                            color: theme.colors.foreground,
+                            flex: 1,
+                          }}
+                        >
+                          {item.label}
+                        </Text>
+                      </View>
+                      {item.isPriorAttempt ? (
+                        <View
+                          style={[
+                            styles.pill,
+                            {
+                              borderColor: theme.colors.statusWarning,
+                              backgroundColor: theme.colors.surface0,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 10,
+                              fontWeight: "600",
+                              color: theme.colors.statusWarning,
+                            }}
+                          >
+                            {t("bots.tasksPriorDeliveryBadge")}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    {!isDelegation && item.ref ? (
+                      <View style={styles.rowBetween}>
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}
+                        >
+                          {item.ref}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            if (url) {
+                              void openExternalUrl(item.ref.trim());
+                            } else {
+                              copyText(item.ref);
+                              toast.show(t("botGraph.copiedRefToast"), { variant: "success" });
+                            }
+                          }}
+                          style={[
+                            styles.smallBtn,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface0,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name={url ? "ExternalLink" : "Copy"}
+                            size={11}
+                            color={theme.colors.accent}
+                          />
+                          <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                            {url ? t("botGraph.openLinkAction") : t("botGraph.copyRefAction")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {input.completedItems.length === 0 && !loadingTaskDetail ? (
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptyCompleted")}
+            </Text>
+          ) : null}
+        </View>
+
+        {input.inboundRuns.length > 0 || input.outboundRuns.length > 0 ? (
+          <View testID="bot-graph-drawer-delegation-runs" style={styles.sectionBlock}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("bots.tasksDelegationRunsSection")}
+            </Text>
+            {renderDelegationRuns(input.inboundRuns, "bots.tasksDelegationInboundLabel")}
+            {renderDelegationRuns(input.outboundRuns, "bots.tasksDelegationOutboundLabel")}
+          </View>
+        ) : null}
+      </>
+    );
+  };
+
   const renderBody = () => {
     if (selection.kind === "member") {
       const m = selection.member;
+      const lifecycleSegments = buildMemberLifecycleSegments(m, t);
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
-            <View
-              style={[
-                styles.pill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {translateCount(
-                  t,
-                  m.activeBotCount,
-                  "botGraph.memberBotsCountOne",
-                  "botGraph.memberBotsCount",
-                )}
-              </Text>
-            </View>
-            <View
-              style={[
-                styles.pill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {translateCount(
-                  t,
-                  m.activeTaskCount,
-                  "botGraph.activeTasksCountOne",
-                  "botGraph.activeTasksCount",
-                )}
-              </Text>
-            </View>
+            {lifecycleSegments.map((seg) => {
+              let borderColor = theme.colors.border;
+              let textColor = theme.colors.foreground;
+              if (seg.tone === "accent") {
+                borderColor = theme.colors.accent;
+                textColor = theme.colors.accent;
+              } else if (seg.tone === "warning") {
+                borderColor = theme.colors.statusWarning;
+                textColor = theme.colors.statusWarning;
+              } else if (seg.tone === "danger") {
+                borderColor = theme.colors.statusDanger;
+                textColor = theme.colors.statusDanger;
+              } else if (seg.tone === "muted") {
+                textColor = theme.colors.foregroundMuted;
+              }
+              return (
+                <View
+                  key={seg.key}
+                  style={[styles.pill, { borderColor, backgroundColor: theme.colors.surface0 }]}
+                >
+                  <Text style={{ fontSize: 11, color: textColor }}>{seg.label}</Text>
+                </View>
+              );
+            })}
           </View>
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>@{m.memberId}</Text>
         </View>
@@ -308,6 +970,22 @@ export function BotGraphDetailDrawer({
                 )}
               </Text>
             </View>
+            {b.hidden ? (
+              <View
+                testID={`bot-graph-drawer-hidden-${b.botId}`}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {t("bots.hiddenBadge")}
+                </Text>
+              </View>
+            ) : null}
             {b.driftAlertTaskCount > 0 ? (
               <View
                 style={[
@@ -328,6 +1006,27 @@ export function BotGraphDetailDrawer({
                 </Text>
               </View>
             ) : null}
+            {(b.pendingConfirmTaskCount ?? 0) > 0 ? (
+              <View
+                testID={`bot-graph-drawer-pending-confirm-${b.botId}`}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {translateCount(
+                    t,
+                    b.pendingConfirmTaskCount ?? 0,
+                    "botGraph.pendingConfirmCountOne",
+                    "botGraph.pendingConfirmCount",
+                  )}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           <View style={styles.actionRow}>
@@ -338,6 +1037,7 @@ export function BotGraphDetailDrawer({
                 openHostBotWorkbench({
                   hostId,
                   botId: b.botId,
+                  ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
                   ...(b.primaryThreadId ? { threadId: b.primaryThreadId } : {}),
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
@@ -347,8 +1047,8 @@ export function BotGraphDetailDrawer({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Icon name="ExternalLink" size={12} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+              <Icon name="ExternalLink" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                 {t("botGraph.openThreadAction")}
               </Text>
             </Pressable>
@@ -359,6 +1059,7 @@ export function BotGraphDetailDrawer({
                 openHostBotWorkbench({
                   hostId,
                   botId: b.botId,
+                  ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
                   inspectorTab: "tasks",
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
@@ -406,6 +1107,149 @@ export function BotGraphDetailDrawer({
               }));
             }
             return renderPermissionEntries(botPermissionEntries, null, botOwner);
+          })()}
+
+          {(() => {
+            const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
+            const threadSectionCount = Math.max(b.activeThreadCount ?? 0, allBotThreads.length);
+            const truncatedCount = Math.max(0, threadSectionCount - allBotThreads.length);
+            return (
+              <View testID="bot-graph-drawer-bot-threads" style={styles.sectionBlock}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("botGraph.botThreadsSection", { count: threadSectionCount })}
+                </Text>
+                {allBotThreads.length === 0 ? (
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.botThreadsEmptyHint")}
+                  </Text>
+                ) : (
+                  allBotThreads.map((thr) => {
+                    const waitMs = resolveThreadWaitingDurationMs(thr, topology?.generatedAt);
+                    let statusHint: string | null = null;
+                    let statusColor = theme.colors.foregroundMuted;
+                    if (thr.runtimeStatus === "waiting_permission") {
+                      statusHint = t("botGraph.runtimeStatusWaitingPermission");
+                      statusColor = theme.colors.statusDanger;
+                    } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+                      statusHint = t("botGraph.runtimeStatusNeedsInput");
+                      statusColor = theme.colors.statusWarning;
+                    }
+                    const lifecycleColor =
+                      thr.lifecycleState === "ready_to_archive"
+                        ? theme.colors.statusWarning
+                        : theme.colors.accent;
+                    return (
+                      <View
+                        key={thr.threadId}
+                        style={[
+                          styles.itemCard,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: thr.needsReply
+                              ? theme.colors.statusWarning
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <View style={styles.rowBetween}>
+                          <View
+                            style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}
+                          >
+                            <Icon name="MessageSquare" size={11} color={lifecycleColor} />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 12,
+                                fontWeight: "500",
+                                color: theme.colors.foreground,
+                                flex: 1,
+                              }}
+                            >
+                              {thr.title}
+                            </Text>
+                          </View>
+                          {thr.isPrimary ? (
+                            <View
+                              style={[
+                                styles.pill,
+                                {
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface1,
+                                },
+                              ]}
+                            >
+                              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                                {t("botGraph.botThreadPrimaryBadge")}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <View style={styles.rowBetween}>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                              {t(getGraphThreadKindLabelKey(thr.kind))} ·{" "}
+                              <Text style={{ fontSize: 11, color: lifecycleColor }}>
+                                {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
+                              </Text>
+                              {statusHint ? (
+                                <Text style={{ fontSize: 11, color: statusColor }}>
+                                  {" "}
+                                  · {statusHint}
+                                </Text>
+                              ) : null}
+                            </Text>
+                            {waitMs !== null ? (
+                              <Text style={{ fontSize: 10, color: statusColor }}>
+                                {t("botGraph.botThreadWaitingFor", {
+                                  duration: formatTaskDurationCompact(waitMs),
+                                })}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Pressable
+                            testID={`bot-graph-drawer-open-bot-thread-${thr.threadId}`}
+                            accessibilityRole="button"
+                            hitSlop={4}
+                            onPress={() =>
+                              openHostBotWorkbench({
+                                hostId,
+                                botId: b.botId,
+                                ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
+                                threadId: thr.threadId,
+                                ...(actorMemberId ? { actorMemberId } : {}),
+                              })
+                            }
+                            style={[
+                              styles.smallBtn,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          >
+                            <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                            <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                              {t("botGraph.openThreadAction")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    );
+                  })
+                )}
+                {truncatedCount > 0 ? (
+                  <Text
+                    testID="bot-graph-drawer-bot-threads-truncated"
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                  >
+                    {t("botGraph.botThreadsTruncatedHint", {
+                      shown: allBotThreads.length,
+                      total: threadSectionCount,
+                    })}
+                  </Text>
+                ) : null}
+              </View>
+            );
           })()}
 
           {relatedRoots.length > 0 ? (
@@ -508,8 +1352,8 @@ export function BotGraphDetailDrawer({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="Terminal" size={12} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="Terminal" size={12} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("botGraph.openAgentAction")}
                 </Text>
               </Pressable>
@@ -573,8 +1417,8 @@ export function BotGraphDetailDrawer({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Icon name="ExternalLink" size={12} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                <Icon name="ExternalLink" size={12} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
                   {t("botGraph.openWorkspaceAction")}
                 </Text>
               </Pressable>
@@ -672,9 +1516,707 @@ export function BotGraphDetailDrawer({
       );
     }
 
+    if (selection.kind === "thread") {
+      const thr = selection.thread;
+      const waitMs = resolveThreadWaitingDurationMs(thr, topology?.generatedAt);
+      const linkedTasks = (topology?.tasks ?? []).filter((tk) => tk.threadId === thr.threadId);
+      const outboundEdges = (topology?.edges ?? []).filter(
+        (e) => e.fromNodeKey === thr.nodeKey && e.kind !== "thread_task",
+      );
+      let triggerSourceKey:
+        | "bots.tasksTriggerDelegation"
+        | "bots.tasksTriggerSchedule"
+        | "bots.tasksTriggerEvent"
+        | "bots.tasksTriggerUser" = "bots.tasksTriggerUser";
+      if (thr.triggerSource === "delegation") {
+        triggerSourceKey = "bots.tasksTriggerDelegation";
+      } else if (thr.triggerSource === "schedule") {
+        triggerSourceKey = "bots.tasksTriggerSchedule";
+      } else if (thr.triggerSource === "event") {
+        triggerSourceKey = "bots.tasksTriggerEvent";
+      }
+      const lifecycleColor =
+        thr.lifecycleState === "ready_to_archive"
+          ? theme.colors.statusWarning
+          : theme.colors.accent;
+      return (
+        <View style={styles.bodyStack}>
+          <View style={styles.metaChips}>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {t(getGraphThreadKindLabelKey(thr.kind))}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: lifecycleColor, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: lifecycleColor }}>
+                {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {t(getBotRuntimeStatusLabelKey(thr.runtimeStatus))}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t(triggerSourceKey)}
+              </Text>
+            </View>
+            {thr.isPrimary ? (
+              <View
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("botGraph.botThreadPrimaryBadge")}
+                </Text>
+              </View>
+            ) : null}
+            {waitMs !== null ? (
+              <View
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.statusWarning,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Icon name="Clock" size={10} color={theme.colors.statusWarning} />
+                <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                  {t("botGraph.botThreadWaitingFor", {
+                    duration: formatTaskDurationCompact(waitMs),
+                  })}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          <View style={styles.actionRow}>
+            <Pressable
+              testID="bot-graph-drawer-thread-open-workbench-btn"
+              accessibilityRole="button"
+              onPress={() => {
+                const resolvedName = resolveBotName(thr.botId);
+                openHostBotWorkbench({
+                  hostId,
+                  botId: thr.botId,
+                  ...(resolvedName ? { botName: resolvedName } : {}),
+                  threadId: thr.threadId,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                });
+              }}
+              style={[
+                styles.btn,
+                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+              ]}
+            >
+              <Icon name="ExternalLink" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                {t("botGraph.openThreadAction")}
+              </Text>
+            </Pressable>
+            {thr.agentId && navigation?.openAgent ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => navigation.openAgent?.({ agentId: thr.agentId, serverId: hostId })}
+                style={[
+                  styles.btn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Terminal" size={12} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("botGraph.openAgentAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {linkedTasks.length > 0 ? (
+            <View testID="bot-graph-drawer-thread-tasks" style={styles.sectionBlock}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.threadLinkedTasksSection", { count: linkedTasks.length })}
+              </Text>
+              {linkedTasks.map((tk) => (
+                <View
+                  key={tk.taskId}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                    {tk.title}
+                  </Text>
+                  <View style={styles.rowBetween}>
+                    <Text style={{ fontSize: 11, color: getBotTaskStatusTone(tk.status, theme) }}>
+                      {t(getBotTaskStatusLabelKey(tk.status))}
+                    </Text>
+                    <Pressable
+                      testID={`bot-graph-drawer-thread-task-flow-${tk.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => onOpenTaskFlow(tk.rootTaskId, tk.taskId)}
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.accent,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+                        {t("botGraph.viewTaskFlowAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {outboundEdges.length > 0 ? (
+            <View testID="bot-graph-drawer-thread-outbound" style={styles.sectionBlock}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.threadOutboundLinksSection", { count: outboundEdges.length })}
+              </Text>
+              {outboundEdges.map((edge) => (
+                <View
+                  key={edge.edgeKey}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "500",
+                        color: theme.colors.foreground,
+                        flex: 1,
+                      }}
+                    >
+                      {resolveGraphNodeLabel(edge.toNodeKey)}
+                    </Text>
+                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                      {`${t(getTopologyEdgeKindLabelKey(edge.kind))} · ${edge.count}`}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      );
+    }
+
+    if (selection.kind === "topology_task") {
+      const task = selection.task;
+      const ownerBot = topology?.bots.find((b) => b.botId === task.ownerBotId) ?? null;
+      const statusColor = getBotTaskStatusTone(task.status, theme);
+      const executorKind: BotTaskExecutorKind = task.executorKind ?? "self";
+      const executorMeta = getDrawerExecutorMeta(executorKind);
+      const secondaryExecutorKinds = (task.executorKinds ?? []).filter(
+        (kind) => kind !== executorKind && kind !== "self",
+      );
+      const delegationRunCount =
+        activeDetail?.task.delegationRunCount ?? task.delegationRunCount ?? 0;
+      const reopenCount = activeDetail?.task.reopenCount ?? task.reopenCount ?? 0;
+      const depthLimitReached = Boolean(
+        activeDetail?.task.delegationDepthLimitReached ||
+        task.delegationDepthLimitReached ||
+        (activeDetail?.task.delegationDepth ?? task.delegationDepth ?? 0) >= 2,
+      );
+      const effectiveProgress = activeDetail?.task.progress;
+      const subtree = effectiveProgress?.subtree;
+      const effectiveDriftState = activeDetail?.task.driftState ?? task.driftState;
+      const effectiveDriftReason = activeDetail?.task.driftReason ?? task.driftReason ?? null;
+      const isSubtreePendingRollup =
+        effectiveDriftState === "pending_confirm" &&
+        (effectiveDriftReason === "subtree_finished_unconfirmed" ||
+          Boolean(subtree && subtree.settled && !subtree.stuck && subtree.done > 0));
+      const criteriaItems = normalizeAcceptanceCriteria(activeDetail?.task.acceptanceCriteria);
+      const progressNoteEvents = (activeDetail?.events ?? []).filter(
+        (ev) => ev.eventKind === "progress_note",
+      );
+
+      return (
+        <View style={styles.bodyStack}>
+          <View style={styles.metaChips}>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: statusColor, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "600", color: statusColor }}>
+                {t(getBotTaskStatusLabelKey(task.status))}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {ownerBot?.name ?? task.ownerBotId}
+              </Text>
+            </View>
+            <View
+              testID="bot-graph-drawer-executor-badge"
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Icon name={executorMeta.icon} size={10} color={theme.colors.foregroundMuted} />
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {t(executorMeta.labelKey)}
+              </Text>
+            </View>
+            {secondaryExecutorKinds.map((kind) => {
+              const labelKey = getDrawerSecondaryExecutorLabelKey(kind);
+              if (!labelKey) return null;
+              return (
+                <View
+                  key={`sec:${kind}`}
+                  style={[
+                    styles.pill,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {t(labelKey)}
+                  </Text>
+                </View>
+              );
+            })}
+            {delegationRunCount > 0 ? (
+              <View
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {translateCount(
+                    t,
+                    delegationRunCount,
+                    "bots.tasksDelegationRunCountBadgeOne",
+                    "bots.tasksDelegationRunCountBadge",
+                  )}
+                </Text>
+              </View>
+            ) : null}
+            {reopenCount > 0 ? (
+              <View
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.statusWarning,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                  {t("bots.tasksReopenHistoryCount", { count: reopenCount })}
+                </Text>
+              </View>
+            ) : null}
+            {depthLimitReached ? (
+              <View
+                testID="bot-graph-drawer-depth-limit"
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.statusWarning,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Icon name="ShieldAlert" size={10} color={theme.colors.statusWarning} />
+                <Text
+                  style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}
+                >
+                  {t("bots.tasksDepthLimitBadge")}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {effectiveDriftState === "needs_review" ? (
+            <View
+              style={[
+                styles.blockerCallout,
+                { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
+              ]}
+            >
+              <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "600",
+                  color: theme.colors.statusDanger,
+                  flex: 1,
+                }}
+              >
+                {effectiveDriftReason === "execution_failed_or_closed"
+                  ? t("bots.tasksDriftFailedTitle")
+                  : t("bots.tasksDriftTitle")}
+              </Text>
+            </View>
+          ) : null}
+
+          {effectiveDriftState === "pending_confirm" ? (
+            <View
+              testID={`bot-graph-drawer-pending-confirm-${task.taskId}`}
+              style={[
+                styles.alertBox,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Icon name="Clock" size={12} color={theme.colors.foregroundMuted} />
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}>
+                {isSubtreePendingRollup
+                  ? `${t("botGraph.subtreePendingConfirmBadge")} · ${t("bots.tasksPendingRollupConfirmTitle")}`
+                  : t("bots.tasksPendingConfirmTitle")}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.actionRow}>
+            <Pressable
+              testID="bot-graph-drawer-topology-task-flow-btn"
+              accessibilityRole="button"
+              onPress={() => onOpenTaskFlow(task.rootTaskId, task.taskId)}
+              style={[
+                styles.btn,
+                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+              ]}
+            >
+              <Icon name="GitBranch" size={12} color={accentFg} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                {t("botGraph.viewTaskFlowAction")}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="bot-graph-drawer-topology-task-list-btn"
+              accessibilityRole="button"
+              onPress={() => {
+                const resolvedName = ownerBot?.name?.trim() || resolveBotName(task.ownerBotId);
+                openHostBotWorkbench({
+                  hostId,
+                  botId: task.ownerBotId,
+                  ...(resolvedName ? { botName: resolvedName } : {}),
+                  inspectorTab: "tasks",
+                  focusTaskId: task.taskId,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                });
+              }}
+              style={[
+                styles.btn,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="ListChecks" size={12} color={theme.colors.foreground} />
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {t("botGraph.openTasksAction")}
+              </Text>
+            </Pressable>
+            {task.threadId ? (
+              <Pressable
+                testID="bot-graph-drawer-topology-task-thread-btn"
+                accessibilityRole="button"
+                onPress={() => {
+                  const resolvedName = ownerBot?.name?.trim() || resolveBotName(task.ownerBotId);
+                  openHostBotWorkbench({
+                    hostId,
+                    botId: task.ownerBotId,
+                    ...(resolvedName ? { botName: resolvedName } : {}),
+                    threadId: task.threadId!,
+                    ...(actorMemberId ? { actorMemberId } : {}),
+                  });
+                }}
+                style={[
+                  styles.btn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="MessageSquare" size={12} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("botGraph.openThreadAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {renderThreeSectionProgress({
+            progress: effectiveProgress,
+            isSubtreePendingRollup,
+            criteriaItems,
+            progressNoteEvents,
+            // PR #69 R1 LOW: only server-filtered childTasks from getBotTask; never fallback to topology.tasks/flow.tasks
+            childRows: activeDetail ? activeDetail.childTasks : [],
+            completedItems: activeDetail?.completedItems ?? [],
+            inboundRuns: activeDetail?.delegations ?? [],
+            outboundRuns: activeDetail?.outboundDelegations ?? [],
+          })}
+        </View>
+      );
+    }
+
+    if (selection.kind === "handoff_target") {
+      const target = selection.target;
+      const handoffEdges = (topology?.edges ?? []).filter(
+        (e) => e.toNodeKey === target.nodeKey && e.kind === "handoff",
+      );
+      const handoffItems = handoffEdges.flatMap((e) => e.items);
+      const rootIdSet = new Set(target.relatedRootTaskIds);
+      const taskIdSet = new Set(target.relatedTaskIds);
+      const relatedRoots = (topology?.rootTaskChoices ?? []).filter((rc) =>
+        rootIdSet.has(rc.rootTaskId),
+      );
+      const relatedWorkspaces = (topology?.workspaceGroups ?? []).filter((wg) => {
+        if (wg.ownerId && wg.ownerId === target.targetId) {
+          return true;
+        }
+        return (
+          wg.activeAgents.some((ag) =>
+            ag.relatedTaskIds.some((id) => taskIdSet.has(id) || rootIdSet.has(id)),
+          ) ||
+          wg.archivedAgents.some((ag) =>
+            ag.relatedTaskIds.some((id) => taskIdSet.has(id) || rootIdSet.has(id)),
+          )
+        );
+      });
+      const targetHandle =
+        target.targetKind === "member" ? `@${target.targetId}` : `@team:${target.targetId}`;
+
+      return (
+        <View style={styles.bodyStack}>
+          <View style={styles.metaChips}>
+            <View
+              style={[
+                styles.pill,
+                {
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              <Icon
+                name={target.targetKind === "member" ? "UserCheck" : "Users"}
+                size={11}
+                color={theme.colors.statusWarning}
+              />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}>
+                {t(
+                  target.targetKind === "member"
+                    ? "botGraph.handoffTargetMember"
+                    : "botGraph.handoffTargetTeam",
+                )}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {translateCount(
+                  t,
+                  target.activeCount,
+                  "botGraph.activeTasksCountOne",
+                  "botGraph.activeTasksCount",
+                )}
+              </Text>
+            </View>
+          </View>
+
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>{targetHandle}</Text>
+
+          {handoffItems.length > 0 ? (
+            <View testID="bot-graph-drawer-handoff-links" style={styles.sectionBlock}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.handoffLinksSection", { count: handoffItems.length })}
+              </Text>
+              {handoffItems.map((item) => (
+                <View
+                  key={`${item.kind}:${item.id}`}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                    {item.title}
+                  </Text>
+                  <View style={styles.rowBetween}>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {t(getGraphEdgeItemKindLabelKey(item.kind))} · {formatStatusText(item.status)}
+                    </Text>
+                    {item.rootTaskId ? (
+                      <Pressable
+                        testID={`bot-graph-drawer-handoff-flow-${item.rootTaskId}`}
+                        accessibilityRole="button"
+                        onPress={() => onOpenTaskFlow(item.rootTaskId!, null)}
+                        style={[
+                          styles.smallBtn,
+                          {
+                            borderColor: theme.colors.accent,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                        ]}
+                      >
+                        <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                        <Text
+                          style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}
+                        >
+                          {t("botGraph.viewTaskFlowAction")}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {relatedRoots.length > 0 ? (
+            <View testID="bot-graph-drawer-handoff-roots" style={styles.sectionBlock}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.relatedRootTasksSection")}
+              </Text>
+              {relatedRoots.map((rc) => (
+                <View
+                  key={rc.rootTaskId}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                    {rc.title}
+                  </Text>
+                  <View style={styles.rowBetween}>
+                    <Text style={{ fontSize: 11, color: getBotTaskStatusTone(rc.status, theme) }}>
+                      {t(getBotTaskStatusLabelKey(rc.status))}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.accent,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+                        {t("botGraph.viewTaskFlowAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {relatedWorkspaces.length > 0 ? (
+            <View testID="bot-graph-drawer-handoff-workspaces" style={styles.sectionBlock}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.handoffRelatedWorkspacesSection", { count: relatedWorkspaces.length })}
+              </Text>
+              {relatedWorkspaces.map((wg) => (
+                <View
+                  key={wg.nodeKey}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}
+                      >
+                        {wg.name}
+                      </Text>
+                      {wg.branch ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                        >
+                          {wg.branch}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {wg.workspaceId && navigation?.openWorkspace ? (
+                      <Pressable
+                        testID={`bot-graph-drawer-handoff-ws-${wg.workspaceId}`}
+                        accessibilityRole="button"
+                        onPress={() =>
+                          navigation.openWorkspace?.({
+                            workspaceId: wg.workspaceId!,
+                            serverId: hostId,
+                          })
+                        }
+                        style={[
+                          styles.smallBtn,
+                          {
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                        ]}
+                      >
+                        <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                        <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                          {t("botGraph.openWorkspaceAction")}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      );
+    }
+
     if (selection.kind === "edge") {
       const edge = selection.edge;
-      const isHist = edge.kind === "bot_bot_history_30d";
+      const isHist = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
@@ -695,6 +2237,17 @@ export function BotGraphDetailDrawer({
                 }}
               >
                 {isHist ? t("botGraph.history30dBadge") : t("botGraph.activeEdgeBadge")}
+              </Text>
+            </View>
+            <View
+              testID="bot-graph-drawer-edge-kind-pill"
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {t(getTopologyEdgeKindLabelKey(edge.kind))}
               </Text>
             </View>
             <View
@@ -786,6 +2339,61 @@ export function BotGraphDetailDrawer({
           assignedAt: flow?.generatedAt ?? topology?.generatedAt ?? "",
         };
     const statusColor = getBotTaskStatusTone(task.status, theme);
+    const executorKind: BotTaskExecutorKind = task.executorKind ?? "self";
+    const executorMeta = getDrawerExecutorMeta(executorKind);
+    const secondaryExecutorKinds = (task.executorKinds ?? []).filter(
+      (kind) => kind !== executorKind && kind !== "self",
+    );
+    const delegationRunCount =
+      activeDetail?.task.delegationRunCount ?? task.delegationRunCount ?? 0;
+    const reopenCount = activeDetail?.task.reopenCount ?? task.reopenCount ?? 0;
+    const depthLimitReached = Boolean(
+      activeDetail?.task.delegationDepthLimitReached ||
+      task.delegationDepthLimitReached ||
+      (activeDetail?.task.delegationDepth ?? task.delegationDepth ?? 0) >= 2,
+    );
+
+    const effectiveProgress = activeDetail?.task.progress ?? task.progress;
+    const subtree = effectiveProgress?.subtree;
+    const isSubtreePendingRollup =
+      task.driftState === "pending_confirm" &&
+      (task.driftReason === "subtree_finished_unconfirmed" ||
+        Boolean(subtree && subtree.settled && !subtree.stuck && subtree.done > 0));
+
+    const criteriaItems = normalizeAcceptanceCriteria(activeDetail?.task.acceptanceCriteria);
+    const progressNoteEvents = (activeDetail?.events ?? []).filter(
+      (ev) => ev.eventKind === "progress_note",
+    );
+
+    const childRows = activeDetail
+      ? activeDetail.childTasks
+      : (flow?.tasks ?? [])
+          .filter((item) => item.parentTaskId === task.taskId)
+          .map((item) => ({
+            taskId: item.taskId,
+            title: item.title,
+            status: item.status,
+            ownerBotId: item.ownerBotId,
+            driftState: item.driftState,
+          }));
+
+    const completedItems: BotTaskCompletedItem[] =
+      activeDetail !== null
+        ? (activeDetail.completedItems ?? [])
+        : task.deliverables.map((del) => ({
+            id: `deliv:${del.deliverableId}`,
+            source: "deliverable",
+            kind: del.kind,
+            label: del.label,
+            ref: del.ref,
+            taskId: del.taskId,
+            workspaceId: del.workspaceId ?? null,
+            agentId: del.agentId ?? null,
+            createdAt: del.createdAt,
+          }));
+
+    const inboundRuns = activeDetail?.delegations ?? [];
+    const outboundRuns = activeDetail?.outboundDelegations ?? [];
 
     return (
       <View style={styles.bodyStack}>
@@ -821,6 +2429,80 @@ export function BotGraphDetailDrawer({
               {formatTaskDurationCompact(task.durationMs)}
             </Text>
           </View>
+          <View
+            testID="bot-graph-drawer-executor-badge"
+            style={[
+              styles.pill,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <Icon name={executorMeta.icon} size={10} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+              {task.executorTargetLabel
+                ? `${t(executorMeta.labelKey)}: ${task.executorTargetLabel}`
+                : t(executorMeta.labelKey)}
+            </Text>
+          </View>
+          {secondaryExecutorKinds.map((kind) => {
+            const labelKey = getDrawerSecondaryExecutorLabelKey(kind);
+            if (!labelKey) return null;
+            return (
+              <View
+                key={`sec:${kind}`}
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t(labelKey)}
+                </Text>
+              </View>
+            );
+          })}
+          {delegationRunCount > 0 ? (
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {translateCount(
+                  t,
+                  delegationRunCount,
+                  "bots.tasksDelegationRunCountBadgeOne",
+                  "bots.tasksDelegationRunCountBadge",
+                )}
+              </Text>
+            </View>
+          ) : null}
+          {reopenCount > 0 ? (
+            <View
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                {t("bots.tasksReopenHistoryCount", { count: reopenCount })}
+              </Text>
+            </View>
+          ) : null}
+          {depthLimitReached ? (
+            <View
+              testID="bot-graph-drawer-depth-limit"
+              style={[
+                styles.pill,
+                { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Icon name="ShieldAlert" size={10} color={theme.colors.statusWarning} />
+              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}>
+                {t("bots.tasksDepthLimitBadge")}
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {task.summary ? (
@@ -829,9 +2511,10 @@ export function BotGraphDetailDrawer({
 
         {task.blockedReason ? (
           <View
+            testID="bot-graph-drawer-blocked-reason"
             style={[
-              styles.alertBox,
-              { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+              styles.blockerCallout,
+              { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
             ]}
           >
             <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
@@ -844,15 +2527,34 @@ export function BotGraphDetailDrawer({
         {task.driftState === "needs_review" ? (
           <View
             style={[
-              styles.alertBox,
-              { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+              styles.blockerCallout,
+              { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08) },
             ]}
           >
             <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
             <Text
               style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusDanger, flex: 1 }}
             >
-              {t("bots.tasksDriftTitle")}
+              {task.driftReason === "execution_failed_or_closed"
+                ? t("bots.tasksDriftFailedTitle")
+                : t("bots.tasksDriftTitle")}
+            </Text>
+          </View>
+        ) : null}
+
+        {task.driftState === "pending_confirm" ? (
+          <View
+            testID={`bot-graph-drawer-pending-confirm-${task.taskId}`}
+            style={[
+              styles.alertBox,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <Icon name="Clock" size={12} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}>
+              {isSubtreePendingRollup
+                ? `${t("botGraph.subtreePendingConfirmBadge")} · ${t("bots.tasksPendingRollupConfirmTitle")}`
+                : t("bots.tasksPendingConfirmTitle")}
             </Text>
           </View>
         ) : null}
@@ -876,7 +2578,8 @@ export function BotGraphDetailDrawer({
             accessibilityRole="button"
             onPress={() =>
               onLocateInTopology({
-                rootTaskId: flow?.rootTaskId ?? task.rootTaskId,
+                rootTaskId: task.rootTaskId,
+                rootTaskIds: [task.rootTaskId],
                 nodeKey: `bot:${task.ownerBotId}`,
               })
             }
@@ -885,22 +2588,27 @@ export function BotGraphDetailDrawer({
               { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
             ]}
           >
-            <Icon name="GitMerge" size={12} color="#ffffff" />
-            <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+            <Icon name="GitMerge" size={12} color={accentFg} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
               {t("botGraph.locateInTopologyAction")}
             </Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            onPress={() =>
+            onPress={() => {
+              const resolvedName =
+                task.ownerBotName?.trim() ||
+                ownerBot?.name?.trim() ||
+                resolveBotName(task.ownerBotId);
               openHostBotWorkbench({
                 hostId,
                 botId: task.ownerBotId,
+                ...(resolvedName ? { botName: resolvedName } : {}),
                 inspectorTab: "tasks",
                 focusTaskId: task.taskId,
                 ...(actorMemberId ? { actorMemberId } : {}),
-              })
-            }
+              });
+            }}
             style={[
               styles.btn,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -912,6 +2620,111 @@ export function BotGraphDetailDrawer({
             </Text>
           </Pressable>
         </View>
+
+        {renderThreeSectionProgress({
+          progress: effectiveProgress,
+          isSubtreePendingRollup,
+          criteriaItems,
+          progressNoteEvents,
+          childRows,
+          completedItems,
+          inboundRuns,
+          outboundRuns,
+        })}
+
+        {(task.linkedThreads?.length ?? 0) > 0 ? (
+          <View testID="bot-graph-drawer-linked-threads" style={styles.sectionBlock}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("botGraph.linkedThreadsSection", { count: task.linkedThreads!.length })}
+            </Text>
+            {task.linkedThreads!.map((thr) => {
+              let kindKey:
+                | "bots.threadKindHuman"
+                | "bots.threadKindDelegation"
+                | "bots.threadKindSchedule" = "bots.threadKindHuman";
+              if (thr.kind === "delegation") {
+                kindKey = "bots.threadKindDelegation";
+              } else if (thr.kind === "schedule") {
+                kindKey = "bots.threadKindSchedule";
+              }
+              let lifecycleKey:
+                | "bots.threadLifecycleActive"
+                | "bots.threadLifecycleReady"
+                | "bots.threadLifecycleArchived"
+                | "bots.threadLifecycleUserArchived" = "bots.threadLifecycleActive";
+              let lifecycleColor = theme.colors.accent;
+              if (thr.lifecycleState === "ready_to_archive") {
+                lifecycleKey = "bots.threadLifecycleReady";
+                lifecycleColor = theme.colors.statusWarning;
+              } else if (thr.lifecycleState === "archived") {
+                lifecycleKey =
+                  thr.archivedReason === "user"
+                    ? "bots.threadLifecycleUserArchived"
+                    : "bots.threadLifecycleArchived";
+                lifecycleColor = theme.colors.foregroundMuted;
+              }
+              return (
+                <View
+                  key={thr.threadId}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
+                      <Icon name="MessageSquare" size={11} color={lifecycleColor} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                          flex: 1,
+                        }}
+                      >
+                        {thr.title}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.rowBetween}>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {t(kindKey)} ·{" "}
+                      <Text style={{ fontSize: 11, color: lifecycleColor }}>{t(lifecycleKey)}</Text>
+                    </Text>
+                    <Pressable
+                      testID={`bot-graph-drawer-open-thread-${thr.threadId}`}
+                      accessibilityRole="button"
+                      hitSlop={4}
+                      onPress={() => {
+                        const resolvedName = resolveBotName(thr.botId);
+                        openHostBotWorkbench({
+                          hostId,
+                          botId: thr.botId,
+                          ...(resolvedName ? { botName: resolvedName } : {}),
+                          threadId: thr.threadId,
+                          ...(actorMemberId ? { actorMemberId } : {}),
+                        });
+                      }}
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                        {t("botGraph.openThreadAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
 
         {task.mountedAgents.map((ag) => (
           <View key={ag.agentId} style={styles.sectionBlock}>
@@ -947,65 +2760,6 @@ export function BotGraphDetailDrawer({
             {renderPermissionList(ag.agentId, ag.workspaceId, taskOwner, ag.pendingPermissions)}
           </View>
         ))}
-
-        {task.deliverables.length > 0 ? (
-          <View style={styles.sectionBlock}>
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              {t("botGraph.deliverablesSection", { count: task.deliverables.length })}
-            </Text>
-            {task.deliverables.map((del) => {
-              const url = isHttpUrl(del.ref);
-              return (
-                <View
-                  key={del.deliverableId}
-                  style={[
-                    styles.itemCard,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
-                    {del.label}
-                  </Text>
-                  <View style={styles.rowBetween}>
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}
-                    >
-                      {del.ref}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        if (url) {
-                          void openExternalUrl(del.ref.trim());
-                        } else {
-                          copyText(del.ref);
-                          toast.show(t("botGraph.copiedRefToast"), { variant: "success" });
-                        }
-                      }}
-                      style={[
-                        styles.smallBtn,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                        },
-                      ]}
-                    >
-                      <Icon
-                        name={url ? "ExternalLink" : "Copy"}
-                        size={11}
-                        color={theme.colors.accent}
-                      />
-                      <Text style={{ fontSize: 11, color: theme.colors.accent }}>
-                        {url ? t("botGraph.openLinkAction") : t("botGraph.copyRefAction")}
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              );
-            })}
-          </View>
-        ) : null}
       </View>
     );
   };
@@ -1158,10 +2912,69 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     padding: 8,
   },
+  blockerCallout: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderRadius: 7,
+    padding: 8,
+  },
   rowBetween: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  progressSectionCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 10,
+    gap: 7,
+  },
+  sectionListGap: {
+    gap: 5,
+  },
+  criterionRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+  },
+  noteCard: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  dualTrackRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  progressTrack: {
+    flex: 1,
+    height: 4,
+    borderRadius: 2,
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
+    borderRadius: 2,
+  },
+  childRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
 });

@@ -3,13 +3,23 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
+  BotTaskDecisionSchema,
   classifyMemoryRelPath,
   collectTaskSubtreeIds,
+  DECISION_PROXY_LIMITS,
+  DecisionPrecedentSchema,
   detectTaskDependencyCycle,
+  isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
+  isThreadTaskCooldownElapsed,
+  normalizeAcceptanceCriteria,
+  pickLaterIsoTimestamp,
   resolveBotThreadKind,
+  sanitizeDecisionOptions,
+  sanitizeDecisionText,
   validateTaskParentReparenting,
   type BotDefinition,
   type BotDelegationIntent,
@@ -25,8 +35,13 @@ import {
   type BotMemoryPolicy,
   type BotMemoryScope,
   type BotReviewVerdict,
+  type BotScope,
+  type BotTaskAcceptanceCriterion,
+  type BotTaskAcceptanceCriterionInput,
   type BotTaskActorKind,
   type BotTaskAutoCreateSource,
+  type BotTaskAutoDecisionSummary,
+  type BotTaskDecision,
   type BotTaskDeliverable,
   type BotTaskDeliverableInput,
   type BotTaskDeliverableKind,
@@ -37,12 +52,23 @@ import {
   type BotTaskLinkRelation,
   type BotTaskListCounts,
   type BotTaskPriority,
+  type BotTaskProgressLastNote,
   type BotTaskRequesterKind,
+  type DecisionActor,
+  type DecisionPrecedent,
+  type DecisionPrecedentSource,
+  type DecisionPrecedentStatus,
+  type DecisionProxyMode,
+  type DecisionRiskTier,
+  type DecisionRollbackCost,
+  type DecisionStatus,
+  type ValidateTaskReparentResult,
   type BotTaskStatus,
   type BotThreadArchivedReason,
   type BotThreadKind,
   type BotThreadSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type BotTriggerRunStatus,
   type BotTriggerSource,
@@ -54,6 +80,8 @@ type BotDelegationRow = {
   caller_workspace_id: string | null;
   caller_title: string | null;
   caller_bot_id: string | null;
+  caller_thread_id: string | null;
+  caller_task_id: string | null;
   depth: number | null;
   delegation_chain: string | null;
   bot_id: string;
@@ -68,6 +96,9 @@ type BotDelegationRow = {
   verdict: string | null;
   result_summary: string | null;
   callback_delivered: number;
+  callback_attempts: number | null;
+  callback_last_error: string | null;
+  last_notified_task_status: string | null;
   task_id: string | null;
   created_at: string;
   updated_at: string;
@@ -75,13 +106,63 @@ type BotDelegationRow = {
 };
 
 const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace_id, caller_title,
-                caller_bot_id, depth, delegation_chain,
+                caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
                 bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
                 task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
+                callback_attempts, callback_last_error, last_notified_task_status,
                 task_id, created_at, updated_at, completed_at`;
 import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
 
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
+
+export type BotScheduleRunSettlementStatus =
+  | "queued"
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "waiting_permission"
+  | "canceled";
+
+export type { BotTriggerRunDelivery };
+
+export interface BotTriggerRunSettlementMeta {
+  threadId?: string | null;
+  threadTitle?: string | null;
+  agentId?: string | null;
+  delivery?: BotTriggerRunDelivery | null;
+  fallbackReason?: string | null;
+  settlementStatus?: BotScheduleRunSettlementStatus | null;
+  settledAt?: string | null;
+  cooldownKey?: string | null;
+}
+
+export interface ClaimEmittedPrEventInput {
+  prKey: string;
+  canonicalUrl: string;
+  workspaceId?: string | null;
+  agentId?: string | null;
+  turnId?: string | null;
+  nowIso?: string;
+  retentionDays?: number;
+}
+
+export interface BotTrackedTriggerRunRow {
+  runId: string;
+  botId: string;
+  source: BotTriggerSource;
+  triggerId: string | null;
+  status: BotTriggerRunStatus;
+  summary: string;
+  threadId: string | null;
+  threadTitle: string | null;
+  agentId: string | null;
+  delivery: BotTriggerRunDelivery | null;
+  fallbackReason: string | null;
+  settlementStatus: BotScheduleRunSettlementStatus | null;
+  settledAt: string | null;
+  notifiedAt: string | null;
+  createdAt: string;
+}
 
 export interface BotDispatchRecord {
   dispatchId: string;
@@ -96,6 +177,44 @@ export interface BotDispatchRecord {
   promptPreview: string;
   resultSummary: string | null;
   taskId: string | null;
+  turnId: string | null;
+  queuedBehindTurnId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface BotTombstoneRecord {
+  botId: string;
+  name: string;
+  shortName: string | null;
+  scope: BotScope;
+  ownerMemberId: string;
+  teamSlug: string | null;
+  maintainerMemberIds: string[];
+  deletedAt: string;
+}
+
+export interface WorkspaceBotTaskLinkActivityRow {
+  kind: BotTaskLinkKind;
+  targetId: string;
+  resolvedWorkspaceId: string | null;
+  linkCreatedAt: string;
+  taskId: string;
+  ownerBotId: string;
+  taskStatus: BotTaskStatus;
+  requesterKind: BotTaskRequesterKind;
+  requesterId: string | null;
+  taskCreatedAt: string;
+  taskUpdatedAt: string;
+}
+
+export interface WorkspaceBotDispatchActivityRow {
+  dispatchId: string;
+  sourceBotId: string;
+  targetAgentId: string;
+  workspaceId: string;
+  status: BotDispatchStatus;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -118,13 +237,15 @@ export interface BotTaskDbRow {
   sourceTriggerRunId: string | null;
   openspecRef: string | null;
   blockedReason: string | null;
-  acceptanceCriteria: string[];
+  acceptanceCriteria: BotTaskAcceptanceCriterion[];
   autoCreated: boolean;
   autoCreateSource: BotTaskAutoCreateSource | null;
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  lastReconcileFingerprint?: string | null;
+  lastReconcileNudgedAt?: string | null;
 }
 
 export interface BotTaskCreateDbInput {
@@ -143,7 +264,7 @@ export interface BotTaskCreateDbInput {
   sourceTriggerRunId?: string | null;
   openspecRef?: string | null;
   blockedReason?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   autoCreated?: boolean;
   autoCreateSource?: BotTaskAutoCreateSource | null;
   dependsOn?: readonly string[];
@@ -159,7 +280,18 @@ export interface BotTaskCreateDbInput {
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
+}
+
+export interface ThreadTaskClosureRecord {
+  threadId: string;
+  totalCount: number;
+  activeCount: number;
+  terminalCount: number;
+  allTasksTerminal: boolean;
+  lastTaskActivityAt: string | null;
+  directTasks: BotTaskDbRow[];
 }
 
 export interface BotTaskUpdateDbPatch {
@@ -169,16 +301,21 @@ export interface BotTaskUpdateDbPatch {
   priority?: BotTaskPriority;
   ownerBotId?: string;
   parentTaskId?: string | null;
+  sourceThreadId?: string | null;
+  sourceThreadHostId?: string | null;
+  sourceThreadLabel?: string | null;
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
+  progressNote?: string;
   deliverablesAdd?: ReadonlyArray<BotTaskDeliverableInput & { createdBy?: string | null }>;
   deliverablesRemoveIds?: readonly string[];
   eventKind?: BotTaskEventKind;
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
 }
 
@@ -294,10 +431,16 @@ interface BotEvolutionRow {
 }
 
 function parseEvolutionTarget(raw: string): BotEvolutionTarget {
-  if (raw === "agents" || raw === "private_skill" || raw === "knowledge") {
-    return raw;
+  switch (raw) {
+    case "soul":
+    case "agents":
+    case "user_override":
+    case "private_skill":
+    case "knowledge":
+      return raw;
+    default:
+      return "soul";
   }
-  return "soul";
 }
 
 function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
@@ -305,7 +448,8 @@ function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
   if (
     row.archived_reason === "user" ||
     row.archived_reason === "paseo_archived" ||
-    row.archived_reason === "auto_stale"
+    row.archived_reason === "auto_stale" ||
+    row.archived_reason === "tasks_completed"
   ) {
     archivedReason = row.archived_reason;
   }
@@ -366,7 +510,14 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 6;
+function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefined {
+  if (raw === "dedicated" || raw === "primary" || raw === "primary_fallback") {
+    return raw;
+  }
+  return undefined;
+}
+
+const BOT_MEMORY_SCHEMA_VERSION = 14;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -463,6 +614,10 @@ export class BotMemoryStore {
         trigger_id TEXT,
         status TEXT NOT NULL,
         summary TEXT NOT NULL,
+        delivery TEXT,
+        fallback_reason TEXT,
+        task_id TEXT,
+        cooldown_key TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_bot_created
@@ -474,6 +629,8 @@ export class BotMemoryStore {
         caller_workspace_id TEXT,
         caller_title TEXT,
         caller_bot_id TEXT,
+        caller_thread_id TEXT,
+        caller_task_id TEXT,
         depth INTEGER NOT NULL DEFAULT 0,
         delegation_chain TEXT NOT NULL DEFAULT '[]',
         bot_id TEXT NOT NULL,
@@ -488,6 +645,10 @@ export class BotMemoryStore {
         verdict TEXT,
         result_summary TEXT,
         callback_delivered INTEGER NOT NULL DEFAULT 0,
+        callback_attempts INTEGER NOT NULL DEFAULT 0,
+        callback_last_error TEXT,
+        last_notified_task_status TEXT,
+        task_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -508,6 +669,8 @@ export class BotMemoryStore {
         callback_delivered INTEGER NOT NULL DEFAULT 0,
         prompt_preview TEXT NOT NULL DEFAULT '',
         result_summary TEXT,
+        turn_id TEXT,
+        queued_behind_turn_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -516,6 +679,9 @@ export class BotMemoryStore {
         ON bot_dispatches(target_agent_id, status, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_bot
         ON bot_dispatches(source_bot_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
 
       CREATE TABLE IF NOT EXISTS bot_tasks (
         task_id TEXT PRIMARY KEY,
@@ -540,7 +706,9 @@ export class BotMemoryStore {
         started_at TEXT,
         completed_at TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        last_reconcile_fingerprint TEXT,
+        last_reconcile_nudged_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_tasks_owner_status
         ON bot_tasks(owner_bot_id, status, updated_at DESC);
@@ -573,12 +741,30 @@ export class BotMemoryStore {
         relation TEXT NOT NULL DEFAULT 'executes',
         label TEXT,
         created_at TEXT NOT NULL,
+        last_terminal_at TEXT,
         UNIQUE(task_id, kind, target_id)
       );
       CREATE INDEX IF NOT EXISTS idx_bot_task_links_task
         ON bot_task_links(task_id, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_bot_task_links_target
         ON bot_task_links(kind, target_id);
+      CREATE INDEX IF NOT EXISTS idx_bot_task_links_workspace
+        ON bot_task_links(workspace_id, created_at ASC)
+        WHERE workspace_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_workspace
+        ON bot_dispatches(workspace_id, created_at ASC)
+        WHERE workspace_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS bot_tombstones (
+        bot_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        short_name TEXT,
+        scope TEXT NOT NULL,
+        owner_member_id TEXT NOT NULL,
+        team_slug TEXT,
+        maintainer_member_ids_json TEXT NOT NULL DEFAULT '[]',
+        deleted_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS bot_task_deliverables (
         deliverable_id TEXT PRIMARY KEY,
@@ -614,6 +800,59 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_task_events_bot_pair
         ON bot_task_events(from_bot_id, to_bot_id, created_at DESC)
         WHERE from_bot_id IS NOT NULL AND to_bot_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS bot_task_decisions (
+        decision_id TEXT PRIMARY KEY,
+        task_id TEXT,
+        delegation_id TEXT,
+        bot_id TEXT NOT NULL,
+        owner_member_id TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        proxy_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_by TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        conclusion TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        options_json TEXT NOT NULL DEFAULT '[]',
+        confidence REAL,
+        precedent_ids_json TEXT NOT NULL DEFAULT '[]',
+        rollback_cost TEXT NOT NULL DEFAULT 'medium',
+        rule_hits_json TEXT NOT NULL DEFAULT '[]',
+        commit_after TEXT,
+        overridden_at TEXT,
+        override_choice TEXT,
+        override_note TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_task
+        ON bot_task_decisions(task_id, created_at DESC)
+        WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_pending_commit
+        ON bot_task_decisions(status, commit_after)
+        WHERE commit_after IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_delegation
+        ON bot_task_decisions(delegation_id)
+        WHERE delegation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_bot_override
+        ON bot_task_decisions(bot_id, status, overridden_at DESC);
+
+      CREATE TABLE IF NOT EXISTS decision_precedents (
+        precedent_id TEXT PRIMARY KEY,
+        owner_member_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        scenario_pattern TEXT NOT NULL,
+        rule_summary TEXT NOT NULL,
+        preferred_choice TEXT NOT NULL,
+        risk_floor TEXT NOT NULL DEFAULT 'L1',
+        source TEXT NOT NULL,
+        weight REAL NOT NULL DEFAULT 1.0,
+        override_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decision_precedents_owner
+        ON decision_precedents(owner_member_id, status, domain);
     `);
 
     const existingDelegationCols = new Set(
@@ -643,11 +882,37 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN task_id TEXT`);
       addedTaskCols = true;
     }
+    if (!existingDelegationCols.has("callback_attempts")) {
+      this.db.exec(
+        `ALTER TABLE bot_delegations ADD COLUMN callback_attempts INTEGER NOT NULL DEFAULT 0`,
+      );
+    }
+    if (!existingDelegationCols.has("callback_last_error")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN callback_last_error TEXT`);
+    }
+    if (!existingDelegationCols.has("last_notified_task_status")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN last_notified_task_status TEXT`);
+    }
+    let addedCallerCols = false;
+    if (!existingDelegationCols.has("caller_thread_id")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_thread_id TEXT`);
+      addedCallerCols = true;
+    }
+    if (!existingDelegationCols.has("caller_task_id")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_task_id TEXT`);
+      addedCallerCols = true;
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_id
         ON bot_delegations(task_id) WHERE task_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_bot_pair
         ON bot_delegations(caller_bot_id, bot_id, created_at DESC) WHERE caller_bot_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_created
+        ON bot_delegations(task_id, created_at ASC) WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_caller_task
+        ON bot_delegations(caller_task_id, created_at ASC) WHERE caller_task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_delegations_caller_bot_orphan
+        ON bot_delegations(caller_bot_id, created_at DESC) WHERE caller_bot_id IS NOT NULL AND task_id IS NULL;
     `);
 
     const existingDispatchCols = new Set(
@@ -659,9 +924,24 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN task_id TEXT`);
       addedTaskCols = true;
     }
+    if (!existingDispatchCols.has("source_thread_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN source_thread_id TEXT`);
+    }
+    if (!existingDispatchCols.has("turn_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN turn_id TEXT`);
+    }
+    if (!existingDispatchCols.has("queued_behind_turn_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN queued_behind_turn_id TEXT`);
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
         ON bot_dispatches(task_id) WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_thread
+        ON bot_dispatches(source_thread_id, status, created_at ASC)
+        WHERE source_thread_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
     `);
 
     const existingTriggerRunCols = new Set(
@@ -676,6 +956,53 @@ export class BotMemoryStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_task_id
         ON bot_trigger_runs(task_id) WHERE task_id IS NOT NULL;
+    `);
+
+    let addedScheduleSettlementCols = false;
+    const scheduleSettlementCols: ReadonlyArray<readonly [string, string]> = [
+      ["delivery", "TEXT"],
+      ["fallback_reason", "TEXT"],
+      ["thread_id", "TEXT"],
+      ["thread_title", "TEXT"],
+      ["agent_id", "TEXT"],
+      ["settlement_status", "TEXT"],
+      ["settled_at", "TEXT"],
+      ["notified_at", "TEXT"],
+    ];
+    for (const [colName, colType] of scheduleSettlementCols) {
+      if (!existingTriggerRunCols.has(colName)) {
+        this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN ${colName} ${colType}`);
+        addedScheduleSettlementCols = true;
+      }
+    }
+    if (!existingTriggerRunCols.has("trigger_id")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN trigger_id TEXT`);
+    }
+    let addedCooldownCol = false;
+    if (!existingTriggerRunCols.has("cooldown_key")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN cooldown_key TEXT`);
+      addedCooldownCol = true;
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_agent
+        ON bot_trigger_runs(agent_id)
+        WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_thread
+        ON bot_trigger_runs(thread_id)
+        WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_cooldown
+        ON bot_trigger_runs(bot_id, trigger_id, cooldown_key, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS bot_emitted_pr_events (
+        pr_key TEXT PRIMARY KEY,
+        canonical_url TEXT NOT NULL,
+        workspace_id TEXT,
+        agent_id TEXT,
+        turn_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_emitted_pr_events_created_at
+        ON bot_emitted_pr_events(created_at);
     `);
 
     const existingCols = new Set(
@@ -724,6 +1051,11 @@ export class BotMemoryStore {
         ON bot_threads(bot_id, kind, archived_at, last_activity_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_threads_sweep
         ON bot_threads(archived_at, kind, delegation_settled_at);
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_human_auto_archive
+        ON bot_threads(bot_id, last_activity_at ASC)
+        WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'human';
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_agent_id
+        ON bot_threads(agent_id);
     `);
 
     const existingEvoCols = new Set(
@@ -756,6 +1088,36 @@ export class BotMemoryStore {
         ON bot_memory_docs(bot_id, scope, owner_member_id, updated_at DESC);
     `);
 
+    const existingTaskCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    let addedReconcileCols = false;
+    if (!existingTaskCols.has("last_reconcile_fingerprint")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_fingerprint TEXT`);
+      addedReconcileCols = true;
+    }
+    if (!existingTaskCols.has("last_reconcile_nudged_at")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_nudged_at TEXT`);
+      addedReconcileCols = true;
+    }
+    const existingTaskLinkCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!existingTaskLinkCols.has("last_terminal_at")) {
+      this.db.exec(`ALTER TABLE bot_task_links ADD COLUMN last_terminal_at TEXT`);
+      addedReconcileCols = true;
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_tasks_requester_status
+        ON bot_tasks(requester_id, status, updated_at DESC) WHERE requester_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_links_relation_target_bot
+        ON bot_task_links(relation, target_bot_id, task_id) WHERE target_bot_id IS NOT NULL;
+    `);
+
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
       | { user_version?: number }
       | undefined;
@@ -765,6 +1127,10 @@ export class BotMemoryStore {
       addedKindCol ||
       addedMemDocScope ||
       addedTaskCols ||
+      addedReconcileCols ||
+      addedScheduleSettlementCols ||
+      addedCooldownCol ||
+      addedCallerCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -783,7 +1149,12 @@ export class BotMemoryStore {
             UPDATE bot_threads
             SET kind = 'schedule'
             WHERE kind = 'human'
-              AND (thread_id LIKE 'thr_sched_%' OR title LIKE 'Auto · %');
+              AND (
+                thread_id LIKE 'thr_sched_%'
+                OR thread_id LIKE 'thr_evt_%'
+                OR title LIKE 'Auto · %'
+                OR title LIKE 'Event · %'
+              );
 
             UPDATE bot_threads
             SET delegation_settled_at = (
@@ -852,6 +1223,10 @@ export class BotMemoryStore {
             ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
         `);
 
+        if (addedCallerCols || currentUserVersion < 13) {
+          this.backfillLegacyOrphanDelegationsInner();
+        }
+
         this.db.exec(`PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION};`);
         this.db.exec("COMMIT");
       } catch (error) {
@@ -872,6 +1247,299 @@ export class BotMemoryStore {
       this.ftsEnabled = true;
     } catch {
       this.ftsEnabled = false;
+    }
+  }
+
+  private backfillLegacyOrphanDelegationsInner(): void {
+    // Step A: Backfill missing caller_thread_id from bot_threads matching caller_agent_id.
+    this.db.exec(`
+      UPDATE bot_delegations
+      SET caller_thread_id = (
+        SELECT t.thread_id
+        FROM bot_threads t
+        WHERE t.agent_id = bot_delegations.caller_agent_id
+          AND (bot_delegations.caller_bot_id IS NULL OR t.bot_id = bot_delegations.caller_bot_id)
+        ORDER BY (t.archived_at IS NULL) DESC, t.last_activity_at DESC, t.created_at DESC, t.thread_id ASC
+        LIMIT 1
+      )
+      WHERE caller_thread_id IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM bot_threads t
+          WHERE t.agent_id = bot_delegations.caller_agent_id
+            AND (bot_delegations.caller_bot_id IS NULL OR t.bot_id = bot_delegations.caller_bot_id)
+        );
+    `);
+
+    // Step B: Backfill caller_task_id when child task already has a parent owned by caller_bot_id.
+    this.db.exec(`
+      UPDATE bot_delegations
+      SET caller_task_id = (
+        SELECT c.parent_task_id
+        FROM bot_tasks c
+        JOIN bot_tasks p ON p.task_id = c.parent_task_id
+        WHERE c.task_id = bot_delegations.task_id
+          AND c.parent_task_id IS NOT NULL
+          AND p.owner_bot_id = bot_delegations.caller_bot_id
+      )
+      WHERE caller_task_id IS NULL
+        AND caller_bot_id IS NOT NULL
+        AND task_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM bot_tasks c
+          JOIN bot_tasks p ON p.task_id = c.parent_task_id
+          WHERE c.task_id = bot_delegations.task_id
+            AND c.parent_task_id IS NOT NULL
+            AND p.owner_bot_id = bot_delegations.caller_bot_id
+        );
+    `);
+
+    // Step C: Conservative Class O2 backfill (never guess ambiguous O2 or fabricate for terminal O2 / Class O1).
+    const orphanO2Rows = this.db
+      .prepare(
+        `SELECT d.delegation_id, d.caller_agent_id, d.caller_bot_id, d.caller_thread_id,
+                d.bot_id, d.bot_name, d.actor_member_id, d.task_summary, d.task_id, d.created_at
+         FROM bot_delegations d
+         JOIN bot_tasks c ON c.task_id = d.task_id
+         WHERE d.caller_bot_id IS NOT NULL
+           AND d.task_id IS NOT NULL
+           AND d.caller_task_id IS NULL
+           AND c.parent_task_id IS NULL
+         ORDER BY d.created_at ASC, d.delegation_id ASC`,
+      )
+      .all() as Array<{
+      delegation_id: string;
+      caller_agent_id: string;
+      caller_bot_id: string;
+      caller_thread_id: string | null;
+      bot_id: string;
+      bot_name: string;
+      actor_member_id: string | null;
+      task_summary: string;
+      task_id: string;
+      created_at: string;
+    }>;
+    if (orphanO2Rows.length === 0) return;
+
+    const findCandidatesStmt = this.db.prepare(
+      `SELECT task_id, root_task_id
+       FROM bot_tasks
+       WHERE owner_bot_id = ?
+         AND source_thread_id = ?
+         AND task_id != ?
+         AND created_at <= ?
+         AND (
+           (completed_at IS NULL AND status IN ('pending', 'in_progress', 'waiting', 'blocked'))
+           OR (completed_at IS NOT NULL AND completed_at >= ?)
+         )
+       ORDER BY created_at ASC, task_id ASC`,
+    );
+    const reparentChildStmt = this.db.prepare(
+      `UPDATE bot_tasks SET parent_task_id = ?, root_task_id = ?, updated_at = ? WHERE task_id = ?`,
+    );
+    const cascadeRootStmt = this.db.prepare(
+      `UPDATE bot_tasks SET root_task_id = ?, updated_at = ? WHERE task_id = ?`,
+    );
+    const setCallerTaskStmt = this.db.prepare(
+      `UPDATE bot_delegations SET caller_task_id = ? WHERE delegation_id = ? AND caller_task_id IS NULL`,
+    );
+    const getCallerThreadStmt = this.db.prepare(
+      `SELECT thread_id, title, kind, created_by_member_id FROM bot_threads WHERE thread_id = ?`,
+    );
+    const insertBackfillTaskStmt = this.db.prepare(
+      `INSERT INTO bot_tasks (
+         task_id, root_task_id, parent_task_id, title, summary, status, priority,
+         owner_bot_id, requester_kind, requester_id, source_thread_id, source_agent_id,
+         openspec_ref, blocked_reason,
+         acceptance_criteria_json, auto_created, auto_create_source,
+         started_at, completed_at, created_at, updated_at
+       ) VALUES (?, ?, NULL, ?, ?, 'in_progress', 'normal', ?, ?, ?, ?, ?, NULL, NULL, '[]', 1, 'delegation_caller_backfill', ?, NULL, ?, ?)`,
+    );
+
+    const DEFAULT_THREAD_TITLES = new Set([
+      "general",
+      "primary",
+      "main",
+      "default",
+      "new thread",
+      "新线程",
+      "新对话",
+    ]);
+
+    for (const del of orphanO2Rows) {
+      const childTask = this.getTaskInner(del.task_id);
+      if (!childTask) continue;
+
+      if (childTask.parentTaskId) {
+        const existingParent = this.getTaskInner(childTask.parentTaskId);
+        if (existingParent && existingParent.ownerBotId === del.caller_bot_id) {
+          this.addTaskLinkInner({
+            taskId: existingParent.taskId,
+            kind: "delegation",
+            targetId: del.delegation_id,
+            targetBotId: del.bot_id,
+            relation: "delegates",
+            label: del.bot_name,
+            createdAt: del.created_at,
+          });
+          setCallerTaskStmt.run(existingParent.taskId, del.delegation_id);
+        }
+        continue;
+      }
+
+      const callerThreadId = del.caller_thread_id?.trim() || null;
+      if (!callerThreadId) continue;
+
+      const candidates = findCandidatesStmt.all(
+        del.caller_bot_id,
+        callerThreadId,
+        childTask.taskId,
+        del.created_at,
+        del.created_at,
+      ) as Array<{ task_id: string; root_task_id: string }>;
+
+      if (candidates.length === 1) {
+        const candidate = candidates[0]!;
+        const reparentCheck = validateTaskParentReparenting({
+          taskId: childTask.taskId,
+          newParentTaskId: candidate.task_id,
+          getParentId: this.getParentIdInner,
+          getChildIds: this.getChildIdsInner,
+          maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+        });
+        if (!reparentCheck.ok || !reparentCheck.newRootTaskId) continue;
+
+        reparentChildStmt.run(
+          candidate.task_id,
+          reparentCheck.newRootTaskId,
+          del.created_at,
+          childTask.taskId,
+        );
+        const subtreeIds = collectTaskSubtreeIds(childTask.taskId, this.getChildIdsInner);
+        for (const nodeId of subtreeIds) {
+          if (nodeId === childTask.taskId) continue;
+          cascadeRootStmt.run(reparentCheck.newRootTaskId, del.created_at, nodeId);
+        }
+        this.addTaskLinkInner({
+          taskId: candidate.task_id,
+          kind: "delegation",
+          targetId: del.delegation_id,
+          targetBotId: del.bot_id,
+          relation: "delegates",
+          label: del.bot_name,
+          createdAt: del.created_at,
+        });
+        setCallerTaskStmt.run(candidate.task_id, del.delegation_id);
+        continue;
+      }
+
+      if (candidates.length === 0 && isBotTaskActiveStatus(childTask.status)) {
+        const heightCheck = validateTaskParentReparenting({
+          taskId: childTask.taskId,
+          newParentTaskId: null,
+          getParentId: this.getParentIdInner,
+          getChildIds: this.getChildIdsInner,
+          maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+        });
+        if (!heightCheck.ok || (heightCheck.subtreeHeight ?? 1) + 1 > BOT_TASK_MAX_TREE_DEPTH) {
+          continue;
+        }
+
+        const threadRow = getCallerThreadStmt.get(callerThreadId) as
+          | {
+              thread_id: string;
+              title: string;
+              kind: string | null;
+              created_by_member_id: string | null;
+            }
+          | undefined;
+        const threadKind = threadRow?.kind ?? "human";
+        let requesterKind: BotTaskRequesterKind = "system";
+        let requesterId: string | null = `bot:${del.caller_bot_id}`;
+        if (threadKind === "schedule") {
+          requesterKind = "schedule";
+          requesterId = callerThreadId;
+        } else if (threadKind === "delegation") {
+          requesterKind = "bot";
+          requesterId = `bot:${del.caller_bot_id}`;
+        } else {
+          const memberId =
+            del.actor_member_id?.trim() || threadRow?.created_by_member_id?.trim() || null;
+          if (memberId) {
+            requesterKind = "member";
+            requesterId = memberId;
+          }
+        }
+
+        const rawThreadTitle = threadRow?.title?.trim() ?? "";
+        const isDefaultTitle =
+          !rawThreadTitle ||
+          DEFAULT_THREAD_TITLES.has(rawThreadTitle.toLowerCase()) ||
+          rawThreadTitle.startsWith("Delegate ·") ||
+          rawThreadTitle.startsWith("Auto ·");
+        const fallbackTitle = (del.task_summary || childTask.title || "Delegated task").trim();
+        const backfillTitle = (isDefaultTitle ? fallbackTitle : rawThreadTitle).slice(0, 100);
+        const backfillTaskId = `tsk_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+
+        insertBackfillTaskStmt.run(
+          backfillTaskId,
+          backfillTaskId,
+          backfillTitle,
+          (del.task_summary || "").slice(0, 4000),
+          del.caller_bot_id,
+          requesterKind,
+          requesterId,
+          callerThreadId,
+          del.caller_agent_id,
+          del.created_at,
+          del.created_at,
+          del.created_at,
+        );
+        this.addTaskLinkInner({
+          taskId: backfillTaskId,
+          kind: "thread",
+          targetId: callerThreadId,
+          targetBotId: del.caller_bot_id,
+          relation: "origin",
+          label: rawThreadTitle || null,
+          createdAt: del.created_at,
+        });
+        this.addTaskLinkInner({
+          taskId: backfillTaskId,
+          kind: "delegation",
+          targetId: del.delegation_id,
+          targetBotId: del.bot_id,
+          relation: "delegates",
+          label: del.bot_name,
+          createdAt: del.created_at,
+        });
+        this.insertTaskEventInner({
+          taskId: backfillTaskId,
+          eventKind: "auto_created",
+          actorKind: "system",
+          actorId: del.caller_bot_id,
+          fromStatus: null,
+          toStatus: "in_progress",
+          fromBotId: null,
+          toBotId: del.caller_bot_id,
+          summary: `Auto-backfilled caller task: ${backfillTitle}`,
+          detailJson: JSON.stringify({
+            origin: "delegation_caller_backfill",
+            triggerDelegationId: del.delegation_id,
+            callerTaskResolution: "migration_backfill",
+          }),
+          createdAt: del.created_at,
+        });
+
+        reparentChildStmt.run(backfillTaskId, backfillTaskId, del.created_at, childTask.taskId);
+        const subtreeIds = collectTaskSubtreeIds(childTask.taskId, this.getChildIdsInner);
+        for (const nodeId of subtreeIds) {
+          if (nodeId === childTask.taskId) continue;
+          cascadeRootStmt.run(backfillTaskId, del.created_at, nodeId);
+        }
+        setCallerTaskStmt.run(backfillTaskId, del.delegation_id);
+      }
     }
   }
 
@@ -1100,6 +1768,45 @@ export class BotMemoryStore {
       )
       .get(agentId) as BotThreadRow | undefined;
     return row ? mapBotThreadRow(row) : null;
+  }
+
+  getUniqueThreadByAgentId(agentId: string): BotThreadSummary | null {
+    if (this.closed) return null;
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE agent_id = ?
+         LIMIT 2`,
+      )
+      .all(cleanAgentId) as unknown as BotThreadRow[];
+    if (rows.length !== 1) return null;
+    return mapBotThreadRow(rows[0]!);
+  }
+
+  getThreadsByIds(threadIds: readonly string[]): Map<string, BotThreadSummary> {
+    const out = new Map<string, BotThreadSummary>();
+    if (this.closed || threadIds.length === 0) return out;
+    const unique = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE thread_id IN (${placeholders})`,
+        )
+        .all(...chunk) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        const mapped = mapBotThreadRow(row);
+        out.set(mapped.threadId, mapped);
+      }
+    }
+    return out;
   }
 
   renameThread(
@@ -1509,6 +2216,7 @@ export class BotMemoryStore {
          FROM bot_threads
          WHERE archived_at IS NULL
            AND is_primary = 0
+           AND pinned_at IS NULL
            AND kind = 'delegation'
            AND delegation_settled_at IS NOT NULL
            AND delegation_settled_at <= ?
@@ -1520,10 +2228,76 @@ export class BotMemoryStore {
     return rows.map(mapBotThreadRow);
   }
 
+  findSettledDelegationAutoArchiveCandidateThreads(
+    botIds: readonly string[],
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { delegationSettledAt: string; threadId: string } | null;
+        } = 200,
+  ): BotThreadSummary[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 200);
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.delegationSettledAt &&
+      options.cursor.threadId
+        ? options.cursor
+        : null;
+    const BATCH_SIZE = 400;
+    const collected: BotThreadSummary[] = [];
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const cursorSql = cursor
+        ? `AND (delegation_settled_at > ? OR (delegation_settled_at = ? AND thread_id > ?))`
+        : "";
+      const params: Array<string | number> = [...chunk];
+      if (cursor) {
+        params.push(cursor.delegationSettledAt, cursor.delegationSettledAt, cursor.threadId);
+      }
+      params.push(bounded);
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE bot_id IN (${placeholders})
+             AND archived_at IS NULL
+             AND is_primary = 0
+             AND pinned_at IS NULL
+             AND kind = 'delegation'
+             AND delegation_settled_at IS NOT NULL
+             ${cursorSql}
+           ORDER BY delegation_settled_at ASC, thread_id ASC
+           LIMIT ?`,
+        )
+        .all(...params) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        collected.push(mapBotThreadRow(row));
+      }
+    }
+    collected.sort((a, b) => {
+      const aSettled = a.delegationSettledAt ?? "";
+      const bSettled = b.delegationSettledAt ?? "";
+      if (aSettled !== bSettled) {
+        return aSettled < bSettled ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    });
+    return collected.slice(0, bounded);
+  }
+
   archiveThreadsBatch(params: {
     botId: string;
     threadIds: readonly string[];
-    reason: "user" | "auto_stale";
+    reason: "user" | "auto_stale" | "tasks_completed";
     timestamp?: string;
   }): { archivedThreadIds: string[]; failed: Array<{ threadId: string; error: string }> } {
     if (this.closed) {
@@ -1614,10 +2388,788 @@ export class BotMemoryStore {
     return rows.map(mapBotThreadRow);
   }
 
-  deleteBotData(botId: string): void {
+  hasRunningDispatchForThread(threadId: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_dispatches
+         WHERE source_thread_id = ? AND status = 'running'
+         LIMIT 1`,
+      )
+      .get(threadId.trim()) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  findHumanAutoArchiveCandidateThreads(
+    botIds: readonly string[],
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { lastActivityAt: string; threadId: string } | null;
+        } = 200,
+  ): BotThreadSummary[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 200);
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.lastActivityAt &&
+      options.cursor.threadId
+        ? options.cursor
+        : null;
+    const BATCH_SIZE = 400;
+    const collected: BotThreadSummary[] = [];
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const cursorSql = cursor
+        ? `AND (last_activity_at > ? OR (last_activity_at = ? AND thread_id > ?))`
+        : "";
+      const params: Array<string | number> = [...chunk];
+      if (cursor) {
+        params.push(cursor.lastActivityAt, cursor.lastActivityAt, cursor.threadId);
+      }
+      params.push(bounded);
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE bot_id IN (${placeholders})
+             AND archived_at IS NULL
+             AND is_primary = 0
+             AND pinned_at IS NULL
+             AND kind = 'human'
+             AND (
+               EXISTS (SELECT 1 FROM bot_tasks t WHERE t.source_thread_id = bot_threads.thread_id)
+               OR EXISTS (SELECT 1 FROM bot_task_links l WHERE l.kind = 'thread' AND l.target_id = bot_threads.thread_id)
+             )
+             ${cursorSql}
+           ORDER BY last_activity_at ASC, thread_id ASC
+           LIMIT ?`,
+        )
+        .all(...params) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        collected.push(mapBotThreadRow(row));
+      }
+    }
+    collected.sort((a, b) => {
+      if (a.lastActivityAt !== b.lastActivityAt) {
+        return a.lastActivityAt < b.lastActivityAt ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    });
+    return collected.slice(0, bounded);
+  }
+
+  private queryThreadTaskClosuresInner(
+    threadIds: readonly string[],
+  ): Map<string, ThreadTaskClosureRecord> {
+    const out = new Map<string, ThreadTaskClosureRecord>();
+    if (this.closed || threadIds.length === 0) return out;
+    const uniqueThreads = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueThreads.length === 0) return out;
+
+    const directTaskIdsByThread = new Map<string, Set<string>>();
+    const allSeedTaskIds = new Set<string>();
+    const BATCH_SIZE = 400;
+
+    // SQL 1: Directly linked tasks via source_thread_id or bot_task_links(kind = 'thread').
+    for (let i = 0; i < uniqueThreads.length; i += BATCH_SIZE) {
+      const chunk = uniqueThreads.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const directRows = this.db
+        .prepare(
+          `SELECT DISTINCT source_thread_id AS thread_id, task_id
+           FROM bot_tasks
+           WHERE source_thread_id IN (${placeholders})
+           UNION
+           SELECT DISTINCT l.target_id AS thread_id, l.task_id
+           FROM bot_task_links l
+           WHERE l.kind = 'thread' AND l.target_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as Array<{ thread_id: string; task_id: string }>;
+      for (const row of directRows) {
+        const tid = typeof row.thread_id === "string" ? row.thread_id.trim() : "";
+        const taskId = typeof row.task_id === "string" ? row.task_id.trim() : "";
+        if (!tid || !taskId) continue;
+        let set = directTaskIdsByThread.get(tid);
+        if (!set) {
+          set = new Set<string>();
+          directTaskIdsByThread.set(tid, set);
+        }
+        set.add(taskId);
+        allSeedTaskIds.add(taskId);
+      }
+    }
+
+    if (allSeedTaskIds.size === 0) {
+      return out;
+    }
+
+    // SQL 2: Recursive descendant expansion with UNION dedup (cycle-safe) and max depth = BOT_TASK_MAX_TREE_DEPTH.
+    const taskById = new Map<string, BotTaskDbRow>();
+    const seedIds = Array.from(allSeedTaskIds);
+    for (let i = 0; i < seedIds.length; i += BATCH_SIZE) {
+      const chunk = seedIds.slice(i, i + BATCH_SIZE);
+      const valuesSql = chunk.map(() => "(?)").join(", ");
+      const rows = this.db
+        .prepare(
+          `WITH RECURSIVE
+             seed(task_id) AS (VALUES ${valuesSql}),
+             tree(task_id, depth) AS (
+               SELECT task_id, 0 FROM seed
+               UNION
+               SELECT c.task_id, tree.depth + 1
+               FROM bot_tasks c
+               INNER JOIN tree ON c.parent_task_id = tree.task_id
+               WHERE tree.depth < ?
+             )
+           SELECT DISTINCT t.*
+           FROM tree
+           INNER JOIN bot_tasks t ON t.task_id = tree.task_id`,
+        )
+        .all(...chunk, BOT_TASK_MAX_TREE_DEPTH) as Record<string, unknown>[];
+      for (const rawRow of rows) {
+        const mapped = this.mapBotTaskRow(rawRow);
+        taskById.set(mapped.taskId, mapped);
+      }
+    }
+
+    const childrenByParentId = new Map<string, string[]>();
+    for (const task of taskById.values()) {
+      if (!task.parentTaskId) continue;
+      let list = childrenByParentId.get(task.parentTaskId);
+      if (!list) {
+        list = [];
+        childrenByParentId.set(task.parentTaskId, list);
+      }
+      list.push(task.taskId);
+    }
+
+    const MAX_VISITED = 2000;
+    for (const threadId of uniqueThreads) {
+      const directSet = directTaskIdsByThread.get(threadId);
+      if (!directSet || directSet.size === 0) continue;
+
+      const directTasks: BotTaskDbRow[] = [];
+      const visited = new Set<string>();
+      const queue: Array<{ taskId: string; depth: number }> = [];
+      for (const seedId of directSet) {
+        const directRow = taskById.get(seedId);
+        if (!directRow) continue;
+        directTasks.push(directRow);
+        if (!visited.has(seedId) && visited.size < MAX_VISITED) {
+          visited.add(seedId);
+          queue.push({ taskId: seedId, depth: 0 });
+        }
+      }
+      if (directTasks.length === 0) continue;
+
+      let activeCount = 0;
+      let terminalCount = 0;
+      let lastTaskActivityAt: string | null = null;
+      for (let idx = 0; idx < queue.length; idx += 1) {
+        const item = queue[idx]!;
+        const task = taskById.get(item.taskId);
+        if (!task) continue;
+        if (isBotTaskActiveStatus(task.status)) {
+          activeCount += 1;
+        } else if (isBotTaskTerminalStatus(task.status)) {
+          terminalCount += 1;
+        }
+        const taskTs = pickLaterIsoTimestamp(task.completedAt, task.updatedAt);
+        lastTaskActivityAt = pickLaterIsoTimestamp(lastTaskActivityAt, taskTs);
+
+        if (item.depth >= BOT_TASK_MAX_TREE_DEPTH) continue;
+        const children = childrenByParentId.get(item.taskId);
+        if (!children) continue;
+        for (const childId of children) {
+          if (visited.has(childId) || visited.size >= MAX_VISITED) continue;
+          visited.add(childId);
+          queue.push({ taskId: childId, depth: item.depth + 1 });
+        }
+      }
+
+      directTasks.sort((a, b) => {
+        const aActive = isBotTaskActiveStatus(a.status) ? 0 : 1;
+        const bActive = isBotTaskActiveStatus(b.status) ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        const updCmp = b.updatedAt.localeCompare(a.updatedAt);
+        if (updCmp !== 0) return updCmp;
+        return a.taskId.localeCompare(b.taskId);
+      });
+
+      const totalCount = activeCount + terminalCount;
+      out.set(threadId, {
+        threadId,
+        totalCount,
+        activeCount,
+        terminalCount,
+        allTasksTerminal: totalCount > 0 && activeCount === 0,
+        lastTaskActivityAt,
+        directTasks,
+      });
+    }
+
+    return out;
+  }
+
+  queryThreadTaskClosures(threadIds: readonly string[]): Map<string, ThreadTaskClosureRecord> {
+    return this.queryThreadTaskClosuresInner(threadIds);
+  }
+
+  findDirectTaskIdsByThreadId(threadId: string): string[] {
+    if (this.closed || !threadId.trim()) return [];
+    const cleanId = threadId.trim();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT task_id
+         FROM bot_tasks
+         WHERE source_thread_id = ?
+         UNION
+         SELECT DISTINCT task_id
+         FROM bot_task_links
+         WHERE kind = 'thread' AND target_id = ?`,
+      )
+      .all(cleanId, cleanId) as Array<{ task_id?: unknown }>;
+    const out: string[] = [];
+    for (const row of rows) {
+      if (typeof row.task_id === "string" && row.task_id.trim()) {
+        out.push(row.task_id.trim());
+      }
+    }
+    return out;
+  }
+
+  listThreadScopedTasks(threadId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): BotTaskDbRow[] {
+    if (this.closed) return [];
+    const cleanThreadId = threadId.trim();
+    if (!cleanThreadId) return [];
+
+    const seedIdRows = this.db
+      .prepare(
+        `SELECT DISTINCT task_id
+         FROM bot_tasks
+         WHERE source_thread_id = ?
+         UNION
+         SELECT DISTINCT task_id
+         FROM bot_task_links
+         WHERE kind = 'thread' AND target_id = ?`,
+      )
+      .all(cleanThreadId, cleanThreadId) as Array<{ task_id?: unknown }>;
+
+    const seedIdSet = new Set<string>();
+    for (const row of seedIdRows) {
+      const id = typeof row.task_id === "string" ? row.task_id.trim() : "";
+      if (id) seedIdSet.add(id);
+    }
+    if (seedIdSet.size === 0) return [];
+
+    const BATCH_SIZE = 400;
+    const seedIds = Array.from(seedIdSet);
+    const seedRows: BotTaskDbRow[] = [];
+    for (let i = 0; i < seedIds.length; i += BATCH_SIZE) {
+      const chunk = seedIds.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rawRows = this.db
+        .prepare(`SELECT * FROM bot_tasks WHERE task_id IN (${placeholders})`)
+        .all(...chunk) as Record<string, unknown>[];
+      for (const rawRow of rawRows) {
+        seedRows.push(this.mapBotTaskRow(rawRow));
+      }
+    }
+    if (seedRows.length === 0) return [];
+
+    const boundedDepth = Math.max(0, Math.floor(maxDepth));
+    const MAX_VISITED = 2000;
+    const collected = new Map<string, BotTaskDbRow>();
+
+    const expandFromIds = (startIds: readonly string[]) => {
+      for (let i = 0; i < startIds.length && collected.size < MAX_VISITED; i += BATCH_SIZE) {
+        const chunk = startIds.slice(i, i + BATCH_SIZE);
+        const valuesSql = chunk.map(() => "(?)").join(", ");
+        const rawRows = this.db
+          .prepare(
+            `WITH RECURSIVE
+               seed(task_id) AS (VALUES ${valuesSql}),
+               tree(task_id, depth) AS (
+                 SELECT t.task_id, 0
+                 FROM seed
+                 INNER JOIN bot_tasks t ON t.task_id = seed.task_id
+                 UNION
+                 SELECT c.task_id, tree.depth + 1
+                 FROM bot_tasks c
+                 INNER JOIN tree ON c.parent_task_id = tree.task_id
+                 WHERE tree.depth < ?
+               )
+             SELECT DISTINCT t.*
+             FROM tree
+             INNER JOIN bot_tasks t ON t.task_id = tree.task_id
+             LIMIT ?`,
+          )
+          .all(...chunk, boundedDepth, MAX_VISITED) as Record<string, unknown>[];
+        for (const rawRow of rawRows) {
+          const mapped = this.mapBotTaskRow(rawRow);
+          if (!collected.has(mapped.taskId)) {
+            if (collected.size >= MAX_VISITED) break;
+            collected.set(mapped.taskId, mapped);
+          }
+        }
+      }
+    };
+
+    // Pass 1: expand from deduplicated root_task_id values that actually exist in bot_tasks.
+    const rootIds = Array.from(new Set(seedRows.map((r) => r.rootTaskId.trim()).filter(Boolean)));
+    if (rootIds.length > 0) {
+      expandFromIds(rootIds);
+    }
+
+    // Pass 2: fallback for seeds unreachable from root_task_id (e.g. corrupt/missing root or cycles).
+    if (collected.size < MAX_VISITED) {
+      const unvisitedSeedIds = seedRows.map((r) => r.taskId).filter((id) => !collected.has(id));
+      if (unvisitedSeedIds.length > 0) {
+        expandFromIds(unvisitedSeedIds);
+      }
+    }
+
+    return Array.from(collected.values());
+  }
+
+  listAncestorTaskIds(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): string[] {
+    if (this.closed || !taskId.trim()) return [];
+    const ancestors: string[] = [];
+    const visited = new Set<string>([taskId.trim()]);
+    let currentId = this.getParentIdInner(taskId.trim());
+    let depth = 0;
+    while (currentId && depth < maxDepth) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      ancestors.push(currentId);
+      depth += 1;
+      currentId = this.getParentIdInner(currentId);
+    }
+    return ancestors;
+  }
+
+  hasActiveTaskInSubtree(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): boolean {
+    if (this.closed) return false;
+    const cleanId = taskId.trim();
+    if (!cleanId) return false;
+    const boundedDepth = Math.max(0, Math.floor(maxDepth));
+    const row = this.db
+      .prepare(
+        `WITH RECURSIVE tree(task_id, depth) AS (
+           SELECT task_id, 0
+           FROM bot_tasks
+           WHERE task_id = ?
+           UNION
+           SELECT c.task_id, tree.depth + 1
+           FROM bot_tasks c
+           INNER JOIN tree ON c.parent_task_id = tree.task_id
+           WHERE tree.depth < ?
+         )
+         SELECT 1 AS hit
+         FROM tree
+         INNER JOIN bot_tasks t ON t.task_id = tree.task_id
+         WHERE t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+         LIMIT 1`,
+      )
+      .get(cleanId, boundedDepth) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  findThreadIdsLinkedToTasks(taskIds: readonly string[]): string[] {
+    if (this.closed || taskIds.length === 0) return [];
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const out = new Set<string>();
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT source_thread_id AS thread_id
+           FROM bot_tasks
+           WHERE task_id IN (${placeholders}) AND source_thread_id IS NOT NULL
+           UNION
+           SELECT DISTINCT target_id AS thread_id
+           FROM bot_task_links
+           WHERE kind = 'thread' AND task_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as Array<{ thread_id: string }>;
+      for (const row of rows) {
+        if (typeof row.thread_id === "string" && row.thread_id.trim()) {
+          out.add(row.thread_id.trim());
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
+  archiveTaskCompletedThreadsBatch(params: {
+    botId: string;
+    candidates: ReadonlyArray<{
+      threadId: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }>;
+    nowMs: number;
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
+    if (this.closed || params.candidates.length === 0) {
+      return {
+        archivedThreadIds: [],
+        skippedThreadIds: params.candidates.map((c) => c.threadId),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const seen = new Set<string>();
+    const uniqueCandidates: Array<{
+      threadId: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }> = [];
+    for (const c of params.candidates) {
+      const id = c.threadId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueCandidates.push({
+        threadId: id,
+        expectedLastActivityAt: c.expectedLastActivityAt,
+        cooldownHours: c.cooldownHours,
+      });
+    }
+    if (uniqueCandidates.length === 0) {
+      return { archivedThreadIds: [], skippedThreadIds: [] };
+    }
+
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, is_primary, pinned_at, archived_at, kind, last_activity_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = 'tasks_completed', is_primary = 0
+       WHERE thread_id = ?
+         AND bot_id = ?
+         AND archived_at IS NULL
+         AND is_primary = 0
+         AND pinned_at IS NULL
+         AND kind = 'human'
+         AND last_activity_at = ?`,
+    );
+
+    this.withImmediateTx(() => {
+      // Re-query closures inside BEGIN IMMEDIATE to prevent TOCTOU races with concurrent task mutations.
+      const closures = this.queryThreadTaskClosuresInner(uniqueCandidates.map((c) => c.threadId));
+      for (const candidate of uniqueCandidates) {
+        if (!Number.isFinite(candidate.cooldownHours) || candidate.cooldownHours <= 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const row = lookupStmt.get(candidate.threadId) as
+          | {
+              thread_id: string;
+              bot_id: string;
+              is_primary: number;
+              pinned_at: string | null;
+              archived_at: string | null;
+              kind: string | null;
+              last_activity_at: string;
+            }
+          | undefined;
+        if (
+          !row ||
+          row.bot_id !== params.botId ||
+          row.archived_at !== null ||
+          row.is_primary !== 0 ||
+          row.pinned_at !== null ||
+          (row.kind ?? "human") !== "human" ||
+          row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (!closure || closure.totalCount === 0 || closure.activeCount > 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        // Recompute cooldownBaseAt and verify cooldown deadline inside the same transaction.
+        const cooldownBaseAt = pickLaterIsoTimestamp(
+          closure.lastTaskActivityAt,
+          row.last_activity_at,
+        );
+        if (!isThreadTaskCooldownElapsed(cooldownBaseAt, candidate.cooldownHours, params.nowMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const res = updateStmt.run(
+          timestamp,
+          candidate.threadId,
+          params.botId,
+          candidate.expectedLastActivityAt,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(candidate.threadId);
+        } else {
+          skippedThreadIds.push(candidate.threadId);
+        }
+      }
+    });
+
+    return { archivedThreadIds, skippedThreadIds };
+  }
+
+  archiveStaleDelegationThreadsBatch(params: {
+    botId: string;
+    candidates: ReadonlyArray<{
+      threadId: string;
+      expectedDelegationSettledAt: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }>;
+    nowMs: number;
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
+    if (this.closed || params.candidates.length === 0) {
+      return {
+        archivedThreadIds: [],
+        skippedThreadIds: params.candidates.map((c) => c.threadId),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const seen = new Set<string>();
+    const uniqueCandidates: Array<{
+      threadId: string;
+      expectedDelegationSettledAt: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }> = [];
+    for (const c of params.candidates) {
+      const id = c.threadId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueCandidates.push({
+        threadId: id,
+        expectedDelegationSettledAt: c.expectedDelegationSettledAt,
+        expectedLastActivityAt: c.expectedLastActivityAt,
+        cooldownHours: c.cooldownHours,
+      });
+    }
+    if (uniqueCandidates.length === 0) {
+      return { archivedThreadIds: [], skippedThreadIds: [] };
+    }
+
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, agent_id, is_primary, pinned_at, archived_at, kind, delegation_settled_at, last_activity_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = 'auto_stale', is_primary = 0
+       WHERE thread_id = ?
+         AND bot_id = ?
+         AND archived_at IS NULL
+         AND is_primary = 0
+         AND pinned_at IS NULL
+         AND kind = 'delegation'
+         AND delegation_settled_at = ?
+         AND last_activity_at = ?`,
+    );
+
+    this.withImmediateTx(() => {
+      const closures = this.queryThreadTaskClosuresInner(uniqueCandidates.map((c) => c.threadId));
+      for (const candidate of uniqueCandidates) {
+        if (!Number.isFinite(candidate.cooldownHours) || candidate.cooldownHours <= 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const row = lookupStmt.get(candidate.threadId) as
+          | {
+              thread_id: string;
+              bot_id: string;
+              agent_id: string;
+              is_primary: number;
+              pinned_at: string | null;
+              archived_at: string | null;
+              kind: string | null;
+              delegation_settled_at: string | null;
+              last_activity_at: string;
+            }
+          | undefined;
+        if (
+          !row ||
+          row.bot_id !== params.botId ||
+          row.archived_at !== null ||
+          row.is_primary !== 0 ||
+          row.pinned_at !== null ||
+          (row.kind ?? "human") !== "delegation" ||
+          row.delegation_settled_at !== candidate.expectedDelegationSettledAt ||
+          row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        if (
+          this.hasRunningDispatchForThread(candidate.threadId) ||
+          this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
+          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (closure && closure.totalCount > 0 && closure.activeCount > 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const threadBase = pickLaterIsoTimestamp(row.delegation_settled_at, row.last_activity_at);
+        const cooldownBaseAt =
+          closure && closure.totalCount > 0
+            ? pickLaterIsoTimestamp(threadBase, closure.lastTaskActivityAt)
+            : threadBase;
+        if (!isThreadTaskCooldownElapsed(cooldownBaseAt, candidate.cooldownHours, params.nowMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const res = updateStmt.run(
+          timestamp,
+          candidate.threadId,
+          params.botId,
+          candidate.expectedDelegationSettledAt,
+          candidate.expectedLastActivityAt,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(candidate.threadId);
+        } else {
+          skippedThreadIds.push(candidate.threadId);
+        }
+      }
+    });
+
+    return { archivedThreadIds, skippedThreadIds };
+  }
+
+  reopenSoftArchivedThread(
+    threadId: string,
+    options: {
+      allowedReasons: readonly BotThreadArchivedReason[];
+      timestamp?: string;
+    },
+  ): { reopened: boolean; promotedToPrimary: boolean; thread: BotThreadSummary | null } {
+    if (this.closed || !threadId.trim()) {
+      return { reopened: false, promotedToPrimary: false, thread: null };
+    }
+    const cleanId = threadId.trim();
+    const safeReasons = Array.from(
+      new Set(options.allowedReasons.filter((reason) => reason !== "paseo_archived")),
+    );
+    if (safeReasons.length === 0) {
+      return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+    }
+    const timestamp = options.timestamp ?? new Date().toISOString();
+    const placeholders = safeReasons.map(() => "?").join(", ");
+
+    return this.withImmediateTx(() => {
+      const updateRes = this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET archived_at = NULL,
+               archived_reason = NULL,
+               delegation_settled_at = NULL,
+               last_activity_at = ?
+           WHERE thread_id = ?
+             AND archived_at IS NOT NULL
+             AND archived_reason IN (${placeholders})`,
+        )
+        .run(timestamp, cleanId, ...safeReasons);
+
+      if (Number(updateRes.changes ?? 0) === 0) {
+        return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+      }
+
+      const restoredRow = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
+        .get(cleanId) as BotThreadRow | undefined;
+      if (!restoredRow) {
+        return { reopened: false, promotedToPrimary: false, thread: null };
+      }
+      const restored = mapBotThreadRow(restoredRow);
+      let promotedToPrimary = false;
+      if (resolveBotThreadKind(restored) === "human") {
+        const existingPrimary = this.db
+          .prepare(
+            `SELECT thread_id
+             FROM bot_threads
+             WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL
+             LIMIT 1`,
+          )
+          .get(restored.botId) as { thread_id: string } | undefined;
+        if (!existingPrimary) {
+          this.db
+            .prepare(
+              `UPDATE bot_threads
+               SET is_primary = 1
+               WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
+            )
+            .run(restored.threadId, restored.botId);
+          promotedToPrimary = true;
+        }
+      }
+      return {
+        reopened: true,
+        promotedToPrimary,
+        thread: this.getThread(cleanId),
+      };
+    });
+  }
+
+  deleteBotData(
+    botId: string,
+    snapshot?: Pick<
+      BotDefinition,
+      "id" | "name" | "shortName" | "scope" | "ownerMemberId" | "teamSlug" | "maintainerMemberIds"
+    > | null,
+  ): void {
     if (this.closed) return;
     const nowIso = new Date().toISOString();
     this.withImmediateTx(() => {
+      if (snapshot) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO bot_tombstones (
+               bot_id, name, short_name, scope, owner_member_id, team_slug,
+               maintainer_member_ids_json, deleted_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            snapshot.id,
+            snapshot.name,
+            snapshot.shortName ?? null,
+            snapshot.scope,
+            snapshot.ownerMemberId,
+            snapshot.teamSlug ?? null,
+            JSON.stringify(snapshot.maintainerMemberIds ?? []),
+            nowIso,
+          );
+      }
       // Soft-cancel open tasks owned by the deleted bot so cross-bot trees & history remain intact.
       const openOwnedRows = this.db
         .prepare(
@@ -1698,6 +3250,11 @@ export class BotMemoryStore {
       promptPreview: typeof row.prompt_preview === "string" ? row.prompt_preview : "",
       resultSummary: typeof row.result_summary === "string" ? row.result_summary : null,
       taskId: typeof row.task_id === "string" && row.task_id.trim() ? row.task_id.trim() : null,
+      turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
+      queuedBehindTurnId:
+        typeof row.queued_behind_turn_id === "string" && row.queued_behind_turn_id.trim()
+          ? row.queued_behind_turn_id.trim()
+          : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
@@ -1714,6 +3271,8 @@ export class BotMemoryStore {
     notifyOnComplete?: boolean;
     promptPreview?: string;
     taskId?: string | null;
+    turnId?: string | null;
+    queuedBehindTurnId?: string | null;
     createdAt?: string;
   }): BotDispatchRecord {
     const nowIso = input.createdAt?.trim() || new Date().toISOString();
@@ -1721,6 +3280,8 @@ export class BotMemoryStore {
       input.dispatchId?.trim() ||
       `dsp_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const taskId = input.taskId?.trim() || null;
+    const turnId = input.turnId?.trim() || null;
+    const queuedBehindTurnId = input.queuedBehindTurnId?.trim() || null;
     const record: BotDispatchRecord = {
       dispatchId,
       sourceBotId: input.sourceBotId,
@@ -1734,6 +3295,8 @@ export class BotMemoryStore {
       promptPreview: (input.promptPreview ?? "").trim().slice(0, 240),
       resultSummary: null,
       taskId,
+      turnId,
+      queuedBehindTurnId,
       createdAt: nowIso,
       updatedAt: nowIso,
       completedAt: null,
@@ -1746,8 +3309,9 @@ export class BotMemoryStore {
         `INSERT INTO bot_dispatches (
            dispatch_id, source_bot_id, source_thread_id, target_agent_id,
            workspace_id, action, status, notify_on_complete, callback_delivered,
-           prompt_preview, result_summary, task_id, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, NULL)`,
+           prompt_preview, result_summary, task_id, turn_id, queued_behind_turn_id,
+           created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.dispatchId,
@@ -1760,6 +3324,8 @@ export class BotMemoryStore {
         record.notifyOnComplete ? 1 : 0,
         record.promptPreview,
         record.taskId,
+        record.turnId,
+        record.queuedBehindTurnId,
         record.createdAt,
         record.updatedAt,
       );
@@ -1825,9 +3391,88 @@ export class BotMemoryStore {
       .prepare(
         `SELECT * FROM bot_dispatches
          WHERE target_agent_id = ? AND status = 'running'
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC, rowid ASC`,
       )
       .all(targetAgentId.trim()) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listAllRunningDispatches(limit = 200): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 200;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE status = 'running'
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  bindNextActiveDispatchToTurn(targetAgentId: string, turnId: string): BotDispatchRecord | null {
+    const cleanAgentId = targetAgentId.trim();
+    const cleanTurnId = turnId.trim();
+    if (this.closed || !cleanAgentId || !cleanTurnId) return null;
+    return this.withImmediateTx(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM bot_dispatches
+           WHERE target_agent_id = ? AND status = 'running' AND turn_id = ?
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(cleanAgentId, cleanTurnId) as Record<string, unknown> | undefined;
+      if (existing) {
+        return this.mapBotDispatchRow(existing);
+      }
+      const next = this.db
+        .prepare(
+          `SELECT dispatch_id FROM bot_dispatches
+           WHERE target_agent_id = ?
+             AND status = 'running'
+             AND turn_id IS NULL
+             AND (queued_behind_turn_id IS NULL OR queued_behind_turn_id != ?)
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(cleanAgentId, cleanTurnId) as { dispatch_id: string } | undefined;
+      if (!next?.dispatch_id) {
+        return null;
+      }
+      const updatedAt = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE bot_dispatches
+           SET turn_id = ?, updated_at = ?
+           WHERE dispatch_id = ? AND status = 'running' AND turn_id IS NULL`,
+        )
+        .run(cleanTurnId, updatedAt, next.dispatch_id);
+      return this.getBotDispatch(next.dispatch_id);
+    });
+  }
+
+  listRunningDispatchesBySourceThreadId(
+    threadId: string,
+    options?: { notifyOnCompleteOnly?: boolean },
+  ): BotDispatchRecord[] {
+    if (this.closed || !threadId.trim()) return [];
+    const rows = options?.notifyOnCompleteOnly
+      ? (this.db
+          .prepare(
+            `SELECT * FROM bot_dispatches
+             WHERE source_thread_id = ? AND status = 'running' AND notify_on_complete = 1
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim()) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM bot_dispatches
+             WHERE source_thread_id = ? AND status = 'running'
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim()) as Record<string, unknown>[]);
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 
@@ -2016,13 +3661,15 @@ export class BotMemoryStore {
     return { appended: true, relPath: saved.relPath };
   }
 
-  recordTriggerRun(record: BotTriggerRunRecord): void {
+  recordTriggerRun(record: BotTriggerRunRecord, meta?: BotTriggerRunSettlementMeta): void {
     if (this.closed) return;
+    const fallbackReason = record.fallbackReason ?? meta?.fallbackReason ?? null;
     this.db
       .prepare(
         `INSERT INTO bot_trigger_runs (
-           run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason,
+           task_id, cooldown_key, created_at, thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.runId,
@@ -2030,9 +3677,17 @@ export class BotMemoryStore {
         record.source,
         record.triggerId ?? null,
         record.status,
-        record.summary.slice(0, 400),
+        truncateCodePoints(record.summary, 400),
+        record.delivery ?? meta?.delivery ?? null,
+        fallbackReason ? truncateCodePoints(fallbackReason, 400) : null,
         record.taskId ?? null,
+        meta?.cooldownKey ?? null,
         record.createdAt,
+        record.threadId ?? meta?.threadId ?? null,
+        meta?.threadTitle ?? null,
+        meta?.agentId ?? null,
+        meta?.settlementStatus ?? null,
+        meta?.settledAt ?? null,
       );
 
     this.db
@@ -2041,7 +3696,7 @@ export class BotMemoryStore {
          WHERE bot_id = ? AND run_id NOT IN (
            SELECT run_id FROM bot_trigger_runs
            WHERE bot_id = ?
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, rowid DESC
            LIMIT 200
          )`,
       )
@@ -2055,12 +3710,323 @@ export class BotMemoryStore {
       .run(taskId?.trim() || null, runId.trim());
   }
 
+  private mapTrackedTriggerRunRow(row: Record<string, unknown>): BotTrackedTriggerRunRow {
+    const rawSettlement = typeof row.settlement_status === "string" ? row.settlement_status : null;
+    let settlementStatus: BotScheduleRunSettlementStatus | null = null;
+    if (
+      rawSettlement === "queued" ||
+      rawSettlement === "completed" ||
+      rawSettlement === "failed" ||
+      rawSettlement === "needs_input" ||
+      rawSettlement === "waiting_permission" ||
+      rawSettlement === "canceled"
+    ) {
+      settlementStatus = rawSettlement;
+    }
+    const delivery = parseTriggerRunDelivery(row.delivery) ?? null;
+    return {
+      runId: String(row.run_id ?? ""),
+      botId: String(row.bot_id ?? ""),
+      source: String(row.source ?? "schedule") as BotTriggerSource,
+      triggerId: typeof row.trigger_id === "string" ? row.trigger_id : null,
+      status: String(row.status ?? "queued") as BotTriggerRunStatus,
+      summary: String(row.summary ?? ""),
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      threadTitle: typeof row.thread_title === "string" ? row.thread_title : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+      delivery,
+      fallbackReason: typeof row.fallback_reason === "string" ? row.fallback_reason : null,
+      settlementStatus,
+      settledAt: typeof row.settled_at === "string" ? row.settled_at : null,
+      notifiedAt: typeof row.notified_at === "string" ? row.notified_at : null,
+      createdAt: String(row.created_at ?? ""),
+    };
+  }
+
+  getTriggerRunTracking(runId: string): BotTrackedTriggerRunRow | null {
+    if (this.closed || !runId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+         FROM bot_trigger_runs
+         WHERE run_id = ?`,
+      )
+      .get(runId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapTrackedTriggerRunRow(row) : null;
+  }
+
+  listActiveScheduleRunsByAgentId(
+    agentId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
+    if (this.closed || !agentId.trim()) return [];
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), sinceIso) as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapTrackedTriggerRunRow(row));
+  }
+
+  listActiveScheduleRunsByThreadId(
+    threadId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
+    if (this.closed || !threadId.trim()) return [];
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), sinceIso) as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapTrackedTriggerRunRow(row));
+  }
+
+  listActiveRunTargetsSince(
+    sinceIso: string,
+  ): Array<{ threadId: string | null; agentId: string | null }> {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT thread_id, agent_id
+         FROM bot_trigger_runs
+         WHERE settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?`,
+      )
+      .all(sinceIso) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+    }));
+  }
+
+  hasActiveScheduleRunForThread(threadId: string, sinceIso: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE thread_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(threadId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  hasActiveScheduleRunForAgent(agentId: string, sinceIso: string): boolean {
+    if (this.closed || !agentId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE agent_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(agentId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  patchTriggerRunDispatch(
+    runId: string,
+    patch: {
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      fallbackReason?: string | null;
+    },
+  ): void {
+    if (this.closed || !runId.trim()) return;
+    const sets: string[] = [];
+    const args: Array<string | null> = [];
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
+    }
+    if (patch.fallbackReason !== undefined) {
+      sets.push("fallback_reason = ?");
+      args.push(patch.fallbackReason ? truncateCodePoints(patch.fallbackReason, 400) : null);
+    }
+    if (sets.length === 0) return;
+    args.push(runId.trim());
+    this.db.prepare(`UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ?`).run(...args);
+  }
+
+  markTriggerRunDispatchFailed(
+    runId: string,
+    patch: {
+      summary: string;
+      settledAt: string;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      fallbackReason?: string | null;
+    },
+  ): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs
+         SET status = 'failed',
+             settlement_status = CASE WHEN settled_at IS NULL THEN 'failed' ELSE settlement_status END,
+             summary = CASE WHEN settled_at IS NULL THEN ? ELSE summary END,
+             settled_at = COALESCE(settled_at, ?),
+             thread_id = COALESCE(?, thread_id),
+             thread_title = COALESCE(?, thread_title),
+             agent_id = COALESCE(?, agent_id),
+             delivery = COALESCE(?, delivery),
+             fallback_reason = COALESCE(?, fallback_reason)
+         WHERE run_id = ?`,
+      )
+      .run(
+        truncateCodePoints(patch.summary, 400),
+        patch.settledAt,
+        patch.threadId ?? null,
+        patch.threadTitle ?? null,
+        patch.agentId ?? null,
+        patch.delivery ?? null,
+        patch.fallbackReason ? truncateCodePoints(patch.fallbackReason, 400) : null,
+        runId.trim(),
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  updateTriggerRunSettlement(
+    runId: string,
+    patch: {
+      settlementStatus: BotScheduleRunSettlementStatus;
+      summary?: string;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      settledAt?: string | null;
+    },
+  ): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const sets: string[] = ["settlement_status = ?"];
+    const args: Array<string | null> = [patch.settlementStatus];
+    if (patch.summary !== undefined) {
+      sets.push("summary = ?");
+      args.push(truncateCodePoints(patch.summary, 400));
+    }
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
+    }
+    if (patch.settledAt !== undefined) {
+      sets.push("settled_at = ?");
+      args.push(patch.settledAt);
+    }
+    args.push(runId.trim());
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ? AND settled_at IS NULL`,
+      )
+      .run(...args);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  claimTriggerRunNotification(runId: string, nowIso?: string): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const claimedAt = nowIso?.trim() || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs
+         SET notified_at = ?
+         WHERE run_id = ? AND notified_at IS NULL`,
+      )
+      .run(claimedAt, runId.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
   listTriggerRuns(botId: string, limit = 25): BotTriggerRunRecord[] {
     if (this.closed) return [];
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, thread_id, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -2073,20 +4039,29 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
+      thread_id: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.thread_id ? { threadId: row.thread_id } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   countAutoRunsSince(botId: string, sinceIso: string): number {
@@ -2098,6 +4073,7 @@ export class BotMemoryStore {
          WHERE bot_id = ?
            AND source IN ('schedule', 'event', 'delegation')
            AND status = 'queued'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND created_at >= ?`,
       )
       .get(botId, sinceIso) as { cnt?: number | null } | undefined;
@@ -2154,6 +4130,8 @@ export class BotMemoryStore {
       callerWorkspaceId: row.caller_workspace_id,
       callerTitle: row.caller_title,
       callerBotId: row.caller_bot_id ?? null,
+      callerThreadId: row.caller_thread_id ?? null,
+      callerTaskId: row.caller_task_id ?? null,
       depth,
       delegationChain,
       botId: row.bot_id,
@@ -2168,6 +4146,9 @@ export class BotMemoryStore {
       verdict,
       resultSummary: row.result_summary,
       callbackDelivered: row.callback_delivered === 1,
+      callbackAttempts: Number(row.callback_attempts ?? 0),
+      callbackLastError: row.callback_last_error ?? null,
+      lastNotifiedTaskStatus: row.last_notified_task_status ?? null,
       ...(row.task_id ? { taskId: row.task_id } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -2183,11 +4164,11 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_delegations (
            delegation_id, caller_agent_id, caller_workspace_id, caller_title,
-           caller_bot_id, depth, delegation_chain,
+           caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
            bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
            task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
            task_id, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.delegationId,
@@ -2195,6 +4176,8 @@ export class BotMemoryStore {
         record.callerWorkspaceId ?? null,
         record.callerTitle ?? null,
         record.callerBotId ?? null,
+        record.callerThreadId?.trim() || null,
+        record.callerTaskId?.trim() || null,
         Math.max(0, Math.floor(record.depth ?? 0)),
         JSON.stringify(record.delegationChain ?? []),
         record.botId,
@@ -2222,6 +4205,137 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_delegations SET task_id = ?, updated_at = ? WHERE delegation_id = ?`)
       .run(taskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+  }
+
+  setDelegationCallerTaskId(delegationId: string, callerTaskId: string | null): void {
+    if (this.closed || !delegationId.trim()) return;
+    this.db
+      .prepare(
+        `UPDATE bot_delegations SET caller_task_id = ?, updated_at = ? WHERE delegation_id = ?`,
+      )
+      .run(callerTaskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+  }
+
+  listDelegationsByTaskIds(taskIds: readonly string[]): Map<string, BotDelegationRecord[]> {
+    const out = new Map<string, BotDelegationRecord[]>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE task_id IN (${placeholders})
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        if (!mapped.taskId) continue;
+        const bucket = out.get(mapped.taskId);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          out.set(mapped.taskId, [mapped]);
+        }
+      }
+    }
+    return out;
+  }
+
+  listDelegationsByTaskId(taskId: string): BotDelegationRecord[] {
+    const clean = taskId.trim();
+    if (!clean) return [];
+    return this.listDelegationsByTaskIds([clean]).get(clean) ?? [];
+  }
+
+  listDelegationsByCallerTaskIds(
+    callerTaskIds: readonly string[],
+  ): Map<string, BotDelegationRecord[]> {
+    const out = new Map<string, BotDelegationRecord[]>();
+    if (this.closed || callerTaskIds.length === 0) return out;
+    const unique = Array.from(new Set(callerTaskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE caller_task_id IN (${placeholders})
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        if (!mapped.callerTaskId) continue;
+        const bucket = out.get(mapped.callerTaskId);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          out.set(mapped.callerTaskId, [mapped]);
+        }
+      }
+    }
+    return out;
+  }
+
+  listDelegationsByCallerTaskId(callerTaskId: string): BotDelegationRecord[] {
+    const clean = callerTaskId.trim();
+    if (!clean) return [];
+    return this.listDelegationsByCallerTaskIds([clean]).get(clean) ?? [];
+  }
+
+  listOrphanDelegationsByCallerBotId(callerBotId: string, limit = 100): BotDelegationRecord[] {
+    const clean = callerBotId.trim();
+    if (this.closed || !clean) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE caller_bot_id = ? AND task_id IS NULL
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(clean, bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  getLatestDelegationByBotThreadId(botThreadId: string): BotDelegationRecord | null {
+    const clean = botThreadId.trim();
+    if (this.closed || !clean) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE bot_thread_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(clean) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
+  }
+
+  getLatestDelegationByBotAgentId(botAgentId: string): BotDelegationRecord | null {
+    const clean = botAgentId.trim();
+    if (this.closed || !clean) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE bot_agent_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(clean) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
   }
 
   getLatestDelegationsByBotAgentIds(
@@ -2327,6 +4441,85 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapDelegationRow(row));
   }
 
+  listAllActiveDelegations(limit = 200): BotDelegationRecord[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE status IN ('running', 'waiting_permission', 'needs_input')
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  hasActiveDelegationForTask(taskId: string): boolean {
+    if (this.closed || !taskId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_delegations
+         WHERE task_id = ? AND status IN ('running', 'waiting_permission', 'needs_input')
+         LIMIT 1`,
+      )
+      .get(taskId.trim()) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  getLatestSettledDelegationForTask(taskId: string): BotDelegationRecord | null {
+    if (this.closed || !taskId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE task_id = ? AND status IN ('completed', 'failed')
+         ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId.trim()) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
+  }
+
+  setDelegationLastNotifiedTaskStatus(delegationId: string, status: string): void {
+    if (this.closed || !delegationId.trim()) return;
+    this.db
+      .prepare(`UPDATE bot_delegations SET last_notified_task_status = ? WHERE delegation_id = ?`)
+      .run(status, delegationId.trim());
+  }
+
+  claimDelegationTaskMilestoneNotification(
+    delegationId: string,
+    nextStatus: string,
+    updatedAt: string = new Date().toISOString(),
+  ): boolean {
+    if (this.closed || !delegationId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET last_notified_task_status = ?, updated_at = ?
+         WHERE delegation_id = ? AND COALESCE(last_notified_task_status, '') != ?`,
+      )
+      .run(nextStatus, updatedAt, delegationId.trim(), nextStatus);
+    return Number(res.changes) > 0;
+  }
+
+  touchActiveDelegationUpdatedAtByThread(
+    threadId: string,
+    updatedAt: string = new Date().toISOString(),
+  ): void {
+    if (this.closed || !threadId.trim()) return;
+    this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET updated_at = ?
+         WHERE bot_thread_id = ? AND status = 'running'`,
+      )
+      .run(updatedAt, threadId.trim());
+  }
+
   updateDelegationStatus(
     delegationId: string,
     patch: {
@@ -2375,6 +4568,88 @@ export class BotMemoryStore {
     return Number(res.changes) > 0;
   }
 
+  releaseDelegationDeliveryForRetry(
+    delegationId: string,
+    params: {
+      attempts: number;
+      lastError: string;
+      updatedAt?: string;
+    },
+  ): boolean {
+    if (this.closed) return false;
+    const updatedAt = params.updatedAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET callback_delivered = 0,
+             callback_attempts = ?,
+             callback_last_error = ?,
+             updated_at = ?
+         WHERE delegation_id = ? AND callback_delivered = 1`,
+      )
+      .run(
+        Math.max(0, Math.floor(params.attempts)),
+        params.lastError.slice(0, 500),
+        updatedAt,
+        delegationId,
+      );
+    return Number(res.changes) > 0;
+  }
+
+  recordDelegationDeliverySuccess(
+    delegationId: string,
+    params: {
+      attempts: number;
+      updatedAt?: string;
+    },
+  ): void {
+    if (this.closed) return;
+    const updatedAt = params.updatedAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET callback_attempts = ?,
+             callback_last_error = NULL,
+             updated_at = ?
+         WHERE delegation_id = ?`,
+      )
+      .run(Math.max(0, Math.floor(params.attempts)), updatedAt, delegationId);
+  }
+
+  listUndeliveredTerminalDelegations(options?: {
+    maxAttempts?: number;
+    limit?: number;
+  }): BotDelegationRecord[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 100)));
+    if (options?.maxAttempts !== undefined) {
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE status IN ('completed', 'failed', 'canceled')
+             AND callback_delivered = 0
+             AND callback_attempts < ?
+             AND (callback_last_error IS NULL OR callback_last_error NOT LIKE '[permanent]%')
+           ORDER BY updated_at ASC, rowid ASC
+           LIMIT ?`,
+        )
+        .all(Math.max(1, Math.floor(options.maxAttempts)), bounded) as BotDelegationRow[];
+      return rows.map((row) => this.mapDelegationRow(row));
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE status IN ('completed', 'failed', 'canceled')
+           AND callback_delivered = 0
+         ORDER BY updated_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
   getLastTriggerRunAt(botId: string, triggerId: string): string | null {
     if (this.closed) return null;
     const row = this.db
@@ -2387,6 +4662,124 @@ export class BotMemoryStore {
       )
       .get(botId, triggerId) as { created_at?: string | null } | undefined;
     return typeof row?.created_at === "string" ? row.created_at : null;
+  }
+
+  getLastTriggerRunAtForCooldown(
+    botId: string,
+    triggerId: string,
+    cooldownKey: string | null,
+  ): string | null {
+    if (this.closed) return null;
+    const normalizedKey = cooldownKey?.trim() || null;
+    const row = normalizedKey
+      ? (this.db
+          .prepare(
+            `SELECT created_at
+             FROM bot_trigger_runs
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key = ? AND status = 'queued'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(botId, triggerId, normalizedKey) as { created_at?: string | null } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT created_at
+             FROM bot_trigger_runs
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key IS NULL AND status = 'queued'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(botId, triggerId) as { created_at?: string | null } | undefined);
+    return typeof row?.created_at === "string" ? row.created_at : null;
+  }
+
+  pruneExpiredEmittedPrEvents(cutoffIso: string): number {
+    if (this.closed) return 0;
+    const cutoffMs = Date.parse(cutoffIso);
+    if (!Number.isFinite(cutoffMs)) {
+      return 0;
+    }
+    const normalizedCutoff = new Date(cutoffMs).toISOString();
+    const res = this.db
+      .prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`)
+      .run(normalizedCutoff);
+    return Number(res.changes ?? 0);
+  }
+
+  hasEmittedPrEvent(prKey: string): boolean {
+    if (this.closed) return false;
+    const normalizedKey = prKey.trim().toLowerCase();
+    if (!normalizedKey) return false;
+    const row = this.db
+      .prepare(`SELECT 1 FROM bot_emitted_pr_events WHERE pr_key = ? LIMIT 1`)
+      .get(normalizedKey);
+    return Boolean(row);
+  }
+
+  claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {
+    if (this.closed) return false;
+    const normalizedKey = input.prKey.trim().toLowerCase();
+    const normalizedUrl = input.canonicalUrl.trim();
+    if (!normalizedKey || !normalizedUrl) {
+      return false;
+    }
+    const parsedNowMs = input.nowIso ? Date.parse(input.nowIso) : Number.NaN;
+    const effectiveNowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now();
+    const createdAt = new Date(effectiveNowMs).toISOString();
+    const retentionDays = input.retentionDays ?? 90;
+
+    return this.runInImmediateTx(() => {
+      if (Number.isFinite(retentionDays) && retentionDays > 0) {
+        const cutoffIso = new Date(effectiveNowMs - retentionDays * 86_400_000).toISOString();
+        this.db.prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`).run(cutoffIso);
+      }
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO bot_emitted_pr_events (
+             pr_key, canonical_url, workspace_id, agent_id, turn_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          normalizedKey,
+          normalizedUrl,
+          input.workspaceId?.trim() || null,
+          input.agentId?.trim() || null,
+          input.turnId?.trim() || null,
+          createdAt,
+        );
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  listPendingEvolutionProposalsForBots(
+    botIds: readonly string[],
+    options?: { target?: BotEvolutionTarget; limit?: number },
+  ): BotEvolutionProposal[] {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 500)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const rows = options?.target
+      ? (this.db
+          .prepare(
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
+                    status, decision_note, decided_by_member_id, created_at, decided_at
+             FROM bot_evolution_proposals
+             WHERE status = 'pending' AND bot_id IN (${placeholders}) AND target = ?
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(...botIds, options.target, bounded) as unknown as BotEvolutionRow[])
+      : (this.db
+          .prepare(
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
+                    status, decision_note, decided_by_member_id, created_at, decided_at
+             FROM bot_evolution_proposals
+             WHERE status = 'pending' AND bot_id IN (${placeholders})
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(...botIds, bounded) as unknown as BotEvolutionRow[]);
+    return rows.map(mapEvolutionRow);
   }
 
   listPendingEvolutionSummariesForBots(
@@ -2464,10 +4857,12 @@ export class BotMemoryStore {
     const placeholders = botIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, thread_id, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id IN (${placeholders})
            AND source != 'delegation'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
+           AND source NOT LIKE 'dispatch:%'
            AND created_at >= ?
          ORDER BY created_at DESC
          LIMIT ?`,
@@ -2479,20 +4874,29 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
+      thread_id: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.thread_id ? { threadId: row.thread_id } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   indexMemoryDoc(botId: string, relPath: string, content: string, updatedAt: string): void {
@@ -2829,13 +5233,13 @@ export class BotMemoryStore {
   }
 
   private mapBotTaskRow(row: Record<string, unknown>): BotTaskDbRow {
-    let acceptanceCriteria: string[] = [];
+    let acceptanceCriteria: BotTaskAcceptanceCriterion[] = [];
     if (typeof row.acceptance_criteria_json === "string" && row.acceptance_criteria_json.trim()) {
       try {
         const parsed = JSON.parse(row.acceptance_criteria_json) as unknown;
         if (Array.isArray(parsed)) {
-          acceptanceCriteria = parsed.filter(
-            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          acceptanceCriteria = normalizeAcceptanceCriteria(
+            parsed as BotTaskAcceptanceCriterionInput[],
           );
         }
       } catch {
@@ -2866,6 +5270,7 @@ export class BotMemoryStore {
     const autoCreateSource: BotTaskAutoCreateSource | null =
       rawSource === "dispatch" ||
       rawSource === "delegation" ||
+      rawSource === "delegation_caller_backfill" ||
       rawSource === "handoff" ||
       rawSource === "native_create_agent_hook" ||
       rawSource === "schedule"
@@ -2897,6 +5302,10 @@ export class BotMemoryStore {
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
+      lastReconcileFingerprint:
+        typeof row.last_reconcile_fingerprint === "string" ? row.last_reconcile_fingerprint : null,
+      lastReconcileNudgedAt:
+        typeof row.last_reconcile_nudged_at === "string" ? row.last_reconcile_nudged_at : null,
     };
   }
 
@@ -3089,6 +5498,7 @@ export class BotMemoryStore {
       relation,
       label: typeof row.label === "string" ? row.label : null,
       createdAt: String(row.created_at ?? ""),
+      ...(typeof row.last_terminal_at === "string" ? { lastTerminalAt: row.last_terminal_at } : {}),
     };
   }
 
@@ -3125,7 +5535,10 @@ export class BotMemoryStore {
       kindRaw === "reassigned" ||
       kindRaw === "linked" ||
       kindRaw === "deliverable_added" ||
-      kindRaw === "dispatched_to_bot"
+      kindRaw === "dispatched_to_bot" ||
+      kindRaw === "progress_note" ||
+      kindRaw === "decision_recorded" ||
+      kindRaw === "decision_overridden"
         ? kindRaw
         : "updated";
     const actorRaw = String(row.actor_kind ?? "system");
@@ -3214,10 +5627,10 @@ export class BotMemoryStore {
       const completedAt = isBotTaskTerminalStatus(status) ? nowIso : null;
       const title = input.title.trim().slice(0, 160);
       const summary = (input.summary ?? "").slice(0, 4000);
-      const criteria = (input.acceptanceCriteria ?? [])
-        .map((c) => c.trim())
-        .filter(Boolean)
-        .slice(0, 20);
+      const criteria = normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+        actorId: input.eventActorId ?? input.requesterId ?? null,
+        nowIso,
+      });
 
       this.db
         .prepare(
@@ -3292,6 +5705,7 @@ export class BotMemoryStore {
         summary:
           input.eventSummary ??
           (input.autoCreated ? `Auto-created task: ${title}` : `Created task: ${title}`),
+        detailJson: input.eventDetailJson ?? null,
         createdAt: nowIso,
       });
 
@@ -3335,6 +5749,26 @@ export class BotMemoryStore {
     const rows = this.db
       .prepare(`SELECT * FROM bot_tasks WHERE parent_task_id = ? ORDER BY created_at ASC`)
       .all(parentTaskId.trim()) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBotTaskRow(r));
+  }
+
+  listWaitingTasksForPrReconcile(limit = 50): BotTaskDbRow[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*
+         FROM bot_tasks t
+         WHERE t.status = 'waiting'
+           AND EXISTS (
+             SELECT 1
+             FROM bot_task_deliverables d
+             WHERE d.task_id = t.task_id AND d.kind = 'pr'
+           )
+         ORDER BY t.updated_at ASC, t.task_id ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
@@ -3435,6 +5869,8 @@ export class BotMemoryStore {
       done: 0,
       cancelled: 0,
       driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
     };
     if (this.closed || ownerBotIds.length === 0) return counts;
     const placeholders = ownerBotIds.map(() => "?").join(", ");
@@ -3470,6 +5906,41 @@ export class BotMemoryStore {
     return counts;
   }
 
+  listActiveTasksWithExecLinksForBots(
+    ownerBotIds: readonly string[],
+    limit = 200,
+    offset = 0,
+  ): { rows: BotTaskDbRow[]; hasMore: boolean } {
+    if (this.closed || ownerBotIds.length === 0) {
+      return { rows: [], hasMore: false };
+    }
+    const placeholders = ownerBotIds.map(() => "?").join(", ");
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*
+         FROM bot_tasks t
+         WHERE t.owner_bot_id IN (${placeholders})
+           AND t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           AND EXISTS (
+             SELECT 1
+             FROM bot_task_links l
+             WHERE l.task_id = t.task_id
+               AND l.relation IN ('executes', 'delegates')
+               AND l.kind IN ('agent', 'dispatch', 'delegation')
+           )
+         ORDER BY t.updated_at DESC, t.task_id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...ownerBotIds, safeLimit + 1, safeOffset) as Record<string, unknown>[];
+    const hasMore = rows.length > safeLimit;
+    return {
+      rows: rows.slice(0, safeLimit).map((r) => this.mapBotTaskRow(r)),
+      hasMore,
+    };
+  }
+
   countActiveTasksByBotIds(ownerBotIds: readonly string[]): Map<string, number> {
     const counts = new Map<string, number>();
     if (this.closed || ownerBotIds.length === 0) return counts;
@@ -3491,6 +5962,27 @@ export class BotMemoryStore {
     return counts;
   }
 
+  validateTaskReparent(taskId: string, newParentTaskId: string | null): ValidateTaskReparentResult {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const cleanTaskId = taskId.trim();
+    const cleanParentId = newParentTaskId === null ? null : newParentTaskId.trim() || null;
+    if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
+      return {
+        ok: false,
+        error: `Parent task '${cleanParentId}' not found`,
+      };
+    }
+    return validateTaskParentReparenting({
+      taskId: cleanTaskId,
+      newParentTaskId: cleanParentId,
+      getParentId: this.getParentIdInner,
+      getChildIds: this.getChildIdsInner,
+      maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+    });
+  }
+
   updateTask(
     taskId: string,
     patch: BotTaskUpdateDbPatch,
@@ -3498,6 +5990,8 @@ export class BotMemoryStore {
     task: BotTaskDbRow;
     previousStatus: BotTaskStatus;
     previousOwnerBotId: string;
+    previousSourceThreadId: string | null;
+    sourceThreadChanged: boolean;
     reassigned: boolean;
     statusChanged: boolean;
     reparentedSubtreeCount: number;
@@ -3521,9 +6015,13 @@ export class BotMemoryStore {
       let nextParentTaskId = existing.parentTaskId;
       let reparentedSubtreeCount = 0;
 
-      if (patch.parentTaskId !== undefined && patch.parentTaskId !== existing.parentTaskId) {
-        const cleanParentId =
+      let normalizedPatchParent: string | null | undefined;
+      if (patch.parentTaskId !== undefined) {
+        normalizedPatchParent =
           patch.parentTaskId === null ? null : patch.parentTaskId.trim() || null;
+      }
+      if (normalizedPatchParent !== undefined && normalizedPatchParent !== existing.parentTaskId) {
+        const cleanParentId = normalizedPatchParent;
         if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
           throw new Error(`Parent task '${cleanParentId}' not found`);
         }
@@ -3596,11 +6094,29 @@ export class BotMemoryStore {
       }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
-          ? patch.acceptanceCriteria
-              .map((c) => c.trim())
-              .filter(Boolean)
-              .slice(0, 20)
+          ? normalizeAcceptanceCriteria(patch.acceptanceCriteria, {
+              existing: existing.acceptanceCriteria,
+              actorId: patch.eventActorId ?? null,
+              nowIso,
+            })
           : existing.acceptanceCriteria;
+      const toggledCriteria: Array<{ id: string; done: boolean }> = [];
+      if (patch.acceptanceCriteria !== undefined) {
+        const prevDoneById = new Map<string, boolean>();
+        for (const prevItem of existing.acceptanceCriteria) {
+          prevDoneById.set(prevItem.id, prevItem.done);
+        }
+        for (const nextItem of nextCriteria) {
+          const prevDone = prevDoneById.get(nextItem.id);
+          if (prevDone !== undefined && prevDone !== nextItem.done) {
+            toggledCriteria.push({ id: nextItem.id, done: nextItem.done });
+          }
+        }
+      }
+      const cleanProgressNote =
+        typeof patch.progressNote === "string" && patch.progressNote.trim()
+          ? patch.progressNote.trim().slice(0, 2000)
+          : null;
 
       const nextStartedAt = existing.startedAt ?? (nextStatus === "in_progress" ? nowIso : null);
       let nextCompletedAt: string | null = null;
@@ -3608,6 +6124,20 @@ export class BotMemoryStore {
         nextCompletedAt =
           existing.status === nextStatus && existing.completedAt ? existing.completedAt : nowIso;
       }
+
+      let nextSourceThreadId = existing.sourceThreadId;
+      if (patch.sourceThreadId !== undefined) {
+        nextSourceThreadId =
+          patch.sourceThreadId === null ? null : patch.sourceThreadId.trim() || null;
+      } else if (reassigned && existing.sourceThreadId) {
+        const oldThreadRow = this.db
+          .prepare(`SELECT bot_id FROM bot_threads WHERE thread_id = ?`)
+          .get(existing.sourceThreadId) as { bot_id: string } | undefined;
+        if (!oldThreadRow || oldThreadRow.bot_id !== nextOwnerBotId) {
+          nextSourceThreadId = null;
+        }
+      }
+      const sourceThreadChanged = nextSourceThreadId !== existing.sourceThreadId;
 
       this.db
         .prepare(
@@ -3619,6 +6149,7 @@ export class BotMemoryStore {
                status = ?,
                priority = ?,
                owner_bot_id = ?,
+               source_thread_id = ?,
                openspec_ref = ?,
                blocked_reason = ?,
                acceptance_criteria_json = ?,
@@ -3635,6 +6166,7 @@ export class BotMemoryStore {
           nextStatus,
           nextPriority,
           nextOwnerBotId,
+          nextSourceThreadId,
           nextOpenspecRef,
           nextBlockedReason,
           JSON.stringify(nextCriteria),
@@ -3643,6 +6175,28 @@ export class BotMemoryStore {
           nowIso,
           taskId,
         );
+
+      if (sourceThreadChanged) {
+        if (existing.sourceThreadId) {
+          this.db
+            .prepare(
+              `DELETE FROM bot_task_links WHERE task_id = ? AND kind = 'thread' AND target_id = ?`,
+            )
+            .run(taskId, existing.sourceThreadId);
+        }
+        if (nextSourceThreadId) {
+          this.addTaskLinkInner({
+            taskId,
+            kind: "thread",
+            targetId: nextSourceThreadId,
+            hostId: patch.sourceThreadHostId ?? null,
+            targetBotId: nextOwnerBotId,
+            relation: "origin",
+            label: patch.sourceThreadLabel ?? null,
+            createdAt: nowIso,
+          });
+        }
+      }
 
       let addedDeliverables = 0;
       if (patch.deliverablesAdd && patch.deliverablesAdd.length > 0) {
@@ -3672,12 +6226,30 @@ export class BotMemoryStore {
       } else if (addedDeliverables > 0) {
         defaultEventKind = "deliverable_added";
       }
+      const hasOtherChanges =
+        statusChanged ||
+        reassigned ||
+        sourceThreadChanged ||
+        reparentedSubtreeCount > 0 ||
+        nextParentTaskId !== existing.parentTaskId ||
+        addedDeliverables > 0 ||
+        (patch.deliverablesRemoveIds?.length ?? 0) > 0 ||
+        patch.title !== undefined ||
+        patch.summary !== undefined ||
+        patch.priority !== undefined ||
+        patch.dependsOn !== undefined ||
+        patch.blockedReason !== undefined ||
+        patch.openspecRef !== undefined ||
+        patch.acceptanceCriteria !== undefined;
       const summaryParts: string[] = [];
       if (statusChanged) {
         summaryParts.push(`status ${existing.status} -> ${nextStatus}`);
       }
       if (reassigned) {
         summaryParts.push(`owner ${existing.ownerBotId} -> ${nextOwnerBotId}`);
+      }
+      if (sourceThreadChanged) {
+        summaryParts.push(`thread -> ${nextSourceThreadId ?? "none"}`);
       }
       if (reparentedSubtreeCount > 0 || nextParentTaskId !== existing.parentTaskId) {
         summaryParts.push(`parent -> ${nextParentTaskId ?? "root"}`);
@@ -3691,23 +6263,111 @@ export class BotMemoryStore {
           ? `Updated task: ${summaryParts.join(", ")}`
           : `Updated task '${nextTitle}'`);
 
-      this.insertTaskEventInner({
-        taskId,
-        eventKind: defaultEventKind,
-        actorKind: patch.eventActorKind ?? "system",
-        actorId: patch.eventActorId ?? null,
-        fromStatus: existing.status,
-        toStatus: nextStatus,
-        fromBotId: existing.ownerBotId,
-        toBotId: nextOwnerBotId,
-        summary: eventSummary,
-        createdAt: nowIso,
-      });
+      if (cleanProgressNote && !hasOtherChanges && !patch.eventKind) {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: "progress_note",
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: cleanProgressNote.slice(0, 500),
+          detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+          createdAt: nowIso,
+        });
+      } else if (toggledCriteria.length > 0 && !patch.eventKind && summaryParts.length === 0) {
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: existing.status,
+            toStatus: nextStatus,
+            fromBotId: existing.ownerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      } else {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: defaultEventKind,
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: eventSummary,
+          detailJson: patch.eventDetailJson ?? null,
+          createdAt: nowIso,
+        });
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      }
 
       return {
         task: this.getTaskInner(taskId)!,
         previousStatus: existing.status,
         previousOwnerBotId: existing.ownerBotId,
+        previousSourceThreadId: existing.sourceThreadId,
+        sourceThreadChanged,
         reassigned,
         statusChanged,
         reparentedSubtreeCount,
@@ -3880,6 +6540,49 @@ export class BotMemoryStore {
     return rows.map((r) => r.task_id);
   }
 
+  markTaskLinksTerminalAt(kind: BotTaskLinkKind, targetId: string, terminalAtIso: string): number {
+    if (this.closed || !targetId.trim() || !terminalAtIso.trim()) return 0;
+    const res = this.db
+      .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
+      .run(terminalAtIso.trim(), kind, targetId.trim());
+    return Number(res.changes ?? 0);
+  }
+
+  claimTaskReconcileNudge(taskId: string, fingerprint: string, nowIso: string): boolean {
+    if (this.closed || !taskId.trim() || !fingerprint.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_tasks
+         SET last_reconcile_fingerprint = ?,
+             last_reconcile_nudged_at = ?
+         WHERE task_id = ?
+           AND status = 'in_progress'
+           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
+      )
+      .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  appendTaskEvent(input: {
+    taskId: string;
+    eventKind: BotTaskEventKind;
+    actorKind: BotTaskActorKind;
+    actorId?: string | null;
+    fromStatus?: BotTaskStatus | null;
+    toStatus?: BotTaskStatus | null;
+    fromBotId?: string | null;
+    toBotId?: string | null;
+    summary: string;
+    detailJson?: string | null;
+    createdAt?: string;
+  }): BotTaskEvent | null {
+    if (this.closed || !input.taskId.trim()) return null;
+    return this.insertTaskEventInner({
+      ...input,
+      createdAt: input.createdAt?.trim() || new Date().toISOString(),
+    });
+  }
+
   listTaskDeliverables(taskId: string): BotTaskDeliverable[] {
     if (this.closed || !taskId.trim()) return [];
     const rows = this.db
@@ -3922,6 +6625,85 @@ export class BotMemoryStore {
       )
       .all(taskId.trim(), bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
+  }
+
+  listLatestProgressNotesForTasks(
+    taskIds: readonly string[],
+  ): Map<string, BotTaskProgressLastNote> {
+    const out = new Map<string, BotTaskProgressLastNote>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, actor_id, summary, detail_json, created_at
+           FROM (
+             SELECT task_id, actor_id, summary, detail_json, created_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY task_id
+                      ORDER BY created_at DESC, rowid DESC
+                    ) AS rn
+             FROM bot_task_events
+             WHERE task_id IN (${placeholders}) AND event_kind = 'progress_note'
+           )
+           WHERE rn = 1`,
+        )
+        .all(...chunk) as Array<{
+        task_id: string;
+        actor_id: string | null;
+        summary: string;
+        detail_json: string | null;
+        created_at: string;
+      }>;
+      for (const row of rows) {
+        let text = row.summary;
+        if (row.detail_json) {
+          try {
+            const parsed = JSON.parse(row.detail_json) as { text?: unknown };
+            if (typeof parsed.text === "string" && parsed.text.trim()) {
+              text = parsed.text.trim();
+            }
+          } catch {
+            // Fall back to summary text
+          }
+        }
+        out.set(row.task_id, {
+          at: row.created_at,
+          by: row.actor_id ?? null,
+          text,
+        });
+      }
+    }
+    return out;
+  }
+
+  listLatestReopenAtForTasks(taskIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, MAX(created_at) AS reopened_at
+           FROM bot_task_events
+           WHERE task_id IN (${placeholders})
+             AND event_kind = 'status_changed'
+             AND from_status IN ('done', 'cancelled')
+             AND to_status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           GROUP BY task_id`,
+        )
+        .all(...chunk) as Array<{ task_id: string; reopened_at: string | null }>;
+      for (const row of rows) {
+        if (typeof row.reopened_at === "string" && row.reopened_at.trim()) {
+          out.set(row.task_id, row.reopened_at);
+        }
+      }
+    }
+    return out;
   }
 
   listTasksByRootTaskId(rootTaskId: string, limit = 500): BotTaskDbRow[] {
@@ -4027,6 +6809,831 @@ export class BotMemoryStore {
       )
       .all(...unique, sinceIso, bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotDispatchRow(r));
+  }
+
+  clearBotTombstone(botId: string): void {
+    if (this.closed) return;
+    const clean = botId.trim();
+    if (!clean) return;
+    this.db.prepare(`DELETE FROM bot_tombstones WHERE bot_id = ?`).run(clean);
+  }
+
+  listBotTombstones(botIds?: readonly string[]): Map<string, BotTombstoneRecord> {
+    const map = new Map<string, BotTombstoneRecord>();
+    if (this.closed) return map;
+    if (botIds && botIds.length === 0) return map;
+
+    const WORKSPACE_BOT_SQL_BATCH_SIZE = 400;
+    const rows: Record<string, unknown>[] = [];
+    if (botIds && botIds.length > 0) {
+      const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+      if (unique.length === 0) return map;
+      for (let i = 0; i < unique.length; i += WORKSPACE_BOT_SQL_BATCH_SIZE) {
+        const chunk = unique.slice(i, i + WORKSPACE_BOT_SQL_BATCH_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const batchRows = this.db
+          .prepare(`SELECT * FROM bot_tombstones WHERE bot_id IN (${placeholders})`)
+          .all(...chunk) as Record<string, unknown>[];
+        rows.push(...batchRows);
+      }
+    } else {
+      rows.push(
+        ...(this.db.prepare(`SELECT * FROM bot_tombstones`).all() as Record<string, unknown>[]),
+      );
+    }
+
+    for (const row of rows) {
+      const botId = String(row.bot_id ?? "").trim();
+      if (!botId) continue;
+      let maintainerMemberIds: string[] = [];
+      try {
+        const parsed = JSON.parse(String(row.maintainer_member_ids_json ?? "[]"));
+        if (Array.isArray(parsed)) {
+          maintainerMemberIds = parsed.filter(
+            (x): x is string => typeof x === "string" && x.length > 0,
+          );
+        }
+      } catch {
+        maintainerMemberIds = [];
+      }
+      const scopeRaw = String(row.scope ?? "personal");
+      const scope: BotScope = scopeRaw === "team" ? "team" : "personal";
+      map.set(botId, {
+        botId,
+        name: String(row.name ?? botId),
+        shortName:
+          typeof row.short_name === "string" && row.short_name.trim() ? row.short_name : null,
+        scope,
+        ownerMemberId: String(row.owner_member_id ?? ""),
+        teamSlug: typeof row.team_slug === "string" && row.team_slug.trim() ? row.team_slug : null,
+        maintainerMemberIds,
+        deletedAt: String(row.deleted_at ?? ""),
+      });
+    }
+    return map;
+  }
+
+  queryWorkspaceBotActivity(params?: { workspaceIds?: readonly string[] }): {
+    taskLinks: WorkspaceBotTaskLinkActivityRow[];
+    dispatches: WorkspaceBotDispatchActivityRow[];
+  } {
+    if (this.closed) {
+      return { taskLinks: [], dispatches: [] };
+    }
+    const filterIds =
+      params?.workspaceIds !== undefined
+        ? Array.from(new Set(params.workspaceIds.map((id) => id.trim()).filter(Boolean)))
+        : null;
+    if (filterIds && filterIds.length === 0) {
+      return { taskLinks: [], dispatches: [] };
+    }
+
+    const mapRawTaskLinkRow = (row: Record<string, unknown>): WorkspaceBotTaskLinkActivityRow => {
+      const resolvedRaw = row.resolved_workspace_id;
+      const reqKindRaw = String(row.requester_kind ?? "member");
+      const requesterKind: BotTaskRequesterKind =
+        reqKindRaw === "bot" ||
+        reqKindRaw === "schedule" ||
+        reqKindRaw === "event" ||
+        reqKindRaw === "system"
+          ? reqKindRaw
+          : "member";
+      const statusRaw = String(row.task_status ?? "pending");
+      const taskStatus: BotTaskStatus =
+        statusRaw === "in_progress" ||
+        statusRaw === "waiting" ||
+        statusRaw === "blocked" ||
+        statusRaw === "done" ||
+        statusRaw === "cancelled"
+          ? statusRaw
+          : "pending";
+      return {
+        kind: String(row.kind ?? "workspace") as BotTaskLinkKind,
+        targetId: String(row.target_id ?? ""),
+        resolvedWorkspaceId:
+          typeof resolvedRaw === "string" && resolvedRaw.trim() ? resolvedRaw.trim() : null,
+        linkCreatedAt: String(row.link_created_at ?? ""),
+        taskId: String(row.task_id ?? ""),
+        ownerBotId: String(row.owner_bot_id ?? ""),
+        taskStatus,
+        requesterKind,
+        requesterId: typeof row.requester_id === "string" ? row.requester_id : null,
+        taskCreatedAt: String(row.task_created_at ?? ""),
+        taskUpdatedAt: String(row.task_updated_at ?? ""),
+      };
+    };
+
+    const mapRawDispatchRow = (row: Record<string, unknown>): WorkspaceBotDispatchActivityRow => {
+      const statusRaw = String(row.status ?? "running");
+      const status: BotDispatchStatus =
+        statusRaw === "completed" ||
+        statusRaw === "failed" ||
+        statusRaw === "aborted" ||
+        statusRaw === "closed"
+          ? statusRaw
+          : "running";
+      return {
+        dispatchId: String(row.dispatch_id ?? ""),
+        sourceBotId: String(row.source_bot_id ?? ""),
+        targetAgentId: String(row.target_agent_id ?? ""),
+        workspaceId: String(row.workspace_id ?? "").trim(),
+        status,
+        createdAt: String(row.created_at ?? ""),
+        updatedAt: String(row.updated_at ?? ""),
+        completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
+      };
+    };
+
+    const WORKSPACE_BOT_SQL_BATCH_SIZE = 400;
+    const taskLinks: WorkspaceBotTaskLinkActivityRow[] = [];
+    const dispatches: WorkspaceBotDispatchActivityRow[] = [];
+    const seenLinkIds = new Set<string>();
+
+    if (filterIds && filterIds.length > 0) {
+      for (let i = 0; i < filterIds.length; i += WORKSPACE_BOT_SQL_BATCH_SIZE) {
+        const chunk = filterIds.slice(i, i + WORKSPACE_BOT_SQL_BATCH_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const includeAgentNullBranch = i === 0;
+        const rawLinks = this.db
+          .prepare(
+            `WITH matched_links(link_id) AS (
+               SELECT link_id FROM bot_task_links
+               WHERE workspace_id IN (${placeholders})
+               UNION ALL
+               SELECT link_id FROM bot_task_links
+               WHERE kind = 'workspace'
+                 AND target_id IN (${placeholders})
+                 AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+               ${
+                 includeAgentNullBranch
+                   ? "UNION ALL SELECT link_id FROM bot_task_links WHERE kind = 'agent' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')"
+                   : ""
+               }
+             )
+             SELECT
+               l.link_id,
+               l.kind,
+               l.target_id,
+               COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) AS resolved_workspace_id,
+               l.created_at AS link_created_at,
+               t.task_id,
+               t.owner_bot_id,
+               t.status AS task_status,
+               t.requester_kind,
+               t.requester_id,
+               t.created_at AS task_created_at,
+               t.updated_at AS task_updated_at
+             FROM (SELECT DISTINCT link_id FROM matched_links) m
+             INNER JOIN bot_task_links l ON l.link_id = m.link_id
+             INNER JOIN bot_tasks t ON t.task_id = l.task_id`,
+          )
+          .all(...chunk, ...chunk) as Record<string, unknown>[];
+
+        for (const row of rawLinks) {
+          const linkId = String(row.link_id ?? "");
+          if (seenLinkIds.has(linkId)) continue;
+          seenLinkIds.add(linkId);
+          taskLinks.push(mapRawTaskLinkRow(row));
+        }
+
+        const rawDispatches = this.db
+          .prepare(
+            `SELECT dispatch_id, source_bot_id, target_agent_id, workspace_id, status, created_at, updated_at, completed_at
+             FROM bot_dispatches
+             WHERE workspace_id IN (${placeholders})`,
+          )
+          .all(...chunk) as Record<string, unknown>[];
+        for (const row of rawDispatches) {
+          dispatches.push(mapRawDispatchRow(row));
+        }
+      }
+      return { taskLinks, dispatches };
+    }
+
+    const rawLinks = this.db
+      .prepare(
+        `WITH matched_links(link_id) AS (
+           SELECT link_id FROM bot_task_links
+           WHERE workspace_id IS NOT NULL AND TRIM(workspace_id) <> ''
+           UNION ALL
+           SELECT link_id FROM bot_task_links
+           WHERE kind = 'workspace' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+           UNION ALL
+           SELECT link_id FROM bot_task_links
+           WHERE kind = 'agent' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+         )
+         SELECT
+           l.link_id,
+           l.kind,
+           l.target_id,
+           COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) AS resolved_workspace_id,
+           l.created_at AS link_created_at,
+           t.task_id,
+           t.owner_bot_id,
+           t.status AS task_status,
+           t.requester_kind,
+           t.requester_id,
+           t.created_at AS task_created_at,
+           t.updated_at AS task_updated_at
+         FROM (SELECT DISTINCT link_id FROM matched_links) m
+         INNER JOIN bot_task_links l ON l.link_id = m.link_id
+         INNER JOIN bot_tasks t ON t.task_id = l.task_id`,
+      )
+      .all() as Record<string, unknown>[];
+    for (const row of rawLinks) {
+      taskLinks.push(mapRawTaskLinkRow(row));
+    }
+
+    const rawDispatches = this.db
+      .prepare(
+        `SELECT dispatch_id, source_bot_id, target_agent_id, workspace_id, status, created_at, updated_at, completed_at
+         FROM bot_dispatches
+         WHERE workspace_id IS NOT NULL AND TRIM(workspace_id) <> ''`,
+      )
+      .all() as Record<string, unknown>[];
+    for (const row of rawDispatches) {
+      dispatches.push(mapRawDispatchRow(row));
+    }
+
+    return { taskLinks, dispatches };
+  }
+
+  private parseStringArrayJson(raw: unknown): string[] {
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  private mapTaskDecisionRow(row: Record<string, unknown>): BotTaskDecision {
+    const riskRaw = String(row.risk_tier ?? "L2");
+    const riskTier: DecisionRiskTier =
+      riskRaw === "L1" || riskRaw === "L2" || riskRaw === "L3" ? riskRaw : "L2";
+    const modeRaw = String(row.proxy_mode ?? "shadow");
+    const proxyMode: DecisionProxyMode =
+      modeRaw === "shadow" || modeRaw === "auto_l1" || modeRaw === "auto_l2_delayed"
+        ? modeRaw
+        : "shadow";
+    const statusRaw = String(row.status ?? "escalated_human");
+    const status: DecisionStatus =
+      statusRaw === "shadow" ||
+      statusRaw === "auto_applied" ||
+      statusRaw === "pending_review" ||
+      statusRaw === "committed" ||
+      statusRaw === "overridden" ||
+      statusRaw === "escalated_human"
+        ? statusRaw
+        : "escalated_human";
+    const actorRaw = String(row.decided_by ?? "human");
+    const decidedBy: DecisionActor = actorRaw === "proxy" ? "proxy" : "human";
+    const rollbackRaw = String(row.rollback_cost ?? "medium");
+    const rollbackCost: DecisionRollbackCost =
+      rollbackRaw === "trivial" ||
+      rollbackRaw === "low" ||
+      rollbackRaw === "medium" ||
+      rollbackRaw === "high" ||
+      rollbackRaw === "irreversible"
+        ? rollbackRaw
+        : "medium";
+    const rawConf = row.confidence;
+    const confidence =
+      typeof rawConf === "number" && Number.isFinite(rawConf)
+        ? Math.max(0, Math.min(1, rawConf))
+        : null;
+    const overrideChoiceRaw =
+      typeof row.override_choice === "string" && row.override_choice.trim()
+        ? sanitizeDecisionText(row.override_choice, DECISION_PROXY_LIMITS.OVERRIDE_CHOICE_MAX_CP)
+        : null;
+    const overrideNoteRaw =
+      typeof row.override_note === "string"
+        ? sanitizeDecisionText(row.override_note, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : null;
+
+    return {
+      decisionId: String(row.decision_id ?? ""),
+      taskId: typeof row.task_id === "string" && row.task_id.trim() ? row.task_id.trim() : null,
+      delegationId:
+        typeof row.delegation_id === "string" && row.delegation_id.trim()
+          ? row.delegation_id.trim()
+          : null,
+      botId: String(row.bot_id ?? ""),
+      ownerMemberId: String(row.owner_member_id ?? "")
+        .trim()
+        .toLowerCase(),
+      riskTier,
+      proxyMode,
+      status,
+      decidedBy,
+      topic:
+        sanitizeDecisionText(String(row.topic ?? ""), DECISION_PROXY_LIMITS.TOPIC_MAX_CP) ||
+        "决策评估",
+      conclusion:
+        sanitizeDecisionText(
+          String(row.conclusion ?? ""),
+          DECISION_PROXY_LIMITS.CONCLUSION_MAX_CP,
+        ) || "转交人工确认",
+      rationale: sanitizeDecisionText(
+        String(row.rationale ?? ""),
+        DECISION_PROXY_LIMITS.RATIONALE_MAX_CP,
+      ),
+      options: sanitizeDecisionOptions(this.parseStringArrayJson(row.options_json)),
+      confidence,
+      precedentIds: this.parseStringArrayJson(row.precedent_ids_json).map((id) => id.slice(0, 64)),
+      rollbackCost,
+      ruleHits: this.parseStringArrayJson(row.rule_hits_json).map((hit) => hit.slice(0, 80)),
+      commitAfter:
+        typeof row.commit_after === "string" && row.commit_after.trim()
+          ? row.commit_after.trim()
+          : null,
+      overriddenAt:
+        typeof row.overridden_at === "string" && row.overridden_at.trim()
+          ? row.overridden_at.trim()
+          : null,
+      overrideChoice: overrideChoiceRaw || null,
+      overrideNote: typeof row.override_note === "string" ? overrideNoteRaw : null,
+      createdAt: String(row.created_at ?? ""),
+    };
+  }
+
+  private mapDecisionPrecedentRow(row: Record<string, unknown>): DecisionPrecedent {
+    const riskRaw = String(row.risk_floor ?? "L1");
+    const riskFloor: DecisionRiskTier =
+      riskRaw === "L1" || riskRaw === "L2" || riskRaw === "L3" ? riskRaw : "L1";
+    const sourceRaw = String(row.source ?? "override");
+    const source: DecisionPrecedentSource =
+      sourceRaw === "user_md" ||
+      sourceRaw === "digest_seed" ||
+      sourceRaw === "override" ||
+      sourceRaw === "curator_proposal"
+        ? sourceRaw
+        : "override";
+    const statusRaw = String(row.status ?? "active");
+    const status: DecisionPrecedentStatus =
+      statusRaw === "active" || statusRaw === "superseded" || statusRaw === "disabled"
+        ? statusRaw
+        : "active";
+    const rawWeight = Number(row.weight ?? 1.0);
+    const weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, rawWeight)) : 1.0;
+    const rawOverrides = Number(row.override_count ?? 0);
+    const overrideCount = Number.isFinite(rawOverrides) ? Math.max(0, Math.trunc(rawOverrides)) : 0;
+
+    return {
+      precedentId: String(row.precedent_id ?? ""),
+      ownerMemberId: String(row.owner_member_id ?? "")
+        .trim()
+        .toLowerCase(),
+      domain: sanitizeDecisionText(String(row.domain ?? "general"), 64).toLowerCase() || "general",
+      scenarioPattern: sanitizeDecisionText(String(row.scenario_pattern ?? ""), 200) || "general",
+      ruleSummary: sanitizeDecisionText(String(row.rule_summary ?? ""), 240) || "rule",
+      preferredChoice: sanitizeDecisionText(String(row.preferred_choice ?? ""), 40) || "confirm",
+      riskFloor,
+      source,
+      weight,
+      overrideCount,
+      status,
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  insertTaskDecision(input: {
+    decisionId?: string;
+    taskId?: string | null;
+    delegationId?: string | null;
+    botId: string;
+    ownerMemberId: string;
+    riskTier: DecisionRiskTier;
+    proxyMode: DecisionProxyMode;
+    status: DecisionStatus;
+    decidedBy: DecisionActor;
+    topic: string;
+    conclusion: string;
+    rationale?: string;
+    options?: readonly string[] | null;
+    confidence?: number | null;
+    precedentIds?: readonly string[];
+    rollbackCost?: DecisionRollbackCost;
+    ruleHits?: readonly string[];
+    commitAfter?: string | null;
+    overriddenAt?: string | null;
+    overrideChoice?: string | null;
+    overrideNote?: string | null;
+    createdAt?: string;
+  }): BotTaskDecision {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+    const decisionId =
+      input.decisionId?.trim() ||
+      `dec_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const normalizedOwner = input.ownerMemberId.trim().toLowerCase() || "unknown";
+    const taskId = input.taskId?.trim() || null;
+    const delegationId = input.delegationId?.trim() || null;
+    const topic =
+      sanitizeDecisionText(input.topic, DECISION_PROXY_LIMITS.TOPIC_MAX_CP) || "决策评估";
+    const conclusion =
+      sanitizeDecisionText(input.conclusion, DECISION_PROXY_LIMITS.CONCLUSION_MAX_CP) ||
+      "转交人工确认";
+    const rationale = sanitizeDecisionText(
+      input.rationale ?? "",
+      DECISION_PROXY_LIMITS.RATIONALE_MAX_CP,
+    );
+    const options = sanitizeDecisionOptions(input.options);
+    const overrideChoice = input.overrideChoice?.trim()
+      ? sanitizeDecisionText(input.overrideChoice, DECISION_PROXY_LIMITS.OVERRIDE_CHOICE_MAX_CP) ||
+        null
+      : null;
+    const overrideNote =
+      typeof input.overrideNote === "string"
+        ? sanitizeDecisionText(input.overrideNote, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : null;
+    const precedentIds = Array.from(
+      new Set((input.precedentIds ?? []).map((id) => id.trim().slice(0, 64)).filter(Boolean)),
+    );
+    const ruleHits = Array.from(
+      new Set((input.ruleHits ?? []).map((hit) => hit.trim().slice(0, 80)).filter(Boolean)),
+    );
+    const confidence =
+      typeof input.confidence === "number" && Number.isFinite(input.confidence)
+        ? Math.max(0, Math.min(1, input.confidence))
+        : null;
+
+    const record = BotTaskDecisionSchema.parse({
+      decisionId,
+      taskId,
+      delegationId,
+      botId: input.botId.trim(),
+      ownerMemberId: normalizedOwner,
+      riskTier: input.riskTier,
+      proxyMode: input.proxyMode,
+      status: input.status,
+      decidedBy: input.decidedBy,
+      topic,
+      conclusion,
+      rationale,
+      options,
+      confidence,
+      precedentIds,
+      rollbackCost: input.rollbackCost ?? "medium",
+      ruleHits,
+      commitAfter: input.commitAfter?.trim() || null,
+      overriddenAt: input.overriddenAt?.trim() || null,
+      overrideChoice,
+      overrideNote,
+      createdAt,
+    });
+
+    this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO bot_task_decisions (
+             decision_id, task_id, delegation_id, bot_id, owner_member_id,
+             risk_tier, proxy_mode, status, decided_by,
+             topic, conclusion, rationale, options_json,
+             confidence, precedent_ids_json, rollback_cost, rule_hits_json,
+             commit_after, overridden_at, override_choice, override_note, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.decisionId,
+          record.taskId,
+          record.delegationId,
+          record.botId,
+          record.ownerMemberId,
+          record.riskTier,
+          record.proxyMode,
+          record.status,
+          record.decidedBy,
+          record.topic,
+          record.conclusion,
+          record.rationale,
+          JSON.stringify(record.options),
+          record.confidence,
+          JSON.stringify(record.precedentIds),
+          record.rollbackCost,
+          JSON.stringify(record.ruleHits),
+          record.commitAfter,
+          record.overriddenAt,
+          record.overrideChoice,
+          record.overrideNote,
+          record.createdAt,
+        );
+
+      if (record.taskId) {
+        this.insertTaskEventInner({
+          taskId: record.taskId,
+          eventKind: "decision_recorded",
+          actorKind: "system",
+          actorId: record.botId,
+          summary: `[${record.riskTier}/${record.status}] ${record.topic}: ${record.conclusion}`,
+          detailJson: JSON.stringify({
+            decisionId: record.decisionId,
+            riskTier: record.riskTier,
+            proxyMode: record.proxyMode,
+            status: record.status,
+            decidedBy: record.decidedBy,
+          }),
+          createdAt: record.createdAt,
+        });
+      }
+    });
+
+    return record;
+  }
+
+  getTaskDecision(decisionId: string): BotTaskDecision | null {
+    if (this.closed || !decisionId.trim()) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+      .get(decisionId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskDecisionRow(row) : null;
+  }
+
+  listTaskDecisions(
+    taskId: string,
+    limit: number = DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+  ): BotTaskDecision[] {
+    if (this.closed || !taskId.trim()) return [];
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_task_decisions
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(taskId.trim(), bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapTaskDecisionRow(row));
+  }
+
+  getTaskAutoDecisionSummaries(
+    taskIds: readonly string[],
+  ): Map<string, BotTaskAutoDecisionSummary> {
+    const out = new Map<string, BotTaskAutoDecisionSummary>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `WITH ranked AS (
+             SELECT
+               task_id,
+               decision_id,
+               risk_tier,
+               status,
+               decided_by,
+               topic,
+               conclusion,
+               commit_after,
+               created_at,
+               COUNT(*) OVER (PARTITION BY task_id) AS total_cnt,
+               SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS pending_review_cnt,
+               SUM(CASE WHEN status IN ('auto_applied', 'committed') THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS auto_applied_cnt,
+               SUM(CASE WHEN status = 'shadow' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS shadow_cnt,
+               SUM(CASE WHEN status = 'overridden' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS overridden_cnt,
+               SUM(CASE WHEN status = 'escalated_human' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS escalated_cnt,
+               ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS rn
+             FROM bot_task_decisions
+             WHERE task_id IN (${placeholders})
+           )
+           SELECT * FROM ranked WHERE rn = 1`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const taskId = String(row.task_id ?? "").trim();
+        const total = Number(row.total_cnt ?? 0);
+        if (!taskId || total <= 0) continue;
+        const mapped = this.mapTaskDecisionRow(row);
+        out.set(taskId, {
+          total,
+          pendingReviewCount: Number(row.pending_review_cnt ?? 0),
+          autoAppliedCount: Number(row.auto_applied_cnt ?? 0),
+          shadowCount: Number(row.shadow_cnt ?? 0),
+          overriddenCount: Number(row.overridden_cnt ?? 0),
+          escalatedCount: Number(row.escalated_cnt ?? 0),
+          latest: {
+            decisionId: mapped.decisionId,
+            riskTier: mapped.riskTier,
+            status: mapped.status,
+            decidedBy: mapped.decidedBy,
+            topic: mapped.topic,
+            conclusion: mapped.conclusion,
+            commitAfter: mapped.commitAfter,
+            createdAt: mapped.createdAt,
+          },
+        });
+      }
+    }
+    return out;
+  }
+
+  hasRecentOwnerDomainOverride(ownerMemberId: string, domain: string, sinceIso: string): boolean {
+    if (this.closed) return false;
+    const normalizedOwner = ownerMemberId.trim().toLowerCase();
+    const normalizedDomain = domain.trim().toLowerCase();
+    if (!normalizedOwner || !normalizedDomain) return false;
+
+    const precedentHit = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM decision_precedents
+         WHERE owner_member_id = ?
+           AND LOWER(domain) = ?
+           AND (source = 'override' OR override_count > 0)
+           AND status != 'disabled'
+           AND updated_at >= ?
+         LIMIT 1`,
+      )
+      .get(normalizedOwner, normalizedDomain, sinceIso) as { hit?: number } | undefined;
+    if (precedentHit) return true;
+
+    const domainTag = `domain:${normalizedDomain}`;
+    const decisionRows = this.db
+      .prepare(
+        `SELECT rule_hits_json, precedent_ids_json
+         FROM bot_task_decisions
+         WHERE owner_member_id = ?
+           AND status = 'overridden'
+           AND COALESCE(overridden_at, created_at) >= ?
+         ORDER BY COALESCE(overridden_at, created_at) DESC
+         LIMIT 200`,
+      )
+      .all(normalizedOwner, sinceIso) as Array<{
+      rule_hits_json?: string;
+      precedent_ids_json?: string;
+    }>;
+
+    const referencedPrecedentIds: string[] = [];
+    for (const row of decisionRows) {
+      const hits = this.parseStringArrayJson(row.rule_hits_json);
+      if (hits.some((h) => h.toLowerCase() === domainTag)) {
+        return true;
+      }
+      for (const pid of this.parseStringArrayJson(row.precedent_ids_json)) {
+        referencedPrecedentIds.push(pid);
+      }
+    }
+
+    if (referencedPrecedentIds.length > 0) {
+      const uniqueIds = Array.from(new Set(referencedPrecedentIds)).slice(0, 400);
+      const placeholders = uniqueIds.map(() => "?").join(", ");
+      const matchRow = this.db
+        .prepare(
+          `SELECT 1 AS hit FROM decision_precedents
+           WHERE owner_member_id = ?
+             AND LOWER(domain) = ?
+             AND precedent_id IN (${placeholders})
+           LIMIT 1`,
+        )
+        .get(normalizedOwner, normalizedDomain, ...uniqueIds) as { hit?: number } | undefined;
+      if (matchRow) return true;
+    }
+
+    return false;
+  }
+
+  countDailyOverridesForBot(botId: string, dayStartIso: string): number {
+    if (this.closed || !botId.trim()) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM bot_task_decisions
+         WHERE bot_id = ?
+           AND status = 'overridden'
+           AND COALESCE(overridden_at, created_at) >= ?`,
+      )
+      .get(botId.trim(), dayStartIso) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  upsertDecisionPrecedent(input: {
+    precedentId?: string;
+    ownerMemberId: string;
+    domain?: string;
+    scenarioPattern: string;
+    ruleSummary: string;
+    preferredChoice: string;
+    riskFloor?: DecisionRiskTier;
+    source: DecisionPrecedentSource;
+    weight?: number;
+    overrideCount?: number;
+    status?: DecisionPrecedentStatus;
+    updatedAt?: string;
+  }): DecisionPrecedent {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const updatedAt = input.updatedAt?.trim() || new Date().toISOString();
+    const precedentId =
+      input.precedentId?.trim() ||
+      `prc_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const ownerMemberId = input.ownerMemberId.trim().toLowerCase() || "unknown";
+    const domain =
+      sanitizeDecisionText(input.domain?.trim() || "general", 64).toLowerCase() || "general";
+    const defaultWeight = input.source === "override" ? 3.0 : 1.0;
+    const rawWeight = input.weight ?? defaultWeight;
+    const weight = Number.isFinite(rawWeight)
+      ? Math.max(0, Math.min(100, rawWeight))
+      : defaultWeight;
+
+    const record = DecisionPrecedentSchema.parse({
+      precedentId,
+      ownerMemberId,
+      domain,
+      scenarioPattern: sanitizeDecisionText(input.scenarioPattern, 200),
+      ruleSummary: sanitizeDecisionText(input.ruleSummary, 240),
+      preferredChoice: sanitizeDecisionText(input.preferredChoice, 40),
+      riskFloor: input.riskFloor ?? "L1",
+      source: input.source,
+      weight,
+      overrideCount: Math.max(0, Math.trunc(input.overrideCount ?? 0)),
+      status: input.status ?? "active",
+      updatedAt,
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO decision_precedents (
+           precedent_id, owner_member_id, domain, scenario_pattern, rule_summary,
+           preferred_choice, risk_floor, source, weight, override_count, status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(precedent_id) DO UPDATE SET
+           owner_member_id = excluded.owner_member_id,
+           domain = excluded.domain,
+           scenario_pattern = excluded.scenario_pattern,
+           rule_summary = excluded.rule_summary,
+           preferred_choice = excluded.preferred_choice,
+           risk_floor = excluded.risk_floor,
+           source = excluded.source,
+           weight = excluded.weight,
+           override_count = excluded.override_count,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.precedentId,
+        record.ownerMemberId,
+        record.domain,
+        record.scenarioPattern,
+        record.ruleSummary,
+        record.preferredChoice,
+        record.riskFloor,
+        record.source,
+        record.weight,
+        record.overrideCount,
+        record.status,
+        record.updatedAt,
+      );
+
+    return record;
+  }
+
+  getDecisionPrecedent(precedentId: string): DecisionPrecedent | null {
+    if (this.closed || !precedentId.trim()) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM decision_precedents WHERE precedent_id = ?`)
+      .get(precedentId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapDecisionPrecedentRow(row) : null;
+  }
+
+  listDecisionPrecedents(params: {
+    ownerMemberId: string;
+    status?: DecisionPrecedentStatus;
+    domain?: string;
+    limit?: number;
+  }): DecisionPrecedent[] {
+    if (this.closed) return [];
+    const ownerMemberId = params.ownerMemberId.trim().toLowerCase();
+    if (!ownerMemberId) return [];
+    const clauses: string[] = ["owner_member_id = ?"];
+    const args: Array<string | number> = [ownerMemberId];
+    if (params.status) {
+      clauses.push("status = ?");
+      args.push(params.status);
+    }
+    if (params.domain?.trim()) {
+      clauses.push("LOWER(domain) = ?");
+      args.push(params.domain.trim().toLowerCase());
+    }
+    const bounded = Math.max(1, Math.min(500, Math.floor(params.limit ?? 100)));
+    args.push(bounded);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM decision_precedents
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY weight DESC, updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...args) as Record<string, unknown>[];
+    return rows.map((row) => this.mapDecisionPrecedentRow(row));
   }
 
   close(): void {
@@ -4140,13 +7747,14 @@ export function buildBotPromptInstructions(params: {
   sections.push(
     [
       "[Bot Tooling Conventions]",
-      "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
-      '- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels["team-collab.task-id"] = "<taskId>" (if omitted, the runtime hook auto-backfills a task).',
+      '- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations. In a thread context, bot_task_list defaults to the current thread\'s task tree (scope="thread"); pass scope="mine" to list all of this bot\'s tasks across threads, or scope="related" for cross-bot task trees.',
+      '- Dispatching agents: Prefer bot_dispatch_agent for workspace dispatches — it runs in the foreground (background=false), supports provider, modeId, thinkingOptionId, systemPrompt, and labels, stamps paseo.parent-agent-id automatically, and auto-creates/links taskId within allowedProjectKeys. Only fall back to Paseo native create_agent when cross-server placement (serverId) or attached subagent archive-cascade is explicitly needed; when doing so, call bot_task_create first and pass labels as a plain JSON object { "team-collab.task-id": "<taskId>" } (never embed literal quotes inside key names; if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (pass allowInteractiveMode: true on bot_dispatch_agent, or labels: { "team-collab.allow-interactive-mode": "true" } on create_agent).',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
       "- Cross-session learning: Use bot_recent_work_digest (when available) to review recent user-agent Q&A, repeated corrections/failures, and permission patterns within your permitted scope.",
-      "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, shared profiles, local knowledge/, or skill scripts/; submit improvements for soul, agents, private_skill (SKILL.md or references/*.md), or knowledge via bot_propose_evolution for human approval.",
+      "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
+      "- Hub baseline & skill promotion: Use bot_hub_status / bot_hub_attach / bot_hub_detach / bot_sync_baseline / bot_hub_diff_blueprint (read-only preview) to inspect optional Hub blueprint bindings; bot_hub_apply_blueprint ALWAYS requires confirmed=true plus expectedDetailDigest (merges SOUL.md/AGENTS.md only, never touches USER.md/MEMORY.md/memory/profiles/guardrails). bot_hub_promote_skill ALWAYS requires confirmed=true, runs local secret/PII preflight first, promotes only accepted private_skill/knowledge proposals or local skills via PR-only (no direct_push, never automatic). Credentials are loaded lazily locally and never printed.",
       "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md, AGENTS.md, or MEMORY.md before scanning host config files.",
     ].join("\n"),
   );

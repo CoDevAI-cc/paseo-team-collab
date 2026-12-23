@@ -1,6 +1,7 @@
 import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+  SYSTEM_BOT_MEMBER_ID,
   type SavedSidebarView,
   type SidebarCustomFields,
   type SidebarDensityMode,
@@ -18,6 +19,8 @@ import {
 import {
   matchesQuickFilter,
   resolveWorkspaceStatusBucket,
+  SIDEBAR_BOT_MANUAL_KEY,
+  SIDEBAR_BOT_SYSTEM_KEY,
   type SidebarWorkspaceItem,
 } from "./sidebar-model.js";
 
@@ -45,6 +48,7 @@ export const EMPTY_SIDEBAR_FACET_FILTERS: Readonly<SidebarFacetFilters> = Object
   projectKeys: [],
   labels: [],
   prStates: [],
+  botIds: [],
 });
 
 const LEADING_EMOJI_RE =
@@ -156,7 +160,8 @@ export function isEmptyFacetFilters(filters: SidebarFacetFilters | null | undefi
     filters.hostIds.length === 0 &&
     filters.projectKeys.length === 0 &&
     filters.labels.length === 0 &&
-    filters.prStates.length === 0
+    filters.prStates.length === 0 &&
+    (filters.botIds?.length ?? 0) === 0
   );
 }
 
@@ -280,6 +285,25 @@ function matchesDimensionLabels(item: SidebarWorkspaceItem, selected: readonly s
   return false;
 }
 
+export function matchesBotFacetOption(item: SidebarWorkspaceItem, botToken: string): boolean {
+  const token = botToken.trim();
+  if (!token) {
+    return false;
+  }
+  if (token === SIDEBAR_BOT_MANUAL_KEY) {
+    return !matchesQuickFilter(item, "bot", null);
+  }
+  if (token === SIDEBAR_BOT_SYSTEM_KEY) {
+    if (item.botAttribution?.isSystemBotFallback) {
+      return true;
+    }
+    const hasDispatched = (item.botAttribution?.allBots.length ?? 0) > 0;
+    const isSysOwner = item.owner?.kind === "bot" || item.owner?.id === SYSTEM_BOT_MEMBER_ID;
+    return isSysOwner && !hasDispatched;
+  }
+  return Boolean(item.botAttribution?.allBots.some((b) => b.botId === token));
+}
+
 function matchesDimensionPrStates(
   item: SidebarWorkspaceItem,
   selected: readonly SidebarPrStateFacet[],
@@ -287,6 +311,14 @@ function matchesDimensionPrStates(
   if (selected.length === 0) return true;
   for (const opt of selected) {
     if (matchesPrStateFacetOption(item, opt)) return true;
+  }
+  return false;
+}
+
+function matchesDimensionBots(item: SidebarWorkspaceItem, selected: readonly string[]): boolean {
+  if (selected.length === 0) return true;
+  for (const botToken of selected) {
+    if (matchesBotFacetOption(item, botToken)) return true;
   }
   return false;
 }
@@ -300,7 +332,8 @@ export function matchesFacetFilters(
     matchesDimensionHosts(item, filters.hostIds) &&
     matchesDimensionProjects(item, filters.projectKeys) &&
     matchesDimensionLabels(item, filters.labels) &&
-    matchesDimensionPrStates(item, filters.prStates)
+    matchesDimensionPrStates(item, filters.prStates) &&
+    matchesDimensionBots(item, filters.botIds ?? [])
   );
 }
 
@@ -310,6 +343,7 @@ export interface FacetAvailableOptions {
   projectKeys: readonly string[];
   labels: readonly string[];
   prStates: readonly SidebarPrStateFacet[];
+  botIds: readonly string[];
 }
 
 export interface FacetCountsResult {
@@ -318,6 +352,7 @@ export interface FacetCountsResult {
   projectKeys: Record<string, number>;
   labels: Record<string, number>;
   prStates: Record<SidebarPrStateFacet, number>;
+  botIds: Record<string, number>;
 }
 
 function collectDefaultOptions(
@@ -363,7 +398,32 @@ function collectDefaultOptions(
     labels = Array.from(set);
   }
 
-  return { statuses, hostIds, projectKeys, labels, prStates };
+  let botIds = provided?.botIds;
+  if (!botIds) {
+    const set = new Set<string>(filters.botIds ?? []);
+    let hasSysFallback = false;
+    let hasManual = false;
+    for (const item of items) {
+      const bots = item.botAttribution?.allBots ?? [];
+      for (const b of bots) {
+        set.add(b.botId);
+      }
+      if (matchesBotFacetOption(item, SIDEBAR_BOT_SYSTEM_KEY)) {
+        hasSysFallback = true;
+      } else if (bots.length === 0) {
+        hasManual = true;
+      }
+    }
+    if (hasSysFallback) {
+      set.add(SIDEBAR_BOT_SYSTEM_KEY);
+    }
+    if (hasManual) {
+      set.add(SIDEBAR_BOT_MANUAL_KEY);
+    }
+    botIds = Array.from(set);
+  }
+
+  return { statuses, hostIds, projectKeys, labels, prStates, botIds };
 }
 
 export function computeFacetCounts(
@@ -401,6 +461,10 @@ export function computeFacetCounts(
     failing_ci: 0,
     none: 0,
   };
+  const botCounts: Record<string, number> = {};
+  for (const b of opts.botIds) {
+    botCounts[b] = 0;
+  }
 
   for (const item of items) {
     const pass0 = matchesDimensionStatuses(item, filters.statuses);
@@ -408,6 +472,7 @@ export function computeFacetCounts(
     const pass2 = matchesDimensionProjects(item, filters.projectKeys);
     const pass3 = matchesDimensionLabels(item, filters.labels);
     const pass4 = matchesDimensionPrStates(item, filters.prStates);
+    const pass5 = matchesDimensionBots(item, filters.botIds ?? []);
 
     let failCount = 0;
     let failedDim = -1;
@@ -430,6 +495,10 @@ export function computeFacetCounts(
     if (!pass4) {
       failCount += 1;
       failedDim = 4;
+    }
+    if (!pass5) {
+      failCount += 1;
+      failedDim = 5;
     }
 
     if (failCount >= 2) {
@@ -475,6 +544,14 @@ export function computeFacetCounts(
         }
       }
     }
+
+    if (failCount === 0 || failedDim === 5) {
+      for (const botOpt of opts.botIds) {
+        if (matchesBotFacetOption(item, botOpt)) {
+          botCounts[botOpt] += 1;
+        }
+      }
+    }
   }
 
   return {
@@ -483,6 +560,7 @@ export function computeFacetCounts(
     projectKeys: projectCounts,
     labels: labelCounts,
     prStates: prStateCounts,
+    botIds: botCounts,
   };
 }
 

@@ -19,6 +19,7 @@ import {
 import {
   copyText,
   Icon,
+  Modal,
   ScrollView,
   SidebarRow,
   TextInput,
@@ -49,11 +50,13 @@ import {
   type UsageExportScope,
 } from "../shared/contracts.js";
 import { resolveMemberTeams } from "../shared/sidebar-model.js";
+import { withColorAlpha } from "./appearance.js";
 import { AuditView } from "./audit-view.js";
 import {
   exportFederatedUsageLedger,
   fetchFederatedTriageSnapshot,
   fetchFederatedUsageLedger,
+  type FederatedHostStatus,
   type FederatedRecentTurnRecord,
   type FederatedTriageResult,
   type FederatedUsageResult,
@@ -70,6 +73,7 @@ import { TEAM_USAGE_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { TriageView } from "./triage-view.js";
 import {
   ActionButton,
+  CompactDropdownTrigger,
   formatCompactNumber,
   formatDurationMs,
   formatShortTimestamp,
@@ -79,6 +83,7 @@ import {
   resolveDayTimestampWindow,
   resolveHourTimestampWindow,
   SegmentedTabs,
+  StatusSpinner,
   StatusTag,
   type DateRangePreset,
   type SegmentedOption,
@@ -176,6 +181,100 @@ function formatUnitRateUsd(rate: number): string {
   return `$${rate.toFixed(2)}`;
 }
 
+export function formatTrendMetricValue(metricKind: UsageMetricKind, value: number): string {
+  if (metricKind === "tokens") {
+    return formatCompactNumber(value);
+  }
+  if (metricKind === "turns") {
+    return String(Math.round(Math.max(0, value)));
+  }
+  if (!Number.isFinite(value) || value <= 0) {
+    return "$0";
+  }
+  if (value >= 100) {
+    return `$${Math.round(value)}`;
+  }
+  if (value >= 10) {
+    return `$${value.toFixed(1)}`;
+  }
+  return formatUsd(value);
+}
+
+export function computeVisibleTrendValueIndices(
+  bars: ReadonlyArray<{ turns: number; value: number; selected: boolean }>,
+  maxValue: number,
+): ReadonlySet<number> {
+  const visible = new Set<number>();
+  if (bars.length <= 14) {
+    bars.forEach((bar, idx) => {
+      if (bar.turns > 0) {
+        visible.add(idx);
+      }
+    });
+    return visible;
+  }
+
+  let peakIdx = -1;
+  let peakVal = -1;
+  bars.forEach((bar, idx) => {
+    const raw = bar.value > 0 ? bar.value : bar.turns;
+    if (bar.selected) {
+      visible.add(idx);
+    }
+    if (bar.turns > 0 && raw > peakVal && raw <= maxValue) {
+      peakVal = raw;
+      peakIdx = idx;
+    }
+  });
+  if (peakIdx >= 0) {
+    visible.add(peakIdx);
+  }
+
+  let lastShown = -10;
+  bars.forEach((bar, idx) => {
+    if (bar.turns <= 0 || visible.has(idx)) {
+      if (visible.has(idx)) {
+        lastShown = idx;
+      }
+      return;
+    }
+    const tooCloseToExisting = Array.from(visible).some((shownIdx) => Math.abs(shownIdx - idx) < 2);
+    if (!tooCloseToExisting && idx - lastShown >= 2) {
+      visible.add(idx);
+      lastShown = idx;
+    }
+  });
+  return visible;
+}
+
+export function mergeDegradedHosts(
+  ...lists: ReadonlyArray<readonly FederatedHostStatus[] | undefined>
+): FederatedHostStatus[] {
+  const byHostId = new Map<string, FederatedHostStatus>();
+  lists.forEach((list) => {
+    if (!list) return;
+    list.forEach((entry) => {
+      if (!entry.hostId) return;
+      const existing = byHostId.get(entry.hostId);
+      if (!existing) {
+        byHostId.set(entry.hostId, entry);
+        return;
+      }
+      const nextMode =
+        existing.mode === "offline" || entry.mode === "offline" ? "offline" : entry.mode;
+      const nextError = entry.error?.trim() ? entry.error : existing.error;
+      byHostId.set(entry.hostId, {
+        ...existing,
+        ...entry,
+        hostLabel: existing.hostLabel || entry.hostLabel,
+        mode: nextMode,
+        error: nextError ?? null,
+      });
+    });
+  });
+  return Array.from(byHostId.values());
+}
+
 export type TeamUsageScreenProps = PluginScreenProps & {
   onOpenSettings(): void;
 };
@@ -233,6 +332,11 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const [pricingError, setPricingError] = useState<string | null>(null);
   const [pricingRefreshing, setPricingRefreshing] = useState(false);
   const [backfillingCost, setBackfillingCost] = useState(false);
+  const [identityModalOpen, setIdentityModalOpen] = useState(false);
+  const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [auditDegradedHosts, setAuditDegradedHosts] = useState<readonly FederatedHostStatus[]>([]);
   const pricingLookupSeqRef = useRef(0);
 
   useEffect(() => {
@@ -278,8 +382,19 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const [triageData, setTriageData] = useState<FederatedTriageResult | null>(null);
   const [triageLoading, setTriageLoading] = useState(true);
+  const [triageError, setTriageError] = useState<OptionalErrorText>(null);
   const [boardRefreshing, setBoardRefreshing] = useState(false);
   const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
+  const triageReqSeqRef = useRef(0);
+  const usageReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hostLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -362,15 +477,16 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   // Reset revision cache on manual refresh, host filter change, or member perspective switch
   useEffect(() => {
     triageSnapshotsRef.current = new Map();
+    setAuditDegradedHosts([]);
   }, [defaultMemberId, refreshTick, selectedHostId]);
 
-  // Federated Triage polling & refresh
+  // Federated Triage polling & refresh with monotonic stale-response guard
   useEffect(() => {
-    let cancelled = false;
-
     const loadTriage = async (useRevisions: boolean) => {
+      const seq = ++triageReqSeqRef.current;
       if (!useRevisions) {
         setTriageLoading(true);
+        setTriageError(null);
       }
       try {
         if (teamHosts.length > 0) {
@@ -383,10 +499,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             includeIdle: false,
             previousByHost: useRevisions ? triageSnapshotsRef.current : undefined,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
           triageSnapshotsRef.current = result.snapshotsByHost;
           setTriageData(result);
-          setTriageLoading(false);
+          const allOffline =
+            result.hostStatuses.length > 0 &&
+            result.hostStatuses.every((s) => s.mode === "offline");
+          if (allOffline) {
+            setTriageError(
+              result.hostStatuses.find((s) => Boolean(s.error))?.error ??
+                t("usage.hostDegradedOfflineReason"),
+            );
+          } else {
+            setTriageError(null);
+          }
           return;
         }
 
@@ -396,7 +522,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           deviceReaderId: getDeviceReaderId(),
           includeIdle: false,
         });
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
         const resolvedId = snap.hostId || host?.id || "local";
         const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
         setTriageData({
@@ -435,9 +561,12 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           degradedHosts: [],
           snapshotsByHost: new Map([[resolvedId, snap]]),
         });
-        setTriageLoading(false);
-      } catch {
-        if (!cancelled) {
+        setTriageError(null);
+      } catch (error) {
+        if (!mountedRef.current || seq !== triageReqSeqRef.current) return;
+        setTriageError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (mountedRef.current && seq === triageReqSeqRef.current) {
           setTriageLoading(false);
         }
       }
@@ -447,7 +576,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
     if (activeTab !== "triage" && activeTab !== "board") {
       return () => {
-        cancelled = true;
+        triageReqSeqRef.current += 1;
       };
     }
 
@@ -456,7 +585,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     }, TRIAGE_POLL_INTERVAL_MS);
 
     return () => {
-      cancelled = true;
+      triageReqSeqRef.current += 1;
       clearInterval(timer);
     };
   }, [
@@ -546,9 +675,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const trendSeriesKeyRef = useRef<string | null>(null);
 
-  // Federated Usage Ledger query
+  // Federated Usage Ledger query with monotonic stale-response guard
   useEffect(() => {
-    let cancelled = false;
+    const seq = ++usageReqSeqRef.current;
     setUsageLoading(true);
     setUsageError(null);
 
@@ -580,7 +709,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
             query: queryInput,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
           if (drillBucket === null) {
             trendSeriesKeyRef.current = outerTrendKey;
             setTrendSeries({
@@ -595,7 +724,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
               query: { ...dateRange, ...commonFilters, limitTurns: 1 },
             });
-            if (cancelled) return;
+            if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
             trendSeriesKeyRef.current = outerTrendKey;
             setTrendSeries({
               key: outerTrendKey,
@@ -604,12 +733,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             });
           }
           setUsage(result);
-          setUsageLoading(false);
+          const allOffline =
+            result.hostStatuses.length > 0 &&
+            result.hostStatuses.every((s) => s.mode === "offline");
+          if (allOffline) {
+            setUsageError(
+              result.hostStatuses.find((s) => Boolean(s.error))?.error ??
+                t("usage.hostDegradedOfflineReason"),
+            );
+          }
           return;
         }
 
         const direct = await queryUsageDirect(queryInput);
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
         const resolvedId = host?.id ?? "local";
         const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
         if (drillBucket === null) {
@@ -625,7 +762,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             ...commonFilters,
             limitTurns: 1,
           });
-          if (cancelled) return;
+          if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
           trendSeriesKeyRef.current = outerTrendKey;
           setTrendSeries({
             key: outerTrendKey,
@@ -685,18 +822,20 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           ],
           degradedHosts: [],
         });
-        setUsageLoading(false);
       } catch (error) {
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
         const msg = error instanceof Error ? error.message : String(error);
         setUsageError(msg);
-        setUsageLoading(false);
+      } finally {
+        if (mountedRef.current && seq === usageReqSeqRef.current) {
+          setUsageLoading(false);
+        }
       }
     };
 
     void run();
     return () => {
-      cancelled = true;
+      usageReqSeqRef.current += 1;
     };
   }, [
     appliedSearch,
@@ -816,6 +955,88 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     ],
     [actionableCount, handoffCount, t],
   );
+
+  const mobileHubTabOptions: readonly SegmentedOption<HubTabId>[] = useMemo(
+    () => [
+      {
+        value: "triage",
+        label:
+          actionableCount > 0
+            ? t("usage.tabTriageShortWithCount", { count: actionableCount })
+            : t("usage.tabTriageShort"),
+      },
+      {
+        value: "board",
+        label:
+          handoffCount > 0
+            ? t("usage.tabBoardShortWithCount", { count: handoffCount })
+            : t("usage.tabBoardShort"),
+      },
+      {
+        value: "ledger",
+        label: t("usage.tabLedgerShort"),
+      },
+      {
+        value: "audit",
+        label: t("usage.tabAuditShort"),
+      },
+    ],
+    [actionableCount, handoffCount, t],
+  );
+
+  const aggregatedDegradedHosts = useMemo(
+    () => mergeDegradedHosts(triageData?.degradedHosts, usage?.degradedHosts, auditDegradedHosts),
+    [auditDegradedHosts, triageData?.degradedHosts, usage?.degradedHosts],
+  );
+
+  const allKnownHosts = useMemo(() => {
+    const byId = new Map<string, { id: string; label: string }>();
+    selectableHosts.forEach((h) => {
+      byId.set(h.id, h);
+    });
+    aggregatedDegradedHosts.forEach((h) => {
+      if (!byId.has(h.hostId)) {
+        byId.set(h.hostId, {
+          id: h.hostId,
+          label: hostLabelMap.get(h.hostId) ?? h.hostLabel,
+        });
+      }
+    });
+    return Array.from(byId.values());
+  }, [aggregatedDegradedHosts, hostLabelMap, selectableHosts]);
+
+  const degradedByHostId = useMemo(() => {
+    const map = new Map<string, FederatedHostStatus>();
+    aggregatedDegradedHosts.forEach((h) => {
+      map.set(h.hostId, h);
+    });
+    return map;
+  }, [aggregatedDegradedHosts]);
+
+  const totalHostsCount = allKnownHosts.length;
+  const degradedCount = aggregatedDegradedHosts.length;
+  const healthyHostsCount = Math.max(0, totalHostsCount - degradedCount);
+
+  let hostTriggerLabel = "";
+  if (selectedHostId === ALL_HOSTS_FILTER) {
+    hostTriggerLabel =
+      degradedCount > 0
+        ? t("usage.hostScopeAllDegraded", { healthy: healthyHostsCount, total: totalHostsCount })
+        : t("usage.hostScopeAllShort", { count: totalHostsCount });
+  } else {
+    const selectedLabel =
+      allKnownHosts.find((h) => h.id === selectedHostId)?.label ?? selectedHostId;
+    hostTriggerLabel = degradedByHostId.has(selectedHostId)
+      ? t("usage.hostScopeSingleDegraded", { label: selectedLabel })
+      : selectedLabel;
+  }
+
+  const hostTriggerIsDegraded =
+    selectedHostId === ALL_HOSTS_FILTER ? degradedCount > 0 : degradedByHostId.has(selectedHostId);
+
+  const identityTriggerLabel = defaultMemberId
+    ? `@${defaultMemberId}`
+    : t("usage.identityUnselected");
 
   const handleExport = useCallback(
     async (scope: UsageExportScope, format: UsageExportFormat) => {
@@ -1230,171 +1451,378 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     triggerRefresh,
   ]);
 
+  const backfillCostLabel = backfillingCost
+    ? t("usage.backfillingCostButton")
+    : t("usage.backfillCostButton");
+
   return (
     <ScrollView
       style={[styles.scrollRoot, { backgroundColor: theme.colors.surface0 }]}
-      contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 16 : 24 }]}
+      contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 12 : 16 }]}
     >
       <View
         style={[
           styles.pageColumn,
+          layout.compact && styles.pageColumnCompact,
           activeTab === "board" && !layout.compact && styles.pageColumnWide,
         ]}
       >
-        {/* 1. Common Control Bar: Dual-View Switch + Perspective + Host Scope */}
+        {/* 1. Compact Shared Header */}
         <View
+          testID="team-usage-shared-header"
           style={[
-            styles.identityCard,
+            styles.sharedHeaderCard,
             {
               backgroundColor: theme.colors.surface1,
               borderColor: theme.colors.border,
             },
           ]}
         >
-          <View style={styles.identityHeaderRow}>
-            {layout.compact ? (
-              <RNScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.tabScrollContent}
-              >
-                <SegmentedTabs<HubTabId>
-                  options={hubTabOptions}
-                  value={activeTab}
-                  onChange={setActiveTab}
+          {layout.compact ? (
+            <View style={styles.sharedHeaderCompactStack}>
+              <View style={styles.sharedHeaderCompactTopRow}>
+                <CompactDropdownTrigger
+                  testID="team-usage-identity-trigger"
+                  icon={defaultMemberId ? "UserCheck" : "User"}
+                  label={identityTriggerLabel}
+                  tone={defaultMemberId ? "accent" : "default"}
+                  compactLayout
                   theme={theme}
-                  compactLayout={layout.compact}
+                  onPress={() => setIdentityModalOpen(true)}
+                  style={styles.compactIdentityTrigger}
                 />
-              </RNScrollView>
-            ) : (
+                {totalHostsCount > 0 ? (
+                  <CompactDropdownTrigger
+                    testID="team-usage-host-trigger"
+                    icon={hostTriggerIsDegraded ? "AlertTriangle" : "Server"}
+                    label={hostTriggerLabel}
+                    tone={hostTriggerIsDegraded ? "warning" : "default"}
+                    compactLayout
+                    theme={theme}
+                    onPress={() => setHostModalOpen(true)}
+                    style={styles.compactHostTrigger}
+                  />
+                ) : null}
+                <View style={styles.compactIconActionsRow}>
+                  <ActionButton
+                    accessibilityLabel={t("usage.openBotGraphAction")}
+                    icon="GitMerge"
+                    variant="outline"
+                    compactSize
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={() =>
+                      openHostBotGraph({
+                        hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
+                        tab: "topology",
+                        ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
+                      })
+                    }
+                  />
+                  <ActionButton
+                    accessibilityLabel={t("usage.refreshAction")}
+                    icon="RefreshCw"
+                    variant="outline"
+                    compactSize
+                    disabled={isBusy}
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={triggerRefresh}
+                  />
+                  <ActionButton
+                    accessibilityLabel={t("usage.manageMembersAction")}
+                    icon="Settings"
+                    variant="outline"
+                    compactSize
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactHeaderIconBtn}
+                    onPress={onOpenSettings}
+                  />
+                </View>
+              </View>
               <SegmentedTabs<HubTabId>
+                testID="team-usage-tabs"
+                itemTestIdPrefix="team-usage-tab"
+                stretch
+                options={mobileHubTabOptions}
+                value={activeTab}
+                onChange={setActiveTab}
+                theme={theme}
+                compactLayout
+              />
+            </View>
+          ) : (
+            <View style={styles.sharedHeaderDesktopRow}>
+              <SegmentedTabs<HubTabId>
+                testID="team-usage-tabs"
+                itemTestIdPrefix="team-usage-tab"
                 options={hubTabOptions}
                 value={activeTab}
                 onChange={setActiveTab}
                 theme={theme}
-                compactLayout={layout.compact}
+                compactLayout={false}
               />
-            )}
 
-            <View style={styles.exportRow}>
-              <ActionButton
-                accessibilityLabel={t("usage.openBotGraphAction")}
-                label={layout.compact ? undefined : t("usage.openBotGraphAction")}
-                icon="GitMerge"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() =>
-                  openHostBotGraph({
-                    hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
-                    tab: "topology",
-                    ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
-                  })
+              <View style={styles.sharedHeaderRightRow}>
+                <CompactDropdownTrigger
+                  testID="team-usage-identity-trigger"
+                  icon={defaultMemberId ? "UserCheck" : "User"}
+                  label={identityTriggerLabel}
+                  tone={defaultMemberId ? "accent" : "default"}
+                  compactLayout={false}
+                  theme={theme}
+                  onPress={() => setIdentityModalOpen(true)}
+                />
+                {totalHostsCount > 0 ? (
+                  <CompactDropdownTrigger
+                    testID="team-usage-host-trigger"
+                    icon={hostTriggerIsDegraded ? "AlertTriangle" : "Server"}
+                    label={hostTriggerLabel}
+                    tone={hostTriggerIsDegraded ? "warning" : "default"}
+                    compactLayout={false}
+                    theme={theme}
+                    onPress={() => setHostModalOpen(true)}
+                  />
+                ) : null}
+                <ActionButton
+                  accessibilityLabel={t("usage.openBotGraphAction")}
+                  label={t("usage.openBotGraphShortAction")}
+                  icon="GitMerge"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={() =>
+                    openHostBotGraph({
+                      hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
+                      tab: "topology",
+                      ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
+                    })
+                  }
+                />
+                <ActionButton
+                  accessibilityLabel={t("usage.refreshAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  disabled={isBusy}
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={triggerRefresh}
+                />
+                <ActionButton
+                  accessibilityLabel={t("usage.manageMembersAction")}
+                  label={t("usage.settingsShortAction")}
+                  icon="Settings"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={onOpenSettings}
+                />
+              </View>
+            </View>
+          )}
+        </View>
+
+        <Modal
+          open={identityModalOpen}
+          onOpenChange={setIdentityModalOpen}
+          title={t("usage.identityPickerTitle")}
+        >
+          <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("usage.identityNone")}
+              accessibilityState={{ selected: defaultMemberId === null }}
+              onPress={() => {
+                setDefaultMemberId(null);
+                setIdentityModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.pickerRow,
+                {
+                  backgroundColor: defaultMemberId === null ? theme.colors.surface2 : "transparent",
+                  borderColor: defaultMemberId === null ? theme.colors.accent : theme.colors.border,
+                },
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                {t("usage.identityNone")}
+              </Text>
+              {defaultMemberId === null ? (
+                <Icon name="Check" size={14} color={theme.colors.accent} />
+              ) : null}
+            </Pressable>
+            {enabledMembers.map((m) => {
+              const selected = defaultMemberId === m.id;
+              return (
+                <Pressable
+                  key={m.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${m.name} · @${m.id}`}
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    setDefaultMemberId(m.id);
+                    setIdentityModalOpen(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}
+                  >
+                    {`${m.name} · @${m.id}`}
+                  </Text>
+                  {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                </Pressable>
+              );
+            })}
+          </Modal.Content>
+        </Modal>
+
+        <Modal
+          open={hostModalOpen}
+          onOpenChange={setHostModalOpen}
+          title={t("usage.hostPickerTitle")}
+        >
+          <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+            <Pressable
+              testID="team-usage-host-option-all"
+              accessibilityRole="button"
+              accessibilityLabel={t("usage.hostScopeAllShort", { count: totalHostsCount })}
+              accessibilityState={{ selected: selectedHostId === ALL_HOSTS_FILTER }}
+              onPress={() => {
+                setSelectedHostId(ALL_HOSTS_FILTER);
+                setHostModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.pickerRow,
+                {
+                  backgroundColor:
+                    selectedHostId === ALL_HOSTS_FILTER ? theme.colors.surface2 : "transparent",
+                  borderColor:
+                    selectedHostId === ALL_HOSTS_FILTER ? theme.colors.accent : theme.colors.border,
+                },
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <View style={styles.pickerRowLeft}>
+                <Icon name="Server" size={13} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                  {t("usage.hostScopeAllShort", { count: totalHostsCount })}
+                </Text>
+              </View>
+              {selectedHostId === ALL_HOSTS_FILTER ? (
+                <Icon name="Check" size={14} color={theme.colors.accent} />
+              ) : null}
+            </Pressable>
+
+            {allKnownHosts.map((h) => {
+              const selected = selectedHostId === h.id;
+              const degraded = degradedByHostId.get(h.id) ?? null;
+              let statusLabel = t("usage.hostStatusOnline");
+              let statusTone: StatusTone = "success";
+              let reasonText: string | null = null;
+              if (degraded) {
+                if (degraded.mode === "basic") {
+                  statusLabel = t("triage.basicModeTag");
+                  statusTone = "warning";
+                  reasonText = degraded.error?.trim() || t("usage.hostDegradedBasicReason");
+                } else {
+                  statusLabel = t("triage.offlineTag");
+                  statusTone = "danger";
+                  reasonText = degraded.error?.trim() || t("usage.hostDegradedOfflineReason");
                 }
-              />
+              }
+              return (
+                <Pressable
+                  key={h.id}
+                  testID={`team-usage-host-option-${h.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={h.label}
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    setSelectedHostId(h.id);
+                    setHostModalOpen(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRowColumn,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowHeader}>
+                    <View style={styles.pickerRowLeft}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}
+                      >
+                        {h.label}
+                      </Text>
+                      <StatusTag
+                        label={statusLabel}
+                        tone={statusTone}
+                        platform={layout.platform}
+                        theme={theme}
+                      />
+                    </View>
+                    {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                  </View>
+                  {reasonText ? (
+                    <Text
+                      style={[styles.pickerReasonText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {reasonText}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+
+            <View style={[styles.pickerFooterRow, { borderTopColor: theme.colors.border }]}>
               <ActionButton
-                accessibilityLabel={t("usage.refreshAction")}
+                label={t("usage.retryAction")}
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
-                disabled={isBusy}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={triggerRefresh}
-              />
-              <ActionButton
-                label={t("usage.manageMembersAction")}
-                icon="KeyRound"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={onOpenSettings}
+                onPress={() => {
+                  setHostModalOpen(false);
+                  triggerRefresh();
+                }}
               />
             </View>
-          </View>
-
-          <View style={styles.controlSectionBlock}>
-            <View style={styles.identityTitleRow}>
-              <Icon
-                name={defaultMemberId ? "UserCheck" : "Users"}
-                size={14}
-                color={defaultMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
-                {t("usage.deviceIdentityLabel")}
-              </Text>
-            </View>
-            <View style={styles.chipWrapRow}>
-              <IdentityChip
-                label={t("usage.identityNone")}
-                selected={defaultMemberId === null}
-                mono={false}
-                platform={layout.platform}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => setDefaultMemberId(null)}
-              />
-              {enabledMembers.map((m) => (
-                <IdentityChip
-                  key={m.id}
-                  label={`${m.name} · @${m.id}`}
-                  selected={defaultMemberId === m.id}
-                  mono={false}
-                  platform={layout.platform}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => setDefaultMemberId(m.id)}
-                />
-              ))}
-            </View>
-          </View>
-
-          {selectableHosts.length > 1 ? (
-            <View style={styles.controlSectionBlock}>
-              <View style={styles.identityTitleRow}>
-                <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
-                <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.hostScopeLabel")}
-                </Text>
-              </View>
-              <View style={styles.chipWrapRow}>
-                <IdentityChip
-                  label={t("usage.hostScopeAll", { count: selectableHosts.length })}
-                  selected={selectedHostId === ALL_HOSTS_FILTER}
-                  mono={false}
-                  platform={layout.platform}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => setSelectedHostId(ALL_HOSTS_FILTER)}
-                />
-                {selectableHosts.map((h) => (
-                  <IdentityChip
-                    key={h.id}
-                    label={h.label}
-                    icon="Server"
-                    selected={selectedHostId === h.id}
-                    mono={false}
-                    platform={layout.platform}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setSelectedHostId(h.id)}
-                  />
-                ))}
-              </View>
-            </View>
-          ) : null}
-        </View>
+          </Modal.Content>
+        </Modal>
 
         {/* View 1: Real-time Triage Hub */}
         {activeTab === "triage" ? (
           <TriageView
             data={triageData}
             loading={triageLoading}
+            error={triageError}
+            refreshing={triageLoading && triageData !== null}
+            onRetry={triggerRefresh}
             actingMemberId={defaultMemberId}
             actingMemberTeams={actingMemberTeams}
             showHostBadge={showMultiHostBadges}
+            hideDegradedBanner
             navigation={navigation}
             theme={theme}
             layout={layout}
@@ -1421,26 +1849,6 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
         {/* View 3: Federated Usage Ledger */}
         {activeTab === "ledger" ? (
           <>
-            {usage && usage.degradedHosts.length > 0 ? (
-              <View
-                style={[
-                  styles.noticeCard,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.partialHostsNotice", {
-                    hosts: usage.degradedHosts
-                      .map((h) => h.hostLabel)
-                      .join(t("usage.listSeparator")),
-                  })}
-                </Text>
-              </View>
-            ) : null}
-
             {budgetWarnings.length > 0 ? (
               <View
                 style={[
@@ -1527,88 +1935,154 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                 </View>
 
                 <View style={styles.exportRow}>
-                  <ActionButton
-                    label={
-                      exportingKey === "rollups:csv"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportRollupsCsv")
-                    }
+                  <CompactDropdownTrigger
+                    testID="usage-export-trigger"
                     icon="Download"
-                    variant="secondary"
-                    compactSize
-                    disabled={exportingKey !== null}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleExport("rollups", "csv")}
-                  />
-                  <ActionButton
                     label={
-                      exportingKey === "rollups:json"
+                      exportingKey !== null
                         ? t("usage.copyingAction")
-                        : t("usage.exportRollupsJson")
+                        : t("usage.exportMenuTrigger")
                     }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
                     disabled={exportingKey !== null}
-                    theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("rollups", "json")}
+                    theme={theme}
+                    onPress={() => setExportMenuOpen(true)}
                   />
-                  <ActionButton
-                    label={
-                      exportingKey === "turns:csv"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportTurnsCsv")
-                    }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
-                    disabled={exportingKey !== null}
-                    theme={theme}
+                  <CompactDropdownTrigger
+                    testID="usage-more-trigger"
+                    icon="MoreHorizontal"
+                    label={t("usage.moreMenuTrigger")}
+                    tone={pricingPanelOpen ? "accent" : "default"}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("turns", "csv")}
-                  />
-                  <ActionButton
-                    label={
-                      exportingKey === "turns:json"
-                        ? t("usage.copyingAction")
-                        : t("usage.exportTurnsJson")
-                    }
-                    icon="Download"
-                    variant="outline"
-                    compactSize
-                    disabled={exportingKey !== null}
                     theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleExport("turns", "json")}
-                  />
-                  <ActionButton
-                    label={t("usage.modelPricingButton")}
-                    icon="DollarSign"
-                    variant={pricingPanelOpen ? "secondary" : "outline"}
-                    compactSize
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setPricingPanelOpen((prev) => !prev)}
-                  />
-                  <ActionButton
-                    label={
-                      backfillingCost
-                        ? t("usage.backfillingCostButton")
-                        : t("usage.backfillCostButton")
-                    }
-                    icon="RefreshCw"
-                    variant="outline"
-                    compactSize
-                    disabled={backfillingCost}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleBackfillZeroCost()}
+                    onPress={() => setMoreMenuOpen(true)}
                   />
                 </View>
               </View>
             </View>
+
+            <Modal
+              open={exportMenuOpen}
+              onOpenChange={setExportMenuOpen}
+              title={t("usage.exportMenuTitle")}
+            >
+              <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+                {[
+                  {
+                    scope: "rollups" as UsageExportScope,
+                    format: "csv" as UsageExportFormat,
+                    label: t("usage.exportRollupsCsv"),
+                    key: "rollups:csv",
+                  },
+                  {
+                    scope: "rollups" as UsageExportScope,
+                    format: "json" as UsageExportFormat,
+                    label: t("usage.exportRollupsJson"),
+                    key: "rollups:json",
+                  },
+                  {
+                    scope: "turns" as UsageExportScope,
+                    format: "csv" as UsageExportFormat,
+                    label: t("usage.exportTurnsCsv"),
+                    key: "turns:csv",
+                  },
+                  {
+                    scope: "turns" as UsageExportScope,
+                    format: "json" as UsageExportFormat,
+                    label: t("usage.exportTurnsJson"),
+                    key: "turns:json",
+                  },
+                ].map((opt) => (
+                  <Pressable
+                    key={opt.key}
+                    testID={`usage-export-option-${opt.key}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={opt.label}
+                    disabled={exportingKey !== null}
+                    onPress={() => {
+                      setExportMenuOpen(false);
+                      void handleExport(opt.scope, opt.format);
+                    }}
+                    style={({ pressed }) => [
+                      styles.pickerRow,
+                      {
+                        borderColor: theme.colors.border,
+                        opacity: exportingKey !== null ? 0.5 : 1,
+                      },
+                      pressed && { opacity: 0.78 },
+                    ]}
+                  >
+                    <View style={styles.pickerRowLeft}>
+                      <Icon name="Download" size={14} color={theme.colors.foregroundMuted} />
+                      <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                        {exportingKey === opt.key ? t("usage.copyingAction") : opt.label}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ))}
+              </Modal.Content>
+            </Modal>
+
+            <Modal
+              open={moreMenuOpen}
+              onOpenChange={setMoreMenuOpen}
+              title={t("usage.moreMenuTitle")}
+            >
+              <Modal.Content contentContainerStyle={styles.pickerModalContent}>
+                <Pressable
+                  testID="usage-more-option-pricing"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("usage.modelPricingButton")}
+                  onPress={() => {
+                    setMoreMenuOpen(false);
+                    setPricingPanelOpen((prev) => !prev);
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      borderColor: pricingPanelOpen ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: pricingPanelOpen ? theme.colors.surface2 : "transparent",
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowLeft}>
+                    <Icon name="DollarSign" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                      {t("usage.modelPricingButton")}
+                    </Text>
+                  </View>
+                  {pricingPanelOpen ? (
+                    <Icon name="Check" size={14} color={theme.colors.accent} />
+                  ) : null}
+                </Pressable>
+                <Pressable
+                  testID="usage-more-option-backfill"
+                  accessibilityRole="button"
+                  accessibilityLabel={backfillCostLabel}
+                  disabled={backfillingCost}
+                  onPress={() => {
+                    setMoreMenuOpen(false);
+                    void handleBackfillZeroCost();
+                  }}
+                  style={({ pressed }) => [
+                    styles.pickerRow,
+                    {
+                      borderColor: theme.colors.border,
+                      opacity: backfillingCost ? 0.5 : 1,
+                    },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <View style={styles.pickerRowLeft}>
+                    <Icon name="RefreshCw" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.pickerRowLabel, { color: theme.colors.foreground }]}>
+                      {backfillCostLabel}
+                    </Text>
+                  </View>
+                </Pressable>
+              </Modal.Content>
+            </Modal>
 
             {pricingPanelOpen ? (
               <View
@@ -1794,19 +2268,55 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               </View>
             ) : null}
 
+            {usageLoading && usage !== null ? (
+              <View
+                testID="usage-refreshing-banner"
+                style={[
+                  styles.refreshingBanner,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <StatusSpinner size={12} color={theme.colors.accent} />
+                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                  {t("usage.refreshingLedger")}
+                </Text>
+              </View>
+            ) : null}
+
             {usageError ? (
               <View
+                testID="usage-error-banner"
                 style={[
                   styles.noticeCard,
+                  styles.noticeCardWithAction,
                   {
                     backgroundColor: theme.colors.surface1,
                     borderColor: theme.colors.statusDanger,
                   },
                 ]}
               >
-                <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
+                <Text
+                  style={[
+                    styles.noticeText,
+                    styles.noticeTextFlex,
+                    { color: theme.colors.statusDanger },
+                  ]}
+                >
                   {t("usage.loadError", { error: usageError })}
                 </Text>
+                <ActionButton
+                  accessibilityLabel={t("usage.retryAction")}
+                  label={t("usage.retryAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={triggerRefresh}
+                />
               </View>
             ) : null}
 
@@ -2516,6 +3026,8 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             selectedHostId={selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId}
             currentHostId={host?.id ?? null}
             showHostBadge={showMultiHostBadges}
+            hideDegradedBanner
+            onDegradedHostsChange={setAuditDegradedHosts}
             memberOptions={memberFilterOptions}
             refreshTick={refreshTick}
             navigation={navigation}
@@ -2631,7 +3143,7 @@ const KpiStatCard = memo(function KpiStatCard({
   );
 });
 
-const UsageTrendCard = memo(function UsageTrendCard({
+export const UsageTrendCard = memo(function UsageTrendCard({
   rangePreset,
   metricKind,
   hourlySeries,
@@ -2639,7 +3151,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
   drillBucket,
   onSelectDrill,
   mono,
-  platform: _platform,
+  platform,
   theme,
   compact,
 }: {
@@ -2666,6 +3178,14 @@ const UsageTrendCard = memo(function UsageTrendCard({
   const { t } = useTeamCollabTranslation();
   const isHourly =
     rangePreset === "today" && Array.isArray(hourlySeries) && hourlySeries.length > 0;
+  const isFallbackDaily = rangePreset === "today" && !isHourly && dailyBuckets.length > 0;
+
+  let metricUnitLabel = t("usage.trendUnitUsd");
+  if (metricKind === "tokens") {
+    metricUnitLabel = t("usage.trendUnitTokens");
+  } else if (metricKind === "turns") {
+    metricUnitLabel = t("usage.trendUnitTurns");
+  }
 
   const bars = useMemo(() => {
     const metricVal = (pt: {
@@ -2723,14 +3243,132 @@ const UsageTrendCard = memo(function UsageTrendCard({
     return maxTurns > 0 ? maxTurns : 1;
   }, [bars]);
 
+  const visibleValueIndices = useMemo(
+    () => computeVisibleTrendValueIndices(bars, maxValue),
+    [bars, maxValue],
+  );
+
   const activeBarsCount = bars.filter((b) => b.turns > 0).length;
+  const isDense = bars.length > 14;
+  const gridLineColor = withColorAlpha(theme.colors.border, 0.7);
+  const yTicks = [
+    formatTrendMetricValue(metricKind, maxValue),
+    formatTrendMetricValue(metricKind, maxValue / 2),
+    formatTrendMetricValue(metricKind, 0),
+  ];
+
+  const renderBarColumn = (bar: (typeof bars)[number], idx: number) => {
+    const rawVal = bar.value > 0 ? bar.value : bar.turns;
+    const heightPct = bar.turns === 0 ? 0 : Math.max(8, Math.round((rawVal / maxValue) * 100));
+    let barColor = theme.colors.foregroundMuted;
+    if (bar.selected) {
+      barColor = theme.colors.accent;
+    } else if (bar.failedTurns > 0 && bar.failedTurns === bar.turns) {
+      barColor = theme.colors.statusDanger;
+    } else if (bar.turns > 0) {
+      barColor = theme.colors.accent;
+    }
+    const showTopValue = visibleValueIndices.has(idx);
+    const colStyle = isDense
+      ? [styles.trendBarColumnDense, compact && styles.trendBarColumnDenseCompact]
+      : styles.trendBarColumnFill;
+
+    return (
+      <Pressable
+        key={bar.key}
+        accessibilityRole="button"
+        accessibilityLabel={t("usage.trendBarA11y", {
+          label: bar.label,
+          turns: bar.turns,
+        })}
+        onPress={bar.onPress}
+        style={({ pressed }) => [
+          styles.trendBarColumnBase,
+          colStyle,
+          bar.selected && {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.accent,
+            borderWidth: StyleSheet.hairlineWidth,
+          },
+          pressed && { opacity: 0.75 },
+        ]}
+      >
+        <View style={styles.trendBarValueSlot}>
+          {showTopValue ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.trendBarValueText,
+                {
+                  color: bar.selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontFamily: mono,
+                },
+              ]}
+            >
+              {formatTrendMetricValue(metricKind, bar.value)}
+            </Text>
+          ) : null}
+        </View>
+        <View style={styles.trendBarTrack}>
+          {bar.turns > 0 ? (
+            <View
+              style={[
+                isDense ? styles.trendBarFillDense : styles.trendBarFillWide,
+                {
+                  height: `${heightPct}%`,
+                  backgroundColor: barColor,
+                  opacity: drillBucket && !bar.selected ? 0.42 : 1,
+                },
+              ]}
+            />
+          ) : (
+            <View style={[styles.trendBarZero, { backgroundColor: theme.colors.border }]} />
+          )}
+        </View>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.trendBarLabel,
+            {
+              color: bar.selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontFamily: mono,
+              fontWeight: bar.selected ? "600" : "400",
+            },
+          ]}
+        >
+          {bar.label}
+        </Text>
+      </Pressable>
+    );
+  };
 
   return (
     <View style={styles.sectionBlock}>
       <View style={styles.sectionHeaderRow}>
-        <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-          {isHourly ? t("usage.trendHourlyTitle") : t("usage.trendDailyTitle")}
-        </Text>
+        <View style={styles.trendHeaderLeft}>
+          <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+            {isHourly ? t("usage.trendHourlyTitle") : t("usage.trendDailyTitle")}
+          </Text>
+          <View testID="usage-trend-unit">
+            <StatusTag
+              label={metricUnitLabel}
+              tone="neutral"
+              mono
+              platform={platform}
+              theme={theme}
+            />
+          </View>
+          {isFallbackDaily ? (
+            <View testID="usage-trend-fallback-tag">
+              <StatusTag
+                label={t("usage.trendFallbackDailySummary", { count: dailyBuckets.length })}
+                tone="warning"
+                platform={platform}
+                theme={theme}
+              />
+            </View>
+          ) : null}
+        </View>
         {drillBucket ? (
           <ActionButton
             label={
@@ -2751,6 +3389,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
       </View>
 
       <View
+        testID="usage-trend-chart"
         style={[
           styles.trendCard,
           {
@@ -2766,80 +3405,47 @@ const UsageTrendCard = memo(function UsageTrendCard({
             </Text>
           </View>
         ) : (
-          <RNScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.trendBarsScroll}
-          >
-            {bars.map((bar) => {
-              const rawVal = bar.value > 0 ? bar.value : bar.turns;
-              const heightPct =
-                bar.turns === 0 ? 0 : Math.max(8, Math.round((rawVal / maxValue) * 100));
-              let barColor = theme.colors.foregroundMuted;
-              if (bar.selected) {
-                barColor = theme.colors.accent;
-              } else if (bar.failedTurns > 0 && bar.failedTurns === bar.turns) {
-                barColor = theme.colors.statusDanger;
-              } else if (bar.turns > 0) {
-                barColor = theme.colors.accent;
-              }
-
-              return (
-                <Pressable
-                  key={bar.key}
-                  accessibilityRole="button"
-                  accessibilityLabel={t("usage.trendBarA11y", {
-                    label: bar.label,
-                    turns: bar.turns,
-                  })}
-                  onPress={bar.onPress}
-                  style={({ pressed }) => [
-                    styles.trendBarColumn,
-                    bar.selected && {
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.accent,
-                      borderWidth: StyleSheet.hairlineWidth,
-                    },
-                    pressed && { opacity: 0.75 },
+          <View style={styles.trendChartRow}>
+            <View testID="usage-trend-yaxis" style={styles.trendYAxis}>
+              {yTicks.map((tick, idx) => (
+                <Text
+                  key={`${tick}-${idx}`}
+                  numberOfLines={1}
+                  style={[
+                    styles.trendYAxisLabel,
+                    { color: theme.colors.foregroundMuted, fontFamily: mono },
                   ]}
                 >
-                  <View style={styles.trendBarTrack}>
-                    {bar.turns > 0 ? (
-                      <View
-                        style={[
-                          styles.trendBarFill,
-                          {
-                            height: `${heightPct}%`,
-                            backgroundColor: barColor,
-                            opacity: drillBucket && !bar.selected ? 0.42 : 1,
-                          },
-                        ]}
-                      />
-                    ) : (
-                      <View
-                        style={[styles.trendBarZero, { backgroundColor: theme.colors.border }]}
-                      />
-                    )}
+                  {tick}
+                </Text>
+              ))}
+            </View>
+
+            <View style={styles.trendPlotRegion}>
+              <View pointerEvents="none" style={styles.trendGridLayer}>
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+                <View style={[styles.trendGridLine, { backgroundColor: gridLineColor }]} />
+              </View>
+
+              {isDense ? (
+                <RNScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.trendScrollWrap}
+                  contentContainerStyle={styles.trendBarsScrollExpand}
+                >
+                  <View testID="usage-trend-bars-container" style={styles.trendBarsScrollInner}>
+                    {bars.map(renderBarColumn)}
                   </View>
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.trendBarLabel,
-                      {
-                        color: bar.selected
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
-                        fontFamily: mono,
-                        fontWeight: bar.selected ? "600" : "400",
-                      },
-                    ]}
-                  >
-                    {bar.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </RNScrollView>
+                </RNScrollView>
+              ) : (
+                <View testID="usage-trend-bars-container" style={styles.trendBarsFillRow}>
+                  {bars.map(renderBarColumn)}
+                </View>
+              )}
+            </View>
+          </View>
         )}
       </View>
     </View>
@@ -3764,35 +4370,107 @@ const styles = StyleSheet.create({
   pageColumn: {
     width: "100%",
     maxWidth: 1120,
-    gap: 20,
+    gap: 16,
+  },
+  pageColumnCompact: {
+    gap: 12,
   },
   pageColumnWide: {
     maxWidth: 1600,
   },
-  identityCard: {
+  sharedHeaderCard: {
     borderRadius: 12,
     borderWidth: 1,
-    padding: 16,
-    gap: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
-  identityHeaderRow: {
+  sharedHeaderDesktopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
-    gap: 12,
-  },
-  controlSectionBlock: {
     gap: 8,
   },
-  controlMetaLabel: {
-    fontSize: 12,
-    fontWeight: "500",
+  sharedHeaderRightRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
-  identityTitleRow: {
+  sharedHeaderCompactStack: {
+    gap: 8,
+  },
+  sharedHeaderCompactTopRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  compactIdentityTrigger: {
+    flex: 1,
+    minWidth: 0,
+  },
+  compactHostTrigger: {
+    flex: 1.25,
+    minWidth: 0,
+  },
+  compactIconActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  compactHeaderIconBtn: {
+    minHeight: 34,
+    minWidth: 34,
+    paddingHorizontal: 0,
+  },
+  pickerModalContent: {
+    gap: 8,
+  },
+  pickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  pickerRowColumn: {
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  pickerRowHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  pickerRowLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  pickerRowLabel: {
+    fontSize: 13,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  pickerReasonText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  pickerFooterRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   chipWrapRow: {
     flexDirection: "row",
@@ -3830,6 +4508,26 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     padding: 12,
+  },
+  noticeCardWithAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  refreshingBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  noticeTextFlex: {
+    flex: 1,
+    minWidth: 0,
   },
   noticeText: {
     fontSize: 13,
@@ -4068,33 +4766,119 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     padding: 12,
   },
-  trendBarsScroll: {
+  trendHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    flexShrink: 1,
+  },
+  trendChartRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    gap: 8,
+    width: "100%",
+  },
+  trendYAxis: {
+    width: 46,
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    paddingTop: 18,
+    paddingBottom: 18,
+    flexShrink: 0,
+  },
+  trendYAxisLabel: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  trendPlotRegion: {
+    flex: 1,
+    minWidth: 0,
+    position: "relative",
+  },
+  trendGridLayer: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: 20,
+    bottom: 20,
+    justifyContent: "space-between",
+  },
+  trendGridLine: {
+    height: StyleSheet.hairlineWidth,
+    width: "100%",
+  },
+  trendScrollWrap: {
+    width: "100%",
+  },
+  trendBarsScrollExpand: {
+    flexGrow: 1,
+    minWidth: "100%",
+  },
+  trendBarsScrollInner: {
     flexDirection: "row",
     alignItems: "flex-end",
+    flexGrow: 1,
+    minWidth: "100%",
     gap: 4,
-    paddingVertical: 4,
+    paddingVertical: 2,
   },
-  trendBarColumn: {
+  trendBarsFillRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    width: "100%",
+    gap: 6,
+    paddingVertical: 2,
+  },
+  trendBarColumnBase: {
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 4,
-    paddingVertical: 4,
+    gap: 2,
+    paddingHorizontal: 2,
+    paddingVertical: 2,
     borderRadius: 6,
+  },
+  trendBarColumnFill: {
+    flex: 1,
+    minWidth: 0,
+  },
+  trendBarColumnDense: {
+    flex: 1,
+    minWidth: 30,
+  },
+  trendBarColumnDenseCompact: {
     minWidth: 28,
   },
-  trendBarTrack: {
-    height: 72,
-    width: 16,
+  trendBarValueSlot: {
+    height: 16,
     justifyContent: "flex-end",
     alignItems: "center",
   },
-  trendBarFill: {
-    width: 14,
+  trendBarValueText: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  trendBarTrack: {
+    height: 88,
+    width: "100%",
+    justifyContent: "flex-end",
+    alignItems: "center",
+  },
+  trendBarFillWide: {
+    width: "56%",
+    minWidth: 16,
+    maxWidth: 48,
+    borderRadius: 4,
+    minHeight: 4,
+  },
+  trendBarFillDense: {
+    width: "64%",
+    minWidth: 12,
+    maxWidth: 24,
     borderRadius: 3,
     minHeight: 4,
   },
   trendBarZero: {
-    width: 10,
+    width: 12,
     height: 2,
     borderRadius: 1,
     opacity: 0.5,

@@ -3,14 +3,24 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_TASK_MAX_ACCEPTANCE_CRITERIA,
+  isBotTaskActiveStatus,
+  isBotTaskTerminalStatus,
+  normalizeAcceptanceCriteria,
+  resolveBotThreadKind,
   type BotDefinition,
+  type BotTaskAcceptanceCriterion,
+  type BotTaskAcceptanceCriterionInput,
   type BotTaskDeliverable,
   type BotTaskDeliverableInput,
   type BotTaskDeliverableKind,
+  type BotTaskLingeringAgent,
   type BotTaskPriority,
   type BotTaskRecord,
   type BotTaskStatus,
+  type BotThreadSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import {
   getBotTaskPriorityLabelKey,
   getBotTaskStatusLabelKey,
@@ -27,27 +37,76 @@ export interface BotTaskEditorModalProps {
   bot: BotDefinition;
   actorMemberId: string | null;
   editingTask?: BotTaskRecord | null;
+  threads?: readonly BotThreadSummary[];
+  archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
-  onSaved?(task: BotTaskRecord, meta?: { dispatchedThreadId?: string | null }): void;
+  onSaved?(
+    task: BotTaskRecord,
+    meta?: { dispatchedThreadId?: string | null; lingeringAgents?: BotTaskLingeringAgent[] },
+  ): void;
 }
 
 interface InitialAdvancedDraft {
   status: BotTaskStatus;
   priority: BotTaskPriority;
   ownerBotId: string;
+  sourceThreadId: string | null;
   parentTaskId: string;
   dependsOn: string[];
   blockedReason: string;
   openspecRef: string;
   acceptanceCriteria: string[];
+  initialCriteriaItems: BotTaskAcceptanceCriterion[];
 }
 
 function normalizeTokenList(values: readonly string[]): string[] {
   return Array.from(new Set(values.map((s) => s.trim()).filter(Boolean)));
 }
 
-function normalizeLineList(values: readonly string[]): string[] {
-  return values.map((s) => s.trim()).filter(Boolean);
+export function extractCriterionTextList(
+  values: readonly BotTaskAcceptanceCriterionInput[],
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const entry = values[i];
+    const text = typeof entry === "string" ? entry.trim() : (entry?.text ?? "").trim();
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+export function mapCriterionLinesPreservingState(
+  lines: readonly string[],
+  existing: readonly BotTaskAcceptanceCriterion[],
+): BotTaskAcceptanceCriterionInput[] {
+  const usedIndices = new Set<number>();
+  const out: BotTaskAcceptanceCriterionInput[] = [];
+  for (let i = 0; i < lines.length && out.length < BOT_TASK_MAX_ACCEPTANCE_CRITERIA; i += 1) {
+    const text = lines[i]!.trim();
+    if (!text) continue;
+    let matched: BotTaskAcceptanceCriterion | null = null;
+    for (let j = 0; j < existing.length; j += 1) {
+      if (usedIndices.has(j)) continue;
+      const cand = existing[j]!;
+      if (cand.text.trim() === text) {
+        usedIndices.add(j);
+        matched = cand;
+        break;
+      }
+    }
+    if (matched) {
+      out.push({
+        id: matched.id,
+        text,
+        done: matched.done,
+        doneAt: matched.doneAt,
+        doneBy: matched.doneBy,
+      });
+    } else {
+      out.push({ text, done: false });
+    }
+  }
+  return out;
 }
 
 function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -85,10 +144,13 @@ export function BotTaskEditorModal({
   bot,
   actorMemberId,
   editingTask = null,
+  threads,
+  archivedThreads,
   sourceThreadId = null,
   onSaved,
 }: BotTaskEditorModalProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const isEditing = Boolean(editingTask);
 
@@ -97,6 +159,8 @@ export function BotTaskEditorModal({
   const [status, setStatus] = useState<BotTaskStatus>("pending");
   const [priority, setPriority] = useState<BotTaskPriority>("normal");
   const [ownerBotId, setOwnerBotId] = useState(bot.id);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [threadChoices, setThreadChoices] = useState<BotThreadSummary[]>([]);
   const [parentTaskId, setParentTaskId] = useState("");
   const [dependsOnText, setDependsOnText] = useState("");
   const [blockedReason, setBlockedReason] = useState("");
@@ -111,6 +175,7 @@ export function BotTaskEditorModal({
   const [delivLabel, setDelivLabel] = useState("");
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [showArchivedThreads, setShowArchivedThreads] = useState(false);
 
   const [botOptions, setBotOptions] = useState<Array<{ id: string; name: string }>>([
     { id: bot.id, name: bot.name },
@@ -122,6 +187,7 @@ export function BotTaskEditorModal({
 
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
+  const threadsSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
   const submittingRef = useRef(false);
   const lastInitKeyRef = useRef<string | null>(null);
@@ -157,49 +223,61 @@ export function BotTaskEditorModal({
     submittingRef.current = false;
     setSubmittingMode(null);
     setAdvancedOpen(false);
+    setShowArchivedThreads(false);
     if (editingTask) {
       const cleanParent = (editingTask.parentTaskId ?? "").trim();
       const cleanBlocked = (editingTask.blockedReason ?? "").trim();
       const cleanSpec = (editingTask.openspecRef ?? "").trim();
       const normDeps = normalizeTokenList(editingTask.dependsOn);
-      const normCriteria = normalizeLineList(editingTask.acceptanceCriteria);
+      const initialCriteriaItems = normalizeAcceptanceCriteria(
+        editingTask.acceptanceCriteria as readonly BotTaskAcceptanceCriterionInput[],
+      );
+      const normCriteria = initialCriteriaItems.map((item) => item.text);
+      const initThreadId = editingTask.sourceThreadId ?? null;
       initialDraftRef.current = {
         status: editingTask.status,
         priority: editingTask.priority,
         ownerBotId: editingTask.ownerBotId,
+        sourceThreadId: initThreadId,
         parentTaskId: cleanParent,
         dependsOn: normDeps,
         blockedReason: cleanBlocked,
         openspecRef: cleanSpec,
         acceptanceCriteria: normCriteria,
+        initialCriteriaItems,
       };
       setTitle(editingTask.title);
       setSummary(editingTask.summary);
       setStatus(editingTask.status);
       setPriority(editingTask.priority);
       setOwnerBotId(editingTask.ownerBotId);
+      setSelectedThreadId(initThreadId);
       setParentTaskId(editingTask.parentTaskId ?? "");
       setDependsOnText(editingTask.dependsOn.join(", "));
       setBlockedReason(editingTask.blockedReason ?? "");
       setOpenspecRef(editingTask.openspecRef ?? "");
-      setCriteriaText(editingTask.acceptanceCriteria.join("\n"));
+      setCriteriaText(normCriteria.join("\n"));
       setExistingDeliverables(editingTask.deliverables);
     } else {
+      const initThreadId = sourceThreadId ?? null;
       initialDraftRef.current = {
         status: "pending",
         priority: "normal",
         ownerBotId: bot.id,
+        sourceThreadId: initThreadId,
         parentTaskId: "",
         dependsOn: [],
         blockedReason: "",
         openspecRef: "",
         acceptanceCriteria: [],
+        initialCriteriaItems: [],
       };
       setTitle("");
       setSummary("");
       setStatus("pending");
       setPriority("normal");
       setOwnerBotId(bot.id);
+      setSelectedThreadId(initThreadId);
       setParentTaskId("");
       setDependsOnText("");
       setBlockedReason("");
@@ -211,7 +289,75 @@ export function BotTaskEditorModal({
     setPendingDeliverables([]);
     setDelivRef("");
     setDelivLabel("");
-  }, [bot.id, editingTask, open, sessionKey]);
+  }, [bot.id, editingTask, open, sessionKey, sourceThreadId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const seq = ++threadsSeqRef.current;
+    const mergeSelectable = (
+      active: readonly BotThreadSummary[],
+      archived: readonly BotThreadSummary[],
+    ): BotThreadSummary[] => {
+      const byId = new Map<string, BotThreadSummary>();
+      for (const thr of active) {
+        if (thr.archivedReason === "paseo_archived") continue;
+        byId.set(thr.threadId, thr);
+      }
+      for (const thr of archived) {
+        if (thr.archivedReason === "paseo_archived" || byId.has(thr.threadId)) continue;
+        byId.set(thr.threadId, thr);
+      }
+      if (
+        editingTask &&
+        editingTask.ownerBotId === ownerBotId &&
+        editingTask.sourceThread &&
+        editingTask.sourceThread.archivedReason !== "paseo_archived" &&
+        !byId.has(editingTask.sourceThread.threadId)
+      ) {
+        const st = editingTask.sourceThread;
+        byId.set(st.threadId, {
+          threadId: st.threadId,
+          botId: st.botId,
+          agentId: st.threadId,
+          title: st.title,
+          isPrimary: st.isPrimary,
+          kind: st.kind,
+          createdByMemberId: null,
+          pinnedAt: st.pinned ? (st.archivedAt ?? "pinned") : null,
+          archivedAt: st.archivedAt ?? null,
+          archivedReason: st.archivedReason ?? null,
+          createdAt: st.archivedAt ?? "",
+          lastActivityAt: st.archivedAt ?? "",
+        });
+      }
+      return Array.from(byId.values());
+    };
+
+    const hasPassedThreads =
+      ownerBotId === bot.id && ((threads?.length ?? 0) > 0 || (archivedThreads?.length ?? 0) > 0);
+    if (hasPassedThreads) {
+      setThreadChoices(mergeSelectable(threads ?? [], archivedThreads ?? []));
+      return;
+    }
+    if (!hostEntry.readBotBrain) {
+      setThreadChoices(mergeSelectable([], []));
+      return;
+    }
+    setThreadChoices(mergeSelectable([], []));
+    void (async () => {
+      try {
+        const res = await hostEntry.readBotBrain?.({
+          botId: ownerBotId,
+          actorMemberId: actorMemberId ?? undefined,
+        });
+        if (!mountedRef.current || seq !== threadsSeqRef.current) return;
+        setThreadChoices(mergeSelectable(res?.threads ?? [], res?.archivedThreads ?? []));
+      } catch {
+        if (!mountedRef.current || seq !== threadsSeqRef.current) return;
+        setThreadChoices(mergeSelectable([], []));
+      }
+    })();
+  }, [actorMemberId, archivedThreads, bot.id, editingTask, hostEntry, open, ownerBotId, threads]);
 
   useEffect(() => {
     if (!open) return;
@@ -264,6 +410,25 @@ export function BotTaskEditorModal({
 
   const visibleExistingDeliverables = existingDeliverables.filter(
     (d) => !removedDeliverableIds.includes(d.deliverableId),
+  );
+
+  const archivedThreadChoices = useMemo(
+    () => threadChoices.filter((thr) => Boolean(thr.archivedAt)),
+    [threadChoices],
+  );
+  const hiddenArchivedCount = useMemo(
+    () =>
+      showArchivedThreads
+        ? 0
+        : archivedThreadChoices.filter((thr) => thr.threadId !== selectedThreadId).length,
+    [archivedThreadChoices, selectedThreadId, showArchivedThreads],
+  );
+  const visibleThreadChoices = useMemo(
+    () =>
+      showArchivedThreads
+        ? threadChoices
+        : threadChoices.filter((thr) => !thr.archivedAt || thr.threadId === selectedThreadId),
+    [selectedThreadId, showArchivedThreads, threadChoices],
   );
 
   const handleAddDeliverable = () => {
@@ -325,6 +490,9 @@ export function BotTaskEditorModal({
         if (init && ownerBotId !== init.ownerBotId) {
           patch.ownerBotId = ownerBotId;
         }
+        if (init && selectedThreadId !== init.sourceThreadId) {
+          patch.sourceThreadId = selectedThreadId;
+        }
         if (init && cleanParent !== init.parentTaskId) {
           patch.parentTaskId = cleanParent ? cleanParent : null;
         }
@@ -338,7 +506,10 @@ export function BotTaskEditorModal({
           patch.openspecRef = cleanSpec ? cleanSpec : null;
         }
         if (init && !stringArraysEqual(parsedCriteria, init.acceptanceCriteria)) {
-          patch.acceptanceCriteria = parsedCriteria;
+          patch.acceptanceCriteria = mapCriterionLinesPreservingState(
+            parsedCriteria,
+            init.initialCriteriaItems,
+          );
         }
         if (pendingDeliverables.length > 0) {
           patch.deliverablesAdd = pendingDeliverables;
@@ -350,18 +521,24 @@ export function BotTaskEditorModal({
         const res = await hostEntry.updateBotTask(patch);
         if (isStale()) {
           if (mountedRef.current) {
-            onSaved?.(res.task);
+            onSaved?.(res.task, { lingeringAgents: res.lingeringAgents });
           }
           return;
         }
-        toast.show(t("bots.tasksToastSaved"), { variant: "success" });
-        onSaved?.(res.task);
+        if (res.lingeringAgents && res.lingeringAgents.length > 0) {
+          toast.show(
+            t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }),
+            { variant: "warning" },
+          );
+        } else {
+          toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+        }
+        onSaved?.(res.task, { lingeringAgents: res.lingeringAgents });
         onOpenChange(false);
         return;
       }
 
       if (!isEditing && hostEntry.createBotTask) {
-        const isSameOwnerBot = ownerBotId === bot.id;
         const res = await hostEntry.createBotTask({
           actorMemberId,
           ownerBotId,
@@ -373,8 +550,17 @@ export function BotTaskEditorModal({
           ...(parsedDependsOn.length > 0 ? { dependsOn: parsedDependsOn } : {}),
           ...(openspecRef.trim() ? { openspecRef: openspecRef.trim() } : {}),
           ...(blockedReason.trim() ? { blockedReason: blockedReason.trim() } : {}),
-          ...(parsedCriteria.length > 0 ? { acceptanceCriteria: parsedCriteria } : {}),
-          ...(isSameOwnerBot && sourceThreadId ? { sourceThreadId } : {}),
+          ...(parsedCriteria.length > 0
+            ? {
+                acceptanceCriteria: parsedCriteria
+                  .slice(0, BOT_TASK_MAX_ACCEPTANCE_CRITERIA)
+                  .map((text) => ({
+                    text,
+                    done: false,
+                  })),
+              }
+            : {}),
+          ...(selectedThreadId ? { sourceThreadId: selectedThreadId } : {}),
         });
         let finalTask = res.task;
         if (isStale()) {
@@ -420,7 +606,7 @@ export function BotTaskEditorModal({
             const dispatched = await hostEntry.dispatchBotTask({
               actorMemberId,
               taskId: finalTask.taskId,
-              ...(isSameOwnerBot && sourceThreadId ? { threadId: sourceThreadId } : {}),
+              ...(selectedThreadId ? { threadId: selectedThreadId } : {}),
               ignoreDependencies: false,
             });
             if (isStale()) {
@@ -531,6 +717,142 @@ export function BotTaskEditorModal({
             />
           </View>
 
+          <View style={styles.field}>
+            <View style={styles.labelBetweenRow}>
+              <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.tasksLinkedThreadLabel")}
+              </Text>
+              {hiddenArchivedCount > 0 ||
+              (showArchivedThreads && archivedThreadChoices.length > 0) ? (
+                <Pressable
+                  testID="bot-task-editor-show-archived-toggle"
+                  accessibilityRole="button"
+                  onPress={() => setShowArchivedThreads((prev) => !prev)}
+                  style={styles.inlineTextLink}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>
+                    {showArchivedThreads
+                      ? t("bots.tasksHideArchivedThreads")
+                      : t("bots.tasksShowArchivedThreads", { count: hiddenArchivedCount })}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={styles.chipRow}>
+              <Pressable
+                testID="bot-task-editor-thread-none"
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedThreadId === null }}
+                onPress={() => setSelectedThreadId(null)}
+                style={[
+                  styles.chipBtn,
+                  {
+                    backgroundColor:
+                      selectedThreadId === null ? theme.colors.surface2 : theme.colors.surface1,
+                    borderColor:
+                      selectedThreadId === null ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: selectedThreadId === null ? "600" : "400",
+                    color:
+                      selectedThreadId === null
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("bots.tasksLinkedThreadNone")}
+                </Text>
+              </Pressable>
+              {visibleThreadChoices.map((thr) => {
+                const active = selectedThreadId === thr.threadId;
+                const kind = resolveBotThreadKind(thr);
+                let kindKey:
+                  | "bots.threadKindHuman"
+                  | "bots.threadKindDelegation"
+                  | "bots.threadKindSchedule" = "bots.threadKindHuman";
+                if (kind === "delegation") {
+                  kindKey = "bots.threadKindDelegation";
+                } else if (kind === "schedule") {
+                  kindKey = "bots.threadKindSchedule";
+                }
+                const isArchived = Boolean(thr.archivedAt);
+                const archKey =
+                  thr.archivedReason === "user"
+                    ? "bots.threadLifecycleUserArchived"
+                    : "bots.threadLifecycleArchived";
+                return (
+                  <Pressable
+                    key={thr.threadId}
+                    testID={`bot-task-editor-thread-${thr.threadId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setSelectedThreadId(thr.threadId)}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {thr.title}
+                      {kind !== "human" ? ` · ${t(kindKey)}` : ""}
+                      {isArchived ? ` · ${t(archKey)}` : ""}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {(() => {
+              const chosen = selectedThreadId
+                ? threadChoices.find((thr) => thr.threadId === selectedThreadId)
+                : null;
+              if (!chosen?.archivedAt || chosen.archivedReason === "paseo_archived") {
+                return null;
+              }
+              const effectiveStatus = isEditing ? status : "pending";
+              if (!isBotTaskActiveStatus(effectiveStatus)) {
+                return null;
+              }
+              const initSourceThreadId =
+                initialDraftRef.current?.sourceThreadId ?? editingTask?.sourceThreadId ?? null;
+              const initOwnerBotId =
+                initialDraftRef.current?.ownerBotId ?? editingTask?.ownerBotId ?? bot.id;
+              const initStatus =
+                initialDraftRef.current?.status ?? editingTask?.status ?? "pending";
+              const threadBindingChanged =
+                selectedThreadId !== initSourceThreadId || ownerBotId !== initOwnerBotId;
+              const shouldShowHint =
+                !isEditing ||
+                threadBindingChanged ||
+                (chosen.archivedReason === "tasks_completed" &&
+                  isBotTaskTerminalStatus(initStatus));
+              if (shouldShowHint) {
+                return (
+                  <Text
+                    testID="bot-task-editor-thread-reopen-hint"
+                    style={{ fontSize: 11, color: theme.colors.statusWarning }}
+                  >
+                    {t("bots.tasksThreadReopenHint")}
+                  </Text>
+                );
+              }
+              return null;
+            })()}
+          </View>
+
           <Pressable
             testID="bot-task-editor-advanced-toggle"
             accessibilityRole="button"
@@ -539,8 +861,7 @@ export function BotTaskEditorModal({
             style={[
               styles.advancedToggle,
               {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
+                borderBottomColor: theme.colors.border,
               },
             ]}
           >
@@ -681,7 +1002,13 @@ export function BotTaskEditorModal({
                         testID={`bot-task-editor-owner-${opt.id}`}
                         accessibilityRole="button"
                         accessibilityState={{ selected: active }}
-                        onPress={() => setOwnerBotId(opt.id)}
+                        onPress={() => {
+                          if (opt.id !== ownerBotId) {
+                            setOwnerBotId(opt.id);
+                            setSelectedThreadId(null);
+                            setShowArchivedThreads(false);
+                          }
+                        }}
                         style={[
                           styles.chipBtn,
                           {
@@ -960,10 +1287,8 @@ export function BotTaskEditorModal({
               disabled={submitting}
               onPress={() => handleModalOpenChange(false)}
               style={[
-                styles.footerBtn,
+                styles.footerCancelLink,
                 {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
                   opacity: submitting ? 0.5 : 1,
                 },
               ]}
@@ -994,7 +1319,7 @@ export function BotTaskEditorModal({
             >
               <Text
                 style={{
-                  color: showDualCreateActions ? theme.colors.accent : "#ffffff",
+                  color: showDualCreateActions ? theme.colors.accent : accentFg,
                   fontSize: 12,
                   fontWeight: "600",
                 }}
@@ -1020,8 +1345,8 @@ export function BotTaskEditorModal({
                   },
                 ]}
               >
-                <Icon name="Play" size={11} color="#ffffff" />
-                <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+                <Icon name="Play" size={11} color={accentFg} />
+                <Text style={{ color: accentFg, fontSize: 12, fontWeight: "600" }}>
                   {submittingMode === "save_and_dispatch"
                     ? t("bots.savingAction")
                     : t("bots.tasksCreateAndDispatchSubmit")}
@@ -1041,6 +1366,18 @@ const styles = StyleSheet.create({
   },
   field: {
     gap: 5,
+  },
+  labelBetweenRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  inlineTextLink: {
+    paddingHorizontal: 2,
+    paddingVertical: 2,
+    backgroundColor: "transparent",
+    borderWidth: 0,
   },
   label: {
     fontSize: 11,
@@ -1110,10 +1447,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderRadius: 0,
+    paddingHorizontal: 2,
+    paddingVertical: 8,
   },
   hintChip: {
     marginLeft: "auto",
@@ -1148,6 +1487,14 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 14,
     paddingVertical: 8,
+  },
+  footerCancelLink: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    justifyContent: "center",
+    alignItems: "center",
   },
   footerPrimaryWithIcon: {
     flexDirection: "row",

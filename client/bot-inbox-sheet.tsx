@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
 import {
   computeBotDockAlertSummary,
+  isBotFrontstageVisible,
   makeBotDockKey,
   pickQuickJumpThreads,
   resolveEvolutionInspectorTab,
@@ -18,13 +19,17 @@ import {
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
+import { fetchAcrossTeamCollabHosts } from "./bot-evolution-hooks.js";
+import { getAnyBotOrTaskStatusLabelKey } from "./bot-task-timeline-card.js";
 import {
+  openHostBotLearning,
   requestFocusBotTask,
   useTeamCollabHosts,
   type ActiveTeamCollabBot,
   type BotWorkbenchInspectorTab,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { setWebElementTitle } from "./web.js";
 
 export interface BotInboxSheetProps {
   open: boolean;
@@ -42,6 +47,7 @@ export interface BotInboxSheetProps {
   onOpenTarget(params: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
@@ -50,6 +56,8 @@ export interface BotInboxSheetProps {
   onMoveBot(item: BotRuntimeSummary, delta: -1 | 1): void;
   onOpenMenu(item: BotRuntimeSummary): void;
   onCreateBot(): void;
+  onOpenLearningTab?: () => void;
+  focusInterventionKey?: string | null;
 }
 
 interface HostInboxEvolutionItem extends BotInboxEvolutionItem {
@@ -116,11 +124,14 @@ export function BotInboxSheet({
   onMoveBot,
   onOpenMenu,
   onCreateBot,
+  onOpenLearningTab,
+  focusInterventionKey,
 }: BotInboxSheetProps) {
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
 
   const [sortMode, setSortMode] = useState<"urgency" | "dock">("urgency");
+  const [openOverflowDockKey, setOpenOverflowDockKey] = useState<string | null>(null);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [needsInputItems, setNeedsInputItems] = useState<HostInboxNeedsInputItem[]>([]);
   const [evolutionItems, setEvolutionItems] = useState<HostInboxEvolutionItem[]>([]);
@@ -138,6 +149,12 @@ export function BotInboxSheet({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setOpenOverflowDockKey(null);
+    }
+  }, [open]);
 
   const capableHosts = useMemo(
     () => hosts.filter((h) => h.hostId && typeof h.listBots === "function"),
@@ -160,91 +177,91 @@ export function BotInboxSheet({
     }
     setLoadingInbox(true);
     try {
-      const results = await Promise.all(
-        currentHosts.map(async (host) => {
-          const hostId = host.hostId ?? "";
-          const driftTasksPromise: Promise<HostInboxDriftTaskItem[]> =
-            typeof host.listBotTasks === "function"
-              ? host
-                  .listBotTasks({
-                    actorMemberId: actorMemberId ?? undefined,
-                    onlyDriftAlert: true,
-                    limit: 50,
-                  })
-                  .then((res) =>
-                    (res.tasks ?? []).map((task) => ({
-                      hostId: res.hostId || hostId,
-                      task,
-                    })),
-                  )
-                  .catch(() => [])
-              : Promise.resolve([]);
-
-          if (typeof host.getBotInbox === "function") {
-            try {
-              const [res, driftTasks] = await Promise.all([
-                host.getBotInbox({
+      const rawResults = await fetchAcrossTeamCollabHosts(currentHosts, async (host, hostId) => {
+        const driftTasksPromise: Promise<HostInboxDriftTaskItem[]> =
+          typeof host.listBotTasks === "function"
+            ? host
+                .listBotTasks({
                   actorMemberId: actorMemberId ?? undefined,
-                  sinceHours: 24,
-                }),
-                driftTasksPromise,
-              ]);
-              const resolvedHostId = res.hostId || hostId;
-              return {
-                needsInput: (res.needsInput ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                pendingEvolution: (res.pendingEvolution ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                activities: (res.activities ?? []).map((item) => ({
-                  ...item,
-                  hostId: resolvedHostId,
-                })),
-                driftTasks: driftTasks.map((entry) => ({
-                  hostId: entry.hostId || resolvedHostId,
-                  task: entry.task,
-                })),
-              };
-            } catch {
-              // Fall back to summary-derived interventions below
-            }
-          }
+                  onlyDriftAlert: true,
+                  limit: 50,
+                })
+                .then((res) =>
+                  (res.tasks ?? []).map((task) => ({
+                    hostId: res.hostId || hostId,
+                    task,
+                  })),
+                )
+                .catch(() => [])
+            : Promise.resolve([]);
 
-          const driftTasks = await driftTasksPromise;
-          const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
-          for (const summary of summariesRef.current) {
-            if (summary.hostId !== hostId) continue;
-            for (const thr of summary.threads) {
-              if (
-                !thr.archivedAt &&
-                (thr.liveStatus === "waiting_permission" ||
-                  thr.liveStatus === "needs_input" ||
-                  thr.liveStatus === "error")
-              ) {
-                fallbackNeedsInput.push({
-                  hostId,
-                  botId: summary.bot.id,
-                  botName: summary.bot.name,
-                  threadId: thr.threadId,
-                  threadTitle: thr.title,
-                  status: thr.liveStatus,
-                  pendingPermissions: thr.pendingPermissions ?? 0,
-                  lastActivityAt: thr.lastActivityAt,
-                });
-              }
+        if (typeof host.getBotInbox === "function") {
+          try {
+            const [res, driftTasks] = await Promise.all([
+              host.getBotInbox({
+                actorMemberId: actorMemberId ?? undefined,
+                sinceHours: 24,
+              }),
+              driftTasksPromise,
+            ]);
+            const resolvedHostId = res.hostId || hostId;
+            return {
+              needsInput: (res.needsInput ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              pendingEvolution: (res.pendingEvolution ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              activities: (res.activities ?? []).map((item) => ({
+                ...item,
+                hostId: resolvedHostId,
+              })),
+              driftTasks: driftTasks.map((entry) => ({
+                hostId: entry.hostId || resolvedHostId,
+                task: entry.task,
+              })),
+            };
+          } catch {
+            // Fall back to summary-derived interventions below
+          }
+        }
+
+        const driftTasks = await driftTasksPromise;
+        const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
+        for (const summary of summariesRef.current) {
+          if (summary.hostId !== hostId) continue;
+          for (const thr of summary.threads) {
+            if (
+              !thr.archivedAt &&
+              (thr.liveStatus === "waiting_permission" ||
+                thr.liveStatus === "needs_input" ||
+                thr.liveStatus === "error")
+            ) {
+              fallbackNeedsInput.push({
+                hostId,
+                botId: summary.bot.id,
+                botName: summary.bot.name,
+                threadId: thr.threadId,
+                threadTitle: thr.title,
+                status: thr.liveStatus,
+                pendingPermissions: thr.pendingPermissions ?? 0,
+                lastActivityAt: thr.lastActivityAt,
+              });
             }
           }
-          return {
-            needsInput: fallbackNeedsInput,
-            pendingEvolution: [] as HostInboxEvolutionItem[],
-            activities: [] as HostInboxActivityItem[],
-            driftTasks,
-          };
-        }),
-      );
+        }
+        return {
+          needsInput: fallbackNeedsInput,
+          pendingEvolution: [] as HostInboxEvolutionItem[],
+          activities: [] as HostInboxActivityItem[],
+          driftTasks,
+        };
+      });
+      const results = rawResults
+        .map((entry) => entry.value)
+        .filter((val): val is NonNullable<typeof val> => Boolean(val));
 
       if (!mountedRef.current || seq !== fetchSeqRef.current) {
         return;
@@ -330,6 +347,7 @@ export function BotInboxSheet({
   const navigateAndClose = (params: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
@@ -441,7 +459,28 @@ export function BotInboxSheet({
               <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
                 {t("bots.inboxNeedsAttentionTitle", { count: attentionCount })}
               </Text>
-              {loadingInbox ? <Loading /> : null}
+              <View style={styles.sectionHeaderRight}>
+                {evolutionItems.length === 0 && !loadingInbox ? (
+                  <Pressable
+                    testID="bot-inbox-evolution-view-all"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      onOpenChange(false);
+                      if (onOpenLearningTab) {
+                        onOpenLearningTab();
+                      } else {
+                        openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                      }
+                    }}
+                    style={styles.viewAllBtn}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+                      {t("bots.inboxEvolutionViewAllAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {loadingInbox ? <Loading /> : null}
+              </View>
             </View>
 
             {attentionCount === 0 ? (
@@ -459,22 +498,31 @@ export function BotInboxSheet({
                     badgeColor = theme.colors.statusDanger;
                     statusLabel = t("bots.statusError");
                   }
+                  const itemKey = `${item.hostId}:${item.botId}:${item.threadId}`;
+                  const isFocused = Boolean(
+                    focusInterventionKey && itemKey === focusInterventionKey,
+                  );
                   return (
                     <Pressable
-                      key={`ni:${item.hostId}:${item.botId}:${item.threadId}`}
+                      key={`ni:${itemKey}`}
+                      testID={`bot-inbox-needs-input-${item.botId}-${item.threadId}`}
                       accessibilityRole="button"
+                      accessibilityState={isFocused ? { selected: true } : undefined}
                       onPress={() =>
                         navigateAndClose({
                           hostId: item.hostId,
                           botId: item.botId,
+                          ...(item.botName?.trim() ? { botName: item.botName.trim() } : {}),
                           threadId: item.threadId,
                         })
                       }
                       style={[
                         styles.inboxCard,
                         {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: badgeColor,
+                          backgroundColor: isFocused
+                            ? theme.colors.surface2
+                            : theme.colors.surface1,
+                          borderColor: isFocused ? theme.colors.accent : badgeColor,
                         },
                       ]}
                     >
@@ -499,21 +547,60 @@ export function BotInboxSheet({
                   );
                 })}
 
+                {evolutionItems.length > 0 ? (
+                  <View style={styles.sectionHeader}>
+                    <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
+                      {t("bots.inboxEvolutionSectionTitle", { count: evolutionItems.length })}
+                    </Text>
+                    <Pressable
+                      testID="bot-inbox-evolution-view-all"
+                      accessibilityRole="button"
+                      onPress={() => {
+                        onOpenChange(false);
+                        if (onOpenLearningTab) {
+                          onOpenLearningTab();
+                        } else {
+                          openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                        }
+                      }}
+                      style={styles.viewAllBtn}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+                        {t("bots.inboxEvolutionViewAllAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+
                 {evolutionItems.map((item) => {
                   const targetTab: BotWorkbenchInspectorTab = resolveEvolutionInspectorTab(
                     item.target,
                   );
                   let kindTag = t("bots.inboxEvolutionTagSoul");
-                  if (item.target === "agents") {
-                    kindTag = t("bots.inboxEvolutionTagAgents");
-                  } else if (item.target === "knowledge") {
-                    kindTag = t("bots.inboxEvolutionTagKnowledge", {
-                      path: item.targetPath ?? "knowledge/",
-                    });
-                  } else if (item.target === "private_skill") {
-                    kindTag = t("bots.inboxEvolutionTagSkill", {
-                      skillId: item.skillId ?? "skill",
-                    });
+                  switch (item.target) {
+                    case "soul":
+                      kindTag = t("bots.inboxEvolutionTagSoul");
+                      break;
+                    case "agents":
+                      kindTag = t("bots.inboxEvolutionTagAgents");
+                      break;
+                    case "user_override":
+                      kindTag = t("bots.inboxEvolutionTagUserOverride");
+                      break;
+                    case "knowledge":
+                      kindTag = t("bots.inboxEvolutionTagKnowledge", {
+                        path: item.targetPath ?? "knowledge/",
+                      });
+                      break;
+                    case "private_skill":
+                      kindTag = t("bots.inboxEvolutionTagSkill", {
+                        skillId: item.skillId ?? "skill",
+                      });
+                      break;
+                    default: {
+                      const _exhaustive: never = item.target;
+                      void _exhaustive;
+                    }
                   }
                   return (
                     <Pressable
@@ -523,6 +610,7 @@ export function BotInboxSheet({
                         navigateAndClose({
                           hostId: item.hostId,
                           botId: item.botId,
+                          ...(item.botName?.trim() ? { botName: item.botName.trim() } : {}),
                           inspectorTab: targetTab,
                         })
                       }
@@ -568,9 +656,13 @@ export function BotInboxSheet({
                           botId: task.ownerBotId,
                           taskId: task.taskId,
                         });
+                        const ownerBotName = summaries
+                          .find((s) => s.hostId === entry.hostId && s.bot.id === task.ownerBotId)
+                          ?.bot.name?.trim();
                         navigateAndClose({
                           hostId: entry.hostId,
                           botId: task.ownerBotId,
+                          ...(ownerBotName ? { botName: ownerBotName } : {}),
                           inspectorTab: "tasks",
                           focusTaskId: task.taskId,
                         });
@@ -624,6 +716,7 @@ export function BotInboxSheet({
                   activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
                 const itemAlerts = computeBotDockAlertSummary([item]);
                 const quickThreads = pickQuickJumpThreads(item.threads, 3);
+                const overflowOpen = openOverflowDockKey === dockKey;
                 return (
                   <View
                     key={dockKey}
@@ -644,6 +737,7 @@ export function BotInboxSheet({
                           navigateAndClose({
                             hostId: item.hostId,
                             botId: item.bot.id,
+                            ...(item.bot.name?.trim() ? { botName: item.bot.name.trim() } : {}),
                           })
                         }
                         style={styles.botRowMain}
@@ -673,6 +767,27 @@ export function BotInboxSheet({
                             >
                               {item.bot.name}
                             </Text>
+                            {!isBotFrontstageVisible(item) ? (
+                              <View
+                                testID={`bot-inbox-hidden-badge-${item.bot.id}`}
+                                style={[
+                                  styles.currentTag,
+                                  {
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface0,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.currentTagText,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {t("bots.hiddenBadge")}
+                                </Text>
+                              </View>
+                            ) : null}
                             {isActive ? (
                               <View
                                 style={[
@@ -708,83 +823,131 @@ export function BotInboxSheet({
 
                       <View style={styles.botRowActions}>
                         {!isPrimary ? (
-                          <>
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={
-                                isPinned ? t("bots.menuUnpin") : t("bots.menuPin")
-                              }
-                              onPress={() => onTogglePin(item)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: isPinned ? theme.colors.accent : theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon
-                                name="Pin"
-                                size={11}
-                                color={
-                                  isPinned ? theme.colors.accent : theme.colors.foregroundMuted
-                                }
-                              />
-                            </Pressable>
-
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
-                                name: item.bot.name,
-                              })}
-                              onPress={() => onMoveBot(item, -1)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon name="ArrowUp" size={11} color={theme.colors.foregroundMuted} />
-                            </Pressable>
-
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={t("bots.inboxMoveLaterA11y", {
-                                name: item.bot.name,
-                              })}
-                              onPress={() => onMoveBot(item, 1)}
-                              hitSlop={4}
-                              style={[
-                                styles.miniActionBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon
-                                name="ArrowDown"
-                                size={11}
-                                color={theme.colors.foregroundMuted}
-                              />
-                            </Pressable>
-                          </>
+                          <Pressable
+                            testID={`bot-inbox-pin-${item.bot.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={isPinned ? t("bots.menuUnpin") : t("bots.menuPin")}
+                            onPress={() => onTogglePin(item)}
+                            hitSlop={4}
+                            style={[
+                              styles.miniActionBtn,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: isPinned ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Icon
+                              name="Pin"
+                              size={14}
+                              color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+                            />
+                          </Pressable>
                         ) : null}
 
                         <Pressable
+                          testID={`bot-inbox-menu-${item.bot.id}`}
                           accessibilityRole="button"
                           accessibilityLabel={t("bots.tileActionsA11y", { name: item.bot.name })}
+                          accessibilityState={!isPrimary ? { expanded: overflowOpen } : undefined}
                           onPress={() => {
-                            onOpenChange(false);
-                            onOpenMenu(item);
+                            if (isPrimary) {
+                              onOpenChange(false);
+                              onOpenMenu(item);
+                              return;
+                            }
+                            setOpenOverflowDockKey((prev) => (prev === dockKey ? null : dockKey));
                           }}
                           hitSlop={4}
                           style={[
                             styles.miniActionBtn,
+                            {
+                              backgroundColor: overflowOpen
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              borderColor: overflowOpen ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="MoreHorizontal"
+                            size={14}
+                            color={
+                              overflowOpen ? theme.colors.accent : theme.colors.foregroundMuted
+                            }
+                          />
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {!isPrimary && overflowOpen ? (
+                      <View
+                        testID={`bot-inbox-overflow-${item.bot.id}`}
+                        style={[styles.overflowMenuRow, { borderTopColor: theme.colors.border }]}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
+                            name: item.bot.name,
+                          })}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onMoveBot(item, -1);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowUp" size={12} color={theme.colors.foregroundMuted} />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoveEarlierAction")}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveLaterA11y", {
+                            name: item.bot.name,
+                          })}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onMoveBot(item, 1);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowDown" size={12} color={theme.colors.foregroundMuted} />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoveLaterAction")}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoreBotActions")}
+                          hitSlop={4}
+                          onPress={() => {
+                            setOpenOverflowDockKey(null);
+                            onOpenChange(false);
+                            onOpenMenu(item);
+                          }}
+                          style={[
+                            styles.overflowMenuBtn,
                             {
                               backgroundColor: theme.colors.surface0,
                               borderColor: theme.colors.border,
@@ -793,12 +956,17 @@ export function BotInboxSheet({
                         >
                           <Icon
                             name="MoreHorizontal"
-                            size={11}
+                            size={12}
                             color={theme.colors.foregroundMuted}
                           />
+                          <Text
+                            style={[styles.overflowMenuText, { color: theme.colors.foreground }]}
+                          >
+                            {t("bots.inboxMoreBotActions")}
+                          </Text>
                         </Pressable>
                       </View>
-                    </View>
+                    ) : null}
 
                     {quickThreads.length > 0 ? (
                       <View style={styles.quickThreadsRow}>
@@ -812,6 +980,9 @@ export function BotInboxSheet({
                                 navigateAndClose({
                                   hostId: item.hostId,
                                   botId: item.bot.id,
+                                  ...(item.bot.name?.trim()
+                                    ? { botName: item.bot.name.trim() }
+                                    : {}),
                                   threadId: thr.threadId,
                                 })
                               }
@@ -858,6 +1029,10 @@ export function BotInboxSheet({
                   if (act.kind === "delegation") kindLabel = t("bots.inboxActivityKindDelegation");
                   else if (act.kind === "schedule") kindLabel = t("bots.inboxActivityKindSchedule");
                   else if (act.kind === "manual") kindLabel = t("bots.inboxActivityKindManual");
+                  const normalizedStatus =
+                    act.status.trim().toLowerCase() === "success" ? "completed" : act.status;
+                  const statusKey = getAnyBotOrTaskStatusLabelKey(normalizedStatus);
+                  const statusLabel = statusKey ? t(statusKey) : act.status;
                   return (
                     <Pressable
                       key={`act:${act.hostId}:${act.id}`}
@@ -866,6 +1041,7 @@ export function BotInboxSheet({
                         navigateAndClose({
                           hostId: act.hostId,
                           botId: act.botId,
+                          ...(act.botName?.trim() ? { botName: act.botName.trim() } : {}),
                           ...(act.threadId ? { threadId: act.threadId } : {}),
                         })
                       }
@@ -877,15 +1053,44 @@ export function BotInboxSheet({
                         },
                       ]}
                     >
-                      <View style={styles.inboxCardTop}>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
-                        >
-                          {act.botName}
-                        </Text>
+                      <View style={[styles.inboxCardTop, styles.activityCardTop]}>
+                        <View style={styles.activityTitleRow}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.activityBotName, { color: theme.colors.foreground }]}
+                          >
+                            {act.botName}
+                          </Text>
+                          {act.delivery === "primary_fallback" ? (
+                            <View
+                              ref={
+                                Platform.OS === "web"
+                                  ? (node) => setWebElementTitle(node, act.fallbackReason)
+                                  : undefined
+                              }
+                              testID={`bot-inbox-activity-fallback-${act.id}`}
+                              accessibilityLabel={t("bots.deliveryPrimaryFallback")}
+                              {...(act.fallbackReason
+                                ? { accessibilityHint: act.fallbackReason }
+                                : {})}
+                              style={[
+                                styles.statusBadge,
+                                { borderColor: theme.colors.statusWarning },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.statusBadgeText,
+                                  { color: theme.colors.statusWarning },
+                                ]}
+                              >
+                                {t("bots.deliveryPrimaryFallback")}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                         <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
-                          {kindLabel} · {act.status} · {formatShortTime(act.at)}
+                          {kindLabel} · {statusLabel} · {formatShortTime(act.at)}
                         </Text>
                       </View>
                       <Text
@@ -949,6 +1154,16 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
+  },
+  sectionHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  viewAllBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
   },
   sectionTitle: {
     fontSize: 11,
@@ -973,6 +1188,23 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  activityCardTop: {
+    flexWrap: "wrap",
+    rowGap: 4,
+  },
+  activityTitleRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  activityBotName: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
   },
   cardPrimary: {
     fontSize: 12,
@@ -1038,12 +1270,33 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   miniActionBtn: {
-    width: 24,
-    height: 24,
+    width: 36,
+    height: 36,
     borderRadius: 6,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+  },
+  overflowMenuRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  overflowMenuBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  overflowMenuText: {
+    fontSize: 11,
+    fontWeight: "500",
   },
   quickThreadsRow: {
     flexDirection: "row",

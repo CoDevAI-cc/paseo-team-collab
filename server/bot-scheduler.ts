@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
+  BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   canMemberEditBot,
+  detectLegacyLearningPromptVersion,
   formatIsoWithOffsetInTimeZone,
   getCronDatePartsInTimeZone,
   isLegacyDefaultLearningPrompt,
@@ -18,16 +20,23 @@ import {
   type BotGuardrailStatus,
   type BotRuntimeSummary,
   type BotSchedule,
+  type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type SimpleCronDateParts,
   type TeamCollabBotsTriggerRunInput,
 } from "../shared/contracts.js";
 
 export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
+import { parseCanonicalPrUrl } from "../shared/forge-links.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import type { BotRuntime } from "./bot-runtime.js";
+import {
+  formatScheduleFallbackReason,
+  formatSettledTriggerRunSummary,
+  type BotRuntime,
+} from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
+import type { BotTaskService } from "./bot-task-service.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -43,8 +52,81 @@ export interface BotPluginEventInput {
   agentId?: string | null;
   memberId?: string | null;
   summary: string;
+  prUrl?: string | null;
+  entityKey?: string | null;
   isBotOrigin?: boolean;
   originBotId?: string | null;
+}
+
+const MAX_COOLDOWN_KEY_LEN = 200;
+
+function compactCooldownKey(prefix: string, rawValue: string): string {
+  const key = `${prefix}:${rawValue}`;
+  if (key.length <= MAX_COOLDOWN_KEY_LEN) {
+    return key;
+  }
+  const digest = crypto.createHash("sha256").update(rawValue).digest("hex").slice(0, 24);
+  return `${prefix}:sha256:${digest}`;
+}
+
+function normalizeCooldownPrUrl(rawUrl: string): string | null {
+  const cleaned = rawUrl.trim().replace(/[.,;)]+$/, "");
+  if (!cleaned) {
+    return null;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${protocol}//${host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEventCooldownEntityKey(event: BotPluginEventInput): string | null {
+  const explicit = event.entityKey?.trim();
+  if (event.kind === "turn.pr_created") {
+    if (explicit) {
+      const parsedExplicit = parseCanonicalPrUrl(explicit)?.canonicalKey;
+      const stripped = explicit.startsWith("pr:") ? explicit.slice(3).trim() : explicit;
+      const resolved =
+        parsedExplicit ?? (stripped ? stripped.toLowerCase() : explicit.toLowerCase());
+      return compactCooldownKey("pr", resolved);
+    }
+    const rawCandidate =
+      event.prUrl?.trim() || event.summary.match(/https?:\/\/[^\s)>\]"']+/)?.[0] || "";
+    if (rawCandidate) {
+      const normalized =
+        parseCanonicalPrUrl(rawCandidate)?.canonicalKey ?? normalizeCooldownPrUrl(rawCandidate);
+      if (normalized) {
+        return compactCooldownKey("pr", normalized);
+      }
+    }
+  } else if (explicit) {
+    return compactCooldownKey("entity", explicit);
+  }
+  const workspaceId = event.workspaceId?.trim();
+  if (workspaceId) {
+    return compactCooldownKey("ws", workspaceId);
+  }
+  const agentId = event.agentId?.trim();
+  if (agentId) {
+    return compactCooldownKey("agent", agentId);
+  }
+  const memberId = event.memberId?.trim();
+  if (memberId) {
+    return compactCooldownKey("member", memberId);
+  }
+  const projectKey = event.projectKey?.trim();
+  if (projectKey) {
+    return compactCooldownKey("project", projectKey);
+  }
+  return null;
 }
 
 const MAX_BUFFERED_EVENTS = 50;
@@ -54,6 +136,7 @@ export interface BotSchedulerOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   botRuntime: BotRuntime;
+  botTaskService?: BotTaskService;
   usageLedger?: UsageLedger;
   botNotifier?: BotNotifier;
   getHostId: () => string;
@@ -132,6 +215,7 @@ export class BotScheduler {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly botRuntime: BotRuntime;
+  private readonly botTaskService?: BotTaskService;
   private readonly usageLedger?: UsageLedger;
   private readonly botNotifier?: BotNotifier;
   private readonly getHostId: () => string;
@@ -147,6 +231,7 @@ export class BotScheduler {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
+    this.botTaskService = options.botTaskService;
     this.usageLedger = options.usageLedger;
     this.botNotifier = options.botNotifier;
     this.getHostId = options.getHostId;
@@ -257,8 +342,9 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number = Date.now(),
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
-    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs);
+    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs, options);
   }
 
   linkTriggerRunToTask(runId: string, taskId: string | null): void {
@@ -326,6 +412,7 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number,
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
     const nowIso = new Date(nowMs).toISOString();
     if (bot.guardrails.pausedByGuardrail) {
@@ -359,7 +446,10 @@ export class BotScheduler {
       return rec;
     }
 
-    if (status.autoRunsLastHour >= status.maxAutoRunsPerHour) {
+    if (
+      options?.skipHourlyRateLimit !== true &&
+      status.autoRunsLastHour >= status.maxAutoRunsPerHour
+    ) {
       const reason = `Hourly auto-run limit reached (${status.autoRunsLastHour}/${status.maxAutoRunsPerHour})`;
       this.pauseBotByGuardrail(bot, reason, nowIso);
       const rec: BotTriggerRunRecord = {
@@ -434,26 +524,99 @@ export class BotScheduler {
       return schedule;
     }
     const latestBot = this.botStore.getBot(bot.id) ?? bot;
+    const prevSchedule = latestBot.schedules.find(
+      (s) => s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID && isLegacyDefaultLearningPrompt(s.prompt),
+    );
     const { schedules, refreshed } = refreshLegacyLearningSchedule(latestBot);
     if (refreshed) {
+      const nowIso = new Date().toISOString();
+      const fromVersion = detectLegacyLearningPromptVersion(prevSchedule?.prompt);
+      const toVersion = `v${BOT_LEARNING_PROMPT_VERSION}`;
       this.botStore.upsertBot({
         ...latestBot,
         schedules,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       });
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.schedule.auto_refresh",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId: "system",
+          targetOwnerId: latestBot.ownerMemberId,
+          summary: `Auto-refreshed periodic-learning schedule for bot '${latestBot.id}' (${fromVersion} -> ${toVersion})`,
+          detail: JSON.stringify({
+            botId: latestBot.id,
+            scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            fromVersion,
+            toVersion,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
       return schedules.find((s) => s.id === schedule.id) ?? schedule;
     }
     return schedule;
   }
 
+  private async notifyDedicatedThreadFailure(params: {
+    bot: BotDefinition;
+    title: string;
+    body: string;
+    threadId?: string | null;
+    contextLabel: string;
+  }): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot: params.bot,
+        hostId: this.getHostId(),
+        title: params.title,
+        body: params.body,
+        severity: "warning",
+        targetMemberIds: [params.bot.ownerMemberId],
+        ...(params.threadId ? { threadId: params.threadId } : {}),
+      });
+    } catch (notifyErr) {
+      console.warn(`[TeamCollab] Failed to notify owner for ${params.contextLabel}:`, notifyErr);
+    }
+  }
+
   async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo) return [];
+    const orphanSweepCountBeforeOnTick = this.botRuntime.getOrphanSweepCount();
     try {
       await this.onTick?.(paseo, nowMs);
     } catch {
       // Ignore optional onTick callback errors
     }
+    const ranOrphanSweepInOnTick =
+      this.botRuntime.getOrphanSweepCount() !== orphanSweepCountBeforeOnTick &&
+      this.botRuntime.getLastOrphanSweepMs() === nowMs;
+    if (!ranOrphanSweepInOnTick) {
+      try {
+        await this.botRuntime.sweepOrphanRunningDispatches(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Orphan dispatch sweep failed:", err);
+      }
+    }
     const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
+    const wokenBotIds = new Set<string>();
+    const wokenThreadIds = new Set<string>();
+    for (const run of results) {
+      if (run.status === "queued") {
+        if (run.threadId) {
+          wokenThreadIds.add(run.threadId);
+        } else {
+          wokenBotIds.add(run.botId);
+        }
+      }
+    }
     const bots = this.botStore.listBots();
     const nowDate = new Date(nowMs);
     const nowIso = nowDate.toISOString();
@@ -502,34 +665,163 @@ export class BotScheduler {
         }
 
         this.inFlightTriggerKeys.add(lockKey);
+        const runId = makeRunId();
+        let activeSchedule = schedule;
+        let resolvedThreadId: string | null = null;
+        let resolvedThreadTitle: string | null = null;
+        let resolvedAgentId: string | null = null;
+        let resolvedDelivery: BotTriggerRunDelivery | null = null;
+        let persistedQueuedRow = false;
+        let dedicatedResolveFailed = false;
+        let sent: {
+          ok: boolean;
+          threadId: string;
+          agentId: string;
+          delivery?: BotTriggerRunDelivery;
+          fallbackReason?: string;
+        } | null = null;
         try {
-          const activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
+          activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
+          const useDedicated = (activeSchedule.threadMode ?? "dedicated") === "dedicated";
+          resolvedDelivery = useDedicated ? "dedicated" : "primary";
           const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
-            schedule: activeSchedule,
-          });
+          let target: Awaited<ReturnType<BotRuntime["resolveScheduleTargetThread"]>>;
+          try {
+            target = await this.botRuntime.resolveScheduleTargetThread(
+              currentBot,
+              activeSchedule,
+              paseo,
+            );
+          } catch (resolveErr) {
+            if (useDedicated) {
+              dedicatedResolveFailed = true;
+            }
+            throw resolveErr;
+          }
+          resolvedThreadId = target.thread.threadId;
+          resolvedThreadTitle = target.thread.title ?? null;
+          resolvedAgentId = target.thread.agentId;
+          resolvedDelivery = target.delivery;
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "schedule",
             triggerId: schedule.id,
             status: "queued",
             summary: `Queued scheduled run '${schedule.name}'`,
+            ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
+            ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            delivery: resolvedDelivery,
+            fallbackReason: null,
+            settlementStatus: "queued",
+            settledAt: null,
+          });
+          this.botRuntime.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+          persistedQueuedRow = true;
+          sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+            schedule: activeSchedule,
+            threadId: resolvedThreadId,
+            strictThreadId: true,
+            alreadyPersisted: true,
+          });
+          if (sent.threadId) {
+            wokenThreadIds.add(sent.threadId);
+          } else {
+            wokenBotIds.add(bot.id);
+          }
+          const finalDelivery = sent.delivery ?? resolvedDelivery;
+          if (
+            sent.agentId !== resolvedAgentId ||
+            sent.threadId !== resolvedThreadId ||
+            finalDelivery !== resolvedDelivery
+          ) {
+            this.memoryStore.patchTriggerRunDispatch(runId, {
+              threadId: sent.threadId,
+              agentId: sent.agentId,
+              ...(finalDelivery ? { delivery: finalDelivery } : {}),
+            });
+            this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
+            if (finalDelivery) {
+              rec.delivery = finalDelivery;
+            }
+            rec.threadId = sent.threadId;
+          }
           results.push(rec);
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const threadId = sent?.threadId ?? resolvedThreadId;
+          const threadTitle = threadId
+            ? (this.memoryStore.getThread(threadId)?.title ?? resolvedThreadTitle)
+            : resolvedThreadTitle;
+          const agentId = sent?.agentId ?? resolvedAgentId;
+          const failedSummary = formatSettledTriggerRunSummary(
+            activeSchedule.name,
+            "failed",
+            errMsg,
+          );
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "schedule",
             triggerId: schedule.id,
             status: "failed",
-            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            summary: failedSummary,
+            ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
+            ...(threadId ? { threadId } : {}),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          if (persistedQueuedRow) {
+            this.memoryStore.markTriggerRunDispatchFailed(runId, {
+              summary: failedSummary,
+              settledAt: nowIso,
+              threadId,
+              threadTitle,
+              agentId,
+              delivery: resolvedDelivery,
+              fallbackReason: null,
+            });
+            this.botRuntime.refreshActiveRunTarget(threadId, agentId, nowMs);
+          } else {
+            this.memoryStore.recordTriggerRun(rec, {
+              threadId,
+              threadTitle,
+              agentId,
+              delivery: resolvedDelivery,
+              fallbackReason: null,
+              settlementStatus: "failed",
+              settledAt: nowIso,
+            });
+          }
+          if (dedicatedResolveFailed) {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `定时任务「${activeSchedule.name}」专属线程创建失败`,
+              body: `专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+              contextLabel: `schedule dedicated thread '${activeSchedule.name}' (${activeSchedule.id})`,
+            });
+          }
+          await this.botRuntime
+            .settleScheduledRun({
+              runId,
+              botId: bot.id,
+              scheduleId: activeSchedule.id,
+              scheduleName: activeSchedule.name,
+              source: "schedule",
+              status: "failed",
+              errorMessage: errMsg,
+              threadId,
+              threadTitle,
+              agentId,
+              alreadyPersisted: true,
+              nowMs,
+            })
+            .catch(() => {});
           results.push(rec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);
@@ -537,7 +829,164 @@ export class BotScheduler {
       }
     }
 
+    if (this.botTaskService) {
+      try {
+        const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs, {
+          skipBotIds: wokenBotIds,
+          skipThreadIds: wokenThreadIds,
+        });
+        results.push(...reconcileRuns);
+      } catch (err) {
+        console.warn("[TeamCollab] Idle task reconciliation failed:", err);
+      }
+    }
+
     return results;
+  }
+
+  async reconcilePendingConfirmTasks(
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+    options?: { skipBotIds?: ReadonlySet<string>; skipThreadIds?: ReadonlySet<string> },
+  ): Promise<BotTriggerRunRecord[]> {
+    if (this.disposed || !paseo || !this.botTaskService) {
+      return [];
+    }
+    const batches = await this.botTaskService.collectIdleReconcileCandidates({
+      paseo,
+      nowMs,
+      ...(options?.skipBotIds ? { skipBotIds: options.skipBotIds } : {}),
+      ...(options?.skipThreadIds ? { skipThreadIds: options.skipThreadIds } : {}),
+    });
+    if (batches.length === 0) {
+      return [];
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const runs: BotTriggerRunRecord[] = [];
+    for (const batch of batches) {
+      if (
+        options?.skipBotIds?.has(batch.bot.id) ||
+        options?.skipThreadIds?.has(batch.targetThreadId)
+      ) {
+        continue;
+      }
+      const lockKey = `reconcile:${batch.bot.id}:${batch.targetThreadId}`;
+      if (this.inFlightTriggerKeys.has(lockKey)) {
+        continue;
+      }
+      const latestBot = this.botStore.getBot(batch.bot.id);
+      if (!latestBot || latestBot.guardrails.pausedByGuardrail) {
+        continue;
+      }
+      const primaryTask = batch.tasks[0];
+      if (!primaryTask) {
+        continue;
+      }
+      const triggerId = `task_reconcile:${primaryTask.taskId}`;
+      const blocked = this.checkAutoRunGuardrails(latestBot, "event", triggerId, nowMs);
+      if (blocked) {
+        runs.push(blocked);
+        continue;
+      }
+
+      this.inFlightTriggerKeys.add(lockKey);
+      try {
+        const claimed = batch.tasks.filter((task) =>
+          this.memoryStore.claimTaskReconcileNudge(task.taskId, task.terminalFingerprint, nowIso),
+        );
+        if (claimed.length === 0) {
+          continue;
+        }
+
+        const hasNeedsReview = claimed.some((task) => task.driftState === "needs_review");
+        const lines = hasNeedsReview
+          ? [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below reached a terminal state (including failure/closure requiring review) and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                const stateTag =
+                  task.driftState === "needs_review"
+                    ? "[needs_review: failed/closed]"
+                    : "[pending_confirm]";
+                return `- ${stateTag} ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please inspect the failure/closure cause and deliverables, then retry or settle each task with bot_task_update(taskId="...", status="blocked" | "waiting" | "cancelled" | "done").',
+            ]
+          : [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
+            ];
+
+        try {
+          await this.botRuntime.sendAutomatedMessage(batch.bot.id, lines.join("\n"), paseo, {
+            threadId: batch.targetThreadId,
+            strictThreadId: true,
+          });
+          for (const task of claimed) {
+            this.memoryStore.appendTaskEvent({
+              taskId: task.taskId,
+              eventKind: "updated",
+              actorKind: "system",
+              actorId: "bot-scheduler",
+              summary: "Sent idle reconciliation reminder",
+              detailJson: JSON.stringify({
+                driftState: task.driftState,
+                fingerprint: task.terminalFingerprint,
+                targetThreadId: batch.targetThreadId,
+                lastTerminalAt: task.lastTerminalAt,
+              }),
+              createdAt: nowIso,
+            });
+          }
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: batch.bot.id,
+            source: "event",
+            triggerId,
+            status: "queued",
+            summary: `Sent idle reconciliation reminder for ${claimed.length} task(s)`.slice(
+              0,
+              240,
+            ),
+            taskId: claimed[0]!.taskId,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          runs.push(rec);
+        } catch (err) {
+          // Fail-closed: keep fingerprint claimed so transient failures do not cause a retry storm.
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[TeamCollab] Task reconciliation send failed (${batch.bot.id}/${batch.targetThreadId}): ${msg}`,
+          );
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: batch.bot.id,
+            source: "event",
+            triggerId,
+            status: "failed",
+            summary: msg.slice(0, 240),
+            taskId: claimed[0]!.taskId,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          runs.push(rec);
+        }
+      } finally {
+        this.inFlightTriggerKeys.delete(lockKey);
+      }
+    }
+
+    return runs;
   }
 
   private matchesEventSubscription(
@@ -599,14 +1048,19 @@ export class BotScheduler {
         if (!this.matchesEventSubscription(bot, sub, event)) {
           continue;
         }
-        const lockKey = `${bot.id}:${sub.id}`;
+        const cooldownKey = resolveEventCooldownEntityKey(event);
+        const lockKey = cooldownKey ? `${bot.id}:${sub.id}:${cooldownKey}` : `${bot.id}:${sub.id}`;
         if (this.inFlightTriggerKeys.has(lockKey)) {
           continue;
         }
 
         const cooldownSec = bot.guardrails.eventCooldownSec;
         if (cooldownSec > 0) {
-          const lastIso = this.memoryStore.getLastTriggerRunAt(bot.id, sub.id);
+          const lastIso = this.memoryStore.getLastTriggerRunAtForCooldown(
+            bot.id,
+            sub.id,
+            cooldownKey,
+          );
           if (lastIso) {
             const lastMs = Date.parse(lastIso);
             if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownSec * 1000) {
@@ -619,7 +1073,7 @@ export class BotScheduler {
                 summary: `Skipped ${event.kind} due to ${cooldownSec}s cooldown`,
                 createdAt: nowIso,
               };
-              this.memoryStore.recordTriggerRun(skipped);
+              this.memoryStore.recordTriggerRun(skipped, { cooldownKey });
               results.push(skipped);
               continue;
             }
@@ -638,33 +1092,123 @@ export class BotScheduler {
         }
 
         this.inFlightTriggerKeys.add(lockKey);
+        const runId = makeRunId();
+        const currentBot = this.botStore.getBot(bot.id) ?? bot;
+        const useDedicated = (sub.threadMode ?? "dedicated") === "dedicated";
+        let resolvedThreadId: string | null = null;
+        let resolvedThreadTitle: string | null = null;
+        let resolvedAgentId: string | null = null;
+        let resolvedDelivery: "dedicated" | "primary" = useDedicated ? "dedicated" : "primary";
+        let persistedQueuedRow = false;
+        let dedicatedResolveFailed = false;
         try {
           const rendered = interpolateEventTemplate(sub.promptTemplate, event);
           const messageText = `[Event: ${event.kind}] ${rendered}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo);
+          let target: {
+            thread: { threadId: string; title?: string; agentId: string };
+            delivery: "dedicated" | "primary";
+          };
+          try {
+            target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo);
+          } catch (resolveErr) {
+            if (useDedicated) {
+              dedicatedResolveFailed = true;
+            }
+            throw resolveErr;
+          }
+          resolvedThreadId = target.thread.threadId;
+          resolvedThreadTitle = target.thread.title ?? null;
+          resolvedAgentId = target.thread.agentId;
+          resolvedDelivery = target.delivery;
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "event",
             triggerId: sub.id,
             status: "queued",
             summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
+            delivery: resolvedDelivery,
+            threadId: resolvedThreadId,
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            delivery: resolvedDelivery,
+            settlementStatus: "queued",
+            settledAt: null,
+            cooldownKey,
+          });
+          this.botRuntime.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+          persistedQueuedRow = true;
+          const sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+            threadId: resolvedThreadId,
+            strictThreadId: true,
+            alreadyPersisted: true,
+          });
+          if (sent.agentId !== resolvedAgentId || sent.threadId !== resolvedThreadId) {
+            this.memoryStore.patchTriggerRunDispatch(runId, {
+              threadId: sent.threadId,
+              agentId: sent.agentId,
+              delivery: resolvedDelivery,
+            });
+            this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
+            rec.threadId = sent.threadId;
+          }
           results.push(rec);
         } catch (err) {
-          const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const failedSummary = errMsg.slice(0, 240);
+          const failedRec: BotTriggerRunRecord = {
+            runId,
             botId: bot.id,
             source: "event",
             triggerId: sub.id,
             status: "failed",
-            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            summary: failedSummary,
+            delivery: resolvedDelivery,
+            ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
-          results.push(rec);
+          if (persistedQueuedRow) {
+            this.memoryStore.markTriggerRunDispatchFailed(runId, {
+              summary: failedSummary,
+              settledAt: nowIso,
+              threadId: resolvedThreadId,
+              threadTitle: resolvedThreadTitle,
+              agentId: resolvedAgentId,
+              delivery: resolvedDelivery,
+            });
+            this.botRuntime.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+          } else {
+            this.memoryStore.recordTriggerRun(failedRec, {
+              threadId: null,
+              threadTitle: null,
+              agentId: null,
+              delivery: resolvedDelivery,
+              settlementStatus: "failed",
+              settledAt: nowIso,
+              cooldownKey,
+            });
+          }
+          if (dedicatedResolveFailed) {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `事件订阅「${sub.id}」专属线程创建失败`,
+              body: `事件 ${sub.eventKind} 专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+              contextLabel: `event subscription '${sub.id}' (${sub.eventKind})`,
+            });
+          } else {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `事件订阅「${sub.id}」投递失败`,
+              body: `事件 ${sub.eventKind} 投递失败（${formatScheduleFallbackReason(err)}），未回落至主线程。`,
+              ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+              contextLabel: `event subscription '${sub.id}' (${sub.eventKind})`,
+            });
+          }
+          results.push(failedRec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);
         }
@@ -696,7 +1240,21 @@ export class BotScheduler {
       throw new Error("A non-empty prompt or valid scheduleId is required");
     }
 
-    const triggerId = schedule ? schedule.id : "manual";
+    const adHocDedicated = !schedule && input.threadMode === "dedicated";
+    let triggerId = "manual";
+    if (schedule) {
+      triggerId = schedule.id;
+    } else if (adHocDedicated) {
+      triggerId = input.dedicatedTriggerId?.trim() || "manual";
+    }
+    let effectiveTitle: string | null = null;
+    if (schedule) {
+      effectiveTitle = schedule.name;
+    } else if (adHocDedicated) {
+      effectiveTitle =
+        input.dedicatedTitle?.trim() ||
+        (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
+    }
     const nowIso = new Date(nowMs).toISOString();
     const guardrail = this.getGuardrailStatus(bot, nowMs);
 
@@ -730,34 +1288,68 @@ export class BotScheduler {
       return { ok: false, run: rec };
     }
 
-    const formatted = schedule
-      ? `[Scheduled: ${schedule.name}] ${rawPrompt}`
-      : `[Manual Run] ${rawPrompt}`;
-    let targetThreadId: string | undefined;
-    if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
-      try {
-        const dedicatedThread = await this.botRuntime.ensureDedicatedScheduleThread(
-          bot,
-          schedule,
-          paseo,
-        );
-        targetThreadId = dedicatedThread.threadId;
-      } catch {
-        // Fall back to active primary thread if dedicated creation fails
-      }
+    if (!paseo?.agents?.ref) {
+      throw new Error("Paseo agents API is unavailable on this host");
     }
-    await this.botRuntime.sendMessage(
-      {
+    const baseText = effectiveTitle
+      ? `[Manual Run · ${effectiveTitle}] ${rawPrompt}`
+      : `[Manual Run] ${rawPrompt}`;
+    const runId = makeRunId();
+    const expectsDedicated = schedule
+      ? (input.threadMode ?? schedule.threadMode ?? "dedicated") === "dedicated"
+      : input.threadMode === "dedicated";
+    let target: Awaited<ReturnType<BotRuntime["resolveManualRunTargetThread"]>>;
+    try {
+      target = await this.botRuntime.resolveManualRunTargetThread(
+        bot,
+        schedule,
+        input.actorMemberId,
+        paseo,
+        {
+          ...(input.threadMode ? { threadMode: input.threadMode } : {}),
+          ...(input.dedicatedTriggerId ? { dedicatedTriggerId: input.dedicatedTriggerId } : {}),
+          ...(input.dedicatedTitle ? { dedicatedTitle: input.dedicatedTitle } : {}),
+        },
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const failedSummary = formatSettledTriggerRunSummary(
+        effectiveTitle ?? "manual",
+        "failed",
+        errMsg,
+        "manual",
+      );
+      const failedRec: BotTriggerRunRecord = {
+        runId,
         botId: bot.id,
-        ...(targetThreadId ? { threadId: targetThreadId } : {}),
-        actorMemberId: input.actorMemberId,
-        text: formatted,
-      },
-      paseo,
-    );
-
+        source: "manual",
+        triggerId,
+        status: "failed",
+        summary: failedSummary,
+        delivery: expectsDedicated ? "dedicated" : "primary",
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(failedRec, {
+        threadId: null,
+        threadTitle: null,
+        agentId: null,
+        delivery: expectsDedicated ? "dedicated" : "primary",
+        fallbackReason: null,
+        settlementStatus: "failed",
+        settledAt: nowIso,
+      });
+      if (expectsDedicated) {
+        await this.notifyDedicatedThreadFailure({
+          bot,
+          title: `手动触发「${effectiveTitle ?? triggerId}」专属线程创建失败`,
+          body: `专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+          contextLabel: `manual run dedicated thread '${effectiveTitle ?? triggerId}' (${triggerId})`,
+        });
+      }
+      throw err;
+    }
     const rec: BotTriggerRunRecord = {
-      runId: makeRunId(),
+      runId,
       botId: bot.id,
       source: "manual",
       triggerId,
@@ -765,10 +1357,59 @@ export class BotScheduler {
       summary: schedule
         ? `Manually ran schedule '${schedule.name}'`
         : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
+      delivery: target.delivery,
+      threadId: target.thread.threadId,
       createdAt: nowIso,
     };
-    this.memoryStore.recordTriggerRun(rec);
-    return { ok: true, run: rec };
+    this.memoryStore.recordTriggerRun(rec, {
+      threadId: target.thread.threadId,
+      threadTitle: target.thread.title ?? null,
+      agentId: target.thread.agentId,
+      delivery: target.delivery,
+      fallbackReason: null,
+      settlementStatus: "queued",
+      settledAt: null,
+    });
+    this.botRuntime.registerActiveRunTarget(target.thread.threadId, target.thread.agentId);
+    try {
+      const sent = await this.botRuntime.sendMessage(
+        {
+          botId: bot.id,
+          threadId: target.thread.threadId,
+          actorMemberId: input.actorMemberId,
+          text: baseText,
+          strictThreadId: target.delivery === "dedicated",
+        },
+        paseo,
+      );
+      if (sent.agentId !== target.thread.agentId || sent.threadId !== target.thread.threadId) {
+        this.memoryStore.patchTriggerRunDispatch(runId, {
+          threadId: sent.threadId,
+          agentId: sent.agentId,
+        });
+        this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
+        rec.threadId = sent.threadId;
+      }
+      return { ok: true, run: rec };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.memoryStore.markTriggerRunDispatchFailed(runId, {
+        summary: formatSettledTriggerRunSummary(
+          schedule?.name ?? "manual",
+          "failed",
+          errMsg,
+          "manual",
+        ),
+        settledAt: nowIso,
+        threadId: target.thread.threadId,
+        threadTitle: target.thread.title ?? null,
+        agentId: target.thread.agentId,
+        delivery: target.delivery,
+        fallbackReason: null,
+      });
+      this.botRuntime.refreshActiveRunTarget(target.thread.threadId, target.thread.agentId, nowMs);
+      throw err;
+    }
   }
 
   async resetGuardrailPause(

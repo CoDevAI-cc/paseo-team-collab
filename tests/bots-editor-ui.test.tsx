@@ -14,7 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { Platform, Pressable } from "react-native";
+import { Platform, Pressable, StyleSheet } from "react-native";
 
 vi.mock("@getpaseo/plugin/client", async () => {
   const utils = await import("./helpers/rnw-test-utils.js");
@@ -37,6 +37,7 @@ import { resetSidebarPreferencesForTests } from "../client/web.js";
 import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
 import {
+  getBotCreateStarterPreset,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   type BotRuntimeSummary,
@@ -44,6 +45,7 @@ import {
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
+  collectTextContent,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -475,6 +477,20 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
 
     // 2. Restart rollover notice renders and clicking action triggers onRolloverThread
     expect(collectText(mcpRenderer.root)).toContain("bots.mcpRestartNotice");
+    const legacyMcpSwitch = mcpRenderer.root.find(
+      (n) => n.props?.testID === "bot-mcp-binding-switch-legacy-mcp",
+    );
+    expect(legacyMcpSwitch.props.value).toBe(false);
+    expect(collectText(mcpRenderer.root)).not.toMatch(/\b(ON|OFF)\b/);
+    await act(async () => {
+      await legacyMcpSwitch.props.onValueChange(true);
+    });
+    expect(updateCalls[updateCalls.length - 1]).toEqual(
+      expect.objectContaining({
+        botId: "conductor-1",
+        mcpBindings: expect.arrayContaining([{ templateId: "legacy-mcp", enabled: true }]),
+      }),
+    );
     await act(async () => {
       await mcpRenderer.root
         .findAll((n) => typeof n.props?.onPress === "function")
@@ -1134,7 +1150,7 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       );
       await act(async () => editor.unmount());
 
-      // 4. BotWorkbenchScreen header renders readable model badge (clickable only when canEdit) + BotDock caller smoke test
+      // 4. BotWorkbenchScreen compact header opens overview modal with model badge & Edit button; desktop header renders clickable model badge directly
       let wbRenderer!: TestRenderer.ReactTestRenderer;
       await act(async () => {
         wbRenderer = TestRenderer.create(
@@ -1150,6 +1166,40 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       });
       expect(collectNativeViolations(wbRenderer.root)).toEqual([]);
+      const avatarOverviewBtn = wbRenderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-compact-avatar-btn" &&
+          typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        avatarOverviewBtn.props.onPress();
+      });
+      expect(collectText(wbRenderer.root)).toContain("bots.workbenchModelBadgeLabel");
+      const editFromOverviewBtn = wbRenderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-overview-edit-btn" &&
+          typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        editFromOverviewBtn.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(collectText(wbRenderer.root)).toContain("bots.modelModeCustom");
+      await act(async () => wbRenderer.unmount());
+
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: { hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" },
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
       const badgeBtn = findPressable(wbRenderer.root, "bots.workbenchModelBadgeLabel");
       expect(badgeBtn).toBeDefined();
       await act(async () => {
@@ -1652,6 +1702,960 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       if (renderer) {
         await act(async () => renderer!.unmount());
       }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("submits hidden=true from BotEditorModal and disables hidden toggle for primary personal bots", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    const createCalls: Array<Record<string, unknown>> = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      listMcpRegistry: async () => ({ templates: [], configuredSecretKeys: [] }),
+      listBots: async () => ({ hostId: "m4", bots: [] }),
+      createBot: async (input) => {
+        createCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              id: "created-bg",
+              name: input.name,
+              hidden: Boolean(input.hidden),
+            },
+          },
+        };
+      },
+      updateBot: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              hidden: Boolean(input.hidden),
+            },
+          },
+        };
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 1. Create flow: turn on hidden mode and submit
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="ops"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const hiddenOnBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+      )[0]!;
+      await act(async () => {
+        hiddenOnBtn.props.onPress();
+      });
+
+      const createBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.createAction"),
+      )[0]!;
+      await act(async () => {
+        await createBtn.props.onPress();
+      });
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]?.hidden).toBe(true);
+
+      // 2. Enabling primary personal bot hides Background mode and resets hidden to false
+      const primaryOnBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-primary-on",
+      )[0]!;
+      await act(async () => {
+        primaryOnBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll(
+          (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+        ),
+      ).toHaveLength(0);
+      expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
+
+      await act(async () => {
+        await createBtn.props.onPress();
+      });
+      expect(createCalls).toHaveLength(2);
+      expect(createCalls[1]?.isPrimaryPersonalBot).toBe(true);
+      expect(createCalls[1]?.hidden).toBe(false);
+
+      // 3. Edit mode on existing primary bot hides Background mode and submits hidden=false
+      await act(async () => renderer!.unmount());
+      renderer = null;
+      const primarySummary: BotRuntimeSummary = {
+        ...SAMPLE_BOT_SUMMARY,
+        bot: {
+          ...SAMPLE_BOT_SUMMARY.bot,
+          id: "primary-bot",
+          scope: "personal",
+          isPrimaryPersonalBot: true,
+          hidden: false,
+        },
+      };
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={primarySummary}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(
+        renderer!.root.findAll(
+          (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+        ),
+      ).toHaveLength(0);
+      expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
+
+      const saveBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && collectTextContent(n).join(" ").includes("bots.saveAction"),
+      )[0]!;
+      await act(async () => {
+        await saveBtn.props.onPress();
+      });
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0]?.hidden).toBe(false);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("generates SOUL and AGENTS drafts concurrently from one-line input in create mode, handles partial failure, and hides in edit mode", async () => {
+    setPlatformOs("ios");
+    toastMocks.error.mockClear();
+    const optimizeCalls: Array<Record<string, unknown>> = [];
+    const createCalls: Array<Record<string, unknown>> = [];
+    let shouldFailAgents = false;
+    let deferredResolve:
+      | ((val: {
+          ok: boolean;
+          optimizedText: string;
+          summary: string;
+          providerUsed: string;
+          error: string | null;
+        }) => void)
+      | null = null;
+    let deferNext = false;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async (input) => {
+        createCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      optimizeText: async (input) => {
+        optimizeCalls.push(input as unknown as Record<string, unknown>);
+        if (deferNext) {
+          return await new Promise((resolve) => {
+            deferredResolve = resolve;
+          });
+        }
+        if (input.fieldKind === "bot_soul") {
+          return {
+            ok: true,
+            optimizedText: "# SOUL Draft\nReview TypeScript PRs concisely.",
+            summary: "Drafted SOUL",
+            providerUsed: "claude",
+            error: null,
+          };
+        }
+        if (shouldFailAgents) {
+          return {
+            ok: false,
+            optimizedText: "",
+            summary: "",
+            providerUsed: "claude",
+            error: "provider timeout",
+          };
+        }
+        return {
+          ok: true,
+          optimizedText: "# AGENTS Draft\n1. Check concurrency races.\n2. Run typecheck.",
+          summary: "Drafted AGENTS",
+          providerUsed: "claude",
+          error: null,
+        };
+      },
+    });
+
+    const getByTestId = (root: ReactTestInstance, testID: string) =>
+      root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
+    const getInputByPlaceholder = (root: ReactTestInstance, placeholder: string) =>
+      root.findAll(
+        (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === placeholder,
+      )[0];
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 1. Happy path: concurrent optimizeText calls write both Markdowns, show AI Draft badges, expand AGENTS, and never auto-create
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="conductor"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      const oneLineInput = getByTestId(renderer!.root, "bot-editor-one-line-input")[0]!;
+      const generateBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(generateBtn.props.disabled).toBe(true);
+
+      const instruction = "Review TypeScript PRs for race conditions and security bugs";
+      await act(async () => {
+        oneLineInput.props.onChangeText(instruction);
+      });
+      await act(async () => {
+        await getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!.props.onPress();
+      });
+
+      expect(optimizeCalls).toHaveLength(2);
+      expect(optimizeCalls[0]).toEqual(
+        expect.objectContaining({
+          fieldKind: "bot_soul",
+          currentText: "",
+          instruction,
+          actorMemberId: "jerry",
+          contextHints: expect.objectContaining({
+            templateId: "conductor",
+            scope: "personal",
+          }),
+        }),
+      );
+      expect(optimizeCalls[1]).toEqual(
+        expect.objectContaining({
+          fieldKind: "bot_agents",
+          currentText: "",
+          instruction,
+          actorMemberId: "jerry",
+          contextHints: expect.objectContaining({
+            templateId: "conductor",
+            scope: "personal",
+          }),
+        }),
+      );
+      expect(getInputByPlaceholder(renderer!.root, "bots.soulLabel")?.props.value).toBe(
+        "# SOUL Draft\nReview TypeScript PRs concisely.",
+      );
+      expect(getInputByPlaceholder(renderer!.root, "bots.agentsLabel")?.props.value).toBe(
+        "# AGENTS Draft\n1. Check concurrency races.\n2. Run typecheck.",
+      );
+      expect(getByTestId(renderer!.root, "bot-editor-soul-ai-draft-badge")).toHaveLength(1);
+      expect(getByTestId(renderer!.root, "bot-editor-agents-ai-draft-badge")).toHaveLength(1);
+      expect(collectTextContent(renderer!.root).join(" ")).toContain("bots.oneLineAiDraftBadge");
+      expect(collectTextContent(renderer!.root).join(" ")).toContain("bots.aiOptimizeAction");
+      expect(createCalls).toHaveLength(0);
+      expect(toastMocks.error).not.toHaveBeenCalled();
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // 2. Partial failure: SOUL updates with badge, AGENTS preserves existing draft without badge, toast reports failure
+      await act(async () => renderer!.unmount());
+      renderer = null;
+      optimizeCalls.length = 0;
+      shouldFailAgents = true;
+      toastMocks.error.mockClear();
+
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="ops"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await act(async () => {
+        getByTestId(renderer!.root, "bot-editor-one-line-input")[0]!.props.onChangeText(
+          "Ops incident responder",
+        );
+      });
+      await act(async () => {
+        await getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!.props.onPress();
+      });
+
+      expect(optimizeCalls).toHaveLength(2);
+      expect(getInputByPlaceholder(renderer!.root, "bots.soulLabel")?.props.value).toBe(
+        "# SOUL Draft\nReview TypeScript PRs concisely.",
+      );
+      expect(getByTestId(renderer!.root, "bot-editor-soul-ai-draft-badge")).toHaveLength(1);
+      expect(getByTestId(renderer!.root, "bot-editor-agents-ai-draft-badge")).toHaveLength(0);
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+      expect(String(toastMocks.error.mock.calls[0]?.[0])).toContain(
+        "bots.oneLineCreateAgentsFailed",
+      );
+
+      // 3. Stale response guard: closing modal before pending optimize resolves ignores late update & toast
+      deferNext = true;
+      toastMocks.error.mockClear();
+      await act(async () => {
+        getByTestId(renderer!.root, "bot-editor-one-line-input")[0]!.props.onChangeText(
+          "Stale request",
+        );
+      });
+      let pendingGen!: Promise<void>;
+      await act(async () => {
+        pendingGen = getByTestId(
+          renderer!.root,
+          "bot-editor-one-line-generate",
+        )[0]!.props.onPress();
+      });
+      await act(async () => {
+        renderer!.update(
+          <BotEditorModal
+            open={false}
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="ops"
+          />,
+        );
+      });
+      await act(async () => {
+        deferredResolve?.({
+          ok: false,
+          optimizedText: "",
+          summary: "",
+          providerUsed: "claude",
+          error: "late failure",
+        });
+        await pendingGen;
+      });
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      // 4. Edit mode hides one-line create input
+      await act(async () => renderer!.unmount());
+      renderer = null;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(getByTestId(renderer!.root, "bot-editor-one-line-input")).toHaveLength(0);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("ignores stale one-line generation results after switching starter preset and resets spinner state", async () => {
+    setPlatformOs("ios");
+    toastMocks.error.mockClear();
+    const deferredResolvers: Array<{
+      fieldKind: string;
+      resolve: (val: {
+        ok: boolean;
+        optimizedText: string;
+        summary: string;
+        providerUsed: string;
+        error: string | null;
+      }) => void;
+    }> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+      optimizeText: async (input) =>
+        await new Promise((resolve) => {
+          deferredResolvers.push({ fieldKind: input.fieldKind, resolve });
+        }),
+    });
+
+    const getByTestId = (root: ReactTestInstance, testID: string) =>
+      root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
+    const getInputByPlaceholder = (root: ReactTestInstance, placeholder: string) =>
+      root.findAll(
+        (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === placeholder,
+      )[0];
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="conductor"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Enter one-line prompt and start generation (leave both optimizeText promises pending)
+      await act(async () => {
+        getByTestId(renderer!.root, "bot-editor-one-line-input")[0]!.props.onChangeText(
+          "Conductor assistant for release triage",
+        );
+      });
+      let pendingGen!: Promise<void>;
+      await act(async () => {
+        pendingGen = getByTestId(
+          renderer!.root,
+          "bot-editor-one-line-generate",
+        )[0]!.props.onPress();
+      });
+
+      expect(deferredResolvers).toHaveLength(2);
+      const busyBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(busyBtn.props.disabled).toBe(true);
+      expect(collectTextContent(busyBtn).join(" ")).toContain("bots.oneLineCreateRunning");
+
+      // Switch starter preset while generation is still in flight
+      const opsPresetBtn = getByTestId(renderer!.root, "bot-editor-starter-ops")[0]!;
+      await act(async () => {
+        opsPresetBtn.props.onPress();
+      });
+
+      const resetBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(resetBtn.props.disabled).toBe(false);
+      expect(collectTextContent(resetBtn).join(" ")).toContain("bots.oneLineCreateAction");
+      expect(collectTextContent(resetBtn).join(" ")).not.toContain("bots.oneLineCreateRunning");
+
+      // Resolve both stale requests (one ok, one error) after preset switch
+      await act(async () => {
+        for (const entry of deferredResolvers) {
+          if (entry.fieldKind === "bot_soul") {
+            entry.resolve({
+              ok: true,
+              optimizedText: "# Stale Soul\nShould never overwrite ops preset.",
+              summary: "Stale soul",
+              providerUsed: "claude",
+              error: null,
+            });
+          } else {
+            entry.resolve({
+              ok: false,
+              optimizedText: "",
+              summary: "",
+              providerUsed: "claude",
+              error: "late timeout",
+            });
+          }
+        }
+        await pendingGen;
+      });
+
+      const opsPreset = getBotCreateStarterPreset("ops")!;
+      expect(getInputByPlaceholder(renderer!.root, "bots.soulLabel")?.props.value).toBe(
+        opsPreset.defaultSoulMarkdown,
+      );
+
+      // Expand AGENTS.md editor to confirm default ops preset content was preserved
+      const toggleAgentsBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          collectTextContent(n).join(" ").includes("bots.editorAgentsSectionToggle"),
+      )[0]!;
+      await act(async () => {
+        toggleAgentsBtn.props.onPress();
+      });
+      expect(getInputByPlaceholder(renderer!.root, "bots.agentsLabel")?.props.value).toBe(
+        opsPreset.defaultAgentsMarkdown,
+      );
+
+      expect(getByTestId(renderer!.root, "bot-editor-soul-ai-draft-badge")).toHaveLength(0);
+      expect(getByTestId(renderer!.root, "bot-editor-agents-ai-draft-badge")).toHaveLength(0);
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      const finalBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(finalBtn.props.disabled).toBe(false);
+      expect(collectTextContent(finalBtn).join(" ")).toContain("bots.oneLineCreateAction");
+      expect(collectTextContent(finalBtn).join(" ")).not.toContain("bots.oneLineCreateRunning");
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("renders periodic-learning opt-in checkbox unchecked by default in create mode, submits flag when checked, and hides it in edit mode", async () => {
+    setPlatformOs("ios");
+    const createCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async (input) => {
+        createCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+
+    const getByTestId = (root: ReactTestInstance, testID: string) =>
+      root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
+    const findCreateBtn = (root: ReactTestInstance) =>
+      root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.createAction"),
+      )[0];
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="custom"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      const nameInput = renderer!.root.findAll(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+      )[0];
+      expect(nameInput).toBeDefined();
+      await act(async () => {
+        nameInput!.props.onChangeText("Learning Toggle Bot");
+      });
+
+      const checkbox = getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")[0];
+      expect(checkbox).toBeDefined();
+      expect(checkbox!.props.accessibilityState).toEqual({ checked: false });
+      expect(collectTextContent(checkbox!).join(" ")).toContain(
+        "bots.enablePeriodicLearningCheckbox",
+      );
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      await act(async () => {
+        await findCreateBtn(renderer!.root)!.props.onPress();
+      });
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]!.enablePeriodicLearning).toBeUndefined();
+
+      await act(async () => {
+        checkbox!.props.onPress();
+      });
+      const checkedBox = getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")[0]!;
+      expect(checkedBox.props.accessibilityState).toEqual({ checked: true });
+
+      await act(async () => {
+        await findCreateBtn(renderer!.root)!.props.onPress();
+      });
+      expect(createCalls).toHaveLength(2);
+      expect(createCalls[1]!.enablePeriodicLearning).toBe(true);
+
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")).toHaveLength(0);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("aligns delegate multi-select chips horizontally and restricts outlineStyle:none to web", async () => {
+    const delegatePeer: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "peer-qa-bot", name: "QA Peer", scope: "team" },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY, delegatePeer] }),
+      listProviders: async () => [],
+      updateBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+    });
+
+    const getByTestId = (root: ReactTestInstance, id: string) =>
+      root.findAll((n) => n.type === Pressable && n.props?.testID === id);
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      setPlatformOs("web");
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      const webChip = getByTestId(renderer!.root, "bot-editor-delegate-peer-qa-bot")[0]!;
+      const webStyle = StyleSheet.flatten(webChip.props.style) as Record<string, unknown>;
+      expect(webStyle).toMatchObject({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        outlineStyle: "none",
+      });
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      setPlatformOs("ios");
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      const iosChip = getByTestId(renderer!.root, "bot-editor-delegate-peer-qa-bot")[0]!;
+      const iosStyle = StyleSheet.flatten(iosChip.props.style) as Record<string, unknown>;
+      expect(iosStyle).toMatchObject({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+      });
+      expect(iosStyle.outlineStyle).toBeUndefined();
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("renders visible field labels, sticky footer, equal color swatch dots, section labels, collaborator plan gate hint, allowlist mode toggle, and frameless unavailable providers link", async () => {
+    setPlatformOs("ios");
+    const peerBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "peer-1", name: "Peer One", scope: "team" },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: {
+        hostId: "m4",
+        members: [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 30,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      },
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [peerBot] }),
+      listProviders: async () => [
+        { provider: "claude", available: true, models: ["sonnet"] },
+        { provider: "ollama", available: false, models: [] },
+      ],
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="custom"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Sticky footer with scrollable={false} Modal.Content + inner ScrollView
+      expect(renderer!.root.findAll((n) => n.props?.scrollable === false).length).toBeGreaterThan(
+        0,
+      );
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-scroll-body").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-sticky-footer").length,
+      ).toBeGreaterThan(0);
+
+      // Visible labels & accessibilityLabel on name and short-name inputs
+      const allText = collectTextContent(renderer!.root).join(" ");
+      expect(allText).toContain("bots.nameLabel");
+      expect(allText).toContain("bots.shortNameLabel");
+      const nameInput = renderer!.root.findAll(
+        (n) => n.props?.testID === "bot-editor-name-input",
+      )[0]!;
+      const shortNameInput = renderer!.root.findAll(
+        (n) => n.props?.testID === "bot-editor-short-name-input",
+      )[0]!;
+      expect(nameInput.props.accessibilityLabel).toBe("bots.nameLabel");
+      expect(shortNameInput.props.accessibilityLabel).toBe("bots.shortNameLabel");
+
+      // Subheadings for scope & host selector (and team when scope=team)
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-scope-label").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-host-label").length,
+      ).toBeGreaterThan(0);
+
+      // All 10 color swatch inner dots share identical 20x20 dimensions; selected ring uses foreground border
+      const dots = renderer!.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-editor-color-dot-") &&
+          n.parent?.props?.testID !== n.props.testID,
+      );
+      expect(dots).toHaveLength(10);
+      for (const dot of dots) {
+        const flat = StyleSheet.flatten(dot.props.style) as { width?: number; height?: number };
+        expect(flat.width).toBe(20);
+        expect(flat.height).toBe(20);
+      }
+      const selectedRing = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-color-indigo",
+      )[0]!;
+      expect(
+        (StyleSheet.flatten(selectedRing.props.style) as { borderColor?: string }).borderColor,
+      ).toBe(TEST_THEME.colors.foreground);
+
+      // Primary personal bot appears ABOVE Background mode
+      const jsonStr = JSON.stringify(renderer!.toJSON());
+      expect(jsonStr.indexOf("bot-editor-primary-section")).toBeLessThan(
+        jsonStr.indexOf("bot-editor-hidden-section"),
+      );
+
+      // Collaborator plan gate downgrade hint shows, hidden when switched to approver
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-plan-gate-collaborator-hint")
+          .length,
+      ).toBeGreaterThan(0);
+      const approverBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.roleApprover"),
+      )[0]!;
+      await act(async () => {
+        approverBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-plan-gate-collaborator-hint"),
+      ).toHaveLength(0);
+
+      // Primary personal bot exposes explicit All vs Specific allowlist toggle
+      const primaryOn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-primary-on",
+      )[0]!;
+      await act(async () => {
+        primaryOn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-mode-all").length,
+      ).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1"),
+      ).toHaveLength(0);
+      const specificBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-delegate-mode-specific",
+      )[0]!;
+      await act(async () => {
+        specificBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1").length,
+      ).toBeGreaterThan(0);
+      const allBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-delegate-mode-all",
+      )[0]!;
+      await act(async () => {
+        allBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-delegate-peer-1"),
+      ).toHaveLength(0);
+
+      // Switch to team scope to verify shared team subheading
+      const teamScopeBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && collectTextContent(n).join(" ").includes("bots.scopeTeam"),
+      )[0]!;
+      await act(async () => {
+        teamScopeBtn.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-editor-team-label").length,
+      ).toBeGreaterThan(0);
+
+      // Unavailable providers toggle is a frameless text link
+      const customModeBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.modelModeCustom"),
+      )[0]!;
+      await act(async () => {
+        customModeBtn.props.onPress();
+      });
+      const unavailToggle = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && n.props?.testID === "bot-editor-unavailable-providers-toggle",
+      )[0]!;
+      const unavailStyle = StyleSheet.flatten(unavailToggle.props.style) as {
+        borderWidth?: number;
+        backgroundColor?: string;
+      };
+      expect(unavailStyle.borderWidth).toBe(0);
+      expect(unavailStyle.backgroundColor).toBe("transparent");
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
       resetTeamCollabHostRegistry();
       Platform.OS = ORIGINAL_PLATFORM_OS;

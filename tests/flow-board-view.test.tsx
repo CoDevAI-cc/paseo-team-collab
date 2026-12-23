@@ -55,6 +55,30 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return {
     Icon: ({ name }: { name: string }) =>
       ReactMod.createElement(RnMod.View, { accessibilityLabel: `icon:${name}` }),
+    Modal: Object.assign(
+      ({
+        open,
+        visible,
+        title,
+        children,
+      }: {
+        open?: boolean;
+        visible?: boolean;
+        title?: string;
+        children?: React.ReactNode;
+      }) =>
+        (open ?? visible)
+          ? ReactMod.createElement(
+              RnMod.View,
+              { testID: "mock-modal", accessibilityLabel: title },
+              children,
+            )
+          : null,
+      {
+        Content: ({ children, ...rest }: { children?: React.ReactNode }) =>
+          ReactMod.createElement(RnMod.View, rest, children),
+      },
+    ),
     ScrollView: ({ children, ...rest }: { children?: React.ReactNode }) =>
       ReactMod.createElement(RnMod.View, rest, children),
     TextInput: (props: Record<string, unknown>) => ReactMod.createElement("MockTextInput", props),
@@ -62,8 +86,10 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+import { StyleSheet } from "react-native";
 import {
   buildFlowBoardCardsFromSidebarData,
+  canFlowBoardCardQuickReturn,
   FlowBoardView,
   resolveCardReturnTarget,
   type FlowBoardCardViewItem,
@@ -440,14 +466,28 @@ describe("flow-board-view aggregation and FlowBoardView interactions", () => {
     });
     expect(openedHandoffs).toEqual([{ hostId: "srv_b", workspaceId: "ws_be" }]);
 
+    // Open Agent is tucked inside the compact overflow menu (1 primary + 1 secondary slot rule)
+    const wsQaOverflow = renderer.root.find(
+      (inst) => inst.props?.testID === "flow-card-overflow-ws_qa",
+    );
     await act(async () => {
-      findPressableByText(renderer.root, "Open agent").props.onPress();
+      wsQaOverflow.props.onPress();
+    });
+    await act(async () => {
+      renderer.root
+        .find((inst) => inst.props?.testID === "flow-card-overflow-item-ws_qa-open_agent")
+        .props.onPress();
     });
     expect(openedAgents.length).toBeGreaterThan(0);
 
-    // Quick Return triggers inline note confirm -> onReturnCard
+    // Quick Return on ws_qa (where Claim + Handoff occupy 1+1) is also inside overflow menu
     await act(async () => {
-      findPressableByText(renderer.root, "Return").props.onPress();
+      wsQaOverflow.props.onPress();
+    });
+    await act(async () => {
+      renderer.root
+        .find((inst) => inst.props?.testID === "flow-card-overflow-item-ws_qa-return")
+        .props.onPress();
     });
     const noteInputs = renderer.root.findAll((node) => String(node.type) === "MockTextInput");
     expect(noteInputs.length).toBeGreaterThan(0);
@@ -620,9 +660,16 @@ describe("flow-board-view aggregation and FlowBoardView interactions", () => {
       });
       expect(claimExpectedIds).toEqual([null]);
 
-      // 2. Quick return on cards[0] hits conflict -> shows localized warning, retains draft, refreshes
+      // 2. Quick return on cards[0] (via overflow since Claim + Handoff take 1+1) hits conflict -> shows localized warning, retains draft, refreshes
       await act(async () => {
-        findPressableByText(renderer.root, "Return").props.onPress();
+        renderer.root
+          .find((inst) => inst.props?.testID === "flow-card-overflow-ws_qa")
+          .props.onPress();
+      });
+      await act(async () => {
+        renderer.root
+          .find((inst) => inst.props?.testID === "flow-card-overflow-item-ws_qa-return")
+          .props.onPress();
       });
       const noteInputs = renderer.root.findAll((node) => String(node.type) === "MockTextInput");
       await act(async () => {
@@ -819,6 +866,81 @@ describe("flow-board-view aggregation and FlowBoardView interactions", () => {
     const text = collectText(renderer.root);
     expect(text).toContain("Moved to Linux NUC");
     expect(text).not.toContain("Unclaimed");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("uses elastic desktop columns, 6px inline status dots without left rail, and hides quick return on pool/merged/pr_ready", async () => {
+    const cards = makeSampleCards();
+    const target = resolveCardReturnTarget(cards[0]!);
+    expect(canFlowBoardCardQuickReturn({ ...cards[0]!, stage: "in_review" }, target)).toBe(true);
+    expect(canFlowBoardCardQuickReturn({ ...cards[0]!, stage: "changes_requested" }, target)).toBe(
+      true,
+    );
+    expect(
+      canFlowBoardCardQuickReturn(
+        { ...cards[0]!, stage: "pool", openActionRequiredCount: 0 },
+        target,
+      ),
+    ).toBe(false);
+    expect(
+      canFlowBoardCardQuickReturn(
+        { ...cards[0]!, stage: "pr_ready", prState: "merged", openActionRequiredCount: 0 },
+        target,
+      ),
+    ).toBe(false);
+    expect(
+      canFlowBoardCardQuickReturn(
+        { ...cards[0]!, stage: "pr_ready", prState: "open", openActionRequiredCount: 0 },
+        target,
+      ),
+    ).toBe(false);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(FlowBoardView, {
+          actingMemberId: "bob",
+          actingMemberTeams: ["qa"],
+          showHostBadge: true,
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          cardsOverride: cards,
+          rosterMembersOverride: ROSTER,
+        }),
+      );
+    });
+
+    const nonEmptyColStyle = StyleSheet.flatten(
+      renderer.root.find((inst) => inst.props?.testID === "flow-board-col-stage:active").props
+        .style,
+    ) as { flex?: number; minWidth?: number; maxWidth?: number };
+    const emptyColStyle = StyleSheet.flatten(
+      renderer.root.find((inst) => inst.props?.testID === "flow-board-col-stage:pool").props.style,
+    ) as { flex?: number; minWidth?: number; maxWidth?: number };
+
+    expect(nonEmptyColStyle.flex).toBe(1);
+    expect(nonEmptyColStyle.minWidth).toBe(260);
+    expect(nonEmptyColStyle.maxWidth).toBe(340);
+    expect(emptyColStyle.flex).toBe(0.65);
+    expect(emptyColStyle.minWidth).toBeLessThan(nonEmptyColStyle.minWidth!);
+
+    const dotStyle = StyleSheet.flatten(
+      renderer.root.find((inst) => inst.props?.testID === "flow-card-status-dot-ws_qa").props.style,
+    ) as { width?: number; height?: number; borderRadius?: number };
+    expect(dotStyle).toMatchObject({ width: 6, height: 6, borderRadius: 3 });
+
+    // No absolute 3px left rail remains inside cards
+    const cardShell = renderer.root.find((inst) => inst.props?.testID === "flow-card-ws_qa");
+    const absoluteRails = cardShell.findAll((inst) => {
+      const flat = StyleSheet.flatten(inst.props?.style) as
+        | { position?: string; width?: number }
+        | undefined;
+      return flat?.position === "absolute" && flat?.width === 3;
+    });
+    expect(absoluteRails).toHaveLength(0);
 
     await act(async () => {
       renderer.unmount();

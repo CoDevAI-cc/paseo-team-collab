@@ -5,8 +5,10 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import { WorkspaceHandoffBriefSchema } from "../shared/contracts.js";
+import { DEFAULT_SIDEBAR_CUSTOM_FIELDS } from "../shared/settings.js";
 import {
   makeWorkspaceKey,
+  type SidebarGroupBy,
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
@@ -65,7 +67,12 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
-import { computeFloatingMenuPlacement, SidebarWorkspaceRow } from "../client/sidebar-row.js";
+import {
+  computeFloatingMenuPlacement,
+  computeRowOverlayPlacement,
+  createRowMenuPortalStore,
+  SidebarWorkspaceRow,
+} from "../client/sidebar-row.js";
 
 const MOCK_THEME = {
   colors: {
@@ -139,12 +146,18 @@ function renderRow(
   item: SidebarWorkspaceItem,
   active = false,
   sortBy?: SidebarSortBy,
+  extra?: {
+    groupBy?: SidebarGroupBy;
+    densityMode?: "compact" | "standard" | "custom";
+  },
 ): TestRenderer.ReactTestRenderer {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
     renderer = TestRenderer.create(
       React.createElement(SidebarWorkspaceRow, {
         item,
+        groupBy: extra?.groupBy,
+        densityMode: extra?.densityMode,
         sortBy,
         active,
         isMenuOpen: false,
@@ -589,5 +602,346 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     mounted.push(nameTree);
     expect(collectTextContent(nameTree.root)).toContain("2m");
     expect(collectTextContent(nameTree.root)).not.toContain("3h");
+  });
+
+  it("renders D3 dispatched-bot badges based on groupBy and densityMode", () => {
+    const singleBotItem = makeRowItem({
+      botAttribution: {
+        primaryBotId: "release-conductor",
+        primaryBot: {
+          botId: "release-conductor",
+          name: "Release Conductor",
+          shortName: "Conductor",
+          color: "indigo",
+          isInitial: true,
+          hasActiveAgent: true,
+          hasActiveTask: true,
+          activeAtMs: 1_700_000_005_000,
+          firstSeenAtMs: 1_700_000_000_000,
+          lastActivityAtMs: 1_700_000_005_000,
+          isDeleted: false,
+        },
+        otherBots: [],
+        allBots: [
+          {
+            botId: "release-conductor",
+            name: "Release Conductor",
+            shortName: "Conductor",
+            color: "indigo",
+            isInitial: true,
+            hasActiveAgent: true,
+            hasActiveTask: true,
+            activeAtMs: 1_700_000_005_000,
+            firstSeenAtMs: 1_700_000_000_000,
+            lastActivityAtMs: 1_700_000_005_000,
+            isDeleted: false,
+          },
+        ],
+        isSystemBotFallback: false,
+      },
+    });
+    const multiBotItem = makeRowItem({
+      workspaceId: "ws_multi",
+      botAttribution: {
+        ...singleBotItem.botAttribution!,
+        otherBots: [
+          {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_700_000_001_000,
+            lastActivityAtMs: 1_700_000_002_000,
+            isDeleted: false,
+          },
+        ],
+        allBots: [
+          singleBotItem.botAttribution!.primaryBot!,
+          {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_700_000_001_000,
+            lastActivityAtMs: 1_700_000_002_000,
+            isDeleted: false,
+          },
+        ],
+      },
+    });
+
+    // groupBy="bot": hide primary name; omit badge when single bot; show +1 when multi-bot
+    const botGroupSingle = renderRow(singleBotItem, false, "recent", {
+      groupBy: "bot",
+      densityMode: "standard",
+    });
+    mounted.push(botGroupSingle);
+    expect(collectTextContent(botGroupSingle.root)).not.toContain("Conductor");
+    expect(collectTextContent(botGroupSingle.root)).not.toContain("+1");
+
+    const botGroupMulti = renderRow(multiBotItem, false, "recent", {
+      groupBy: "bot",
+      densityMode: "standard",
+    });
+    mounted.push(botGroupMulti);
+    expect(collectTextContent(botGroupMulti.root)).not.toContain("Conductor");
+    expect(collectTextContent(botGroupMulti.root)).toContain("+1");
+
+    // groupBy="owner": show shortName (+N if multi-bot) in standard, hide in compact
+    const ownerGroupStandard = renderRow(multiBotItem, false, "recent", {
+      groupBy: "owner",
+      densityMode: "standard",
+    });
+    mounted.push(ownerGroupStandard);
+    expect(collectTextContent(ownerGroupStandard.root)).toContain("Conductor +1");
+
+    const ownerGroupCompact = renderRow(multiBotItem, false, "recent", {
+      groupBy: "owner",
+      densityMode: "compact",
+    });
+    mounted.push(ownerGroupCompact);
+    expect(collectTextContent(ownerGroupCompact.root)).not.toContain("Conductor");
+  });
+
+  it("computes root-relative row overlay placement and publishes/clears via RowMenuPortalStore", () => {
+    const downward = computeRowOverlayPlacement({
+      rowRect: { x: 8, y: 120, width: 264, height: 48 },
+      rootRect: { x: 0, y: 0, width: 280, height: 500 },
+      topChromeHeight: 72,
+    });
+    expect(downward.top).toBe(152);
+    expect(downward.bottom).toBeNull();
+    expect(downward.right).toBe(16);
+    expect(downward.maxHeight).toBe(330);
+
+    const upward = computeRowOverlayPlacement({
+      rowRect: { x: 8, y: 420, width: 264, height: 48 },
+      rootRect: { x: 0, y: 0, width: 280, height: 500 },
+      topChromeHeight: 72,
+    });
+    expect(upward.top).toBeNull();
+    expect(upward.bottom).toBe(84);
+    expect(upward.right).toBe(16);
+
+    const portal = createRowMenuPortalStore();
+    expect(portal.getSnapshot()).toBeNull();
+    portal.publish({ menuKey: "sec:1", node: "menu-node" });
+    expect(portal.getSnapshot()?.menuKey).toBe("sec:1");
+    portal.clear("sec:other");
+    expect(portal.getSnapshot()?.menuKey).toBe("sec:1");
+    portal.clear("sec:1");
+    expect(portal.getSnapshot()).toBeNull();
+  });
+
+  it("ignores stale delayed measureInWindow callbacks after menu close or row unmount, and avoids clear+publish double-emit", () => {
+    const item = makeRowItem({ title: "Row Alpha" });
+    const portal = createRowMenuPortalStore();
+    const events: string[] = [];
+    const trackedPortal = {
+      subscribe: portal.subscribe.bind(portal),
+      getSnapshot: portal.getSnapshot.bind(portal),
+      publish(entry: { menuKey: string; node: React.ReactNode }) {
+        events.push(`publish:${entry.menuKey}`);
+        portal.publish(entry);
+      },
+      clear(menuKey: string) {
+        events.push(`clear:${menuKey}`);
+        portal.clear(menuKey);
+      },
+    };
+
+    let rowNode: {
+      measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void;
+    } | null = null;
+    let pendingRowCb: ((x: number, y: number, w: number, h: number) => void) | null = null;
+    const rootContainerRef = {
+      current: {
+        measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => {
+          cb(0, 0, 280, 500);
+        },
+      },
+    };
+    const onToggleMenu = vi.fn();
+
+    const activeRowRef = (node: unknown) => {
+      if (node) {
+        rowNode = node as typeof rowNode;
+      }
+    };
+
+    const makeProps = (isMenuOpen: boolean, rowItem = item) => ({
+      item: rowItem,
+      active: false,
+      isMenuOpen,
+      actingMemberId: "jerry",
+      hostMembers: [],
+      showHostBadge: false,
+      titleLines: 1 as const,
+      dragEnabled: false,
+      theme: MOCK_THEME,
+      layout: DESKTOP_LAYOUT,
+      activeRowRef,
+      rootContainerRef,
+      topChromeHeight: 72,
+      rowMenuPortal: trackedPortal,
+      menuKey: "sec:row",
+      onToggleMenu,
+      onOpenWorkspace: () => {},
+      onOpenSettings: () => {},
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(SidebarWorkspaceRow, makeProps(false)), {
+        createNodeMock: () => ({
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }),
+      });
+    });
+    mounted.push(renderer);
+
+    // 1. Hover row so kebab button appears, inject delayed measureInWindow, press kebab, then close before callback fires
+    const rowEnvelope = renderer.root.find(
+      (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+    );
+    act(() => {
+      (rowEnvelope.props as { onPointerEnter: () => void }).onPointerEnter();
+    });
+    rowNode!.measureInWindow = (cb) => {
+      pendingRowCb = cb;
+    };
+    const kebabBtn = renderer.root.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+        enMessages.sidebarRow.moreActions,
+    );
+    act(() => {
+      (kebabBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(pendingRowCb).not.toBeNull();
+    // Simulate parent opening then immediately closing (e.g. scroll/backdrop dismiss) before async measure returns
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(true)));
+    });
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(false)));
+    });
+    events.length = 0;
+
+    // Late callback arrives with bottom-edge coords that would flip upward: must be ignored
+    act(() => {
+      pendingRowCb!(8, 420, 264, 48);
+    });
+    expect(portal.getSnapshot()).toBeNull();
+    expect(events).toEqual([]);
+
+    // 2. Portal effect split: opening & updating item while open must NOT emit clear before publish
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(true)));
+    });
+    expect(events.some((e) => e === "publish:sec:row")).toBe(true);
+    expect(events.some((e) => e.startsWith("clear:"))).toBe(false);
+    events.length = 0;
+    act(() => {
+      renderer.update(
+        React.createElement(
+          SidebarWorkspaceRow,
+          makeProps(true, makeRowItem({ title: "Row Beta" })),
+        ),
+      );
+    });
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    expect(events.every((e) => e === "publish:sec:row")).toBe(true);
+    expect(events.some((e) => e.startsWith("clear:"))).toBe(false);
+
+    // 3. Delayed callback arriving after unmount must be ignored cleanly
+    pendingRowCb = null;
+    rowNode!.measureInWindow = (cb) => {
+      pendingRowCb = cb;
+    };
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(false)));
+    });
+    const kebabClosed = renderer.root.findAll(
+      (n) =>
+        typeof n.type !== "string" &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.moreActions,
+    )[0]!;
+    act(() => {
+      (kebabClosed.props as { onPress: () => void }).onPress();
+    });
+    expect(pendingRowCb).not.toBeNull();
+    act(() => {
+      renderer.unmount();
+    });
+    events.length = 0;
+    act(() => {
+      pendingRowCb!(8, 420, 264, 48);
+    });
+    expect(events).toEqual([]);
+  });
+
+  it("caps visible business labels at 2 with inline +N overflow even when labelLimit is all or 3", () => {
+    const item = makeRowItem({
+      labels: ["fe", "urgent", "release:v2", "billing"],
+    });
+    for (const labelLimit of ["all", "3"] as const) {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        renderer = TestRenderer.create(
+          React.createElement(SidebarWorkspaceRow, {
+            item,
+            densityMode: "custom",
+            customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+            labelLimit,
+            active: false,
+            isMenuOpen: false,
+            actingMemberId: "jerry",
+            hostMembers: [],
+            showHostBadge: false,
+            titleLines: 1,
+            dragEnabled: false,
+            nowMs: 1_700_000_010_000,
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            onToggleMenu: () => {},
+            onOpenWorkspace: () => {},
+            onOpenSettings: () => {},
+          } as Parameters<typeof SidebarWorkspaceRow>[0]),
+        );
+      });
+      const inlineGroups = renderer.root.findAll(
+        (n) =>
+          n.props?.testID === "sidebar-row-labels-inline" &&
+          n.parent?.props?.testID !== "sidebar-row-labels-inline",
+      );
+      expect(inlineGroups).toHaveLength(1);
+      expect(flattenStyle(inlineGroups[0]!.props.style).flexWrap).toBe("nowrap");
+      const overflowNodes = inlineGroups[0]!.findAll(
+        (n) =>
+          n.props?.testID === "sidebar-row-labels-overflow" &&
+          n.parent?.props?.testID !== "sidebar-row-labels-overflow",
+      );
+      expect(overflowNodes).toHaveLength(1);
+      const collectText = (node: ReactTestInstance): string =>
+        node.children.map((c) => (typeof c === "string" ? c : collectText(c))).join("");
+      const inlineText = collectText(inlineGroups[0]!);
+      expect(inlineText).toContain("fe");
+      expect(inlineText).toContain("urgent");
+      expect(inlineText).not.toContain("release:v2");
+      expect(inlineText).not.toContain("billing");
+      expect(collectText(overflowNodes[0]!)).toBe("+2");
+      act(() => renderer.unmount());
+    }
   });
 });

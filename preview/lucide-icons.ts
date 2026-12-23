@@ -280,6 +280,14 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
     ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
   ],
+  list: [
+    ["line", { x1: "8", x2: "21", y1: "6", y2: "6" }],
+    ["line", { x1: "8", x2: "21", y1: "12", y2: "12" }],
+    ["line", { x1: "8", x2: "21", y1: "18", y2: "18" }],
+    ["line", { x1: "3", x2: "3.01", y1: "6", y2: "6" }],
+    ["line", { x1: "3", x2: "3.01", y1: "12", y2: "12" }],
+    ["line", { x1: "3", x2: "3.01", y1: "18", y2: "18" }],
+  ],
   "list-checks": [
     ["path", { d: "m3 17 2 2 4-4" }],
     ["path", { d: "m3 7 2 2 4-4" }],
@@ -295,6 +303,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
   lock: [
     ["rect", { width: "18", height: "11", x: "3", y: "11", rx: "2", ry: "2" }],
     ["path", { d: "M7 11V7a5 5 0 0 1 10 0v4" }],
+  ],
+  megaphone: [
+    ["path", { d: "m3 11 18-5v12L3 14v-3z" }],
+    ["path", { d: "M11.6 16.8a3 3 0 1 1-5.8-1.6" }],
   ],
   "message-square": [
     ["path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }],
@@ -321,6 +333,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
         d: "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z",
       },
     ],
+  ],
+  "panel-right": [
+    ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
+    ["path", { d: "M15 3v18" }],
   ],
   pencil: [["path", { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }]],
   pin: [
@@ -421,6 +437,15 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ],
     ["path", { d: "M12 8v4" }],
     ["path", { d: "M12 16h.01" }],
+  ],
+  "shield-check": [
+    [
+      "path",
+      {
+        d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
+      },
+    ],
+    ["path", { d: "m9 12 2 2 4-4" }],
   ],
   "sliders-horizontal": [
     ["line", { x1: "21", x2: "14", y1: "4", y2: "4" }],

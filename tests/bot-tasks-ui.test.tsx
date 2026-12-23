@@ -33,12 +33,17 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
-import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
+import {
+  BotTaskEditorModal,
+  extractCriterionTextList,
+  mapCriterionLinesPreservingState,
+} from "../client/bot-task-editor-modal.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
 import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
 import {
   consumePendingFocusBotTask,
+  notifyBotTasksChanged,
   registerTeamCollabHost,
   requestFocusBotTask,
   resetTeamCollabHostRegistry,
@@ -249,7 +254,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       title: "Fix Staging Smoke",
       status: "in_progress",
       driftState: "needs_review",
-      driftReason: "execution_finished_unconfirmed",
+      driftReason: "execution_failed_or_closed",
       sourceThreadId: "thr_drift",
     });
     const depBlockedTask = makeTask({
@@ -280,6 +285,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         done: number;
         cancelled: number;
         driftAlert: number;
+        pendingConfirm: number;
+        waitingPermission: number;
       };
       nextCursor: null;
     }) => void;
@@ -295,7 +302,11 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
               resolveSlowFirst = resolve;
             });
           }
-          if (input?.onlyDriftAlert) {
+          if (
+            input?.onlyDriftAlert ||
+            (input?.driftStates?.length ?? 0) > 0 ||
+            input?.includeWaitingPermission
+          ) {
             return {
               hostId: "m4",
               tasks: [driftTask],
@@ -309,6 +320,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
                 done: 0,
                 cancelled: 0,
                 driftAlert: 1,
+                pendingConfirm: 0,
+                waitingPermission: 0,
               },
               nextCursor: null,
             };
@@ -326,6 +339,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
               done: 0,
               cancelled: 0,
               driftAlert: 1,
+              pendingConfirm: 0,
+              waitingPermission: 0,
             },
             nextCursor: null,
           };
@@ -393,6 +408,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
           done: 0,
           cancelled: 0,
           driftAlert: 1,
+          pendingConfirm: 0,
+          waitingPermission: 0,
         },
         nextCursor: null,
       });
@@ -633,6 +650,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
                 done: 0,
                 cancelled: 0,
                 driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
               },
               nextCursor: null,
             };
@@ -651,6 +670,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
                 done: 1,
                 cancelled: 0,
                 driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
               },
               nextCursor: null,
             };
@@ -670,6 +691,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
               done: 0,
               cancelled: 0,
               driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
             },
             nextCursor: null,
           };
@@ -769,8 +792,23 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     )[0]!;
     expect(collectText(inProgressCard)).not.toContain("bots.tasksBlockedLabel");
     expect(
-      findAllByTestIdUnique(panelRenderer.root, "bot-task-primary-done-tsk_ip_no_thread"),
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-primary-done-tsk_ip_no_thread",
+      ),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_ip_no_thread")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-menu-done-btn-tsk_ip_no_thread"),
     ).toHaveLength(1);
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_ip_no_thread")
+        .props.onPress();
+    });
     const blockedCard = findAllByTestIdUnique(
       panelRenderer.root,
       "bot-task-item-tsk_blocked_visible",
@@ -989,7 +1027,15 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       dependsOn: ["tsk_dep_a"],
       blockedReason: "Waiting approval",
       openspecRef: "feat-alpha",
-      acceptanceCriteria: ["Passes CI"],
+      acceptanceCriteria: [
+        {
+          id: "ac_ci",
+          text: "Passes CI",
+          done: true,
+          doneAt: "2026-12-20T10:00:00.000Z",
+          doneBy: "jerry",
+        },
+      ],
     });
     await act(async () => {
       modalRenderer!.update(
@@ -1156,6 +1202,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
             done: 0,
             cancelled: 0,
             driftAlert: 1,
+            pendingConfirm: 0,
+            waitingPermission: 0,
           },
           nextCursor: null,
         }),
@@ -1314,7 +1362,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       unknown
     >;
     expect(selectedCapTab.props.accessibilityState).toEqual({ selected: true });
-    expect(selectedCapStyle.borderColor).toBe(TEST_THEME.colors.accent);
+    expect(selectedCapStyle.borderColor).toBe(TEST_THEME.colors.border);
     expect(selectedCapStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
 
     void reg;
@@ -1750,6 +1798,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
             done: 0,
             cancelled: 0,
             driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
           },
           nextCursor: null,
         }),
@@ -1833,5 +1883,3163 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     xBotReg.dispose();
     reg.dispose();
+  });
+
+  it("renders linked thread bar & bind menu action, supports editor thread rebind/unbind with explicit null, excludes paseo_archived, and shows reopen hint", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-18T10:00:00.000Z";
+    const secBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "sec-bot-th", name: "Sec Bot" };
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const readBrainCalls: string[] = [];
+    const switchedThreads: string[] = [];
+
+    const activeThr = {
+      threadId: "thr_act_1",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_act_1",
+      title: "Feature Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const softArchThr = {
+      threadId: "thr_arch_soft",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_arch_soft",
+      title: "Old Done Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed" as const,
+    };
+    const deadThr = {
+      threadId: "thr_arch_dead",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_arch_dead",
+      title: "Dead Paseo Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "paseo_archived" as const,
+    };
+
+    const taskWithThread = makeTask({
+      taskId: "tsk_linked_ui",
+      title: "Linked UI Task",
+      status: "in_progress",
+      sourceThreadId: activeThr.threadId,
+      sourceThread: {
+        threadId: activeThr.threadId,
+        botId: activeThr.botId,
+        title: activeThr.title,
+        kind: "human",
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "ready_to_archive",
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: null,
+        relation: "source",
+      },
+      linkedThreads: [
+        {
+          threadId: activeThr.threadId,
+          botId: activeThr.botId,
+          title: activeThr.title,
+          kind: "human",
+          isPrimary: false,
+          pinned: false,
+          lifecycleState: "ready_to_archive",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source",
+        },
+        {
+          threadId: softArchThr.threadId,
+          botId: softArchThr.botId,
+          title: softArchThr.title,
+          kind: "human",
+          isPrimary: false,
+          pinned: false,
+          lifecycleState: "archived",
+          archivedAt: ts,
+          archivedReason: "tasks_completed",
+          autoArchiveAt: null,
+          relation: "link",
+        },
+      ],
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [SAMPLE_BOT_SUMMARY, { ...SAMPLE_BOT_SUMMARY, bot: secBot }],
+        }),
+        readBotBrain: async ({ botId }) => {
+          readBrainCalls.push(botId);
+          return {
+            bot: secBot,
+            hostId: "m4",
+            avatarDataUri: null,
+            soulMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            skills: [],
+            evolutionProposals: [],
+            recentRuns: [],
+            threads: [
+              {
+                threadId: "thr_sec_1",
+                botId: secBot.id,
+                agentId: "ag_sec_1",
+                title: "Sec Thread",
+                isPrimary: true,
+                kind: "human",
+                createdByMemberId: "jerry",
+                createdAt: ts,
+                lastActivityAt: ts,
+              },
+            ],
+            archivedThreads: [],
+            canEdit: true,
+          } as never;
+        },
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [taskWithThread],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: taskWithThread };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          threads={[activeThr]}
+          archivedThreads={[softArchThr, deadThr]}
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // Structured linked-thread bar displays title, kind, lifecycle, +1, and navigates on click
+    const bar = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-linked-thread-tsk_linked_ui",
+    )[0]!;
+    expect(collectText(bar)).toContain("Feature Chat");
+    expect(collectText(bar)).toContain("bots.threadKindHuman");
+    expect(collectText(bar)).toContain("bots.threadLifecycleReady");
+    expect(collectText(bar)).toContain("bots.tasksLinkedThreadsMore");
+    await act(async () => {
+      bar.props.onPress();
+    });
+    expect(switchedThreads).toEqual(["thr_act_1"]);
+
+    // Open menu -> click Bind/change thread -> opens editor with thread choices (paseo_archived excluded)
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-more-btn-tsk_linked_ui")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-bind-thread-btn-tsk_linked_ui",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_act_1"),
+    ).toHaveLength(1);
+    // Archived threads are hidden by default behind Show archived toggle
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_soft"),
+    ).toHaveLength(0);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_dead"),
+    ).toHaveLength(0);
+
+    // Demoted Cancel text link & transparent hairline Advanced options row
+    const cancelBtnStyle = StyleSheet.flatten(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-cancel-btn")[0]!.props.style,
+    ) as { borderWidth?: number; backgroundColor?: string };
+    expect(cancelBtnStyle.borderWidth).toBe(0);
+    expect(cancelBtnStyle.backgroundColor).toBe("transparent");
+    const advStyle = StyleSheet.flatten(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-advanced-toggle")[0]!.props.style,
+    ) as { borderWidth?: number; borderBottomWidth?: number; backgroundColor?: string };
+    expect(advStyle.borderWidth).toBe(0);
+    expect(advStyle.borderBottomWidth).toBe(StyleSheet.hairlineWidth);
+    expect(advStyle.backgroundColor).toBe("transparent");
+
+    // Toggle Show archived reveals soft-archived thread (paseo_archived stays excluded)
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-show-archived-toggle",
+        )
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_soft"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_dead"),
+    ).toHaveLength(0);
+
+    // Selecting soft-archived thread on active task shows reopen hint
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-thread-thr_arch_soft",
+        )
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+
+    // Switching ownerBotId clears selection and fetches target Bot threads
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-owner-sec-bot-th")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(readBrainCalls).toContain("sec-bot-th");
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_sec_1"),
+    ).toHaveLength(1);
+
+    // Switching back to original owner and selecting [No linked thread] submits explicit sourceThreadId: null
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === `bot-task-editor-owner-${SAMPLE_BOT_SUMMARY.bot.id}`,
+        )
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-thread-none")
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    expect(updateCalls[0]?.sourceThreadId).toBeNull();
+
+    await act(async () => panelRenderer.unmount());
+    reg.dispose();
+  });
+
+  it("M2 & M3: clears stale thread choices on owner switch, tightens edit reopen hints, and routes cross-bot thread clicks via openHostBotWorkbench", async () => {
+    const ts = "2026-12-20T00:00:00.000Z";
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+    let resolveDelayedBrain: ((val: unknown) => void) | null = null;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "m4",
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [
+            SAMPLE_BOT_SUMMARY,
+            {
+              ...SAMPLE_BOT_SUMMARY,
+              bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "other-bot-m2", name: "Other Bot" },
+              threads: [],
+            },
+          ],
+        }),
+        readBotBrain: async (input) => {
+          if (input.botId === "other-bot-m2") {
+            return (await new Promise<unknown>((resolve) => {
+              resolveDelayedBrain = resolve;
+            })) as never;
+          }
+          return {
+            bot: SAMPLE_BOT_SUMMARY.bot,
+            hostId: "m4",
+            canEdit: true,
+            soulMarkdown: "",
+            agentsMarkdown: "",
+            userMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            knowledgeDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            threads: [],
+            archivedThreads: [],
+            evolutionProposals: [],
+            skills: [],
+            recentRuns: [],
+          } as never;
+        },
+        openBotWorkbench: (params) => {
+          openWorkbenchCalls.push(params as unknown as Record<string, unknown>);
+        },
+      }),
+    );
+
+    const activeThr = {
+      threadId: "thr_m2_active",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_active",
+      title: "Current Bot Active",
+      isPrimary: true,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const userArchThr = {
+      threadId: "thr_m2_user_arch",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_ua",
+      title: "User Archived Thr",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "user" as const,
+    };
+    const completedArchThr = {
+      threadId: "thr_m2_done_arch",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_da",
+      title: "Completed Archived Thr",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed" as const,
+    };
+
+    // M2 case 1: switching ownerBotId clears stale thread choices BEFORE async readBotBrain resolves
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_active"),
+    ).toHaveLength(1);
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-owner-other-bot-m2",
+        )
+        .props.onPress();
+    });
+    // Before delayed promise resolves, old Bot's thread choice MUST already be cleared
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_active"),
+    ).toHaveLength(0);
+    await act(async () => {
+      resolveDelayedBrain?.({
+        bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "other-bot-m2", name: "Other Bot" },
+        hostId: "m4",
+        canEdit: true,
+        threads: [
+          {
+            threadId: "thr_other_resolved",
+            botId: "other-bot-m2",
+            agentId: "ag_other_res",
+            title: "Other Thread",
+            isPrimary: true,
+            kind: "human",
+            createdByMemberId: "jerry",
+            createdAt: ts,
+            lastActivityAt: ts,
+          },
+        ],
+        archivedThreads: [],
+      });
+      await flushUi();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_other_resolved"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 2: editing task already bound to user-archived thread keeps bound thread visible even before toggle, and hides reopen hint
+    const taskOnUserArch = makeTask({
+      taskId: "tsk_m2_ua",
+      status: "in_progress",
+      sourceThreadId: userArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={taskOnUserArch}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_user_arch"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_done_arch"),
+    ).toHaveLength(0);
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(0);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 3: reopening terminal task on user-archived thread (no rebind) hides hint; revealing archived and rebinding to completed shows hint
+    const doneOnUserArch = makeTask({
+      taskId: "tsk_m2_done_ua",
+      status: "done",
+      sourceThreadId: userArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={doneOnUserArch}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-status-pending")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(0);
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-show-archived-toggle",
+        )
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-editor-thread-thr_m2_done_arch",
+        )
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 4: reopening terminal task already bound to tasks_completed-archived thread (no rebind) shows hint
+    const doneOnCompleted = makeTask({
+      taskId: "tsk_m2_done_tc",
+      status: "done",
+      sourceThreadId: completedArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={doneOnCompleted}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-status-pending")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M3: cross-bot linked thread click inside BotTasksPanel routes via openHostBotWorkbench instead of onSwitchToThread
+    const switchedSameBot: string[] = [];
+    const crossBotTask = makeTask({
+      taskId: "tsk_m3_cross",
+      sourceThreadId: "thr_other_bot_1",
+      sourceThread: {
+        threadId: "thr_other_bot_1",
+        botId: "other-bot-m2",
+        title: "Cross Bot Thread",
+        kind: "human",
+        isPrimary: true,
+        pinned: false,
+        lifecycleState: "active",
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: null,
+        relation: "source",
+      },
+      linkedThreads: [
+        {
+          threadId: "thr_other_bot_1",
+          botId: "other-bot-m2",
+          title: "Cross Bot Thread",
+          kind: "human",
+          isPrimary: true,
+          pinned: false,
+          lifecycleState: "active",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source",
+        },
+      ],
+    });
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={{
+            ...reg.entry,
+            listBotTasks: async () => ({
+              hostId: "m4",
+              tasks: [crossBotTask],
+              counts: {
+                total: 1,
+                active: 1,
+                pending: 1,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
+              },
+              nextCursor: null,
+            }),
+          }}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit={false}
+          threads={[activeThr]}
+          archivedThreads={[]}
+          onSwitchToThread={(tid) => switchedSameBot.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-linked-thread-tsk_m3_cross"),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-tasks-thread-group-open-thr_other_bot_1",
+        )
+        .props.onPress();
+    });
+    expect(switchedSameBot).toEqual([]);
+    expect(openWorkbenchCalls).toEqual([
+      {
+        hostId: "m4",
+        botId: "other-bot-m2",
+        botName: "Other Bot",
+        threadId: "thr_other_bot_1",
+        actorMemberId: "jerry",
+      },
+    ]);
+    await act(async () => panelRenderer.unmount());
+    reg.dispose();
+  });
+
+  it("tiers pending_confirm (neutral), needs_review (red), and waitingPermission (red) in BotTasksPanel and Workbench tabs", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    const listInputs: Array<Record<string, unknown>> = [];
+
+    const permTask = makeTask({
+      taskId: "tsk_perm_ui",
+      title: "Needs Approval Subagent",
+      status: "in_progress",
+      driftState: "none",
+      driftReason: null,
+      sourceThreadId: "thr_perm",
+      executionSummary: {
+        activeCount: 1,
+        terminalCount: 0,
+        failedCount: 0,
+        lastTerminalAt: null,
+        links: [
+          {
+            linkId: "lnk_p1",
+            kind: "agent",
+            targetId: "ag_p1",
+            relation: "executes",
+            targetBotId: "conductor-1",
+            workspaceId: "ws-1",
+            label: "Worker",
+            runtimeStatus: "waiting_permission",
+            pendingPermissions: 2,
+          },
+        ],
+      },
+    });
+    const confirmTask = makeTask({
+      taskId: "tsk_confirm_ui",
+      title: "Clean Finished Subagent",
+      status: "in_progress",
+      driftState: "pending_confirm",
+      driftReason: "execution_finished_unconfirmed",
+      sourceThreadId: "thr_confirm",
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          listInputs.push((input ?? {}) as Record<string, unknown>);
+          return {
+            hostId: "m4",
+            tasks: [permTask, confirmTask],
+            counts: {
+              total: 2,
+              active: 2,
+              pending: 0,
+              inProgress: 2,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 1,
+              waitingPermission: 1,
+            },
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onSwitchToThread={() => {}}
+        />,
+      );
+    });
+    await flushUi();
+
+    const driftChip = panelRenderer.root.find((n) => n.props?.testID === "bot-tasks-filter-drift");
+    expect(StyleSheet.flatten(driftChip.props.style)?.borderColor).toBe(
+      TEST_THEME.colors.statusDanger,
+    );
+    await act(async () => {
+      driftChip.props.onPress();
+    });
+    await flushUi();
+    expect(listInputs.at(-1)).toMatchObject({
+      driftStates: ["needs_review", "pending_confirm"],
+      includeWaitingPermission: true,
+      includeClosed: false,
+    });
+
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-permission-alert-tsk_perm_ui"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-pending-confirm-tsk_confirm_ui"),
+    ).toHaveLength(1);
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-drift-alert-tsk_confirm_ui"),
+    ).toHaveLength(0);
+    const confirmCard = panelRenderer.root.find(
+      (n) => n.props?.testID === "bot-task-item-tsk_confirm_ui",
+    );
+    expect(StyleSheet.flatten(confirmCard.props.style)?.borderColor).toBe(TEST_THEME.colors.border);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+
+    // Workbench red dot stays OFF when only pendingConfirmTaskCount > 0, ON when waitingPermissionTaskCount > 0
+    const wbPendingOnlyReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [
+            {
+              ...SAMPLE_BOT_SUMMARY,
+              activeTaskCount: 1,
+              driftAlertTaskCount: 0,
+              pendingConfirmTaskCount: 1,
+              waitingPermissionTaskCount: 0,
+            },
+          ],
+        }),
+        getBot: async () => ({
+          found: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            activeTaskCount: 1,
+            driftAlertTaskCount: 0,
+            pendingConfirmTaskCount: 1,
+            waitingPermissionTaskCount: 0,
+          },
+        }),
+        readBotBrain: async () => ({
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "- Check CI",
+          coreMemoryBytes: 10,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }),
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [confirmTask],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 1,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+      }),
+    );
+
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{ hostId: "m4", botId: SAMPLE_BOT_SUMMARY.bot.id, actorMemberId: "jerry" }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      wbRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-inspector-drift-dot"),
+    ).toHaveLength(0);
+    expect(
+      wbRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-tasks-drift-dot"),
+    ).toHaveLength(0);
+    await act(async () => {
+      wbRenderer.unmount();
+    });
+    wbPendingOnlyReg.dispose();
+
+    const wbPermReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [
+            {
+              ...SAMPLE_BOT_SUMMARY,
+              activeTaskCount: 1,
+              driftAlertTaskCount: 0,
+              pendingConfirmTaskCount: 0,
+              waitingPermissionTaskCount: 1,
+            },
+          ],
+        }),
+        getBot: async () => ({
+          found: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            activeTaskCount: 1,
+            driftAlertTaskCount: 0,
+            pendingConfirmTaskCount: 0,
+            waitingPermissionTaskCount: 1,
+          },
+        }),
+        readBotBrain: async () => ({
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "- Check CI",
+          coreMemoryBytes: 10,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }),
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [permTask],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 1,
+          },
+          nextCursor: null,
+        }),
+      }),
+    );
+
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{ hostId: "m4", botId: SAMPLE_BOT_SUMMARY.bot.id, actorMemberId: "jerry" }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      wbRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-inspector-drift-dot"),
+    ).toHaveLength(1);
+    expect(
+      wbRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-tasks-drift-dot"),
+    ).toHaveLength(1);
+    await act(async () => {
+      wbRenderer.unmount();
+    });
+    wbPermReg.dispose();
+  });
+
+  it("renders dismissible lingering banner on terminal task close and triggers opt-in archive", async () => {
+    setPlatformOs("ios");
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const activeTask = makeTask({
+      taskId: "tsk_linger_ui",
+      title: "Close With Active Child",
+      status: "in_progress",
+      sourceThreadId: null,
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [activeTask],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          if (input.archiveLingeringAgents) {
+            return {
+              ok: true,
+              task: { ...activeTask, status: "done" },
+              lingeringAgents: [
+                {
+                  agentId: "ag_wait_1",
+                  title: "Permission Child",
+                  workspaceId: "ws-1",
+                  runtimeStatus: "waiting_permission",
+                  linkKind: "agent",
+                  taskId: activeTask.taskId,
+                  archived: true,
+                  protectedReason: null,
+                },
+                {
+                  agentId: "ag_shared_1",
+                  title: "Shared Child",
+                  workspaceId: "ws-1",
+                  runtimeStatus: "running",
+                  linkKind: "agent",
+                  taskId: activeTask.taskId,
+                  archived: false,
+                  protectedReason: "shared_with_active_task",
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            task: { ...activeTask, status: "done" },
+            lingeringAgents: [
+              {
+                agentId: "ag_wait_1",
+                title: "Permission Child",
+                workspaceId: "ws-1",
+                runtimeStatus: "waiting_permission",
+                linkKind: "agent",
+                taskId: activeTask.taskId,
+                archived: false,
+                protectedReason: null,
+              },
+              {
+                agentId: "ag_shared_1",
+                title: "Shared Child",
+                workspaceId: "ws-1",
+                runtimeStatus: "running",
+                linkKind: "agent",
+                taskId: activeTask.taskId,
+                archived: false,
+                protectedReason: "shared_with_active_task",
+              },
+            ],
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_linger_ui")
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-menu-done-btn-tsk_linger_ui")
+        .props.onPress();
+    });
+    await flushUi();
+
+    const banner = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner");
+    expect(banner).toHaveLength(1);
+    const archiveBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-archive-btn");
+    expect(archiveBtn).toHaveLength(1);
+
+    await act(async () => {
+      archiveBtn[0]!.props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)).toMatchObject({
+      taskId: "tsk_linger_ui",
+      archiveLingeringAgents: true,
+    });
+    // Only protected agent remains; archive button disappears, dismiss works
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-archive-btn"),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-dismiss-btn")
+        .props.onPress();
+    });
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("guards lingering banner against bot switch, late dismiss override, and surfaces archive failure/live_unavailable errors", async () => {
+    setPlatformOs("ios");
+    toastMocks.error.mockClear();
+    const botA = SAMPLE_BOT_SUMMARY.bot;
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "bot-b", name: "Bot B" };
+    const taskA = makeTask({
+      taskId: "tsk_race_a",
+      ownerBotId: botA.id,
+      title: "Race Task A",
+      status: "in_progress",
+      sourceThreadId: null,
+    });
+
+    let resolvePendingUpdate!: (val: {
+      ok: boolean;
+      task: BotTaskRecord;
+      lingeringAgents?: Array<{
+        agentId: string;
+        title: string | null;
+        workspaceId: string | null;
+        runtimeStatus: "running" | "unknown";
+        linkKind: "agent";
+        taskId: string;
+        archived: boolean;
+        protectedReason: "live_unavailable" | null;
+        error?: string | null;
+      }>;
+    }) => void;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => ({
+          hostId: "m4",
+          tasks: input?.botId === botA.id ? [taskA] : [],
+          counts: {
+            total: input?.botId === botA.id ? 1 : 0,
+            active: input?.botId === botA.id ? 1 : 0,
+            pending: 0,
+            inProgress: input?.botId === botA.id ? 1 : 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: () =>
+          new Promise((resolve) => {
+            resolvePendingUpdate = resolve;
+          }),
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botA}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    // 1. Slow status update during bot switch does NOT leak lingering banner onto Bot B
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-menu-done-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botB}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_late_a",
+            title: "Late Agent A",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    // 2. Switch back to Bot A, open banner, start archive, click Dismiss while in-flight -> late response does NOT reopen
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botA}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-menu-done-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_dismiss_race",
+            title: "Dismiss Race Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner")).toHaveLength(1);
+
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-archive-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-dismiss-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_dismiss_race",
+            title: "Dismiss Race Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+            error: "timeout",
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    // 3. All-failed / live_unavailable archive keeps banner visible, shows reason/error, and calls toast.error
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-menu-done-btn-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_fail_ui",
+            title: "Fail UI Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-archive-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_fail_ui",
+            title: "Fail UI Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "unknown",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: "live_unavailable",
+          },
+        ],
+      });
+    });
+    await flushUi();
+    const bannerAfterFail = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner");
+    expect(bannerAfterFail).toHaveLength(1);
+    expect(collectText(bannerAfterFail[0]!)).toContain("live_unavailable");
+    expect(toastMocks.error).toHaveBeenCalledWith(
+      expect.stringContaining("bots.tasksLingeringArchiveFailedToast"),
+    );
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("Batch 4.1: switches Received/Outbound direction with stale loadSeq guard, honors tasksDirection focus routing, and navigates bidirectionally across Bots", async () => {
+    setPlatformOs("ios");
+    const listCalls: Array<Record<string, unknown>> = [];
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+
+    const receivedTask = makeTask({
+      taskId: "tsk_recv_1",
+      title: "Inbound From Alpha",
+      requesterKind: "bot",
+      requesterId: "bot:alpha-bot",
+      parentTaskId: "tsk_alpha_parent",
+      rootTaskId: "tsk_alpha_parent",
+      executorKind: "self",
+      executorKinds: ["self"],
+    });
+    const outboundTask = makeTask({
+      taskId: "tsk_out_1",
+      title: "Delegated To Beta",
+      requesterKind: "member",
+      requesterId: "jerry",
+      ownerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+      rootTaskId: "tsk_out_1",
+      rootTaskTitle: "Launch Flow Root",
+      executorKind: "bot",
+      executorKinds: ["bot", "agent"],
+      executorTargetLabel: "Beta Bot",
+      links: [
+        {
+          linkId: "lnk_out_del",
+          taskId: "tsk_out_1",
+          kind: "delegation",
+          targetId: "del_1",
+          hostId: "m4",
+          workspaceId: null,
+          targetBotId: "beta-bot",
+          relation: "delegates",
+          label: "Beta Bot",
+          createdAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+    });
+
+    let resolveSlowReceived!: (val: {
+      hostId: string;
+      tasks: BotTaskRecord[];
+      counts: {
+        total: number;
+        active: number;
+        pending: number;
+        inProgress: number;
+        waiting: number;
+        blocked: number;
+        done: number;
+        cancelled: number;
+        driftAlert: number;
+        pendingConfirm: number;
+        waitingPermission: number;
+        receivedActive: number;
+        outboundActive: number;
+      };
+      legacyUnlinkedDelegations: [];
+      nextCursor: null;
+    }) => void;
+    let firstCall = true;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        openBotWorkbench: (params) => {
+          openWorkbenchCalls.push(params as unknown as Record<string, unknown>);
+        },
+        listBotTasks: async (input) => {
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          if (firstCall) {
+            firstCall = false;
+            return await new Promise((resolve) => {
+              resolveSlowReceived = resolve;
+            });
+          }
+          const isOut = input?.direction === "outbound";
+          return {
+            hostId: "m4",
+            tasks: isOut ? [outboundTask] : [receivedTask],
+            counts: {
+              total: 2,
+              active: 1,
+              pending: 1,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 1,
+              outboundActive: 1,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+
+    // Switch immediately to Outbound before slow Received resolves
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-outbound")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(listCalls.at(-1)?.direction).toBe("outbound");
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+
+    // Late Received response MUST be ignored
+    await act(async () => {
+      resolveSlowReceived({
+        hostId: "m4",
+        tasks: [receivedTask],
+        counts: {
+          total: 1,
+          active: 1,
+          pending: 1,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 1,
+          outboundActive: 1,
+        },
+        legacyUnlinkedDelegations: [],
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_recv_1"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+
+    // Jump to target Bot from Outbound task
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-jump-target-tsk_out_1")
+        .props.onPress();
+    });
+    expect(openWorkbenchCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "beta-bot",
+        inspectorTab: "tasks",
+        tasksDirection: "received",
+        focusTaskId: "tsk_out_1",
+      }),
+    );
+
+    // Switch to Received and jump back to caller Bot
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-received")
+        .props.onPress();
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-jump-caller-tsk_recv_1")
+        .props.onPress();
+    });
+    expect(openWorkbenchCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "alpha-bot",
+        inspectorTab: "tasks",
+        tasksDirection: "outbound",
+        focusTaskId: "tsk_alpha_parent",
+      }),
+    );
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+
+    // BotWorkbenchScreen honors params.tasksDirection and live requestFocusBotTask direction
+    const wbReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        getBot: async () => ({ found: true, summary: SAMPLE_BOT_SUMMARY }),
+        readBotBrain: async () => ({
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }),
+        listBotTasks: async (input) => {
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          return {
+            hostId: "m4",
+            tasks: input?.direction === "outbound" ? [outboundTask] : [receivedTask],
+            counts: {
+              total: 2,
+              active: 1,
+              pending: 1,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 1,
+              outboundActive: 1,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{
+            hostId: "m4",
+            botId: SAMPLE_BOT_SUMMARY.bot.id,
+            actorMemberId: "jerry",
+            inspectorTab: "tasks",
+            tasksDirection: "outbound",
+          }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(wbRenderer.root, "bot-task-item-tsk_out_1")).toHaveLength(1);
+    await act(async () => {
+      wbRenderer.unmount();
+    });
+    wbReg.dispose();
+    reg.dispose();
+  });
+
+  it("Batch 4.2: groups Received by source thread with trigger sources & runtime state, groups Outbound by rootTaskId, and handles collapsible Unattached Legacy Delegations + Attach to Root", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-22T09:00:00.000Z";
+    const switchedThreads: string[] = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const makeBrief = (
+      threadId: string,
+      title: string,
+      kind: "human" | "delegation" | "schedule",
+    ) => ({
+      threadId,
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      title,
+      kind,
+      isPrimary: false,
+      pinned: false,
+      lifecycleState: "active" as const,
+      archivedAt: null,
+      archivedReason: null,
+      autoArchiveAt: null,
+      relation: "source" as const,
+    });
+
+    const userTask = makeTask({
+      taskId: "tsk_grp_user",
+      title: "User Task",
+      sourceThreadId: "thr_user",
+      sourceThread: makeBrief("thr_user", "User Chat", "human"),
+      linkedThreads: [makeBrief("thr_user", "User Chat", "human")],
+      requesterKind: "member",
+    });
+    const delTask = makeTask({
+      taskId: "tsk_grp_del",
+      title: "Delegated Task",
+      sourceThreadId: "thr_del",
+      sourceThread: makeBrief("thr_del", "Delegate Thread", "delegation"),
+      linkedThreads: [makeBrief("thr_del", "Delegate Thread", "delegation")],
+      requesterKind: "bot",
+      requesterId: "bot:caller-bot",
+    });
+    const schedTask = makeTask({
+      taskId: "tsk_grp_sched",
+      title: "Nightly Cron Task",
+      sourceThreadId: "thr_sched",
+      sourceThread: makeBrief("thr_sched", "Cron Thread", "schedule"),
+      linkedThreads: [makeBrief("thr_sched", "Cron Thread", "schedule")],
+      requesterKind: "schedule",
+    });
+    const evtTask = makeTask({
+      taskId: "tsk_grp_evt",
+      title: "Webhook Event Task",
+      sourceThreadId: "thr_evt",
+      sourceThread: makeBrief("thr_evt", "Event Thread", "schedule"),
+      linkedThreads: [makeBrief("thr_evt", "Event Thread", "schedule")],
+      requesterKind: "event",
+    });
+
+    const rootA = makeTask({
+      taskId: "tsk_root_a",
+      rootTaskId: "tsk_root_a",
+      rootTaskTitle: "Cutover Root",
+      title: "Cutover Root",
+      outboundGroupKind: "root",
+      executorKind: "bot",
+      executorKinds: ["bot"],
+    });
+    const legacyO2 = makeTask({
+      taskId: "tsk_legacy_o2",
+      rootTaskId: "tsk_legacy_o2",
+      title: "Orphan O2 Task",
+      outboundGroupKind: "unattached_legacy",
+      executorKind: "bot",
+      executorKinds: ["bot"],
+    });
+    const legacyO1 = {
+      delegationId: "del_legacy_o1",
+      callerAgentId: "ag_caller",
+      callerWorkspaceId: null,
+      callerTitle: null,
+      callerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+      botId: "target-bot",
+      botName: "Target Bot",
+      botThreadId: "thr_target_1",
+      botAgentId: "ag_target_1",
+      actorMemberId: "jerry",
+      taskSummary: "Historical unlinked review",
+      mode: "auto" as const,
+      status: "completed" as const,
+      verdict: "approve" as const,
+      resultSummary: "Looks good",
+      callbackDelivered: true,
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: ts,
+      attemptIndex: 1,
+      durationMs: 4200,
+    };
+
+    const threadSummaries = [
+      {
+        threadId: "thr_user",
+        botId: SAMPLE_BOT_SUMMARY.bot.id,
+        agentId: "ag_u",
+        title: "User Chat",
+        isPrimary: true,
+        kind: "human" as const,
+        liveStatus: "running" as const,
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      },
+      {
+        threadId: "thr_del",
+        botId: SAMPLE_BOT_SUMMARY.bot.id,
+        agentId: "ag_d",
+        title: "Delegate Thread",
+        isPrimary: false,
+        kind: "delegation" as const,
+        liveStatus: "needs_input" as const,
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      },
+    ];
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          if (input?.direction === "outbound") {
+            return {
+              hostId: "m4",
+              tasks: [rootA, legacyO2],
+              counts: {
+                total: 2,
+                active: 2,
+                pending: 2,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
+                receivedActive: 4,
+                outboundActive: 2,
+              },
+              legacyUnlinkedDelegations: [legacyO1],
+              nextCursor: null,
+            };
+          }
+          return {
+            hostId: "m4",
+            tasks: [userTask, delTask, schedTask, evtTask],
+            counts: {
+              total: 4,
+              active: 4,
+              pending: 4,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: 4,
+              outboundActive: 2,
+            },
+            legacyUnlinkedDelegations: [],
+            nextCursor: null,
+          };
+        },
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: { ...legacyO2, parentTaskId: input.parentTaskId ?? null } };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          threads={threadSummaries}
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // All 4 trigger sources + live runtime status rendered
+    const userHdr = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-tasks-thread-group-open-thr_user",
+    )[0]!;
+    expect(collectText(userHdr)).toContain("bots.tasksTriggerUser");
+    expect(collectText(userHdr)).toContain("botGraph.runtimeStatusRunning");
+    await act(async () => {
+      userHdr.props.onPress();
+    });
+    expect(switchedThreads).toEqual(["thr_user"]);
+
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_del")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerDelegation");
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_sched")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerSchedule");
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-group-open-thr_evt")[0]!,
+      ),
+    ).toContain("bots.tasksTriggerEvent");
+
+    // Switch to Outbound -> root group visible, legacy section collapsed by default
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-outbound")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-tasks-root-group-toggle-tsk_root_a"),
+    ).toHaveLength(1);
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-legacy-group-body"),
+    ).toHaveLength(0);
+
+    // Expand legacy group -> Class O2 & Class O1 appear, attach to root works
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-legacy-group-toggle")
+        .props.onPress();
+    });
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_legacy_o2")).toHaveLength(
+      1,
+    );
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-legacy-delegation-del_legacy_o1"),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-attach-root-btn-tsk_legacy_o2",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-attach-root-modal")).toHaveLength(1);
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-attach-candidate-tsk_root_a",
+        )
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-attach-root-confirm-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[0]).toEqual(
+      expect.objectContaining({
+        actorMemberId: "jerry",
+        taskId: "tsk_legacy_o2",
+        parentTaskId: "tsk_root_a",
+      }),
+    );
+
+    // Read-only viewer hides Attach to Root button
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId={null}
+          canEdit={false}
+          threads={threadSummaries}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-attach-root-btn-tsk_legacy_o2",
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("Batch 4.3: renders dual-lane progress, Pending Rollup, PR #69 R1 LOW redaction, child chips, 3-section detail with checklist/note/delegations/reopens, read-only guard, and progress_note timeline card", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-22T10:00:00.000Z";
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const rootTask = makeTask({
+      taskId: "tsk_prog_root",
+      rootTaskId: "tsk_prog_root",
+      title: "Multi-Root Rollup",
+      status: "in_progress",
+      driftState: "pending_confirm",
+      driftReason: "subtree_finished_unconfirmed",
+      executorKind: "bot",
+      executorKinds: ["bot", "agent"],
+      executorTargetLabel: "QA Bot",
+      delegationDepth: 2,
+      delegationDepthLimitReached: true,
+      delegationRunCount: 2,
+      reopenCount: 1,
+      openspecRef: "step-4b-ui",
+      acceptanceCriteria: [
+        { id: "ac_1", text: "Verify dual bars", done: false, doneAt: null, doneBy: null },
+      ],
+      deliverables: [
+        {
+          deliverableId: "deliv_1",
+          taskId: "tsk_prog_root",
+          kind: "pr",
+          label: "PR #70",
+          ref: "https://git.acme.example/acme/app/pull/70",
+          createdBy: "jerry",
+          createdAt: ts,
+        },
+      ],
+      progress: {
+        self: {
+          acceptanceTotal: 1,
+          acceptanceDone: 0,
+          lastNote: { at: ts, by: "jerry", text: "Waiting final sign-off" },
+        },
+        subtree: {
+          total: 4,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 2,
+          done: 1,
+          cancelled: 1,
+          failed: 0,
+          effectiveTotal: 3,
+          blockedReasons: [], // Redacted server payload -> must show generic count only!
+          settled: false,
+          stuck: true,
+        },
+        execution: {
+          agentActive: 1,
+          agentTerminal: 2,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 1,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const childTask = makeTask({
+      taskId: "tsk_prog_child",
+      rootTaskId: "tsk_prog_root",
+      parentTaskId: "tsk_prog_root",
+      title: "Private-Free Child",
+      status: "in_progress",
+      progress: {
+        self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+        subtree: {
+          total: 1,
+          pending: 0,
+          inProgress: 1,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          failed: 0,
+          effectiveTotal: 1,
+          blockedReasons: [],
+          settled: false,
+          stuck: false,
+        },
+        execution: {
+          agentActive: 1,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    // Ensure private subtask title/reason never leaks even if a stale local object exists
+    const privateSecretText = "TOP_SECRET_PRIVATE_SUBTASK_REASON";
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [rootTask, childTask],
+          counts: {
+            total: 2,
+            active: 2,
+            pending: 0,
+            inProgress: 2,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 1,
+            waitingPermission: 0,
+            receivedActive: 2,
+            outboundActive: 0,
+          },
+          legacyUnlinkedDelegations: [],
+          nextCursor: null,
+        }),
+        getBotTask: async ({ taskId }) => ({
+          found: true,
+          canEdit: true,
+          detail: {
+            task: taskId === rootTask.taskId ? rootTask : childTask,
+            parentTask: null,
+            childTasks: [
+              {
+                taskId: "tsk_prog_child",
+                title: "Private-Free Child",
+                status: "in_progress",
+                ownerBotId: "qa-bot",
+                driftState: "none",
+              },
+            ],
+            delegations: [],
+            outboundDelegations: [
+              {
+                delegationId: "del_run_1",
+                callerAgentId: "ag_bot_1",
+                callerWorkspaceId: null,
+                callerTitle: null,
+                callerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+                callerTaskId: rootTask.taskId,
+                botId: "qa-bot",
+                botName: "QA Bot",
+                botThreadId: "thr_qa_1",
+                botAgentId: "ag_qa_1",
+                actorMemberId: "jerry",
+                taskSummary: "Run smoke checks",
+                mode: "auto",
+                status: "completed",
+                verdict: "approve",
+                resultSummary: "All checks green",
+                callbackDelivered: true,
+                taskId: "tsk_qa_child",
+                createdAt: ts,
+                updatedAt: ts,
+                completedAt: ts,
+                attemptIndex: 1,
+                durationMs: 12500,
+              },
+            ],
+            completedItems: [
+              {
+                id: "ci_1",
+                source: "deliverable",
+                kind: "pr",
+                label: "PR #70",
+                ref: "https://git.acme.example/acme/app/pull/70",
+                taskId: rootTask.taskId,
+                createdAt: ts,
+                isPriorAttempt: true,
+              },
+            ],
+            events: [
+              {
+                eventId: "ev_note_1",
+                taskId: rootTask.taskId,
+                eventKind: "progress_note",
+                actorKind: "member",
+                actorId: "jerry",
+                fromStatus: null,
+                toStatus: null,
+                fromBotId: null,
+                toBotId: null,
+                summary: "Waiting final sign-off",
+                detailJson: null,
+                createdAt: ts,
+              },
+              {
+                eventId: "ev_reopen_1",
+                taskId: rootTask.taskId,
+                eventKind: "status_changed",
+                actorKind: "system",
+                actorId: null,
+                fromStatus: "done",
+                toStatus: "in_progress",
+                fromBotId: null,
+                toBotId: null,
+                summary: "Reopened for regression fix",
+                detailJson: JSON.stringify({ reopen: true }),
+                createdAt: ts,
+              },
+            ],
+          },
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: rootTask };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    // Primary executor badge + secondary +Agent + depth-2 limit + Pending Rollup + cancelled chip + PR #69 R1 LOW generic blocker
+    const rootCard = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_prog_root")[0]!;
+    expect(collectText(rootCard)).toContain("bots.tasksExecutorBotToTarget");
+    expect(collectText(rootCard)).toContain("bots.tasksExecutorSecondaryAgent");
+    expect(findAllByTestIdUnique(rootCard, "bot-task-depth-limit-tsk_prog_root")).toHaveLength(1);
+    expect(findAllByTestIdUnique(rootCard, "bot-task-pending-rollup-tsk_prog_root")).toHaveLength(
+      1,
+    );
+    expect(findAllByTestIdUnique(rootCard, "bot-task-cancelled-chip-tsk_prog_root")).toHaveLength(
+      1,
+    );
+    expect(
+      findAllByTestIdUnique(rootCard, "bot-task-subtree-blocker-generic-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      rootCard.findAll((n) => n.props?.testID === "bot-task-subtree-blocker-tsk_prog_root"),
+    ).toHaveLength(0);
+    expect(collectText(rootCard)).not.toContain(privateSecretText);
+
+    // Single unified Tasks progress bar + plain-text Runs subtitle
+    expect(findAllByTestIdUnique(rootCard, "bot-task-progress-bar-tsk_prog_root")).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(rootCard, "bot-task-progress-tasks-label-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(rootCard, "bot-task-progress-runs-subtitle-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksProgressRunsSubtitle");
+
+    // Child row Self + Subtree chips
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-progress-child-tsk_prog_child"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-child-subtree-chip-tsk_prog_child"),
+    ).toHaveLength(1);
+
+    // 3-level nested Completed Items toggle and Auto-backfilled jargon are hidden in collapsed state
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-root-completed-toggle-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+    expect(collectText(rootCard)).not.toContain("bots.tasksAutoBackfillBadge");
+
+    // Expand full 3-section detail view
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-expand-btn-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-self-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-subtree-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksPriorDeliveryBadge");
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-reopens-tsk_prog_root"),
+    ).toHaveLength(1);
+
+    // Writer can toggle checklist item and submit progress_note
+    await act(async () => {
+      await panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-task-criterion-toggle-tsk_prog_root-ac_1",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)?.acceptanceCriteria).toEqual([
+      { id: "ac_1", text: "Verify dual bars", done: true, doneAt: null, doneBy: null },
+    ]);
+
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-progress-note-input-tsk_prog_root")
+        .props.onChangeText("Smoke checks green");
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === "bot-task-progress-note-submit-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_prog_root",
+        progressNote: "Smoke checks green",
+      }),
+    );
+
+    // Zero nested Pressables with detail open
+    for (const p of panelRenderer.root.findAll((n) => n.type === Pressable)) {
+      expect(p.findAll((n) => n !== p && n.type === Pressable)).toHaveLength(0);
+    }
+
+    // Read-only viewer hides checklist toggle & progress_note controls
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId={null}
+          canEdit={false}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-criterion-toggle-tsk_prog_root-ac_1",
+      ),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-progress-note-input-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-progress-note-submit-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+
+    // BotTaskTimelineCard renders progress_note compactly in a single row without nested Pressables
+    let cardRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      cardRenderer = TestRenderer.create(
+        <BotTaskTimelineCard
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 800, height: 600 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          agentId="ag_bot_1"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+            version: TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+            data: {
+              taskId: "tsk_note_1",
+              rootTaskId: "tsk_note_1",
+              botId: "conductor-1",
+              title: "Release cutover",
+              action: "progress_note",
+              status: "in_progress",
+              priority: "normal",
+              autoCreated: false,
+              summarySnippet: "Build green on staging",
+              blockedReason: null,
+              deliverablesPreview: [],
+              eventAt: ts,
+            },
+          }}
+        />,
+      );
+    });
+    const notePressables = cardRenderer.root.findAll((n) => n.type === Pressable);
+    expect(notePressables).toHaveLength(2);
+    for (const p of notePressables) {
+      expect(p.findAll((n) => n !== p && n.type === Pressable)).toHaveLength(0);
+    }
+    expect(collectText(cardRenderer.root)).toContain("bots.taskCardActionProgressNote");
+    expect(collectText(cardRenderer.root)).toContain("Release cutover · Build green on staging");
+    expect(collectText(cardRenderer.root)).not.toContain("tsk_note_1");
+    await act(async () => {
+      cardRenderer.unmount();
+    });
+  });
+
+  it("Batch 4.4: migrates acceptanceCriteria union reading, dirty compare, round-trip preservation, and explicit clear in BotTaskEditorModal", async () => {
+    setPlatformOs("ios");
+    expect(
+      extractCriterionTextList([
+        "Legacy item",
+        { id: "ac_obj", text: "Object item", done: true },
+        { text: "  Trimmed item  " },
+      ]),
+    ).toEqual(["Legacy item", "Object item", "Trimmed item"]);
+
+    expect(
+      mapCriterionLinesPreservingState(
+        ["Object item", "Brand new line"],
+        [
+          {
+            id: "ac_obj",
+            text: "Object item",
+            done: true,
+            doneAt: "2026-12-20T08:00:00.000Z",
+            doneBy: "jerry",
+          },
+          { id: "ac_old", text: "Removed line", done: false, doneAt: null, doneBy: null },
+        ],
+      ),
+    ).toEqual([
+      {
+        id: "ac_obj",
+        text: "Object item",
+        done: true,
+        doneAt: "2026-12-20T08:00:00.000Z",
+        doneBy: "jerry",
+      },
+      { text: "Brand new line", done: false },
+    ]);
+
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: makeTask({ taskId: input.taskId }) };
+        },
+      }),
+    );
+
+    const mixedTask = makeTask({
+      taskId: "tsk_ac_union",
+      title: "Union Criteria Task",
+      acceptanceCriteria: [
+        "Legacy text line" as unknown as BotTaskRecord["acceptanceCriteria"][number],
+        {
+          id: "ac_keep",
+          text: "Checked criterion",
+          done: true,
+          doneAt: "2026-12-21T10:00:00.000Z",
+          doneBy: "alice",
+        },
+      ],
+    });
+
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={mixedTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    const criteriaInput = modalRenderer.root.find(
+      (n) => n.props?.testID === "bot-task-editor-criteria-input",
+    );
+    expect(criteriaInput.props.value).toBe("Legacy text line\nChecked criterion");
+    expect(criteriaInput.props.value).not.toContain("[object Object]");
+
+    // Whitespace / blank-line noise only -> dirty compare omits acceptanceCriteria from PATCH
+    await act(async () => {
+      criteriaInput.props.onChangeText("  Legacy text line  \n\nChecked criterion\n");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect("acceptanceCriteria" in updateCalls[0]!).toBe(false);
+
+    // Adding one line preserves id/done/doneAt/doneBy on unchanged line
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-criteria-input")
+        .props.onChangeText("Legacy text line\nChecked criterion\nAdded check");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[1]?.acceptanceCriteria).toEqual([
+      { id: "ac_0", text: "Legacy text line", done: false, doneAt: null, doneBy: null },
+      {
+        id: "ac_keep",
+        text: "Checked criterion",
+        done: true,
+        doneAt: "2026-12-21T10:00:00.000Z",
+        doneBy: "alice",
+      },
+      { text: "Added check", done: false },
+    ]);
+
+    // Clearing all lines submits explicit empty array
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-criteria-input")
+        .props.onChangeText("   \n  ");
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[2]?.acceptanceCriteria).toEqual([]);
+
+    await act(async () => {
+      modalRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("Batch 1 UX: single status pill, no idle group pill, linkedThreadBar dedupe, unified counts, directional executor verbs, no running Mark Done or refresh btn", async () => {
+    setPlatformOs("web");
+    const ts = "2026-12-22T10:00:00.000Z";
+    const activeCountReports: number[] = [];
+    const switchedThreads: string[] = [];
+
+    const makeBrief = (
+      threadId: string,
+      title: string,
+      lifecycleState: "active" | "ready_to_archive" | "archived",
+      relation: "source" | "link" = "source",
+    ) => ({
+      threadId,
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      title,
+      kind: "human" as const,
+      isPrimary: false,
+      pinned: false,
+      lifecycleState,
+      archivedAt: lifecycleState === "archived" ? ts : null,
+      archivedReason: lifecycleState === "archived" ? ("user" as const) : null,
+      autoArchiveAt: null,
+      relation,
+    });
+
+    const runningActiveRuntime = makeTask({
+      taskId: "tsk_b1_active_rt",
+      title: "Active Runtime Task",
+      status: "in_progress",
+      sourceThreadId: "thr_b1_idle",
+      sourceThread: makeBrief("thr_b1_idle", "Idle Thread", "active"),
+      linkedThreads: [makeBrief("thr_b1_idle", "Idle Thread", "active")],
+      executorKind: "bot",
+      executorTargetLabel: "QA Bot",
+      executionSummary: {
+        activeCount: 1,
+        terminalCount: 0,
+        failedCount: 0,
+        lastTerminalAt: null,
+        links: [],
+      },
+    });
+
+    const settledRunning = makeTask({
+      taskId: "tsk_b1_settled_rt",
+      title: "Settled Runtime Task",
+      status: "in_progress",
+      driftState: "pending_confirm",
+      sourceThreadId: "thr_b1_arch",
+      sourceThread: makeBrief("thr_b1_arch", "Archived Thread", "archived"),
+      linkedThreads: [
+        makeBrief("thr_b1_arch", "Archived Thread", "archived"),
+        makeBrief("thr_b1_extra", "Extra Thread", "active", "link"),
+      ],
+      executorKind: "agent",
+      executorTargetLabel: "Smoke Runner",
+      executionSummary: {
+        activeCount: 0,
+        terminalCount: 2,
+        failedCount: 0,
+        lastTerminalAt: ts,
+        links: [],
+      },
+    });
+
+    const noThreadRunning = makeTask({
+      taskId: "tsk_b1_member",
+      title: "Member Handoff Task",
+      status: "in_progress",
+      sourceThreadId: "thr_b1_unlinked",
+      sourceThread: null,
+      linkedThreads: [],
+      executorKind: "member",
+      executorTargetLabel: "Carol Wu",
+      requesterKind: "bot",
+      requesterId: "bot:caller-bot",
+    });
+
+    const fallbackNoTarget = makeTask({
+      taskId: "tsk_b1_fallback",
+      title: "Fallback Bot Executor",
+      status: "waiting",
+      sourceThreadId: null,
+      executorKind: "bot",
+      executorTargetLabel: null,
+    });
+
+    const outboundTask = makeTask({
+      taskId: "tsk_b1_out",
+      title: "Outbound Task",
+      status: "in_progress",
+      sourceThreadId: "thr_b1_idle",
+      sourceThread: makeBrief("thr_b1_idle", "Idle Thread", "active"),
+      linkedThreads: [makeBrief("thr_b1_idle", "Idle Thread", "active")],
+      outboundGroupKind: "root",
+      executorKind: "bot",
+      executorTargetLabel: "Ops Bot",
+    });
+
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "bot-b-stale", name: "Bot B" };
+    let resolveSlowBotA!: (
+      val: Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>,
+    ) => void;
+    let delayBotA = false;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        updateBotTask: async (input) => ({
+          ok: true,
+          task: makeTask({ taskId: input.taskId, status: input.status ?? "done" }),
+        }),
+        listBotTasks: async (input) => {
+          if (delayBotA && input?.botId === SAMPLE_BOT_SUMMARY.bot.id) {
+            return await new Promise<
+              Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>
+            >((resolve) => {
+              resolveSlowBotA = resolve;
+            });
+          }
+          if (input?.botId === botB.id) {
+            return {
+              hostId: "m4",
+              tasks: [],
+              counts: {
+                total: 0,
+                active: 0,
+                pending: 0,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
+                receivedActive: 0,
+                outboundActive: 0,
+              },
+              nextCursor: null,
+            };
+          }
+          const isOut = input?.direction === "outbound";
+          return {
+            hostId: "m4",
+            tasks: isOut
+              ? [outboundTask]
+              : [runningActiveRuntime, settledRunning, noThreadRunning, fallbackNoTarget],
+            counts: {
+              total: 5,
+              active: isOut ? 2 : 4,
+              pending: 0,
+              inProgress: 3,
+              waiting: 1,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 1,
+              waitingPermission: 0,
+              receivedActive: 4,
+              outboundActive: 6,
+            },
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          threads={[
+            {
+              threadId: "thr_b1_idle",
+              botId: SAMPLE_BOT_SUMMARY.bot.id,
+              agentId: "ag_idle",
+              title: "Idle Thread",
+              isPrimary: false,
+              kind: "human",
+              liveStatus: "idle",
+              createdByMemberId: "jerry",
+              createdAt: ts,
+              lastActivityAt: ts,
+            },
+          ]}
+          archivedThreads={[
+            {
+              threadId: "thr_b1_arch",
+              botId: SAMPLE_BOT_SUMMARY.bot.id,
+              agentId: "ag_arch",
+              title: "Archived Thread",
+              isPrimary: false,
+              kind: "human",
+              archivedAt: ts,
+              archivedReason: "user",
+              createdByMemberId: "jerry",
+              createdAt: ts,
+              lastActivityAt: ts,
+            },
+          ]}
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // P1-2: no manual refresh button, plain direction labels without parenthesized counts
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-refresh-btn"),
+    ).toHaveLength(0);
+    expect(
+      collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-direction-received")[0]!),
+    ).toBe("bots.tasksDirectionReceived");
+    expect(
+      collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-direction-outbound")[0]!),
+    ).toBe("bots.tasksDirectionOutbound");
+    expect(
+      collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+    ).toBe("bots.tasksFilterActive (4)");
+
+    // Unified active count reports strictly receivedActive=4 (outboundActive=6 stays on Outbound tab)
+    expect(activeCountReports).toEqual([4]);
+
+    // P0-1: active runtime badge replaces task status miniBadge (only 1 pill)
+    const activeCard = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-item-tsk_b1_active_rt",
+    )[0]!;
+    expect(
+      findAllByTestIdUnique(activeCard, "bot-task-runtime-badge-tsk_b1_active_rt"),
+    ).toHaveLength(1);
+    expect(collectText(activeCard)).not.toContain("bots.tasksStatusInProgress");
+    // P0-1: same-thread linkedThreadBar hidden in Received
+    expect(
+      activeCard.findAll((n) => n.props?.testID === "bot-task-linked-thread-tsk_b1_active_rt"),
+    ).toHaveLength(0);
+    // P0-1: idle group header suppresses Idle pill and active lifecycle chip
+    const idleHeader = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-tasks-thread-group-open-thr_b1_idle",
+    )[0]!;
+    expect(collectText(idleHeader)).not.toContain("botGraph.runtimeStatusIdle");
+    expect(collectText(idleHeader)).not.toContain("bots.threadLifecycleActive");
+
+    // P0-1: settled runtime chip suppressed -> falls back to task status miniBadge
+    const settledCard = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-item-tsk_b1_settled_rt",
+    )[0]!;
+    expect(
+      settledCard.findAll((n) => n.props?.testID === "bot-task-runtime-badge-tsk_b1_settled_rt"),
+    ).toHaveLength(0);
+    expect(collectText(settledCard)).toContain("bots.tasksStatusInProgress");
+    // P0-1: multi-thread card still shows linkedThreadBar + archived chip
+    const multiBar = findAllByTestIdUnique(
+      settledCard,
+      "bot-task-linked-thread-tsk_b1_settled_rt",
+    )[0]!;
+    expect(collectText(multiBar)).toContain("bots.threadLifecycleUserArchived");
+    // P0-1: archived group header shows archived chip
+    const archHeader = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-tasks-thread-group-open-thr_b1_arch",
+    )[0]!;
+    expect(collectText(archHeader)).toContain("bots.threadLifecycleUserArchived");
+
+    // P0-2: directional executor badges + fallback when target absent
+    expect(
+      collectText(
+        findAllByTestIdUnique(activeCard, "bot-task-executor-badge-tsk_b1_active_rt")[0]!,
+      ).trim(),
+    ).toBe("bots.tasksExecutorBotToTarget");
+    expect(
+      collectText(
+        findAllByTestIdUnique(settledCard, "bot-task-executor-badge-tsk_b1_settled_rt")[0]!,
+      ).trim(),
+    ).toBe("bots.tasksExecutorAgentToTarget");
+    const memberCard = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_b1_member")[0]!;
+    expect(
+      collectText(
+        findAllByTestIdUnique(memberCard, "bot-task-executor-badge-tsk_b1_member")[0]!,
+      ).trim(),
+    ).toBe("bots.tasksExecutorMemberToTarget");
+    const fallbackCard = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-item-tsk_b1_fallback",
+    )[0]!;
+    expect(
+      collectText(
+        findAllByTestIdUnique(fallbackCard, "bot-task-executor-badge-tsk_b1_fallback")[0]!,
+      ).trim(),
+    ).toBe("bots.tasksExecutorBot");
+
+    // P1-1: no primary-done on running task, confirm-done promoted to accent fill, jump + open-thread share same actionRow
+    expect(
+      memberCard.findAll((n) => n.props?.testID === "bot-task-primary-done-tsk_b1_member"),
+    ).toHaveLength(0);
+    const callerJump = findAllByTestIdUnique(memberCard, "bot-task-jump-caller-tsk_b1_member")[0]!;
+    const openThreadJump = findAllByTestIdUnique(
+      memberCard,
+      "bot-task-open-thread-tsk_b1_member",
+    )[0]!;
+    expect(callerJump.parent).toBe(openThreadJump.parent);
+    const confirmDoneBtn = findAllByTestIdUnique(
+      settledCard,
+      "bot-task-confirm-done-tsk_b1_settled_rt",
+    )[0]!;
+    expect(StyleSheet.flatten(confirmDoneBtn.props.style)).toMatchObject({
+      backgroundColor: TEST_THEME.colors.accent,
+      borderColor: TEST_THEME.colors.accent,
+    });
+
+    // P0-4: web outlineStyle: none applied on direction/filter/header buttons
+    const recvStyle = StyleSheet.flatten(
+      findAllByTestIdUnique(panelRenderer.root, "bot-tasks-direction-received")[0]!.props.style,
+    ) as Record<string, unknown>;
+    expect(recvStyle.outlineStyle).toBe("none");
+
+    // Switch to Outbound -> Active chip switches to outboundActive (6), linkedThreadBar shown without green Active
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-outbound")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+    ).toBe("bots.tasksFilterActive (6)");
+    const outboundCard = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_b1_out")[0]!;
+    const outBar = findAllByTestIdUnique(outboundCard, "bot-task-linked-thread-tsk_b1_out")[0]!;
+    expect(collectText(outBar)).not.toContain("bots.threadLifecycleActive");
+
+    // Stale Bot A response after switching to Bot B must NOT invoke onActiveTaskCountChange with stale count
+    delayBotA = true;
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-direction-received")
+        .props.onPress();
+    });
+    const reportsBeforeSwitch = activeCountReports.length;
+    delayBotA = false;
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botB}
+          actorMemberId="jerry"
+          canEdit
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      resolveSlowBotA({
+        hostId: "m4",
+        tasks: [runningActiveRuntime],
+        counts: {
+          total: 99,
+          active: 99,
+          pending: 0,
+          inProgress: 99,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 99,
+          outboundActive: 99,
+        },
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(activeCountReports.slice(reportsBeforeSwitch)).not.toContain(99);
+    expect(activeCountReports.at(-1)).toBe(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("drops late listBotTasks response after hostEntry.hostId changes with the same bot.id", async () => {
+    setPlatformOs("ios");
+    const activeCountReports: number[] = [];
+    let resolveHostA!: (
+      val: Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>,
+    ) => void;
+
+    const regA = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "host-a",
+        listBotTasks: async () =>
+          await new Promise((resolve) => {
+            resolveHostA = resolve;
+          }),
+      }),
+    );
+    const regB = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "host-b",
+        listBotTasks: async () => ({
+          hostId: "host-b",
+          tasks: [],
+          counts: {
+            total: 2,
+            active: 2,
+            pending: 0,
+            inProgress: 2,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+            receivedActive: 2,
+            outboundActive: 1,
+          },
+          nextCursor: null,
+        }),
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={regA.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+
+    // Switch host with same bot.id before host-a resolves
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={regB.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onActiveTaskCountChange={(count) => activeCountReports.push(count)}
+        />,
+      );
+    });
+    await flushUi();
+    expect(activeCountReports).toEqual([2]);
+
+    await act(async () => {
+      resolveHostA({
+        hostId: "host-a",
+        tasks: [],
+        counts: {
+          total: 77,
+          active: 77,
+          pending: 0,
+          inProgress: 77,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+          receivedActive: 77,
+          outboundActive: 77,
+        },
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(activeCountReports).toEqual([2]);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    regA.dispose();
+    regB.dispose();
+  });
+
+  it("uses neutral outer border with 3px left accent bar, softens alert boxes, and shows retryable loadError states", async () => {
+    setPlatformOs("web");
+    let shouldFail = true;
+    const permTask = makeTask({
+      taskId: "tsk_soft_perm",
+      title: "Needs permission",
+      status: "in_progress",
+      executionSummary: {
+        activeCount: 1,
+        terminalCount: 0,
+        failedCount: 0,
+        lastTerminalAt: null,
+        links: [
+          {
+            linkId: "lnk_soft_1",
+            kind: "agent",
+            targetId: "ag_perm",
+            relation: "executes",
+            targetBotId: SAMPLE_BOT_SUMMARY.bot.id,
+            workspaceId: "ws-1",
+            label: "Worker",
+            runtimeStatus: "waiting_permission",
+            pendingPermissions: 1,
+          },
+        ],
+      },
+    });
+    const hostReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => {
+          if (shouldFail) {
+            throw new Error("Network timeout");
+          }
+          return {
+            hostId: "m4",
+            tasks: [permTask],
+            counts: {
+              total: 1,
+              active: 1,
+              pending: 0,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 1,
+              receivedActive: 1,
+              outboundActive: 0,
+            },
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    try {
+      // Initial failure -> retryable empty card (no onboarding empty state)
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={hostReg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+      });
+      await flushUi();
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-error-empty")).toHaveLength(
+        1,
+      );
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-empty-onboarding"),
+      ).toHaveLength(0);
+
+      // Click Retry after recovery -> renders card with neutral outer border + 3px left bar + translucent alert
+      shouldFail = false;
+      const retryBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-retry-btn")[0]!;
+      await act(async () => {
+        retryBtn.props.onPress();
+      });
+      await flushUi();
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-load-error-empty"),
+      ).toHaveLength(0);
+
+      const card = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_soft_perm")[0]!;
+      const cardStyle = StyleSheet.flatten(card.props.style) as Record<string, unknown>;
+      expect(cardStyle.borderColor).toBe(TEST_THEME.colors.border);
+      expect(cardStyle.borderLeftWidth).toBe(3);
+      expect(cardStyle.borderLeftColor).toBe(TEST_THEME.colors.statusDanger);
+
+      const alertBox = findAllByTestIdUnique(
+        panelRenderer.root,
+        "bot-task-permission-alert-tsk_soft_perm",
+      )[0]!;
+      const alertStyle = StyleSheet.flatten(alertBox.props.style) as Record<string, unknown>;
+      expect(String(alertStyle.backgroundColor)).toMatch(/^rgba\(/);
+      expect(alertStyle.borderColor).not.toBe(TEST_THEME.colors.statusDanger);
+
+      // Subsequent silent poll failure -> keeps existing tasks visible and shows top error banner
+      shouldFail = true;
+      await act(async () => {
+        notifyBotTasksChanged();
+      });
+      await flushUi();
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-error-banner")).toHaveLength(
+        1,
+      );
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_soft_perm")).toHaveLength(
+        1,
+      );
+
+      // Retry clears banner
+      shouldFail = false;
+      const bannerRetryBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-retry-btn")[0]!;
+      await act(async () => {
+        bannerRetryBtn.props.onPress();
+      });
+      await flushUi();
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-load-error-banner"),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        panelRenderer.unmount();
+      });
+      hostReg.dispose();
+    }
   });
 });

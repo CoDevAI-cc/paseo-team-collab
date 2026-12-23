@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { BotIdSchema } from "./bots.js";
+import {
+  BotDelegationRecordSchema,
+  BotIdSchema,
+  BotReviewVerdictSchema,
+  BotTaskThreadBriefSchema,
+} from "./bots.js";
+import { BotTaskAutoDecisionSummarySchema, BotTaskDecisionSchema } from "./decision-proxy.js";
 
 export const TEAM_COLLAB_TASK_ID_META_KEY = "team-collab.task-id" as const;
 export const TEAM_COLLAB_BOT_TASK_TIMELINE_KIND = "team-collab-bot-task-card" as const;
@@ -13,6 +19,154 @@ export const BOT_TASK_PROMPT_MAX_BYTES = 2048 as const;
 export const BOT_TASK_PROMPT_LINE_MAX_BYTES = 160 as const;
 export const BOT_TASK_DRIFT_IDLE_GRACE_MS = 15_000 as const;
 export const BOT_TASK_DRIFT_RUNNING_GRACE_MS = 60_000 as const;
+export const BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES = 10 as const;
+export const BOT_TASK_RECONCILE_MAX_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+export const BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE = 5 as const;
+export const BOT_TASK_RECONCILE_MAX_THREADS_PER_BOT_PER_TICK = 3 as const;
+export const BOT_TASK_PROGRESS_MAX_BLOCKED_REASONS = 5 as const;
+export const BOT_TASK_PROGRESS_MAX_TREE_ROWS = 500 as const;
+
+export const BotTaskAcceptanceCriterionSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  text: z.string().trim().min(1).max(300),
+  done: z.boolean().catch(false).default(false),
+  doneAt: z.string().nullable().catch(null).default(null),
+  doneBy: z.string().nullable().catch(null).default(null),
+});
+export type BotTaskAcceptanceCriterion = z.infer<typeof BotTaskAcceptanceCriterionSchema>;
+
+export const BotTaskAcceptanceCriterionInputSchema = z.union([
+  z.string().trim().min(1).max(300),
+  z.object({
+    id: z.string().trim().min(1).max(64).optional(),
+    text: z.string().trim().min(1).max(300),
+    done: z.boolean().optional(),
+    doneAt: z.string().nullable().optional(),
+    doneBy: z.string().nullable().optional(),
+  }),
+]);
+export type BotTaskAcceptanceCriterionInput = z.infer<typeof BotTaskAcceptanceCriterionInputSchema>;
+
+/**
+ * Normalizes legacy string[] or structured object[] acceptance criteria into deduplicated
+ * `BotTaskAcceptanceCriterion[]` objects (capped at `BOT_TASK_MAX_ACCEPTANCE_CRITERIA`).
+ * Preserves existing `id`/`doneAt`/`doneBy` when updating an existing criterion by ID.
+ */
+export function normalizeAcceptanceCriteria(
+  raw: readonly BotTaskAcceptanceCriterionInput[] | null | undefined,
+  options?: {
+    existing?: readonly BotTaskAcceptanceCriterion[];
+    actorId?: string | null;
+    nowIso?: string;
+  },
+): BotTaskAcceptanceCriterion[] {
+  if (!raw || raw.length === 0) {
+    return [];
+  }
+  const existingById = new Map<string, BotTaskAcceptanceCriterion>();
+  if (options?.existing) {
+    for (let i = 0; i < options.existing.length; i += 1) {
+      const item = options.existing[i]!;
+      existingById.set(item.id, item);
+    }
+  }
+  const usedIds = new Set<string>();
+  const out: BotTaskAcceptanceCriterion[] = [];
+  const actorId = options?.actorId?.trim() || null;
+  const nowIso = options?.nowIso?.trim() || null;
+
+  for (let i = 0; i < raw.length && out.length < BOT_TASK_MAX_ACCEPTANCE_CRITERIA; i += 1) {
+    const entry = raw[i];
+    if (typeof entry === "string") {
+      const text = entry.trim().slice(0, 300);
+      if (!text) continue;
+      let id = `ac_${i}`;
+      let suffix = 1;
+      while (usedIds.has(id)) {
+        id = `ac_${i}_${suffix}`;
+        suffix += 1;
+      }
+      usedIds.add(id);
+      out.push({
+        id,
+        text,
+        done: false,
+        doneAt: null,
+        doneBy: null,
+      });
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    const text = typeof entry.text === "string" ? entry.text.trim().slice(0, 300) : "";
+    if (!text) continue;
+    const requestedId =
+      typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 64) : "";
+    let id = requestedId || `ac_${i}`;
+    let suffix = 1;
+    while (usedIds.has(id)) {
+      id = `${requestedId || `ac_${i}`}_${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+
+    const prev = requestedId ? existingById.get(requestedId) : undefined;
+    const done = typeof entry.done === "boolean" ? entry.done : Boolean(prev?.done);
+    let doneAt: string | null = null;
+    let doneBy: string | null = null;
+    if (done) {
+      if (entry.doneAt !== undefined) {
+        doneAt = typeof entry.doneAt === "string" && entry.doneAt.trim() ? entry.doneAt : null;
+      } else if (prev?.done && prev.doneAt) {
+        doneAt = prev.doneAt;
+      } else {
+        doneAt = nowIso;
+      }
+      if (entry.doneBy !== undefined) {
+        doneBy = typeof entry.doneBy === "string" && entry.doneBy.trim() ? entry.doneBy : null;
+      } else if (prev?.done && prev.doneBy) {
+        doneBy = prev.doneBy;
+      } else {
+        doneBy = actorId;
+      }
+    }
+    out.push({
+      id,
+      text,
+      done,
+      doneAt,
+      doneBy,
+    });
+  }
+  return out;
+}
+
+/**
+ * Formats acceptance criteria (structured objects or legacy strings) for prompt injection
+ * using markdown checkboxes (`- [x] <text>` / `- [ ] <text>`), never emitting `[object Object]`.
+ */
+export function formatAcceptanceCriteriaForPrompt(
+  criteria: readonly BotTaskAcceptanceCriterionInput[] | null | undefined,
+): string {
+  if (!criteria || criteria.length === 0) {
+    return "";
+  }
+  const lines: string[] = [];
+  for (let i = 0; i < criteria.length; i += 1) {
+    const item = criteria[i];
+    if (typeof item === "string") {
+      const text = item.trim();
+      if (text) {
+        lines.push(`- [ ] ${text}`);
+      }
+    } else if (item && typeof item === "object") {
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (text) {
+        lines.push(`${item.done === true ? "- [x]" : "- [ ]"} ${text}`);
+      }
+    }
+  }
+  return lines.join("\n");
+}
 
 export const BotTaskIdSchema = z
   .string()
@@ -40,11 +194,27 @@ export type BotTaskRequesterKind = z.infer<typeof BotTaskRequesterKindSchema>;
 export const BotTaskAutoCreateSourceSchema = z.enum([
   "dispatch",
   "delegation",
+  "delegation_caller_backfill",
   "handoff",
   "native_create_agent_hook",
   "schedule",
 ]);
 export type BotTaskAutoCreateSource = z.infer<typeof BotTaskAutoCreateSourceSchema>;
+
+export const BotTaskExecutorKindSchema = z.enum(["self", "bot", "agent", "member"]);
+export type BotTaskExecutorKind = z.infer<typeof BotTaskExecutorKindSchema>;
+
+export const BotTaskOutboundGroupKindSchema = z.enum(["root", "unattached_legacy"]);
+export type BotTaskOutboundGroupKind = z.infer<typeof BotTaskOutboundGroupKindSchema>;
+
+export const BotTaskListDirectionSchema = z.enum(["received", "outbound", "all"]);
+export type BotTaskListDirection = z.infer<typeof BotTaskListDirectionSchema>;
+
+export const BotTaskDelegationRunSchema = BotDelegationRecordSchema.extend({
+  attemptIndex: z.number().int().positive(),
+  durationMs: z.number().nonnegative().nullable().catch(null).default(null),
+});
+export type BotTaskDelegationRun = z.infer<typeof BotTaskDelegationRunSchema>;
 
 export const BotTaskLinkKindSchema = z.enum([
   "agent",
@@ -122,6 +292,7 @@ export const BotTaskLinkSchema = z.object({
   createdAt: z.string().min(1),
   runtimeStatus: BotTaskLinkRuntimeStatusSchema.optional(),
   lastActivityAt: z.string().nullable().optional(),
+  lastTerminalAt: z.string().nullable().optional(),
   pendingPermissions: z.number().int().nonnegative().optional(),
 });
 export type BotTaskLink = z.infer<typeof BotTaskLinkSchema>;
@@ -135,6 +306,9 @@ export const BotTaskEventKindSchema = z.enum([
   "deliverable_added",
   "dispatched_to_bot",
   "updated",
+  "progress_note",
+  "decision_recorded",
+  "decision_overridden",
 ]);
 export type BotTaskEventKind = z.infer<typeof BotTaskEventKindSchema>;
 
@@ -157,14 +331,99 @@ export const BotTaskEventSchema = z.object({
 });
 export type BotTaskEvent = z.infer<typeof BotTaskEventSchema>;
 
-export const BotTaskDriftStateSchema = z.enum(["none", "settling", "needs_review"]);
+export const BotTaskDriftStateSchema = z.enum([
+  "none",
+  "settling",
+  "pending_confirm",
+  "needs_review",
+]);
 export type BotTaskDriftState = z.infer<typeof BotTaskDriftStateSchema>;
 
 export const BotTaskDriftReasonSchema = z.enum([
   "execution_finished_unconfirmed",
   "execution_failed_or_closed",
+  "subtree_finished_unconfirmed",
 ]);
 export type BotTaskDriftReason = z.infer<typeof BotTaskDriftReasonSchema>;
+
+export const BotTaskProgressLastNoteSchema = z.object({
+  at: z.string().min(1),
+  by: z.string().nullable().default(null),
+  text: z.string(),
+});
+export type BotTaskProgressLastNote = z.infer<typeof BotTaskProgressLastNoteSchema>;
+
+export const BotTaskSelfProgressSchema = z.object({
+  acceptanceTotal: z.number().int().nonnegative().default(0),
+  acceptanceDone: z.number().int().nonnegative().default(0),
+  lastNote: BotTaskProgressLastNoteSchema.nullable().default(null),
+});
+export type BotTaskSelfProgress = z.infer<typeof BotTaskSelfProgressSchema>;
+
+export const BotTaskBlockedReasonSummarySchema = z.object({
+  taskId: BotTaskIdSchema,
+  title: z.string(),
+  ownerBotName: z.string(),
+  reason: z.string(),
+});
+export type BotTaskBlockedReasonSummary = z.infer<typeof BotTaskBlockedReasonSummarySchema>;
+
+export const BotTaskSubtreeProgressSchema = z.object({
+  total: z.number().int().nonnegative().default(0),
+  pending: z.number().int().nonnegative().default(0),
+  inProgress: z.number().int().nonnegative().default(0),
+  waiting: z.number().int().nonnegative().default(0),
+  blocked: z.number().int().nonnegative().default(0),
+  done: z.number().int().nonnegative().default(0),
+  cancelled: z.number().int().nonnegative().default(0),
+  failed: z.number().int().nonnegative().default(0),
+  effectiveTotal: z.number().int().nonnegative().default(0),
+  blockedReasons: z
+    .array(BotTaskBlockedReasonSummarySchema)
+    .max(BOT_TASK_PROGRESS_MAX_BLOCKED_REASONS)
+    .default([]),
+  settled: z.boolean().default(false),
+  stuck: z.boolean().default(false),
+  truncated: z.boolean().optional(),
+});
+export type BotTaskSubtreeProgress = z.infer<typeof BotTaskSubtreeProgressSchema>;
+
+export const BotTaskExecutionProgressSchema = z.object({
+  agentActive: z.number().int().nonnegative().default(0),
+  agentTerminal: z.number().int().nonnegative().default(0),
+  agentFailed: z.number().int().nonnegative().default(0),
+  delegationActive: z.number().int().nonnegative().default(0),
+  delegationSettled: z.number().int().nonnegative().default(0),
+  delegationFailed: z.number().int().nonnegative().default(0),
+  handoffActive: z.number().int().nonnegative().default(0),
+  handoffSettled: z.number().int().nonnegative().default(0),
+  pendingPermissions: z.number().int().nonnegative().default(0),
+});
+export type BotTaskExecutionProgress = z.infer<typeof BotTaskExecutionProgressSchema>;
+
+export const BotTaskProgressSchema = z.object({
+  self: BotTaskSelfProgressSchema,
+  subtree: BotTaskSubtreeProgressSchema.optional(),
+  execution: BotTaskExecutionProgressSchema,
+});
+export type BotTaskProgress = z.infer<typeof BotTaskProgressSchema>;
+
+export const BotTaskCompletedItemSourceSchema = z.enum(["deliverable", "delegation", "openspec"]);
+export type BotTaskCompletedItemSource = z.infer<typeof BotTaskCompletedItemSourceSchema>;
+
+export const BotTaskCompletedItemSchema = z.object({
+  id: z.string().min(1),
+  source: BotTaskCompletedItemSourceSchema,
+  kind: z.string().min(1),
+  label: z.string(),
+  ref: z.string(),
+  taskId: BotTaskIdSchema,
+  workspaceId: z.string().nullable().optional(),
+  agentId: z.string().nullable().optional(),
+  createdAt: z.string().min(1),
+  isPriorAttempt: z.boolean().optional(),
+});
+export type BotTaskCompletedItem = z.infer<typeof BotTaskCompletedItemSchema>;
 
 export const BotTaskExecutionLinkSummarySchema = z.object({
   linkId: z.string(),
@@ -215,9 +474,10 @@ export const BotTaskRecordSchema = z.object({
   openspecRef: z.string().trim().max(240).nullable().default(null),
   blockedReason: z.string().trim().max(500).nullable().default(null),
   acceptanceCriteria: z
-    .array(z.string().trim().min(1).max(300))
+    .array(BotTaskAcceptanceCriterionInputSchema)
     .max(BOT_TASK_MAX_ACCEPTANCE_CRITERIA)
-    .default([]),
+    .default([])
+    .transform((items) => normalizeAcceptanceCriteria(items)),
   autoCreated: z.boolean().default(false),
   autoCreateSource: BotTaskAutoCreateSourceSchema.nullable().default(null),
   startedAt: z.string().nullable().default(null),
@@ -237,6 +497,20 @@ export const BotTaskRecordSchema = z.object({
   }),
   driftState: BotTaskDriftStateSchema.catch("none").default("none"),
   driftReason: BotTaskDriftReasonSchema.nullable().default(null),
+  sourceThread: BotTaskThreadBriefSchema.nullable().optional(),
+  linkedThreads: z.array(BotTaskThreadBriefSchema).optional(),
+  executorKind: BotTaskExecutorKindSchema.catch("self").optional(),
+  executorKinds: z.array(BotTaskExecutorKindSchema).optional(),
+  executorTargetLabel: z.string().trim().max(160).nullable().catch(null).optional(),
+  delegationRunCount: z.number().int().nonnegative().catch(0).optional(),
+  latestDelegationVerdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
+  delegationDepth: z.number().int().min(0).max(8).catch(0).optional(),
+  delegationDepthLimitReached: z.boolean().catch(false).optional(),
+  reopenCount: z.number().int().nonnegative().catch(0).optional(),
+  outboundGroupKind: BotTaskOutboundGroupKindSchema.catch("root").optional(),
+  rootTaskTitle: z.string().trim().max(160).nullable().catch(null).optional(),
+  progress: BotTaskProgressSchema.optional(),
+  autoDecisionSummary: BotTaskAutoDecisionSummarySchema.optional(),
 });
 export type BotTaskRecord = z.infer<typeof BotTaskRecordSchema>;
 
@@ -245,7 +519,7 @@ export const BotTaskSiblingSummarySchema = z.object({
   title: z.string(),
   status: BotTaskStatusSchema,
   ownerBotId: z.string(),
-  driftState: BotTaskDriftStateSchema.optional(),
+  driftState: BotTaskDriftStateSchema.catch("none").optional(),
 });
 export type BotTaskSiblingSummary = z.infer<typeof BotTaskSiblingSummarySchema>;
 
@@ -254,6 +528,10 @@ export const BotTaskDetailSchema = z.object({
   events: z.array(BotTaskEventSchema).default([]),
   parentTask: BotTaskSiblingSummarySchema.nullable().default(null),
   childTasks: z.array(BotTaskSiblingSummarySchema).default([]),
+  delegations: z.array(BotTaskDelegationRunSchema).optional(),
+  outboundDelegations: z.array(BotTaskDelegationRunSchema).optional(),
+  completedItems: z.array(BotTaskCompletedItemSchema).optional(),
+  decisions: z.array(BotTaskDecisionSchema).default([]).optional(),
 });
 export type BotTaskDetail = z.infer<typeof BotTaskDetailSchema>;
 
@@ -267,8 +545,34 @@ export const BotTaskListCountsSchema = z.object({
   done: z.number().int().nonnegative().default(0),
   cancelled: z.number().int().nonnegative().default(0),
   driftAlert: z.number().int().nonnegative().default(0),
+  pendingConfirm: z.number().int().nonnegative().catch(0).default(0),
+  waitingPermission: z.number().int().nonnegative().catch(0).default(0),
+  receivedActive: z.number().int().nonnegative().catch(0).optional(),
+  outboundActive: z.number().int().nonnegative().catch(0).optional(),
 });
 export type BotTaskListCounts = z.infer<typeof BotTaskListCountsSchema>;
+
+export const BotTaskLingeringProtectedReasonSchema = z.enum([
+  "managed_bot_thread",
+  "shared_with_active_task",
+  "self_agent",
+  "policy_denied",
+  "live_unavailable",
+]);
+export type BotTaskLingeringProtectedReason = z.infer<typeof BotTaskLingeringProtectedReasonSchema>;
+
+export const BotTaskLingeringAgentSchema = z.object({
+  agentId: z.string().min(1),
+  title: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  runtimeStatus: BotTaskLinkRuntimeStatusSchema,
+  linkKind: z.enum(["agent", "dispatch", "delegation"]),
+  taskId: BotTaskIdSchema,
+  archived: z.boolean(),
+  protectedReason: BotTaskLingeringProtectedReasonSchema.nullable(),
+  error: z.string().nullable().optional(),
+});
+export type BotTaskLingeringAgent = z.infer<typeof BotTaskLingeringAgentSchema>;
 
 export const BotTaskTimelineCardActionSchema = z.enum([
   "created",
@@ -277,6 +581,7 @@ export const BotTaskTimelineCardActionSchema = z.enum([
   "reassigned",
   "deliverable_added",
   "dispatched_to_bot",
+  "progress_note",
 ]);
 export type BotTaskTimelineCardAction = z.infer<typeof BotTaskTimelineCardActionSchema>;
 
@@ -348,13 +653,127 @@ export function isBotTaskLinkTerminalRuntimeStatus(status: BotTaskLinkRuntimeSta
 }
 
 export function isBotTaskLinkFailureRuntimeStatus(status: BotTaskLinkRuntimeStatus): boolean {
-  return (
-    status === "failed" ||
-    status === "aborted" ||
-    status === "canceled" ||
-    status === "closed" ||
-    status === "archived"
-  );
+  return status === "failed" || status === "aborted" || status === "canceled";
+}
+
+export function countBotTaskPendingPermissions(
+  task: Pick<BotTaskRecord, "status" | "executionSummary">,
+): number {
+  if (!isBotTaskActiveStatus(task.status)) {
+    return 0;
+  }
+  let total = 0;
+  for (const link of task.executionSummary.links) {
+    total += Math.max(0, link.pendingPermissions ?? 0);
+  }
+  return total;
+}
+
+export function hasBotTaskPendingPermission(
+  task: Pick<BotTaskRecord, "status" | "executionSummary">,
+): boolean {
+  return countBotTaskPendingPermissions(task) > 0;
+}
+
+export interface DeriveBotTaskExecutorKindTaskInput {
+  readonly ownerBotId: string;
+  readonly links?: ReadonlyArray<
+    Pick<BotTaskLink, "kind" | "relation" | "targetId" | "targetBotId">
+  >;
+  readonly executionSummary?: {
+    readonly links?: ReadonlyArray<
+      Pick<BotTaskExecutionLinkSummary, "kind" | "relation" | "targetId" | "targetBotId">
+    >;
+  } | null;
+}
+
+export interface DeriveBotTaskExecutorKindContext {
+  readonly childTasks?: ReadonlyArray<{ readonly ownerBotId: string }>;
+  readonly ownerBotManagedAgentIds?: ReadonlySet<string> | readonly string[];
+}
+
+export interface DeriveBotTaskExecutorKindResult {
+  readonly executorKind: BotTaskExecutorKind;
+  readonly executorKinds: BotTaskExecutorKind[];
+}
+
+/**
+ * Derives the primary and composite executor kinds for a task strictly from its outbound
+ * links and direct child tasks (`member > bot > agent > self`), orthogonal to `requesterKind`.
+ * Inbound delegations (`targetBotId === ownerBotId`) and the owner bot's own managed thread
+ * agents do not count as outbound delegation or dispatched agents.
+ */
+export function deriveBotTaskExecutorKind(
+  task: DeriveBotTaskExecutorKindTaskInput,
+  ctx?: DeriveBotTaskExecutorKindContext,
+): DeriveBotTaskExecutorKindResult {
+  const cleanOwnerBotId = task.ownerBotId.trim();
+  const managedAgentIdSet = new Set<string>();
+  if (ctx?.ownerBotManagedAgentIds) {
+    for (const agentId of ctx.ownerBotManagedAgentIds) {
+      const cleanId = agentId.trim();
+      if (cleanId) managedAgentIdSet.add(cleanId);
+    }
+  }
+
+  let hasMember = false;
+  let hasBot = false;
+  let hasAgent = false;
+
+  const linkLists: Array<
+    ReadonlyArray<Pick<BotTaskLink, "kind" | "relation" | "targetId" | "targetBotId">>
+  > = [];
+  if (task.links && task.links.length > 0) {
+    linkLists.push(task.links);
+  }
+  if (task.executionSummary?.links && task.executionSummary.links.length > 0) {
+    linkLists.push(task.executionSummary.links);
+  }
+
+  for (let listIdx = 0; listIdx < linkLists.length; listIdx += 1) {
+    const list = linkLists[listIdx]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const link = list[i]!;
+      if (link.relation === "hands_off" && (link.kind === "handoff" || link.kind === "workspace")) {
+        hasMember = true;
+      } else if (link.kind === "delegation" && link.relation === "delegates") {
+        const cleanTargetBotId =
+          typeof link.targetBotId === "string" ? link.targetBotId.trim() : "";
+        if (cleanTargetBotId !== "" && cleanTargetBotId !== cleanOwnerBotId) {
+          hasBot = true;
+        }
+      } else if (link.relation === "executes") {
+        if (link.kind === "dispatch") {
+          hasAgent = true;
+        } else if (link.kind === "agent") {
+          const cleanTargetId = link.targetId.trim();
+          if (cleanTargetId !== "" && !managedAgentIdSet.has(cleanTargetId)) {
+            hasAgent = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (!hasBot && ctx?.childTasks) {
+    for (let i = 0; i < ctx.childTasks.length; i += 1) {
+      const childOwnerBotId = ctx.childTasks[i]!.ownerBotId.trim();
+      if (childOwnerBotId !== "" && childOwnerBotId !== cleanOwnerBotId) {
+        hasBot = true;
+        break;
+      }
+    }
+  }
+
+  const executorKinds: BotTaskExecutorKind[] = [];
+  if (hasMember) executorKinds.push("member");
+  if (hasBot) executorKinds.push("bot");
+  if (hasAgent) executorKinds.push("agent");
+
+  if (executorKinds.length === 0) {
+    return { executorKind: "self", executorKinds: ["self"] };
+  }
+  return { executorKind: executorKinds[0]!, executorKinds };
 }
 
 /**
@@ -438,15 +857,247 @@ export function collectTaskSubtreeIds(
  * Validates reparenting `taskId` under `newParentTaskId` (or `null` to split into an independent root).
  * Prevents self-loops, parent-child cycles, and exceeding `maxDepth`, and computes the new `root_task_id`.
  */
+export interface ComputeTaskProgressNodeInput {
+  readonly taskId: string;
+  readonly parentTaskId: string | null;
+  readonly title: string;
+  readonly status: BotTaskStatus;
+  readonly ownerBotId: string;
+  readonly ownerBotName?: string;
+  readonly blockedReason?: string | null;
+  readonly driftState?: BotTaskDriftState;
+  readonly executionSummary?: {
+    readonly failedCount?: number;
+  } | null;
+}
+
+export interface ComputeTaskProgressParams {
+  readonly task: {
+    readonly taskId: string;
+    readonly status: BotTaskStatus;
+    readonly acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[] | null;
+    readonly links?: ReadonlyArray<
+      Pick<BotTaskLink, "kind" | "relation" | "targetId" | "runtimeStatus" | "pendingPermissions">
+    >;
+    readonly executionSummary?: {
+      readonly links?: ReadonlyArray<
+        Pick<
+          BotTaskExecutionLinkSummary,
+          "kind" | "relation" | "targetId" | "runtimeStatus" | "pendingPermissions"
+        >
+      >;
+    } | null;
+  };
+  readonly lastNote?: BotTaskProgressLastNote | null;
+  readonly treeTasks?: readonly ComputeTaskProgressNodeInput[];
+  readonly treeTruncated?: boolean;
+  readonly includeSubtree?: boolean;
+  readonly maxDepth?: number;
+  readonly maxTreeRows?: number;
+  readonly isNodeVisible?: (node: ComputeTaskProgressNodeInput) => boolean;
+}
+
+/**
+ * Pure zero-IO three-part progress rollup:
+ * - `self`: normalized acceptance checklist counts + latest `progress_note`.
+ * - `execution`: dual-lane execution link counts split by agent / delegation / handoff (never merged into task counts).
+ * - `subtree`: strict `parentTaskId`-only descendant rollup with cycle, depth (<= 6), and 500-row cap guards;
+ *   `cancelled` tasks are excluded from `effectiveTotal`, and `blockedReasons` are fail-closed filtered by `isNodeVisible`.
+ */
+export function computeTaskProgress(params: ComputeTaskProgressParams): BotTaskProgress {
+  const normalizedCriteria = normalizeAcceptanceCriteria(params.task.acceptanceCriteria);
+  let acceptanceDone = 0;
+  for (let i = 0; i < normalizedCriteria.length; i += 1) {
+    if (normalizedCriteria[i]!.done) {
+      acceptanceDone += 1;
+    }
+  }
+  const self: BotTaskSelfProgress = {
+    acceptanceTotal: normalizedCriteria.length,
+    acceptanceDone,
+    lastNote: params.lastNote ?? null,
+  };
+
+  let agentActive = 0;
+  let agentTerminal = 0;
+  let agentFailed = 0;
+  let delegationActive = 0;
+  let delegationSettled = 0;
+  let delegationFailed = 0;
+  let handoffActive = 0;
+  let handoffSettled = 0;
+  let pendingPermissions = 0;
+
+  const seenExecKeys = new Set<string>();
+  const execLinks = params.task.executionSummary?.links ?? [];
+  for (let i = 0; i < execLinks.length; i += 1) {
+    const link = execLinks[i]!;
+    const dedupKey = `${link.kind}:${link.targetId}`;
+    if (seenExecKeys.has(dedupKey)) continue;
+    seenExecKeys.add(dedupKey);
+    const rt = link.runtimeStatus;
+    if (isBotTaskActiveStatus(params.task.status)) {
+      pendingPermissions += Math.max(0, link.pendingPermissions ?? 0);
+    }
+    if (link.kind === "delegation") {
+      if (isBotTaskLinkActiveRuntimeStatus(rt)) {
+        delegationActive += 1;
+      } else if (isBotTaskLinkTerminalRuntimeStatus(rt)) {
+        delegationSettled += 1;
+        if (isBotTaskLinkFailureRuntimeStatus(rt)) {
+          delegationFailed += 1;
+        }
+      }
+    } else if (link.kind === "agent" || link.kind === "dispatch") {
+      if (isBotTaskLinkActiveRuntimeStatus(rt)) {
+        agentActive += 1;
+      } else if (isBotTaskLinkTerminalRuntimeStatus(rt)) {
+        agentTerminal += 1;
+        if (isBotTaskLinkFailureRuntimeStatus(rt)) {
+          agentFailed += 1;
+        }
+      }
+    }
+  }
+
+  const rawLinks = params.task.links ?? [];
+  for (let i = 0; i < rawLinks.length; i += 1) {
+    const link = rawLinks[i]!;
+    if (link.relation !== "hands_off" && link.kind !== "handoff") continue;
+    if (link.kind !== "handoff" && link.kind !== "workspace") continue;
+    const dedupKey = `handoff:${link.kind}:${link.targetId}`;
+    if (seenExecKeys.has(dedupKey)) continue;
+    seenExecKeys.add(dedupKey);
+    const rt = link.runtimeStatus ?? "unknown";
+    if (isBotTaskLinkTerminalRuntimeStatus(rt)) {
+      handoffSettled += 1;
+    } else {
+      handoffActive += 1;
+    }
+  }
+
+  const execution: BotTaskExecutionProgress = {
+    agentActive,
+    agentTerminal,
+    agentFailed,
+    delegationActive,
+    delegationSettled,
+    delegationFailed,
+    handoffActive,
+    handoffSettled,
+    pendingPermissions,
+  };
+
+  if (params.includeSubtree === false || !params.treeTasks) {
+    return { self, execution };
+  }
+
+  const maxDepth = params.maxDepth ?? BOT_TASK_MAX_TREE_DEPTH;
+  const maxTreeRows = params.maxTreeRows ?? BOT_TASK_PROGRESS_MAX_TREE_ROWS;
+  const childrenByParent = new Map<string, ComputeTaskProgressNodeInput[]>();
+  let truncated = Boolean(params.treeTruncated) || params.treeTasks.length >= maxTreeRows;
+
+  for (let i = 0; i < params.treeTasks.length; i += 1) {
+    const node = params.treeTasks[i]!;
+    const parentId = node.parentTaskId?.trim();
+    if (!parentId || parentId === node.taskId) continue;
+    let list = childrenByParent.get(parentId);
+    if (!list) {
+      list = [];
+      childrenByParent.set(parentId, list);
+    }
+    list.push(node);
+  }
+
+  let total = 0;
+  let pending = 0;
+  let inProgress = 0;
+  let waiting = 0;
+  let blocked = 0;
+  let done = 0;
+  let cancelled = 0;
+  let failed = 0;
+  const blockedReasons: BotTaskBlockedReasonSummary[] = [];
+
+  const visited = new Set<string>([params.task.taskId]);
+  const queue: Array<{ id: string; depth: number }> = [{ id: params.task.taskId, depth: 0 }];
+  for (let i = 0; i < queue.length; i += 1) {
+    const current = queue[i]!;
+    const children = childrenByParent.get(current.id);
+    if (!children || children.length === 0) continue;
+    if (current.depth >= maxDepth) {
+      truncated = true;
+      continue;
+    }
+    for (let j = 0; j < children.length; j += 1) {
+      const child = children[j]!;
+      if (visited.has(child.taskId)) continue;
+      if (visited.size >= maxTreeRows) {
+        truncated = true;
+        break;
+      }
+      visited.add(child.taskId);
+      queue.push({ id: child.taskId, depth: current.depth + 1 });
+
+      total += 1;
+      if (child.status === "pending") pending += 1;
+      else if (child.status === "in_progress") inProgress += 1;
+      else if (child.status === "waiting") waiting += 1;
+      else if (child.status === "blocked") blocked += 1;
+      else if (child.status === "done") done += 1;
+      else if (child.status === "cancelled") cancelled += 1;
+
+      if ((child.executionSummary?.failedCount ?? 0) > 0 || child.driftState === "needs_review") {
+        failed += 1;
+      }
+      if (
+        child.status === "blocked" &&
+        blockedReasons.length < BOT_TASK_PROGRESS_MAX_BLOCKED_REASONS &&
+        (!params.isNodeVisible || params.isNodeVisible(child))
+      ) {
+        blockedReasons.push({
+          taskId: child.taskId,
+          title: child.title,
+          ownerBotName: child.ownerBotName ?? child.ownerBotId,
+          reason: child.blockedReason?.trim() || "Blocked",
+        });
+      }
+    }
+  }
+
+  const effectiveTotal = Math.max(0, total - cancelled);
+  const settled = total > 0 && pending + inProgress + waiting + blocked === 0;
+  const stuck = blocked > 0 || failed > 0;
+  const subtree: BotTaskSubtreeProgress = {
+    total,
+    pending,
+    inProgress,
+    waiting,
+    blocked,
+    done,
+    cancelled,
+    failed,
+    effectiveTotal,
+    blockedReasons,
+    settled,
+    stuck,
+    ...(truncated ? { truncated: true } : {}),
+  };
+
+  return { self, subtree, execution };
+}
+
 export function validateTaskParentReparenting(params: {
   taskId: string;
   newParentTaskId: string | null;
   getParentId: (id: string) => string | null | undefined;
   getChildIds: (id: string) => readonly string[];
   maxDepth?: number;
+  maxVisited?: number;
 }): ValidateTaskReparentResult {
   const { taskId, newParentTaskId, getParentId, getChildIds } = params;
   const maxDepth = params.maxDepth ?? BOT_TASK_MAX_TREE_DEPTH;
+  const maxVisited = params.maxVisited ?? 1000;
 
   // Measure height of `taskId`'s subtree (`taskId` alone has height 1).
   let subtreeHeight = 0;
@@ -459,6 +1110,12 @@ export function validateTaskParentReparenting(params: {
     }
     for (const childId of getChildIds(entry.id)) {
       if (!seenSubtree.has(childId)) {
+        if (seenSubtree.size >= maxVisited) {
+          return {
+            ok: false,
+            error: `Task subtree size exceeds traversal limit (${maxVisited})`,
+          };
+        }
         seenSubtree.add(childId);
         bfs.push({ id: childId, depth: entry.depth + 1 });
       }
@@ -596,14 +1253,16 @@ const PRIORITY_WEIGHT: Record<BotTaskPriority, number> = {
 function resolvePromptSortBucket(task: BotTaskRecord, currentThreadId: string | null): number {
   if (currentThreadId && task.sourceThreadId === currentThreadId) {
     if (task.status === "in_progress" && task.driftState === "needs_review") return 0;
-    if (task.status === "in_progress") return 1;
-    if (task.status === "blocked" || task.status === "waiting") return 2;
-    return 3;
+    if (task.status === "in_progress" && task.driftState === "pending_confirm") return 1;
+    if (task.status === "in_progress") return 2;
+    if (task.status === "blocked" || task.status === "waiting") return 3;
+    return 4;
   }
-  if (task.status === "in_progress" && task.driftState === "needs_review") return 4;
-  if (task.status === "in_progress") return 5;
-  if (task.status === "blocked" || task.status === "waiting") return 6;
-  return 7;
+  if (task.status === "in_progress" && task.driftState === "needs_review") return 5;
+  if (task.status === "in_progress" && task.driftState === "pending_confirm") return 6;
+  if (task.status === "in_progress") return 7;
+  if (task.status === "blocked" || task.status === "waiting") return 8;
+  return 9;
 }
 
 export function sortActiveTasksForPrompt(
@@ -643,6 +1302,12 @@ function formatSinglePromptTaskLine(
   }
   if (task.driftState === "needs_review") {
     flags.push("NEEDS_REVIEW");
+  } else if (task.driftState === "pending_confirm") {
+    flags.push("PENDING_CONFIRM");
+  }
+  const pendingPerms = countBotTaskPendingPermissions(task);
+  if (pendingPerms > 0) {
+    flags.push(`pending_permissions=${pendingPerms}`);
   }
   if (task.priority === "urgent" || task.priority === "high") {
     flags.push(task.priority);
@@ -698,7 +1363,7 @@ export function formatActiveBotTasksPromptBlock(
     const remaining = sorted.length - nextLines.length;
     const footer =
       remaining > 0
-        ? `...(+${remaining} more active tasks; call bot_task_list for full list)`
+        ? `...(+${remaining} more active tasks; call bot_task_list(scope="mine") for full list)`
         : null;
     const candidateText = [header, ...nextLines, ...(footer ? [footer] : [])].join("\n");
     if (computeUtf8ByteLength(candidateText) <= maxBytes) {
@@ -709,7 +1374,9 @@ export function formatActiveBotTasksPromptBlock(
     if (lines.length === 0) {
       const rem1 = sorted.length - 1;
       const footer1 =
-        rem1 > 0 ? `...(+${rem1} more active tasks; call bot_task_list for full list)` : null;
+        rem1 > 0
+          ? `...(+${rem1} more active tasks; call bot_task_list(scope="mine") for full list)`
+          : null;
       const reserved = computeUtf8ByteLength(
         [header, "", ...(footer1 ? [footer1] : [])].join("\n"),
       );
@@ -722,7 +1389,7 @@ export function formatActiveBotTasksPromptBlock(
   const remaining = sorted.length - lines.length;
   const finalParts = [header, ...lines];
   if (remaining > 0) {
-    const footer = `...(+${remaining} more active tasks; call bot_task_list for full list)`;
+    const footer = `...(+${remaining} more active tasks; call bot_task_list(scope="mine") for full list)`;
     const candidate = [...finalParts, footer].join("\n");
     if (computeUtf8ByteLength(candidate) <= maxBytes) {
       finalParts.push(footer);

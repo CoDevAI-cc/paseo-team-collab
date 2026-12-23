@@ -3,8 +3,11 @@ import {
   buildForgeSearchTokens,
   extractActiveServicePorts,
   extractPrNumberFromUrl,
+  extractRemoteRepoIdentity,
   extractWorkspaceChangeRequest,
   extractWorkspaceLinkedIssues,
+  matchesWorkspaceGitRemote,
+  parseCanonicalPrUrl,
   resolveForgeKind,
   resolveRepositoryWebBaseUrl,
 } from "../shared/forge-links.js";
@@ -525,5 +528,235 @@ describe("shared/forge-links — zero-subprocess multi-forge PR/MR, #Issue & ser
         status: "error",
       },
     ]);
+  });
+
+  describe("parseCanonicalPrUrl", () => {
+    it("normalizes Gitea web and REST API URLs (subpaths, ports, trailing punct, credentials) to one canonical identity", () => {
+      const expected = {
+        forgeKind: "gitea",
+        host: "git.team.local:3000",
+        owner: "CoDevAI",
+        repo: "paseo-team-collab",
+        repoPath: "CoDevAI/paseo-team-collab",
+        number: 62,
+        canonicalWebUrl: "http://git.team.local:3000/CoDevAI/paseo-team-collab/pulls/62",
+        canonicalKey: "git.team.local:3000:codevai/paseo-team-collab#62",
+      };
+
+      expect(
+        parseCanonicalPrUrl("http://git.team.local:3000/CoDevAI/paseo-team-collab/pulls/62"),
+      ).toEqual(expected);
+      expect(
+        parseCanonicalPrUrl(
+          "http://user:s3cr3t@git.team.local:3000/CoDevAI/paseo-team-collab/pulls/62/files?tab=diff#h1)。",
+        ),
+      ).toEqual(expected);
+      expect(
+        parseCanonicalPrUrl(
+          "http://git.team.local:3000/api/v1/repos/CoDevAI/paseo-team-collab/pulls/62/commits).",
+        ),
+      ).toEqual(expected);
+      expect(
+        parseCanonicalPrUrl("https://git.team.local:443/CoDevAI/paseo-team-collab/pulls/62/"),
+      ).toEqual({
+        forgeKind: "gitea",
+        host: "git.team.local",
+        owner: "CoDevAI",
+        repo: "paseo-team-collab",
+        repoPath: "CoDevAI/paseo-team-collab",
+        number: 62,
+        canonicalWebUrl: "https://git.team.local/CoDevAI/paseo-team-collab/pulls/62",
+        canonicalKey: "git.team.local:codevai/paseo-team-collab#62",
+      });
+    });
+
+    it("normalizes GitHub Cloud and GHE web + API URLs to /pull/<N>", () => {
+      const ghExpected = {
+        forgeKind: "github",
+        host: "github.com",
+        owner: "CoDevAI-cc",
+        repo: "paseo-team-collab",
+        repoPath: "CoDevAI-cc/paseo-team-collab",
+        number: 63,
+        canonicalWebUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/63",
+        canonicalKey: "github.com:codevai-cc/paseo-team-collab#63",
+      };
+
+      expect(
+        parseCanonicalPrUrl("https://github.com/CoDevAI-cc/paseo-team-collab/pull/63"),
+      ).toEqual(ghExpected);
+      expect(
+        parseCanonicalPrUrl("http://github.com/CoDevAI-cc/paseo-team-collab/pulls/63/files"),
+      ).toEqual(ghExpected);
+      expect(
+        parseCanonicalPrUrl("https://api.github.com/repos/CoDevAI-cc/paseo-team-collab/pulls/63"),
+      ).toEqual(ghExpected);
+
+      // Invalid api.github.com path must never fall through to web matcher
+      expect(parseCanonicalPrUrl("https://api.github.com/CoDevAI/repo/pull/63")).toBeNull();
+
+      // GitHub Enterprise web + API v3
+      const gheExpected = {
+        forgeKind: "github",
+        host: "ghe.internal",
+        owner: "Platform",
+        repo: "Gateway",
+        repoPath: "Platform/Gateway",
+        number: 19,
+        canonicalWebUrl: "https://ghe.internal/Platform/Gateway/pull/19",
+        canonicalKey: "ghe.internal:platform/gateway#19",
+      };
+      expect(parseCanonicalPrUrl("https://ghe.internal/Platform/Gateway/pull/19")).toEqual(
+        gheExpected,
+      );
+      expect(
+        parseCanonicalPrUrl("https://ghe.internal/api/v3/repos/Platform/Gateway/pulls/19/reviews"),
+      ).toEqual(gheExpected);
+    });
+
+    it("normalizes GitLab subgroup web (/-/ and legacy) + /api/v4/projects URLs and rejects numeric project IDs", () => {
+      const glExpected = {
+        forgeKind: "gitlab",
+        host: "gitlab.internal:8443",
+        owner: "platform/core",
+        repo: "gateway",
+        repoPath: "platform/core/gateway",
+        number: 45,
+        canonicalWebUrl: "https://gitlab.internal:8443/platform/core/gateway/-/merge_requests/45",
+        canonicalKey: "gitlab.internal:8443:platform/core/gateway#45",
+      };
+
+      expect(
+        parseCanonicalPrUrl(
+          "https://gitlab.internal:8443/platform/core/gateway/-/merge_requests/45/diffs",
+        ),
+      ).toEqual(glExpected);
+      expect(
+        parseCanonicalPrUrl("https://gitlab.internal:8443/platform/core/gateway/merge_requests/45"),
+      ).toEqual(glExpected);
+      expect(
+        parseCanonicalPrUrl(
+          "https://gitlab.internal:8443/api/v4/projects/platform%2Fcore%2Fgateway/merge_requests/45/notes",
+        ),
+      ).toEqual(glExpected);
+
+      // Numeric GitLab project ID must be rejected without falling through to legacy web matcher
+      expect(
+        parseCanonicalPrUrl("https://gitlab.com/api/v4/projects/12345/merge_requests/45"),
+      ).toBeNull();
+      expect(
+        parseCanonicalPrUrl("https://gitlab.com/api/v4/projects/single/merge_requests/45"),
+      ).toBeNull();
+      // Unknown /api/... endpoints must never fall through
+      expect(
+        parseCanonicalPrUrl("https://git.team.local/api/v9/org/repo/merge_requests/45"),
+      ).toBeNull();
+    });
+
+    it("rejects placeholders, invalid hosts, traversal paths, bad PR numbers, and encoded templates while preserving org/repo", () => {
+      const rejected = [
+        "https://gitea.com/OWNER/REPO/pulls/13",
+        "https://gitea.com/owner/repo/pulls/13",
+        "https://github.com/Owner/Repo/pull/1",
+        "https://github.com/<owner>/<repo>/pull/1",
+        "https://github.com/{org}/{repo}/pull/1",
+        "https://github.com/%3Cowner%3E/repo/pull/1",
+        "https://github.com/your-org/your-repo/pull/1",
+        "https://example.com/acme/app/pull/1",
+        "https://example.org/acme/app/pulls/1",
+        "https://example.net/acme/app/-/merge_requests/1",
+        "https://git.acme.example/team/repo/pulls/101",
+        "https://git.corp.invalid/team/repo/pulls/101",
+        "https://github.com/acme/app/pull/0",
+        "https://github.com/acme/app/pull/-5",
+        "https://github.com/acme/app/pull/01",
+        "https://github.com/acme/app/pull/12abc",
+        "https://github.com/acme/../other/app/pull/12",
+        "https://github.com/acme/./app/pull/12",
+        "https://github.com/acme/%2e%2e/app/pull/12",
+        "https://github.com/acme//app/pull/12",
+        "https://github.com/acme\\app/pull/12",
+        "ftp://github.com/acme/app/pull/12",
+      ];
+      for (const bad of rejected) {
+        expect(parseCanonicalPrUrl(bad), bad).toBeNull();
+      }
+
+      // Real-world short fixtures used in existing suites remain valid
+      expect(parseCanonicalPrUrl("https://git.team.local/org/repo/pulls/77")?.canonicalKey).toBe(
+        "git.team.local:org/repo#77",
+      );
+      expect(parseCanonicalPrUrl("https://localhost:3000/team/app/pulls/9")?.canonicalKey).toBe(
+        "localhost:3000:team/app#9",
+      );
+    });
+  });
+
+  describe("extractRemoteRepoIdentity & matchesWorkspaceGitRemote", () => {
+    it("normalizes SSH/SCP/HTTPS remotes including ssh.github.com, altssh.gitlab.com, .git suffix, and case", () => {
+      expect(extractRemoteRepoIdentity("git@ssh.github.com:CoDevAI-cc/Paseo.git")).toEqual({
+        transport: "scp",
+        hostname: "github.com",
+        port: null,
+        host: "github.com",
+        owner: "codevai-cc",
+        repo: "paseo",
+        repoPath: "codevai-cc/paseo",
+      });
+      expect(
+        extractRemoteRepoIdentity("ssh://git@altssh.gitlab.com:443/Group/Sub/App.git"),
+      ).toEqual({
+        transport: "ssh",
+        hostname: "gitlab.com",
+        port: "443",
+        host: "gitlab.com",
+        owner: "group/sub",
+        repo: "app",
+        repoPath: "group/sub/app",
+      });
+      expect(extractRemoteRepoIdentity("http://git.team.local:3000/Acme/Core.git")).toEqual({
+        transport: "http",
+        hostname: "git.team.local",
+        port: "3000",
+        host: "git.team.local:3000",
+        owner: "acme",
+        repo: "core",
+        repoPath: "acme/core",
+      });
+      expect(extractRemoteRepoIdentity("https://github.com/acme/../evil.git")).toBeNull();
+      expect(extractRemoteRepoIdentity("git@github.com:acme/./evil.git")).toBeNull();
+    });
+
+    it("matches workspace remotes strictly on HTTP(S) ports while ignoring SSH ports and supporting origin + upstream", () => {
+      const ghPr = parseCanonicalPrUrl("https://github.com/CoDevAI-cc/paseo-team-collab/pull/62")!;
+      expect(
+        matchesWorkspaceGitRemote(ghPr, [
+          "ssh://git@ssh.github.com:443/codevai-cc/paseo-team-collab.git",
+        ]),
+      ).toBe(true);
+      expect(matchesWorkspaceGitRemote(ghPr, ["https://github.com/someone/fork.git"])).toBe(false);
+      expect(
+        matchesWorkspaceGitRemote(ghPr, [
+          "git@github.com:someone/fork.git",
+          "git@github.com:CoDevAI-cc/paseo-team-collab.git",
+        ]),
+      ).toBe(true);
+
+      const gitea3000Pr = parseCanonicalPrUrl("http://git.team.local:3000/acme/core/pulls/12")!;
+      // SSH/SCP ignores port
+      expect(
+        matchesWorkspaceGitRemote(gitea3000Pr, ["ssh://git@git.team.local:2222/acme/core.git"]),
+      ).toBe(true);
+      // HTTP enforces non-default port match
+      expect(
+        matchesWorkspaceGitRemote(gitea3000Pr, ["http://git.team.local:3000/acme/core.git"]),
+      ).toBe(true);
+      expect(
+        matchesWorkspaceGitRemote(gitea3000Pr, ["http://git.team.local:4000/acme/core.git"]),
+      ).toBe(false);
+      expect(matchesWorkspaceGitRemote(gitea3000Pr, ["https://git.team.local/acme/core.git"])).toBe(
+        false,
+      );
+    });
   });
 });

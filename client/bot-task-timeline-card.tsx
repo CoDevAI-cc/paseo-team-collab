@@ -142,6 +142,7 @@ function getActionLabelKey(action: BotTaskTimelineCardAction) {
   if (action === "reassigned") return "bots.taskCardActionReassigned" as const;
   if (action === "deliverable_added") return "bots.taskCardActionDeliverableAdded" as const;
   if (action === "dispatched_to_bot") return "bots.taskCardActionDispatched" as const;
+  if (action === "progress_note") return "bots.taskCardActionProgressNote" as const;
   return "bots.taskCardActionCreated" as const;
 }
 
@@ -179,6 +180,10 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
       ? `${prevStatusLabel} -> ${statusLabel}`
       : statusLabel;
   const actionLabel = t(getActionLabelKey(payload.action));
+  const compactRowText =
+    payload.action === "progress_note" && payload.summarySnippet?.trim()
+      ? `${payload.title} · ${payload.summarySnippet.trim()}`
+      : payload.title;
 
   const styles = useMemo(
     () =>
@@ -333,7 +338,7 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
           <View style={styles.statusDot} />
           <Text style={styles.actionTag}>{actionLabel}</Text>
           <Text numberOfLines={1} style={styles.titleText}>
-            {payload.title}
+            {compactRowText}
           </Text>
           <View style={styles.statusPill}>
             <Text style={styles.statusPillText}>{statusDisplay}</Text>

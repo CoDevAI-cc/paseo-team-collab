@@ -7,6 +7,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  View,
 } from "react-native";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -96,6 +97,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const ReactMod = await import("react");
   const RnMod = await import("react-native");
   return {
+    AgentChat: undefined,
     Icon: ({ name, icon }: { name?: string; icon?: string | { svg?: string } }) =>
       ReactMod.createElement(RnMod.View, {
         accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
@@ -259,6 +261,7 @@ import {
 } from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
+import { BotEditorModal } from "../client/bot-editor-modal.js";
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
@@ -266,6 +269,7 @@ import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
 import { BotTopologyView } from "../client/bot-topology-view.js";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
@@ -287,7 +291,12 @@ import { useGroups } from "../client/groups.js";
 import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
 import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
-import { computeSidebarOverlayBounds, TeamCollabSidebar } from "../client/sidebar-view.js";
+import {
+  computeSidebarOverlayBounds,
+  computeToolbarDropdownTop,
+  TeamCollabSidebar,
+} from "../client/sidebar-view.js";
+import { TasksHeaderBadgeIconView, TasksHeaderPopover } from "../client/tasks-header-popover.js";
 import { TriageView } from "../client/triage-view.js";
 import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
@@ -832,6 +841,24 @@ describe("native-safe styles across all client UI surfaces", () => {
         moreBtn!.props.onPress();
       });
       assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[more-menu](${platform})`);
+      const expandBtn = tasksPanelTree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-task-expand-btn-") &&
+          typeof n.props?.onPress === "function",
+      )[0];
+      expect(expandBtn).toBeDefined();
+      await act(async () => {
+        expandBtn!.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[expanded](${platform})`);
+      const outboundBtn = tasksPanelTree.root.find(
+        (n) => n.props?.testID === "bot-tasks-direction-outbound",
+      );
+      await act(async () => {
+        outboundBtn.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[outbound](${platform})`);
 
       const taskEditorTree = await renderAndFlush(
         <BotTaskEditorModal
@@ -852,6 +879,90 @@ describe("native-safe styles across all client UI surfaces", () => {
         advToggle.props.onPress();
       });
       assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal[advanced](${platform})`);
+
+      const botEditorTree = await renderAndFlush(
+        <BotEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={previewHost.theme}
+          actorMemberId="alice"
+          defaultHostId="mac-studio-01"
+          editingSummary={SHOWCASE_BOTS[0]!}
+        />,
+      );
+      assertNativeSafeTree(botEditorTree.root, `BotEditorModal(${platform})`);
+
+      updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+      const workbenchTree = await renderAndFlush(
+        <BotWorkbenchScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{
+            hostId: "mac-studio-01",
+            botId: SHOWCASE_BOTS[0]!.bot.id,
+            actorMemberId: "alice",
+            inspectorTab: "tasks",
+          }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(workbenchTree.root, `BotWorkbenchScreen(${platform})`);
+
+      const compactWorkbenchTree = await renderAndFlush(
+        <BotWorkbenchScreen
+          theme={previewHost.theme}
+          layout={compactLayout}
+          host={host}
+          params={{
+            hostId: "mac-studio-01",
+            botId: SHOWCASE_BOTS[0]!.bot.id,
+            threadId: "thr-conductor-safari-smoke",
+            actorMemberId: "alice",
+          }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(compactWorkbenchTree.root, `BotWorkbenchScreen.compact(${platform})`);
+
+      await act(async () => {
+        compactWorkbenchTree.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-avatar-btn",
+          )
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.overview(${platform})`,
+      );
+      await act(async () => {
+        compactWorkbenchTree.root
+          .findAll(
+            (n) => n.props?.testID === "mock-modal" || typeof n.props?.onOpenChange === "function",
+          )
+          .find((n) => typeof n.props?.onOpenChange === "function" && n.props?.open === true)
+          ?.props.onOpenChange(false);
+        compactWorkbenchTree.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-compact-more-btn")
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.moreMenu(${platform})`,
+      );
+      await act(async () => {
+        compactWorkbenchTree.root
+          .findAll((n) => typeof n.props?.onOpenChange === "function" && n.props?.open === true)[0]
+          ?.props.onOpenChange(false);
+        compactWorkbenchTree.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .props.onPress();
+      });
+      assertNativeSafeTree(
+        compactWorkbenchTree.root,
+        `BotWorkbenchScreen.compact.configTabs(${platform})`,
+      );
 
       const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
         const svgs = rootNode.findAll(
@@ -934,6 +1045,139 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(graphDrawerTree.root, `BotGraphDetailDrawer(${platform})`);
       assertNoSvg(graphDrawerTree.root, "BotGraphDetailDrawer");
+
+      const graphScreenDefaultFlowTree = await renderAndFlush(
+        <BotGraphScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ hostId: "mac-studio-01", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(
+        graphScreenDefaultFlowTree.root,
+        `BotGraphScreen[default-task-flow](${platform})`,
+      );
+      assertNoSvg(graphScreenDefaultFlowTree.root, "BotGraphScreen[default-task-flow]");
+
+      const secondRootNode = {
+        ...showcaseFlow.tasks[0]!,
+        taskId: "tsk_native_root_2",
+        rootTaskId: "tsk_native_root_2",
+        parentTaskId: null,
+        title: "Second Root Native Check",
+        executorKind: "bot" as const,
+        executorKinds: ["bot" as const, "agent" as const],
+        delegationRunCount: 2,
+        reopenCount: 1,
+        delegationDepth: 2,
+        delegationDepthLimitReached: true,
+        driftState: "pending_confirm" as const,
+        driftReason: "subtree_finished_unconfirmed" as const,
+        progress: {
+          self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+          subtree: {
+            total: 2,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 2,
+            cancelled: 0,
+            failed: 0,
+            effectiveTotal: 2,
+            blockedReasons: [],
+            settled: true,
+            stuck: false,
+          },
+          execution: {
+            agentActive: 0,
+            agentTerminal: 1,
+            agentFailed: 0,
+            delegationActive: 0,
+            delegationSettled: 1,
+            delegationFailed: 0,
+            handoffActive: 0,
+            handoffSettled: 0,
+            pendingPermissions: 0,
+          },
+        },
+      };
+      const multiRootFlowPayload = {
+        ...showcaseFlow,
+        rootTaskIds: ["tsk_checkout_cutover", "tsk_native_root_2"],
+        tasks: [...showcaseFlow.tasks, secondRootNode],
+        rootGroups: [
+          {
+            rootTaskId: "tsk_checkout_cutover",
+            rootTask: showcaseFlow.rootTask,
+            tasks: showcaseFlow.tasks,
+            lanes: showcaseFlow.lanes,
+            edges: showcaseFlow.edges,
+          },
+          {
+            rootTaskId: "tsk_native_root_2",
+            rootTask: secondRootNode,
+            tasks: [secondRootNode],
+            lanes: [showcaseFlow.lanes[0]!],
+            edges: [],
+          },
+        ],
+        crossRootEdges: [
+          {
+            edgeKey: "depends_on:tsk_checkout_cutover->tsk_native_root_2",
+            kind: "depends_on" as const,
+            fromTaskId: "tsk_checkout_cutover",
+            toTaskId: "tsk_native_root_2",
+            satisfied: false,
+            crossBot: false,
+          },
+        ],
+        truncatedTaskCount: 3,
+      };
+      const multiFlowTree = await renderAndFlush(
+        <BotTaskFlowView
+          rootTaskChoices={showcaseTopo.rootTaskChoices}
+          selectedRootTaskIds={["tsk_checkout_cutover", "tsk_native_root_2"]}
+          maxRootsHintVisible
+          flow={multiRootFlowPayload}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId="tsk_native_root_2"
+          containerWidth={360}
+          compactLayout
+          theme={previewHost.theme}
+          onToggleRootTask={() => {}}
+          onRemoveRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      assertNativeSafeTree(multiFlowTree.root, `BotTaskFlowView[multi-root-compact](${platform})`);
+      assertNoSvg(multiFlowTree.root, "BotTaskFlowView[multi-root-compact]");
+
+      const taskDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: secondRootNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={showcaseTopo}
+          flow={multiRootFlowPayload}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[task_node](${platform})`);
+      assertNoSvg(taskDrawerTree.root, "BotGraphDetailDrawer[task_node]");
 
       // 10. WorkspaceOwnerBadge
       const ownerBadgeTree = await renderAndFlush(
@@ -1671,11 +1915,20 @@ describe("native-safe styles across all client UI surfaces", () => {
       resetSidebarPreferencesForTests();
 
       const layout = makeLayout(platform, platform !== "web");
+      const activeApplePay = {
+        workspace: {
+          kind: "workspace" as const,
+          hostId: "mac-studio-01",
+          id: "ws-apple-pay",
+          key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+        },
+        agent: null,
+      };
       const sidebarTree = await renderAndFlush(
         <TeamCollabSidebar
           theme={previewHost.theme}
           layout={layout}
-          active={{ workspace: null, agent: null }}
+          active={activeApplePay}
           navigation={{
             openWorkspace: () => {},
             openAgent: () => {},
@@ -1730,11 +1983,111 @@ describe("native-safe styles across all client UI surfaces", () => {
         });
       };
 
-      // Open perspective dropdown: verify menu maxWidth/minWidth and bounded ScrollView maxHeight
+      // Collapse active section so JumpPills ("Active") renders visibly in closed state
+      await act(async () => {
+        updateSidebarPreferences({ collapsedByDefault: true });
+      });
+      const activePillBefore = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.locateActive,
+      );
+      expect(activePillBefore.length).toBe(1);
+      const rootNodeIdle = sidebarTree.root.find(
+        (n) => typeof (n.props as { onLayout?: unknown }).onLayout === "function",
+      );
+      const idleRootChildren = (rootNodeIdle.children[0] as ReactTestInstance).children.filter(
+        (child): child is ReactTestInstance => typeof child !== "string",
+      );
+      const idleScrollIdx = idleRootChildren.findIndex(
+        (c) =>
+          (c.props as { keyboardShouldPersistTaps?: unknown }).keyboardShouldPersistTaps ===
+          "handled",
+      );
+      const idleJumpIdx = idleRootChildren.findIndex(
+        (c) => c === activePillBefore[0] || c.findAll((n) => n === activePillBefore[0]).length > 0,
+      );
+      expect(idleScrollIdx).toBeGreaterThan(-1);
+      expect(idleJumpIdx).toBe(idleScrollIdx + 1);
+
+      // Open perspective dropdown: verify menu maxWidth/minWidth, bounded ScrollView maxHeight,
+      // JumpPills is hidden, and structural overlay layering matches platform rules
       await pressButtonByLabel((label) =>
         label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
       );
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[perspective](${platform})`);
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.locateActive,
+        ),
+      ).toHaveLength(0);
+      const overlayNode = sidebarTree.root.find(
+        (n) =>
+          n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+      );
+      expect((overlayNode.props as { pointerEvents?: string }).pointerEvents).toBe("box-none");
+      const overlayLayerFlatStyle = StyleSheet.flatten(
+        (overlayNode.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      const perspectiveRootChildren = overlayNode.parent!.children.filter(
+        (child): child is ReactTestInstance => typeof child !== "string",
+      );
+      const scrollIdx = perspectiveRootChildren.findIndex(
+        (c) =>
+          (c.props as { keyboardShouldPersistTaps?: unknown }).keyboardShouldPersistTaps ===
+          "handled",
+      );
+      const overlayIdx = perspectiveRootChildren.indexOf(overlayNode);
+      const backdropNodes = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      if (platform === "web") {
+        expect(backdropNodes).toHaveLength(0);
+        expect(overlayLayerFlatStyle.zIndex).toBe(50);
+        expect(overlayIdx).toBe(scrollIdx + 1);
+      } else {
+        expect(backdropNodes).toHaveLength(1);
+        expect(backdropNodes[0]!.parent).toBe(overlayNode.parent);
+        const backdropIdx = perspectiveRootChildren.indexOf(backdropNodes[0]!);
+        expect(backdropIdx).toBe(scrollIdx + 1);
+        expect(overlayIdx).toBe(backdropIdx + 1);
+        expect(overlayLayerFlatStyle.zIndex).toBeUndefined();
+      }
+      const resolveCompName = (node: ReactTestInstance): string => {
+        if (typeof node.type === "function") {
+          return (
+            (node.type as { displayName?: string; name?: string }).displayName ??
+            node.type.name ??
+            ""
+          );
+        }
+        if (node.type && typeof node.type === "object") {
+          const inner = node.type as {
+            displayName?: string;
+            type?: { displayName?: string; name?: string };
+          };
+          return inner.displayName ?? inner.type?.displayName ?? inner.type?.name ?? "";
+        }
+        return String(node.type);
+      };
+      const trailingSiblings = perspectiveRootChildren.slice(overlayIdx + 1);
+      expect(trailingSiblings.length).toBeGreaterThan(0);
+      for (const sibling of trailingSiblings) {
+        expect(resolveCompName(sibling)).toContain("Modal");
+      }
+      for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        expect(flat?.zIndex).not.toBe(200);
+      }
+
       const perspectiveMenu = sidebarTree.root.find(
         (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
       );
@@ -1749,9 +2102,17 @@ describe("native-safe styles across all client UI surfaces", () => {
       ) as Record<string, unknown>;
       expect(perspectiveScrollStyle.maxHeight).toBe(236);
 
-      // Open viewOptions dropdown: single ScrollView bounded by available height
+      // Open viewOptions dropdown: single ScrollView bounded by available height, JumpPills hidden, and semantic sortDirection labels work
       await pressButtonByLabel((label) => label.startsWith("View options · "));
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[viewOptions](${platform})`);
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.locateActive,
+        ),
+      ).toHaveLength(0);
       const viewOptionsMenu = sidebarTree.root.find(
         (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
       );
@@ -1761,6 +2122,50 @@ describe("native-safe styles across all client UI surfaces", () => {
         (viewOptionsScrolls[0]!.props as { style?: unknown }).style as never,
       ) as Record<string, unknown>;
       expect(viewOptionsScrollStyle.maxHeight).toBe(236);
+      const oldestFirstChoice = viewOptionsMenu.find(
+        (n) =>
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.sortDirectionOldestFirst,
+      );
+      await act(async () => {
+        (oldestFirstChoice.props as { onPress: () => void }).onPress();
+      });
+      expect(getSidebarPreferences().sortDirection).toBe("desc");
+
+      // Switching sortBy to "name" renders A → Z / Z → A direction labels
+      await act(async () => {
+        updateSidebarPreferences({ sortBy: "name" });
+      });
+      await pressButtonByLabel((label) => label.startsWith("View options · "));
+      const nameSortMenu = sidebarTree.root.find(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      const azChoice = nameSortMenu.find(
+        (n) =>
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.sortDirectionAZ,
+      );
+      expect(azChoice).toBeDefined();
+
+      if (platform !== "web") {
+        // Re-open perspective dropdown and verify pressing native backdrop dismisses it
+        await pressButtonByLabel((label) =>
+          label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
+        );
+        const dismissBackdrop = sidebarTree.root.find(
+          (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+        );
+        await act(async () => {
+          (dismissBackdrop.props as { onPress: () => void }).onPress();
+        });
+        expect(
+          sidebarTree.root.findAll(
+            (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+          ),
+        ).toHaveLength(0);
+      }
 
       // Open filter sheet: verify scroll maxHeight and flexShrink: 1 container
       await pressButtonByLabel((label) => label.startsWith(enMessages.sidebarView.moreFilters));
@@ -1785,6 +2190,436 @@ describe("native-safe styles across all client UI surfaces", () => {
       ) as Record<string, unknown>;
       expect(sheetContainerStyle.flexShrink).toBe(1);
       expect(sheetContainerStyle.minHeight).toBe(0);
+    },
+  );
+
+  it("computes toolbar dropdown root-relative top with bottom clamping and null fallback", () => {
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: { y: 120, height: 26 },
+        rootRect: { y: 80, height: 500 },
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(70);
+    // Clamped to effectiveRootHeight - 64 when trigger sits near bottom
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: { y: 450, height: 26 },
+        rootRect: { y: 0, height: 500 },
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(436);
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: null,
+        rootRect: null,
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(78);
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: null,
+        rootRect: null,
+        topChromeHeight: 0,
+        rootHeight: 0,
+      }),
+    ).toBe(4);
+  });
+
+  it.each(["web", "ios"] as const)(
+    "renders desktop row menu (including pinned rows) inside root overlay layer on %s and clears on row unmount",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      resetSidebarPreferencesForTests();
+
+      const pinnedWsKey = JSON.stringify(["mac-studio-01", "ws-apple-pay"]);
+      updateSidebarPreferences({ pinnedKeys: [pinnedWsKey] });
+
+      const sidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={makeLayout("web", false)}
+          active={{ workspace: null, agent: null }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+
+      // First row is in the pinned section
+      const hoverableRow = sidebarTree.root.findAll(
+        (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+      )[0]!;
+      await act(async () => {
+        (hoverableRow.props as { onPointerEnter: () => void }).onPointerEnter();
+      });
+
+      const kebabBtn = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarRow.moreActions,
+      )[0]!;
+      await act(async () => {
+        (kebabBtn.props as { onPress: () => void }).onPress();
+      });
+
+      const overlayLayer = sidebarTree.root.find(
+        (n) =>
+          n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+      );
+      const menuInOverlay = overlayLayer.find(
+        (n) =>
+          n.type === View &&
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      expect(menuInOverlay).toBeDefined();
+      const backdropNodes = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      expect(backdropNodes).toHaveLength(platform === "web" ? 0 : 1);
+
+      for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        expect(flat?.zIndex).not.toBe(200);
+        expect(flat?.zIndex).not.toBe(1000);
+      }
+
+      // Filtering out the open row unmounts it, resetting activeRowMenuKey and clearing overlay layer
+      const searchToggle = sidebarTree.root.find(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.searchToggle,
+      );
+      await act(async () => {
+        (searchToggle.props as { onPress: () => void }).onPress();
+      });
+      // Opening search closes menus first; re-open on a visible row then collapse its section to unmount row while open
+      await act(async () => {
+        updateSidebarPreferences({ pinnedKeys: [] });
+      });
+      const hoverRow2 = sidebarTree.root.findAll(
+        (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+      )[0]!;
+      await act(async () => {
+        (hoverRow2.props as { onPointerEnter: () => void }).onPointerEnter();
+      });
+      const kebab2 = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarRow.moreActions,
+      )[0]!;
+      await act(async () => {
+        (kebab2.props as { onPress: () => void }).onPress();
+      });
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+        ),
+      ).toHaveLength(1);
+
+      // Collapse all sections via toolbar button while row menu is open -> unmounts open row -> clears activeRowMenuKey & overlay
+      await act(async () => {
+        updateSidebarPreferences({ collapsedByDefault: true });
+      });
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+        ),
+      ).toHaveLength(0);
+
+      resetSidebarPreferencesForTests();
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders TasksHeaderBadgeIconView and TasksHeaderPopover on %s without native-unsafe style properties",
+    async (platform) => {
+      setPlatformOs(platform);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const layout = makeLayout(platform);
+      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+
+      const tasksIconZeroTree = await renderAndFlush(
+        <TasksHeaderBadgeIconView
+          size={16}
+          color={previewHost.theme.colors.foreground}
+          theme={previewHost.theme}
+          badgeCount={0}
+        />,
+      );
+      assertNativeSafeTree(tasksIconZeroTree.root, `TasksHeaderBadgeIconView[0](${platform})`);
+
+      const tasksIconBadgeTree = await renderAndFlush(
+        <TasksHeaderBadgeIconView
+          size={16}
+          color={previewHost.theme.colors.foreground}
+          theme={previewHost.theme}
+          badgeCount={5}
+        />,
+      );
+      assertNativeSafeTree(tasksIconBadgeTree.root, `TasksHeaderBadgeIconView[5](${platform})`);
+
+      const tasksPopoverTree = await renderAndFlush(
+        <TasksHeaderPopover
+          context="workspace"
+          workspaceId="ws-apple-pay"
+          host={host}
+          layout={layout}
+          theme={previewHost.theme}
+          close={() => {}}
+          initialInterventions={[
+            {
+              hostId: "mac-studio-01",
+              botId: "bot-cto",
+              botName: "CTO",
+              threadId: "thr_1",
+              threadTitle: "Approve deploy",
+              status: "waiting_permission",
+              pendingPermissions: 1,
+              lastActivityAt: "2026-12-20T10:00:00.000Z",
+            },
+          ]}
+          initialDriftTasks={[
+            {
+              hostId: "mac-studio-01",
+              task: SHOWCASE_BOT_TASKS[0]!,
+            },
+          ]}
+          skipAutoLoad
+        />,
+      );
+      assertNativeSafeTree(tasksPopoverTree.root, `TasksHeaderPopover(${platform})`);
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders 4-stage first-class BotTopologyView and thread/task/handoff BotGraphDetailDrawer safely on %s with zero svg elements",
+    async (platform) => {
+      setPlatformOs(platform);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const layout = makeLayout(platform);
+      const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+      const threadNode = {
+        nodeKey: "thread:thr_native_1",
+        threadId: "thr_native_1",
+        botId: "release-conductor",
+        agentId: "ag_native_1",
+        title: "Native Thread",
+        kind: "human" as const,
+        triggerSource: "member" as const,
+        lifecycleState: "active" as const,
+        runtimeStatus: "running" as const,
+        isPrimary: true,
+        needsReply: false,
+        waitingSince: null,
+        waitingDurationMs: null,
+        lastActivityAt: "2026-12-21T10:00:00.000Z",
+        taskCount: 1,
+        outboundCount: 1,
+        foldedTaskCount: 0,
+        isExpanded: true,
+        relatedRootTaskIds: ["root_native_1"],
+      };
+      const taskNode = {
+        nodeKey: "task:tsk_native_1",
+        taskId: "tsk_native_1",
+        rootTaskId: "root_native_1",
+        threadId: "thr_native_1",
+        ownerBotId: "release-conductor",
+        title: "Native Task",
+        status: "in_progress" as const,
+        driftState: "pending_confirm" as const,
+        driftReason: "subtree_finished_unconfirmed" as const,
+        executorKind: "bot" as const,
+        delegationDepth: 2,
+        delegationDepthLimitReached: true,
+        delegationRunCount: 1,
+        reopenCount: 1,
+        isExpanded: true,
+      };
+      const handoffNode = {
+        nodeKey: "handoff_team:ops",
+        targetKind: "team" as const,
+        targetId: "ops",
+        label: "Ops Team",
+        activeCount: 1,
+        relatedTaskIds: ["tsk_native_1"],
+        relatedRootTaskIds: ["root_native_1"],
+      };
+      const firstClassTopo = {
+        ...baseTopo,
+        bots: baseTopo.bots.slice(0, 2),
+        threads: [threadNode],
+        tasks: [taskNode],
+        handoffTargets: [handoffNode],
+        edges: [
+          {
+            edgeKey: "handoff:active:task:tsk_native_1->handoff_team:ops",
+            kind: "handoff" as const,
+            layer: "active" as const,
+            fromNodeKey: "task:tsk_native_1",
+            toNodeKey: "handoff_team:ops",
+            count: 1,
+            severity: "normal" as const,
+            rootTaskIds: ["root_native_1"],
+            items: [
+              {
+                kind: "handoff" as const,
+                id: "ho_n1",
+                title: "Native handoff",
+                status: "active",
+                rootTaskId: "root_native_1",
+                createdAt: "2026-12-21T10:00:00.000Z",
+              },
+            ],
+          },
+          {
+            edgeKey: "delegation:history_30d:thread:thr_native_1->bot:qa-triage",
+            kind: "delegation" as const,
+            layer: "history_30d" as const,
+            fromNodeKey: "thread:thr_native_1",
+            toNodeKey: "bot:qa-triage",
+            count: 2,
+            severity: "normal" as const,
+            rootTaskIds: [],
+            items: [],
+          },
+        ],
+        rootTaskChoices: [
+          {
+            rootTaskId: "root_native_1",
+            title: "Native Root",
+            status: "in_progress" as const,
+            priority: "normal" as const,
+            ownerBotId: "release-conductor",
+            ownerBotName: "Release Conductor",
+            totalTasks: 2,
+            activeTasks: 1,
+            blockedTasks: 0,
+            driftAlertTasks: 0,
+            pendingConfirmTasks: 1,
+            subtreePendingRollupTasks: 1,
+            updatedAt: "2026-12-21T10:00:00.000Z",
+          },
+        ],
+        autoFolded: true,
+        hiddenHistoryEdgeCount: 2,
+      };
+
+      const topoWideTree = await renderAndFlush(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId="root_native_1"
+          focusRootTaskIds={["root_native_1"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(topoWideTree.root, `BotTopologyView[4-stage-wide](${platform})`);
+      expect(topoWideTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+
+      const topoNarrowTree = await renderAndFlush(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId="root_native_1"
+          focusRootTaskIds={["root_native_1"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={390}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(topoNarrowTree.root, `BotTopologyView[4-stage-narrow](${platform})`);
+      expect(topoNarrowTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+
+      const threadDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "thread", thread: threadNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(threadDrawerTree.root, `BotGraphDetailDrawer[thread](${platform})`);
+
+      const taskDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "topology_task", task: taskNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[topology_task](${platform})`);
+
+      const handoffDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "handoff_target", target: handoffNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={firstClassTopo}
+          flow={null}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(
+        handoffDrawerTree.root,
+        `BotGraphDetailDrawer[handoff_target](${platform})`,
+      );
     },
   );
 });

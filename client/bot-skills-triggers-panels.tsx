@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import React, { useEffect, useMemo, useState } from "react";
+import { Platform, Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   getRecommendedHostSkillIdsForTemplate,
   type BotBuiltinToolGroup,
   type BotDefinition,
@@ -13,6 +14,7 @@ import {
   type BotGuardrailStatus,
   type BotSchedule,
   type BotScheduleKind,
+  type BotScheduleNotifySeverity,
   type BotScheduleThreadMode,
   type BotSkillSummary,
   type BotTriggerRunRecord,
@@ -21,10 +23,18 @@ import {
   type BotWebhookProvider,
   type BotWritePolicy,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
-import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
+import {
+  BotEvolutionProposalsCard,
+  enableBotPeriodicLearning,
+  EvolutionProposalItem,
+  isEvolutionProposalPromotableToHub,
+} from "./bot-evolution-proposals.js";
+import { BotHubPromoteModal } from "./bot-hub-promote-modal.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { setWebElementTitle } from "./web.js";
 
 export interface BotSkillsTriggersPanelsProps {
   activeTab: "skills" | "triggers";
@@ -42,6 +52,11 @@ export interface BotSkillsTriggersPanelsProps {
 }
 
 const TOOL_GROUPS: readonly BotBuiltinToolGroup[] = ["orchestration", "ops", "notify"];
+const SCHEDULE_NOTIFY_SEVERITIES: readonly BotScheduleNotifySeverity[] = [
+  "info",
+  "warning",
+  "urgent",
+];
 const WEBHOOK_PROVIDERS: readonly BotWebhookProvider[] = [
   "feishu",
   "dingtalk",
@@ -80,6 +95,21 @@ function getWritePolicyLabelKey(policy: BotWritePolicy) {
   return "bots.writePolicyAuto" as const;
 }
 
+function getScheduleNotifySeverityLabelKey(severity: BotScheduleNotifySeverity) {
+  if (severity === "urgent") return "bots.scheduleNotifySeverityUrgent" as const;
+  if (severity === "warning") return "bots.scheduleNotifySeverityWarning" as const;
+  return "bots.scheduleNotifySeverityInfo" as const;
+}
+
+function getScheduleNotifySeverityColor(
+  severity: BotScheduleNotifySeverity,
+  theme: PluginTheme,
+): string {
+  if (severity === "urgent") return theme.colors.statusDanger;
+  if (severity === "warning") return theme.colors.statusWarning;
+  return theme.colors.accent;
+}
+
 function getRunStatusColor(status: BotTriggerRunStatus, theme: PluginTheme): string {
   if (status === "queued") return theme.colors.statusSuccess;
   if (status === "skipped_quiet_hours" || status === "skipped_cooldown") {
@@ -106,8 +136,14 @@ export function BotSkillsTriggersPanels({
   onRefreshBrain,
 }: BotSkillsTriggersPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
+
+  useEffect(() => {
+    setPromoteProposal(null);
+  }, [bot.id]);
 
   // Private skill draft & bundle reference management
   const [newSkillId, setNewSkillId] = useState("");
@@ -135,6 +171,9 @@ export function BotSkillsTriggersPanels({
   const [allowedProjectsInput, setAllowedProjectsInput] = useState(
     bot.guardrails.allowedProjectKeys.join(", "),
   );
+  const [taskAutoArchiveHours, setTaskAutoArchiveHours] = useState<number | null>(
+    bot.guardrails.taskAutoArchiveHours ?? null,
+  );
 
   // Schedule draft
   const [newSchedId, setNewSchedId] = useState("");
@@ -145,6 +184,9 @@ export function BotSkillsTriggersPanels({
   const [newSchedQuietStart, setNewSchedQuietStart] = useState("");
   const [newSchedQuietEnd, setNewSchedQuietEnd] = useState("");
   const [newSchedThreadMode, setNewSchedThreadMode] = useState<BotScheduleThreadMode>("dedicated");
+  const [newSchedNotifyMemberIds, setNewSchedNotifyMemberIds] = useState<string[]>([]);
+  const [newSchedNotifySeverity, setNewSchedNotifySeverity] =
+    useState<BotScheduleNotifySeverity>("info");
   const [newSchedPrompt, setNewSchedPrompt] = useState("");
   const [schedResetNonce, setSchedResetNonce] = useState(0);
   const [evtResetNonce, setEvtResetNonce] = useState(0);
@@ -152,6 +194,7 @@ export function BotSkillsTriggersPanels({
   // Event subscription draft
   const [newEvtId, setNewEvtId] = useState("");
   const [newEvtKind, setNewEvtKind] = useState<BotEventKind>("triage.live_issue");
+  const [newEvtThreadMode, setNewEvtThreadMode] = useState<BotScheduleThreadMode>("dedicated");
   const [newEvtFilter, setNewEvtFilter] = useState("");
   const [newEvtTemplate, setNewEvtTemplate] = useState(
     "Inspect {workspace} ({agent}) triggered by {member}: {summary}",
@@ -164,7 +207,51 @@ export function BotSkillsTriggersPanels({
     setWritePolicy(bot.guardrails.writePolicy);
     setPlanGateEnabled(bot.planGateEnabled !== false);
     setAllowedProjectsInput(bot.guardrails.allowedProjectKeys.join(", "));
+    setTaskAutoArchiveHours(bot.guardrails.taskAutoArchiveHours ?? null);
   }, [bot]);
+
+  useEffect(() => {
+    setNewSchedNotifyMemberIds([]);
+    setNewSchedNotifySeverity("info");
+    setNewEvtThreadMode("dedicated");
+  }, [bot.id]);
+
+  const memberNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of hostEntry.latestSnapshot?.members ?? []) {
+      map.set(member.id, member.name?.trim() || member.id);
+    }
+    return map;
+  }, [hostEntry.latestSnapshot?.members]);
+
+  const scheduleNotifyMemberChoices = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const member of hostEntry.latestSnapshot?.members ?? []) {
+      if (member.enabled === false && !newSchedNotifyMemberIds.includes(member.id)) {
+        continue;
+      }
+      const displayName = member.name?.trim() || member.id;
+      byId.set(member.id, `${displayName} (@${member.id})`);
+    }
+    for (const selectedId of newSchedNotifyMemberIds) {
+      if (!byId.has(selectedId)) {
+        byId.set(selectedId, `@${selectedId}`);
+      }
+    }
+    return Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
+  }, [hostEntry.latestSnapshot?.members, newSchedNotifyMemberIds]);
+
+  const handleToggleScheduleNotifyMember = (memberId: string) => {
+    setNewSchedNotifyMemberIds((prev) => {
+      if (prev.includes(memberId)) {
+        return prev.filter((id) => id !== memberId);
+      }
+      if (prev.length >= 20) {
+        return prev;
+      }
+      return [...prev, memberId];
+    });
+  };
 
   const handleToggleToolGroup = async (group: BotBuiltinToolGroup) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
@@ -370,6 +457,7 @@ export function BotSkillsTriggersPanels({
           eventCooldownSec,
           writePolicy,
           allowedProjectKeys,
+          taskAutoArchiveHours,
         },
       });
       toast.show(t("bots.toastGuardrailsSaved"), { variant: "success" });
@@ -407,6 +495,9 @@ export function BotSkillsTriggersPanels({
     if (!id || !name || !prompt) return;
 
     const existingSchedule = bot.schedules.find((s) => s.id === id);
+    const normalizedNotifyMemberIds = Array.from(
+      new Set(newSchedNotifyMemberIds.map((m) => m.trim()).filter((m) => m.length > 0)),
+    ).slice(0, 20);
     const entry: BotSchedule = {
       id,
       name,
@@ -418,6 +509,12 @@ export function BotSkillsTriggersPanels({
       ...(newSchedQuietStart.trim() ? { quietHoursStart: newSchedQuietStart.trim() } : {}),
       ...(newSchedQuietEnd.trim() ? { quietHoursEnd: newSchedQuietEnd.trim() } : {}),
       threadMode: newSchedThreadMode,
+      ...(normalizedNotifyMemberIds.length > 0
+        ? {
+            notifyMemberIds: normalizedNotifyMemberIds,
+            notifySeverity: newSchedNotifySeverity,
+          }
+        : {}),
       enabled: true,
     };
 
@@ -431,6 +528,8 @@ export function BotSkillsTriggersPanels({
       setNewSchedId("");
       setNewSchedName("");
       setNewSchedPrompt("");
+      setNewSchedNotifyMemberIds([]);
+      setNewSchedNotifySeverity("info");
       setSchedResetNonce((n) => n + 1);
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
@@ -505,6 +604,7 @@ export function BotSkillsTriggersPanels({
       eventKind: newEvtKind,
       promptTemplate,
       ...(newEvtFilter.trim() ? { projectFilter: newEvtFilter.trim() } : {}),
+      threadMode: newEvtThreadMode,
       enabled: true,
     };
 
@@ -517,6 +617,7 @@ export function BotSkillsTriggersPanels({
       });
       setNewEvtId("");
       setNewEvtFilter("");
+      setNewEvtThreadMode("dedicated");
       setEvtResetNonce((n) => n + 1);
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
@@ -536,6 +637,26 @@ export function BotSkillsTriggersPanels({
     try {
       await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
       await onRefreshBrain();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleEventSubThreadMode = async (
+    subId: string,
+    threadMode: BotScheduleThreadMode,
+  ) => {
+    if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const next = bot.eventSubscriptions.map((e) => (e.id === subId ? { ...e, threadMode } : e));
+    setBusy(true);
+    try {
+      await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
+      toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
     } finally {
       setBusy(false);
     }
@@ -758,6 +879,14 @@ export function BotSkillsTriggersPanels({
     const pendingSkillProposals = evolutionProposals.filter(
       (p) => p.status === "pending" && p.target === "private_skill",
     );
+    const showPromotableSection =
+      canEdit &&
+      Boolean(actorMemberId) &&
+      Boolean(hostEntry.promoteHubSkill) &&
+      bot.hubBinding?.state !== "detached";
+    const promotableProposals = showPromotableSection
+      ? evolutionProposals.filter((p) => isEvolutionProposalPromotableToHub(p))
+      : [];
 
     return (
       <View style={styles.section}>
@@ -767,6 +896,44 @@ export function BotSkillsTriggersPanels({
           canEdit={canEdit}
           busy={busy}
           onResolve={(proposal, decision) => void handleResolveSkillProposal(proposal, decision)}
+        />
+
+        {promotableProposals.length > 0 ? (
+          <View
+            testID="hub-promotable-proposals-section"
+            style={[
+              styles.card,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+            ]}
+          >
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("bots.hubPromotableSectionTitle", { count: promotableProposals.length })}
+            </Text>
+            {promotableProposals.map((proposal) => (
+              <EvolutionProposalItem
+                key={proposal.proposalId}
+                theme={theme}
+                proposal={proposal}
+                canEdit={canEdit}
+                busy={busy}
+                onPromoteToHub={(item) => {
+                  const full = promotableProposals.find((p) => p.proposalId === item.proposalId);
+                  if (full) setPromoteProposal(full);
+                }}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        <BotHubPromoteModal
+          open={promoteProposal !== null}
+          theme={theme}
+          hostEntry={hostEntry}
+          bot={bot}
+          actorMemberId={actorMemberId}
+          proposal={promoteProposal}
+          skills={skills}
+          onClose={() => setPromoteProposal(null)}
         />
 
         <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
@@ -817,7 +984,7 @@ export function BotSkillsTriggersPanels({
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                 {t("bots.enableRecommendedSkillsAction", { count: missingRecommendedIds.length })}
               </Text>
             </Pressable>
@@ -866,27 +1033,14 @@ export function BotSkillsTriggersPanels({
                       </Text>
                     ) : null}
                   </View>
-                  <Pressable
-                    accessibilityRole="button"
+                  <Switch
+                    testID={`bot-host-skill-switch-${sk.id}`}
+                    value={sk.enabled}
                     disabled={!canEdit || busy}
-                    onPress={() => void handleToggleHostSkill(sk.id)}
-                    style={[
-                      styles.chipBtn,
-                      {
-                        backgroundColor: sk.enabled ? theme.colors.accent : theme.colors.surface0,
-                        borderColor: sk.enabled ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: sk.enabled ? "#ffffff" : theme.colors.foreground,
-                        fontSize: 11,
-                      }}
-                    >
-                      {sk.enabled ? "ON" : "OFF"}
-                    </Text>
-                  </Pressable>
+                    onValueChange={() => void handleToggleHostSkill(sk.id)}
+                    accessibilityLabel={`${sk.name} (${sk.id})`}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                  />
                 </View>
               );
             })}
@@ -1091,7 +1245,7 @@ export function BotSkillsTriggersPanels({
                               },
                             ]}
                           >
-                            <Text style={styles.primaryBtnText}>
+                            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
                               {t("bots.skillRefSaveAction")}
                             </Text>
                           </Pressable>
@@ -1168,7 +1322,9 @@ export function BotSkillsTriggersPanels({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>{t("bots.saveSkillAction")}</Text>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                {t("bots.saveSkillAction")}
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -1341,7 +1497,9 @@ export function BotSkillsTriggersPanels({
                 },
               ]}
             >
-              <Text style={styles.primaryBtnText}>{t("bots.addWebhookAction")}</Text>
+              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                {t("bots.addWebhookAction")}
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -1395,7 +1553,7 @@ export function BotSkillsTriggersPanels({
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
-                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                   {t("bots.guardrailResumeAction")}
                 </Text>
               </Pressable>
@@ -1403,6 +1561,12 @@ export function BotSkillsTriggersPanels({
           </View>
         ) : null}
 
+        <Text
+          testID="bot-guardrails-write-policy-heading"
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
+        >
+          {t("bots.writePolicyHeading")}
+        </Text>
         <View style={styles.chipRow}>
           {(["confirm", "safe-auto", "auto"] as const).map((pol) => {
             const active = writePolicy === pol;
@@ -1535,6 +1699,64 @@ export function BotSkillsTriggersPanels({
           {t("bots.planGateHint")}
         </Text>
 
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("bots.guardrailTaskAutoArchiveLabel")}
+        </Text>
+        <View style={styles.chipRow}>
+          {(() => {
+            const hostDefault =
+              hostEntry.latestSnapshot?.policies?.botThreadTaskAutoArchiveHours ??
+              DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+            const choices: Array<number | null> = [null, 0, 6, 24, 72, 168];
+            if (taskAutoArchiveHours !== null && !choices.includes(taskAutoArchiveHours)) {
+              choices.push(taskAutoArchiveHours);
+            }
+            return choices.map((opt) => {
+              const active = taskAutoArchiveHours === opt;
+              let label: string;
+              if (opt === null) {
+                label =
+                  hostDefault > 0
+                    ? t("bots.guardrailTaskAutoArchiveInherit", { hours: hostDefault })
+                    : t("bots.guardrailTaskAutoArchiveInheritOff");
+              } else if (opt === 0) {
+                label = t("bots.guardrailTaskAutoArchiveOff");
+              } else if (opt % 24 === 0 && opt >= 168) {
+                label = t("bots.guardrailTaskAutoArchiveDays", { days: opt / 24 });
+              } else {
+                label = t("bots.guardrailTaskAutoArchiveHours", { hours: opt });
+              }
+              return (
+                <Pressable
+                  key={opt === null ? "auto-arch-inherit" : `auto-arch-${opt}`}
+                  testID={`bot-guardrail-auto-archive-${opt === null ? "inherit" : String(opt)}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  disabled={!canEdit}
+                  onPress={() => setTaskAutoArchiveHours(opt)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            });
+          })()}
+        </View>
+
         {canEdit ? (
           <Pressable
             accessibilityRole="button"
@@ -1542,7 +1764,9 @@ export function BotSkillsTriggersPanels({
             onPress={() => void handleSaveGuardrails()}
             style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.saveGuardrailsAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.saveGuardrailsAction")}
+            </Text>
           </Pressable>
         ) : null}
       </View>
@@ -1595,6 +1819,21 @@ export function BotSkillsTriggersPanels({
                     : ""}
                   {` · ${(sched.threadMode ?? "dedicated") === "dedicated" ? t("bots.scheduleThreadDedicated") : t("bots.scheduleThreadPrimary")}`}
                 </Text>
+                {(sched.notifyMemberIds?.length ?? 0) > 0 ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {t("bots.scheduleNotifySummary", {
+                      targets: sched
+                        .notifyMemberIds!.map((id) => memberNameById.get(id) ?? id)
+                        .join(", "),
+                      severity: t(
+                        getScheduleNotifySeverityLabelKey(sched.notifySeverity ?? "info"),
+                      ),
+                    })}
+                  </Text>
+                ) : null}
               </View>
               {canEdit ? (
                 <View style={styles.rowActions}>
@@ -1781,6 +2020,92 @@ export function BotSkillsTriggersPanels({
               ]}
             />
           </View>
+          <View style={styles.notifySection}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.scheduleNotifyMembersLabel")}
+            </Text>
+            {scheduleNotifyMemberChoices.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.scheduleNotifyMembersEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.chipRow}>
+                {scheduleNotifyMemberChoices.map((choice) => {
+                  const selected = newSchedNotifyMemberIds.includes(choice.id);
+                  return (
+                    <Pressable
+                      key={choice.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={choice.label}
+                      accessibilityState={{ selected }}
+                      onPress={() => handleToggleScheduleNotifyMember(choice.id)}
+                      style={[
+                        styles.memberChipBtn,
+                        {
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name={selected ? "Check" : "UserCheck"}
+                        size={12}
+                        color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: selected ? "600" : "400",
+                        }}
+                      >
+                        {choice.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.scheduleNotifySeverityLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {SCHEDULE_NOTIFY_SEVERITIES.map((sev) => {
+                const active = newSchedNotifySeverity === sev;
+                const sevColor = getScheduleNotifySeverityColor(sev, theme);
+                let textColor = theme.colors.foregroundMuted;
+                if (active) {
+                  textColor = sev === "info" ? theme.colors.foreground : sevColor;
+                }
+                return (
+                  <Pressable
+                    key={sev}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setNewSchedNotifySeverity(sev)}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                        borderColor: active ? sevColor : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: textColor,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {t(getScheduleNotifySeverityLabelKey(sev))}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
           <AgentTextAssist
             theme={theme}
             fieldKind="bot_schedule_prompt"
@@ -1826,7 +2151,9 @@ export function BotSkillsTriggersPanels({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.addScheduleAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.addScheduleAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -1840,43 +2167,73 @@ export function BotSkillsTriggersPanels({
         </Text>
       ) : (
         <View style={styles.list}>
-          {bot.eventSubscriptions.map((sub) => (
-            <View
-              key={sub.id}
-              style={[
-                styles.docRow,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <View style={styles.flexCol}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                  {sub.eventKind} ({sub.id})
-                </Text>
-                <Text
-                  numberOfLines={2}
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                >
-                  {sub.promptTemplate}
-                </Text>
-              </View>
-              {canEdit ? (
-                <View style={styles.rowActions}>
-                  <Switch
-                    value={sub.enabled}
-                    onValueChange={(val) => void handleToggleEventSub(sub.id, val)}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void handleDeleteEventSub(sub.id)}
-                    style={styles.iconBtn}
+          {bot.eventSubscriptions.map((sub) => {
+            const subThreadMode: BotScheduleThreadMode = sub.threadMode ?? "dedicated";
+            const nextThreadMode: BotScheduleThreadMode =
+              subThreadMode === "dedicated" ? "primary" : "dedicated";
+            return (
+              <View
+                key={sub.id}
+                style={[
+                  styles.docRow,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <View style={styles.flexCol}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    {sub.eventKind} ({sub.id})
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {sub.projectFilter ? `${sub.projectFilter} · ` : ""}
+                    {subThreadMode === "dedicated"
+                      ? t("bots.eventThreadDedicated")
+                      : t("bots.eventThreadPrimary")}
+                  </Text>
+                  <Text
+                    numberOfLines={2}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
                   >
-                    <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-                  </Pressable>
+                    {sub.promptTemplate}
+                  </Text>
                 </View>
-              ) : null}
-            </View>
-          ))}
+                {canEdit ? (
+                  <View style={styles.rowActions}>
+                    <Pressable
+                      testID={`bot-event-thread-mode-${sub.id}`}
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleToggleEventSubThreadMode(sub.id, nextThreadMode)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {nextThreadMode === "dedicated"
+                          ? t("bots.eventThreadDedicated")
+                          : t("bots.eventThreadPrimary")}
+                      </Text>
+                    </Pressable>
+                    <Switch
+                      value={sub.enabled}
+                      onValueChange={(val) => void handleToggleEventSub(sub.id, val)}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleDeleteEventSub(sub.id)}
+                      style={styles.iconBtn}
+                    >
+                      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
         </View>
       )}
 
@@ -1907,6 +2264,32 @@ export function BotSkillsTriggersPanels({
                   ]}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>{kind}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View style={styles.chipRow}>
+            {(["dedicated", "primary"] as const).map((tm) => {
+              const active = newEvtThreadMode === tm;
+              return (
+                <Pressable
+                  key={tm}
+                  testID={`bot-new-event-thread-mode-${tm}`}
+                  accessibilityRole="button"
+                  onPress={() => setNewEvtThreadMode(tm)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                    {tm === "dedicated"
+                      ? t("bots.eventThreadDedicated")
+                      : t("bots.eventThreadPrimary")}
+                  </Text>
                 </Pressable>
               );
             })}
@@ -1978,7 +2361,9 @@ export function BotSkillsTriggersPanels({
               },
             ]}
           >
-            <Text style={styles.primaryBtnText}>{t("bots.addEventAction")}</Text>
+            <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+              {t("bots.addEventAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -2000,16 +2385,37 @@ export function BotSkillsTriggersPanels({
                 { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
               ]}
             >
-              <View style={styles.rowBetween}>
-                <Text
-                  style={{
-                    color: getRunStatusColor(run.status, theme),
-                    fontSize: 11,
-                    fontWeight: "600",
-                  }}
-                >
-                  {run.source} · {run.status}
-                </Text>
+              <View style={[styles.rowBetween, styles.runHeaderRow]}>
+                <View style={styles.runStatusRow}>
+                  <Text
+                    style={{
+                      color: getRunStatusColor(run.status, theme),
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {run.source} · {run.status}
+                  </Text>
+                  {run.delivery === "primary_fallback" ? (
+                    <View
+                      ref={
+                        Platform.OS === "web"
+                          ? (node) => setWebElementTitle(node, run.fallbackReason)
+                          : undefined
+                      }
+                      testID={`bot-run-fallback-badge-${run.runId}`}
+                      accessibilityLabel={t("bots.deliveryPrimaryFallback")}
+                      {...(run.fallbackReason ? { accessibilityHint: run.fallbackReason } : {})}
+                      style={[styles.fallbackBadge, { borderColor: theme.colors.statusWarning }]}
+                    >
+                      <Text
+                        style={[styles.fallbackBadgeText, { color: theme.colors.statusWarning }]}
+                      >
+                        {t("bots.deliveryPrimaryFallback")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
                   {run.createdAt.slice(0, 19).replace("T", " ")}
                 </Text>
@@ -2046,6 +2452,18 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
   },
+  memberChipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  notifySection: {
+    gap: 6,
+  },
   list: {
     gap: 8,
   },
@@ -2073,6 +2491,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  runHeaderRow: {
+    flexWrap: "wrap",
+    rowGap: 4,
+  },
+  runStatusRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  fallbackBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  fallbackBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
   },
   rowActions: {
     flexDirection: "row",
@@ -2105,7 +2544,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryBtnText: {
-    color: "#ffffff",
     fontSize: 12,
     fontWeight: "600",
   },

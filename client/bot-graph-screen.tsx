@@ -3,6 +3,10 @@ import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react
 import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
+  BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+  isBotTaskActiveStatus,
+  type BotGraphRootTaskChoice,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyPayload,
@@ -13,21 +17,113 @@ import { BotTaskFlowView } from "./bot-task-flow-view.js";
 import { BotTopologyView } from "./bot-topology-view.js";
 import {
   getTeamCollabHostEntry,
+  openHostBotWorkbench,
   subscribeBotTasksChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
-import { updateSidebarPreferences, useDefaultMemberId, useSidebarPreferences } from "./web.js";
+import {
+  getSidebarPreferences,
+  updateSidebarPreferences,
+  useDefaultMemberId,
+  useSidebarPreferences,
+} from "./web.js";
+
+const COMPACT_HOST_PILL_HIT_SLOP = { top: 10, bottom: 10, left: 4, right: 4 } as const;
+const COMPACT_TOGGLE_CHIP_HIT_SLOP = { top: 9, bottom: 9, left: 4, right: 4 } as const;
 
 function parseInitialViewMode(raw: unknown): BotGraphViewMode {
-  return raw === "task_flow" ? "task_flow" : "topology";
+  return raw === "topology" ? "topology" : "task_flow";
+}
+
+function normalizeRootIdList(
+  ids: readonly string[] | null | undefined,
+  cap: number = BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+): string[] {
+  if (!ids || ids.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < ids.length && out.length < cap; i += 1) {
+    const clean = typeof ids[i] === "string" ? ids[i]!.trim() : "";
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function parseParamRootTaskIds(params: PluginScreenProps["params"]): string[] {
+  const collected: string[] = [];
+  const rawList = params.rootTaskIds;
+  if (Array.isArray(rawList)) {
+    for (let i = 0; i < rawList.length; i += 1) {
+      if (typeof rawList[i] === "string") {
+        collected.push(rawList[i]!);
+      }
+    }
+  } else if (typeof rawList === "string" && rawList.trim()) {
+    const parts = rawList.split(",");
+    for (let i = 0; i < parts.length; i += 1) {
+      collected.push(parts[i]!);
+    }
+  }
+  if (typeof params.rootTaskId === "string" && params.rootTaskId.trim()) {
+    collected.push(params.rootTaskId);
+  }
+  return normalizeRootIdList(collected, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+}
+
+function pickDefaultActiveRootTaskIds(choices: readonly BotGraphRootTaskChoice[]): string[] {
+  const active = choices.filter((c) => c.activeTasks > 0 || isBotTaskActiveStatus(c.status));
+  const pool = active.length > 0 ? active : choices;
+  return pool.slice(0, BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS).map((c) => c.rootTaskId);
+}
+
+function mergeRootsWithLru(
+  prevIds: readonly string[],
+  incomingIds: readonly string[],
+  tickMap: Map<string, number>,
+  nextTick: () => number,
+): string[] {
+  const next = normalizeRootIdList(prevIds, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+  const incoming = normalizeRootIdList(incomingIds, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+  for (let i = 0; i < incoming.length; i += 1) {
+    const id = incoming[i]!;
+    if (next.includes(id)) {
+      tickMap.set(id, nextTick());
+      continue;
+    }
+    if (next.length < BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
+      next.push(id);
+      tickMap.set(id, nextTick());
+      continue;
+    }
+    let lruIdx = 0;
+    let minTick = tickMap.get(next[0]!) ?? 0;
+    for (let j = 1; j < next.length; j += 1) {
+      const candidateTick = tickMap.get(next[j]!) ?? j;
+      if (candidateTick < minTick) {
+        minTick = candidateTick;
+        lruIdx = j;
+      }
+    }
+    const evicted = next[lruIdx]!;
+    tickMap.delete(evicted);
+    next.splice(lruIdx, 1);
+    next.push(id);
+    tickMap.set(id, nextTick());
+  }
+  return next;
 }
 
 function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (!selection) return null;
   if (selection.kind === "edge") return selection.edge.edgeKey;
   if (selection.kind === "task_node") return selection.task.taskId;
+  if (selection.kind === "thread") return selection.thread.nodeKey;
+  if (selection.kind === "topology_task") return selection.task.nodeKey;
+  if (selection.kind === "handoff_target") return selection.target.nodeKey;
   if (selection.kind === "workspace" || selection.kind === "archived_agents") {
     return selection.workspace.nodeKey;
   }
@@ -50,10 +146,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     typeof params.actorMemberId === "string" && params.actorMemberId.trim()
       ? params.actorMemberId.trim()
       : null;
-  const paramRootTaskId =
-    typeof params.rootTaskId === "string" && params.rootTaskId.trim()
-      ? params.rootTaskId.trim()
-      : null;
+  const paramRootTaskIds = useMemo(() => parseParamRootTaskIds(params), [params]);
+  const paramRootTaskIdsKey = paramRootTaskIds.join("\u0000");
   const paramTaskId =
     typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : null;
   const paramFocusBotId =
@@ -70,9 +164,24 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   const [viewMode, setViewMode] = useState<BotGraphViewMode>(() =>
     parseInitialViewMode(params.tab),
   );
-  const [selectedRootTaskId, setSelectedRootTaskId] = useState<string | null>(paramRootTaskId);
+  const [selectedRootTaskIds, setSelectedRootTaskIds] = useState<string[]>(() => {
+    const initHostId = paramHostId ?? host?.id ?? hosts[0]?.hostId ?? "";
+    const saved = initHostId
+      ? normalizeRootIdList(sidebarPrefs.botGraphLastRootTaskIdsByHost[initHostId])
+      : [];
+    if (paramRootTaskIds.length > 0) {
+      let seedTick = 100;
+      const seedMap = new Map<string, number>();
+      saved.forEach((id, idx) => {
+        seedMap.set(id, idx);
+      });
+      return mergeRootsWithLru(saved, paramRootTaskIds, seedMap, () => ++seedTick);
+    }
+    return saved;
+  });
+  const [maxRootsHintVisible, setMaxRootsHintVisible] = useState(false);
   const [layoutMode, setLayoutMode] = useState<BotGraphTaskFlowLayoutMode>("swimlane");
-  const [focusRootTaskId, setFocusRootTaskId] = useState<string | null>(paramRootTaskId);
+  const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(
     paramFocusBotId ? `bot:${paramFocusBotId}` : null,
   );
@@ -87,8 +196,59 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   const [containerWidth, setContainerWidth] = useState<number>(layout.compact ? 360 : 1200);
 
   const mountedRef = useRef(true);
+  const topoSeqRef = useRef(0);
+  const flowSeqRef = useRef(0);
+  const rootFocusTickRef = useRef(100);
+  const rootFocusTickByIdRef = useRef<Map<string, number>>(new Map());
+  const userTouchedRootsRef = useRef(paramRootTaskIds.length > 0);
+  const didMountParamsSyncRef = useRef(false);
+
+  const selectedRootTaskIdsRef = useRef<string[]>(selectedRootTaskIds);
+  selectedRootTaskIdsRef.current = selectedRootTaskIds;
+  const focusRootTaskIdsRef = useRef<string[]>(focusRootTaskIds);
+  focusRootTaskIdsRef.current = focusRootTaskIds;
+  const paramRootTaskIdsRef = useRef<string[]>(paramRootTaskIds);
+  paramRootTaskIdsRef.current = paramRootTaskIds;
+
+  const selectedRootTaskIdsKey = selectedRootTaskIds.join("\u0000");
+  const focusRootTaskIdsKey = focusRootTaskIds.join("\u0000");
+
+  const nextFocusTick = useCallback(() => {
+    rootFocusTickRef.current += 1;
+    return rootFocusTickRef.current;
+  }, []);
+
+  const touchRootFocusTicks = useCallback(
+    (ids: readonly string[]) => {
+      ids.forEach((id) => {
+        rootFocusTickByIdRef.current.set(id, nextFocusTick());
+      });
+    },
+    [nextFocusTick],
+  );
+
+  const persistRootTaskIdsForHost = useCallback((hostId: string, ids: readonly string[]) => {
+    const cleanHost = hostId.trim();
+    if (!cleanHost) return;
+    const cleanIds = normalizeRootIdList(ids, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+    updateSidebarPreferences((prev) => {
+      const nextMap = { ...prev.botGraphLastRootTaskIdsByHost };
+      if (cleanIds.length > 0) {
+        nextMap[cleanHost] = cleanIds;
+      } else {
+        delete nextMap[cleanHost];
+      }
+      return { botGraphLastRootTaskIdsByHost: nextMap };
+    });
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
+    if (selectedRootTaskIdsRef.current.length > 0 && rootFocusTickByIdRef.current.size === 0) {
+      selectedRootTaskIdsRef.current.forEach((id, idx) => {
+        rootFocusTickByIdRef.current.set(id, idx);
+      });
+    }
     return () => {
       mountedRef.current = false;
     };
@@ -99,22 +259,6 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       setSelectedHostId(paramHostId);
     }
   }, [paramHostId]);
-
-  useEffect(() => {
-    if (params.tab) {
-      setViewMode(parseInitialViewMode(params.tab));
-    }
-    if (paramRootTaskId) {
-      setSelectedRootTaskId(paramRootTaskId);
-      setFocusRootTaskId(paramRootTaskId);
-    }
-    if (paramTaskId) {
-      setPendingHighlightTaskId(paramTaskId);
-    }
-    if (paramFocusBotId) {
-      setFocusNodeKey(`bot:${paramFocusBotId}`);
-    }
-  }, [params.tab, paramRootTaskId, paramTaskId, paramFocusBotId]);
 
   const resolvedHostId = useMemo(() => {
     if (selectedHostId && getTeamCollabHostEntry(selectedHostId)) {
@@ -137,21 +281,122 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       return;
     }
     prevHostIdRef.current = resolvedHostId;
+    topoSeqRef.current += 1;
+    flowSeqRef.current += 1;
+    userTouchedRootsRef.current = false;
+    rootFocusTickByIdRef.current.clear();
+
     const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
+    const savedForNext = resolvedHostId
+      ? normalizeRootIdList(getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId])
+      : [];
+    let nextSelected = savedForNext;
+    if (matchesParamHost && paramRootTaskIds.length > 0) {
+      userTouchedRootsRef.current = true;
+      savedForNext.forEach((id, idx) => {
+        rootFocusTickByIdRef.current.set(id, idx);
+      });
+      nextSelected = mergeRootsWithLru(
+        savedForNext,
+        paramRootTaskIds,
+        rootFocusTickByIdRef.current,
+        nextFocusTick,
+      );
+    } else {
+      touchRootFocusTicks(savedForNext);
+    }
+
     setSelection(null);
     setFlow(null);
     setTopology(null);
     setErrorMsg(null);
-    setSelectedRootTaskId(matchesParamHost ? paramRootTaskId : null);
-    setFocusRootTaskId(matchesParamHost ? paramRootTaskId : null);
+    setMaxRootsHintVisible(false);
+    setSelectedRootTaskIds(nextSelected);
+    selectedRootTaskIdsRef.current = nextSelected;
+    const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
+    setFocusRootTaskIds(nextFocus);
+    focusRootTaskIdsRef.current = nextFocus;
     setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
     setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
-  }, [resolvedHostId, paramHostId, paramRootTaskId, paramFocusBotId, paramTaskId]);
+  }, [
+    resolvedHostId,
+    paramHostId,
+    paramRootTaskIds,
+    paramFocusBotId,
+    paramTaskId,
+    nextFocusTick,
+    touchRootFocusTicks,
+  ]);
 
-  const topoSeqRef = useRef(0);
-  const flowSeqRef = useRef(0);
-  const selectedRootTaskIdRef = useRef<string | null>(selectedRootTaskId);
-  selectedRootTaskIdRef.current = selectedRootTaskId;
+  // Sync device preferences hydrated asynchronously after mount
+  const savedRootsForHost = useMemo(
+    () =>
+      resolvedHostId
+        ? normalizeRootIdList(sidebarPrefs.botGraphLastRootTaskIdsByHost[resolvedHostId])
+        : [],
+    [resolvedHostId, sidebarPrefs.botGraphLastRootTaskIdsByHost],
+  );
+  const savedRootsKey = savedRootsForHost.join("\u0000");
+
+  useEffect(() => {
+    if (
+      userTouchedRootsRef.current ||
+      paramRootTaskIds.length > 0 ||
+      savedRootsForHost.length === 0 ||
+      savedRootsKey === selectedRootTaskIdsKey
+    ) {
+      return;
+    }
+    rootFocusTickByIdRef.current.clear();
+    touchRootFocusTicks(savedRootsForHost);
+    selectedRootTaskIdsRef.current = savedRootsForHost;
+    setSelectedRootTaskIds(savedRootsForHost);
+  }, [
+    savedRootsForHost,
+    savedRootsKey,
+    selectedRootTaskIdsKey,
+    paramRootTaskIds.length,
+    touchRootFocusTicks,
+  ]);
+
+  // Sync external route param updates after mount
+  useEffect(() => {
+    if (!didMountParamsSyncRef.current) {
+      didMountParamsSyncRef.current = true;
+      return;
+    }
+    if (params.tab) {
+      setViewMode(parseInitialViewMode(params.tab));
+    }
+    const nextParamRoots = paramRootTaskIdsRef.current;
+    if (nextParamRoots.length > 0) {
+      userTouchedRootsRef.current = true;
+      const merged = mergeRootsWithLru(
+        selectedRootTaskIdsRef.current,
+        nextParamRoots,
+        rootFocusTickByIdRef.current,
+        nextFocusTick,
+      );
+      selectedRootTaskIdsRef.current = merged;
+      setSelectedRootTaskIds(merged);
+      persistRootTaskIdsForHost(prevHostIdRef.current, merged);
+      setFocusRootTaskIds([...nextParamRoots]);
+      focusRootTaskIdsRef.current = [...nextParamRoots];
+    }
+    if (paramTaskId) {
+      setPendingHighlightTaskId(paramTaskId);
+    }
+    if (paramFocusBotId) {
+      setFocusNodeKey(`bot:${paramFocusBotId}`);
+    }
+  }, [
+    params.tab,
+    paramRootTaskIdsKey,
+    paramTaskId,
+    paramFocusBotId,
+    nextFocusTick,
+    persistRootTaskIdsForHost,
+  ]);
 
   const loadTopology = useCallback(async () => {
     const seq = ++topoSeqRef.current;
@@ -160,18 +405,34 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       setLoadingTopo(false);
       return;
     }
+    const curFocusRoots = focusRootTaskIdsRef.current;
     setLoadingTopo(true);
     setErrorMsg(null);
     try {
       const payload = await activeHostEntry.getBotTopology({
         actorMemberId: effectiveActorMemberId,
         includeHistory30d: showHistory30d,
-        ...(focusRootTaskId ? { focusRootTaskId } : {}),
+        ...(curFocusRoots.length > 0
+          ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
+          : {}),
       });
       if (!mountedRef.current || seq !== topoSeqRef.current) return;
       setTopology(payload);
-      if (!selectedRootTaskIdRef.current && payload.rootTaskChoices.length > 0) {
-        setSelectedRootTaskId(payload.rootTaskChoices[0]!.rootTaskId);
+      if (
+        !userTouchedRootsRef.current &&
+        selectedRootTaskIdsRef.current.length === 0 &&
+        payload.rootTaskChoices.length > 0
+      ) {
+        const savedNow = normalizeRootIdList(
+          getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId],
+        );
+        const autoIds =
+          savedNow.length > 0 ? savedNow : pickDefaultActiveRootTaskIds(payload.rootTaskChoices);
+        if (autoIds.length > 0) {
+          touchRootFocusTicks(autoIds);
+          selectedRootTaskIdsRef.current = autoIds;
+          setSelectedRootTaskIds(autoIds);
+        }
       }
     } catch (err) {
       if (!mountedRef.current || seq !== topoSeqRef.current) return;
@@ -181,12 +442,19 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
         setLoadingTopo(false);
       }
     }
-  }, [activeHostEntry, effectiveActorMemberId, showHistory30d, focusRootTaskId]);
+  }, [
+    activeHostEntry,
+    effectiveActorMemberId,
+    showHistory30d,
+    resolvedHostId,
+    touchRootFocusTicks,
+  ]);
 
   const loadTaskFlow = useCallback(
-    async (rootId: string | null) => {
+    async (rootIds: readonly string[]) => {
       const seq = ++flowSeqRef.current;
-      if (!activeHostEntry?.getBotTaskFlow || !rootId) {
+      const cleanIds = normalizeRootIdList(rootIds, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+      if (!activeHostEntry?.getBotTaskFlow || cleanIds.length === 0) {
         setFlow(null);
         setLoadingFlow(false);
         return;
@@ -196,7 +464,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       try {
         const payload = await activeHostEntry.getBotTaskFlow({
           actorMemberId: effectiveActorMemberId,
-          rootTaskId: rootId,
+          rootTaskId: cleanIds[0],
+          rootTaskIds: cleanIds,
         });
         if (!mountedRef.current || seq !== flowSeqRef.current) return;
         setFlow(payload);
@@ -214,13 +483,13 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
 
   useEffect(() => {
     void loadTopology();
-  }, [loadTopology]);
+  }, [loadTopology, focusRootTaskIdsKey]);
 
   useEffect(() => {
     if (viewMode === "task_flow") {
-      void loadTaskFlow(selectedRootTaskId);
+      void loadTaskFlow(selectedRootTaskIdsRef.current);
     }
-  }, [viewMode, selectedRootTaskId, loadTaskFlow]);
+  }, [viewMode, selectedRootTaskIdsKey, loadTaskFlow]);
 
   useEffect(() => {
     if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
@@ -236,23 +505,106 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   useEffect(() => {
     return subscribeBotTasksChanged(() => {
       void loadTopology();
-      if (viewMode === "task_flow" && selectedRootTaskId) {
-        void loadTaskFlow(selectedRootTaskId);
+      if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+        void loadTaskFlow(selectedRootTaskIdsRef.current);
       }
     });
-  }, [loadTopology, loadTaskFlow, viewMode, selectedRootTaskId]);
+  }, [loadTopology, loadTaskFlow, viewMode]);
 
-  const handleOpenTaskFlow = useCallback((rootTaskId: string, taskId?: string | null) => {
-    const cleanTaskId = taskId?.trim() || null;
-    setSelectedRootTaskId(rootTaskId);
-    setPendingHighlightTaskId(cleanTaskId);
-    setViewMode("task_flow");
-    setSelection(null);
-  }, []);
+  const handleToggleRootTask = useCallback(
+    (rootTaskId: string) => {
+      const cleanId = rootTaskId.trim();
+      if (!cleanId) return;
+      userTouchedRootsRef.current = true;
+      const prev = selectedRootTaskIdsRef.current;
+      if (prev.includes(cleanId)) {
+        const next = prev.filter((id) => id !== cleanId);
+        rootFocusTickByIdRef.current.delete(cleanId);
+        setMaxRootsHintVisible(false);
+        selectedRootTaskIdsRef.current = next;
+        setSelectedRootTaskIds(next);
+        persistRootTaskIdsForHost(resolvedHostId, next);
+        setPendingHighlightTaskId(null);
+        setSelection((cur) =>
+          cur?.kind === "task_node" && cur.task.rootTaskId === cleanId ? null : cur,
+        );
+        return;
+      }
+      if (prev.length >= BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
+        setMaxRootsHintVisible(true);
+        return;
+      }
+      const next = [...prev, cleanId];
+      rootFocusTickByIdRef.current.set(cleanId, nextFocusTick());
+      setMaxRootsHintVisible(false);
+      selectedRootTaskIdsRef.current = next;
+      setSelectedRootTaskIds(next);
+      persistRootTaskIdsForHost(resolvedHostId, next);
+      setPendingHighlightTaskId(null);
+    },
+    [resolvedHostId, persistRootTaskIdsForHost, nextFocusTick],
+  );
+
+  const handleRemoveRootTask = useCallback(
+    (rootTaskId: string) => {
+      const cleanId = rootTaskId.trim();
+      if (!cleanId) return;
+      userTouchedRootsRef.current = true;
+      const prev = selectedRootTaskIdsRef.current;
+      if (!prev.includes(cleanId)) return;
+      const next = prev.filter((id) => id !== cleanId);
+      rootFocusTickByIdRef.current.delete(cleanId);
+      setMaxRootsHintVisible(false);
+      selectedRootTaskIdsRef.current = next;
+      setSelectedRootTaskIds(next);
+      persistRootTaskIdsForHost(resolvedHostId, next);
+      setPendingHighlightTaskId(null);
+      setSelection((cur) =>
+        cur?.kind === "task_node" && cur.task.rootTaskId === cleanId ? null : cur,
+      );
+    },
+    [resolvedHostId, persistRootTaskIdsForHost],
+  );
+
+  const handleOpenTaskFlow = useCallback(
+    (rootTaskIdOrIds: string | readonly string[], taskId?: string | null) => {
+      const incoming = normalizeRootIdList(
+        Array.isArray(rootTaskIdOrIds) ? rootTaskIdOrIds : [rootTaskIdOrIds],
+        BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+      );
+      if (incoming.length === 0) return;
+      userTouchedRootsRef.current = true;
+      const next = mergeRootsWithLru(
+        selectedRootTaskIdsRef.current,
+        incoming,
+        rootFocusTickByIdRef.current,
+        nextFocusTick,
+      );
+      selectedRootTaskIdsRef.current = next;
+      setSelectedRootTaskIds(next);
+      persistRootTaskIdsForHost(resolvedHostId, next);
+      setMaxRootsHintVisible(false);
+      setPendingHighlightTaskId(taskId?.trim() || null);
+      setViewMode("task_flow");
+      setSelection(null);
+    },
+    [resolvedHostId, persistRootTaskIdsForHost, nextFocusTick],
+  );
 
   const handleLocateInTopology = useCallback(
-    (loc: { rootTaskId?: string | null; nodeKey?: string | null }) => {
-      setFocusRootTaskId(loc.rootTaskId ?? null);
+    (loc: {
+      rootTaskId?: string | null;
+      rootTaskIds?: readonly string[] | null;
+      nodeKey?: string | null;
+    }) => {
+      let nextFocusRoots: string[] = [];
+      if (loc.rootTaskIds && loc.rootTaskIds.length > 0) {
+        nextFocusRoots = normalizeRootIdList(loc.rootTaskIds, BOT_GRAPH_TASK_FLOW_MAX_ROOTS);
+      } else if (loc.rootTaskId?.trim()) {
+        nextFocusRoots = [loc.rootTaskId.trim()];
+      }
+      setFocusRootTaskIds(nextFocusRoots);
+      focusRootTaskIdsRef.current = nextFocusRoots;
       setFocusNodeKey(loc.nodeKey ?? null);
       setPendingHighlightTaskId(null);
       setViewMode("topology");
@@ -260,6 +612,23 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     },
     [],
   );
+
+  const handleToggleTopologyFocusRoot = useCallback((rootTaskId: string) => {
+    const cleanId = rootTaskId.trim();
+    if (!cleanId) return;
+    const prev = focusRootTaskIdsRef.current;
+    let next: string[];
+    if (prev.includes(cleanId)) {
+      next = prev.filter((id) => id !== cleanId);
+    } else if (prev.length >= BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
+      next = [...prev.slice(1), cleanId];
+    } else {
+      next = [...prev, cleanId];
+    }
+    focusRootTaskIdsRef.current = next;
+    setFocusRootTaskIds(next);
+    setFocusNodeKey(null);
+  }, []);
 
   const handleCanvasLayout = useCallback((ev: LayoutChangeEvent) => {
     const nextWidth = Math.round(ev.nativeEvent.layout.width);
@@ -270,8 +639,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
 
   const viewOptions = useMemo(
     () => [
-      { value: "topology" as const, label: t("botGraph.tabTopology") },
       { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
+      { value: "topology" as const, label: t("botGraph.tabTopology") },
     ],
     [t],
   );
@@ -329,6 +698,22 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       const fresh = topology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot", bot: fresh } : null;
     }
+    if (selection.kind === "thread") {
+      const fresh = (topology.threads ?? []).find(
+        (thr) => thr.nodeKey === selection.thread.nodeKey,
+      );
+      return fresh ? { kind: "thread", thread: fresh } : null;
+    }
+    if (selection.kind === "topology_task") {
+      const fresh = (topology.tasks ?? []).find((t) => t.nodeKey === selection.task.nodeKey);
+      return fresh ? { kind: "topology_task", task: fresh } : null;
+    }
+    if (selection.kind === "handoff_target") {
+      const fresh = (topology.handoffTargets ?? []).find(
+        (ht) => ht.nodeKey === selection.target.nodeKey,
+      );
+      return fresh ? { kind: "handoff_target", target: fresh } : null;
+    }
     if (selection.kind === "workspace" || selection.kind === "archived_agents") {
       const fresh = topology.workspaceGroups.find(
         (wg) => wg.nodeKey === selection.workspace.nodeKey,
@@ -341,6 +726,69 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
 
   const wideDesktop = containerWidth >= 1100;
   const selectedKey = getSelectionKey(resolvedSelection);
+  const selectableHostEntries = useMemo(
+    () =>
+      hosts
+        .filter((h) => Boolean(h.hostId))
+        .map((h) => {
+          const hId = h.hostId!;
+          const matchedHost = paseoHosts.find((p) => p.serverId === hId);
+          let hostLabel = hId;
+          if (matchedHost?.label?.trim()) {
+            hostLabel = matchedHost.label.trim();
+          } else if (host.id === hId && host.label?.trim()) {
+            hostLabel = host.label.trim();
+          }
+          return { hId, hostLabel };
+        }),
+    [host.id, host.label, hosts, paseoHosts],
+  );
+
+  const renderHostPills = (compactWrap: boolean) => {
+    if (selectableHostEntries.length <= 1) return null;
+    return (
+      <View
+        testID={compactWrap ? "bot-graph-compact-host-row" : undefined}
+        style={[styles.hostPills, compactWrap && styles.hostPillsCompactRow]}
+      >
+        {selectableHostEntries.map(({ hId, hostLabel }) => {
+          const active = hId === resolvedHostId;
+          return (
+            <Pressable
+              key={hId}
+              testID={`bot-graph-host-pill-${hId}`}
+              accessibilityRole="button"
+              hitSlop={compactWrap ? COMPACT_HOST_PILL_HIT_SLOP : undefined}
+              onPress={() => {
+                if (hId !== resolvedHostId) {
+                  setSelectedHostId(hId);
+                }
+              }}
+              style={[
+                styles.hostPill,
+                {
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                  color: theme.colors.foreground,
+                  flexShrink: 1,
+                }}
+              >
+                {hostLabel}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
 
   return (
     <View
@@ -348,125 +796,179 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       onLayout={handleCanvasLayout}
       style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}
     >
-      <View style={[styles.topBar, { borderBottomColor: theme.colors.border }]}>
-        <View style={styles.titleBlock}>
-          <Icon name="GitMerge" size={16} color={theme.colors.accent} />
-          <Text style={{ fontSize: 15, fontWeight: "700", color: theme.colors.foreground }}>
-            {t("botGraph.screenTitle")}
-          </Text>
-          {hosts.filter((h) => Boolean(h.hostId)).length > 1 ? (
-            <View style={styles.hostPills}>
-              {hosts.map((h) => {
-                if (!h.hostId) return null;
-                const hId = h.hostId;
-                const active = hId === resolvedHostId;
-                const matchedHost = paseoHosts.find((p) => p.serverId === hId);
-                let hostLabel = hId;
-                if (matchedHost?.label?.trim()) {
-                  hostLabel = matchedHost.label.trim();
-                } else if (host.id === hId && host.label?.trim()) {
-                  hostLabel = host.label.trim();
-                }
-                return (
-                  <Pressable
-                    key={hId}
-                    testID={`bot-graph-host-pill-${hId}`}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      if (hId !== resolvedHostId) {
-                        setSelection(null);
-                        setFlow(null);
-                        setSelectedRootTaskId(null);
-                        setFocusRootTaskId(null);
-                        setFocusNodeKey(null);
-                        setPendingHighlightTaskId(null);
-                        setSelectedHostId(hId);
-                      }
-                    }}
-                    style={[
-                      styles.hostPill,
-                      {
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: active ? "600" : "400",
-                        color: theme.colors.foreground,
-                      }}
-                    >
-                      {hostLabel}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-        </View>
-
-        <View style={styles.controlsRow}>
-          <SegmentedTabs<BotGraphViewMode>
-            options={viewOptions}
-            value={viewMode}
-            onChange={(next) => {
-              setViewMode(next);
-              setSelection(null);
-              setPendingHighlightTaskId(null);
-            }}
-            theme={theme}
-            compactLayout={layout.compact}
-          />
-
-          {viewMode === "topology" ? (
-            <Pressable
-              testID="bot-graph-history-toggle"
-              accessibilityRole="button"
-              accessibilityState={{ selected: showHistory30d }}
-              onPress={() => updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })}
-              style={[
-                styles.toggleChip,
-                {
-                  backgroundColor: showHistory30d ? theme.colors.surface2 : theme.colors.surface1,
-                  borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            >
-              <Icon
-                name="Clock"
-                size={12}
-                color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: showHistory30d ? "600" : "400",
-                  color: showHistory30d ? theme.colors.foreground : theme.colors.foregroundMuted,
+      <View
+        testID="bot-graph-topbar"
+        style={[
+          styles.topBar,
+          layout.compact && styles.topBarCompact,
+          { borderBottomColor: theme.colors.border },
+        ]}
+      >
+        {layout.compact ? (
+          <>
+            <View style={styles.compactTitleRow}>
+              <View style={styles.titleBlock}>
+                <Icon name="GitMerge" size={16} color={theme.colors.accent} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.screenTitleText, { color: theme.colors.foreground }]}
+                >
+                  {t("botGraph.screenTitle")}
+                </Text>
+              </View>
+              <ActionButton
+                accessibilityLabel={t("botGraph.refreshAction")}
+                icon="RefreshCw"
+                variant="outline"
+                compactSize
+                hitSlop={5}
+                theme={theme}
+                compactLayout
+                style={styles.compactRefreshBtn}
+                onPress={() => {
+                  void loadTopology();
+                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+                    void loadTaskFlow(selectedRootTaskIdsRef.current);
+                  }
                 }}
+              />
+            </View>
+            {renderHostPills(true)}
+            <View
+              testID="bot-graph-controls-row"
+              style={[styles.controlsRow, styles.controlsRowCompact]}
+            >
+              <SegmentedTabs<BotGraphViewMode>
+                options={viewOptions}
+                value={viewMode}
+                onChange={(next) => {
+                  setViewMode(next);
+                  setSelection(null);
+                  setPendingHighlightTaskId(null);
+                }}
+                theme={theme}
+                compactLayout
+              />
+              {viewMode === "topology" ? (
+                <Pressable
+                  testID="bot-graph-history-toggle"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: showHistory30d }}
+                  hitSlop={COMPACT_TOGGLE_CHIP_HIT_SLOP}
+                  onPress={() =>
+                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
+                  }
+                  style={[
+                    styles.toggleChip,
+                    {
+                      backgroundColor: showHistory30d
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Clock"
+                    size={12}
+                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: showHistory30d ? "600" : "400",
+                      color: showHistory30d
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("botGraph.historyToggleLabel")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={styles.titleBlock}>
+              <Icon name="GitMerge" size={16} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={[styles.screenTitleText, { color: theme.colors.foreground }]}
               >
-                {t("botGraph.historyToggleLabel")}
+                {t("botGraph.screenTitle")}
               </Text>
-            </Pressable>
-          ) : null}
+              {renderHostPills(false)}
+            </View>
 
-          <ActionButton
-            accessibilityLabel={t("botGraph.refreshAction")}
-            label={layout.compact ? undefined : t("botGraph.refreshAction")}
-            icon="RefreshCw"
-            variant="outline"
-            compactSize
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => {
-              void loadTopology();
-              if (viewMode === "task_flow" && selectedRootTaskId) {
-                void loadTaskFlow(selectedRootTaskId);
-              }
-            }}
-          />
-        </View>
+            <View testID="bot-graph-controls-row" style={styles.controlsRow}>
+              <SegmentedTabs<BotGraphViewMode>
+                options={viewOptions}
+                value={viewMode}
+                onChange={(next) => {
+                  setViewMode(next);
+                  setSelection(null);
+                  setPendingHighlightTaskId(null);
+                }}
+                theme={theme}
+                compactLayout={false}
+              />
+
+              {viewMode === "topology" ? (
+                <Pressable
+                  testID="bot-graph-history-toggle"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: showHistory30d }}
+                  onPress={() =>
+                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
+                  }
+                  style={[
+                    styles.toggleChip,
+                    {
+                      backgroundColor: showHistory30d
+                        ? theme.colors.surface2
+                        : theme.colors.surface1,
+                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Clock"
+                    size={12}
+                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: showHistory30d ? "600" : "400",
+                      color: showHistory30d
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("botGraph.historyToggleLabel")}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <ActionButton
+                accessibilityLabel={t("botGraph.refreshAction")}
+                label={t("botGraph.refreshAction")}
+                icon="RefreshCw"
+                variant="outline"
+                compactSize
+                theme={theme}
+                compactLayout={false}
+                onPress={() => {
+                  void loadTopology();
+                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+                    void loadTaskFlow(selectedRootTaskIdsRef.current);
+                  }
+                }}
+              />
+            </View>
+          </>
+        )}
       </View>
 
       {errorMsg ? (
@@ -490,7 +992,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
             <BotTopologyView
               topology={topology}
               showHistory30d={showHistory30d}
-              focusRootTaskId={focusRootTaskId}
+              focusRootTaskId={focusRootTaskIds[0] ?? null}
+              focusRootTaskIds={focusRootTaskIds}
               focusNodeKey={focusNodeKey}
               selectedKey={selectedKey}
               containerWidth={
@@ -498,17 +1001,34 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               }
               theme={theme}
               onSelect={(nextSel) => setSelection(nextSel)}
+              onOpenThread={(botId, threadId, botName) => {
+                const resolvedBotName =
+                  botName?.trim() ||
+                  topology.bots.find((b) => b.botId === botId)?.name?.trim() ||
+                  undefined;
+                openHostBotWorkbench({
+                  hostId: resolvedHostId,
+                  botId,
+                  ...(resolvedBotName ? { botName: resolvedBotName } : {}),
+                  threadId,
+                  ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+                });
+              }}
               onClearFocus={() => {
-                setFocusRootTaskId(null);
+                setFocusRootTaskIds([]);
+                focusRootTaskIdsRef.current = [];
                 setFocusNodeKey(null);
               }}
+              onToggleFocusRoot={handleToggleTopologyFocusRoot}
+              onEnableHistory30d={() => updateSidebarPreferences({ botGraphShowHistory30d: true })}
             />
           ) : null}
 
           {viewMode === "task_flow" ? (
             <BotTaskFlowView
               rootTaskChoices={topology?.rootTaskChoices ?? []}
-              selectedRootTaskId={selectedRootTaskId}
+              selectedRootTaskIds={selectedRootTaskIds}
+              maxRootsHintVisible={maxRootsHintVisible}
               flow={flow}
               loading={loadingFlow}
               layoutMode={layoutMode}
@@ -518,11 +1038,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               }
               compactLayout={layout.compact}
               theme={theme}
-              onSelectRootTask={(rootId) => {
-                setSelectedRootTaskId(rootId);
-                setSelection(null);
-                setPendingHighlightTaskId(null);
-              }}
+              onToggleRootTask={handleToggleRootTask}
+              onRemoveRootTask={handleRemoveRootTask}
               onChangeLayoutMode={setLayoutMode}
               onSelectTask={(task) => setSelection({ kind: "task_node", task })}
               onLocateInTopology={handleLocateInTopology}
@@ -549,8 +1066,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
           onLocateInTopology={handleLocateInTopology}
           onPermissionCompleted={() => {
             void loadTopology();
-            if (selectedRootTaskId) {
-              void loadTaskFlow(selectedRootTaskId);
+            if (selectedRootTaskIdsRef.current.length > 0) {
+              void loadTaskFlow(selectedRootTaskIdsRef.current);
             }
           }}
         />
@@ -573,28 +1090,70 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: 1,
   },
+  topBarCompact: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  compactTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    width: "100%",
+  },
+  compactRefreshBtn: {
+    minWidth: 34,
+    minHeight: 34,
+    paddingHorizontal: 0,
+    flexShrink: 0,
+  },
   titleBlock: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  screenTitleText: {
+    fontSize: 15,
+    fontWeight: "700",
+    flexShrink: 1,
   },
   hostPills: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 6,
+    maxWidth: "100%",
+  },
+  hostPillsCompactRow: {
+    width: "100%",
   },
   hostPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 8,
     paddingVertical: 3,
+    maxWidth: "100%",
   },
   controlsRow: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
+    maxWidth: "100%",
+    flexShrink: 1,
+  },
+  controlsRowCompact: {
+    width: "100%",
+    justifyContent: "space-between",
   },
   toggleChip: {
     flexDirection: "row",

@@ -5,10 +5,17 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
-import { BotRuntime } from "../server/bot-runtime.js";
+import {
+  BotRuntime,
+  DELEGATION_AUTO_STALE_TTL_MS,
+  computeDelegationThreadId,
+  computeTaskDelegationThreadId,
+} from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -25,6 +32,7 @@ import {
   formatDelegationThreadTitle,
   getDefaultAgentsMarkdown,
   groupAndSortBotThreads,
+  isBotFrontstageVisible,
   isBotThreadEligibleForSettledArchive,
   isBotThreadPlaceholderTitle,
   isInternalBotAgentRecord,
@@ -34,6 +42,7 @@ import {
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  partitionBotsByVisibility,
   pickPrimaryBotThreadId,
   pickQuickJumpThreads,
   pickUrgentBotThreadId,
@@ -41,11 +50,15 @@ import {
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveDefaultBotThreadId,
+  resolveEvolutionProposalRelPath,
+  resolveEvolutionRiskTier,
   resolveMcpSecretHeader,
   sanitizeMcpEndpointHint,
   sortBotsByUrgency,
   sortBotsForDock,
   splitBotProviderSpec,
+  TeamCollabBotsCreateInputSchema,
+  teamCollabBotsUpdateRpc,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
@@ -2029,8 +2042,11 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           writePolicy: "safe-auto" as const,
           allowedProjectKeys: [],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce" as const,
         },
         planGateEnabled: true,
+        hidden: false,
         createdAt: "2026-12-15T01:00:00.000Z",
         updatedAt: "2026-12-15T01:00:00.000Z",
       },
@@ -2380,6 +2396,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "Inspect SQLite index bloat",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(delThread.kind).toBe("delegation");
@@ -2447,10 +2464,11 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(grouped.delegationHasActiveOrAlert).toBe(true);
     expect(grouped.scheduleHasAlertOrUnread).toBe(false);
 
-    // 7d stale sweep archives settled idle delegation, skips live permission & recent settled
+    // 24h default stale sweep archives settled idle delegation, skips live permission & recent settled
     const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
     const eightDaysAgo = new Date(nowMs - 8 * 24 * 60 * 60 * 1000).toISOString();
     const oneDayAgo = new Date(nowMs - 1 * 24 * 60 * 60 * 1000).toISOString();
+    const twelveHoursAgo = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
 
     memoryStore.touchThreadActivity(delThread.threadId, eightDaysAgo);
     memoryStore.setThreadDelegationSettled(delThread.threadId, eightDaysAgo);
@@ -2461,6 +2479,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Blocked Agent",
       taskSummary: "Needs permission",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     memoryStore.touchThreadActivity(delPerm.threadId, eightDaysAgo);
@@ -2475,12 +2494,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       bot,
       callerAgentId: "ag_caller_recent",
       callerTitle: "Recent Agent",
-      taskSummary: "Settled yesterday",
+      taskSummary: "Settled 12h ago",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
-    memoryStore.touchThreadActivity(delRecent.threadId, oneDayAgo);
-    memoryStore.setThreadDelegationSettled(delRecent.threadId, oneDayAgo);
+    memoryStore.touchThreadActivity(delRecent.threadId, twelveHoursAgo);
+    memoryStore.setThreadDelegationSettled(delRecent.threadId, twelveHoursAgo);
 
     const sweepRes = await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
     expect(sweepRes.archivedThreadIds).toEqual([delThread.threadId]);
@@ -2497,6 +2517,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "Verify revived channel",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(revivedDel.threadId).toBe(delThread.threadId);
@@ -2529,6 +2550,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Lead Agent",
       taskSummary: "New session after user archive",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     expect(freshAfterUserArchive.threadId).not.toBe(revivedDel.threadId);
@@ -3462,7 +3484,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(blockedEvo.isError).toBe(true);
     }
 
-    // 7. All 4 BotEvolutionTarget (soul, agents, private_skill reference, knowledge) + reject anti-pref
+    // 7. All 5 BotEvolutionTarget (soul, agents, user_override, private_skill reference, knowledge) + reject anti-pref
     const evoPayloads = [
       {
         target: "soul" as const,
@@ -3475,6 +3497,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         title: "Agents v2",
         rationale: "Check lint",
         proposedMarkdown: "# AGENTS v2\nRun check:agent.",
+      },
+      {
+        target: "user_override" as const,
+        title: "User Override v2",
+        rationale: "Bot-specific concise summary preference; does not duplicate shared profile.",
+        proposedMarkdown: "# USER Override\nAlways summarize PR risk in 3 bullets.",
       },
       {
         target: "private_skill" as const,
@@ -3497,6 +3525,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(queued.isError).toBeUndefined();
       const proposalId = (queued.structuredContent as { proposal: { proposalId: string } }).proposal
         .proposalId;
+      // Confirm SQLite round-trip preserves exact target (including user_override)
+      expect(memoryStore.getEvolutionProposal(proposalId)?.target).toBe(payload.target);
       runtime.resolveEvolutionProposal({
         botId: teamBot.id,
         proposalId,
@@ -3506,12 +3536,86 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     }
     expect(botStore.readSoul(teamBot.id)).toContain("Stay brief.");
     expect(botStore.readAgents(teamBot.id).content).toContain("Run check:agent.");
+    expect(botStore.readUserOverride(teamBot.id)).toContain(
+      "Always summarize PR risk in 3 bullets.",
+    );
     expect(
       botStore.readPrivateSkillReference(teamBot.id, "deploy-check", "references/checklist.md"),
     ).toContain("Keep rollback tag.");
     expect(
       botStore.readKnowledgeDoc("bot", "knowledge/evolved-runbook.md", teamBot.id)?.content,
     ).toContain("Run diagnose.");
+
+    // user_override: shared profile path refusal, no-op, dedupe, and reject anti-pref
+    const blockedProfileOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        targetPath: "profiles/members/jerry.md",
+        title: "Shared profile blocked",
+        rationale: "Must be refused",
+        proposedMarkdown: "# Shared\nBlocked.",
+      },
+      toolCtx,
+    );
+    expect(blockedProfileOverride.isError).toBe(true);
+
+    const noopUserOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "No-op User Override",
+        rationale: "Matches current USER.md",
+        proposedMarkdown: "# USER Override\r\nAlways summarize PR risk in 3 bullets.\n",
+      },
+      toolCtx,
+    );
+    expect(noopUserOverride.isError).toBe(true);
+    expect(noopUserOverride.text).toContain("No-op proposal");
+
+    const dupUserOverrideA = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3",
+        rationale: "Bot-specific preference only",
+        proposedMarkdown: "# USER Override\nUse UTC timestamps in deploy alerts.",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideA.isError).toBeUndefined();
+    const dupUserOverrideAId = (
+      dupUserOverrideA.structuredContent as { proposal: { proposalId: string } }
+    ).proposal.proposalId;
+    const dupUserOverrideB = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3 retry",
+        rationale: "Duplicate check",
+        proposedMarkdown: "# USER Override\r\nUse UTC timestamps in deploy alerts.\n",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideB.isError).toBeUndefined();
+    expect(
+      (
+        dupUserOverrideB.structuredContent as {
+          deduplicated?: boolean;
+          proposal: { proposalId: string };
+        }
+      ).deduplicated,
+    ).toBe(true);
+    expect(
+      (dupUserOverrideB.structuredContent as { proposal: { proposalId: string } }).proposal
+        .proposalId,
+    ).toBe(dupUserOverrideAId);
+    runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: dupUserOverrideAId,
+      decision: "reject",
+      decisionNote: "Prefer Asia/Shanghai",
+      actorMemberId: "jerry",
+    });
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/anti-preferences.md")?.content).toContain(
+      'Avoid user_override proposal "User Override v3"',
+    );
 
     const rejectQueued = await primaryTools.get("bot_propose_evolution")!.execute(
       {
@@ -3821,7 +3925,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).toBe(firstId);
     expect(memoryStore.listEvolutionProposals(botId, { status: "pending" })).toHaveLength(1);
 
-    // Learning schedule v3 & legacy upgrade helpers
+    // Learning schedule v4 & legacy upgrade helpers
+    expect(BOT_LEARNING_PROMPT_VERSION).toBe(4);
     const defaultSched = buildDefaultLearningSchedule({
       id: botId,
       name: "Context Bot",
@@ -3830,8 +3935,25 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(defaultSched.prompt).toContain(
       `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
     );
+    expect(defaultSched.prompt).toContain("Routing order:");
+    expect(defaultSched.prompt).toContain("shared profile");
+    expect(defaultSched.prompt).toContain("target='user_override' (USER.md)");
+    expect(defaultSched.prompt).toContain("MEMORY.md");
+    expect(defaultSched.prompt).toContain("target='soul' (SOUL.md)");
     expect(defaultSched.prompt).toContain("target='agents' (AGENTS.md)");
+    expect(defaultSched.prompt).toContain("target='private_skill'");
+    expect(defaultSched.prompt).toContain("target='knowledge'");
+    expect(defaultSched.prompt).toContain("Positive triggers for target='knowledge'");
+    expect(defaultSched.prompt).toContain("(a) >=2 sessions");
+    expect(defaultSched.prompt).toContain("(b) stable environment facts");
+    expect(defaultSched.prompt).toContain("(c) a section in memory/daily or memory/topics");
     expect(isLegacyDefaultLearningPrompt(defaultSched.prompt)).toBe(false);
+
+    // Guardrail prompt includes exact 7-layer / user_override / shared-profile protection wording
+    const openedPrompt = (opened?.appendSystemPrompt ?? []).join("\n");
+    expect(openedPrompt).toContain(
+      "NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
+    );
 
     const v1LegacyPrompt = [
       "Run a focused periodic learning cycle for bot 'Context Bot' (context-bot).",
@@ -3844,9 +3966,22 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
       "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
     ].join("\n");
+    const v3LegacyPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
+      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
+      "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols.",
+    ].join("\n");
+    const customV3HeaderPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. Custom owner directive: report only deployment failures.",
+    ].join("\n");
     const customPrompt = "Custom nightly prompt: summarize only backend errors.";
     expect(isLegacyDefaultLearningPrompt(v1LegacyPrompt)).toBe(true);
     expect(isLegacyDefaultLearningPrompt(v2LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(v3LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(customV3HeaderPrompt)).toBe(false);
     expect(isLegacyDefaultLearningPrompt(customPrompt)).toBe(false);
 
     const legacyBot = botStore.getBot(botId)!;
@@ -3863,7 +3998,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           quietHoursEnd: "07:00",
           threadMode: "primary",
           enabled: false,
-          prompt: v2LegacyPrompt,
+          prompt: v3LegacyPrompt,
         },
       ],
     });
@@ -3893,6 +4028,60 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
       ],
     });
+    const parsed = TeamCollabBotsCreateInputSchema.safeParse({
+      name: "Opt-In Learner",
+      templateId: "custom",
+      scope: "personal",
+      actorMemberId: "jerry",
+      enablePeriodicLearning: true,
+    });
+    expect(parsed.success).toBe(true);
+    expect("enablePeriodicLearning" in teamCollabBotsUpdateRpc.input.shape).toBe(false);
+
+    const optInCreated = await runtime.createBot(
+      {
+        name: "Opt-In Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: true,
+      },
+      mockPaseo,
+    );
+    expect(optInCreated.summary.bot.schedules).toHaveLength(1);
+    const createdLearning = optInCreated.summary.bot.schedules[0]!;
+    expect(createdLearning.id).toBe(BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+    expect(createdLearning.kind).toBe("cron");
+    expect(createdLearning.cronExpr).toBe("0 23 * * 1-5");
+    expect(createdLearning.threadMode).toBe("dedicated");
+    expect(createdLearning.enabled).toBe(true);
+    expect(createdLearning.prompt).toContain("cycle (v4)");
+    expect(createdLearning.prompt).toContain(optInCreated.summary.bot.id);
+
+    const optOutCreated = await runtime.createBot(
+      {
+        name: "Opt-Out Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: false,
+      },
+      mockPaseo,
+    );
+    expect(optOutCreated.summary.bot.schedules).toEqual([]);
+
+    const emptySchedBot = (
+      await runtime.createBot(
+        {
+          name: "No Schedule Bot",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
 
     const refreshedCount = runtime.refreshLegacyLearningSchedules();
     expect(refreshedCount).toBe(1);
@@ -3906,7 +4095,29 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(updatedLegacy.enabled).toBe(false);
     expect(updatedLegacy.name).toBe("My Digest");
     expect(botStore.getBot(customBot.id)!.schedules[0]!.prompt).toBe(customPrompt);
+    // refreshLegacyLearningSchedules never injects periodic-learning into bots without it
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
     expect(refreshLegacyLearningSchedule(botStore.getBot(botId)!).refreshed).toBe(false);
+
+    // updateBot omitting schedules preserves enabled=false and enabled=true states
+    await runtime.updateBot(
+      {
+        botId,
+        actorMemberId: "jerry",
+        description: "Updated desc without touching schedules",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botId)!.schedules[0]!.enabled).toBe(false);
+    await runtime.updateBot(
+      {
+        botId: customBot.id,
+        actorMemberId: "jerry",
+        description: "Updated custom bot desc",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(customBot.id)!.schedules[0]!.enabled).toBe(true);
   });
 
   it("enforces manual Primary thread permissions, atomic switch, archive/delete fallback, inbound routing, and dispatch callback isolation", async () => {
@@ -4066,6 +4277,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       callerTitle: "Caller",
       taskSummary: "Task",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: mockPaseo,
     });
     const schedThread = await runtime.ensureDedicatedScheduleThread(
@@ -4569,6 +4781,1427 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       ).rejects.toThrow(/Invalid IANA timezone/);
       expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.timezone).toBe("Asia/Shanghai");
       expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.prompt).toBe("Original");
+    }
+  });
+
+  it("isolates delegation threads by taskId/threadMode, removes title fallback, blocks reviving deleted auto_stale agents, and coalesces concurrent creation", async () => {
+    let seq = 0;
+    let createCalls = 0;
+    const deletedAgents = new Set<string>();
+    const archivedAgents = new Set<string>();
+    const onRefreshHooks = new Map<string, () => void>();
+    let gatePromise: Promise<void> | null = null;
+    let releaseGate: (() => void) | null = null;
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          createCalls += 1;
+          if (gatePromise) {
+            await gatePromise;
+          }
+          seq += 1;
+          return { id: `ag_iso_${seq}` };
+        },
+        list: async () => ({ entries: [] }),
+        ref: (agentId: string) => ({
+          send: async () => {},
+          setTitle: async () => {},
+          refresh: async () => {
+            const hook = onRefreshHooks.get(agentId);
+            if (hook) {
+              onRefreshHooks.delete(agentId);
+              hook();
+            }
+            if (deletedAgents.has(agentId)) {
+              return { agent: null };
+            }
+            return {
+              agent: {
+                archivedAt: archivedAgents.has(agentId) ? "2026-12-16T00:00:00.000Z" : null,
+              },
+            };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "iso-ops",
+        name: "Iso Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+
+    // 1. Title fallback removed: two different callers with identical title & taskSummary get distinct threads
+    const tCallerA = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_a",
+      callerTitle: "Plan Gate Worker",
+      taskSummary: "Plan Gate: Implementation Plan Approval",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    const tCallerB = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_b",
+      callerTitle: "Plan Gate Worker",
+      taskSummary: "Plan Gate: Implementation Plan Approval",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(tCallerA.title).toBe(tCallerB.title);
+    expect(tCallerA.threadId).not.toBe(tCallerB.threadId);
+    expect(tCallerA.threadId).toBe(computeDelegationThreadId(bot.id, "ag_caller_a"));
+    expect(tCallerB.threadId).toBe(computeDelegationThreadId(bot.id, "ag_caller_b"));
+
+    // 2. per_task requires non-empty taskId (fail-closed)
+    await expect(
+      runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: "ag_caller_a",
+        threadMode: "per_task",
+        taskId: "   ",
+        paseo: mockPaseo,
+      }),
+    ).rejects.toThrow(/requires a non-empty taskId/i);
+
+    // 3. per_task deterministic ID, 7d auto_stale sweep, and revival on same taskId
+    const tTask1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Audit nginx config",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(tTask1.threadId).toBe(computeTaskDelegationThreadId(bot.id, "tsk_0011223344556677"));
+    expect(tTask1.sourceAgentRef).toBe("m4:ag_bot_cto|task:tsk_0011223344556677");
+
+    // Same taskId from another caller reuses the same task thread
+    const tTask1Again = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_other",
+      callerTitle: "Other Bot",
+      taskSummary: "Follow up nginx",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(tTask1Again.threadId).toBe(tTask1.threadId);
+
+    const nowMs = Date.parse("2026-12-19T12:00:00.000Z");
+    const eightDaysAgo = new Date(nowMs - 8 * 24 * 60 * 60 * 1000).toISOString();
+    memoryStore.touchThreadActivity(tTask1.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tTask1.threadId, eightDaysAgo);
+
+    const swept = await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(swept.archivedThreadIds).toContain(tTask1.threadId);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("auto_stale");
+
+    const revivedTask1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Revive nginx audit",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(revivedTask1.threadId).toBe(tTask1.threadId);
+    expect(revivedTask1.archivedAt).toBeNull();
+    expect(revivedTask1.delegationSettledAt).toBeNull();
+
+    // 4. auto_stale with deleted underlying Paseo agent must NOT revive dead agent; marks paseo_archived & spawns replacement
+    memoryStore.touchThreadActivity(tTask1.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tTask1.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("auto_stale");
+    deletedAgents.add(tTask1.agentId);
+
+    const replacedDeleted = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Re-run after deleted agent",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(replacedDeleted.threadId).not.toBe(tTask1.threadId);
+    expect(replacedDeleted.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // 5. User-archived per_task thread spawns replacement thr_del_tsk_<rand> reused by subsequent same-taskId calls
+    const tTask2 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "User archived test",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    memoryStore.archiveThreadWithPrimaryFallback({
+      botId: bot.id,
+      threadId: tTask2.threadId,
+      reason: "user",
+    });
+    const tTask2Replaced = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Retry after user archive",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    expect(tTask2Replaced.threadId).not.toBe(tTask2.threadId);
+    expect(tTask2Replaced.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    const tTask2Reused = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_third",
+      callerTitle: "Third Bot",
+      taskSummary: "Follow up on replacement",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    expect(tTask2Reused.threadId).toBe(tTask2Replaced.threadId);
+
+    // 6. new_thread spawns unique thr_del_<12hex> each time; reuse_caller never matches per_task or new_thread
+    const tNew1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Run 1",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    const tNew2 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Run 2",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    expect(tNew1.threadId).not.toBe(tNew2.threadId);
+    expect(tNew1.sourceAgentRef).toBe("m4:ag_fresh_caller|new");
+    expect(tNew1.threadId.startsWith("thr_del_tsk_")).toBe(false);
+    expect(tNew2.threadId.startsWith("thr_del_tsk_")).toBe(false);
+    await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Task bound",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_9988776655443322",
+      paseo: mockPaseo,
+    });
+    const tFreshReuse = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Caller reuse",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(tFreshReuse.threadId).toBe(computeDelegationThreadId(bot.id, "ag_fresh_caller"));
+    expect(tFreshReuse.threadId).not.toBe(tNew1.threadId);
+    expect(tFreshReuse.threadId).not.toBe(tNew2.threadId);
+
+    // 7. inFlightDelegationThreadById coalesces concurrent first-time creation for the same deterministic key
+    createCalls = 0;
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const p1 = runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_race_caller",
+      callerTitle: "Race",
+      taskSummary: "Concurrent A",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_deadbeefcafebabe",
+      paseo: mockPaseo,
+    });
+    const p2 = runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_race_caller",
+      callerTitle: "Race",
+      taskSummary: "Concurrent B",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_deadbeefcafebabe",
+      paseo: mockPaseo,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(createCalls).toBe(1);
+    releaseGate!();
+    gatePromise = null;
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(createCalls).toBe(1);
+    expect(r1.threadId).toBe(r2.threadId);
+    expect(r1.agentId).toBe(r2.agentId);
+
+    // 8. auto_stale with refreshState.archivedAt set must NOT revive archived agent; marks paseo_archived & spawns replacement
+    const tArchived = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Archived agent check",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_arch112233445566",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(tArchived.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tArchived.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tArchived.threadId)?.archivedReason).toBe("auto_stale");
+    archivedAgents.add(tArchived.agentId);
+
+    const replacedArchived = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Re-run after host archive",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_arch112233445566",
+      paseo: mockPaseo,
+    });
+    expect(replacedArchived.threadId).not.toBe(tArchived.threadId);
+    expect(replacedArchived.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    expect(memoryStore.getThread(tArchived.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // 9. Concurrent manual restore during auto_stale refresh() returns restored original thread without creating a duplicate
+    const tRestoreRace = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Manual restore race",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_rest112233445566",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(tRestoreRace.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tRestoreRace.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tRestoreRace.threadId)?.archivedReason).toBe("auto_stale");
+    onRefreshHooks.set(tRestoreRace.agentId, () => {
+      memoryStore.setThreadArchived(tRestoreRace.threadId, false, "user");
+      memoryStore.setThreadDelegationSettled(tRestoreRace.threadId, eightDaysAgo);
+    });
+    createCalls = 0;
+
+    const restoredRaceResult = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Resume manually restored thread",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_rest112233445566",
+      paseo: mockPaseo,
+    });
+    expect(createCalls).toBe(0);
+    expect(restoredRaceResult.threadId).toBe(tRestoreRace.threadId);
+    expect(restoredRaceResult.archivedAt).toBeNull();
+    expect(restoredRaceResult.delegationSettledAt).toBeNull();
+  });
+
+  it("L1 & L4: manual restore reuses reopenThreadIfSoftArchived probe safety and readBrain/listBots enforce dual-track privacy redaction", async () => {
+    const ts = "2026-12-18T10:00:00.000Z";
+    let agentSeq = 0;
+    const mockPaseo = {
+      agents: {
+        create: async () => ({ id: `ag_l4_${++agentSeq}` }),
+        list: async () => ({ entries: [] }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "l4-team-bot",
+          name: "L4 Team Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "alice",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const bobPrivBot = (
+      await runtime.createBot(
+        {
+          id: "l4-bob-priv",
+          name: "Bob Secret Bot",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "bob",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    memoryStore.upsertThread({
+      threadId: "thr_l1_soft",
+      botId: teamBot.id,
+      agentId: "ag_l1_soft",
+      title: "Soft Archived L1",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+
+    // H2: real BotRuntime probeOnly check probes read-only without reopening or promoting
+    const alivePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { id: "ag_l1_soft", archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const probeRes = await runtime.reopenThreadIfSoftArchived({
+      threadIds: ["thr_l1_soft"],
+      expectedBotId: teamBot.id,
+      allowedReasons: ["tasks_completed", "user", "auto_stale"],
+      mode: "explicit",
+      probeOnly: true,
+      paseo: alivePaseo,
+    });
+    expect(probeRes.reopenedThreadIds).toEqual([]);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedAt).toBeTruthy();
+
+    // R2-M1: skipProbe: true reopens soft-archived thread without calling refresh(), while still refusing paseo_archived
+    let skipRefreshCalls = 0;
+    const throwingRefreshPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            skipRefreshCalls += 1;
+            throw new Error("should not be called when skipProbe is true");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const skipRes = await runtime.reopenThreadIfSoftArchived({
+      threadIds: ["thr_l1_soft"],
+      expectedBotId: teamBot.id,
+      allowedReasons: ["tasks_completed", "user", "auto_stale"],
+      mode: "explicit",
+      skipProbe: true,
+      paseo: throwingRefreshPaseo,
+    });
+    expect(skipRefreshCalls).toBe(0);
+    expect(skipRes.reopenedThreadIds).toEqual(["thr_l1_soft"]);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedAt).toBeNull();
+
+    memoryStore.setThreadArchived("thr_l1_soft", true, "paseo_archived", ts);
+    await expect(
+      runtime.reopenThreadIfSoftArchived({
+        threadIds: ["thr_l1_soft"],
+        expectedBotId: teamBot.id,
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        skipProbe: true,
+        paseo: throwingRefreshPaseo,
+      }),
+    ).rejects.toThrow(/paseo agent was archived/i);
+    expect(skipRefreshCalls).toBe(0);
+    memoryStore.setThreadArchived("thr_l1_soft", true, "tasks_completed", ts);
+
+    // L1: transient error leaves archivedReason intact & throws retryably
+    const transientPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("socket hang up");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: "thr_l1_soft", archived: false, actorMemberId: "alice" },
+        transientPaseo,
+      ),
+    ).rejects.toThrow(/retry/i);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedReason).toBe("tasks_completed");
+
+    // L1: confirmed deleted agent marks paseo_archived & refuses restore
+    const deadPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: "thr_l1_soft", archived: false, actorMemberId: "alice" },
+        deadPaseo,
+      ),
+    ).rejects.toThrow(/archived/i);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedReason).toBe("paseo_archived");
+
+    // L4: team bot thread has 1 done visible team task + 1 active invisible private child + 1 direct invisible private task
+    memoryStore.upsertThread({
+      threadId: "thr_l4_dual",
+      botId: teamBot.id,
+      agentId: "ag_l4_dual",
+      title: "Dual Track Thread",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    const teamDone = memoryStore.createTask({
+      title: "Visible Team Done Task",
+      status: "done",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_l4_dual",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+    const secretChild = memoryStore.createTask({
+      parentTaskId: teamDone.taskId,
+      title: "Top Secret Private Subtask",
+      status: "in_progress",
+      ownerBotId: bobPrivBot.id,
+      requesterKind: "member",
+      requesterId: "bob",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+    const secretDirect = memoryStore.createTask({
+      title: "Top Secret Direct Private Task",
+      status: "done",
+      ownerBotId: bobPrivBot.id,
+      requesterKind: "member",
+      requesterId: "bob",
+      sourceThreadId: "thr_l4_dual",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+
+    const aliceBrain = runtime.readBrain({ botId: teamBot.id, actorMemberId: "alice" });
+    const aliceList = await runtime.listBots("alice", mockPaseo);
+    const aliceBrainThr = aliceBrain.threads.find((t) => t.threadId === "thr_l4_dual")!;
+    const aliceListThr = aliceList.bots
+      .find((b) => b.bot.id === teamBot.id)!
+      .threads.find((t) => t.threadId === "thr_l4_dual")!;
+
+    for (const thr of [aliceBrainThr, aliceListThr]) {
+      expect(thr.taskSummary?.activeCount).toBeGreaterThan(0);
+      expect(thr.taskSummary?.allTasksTerminal).toBe(false);
+      expect(thr.taskSummary?.readyToArchive).toBe(false);
+      expect(thr.taskSummary?.directTasks.map((d) => d.taskId)).toEqual([teamDone.taskId]);
+    }
+    const aliceJson = JSON.stringify({ aliceBrain, aliceList });
+    expect(aliceJson).not.toContain(secretChild.taskId);
+    expect(aliceJson).not.toContain("Top Secret Private Subtask");
+    expect(aliceJson).not.toContain(secretDirect.taskId);
+    expect(aliceJson).not.toContain("Top Secret Direct Private Task");
+    expect(aliceJson).not.toContain("Bob Secret Bot");
+
+    // Owner Bob sees his own private direct task
+    const bobBrain = runtime.readBrain({ botId: teamBot.id, actorMemberId: "bob" });
+    const bobThr = bobBrain.threads.find((t) => t.threadId === "thr_l4_dual")!;
+    expect(bobThr.taskSummary?.directTasks.map((d) => d.taskId)).toEqual(
+      expect.arrayContaining([teamDone.taskId, secretDirect.taskId]),
+    );
+  });
+
+  it("persists hidden, coerces primary personal bots to visible, and preserves hidden bots in listBots, task counts, and getBotInbox", async () => {
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const rtWithTasks = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      botTaskService: taskService,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    let seq = 0;
+    const mockPaseo = {
+      providers: { snapshot: async () => ({ entries: [] }) },
+      agents: {
+        create: async () => ({ id: `ag_hid_${++seq}` }),
+        list: async () => ({
+          entries: [
+            {
+              id: "ag_hid_1",
+              status: "idle",
+              pendingPermissions: [{ id: "perm_1", kind: "tool", name: "Bash" }],
+              archivedAt: null,
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          send: async () => {},
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const createdHidden = await rtWithTasks.createBot(
+      {
+        id: "harness-bg",
+        name: "Harness Curator BG",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(createdHidden.summary.bot.hidden).toBe(true);
+    expect(isBotFrontstageVisible(createdHidden.summary)).toBe(false);
+
+    // Update omitting hidden preserves true
+    const renamed = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", name: "Harness Curator BG v2" },
+      mockPaseo,
+    );
+    expect(renamed.summary.bot.hidden).toBe(true);
+
+    // Explicit update hidden=false then true
+    const unhidden = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", hidden: false },
+      mockPaseo,
+    );
+    expect(unhidden.summary.bot.hidden).toBe(false);
+    expect(isBotFrontstageVisible(unhidden.summary)).toBe(true);
+
+    const rehidden = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", hidden: true },
+      mockPaseo,
+    );
+    expect(rehidden.summary.bot.hidden).toBe(true);
+
+    // Primary personal bot cannot be hidden on create, update, or claim
+    const primaryAttempt = await rtWithTasks.createBot(
+      {
+        id: "jerry-chief-bg",
+        name: "Chief",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        isPrimaryPersonalBot: true,
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(primaryAttempt.summary.bot.isPrimaryPersonalBot).toBe(true);
+    expect(primaryAttempt.summary.bot.hidden).toBe(false);
+
+    const primaryUpdated = await rtWithTasks.updateBot(
+      { botId: "jerry-chief-bg", actorMemberId: "jerry", hidden: true },
+      mockPaseo,
+    );
+    expect(primaryUpdated.summary.bot.hidden).toBe(false);
+
+    const hiddenPersonal = await rtWithTasks.createBot(
+      {
+        id: "jerry-secret-bg",
+        name: "Secret BG",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(hiddenPersonal.summary.bot.hidden).toBe(true);
+
+    const claimed = await rtWithTasks.ensurePrimaryBot(
+      { actorMemberId: "jerry", claimBotId: "jerry-secret-bg", createIfMissing: false },
+      mockPaseo,
+    );
+    expect(claimed.summary?.bot.isPrimaryPersonalBot).toBe(true);
+    expect(claimed.summary?.bot.hidden).toBe(false);
+
+    // Seed active task + pending evolution proposal on hidden bot
+    memoryStore.createTask({
+      title: "Curator nightly audit",
+      status: "in_progress",
+      ownerBotId: "harness-bg",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_bg_1",
+      botId: "harness-bg",
+      target: "soul",
+      skillId: null,
+      title: "Tighten audit checklist",
+      rationale: "Reduce duplicate findings",
+      proposedMarkdown: "# Soul\nTightened checklist.",
+      createdAt: new Date().toISOString(),
+    });
+
+    // listBots retains hidden bot and populates task counts
+    const listed = await rtWithTasks.listBots("alice", mockPaseo);
+    const hiddenInList = listed.bots.find((b) => b.bot.id === "harness-bg");
+    expect(hiddenInList).toBeDefined();
+    expect(hiddenInList?.bot.hidden).toBe(true);
+    expect(hiddenInList?.activeTaskCount).toBe(1);
+
+    const partitioned = partitionBotsByVisibility(listed.bots);
+    expect(partitioned.hidden.map((b) => b.bot.id)).toContain("harness-bg");
+    expect(partitioned.visible.map((b) => b.bot.id)).not.toContain("harness-bg");
+
+    // Task summary counts map includes hidden bot
+    const countsMap = await taskService.getBotTaskSummaryCountsMap(["harness-bg"], mockPaseo);
+    expect(countsMap.get("harness-bg")?.activeTaskCount).toBe(1);
+
+    // getBotInbox includes hidden bot's pendingEvolution and waiting_permission/needsInput
+    const inbox = await rtWithTasks.getBotInbox(
+      { actorMemberId: "alice", sinceHours: 24 },
+      mockPaseo,
+    );
+    expect(inbox.pendingEvolution.some((p) => p.botId === "harness-bg")).toBe(true);
+    expect(inbox.needsInput.some((n) => n.botId === "harness-bg")).toBe(true);
+  });
+
+  it("lists pending evolution proposals cross-bot with live currentMarkdown, riskTier sorting, and atomic knowledge-only batch accept", async () => {
+    const mockPaseo = {
+      agents: {
+        create: async () => ({ id: "ag_evo_unused" }),
+        list: async () => ({ entries: [] }),
+        ref: () => ({ send: async () => {}, refresh: async () => ({ agent: null }) }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "team-evo",
+          name: "Team Evo",
+          templateId: "conductor",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const privBot = (
+      await runtime.createBot(
+        {
+          id: "bob-priv-evo",
+          name: "Bob Private Evo",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "bob",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    botStore.writeSoul(teamBot.id, "# Live Soul v1");
+    botStore.writeKnowledgeDoc(
+      "bot",
+      "knowledge/existing.md",
+      "---\ntitle: Existing\nwhen_to_use: Always\n---\nold body\n",
+      teamBot.id,
+    );
+    // Ensure AGENTS.md and USER.md are absent to verify live read returns "" (not default template)
+    const agentsPath = path.join(botStore.resolveBotDir(teamBot.id), "AGENTS.md");
+    if (fs.existsSync(agentsPath)) fs.unlinkSync(agentsPath);
+
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_soul_hi",
+      botId: teamBot.id,
+      target: "soul",
+      skillId: null,
+      title: "Soul Update",
+      rationale: "Update role",
+      proposedMarkdown: "# Live Soul v2",
+      createdAt: "2026-12-21T03:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_agents_hi",
+      botId: teamBot.id,
+      target: "agents",
+      skillId: null,
+      title: "Agents Update",
+      rationale: "Add gate",
+      proposedMarkdown: "# Custom Agents",
+      createdAt: "2026-12-21T04:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_user_hi",
+      botId: teamBot.id,
+      target: "user_override",
+      skillId: null,
+      title: "User Override Update",
+      rationale: "Local override",
+      proposedMarkdown: "# Local User Override",
+      createdAt: "2026-12-21T02:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_skill_med",
+      botId: teamBot.id,
+      target: "private_skill",
+      skillId: "triage-sop",
+      targetPath: "SKILL.md",
+      title: "Skill SOP Update",
+      rationale: "Repeatable steps",
+      proposedMarkdown: "---\nname: Triage\ndescription: SOP\n---\nbody",
+      createdAt: "2026-12-21T01:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_know_old",
+      botId: teamBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/existing.md",
+      title: "Knowledge Existing",
+      rationale: "Updated fact",
+      proposedMarkdown: "---\ntitle: Existing\nwhen_to_use: Always\n---\nnew body\n",
+      createdAt: "2026-12-20T10:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_know_new",
+      botId: teamBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/new-fact.md",
+      title: "Knowledge New",
+      rationale: "New stable fact",
+      proposedMarkdown: "---\ntitle: New Fact\nwhen_to_use: Lookup\n---\nfact body\n",
+      createdAt: "2026-12-21T05:00:00.000Z",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_bob_hidden",
+      botId: privBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/secret.md",
+      title: "Bob Secret Knowledge",
+      rationale: "Private",
+      proposedMarkdown: "secret",
+      createdAt: "2026-12-21T06:00:00.000Z",
+    });
+
+    // Alice (team viewer, cannot edit jerry's team bot) sees team-evo only with canEdit=false
+    const aliceList = runtime.listPendingEvolutionProposals({ actorMemberId: "alice" });
+    expect(aliceList.hostId).toBe("m4");
+    expect(aliceList.items.map((i) => i.proposalId)).toEqual([
+      "evo_know_new",
+      "evo_know_old",
+      "evo_skill_med",
+      "evo_agents_hi",
+      "evo_soul_hi",
+      "evo_user_hi",
+    ]);
+    expect(aliceList.items.every((i) => !i.canEdit)).toBe(true);
+    expect(aliceList.items.some((i) => i.proposalId === "evo_bob_hidden")).toBe(false);
+
+    // Risk tier mapping & relPath & live currentMarkdown checks
+    const byId = new Map(aliceList.items.map((i) => [i.proposalId, i]));
+    expect(resolveEvolutionRiskTier("knowledge")).toBe("low");
+    expect(resolveEvolutionRiskTier("private_skill")).toBe("medium");
+    expect(resolveEvolutionRiskTier("user_override")).toBe("high");
+    expect(resolveEvolutionRiskTier("agents")).toBe("high");
+    expect(resolveEvolutionRiskTier("soul")).toBe("high");
+    expect(byId.get("evo_know_old")!.currentMarkdown).toContain("old body");
+    expect(byId.get("evo_know_new")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_soul_hi")!.currentMarkdown).toBe("# Live Soul v1");
+    expect(byId.get("evo_agents_hi")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_user_hi")!.currentMarkdown).toBe("");
+    expect(byId.get("evo_skill_med")!.currentMarkdown).toBe("");
+    expect(resolveEvolutionProposalRelPath(byId.get("evo_skill_med")!)).toBe(
+      "skills/triage-sop/SKILL.md",
+    );
+
+    // Target filtering
+    const onlyKnowledge = runtime.listPendingEvolutionProposals({
+      actorMemberId: "jerry",
+      target: "knowledge",
+    });
+    expect(onlyKnowledge.items.map((i) => i.proposalId)).toEqual(["evo_know_new", "evo_know_old"]);
+    expect(onlyKnowledge.items.every((i) => i.canEdit)).toBe(true);
+
+    // Unauthorized actor rejected before any write
+    expect(() =>
+      runtime.batchAcceptEvolutionProposals({
+        botId: teamBot.id,
+        proposalIds: ["evo_know_old", "evo_know_new"],
+        actorMemberId: "alice",
+      }),
+    ).toThrow();
+    expect(memoryStore.getEvolutionProposal("evo_know_old")?.status).toBe("pending");
+
+    // Mixed batch with non-knowledge rejects entire batch atomically (no partial writes)
+    expect(() =>
+      runtime.batchAcceptEvolutionProposals({
+        botId: teamBot.id,
+        proposalIds: ["evo_know_old", "evo_soul_hi"],
+        actorMemberId: "jerry",
+      }),
+    ).toThrow(/only supports 'knowledge'/i);
+    expect(memoryStore.getEvolutionProposal("evo_know_old")?.status).toBe("pending");
+    expect(memoryStore.getEvolutionProposal("evo_soul_hi")?.status).toBe("pending");
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/existing.md", teamBot.id)?.content,
+    ).toContain("old body");
+    expect(botStore.readSoul(teamBot.id)).toBe("# Live Soul v1");
+
+    // Pure knowledge batch succeeds atomically and writes both files
+    const batchRes = runtime.batchAcceptEvolutionProposals({
+      botId: teamBot.id,
+      proposalIds: ["evo_know_old", "evo_know_new"],
+      actorMemberId: "jerry",
+    });
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.accepted.map((p) => p.proposalId).sort()).toEqual([
+      "evo_know_new",
+      "evo_know_old",
+    ]);
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/existing.md", teamBot.id)?.content,
+    ).toContain("new body");
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/new-fact.md", teamBot.id)?.content,
+    ).toContain("fact body");
+
+    // Single resolve semantics unchanged for non-knowledge proposals
+    const singleSoul = runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: "evo_soul_hi",
+      actorMemberId: "jerry",
+      decision: "accept",
+    });
+    expect(singleSoul.ok).toBe(true);
+    expect(singleSoul.proposal.status).toBe("accepted");
+    expect(botStore.readSoul(teamBot.id)).toBe("# Live Soul v2");
+  });
+
+  it("writes bot.schedule.auto_refresh system audit events only when refreshLegacyLearningSchedules rewrites a bot", async () => {
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      const auditedRuntime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      const mockPaseo = {
+        agents: {
+          create: async () => ({ id: "ag_aud_unused" }),
+          list: async () => ({ entries: [] }),
+          ref: () => ({ send: async () => {}, refresh: async () => ({ agent: null }) }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const v3Prompt = [
+        "Run a focused periodic learning cycle (v3) for bot 'Legacy V3' (legacy-v3).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "5. route it to the single right layer via bot_propose_evolution target='agents' (AGENTS.md)",
+      ].join("\n");
+      const v1Prompt = [
+        "Run a focused periodic learning cycle for bot 'Legacy V1' (legacy-v1).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "Save digest to memory/digest-<YYYY-MM-DD>.md",
+      ].join("\n");
+
+      const v3Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v3",
+            name: "Legacy V3",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v3Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: v3Prompt,
+          },
+        ],
+      });
+
+      const v1Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v1",
+            name: "Legacy V1",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v1Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: false,
+            prompt: v1Prompt,
+          },
+        ],
+      });
+
+      const v4Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "current-v4",
+            name: "Current V4",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+            enablePeriodicLearning: true,
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      expect(v4Bot.schedules).toHaveLength(1);
+
+      const customBot = (
+        await auditedRuntime.createBot(
+          {
+            id: "custom-prompt",
+            name: "Custom Prompt",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...customBot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Custom",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 20 * * *",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: "My completely custom learning prompt.",
+          },
+        ],
+      });
+
+      await auditedRuntime.createBot(
+        {
+          id: "no-sched",
+          name: "No Sched",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      );
+
+      const firstCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(firstCount).toBe(2);
+
+      const eventsAfterFirst = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterFirst).toHaveLength(2);
+      for (const ev of eventsAfterFirst) {
+        expect(ev.action).toBe("bot.schedule.auto_refresh");
+        expect(ev.actorSource).toBe("system");
+        expect(ev.actorId).toBe("system");
+      }
+      const v3Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v3"));
+      const v1Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v1"));
+      expect(v3Ev?.summary).toContain("v3 -> v4");
+      expect(v1Ev?.summary).toContain("v1 -> v4");
+
+      // Re-running with nothing to rewrite must not emit extra audit events
+      const secondCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(secondCount).toBe(0);
+      const eventsAfterSecond = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterSecond).toHaveLength(2);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("sweeps settled delegation threads using botThreadTaskAutoArchiveHours, task closures, guardrails, fail-closed list, and TOCTOU checks", async () => {
+    expect(DELEGATION_AUTO_STALE_TTL_MS).toBe(24 * 60 * 60 * 1000);
+
+    const ledgerDir = path.join(tmpDir, "del-sweep-audit");
+    fs.mkdirSync(ledgerDir, { recursive: true });
+    const ledger = new UsageLedger({ dataDir: ledgerDir });
+    try {
+      let hostAutoArchiveHours = 24;
+      let agentSeq = 0;
+      let failAgentsList = false;
+      let onAgentsList: (() => void) | null = null;
+      const liveEntries: Array<Record<string, unknown>> = [];
+
+      const scopedRuntime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "host-1",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        getPolicies: () => ({
+          enforceWorktreeOnCreate: true,
+          botThreadTaskAutoArchiveHours: hostAutoArchiveHours,
+        }),
+      });
+      const mockPaseo = {
+        agents: {
+          create: async () => {
+            agentSeq += 1;
+            return { id: `ag_delsweep_${agentSeq}` };
+          },
+          list: async () => {
+            if (onAgentsList) {
+              const hook = onAgentsList;
+              onAgentsList = null;
+              hook();
+            }
+            if (failAgentsList) {
+              throw new Error("agents.list unavailable");
+            }
+            return { entries: liveEntries };
+          },
+          ref: () => ({
+            send: async () => {},
+            setTitle: async () => {},
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const botA = (
+        await scopedRuntime.createBot(
+          { id: "del-a", name: "Del A", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+          mockPaseo,
+        )
+      ).summary.bot;
+      const botB = (
+        await scopedRuntime.createBot(
+          { id: "del-b", name: "Del B", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+          mockPaseo,
+        )
+      ).summary.bot;
+
+      const makeSettledDel = async (
+        targetBot: typeof botA,
+        caller: string,
+        settledIso: string,
+        activityIso = settledIso,
+      ) => {
+        const thr = await scopedRuntime.ensureDelegationThread({
+          bot: targetBot,
+          callerAgentId: caller,
+          callerTitle: caller,
+          taskSummary: `Task for ${caller}`,
+          actorMemberId: "jerry",
+          threadMode: "reuse_caller",
+          paseo: mockPaseo,
+        });
+        memoryStore.touchThreadActivity(thr.threadId, activityIso);
+        memoryStore.setThreadDelegationSettled(thr.threadId, settledIso);
+        return thr;
+      };
+
+      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      const hAgo = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+
+      // 1. Default 24h TTL: 25h no tasks -> archive + audit; 23h -> keep
+      const del25h = await makeSettledDel(botA, "c_25h", hAgo(25));
+      const del23h = await makeSettledDel(botA, "c_23h", hAgo(23));
+      const r1 = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(r1.archivedThreadIds).toEqual([del25h.threadId]);
+      expect(memoryStore.getThread(del25h.threadId)?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThread(del23h.threadId)?.archivedAt).toBeNull();
+
+      const auditEvents = ledger
+        .queryAuditEvents({ category: "workspace_lifecycle", limit: 20 })
+        .events.filter((e) => e.action === "bot.thread.auto_archived_stale_delegation");
+      expect(auditEvents).toHaveLength(1);
+      expect(auditEvents[0]?.targetOwnerId).toBe(`bot:${botA.id}`);
+
+      // 2. Host override: 48h keeps 30h thread; 0 disables globally
+      hostAutoArchiveHours = 48;
+      const del30h = await makeSettledDel(botA, "c_30h", hAgo(30));
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      hostAutoArchiveHours = 0;
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+
+      // 3. Bot-level guardrails override: botA=6h archives 8h thread; botB=0 stays off
+      hostAutoArchiveHours = 24;
+      await scopedRuntime.updateBot(
+        {
+          botId: botA.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botA.guardrails, taskAutoArchiveHours: 6 },
+        },
+        mockPaseo,
+      );
+      await scopedRuntime.updateBot(
+        {
+          botId: botB.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botB.guardrails, taskAutoArchiveHours: 0 },
+        },
+        mockPaseo,
+      );
+      const delBotA8h = await makeSettledDel(botA, "c_a_8h", hAgo(8));
+      const delBotB30h = await makeSettledDel(botB, "c_b_30h", hAgo(30));
+      const rOverride = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(new Set(rOverride.archivedThreadIds)).toEqual(
+        new Set([del23h.threadId, del30h.threadId, delBotA8h.threadId]),
+      );
+      expect(memoryStore.getThread(delBotB30h.threadId)?.archivedAt).toBeNull();
+
+      // Restore botA to inherit host 24h
+      await scopedRuntime.updateBot(
+        {
+          botId: botA.id,
+          actorMemberId: "jerry",
+          guardrails: { ...botA.guardrails, taskAutoArchiveHours: null },
+        },
+        mockPaseo,
+      );
+
+      // 4. Task closure rules
+      const delActiveTask = await makeSettledDel(botA, "c_active_task", hAgo(48));
+      memoryStore.createTask({
+        title: "Active waiting task",
+        status: "waiting",
+        ownerBotId: botA.id,
+        sourceThreadId: delActiveTask.threadId,
+        nowIso: hAgo(48),
+      });
+
+      const delActiveSubtask = await makeSettledDel(botA, "c_active_sub", hAgo(48));
+      const parentDone = memoryStore.createTask({
+        title: "Done parent",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delActiveSubtask.threadId,
+        nowIso: hAgo(48),
+      });
+      memoryStore.createTask({
+        title: "Active child",
+        status: "in_progress",
+        ownerBotId: botA.id,
+        parentTaskId: parentDone.taskId,
+        nowIso: hAgo(48),
+      });
+
+      const delDoneRecent = await makeSettledDel(botA, "c_done_recent", hAgo(48));
+      memoryStore.createTask({
+        title: "Just finished",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delDoneRecent.threadId,
+        nowIso: hAgo(2),
+      });
+
+      const delDoneOld = await makeSettledDel(botA, "c_done_old", hAgo(48));
+      const doneOldParent = memoryStore.createTask({
+        title: "Done old parent",
+        status: "done",
+        ownerBotId: botA.id,
+        sourceThreadId: delDoneOld.threadId,
+        nowIso: hAgo(30),
+      });
+      memoryStore.createTask({
+        title: "Cancelled old child",
+        status: "cancelled",
+        ownerBotId: botA.id,
+        parentTaskId: doneOldParent.taskId,
+        nowIso: hAgo(26),
+      });
+
+      // 5. Guardrails: pinned, running, waitingOn, pendingPermissions, requiresAttention, active dispatch/delegation
+      const delPinned = await makeSettledDel(botA, "c_pinned", hAgo(48));
+      memoryStore.setThreadPinned(delPinned.threadId, true, hAgo(40));
+
+      const delRunning = await makeSettledDel(botA, "c_running", hAgo(48));
+      liveEntries.push({ id: delRunning.agentId, status: "running" });
+
+      const delWaitingOn = await makeSettledDel(botA, "c_waiting_on", hAgo(48));
+      liveEntries.push({ id: delWaitingOn.agentId, status: "idle", waitingOn: 1 });
+
+      const delPerm = await makeSettledDel(botA, "c_perm", hAgo(48));
+      liveEntries.push({
+        id: delPerm.agentId,
+        status: "idle",
+        pendingPermissions: [{ id: "perm_1" }],
+      });
+
+      const delAttention = await makeSettledDel(botA, "c_attention", hAgo(48));
+      liveEntries.push({ id: delAttention.agentId, status: "idle", requiresAttention: true });
+
+      const delDispatch = await makeSettledDel(botA, "c_dispatch", hAgo(48));
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_guard_1",
+        sourceBotId: botA.id,
+        sourceThreadId: delDispatch.threadId,
+        targetAgentId: "ag_worker_guard",
+        workspaceId: "ws-guard",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Still running",
+        createdAt: hAgo(1),
+      });
+
+      const delLiveArchived = await makeSettledDel(botA, "c_live_archived", hAgo(48));
+      liveEntries.push({
+        id: delLiveArchived.agentId,
+        status: "closed",
+        archivedAt: hAgo(5),
+      });
+
+      // 6. Fail-closed when agents.list throws
+      failAgentsList = true;
+      expect(await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      expect(memoryStore.getThread(delDoneOld.threadId)?.archivedAt).toBeNull();
+      failAgentsList = false;
+
+      // 7. Run sweep: only delDoneOld archives; delLiveArchived becomes paseo_archived
+      const rGuard = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(rGuard.archivedThreadIds).toEqual([delDoneOld.threadId]);
+      expect(memoryStore.getThread(delDoneOld.threadId)?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThread(delLiveArchived.threadId)?.archivedReason).toBe(
+        "paseo_archived",
+      );
+      for (const blocked of [
+        delActiveTask,
+        delActiveSubtask,
+        delDoneRecent,
+        delPinned,
+        delRunning,
+        delWaitingOn,
+        delPerm,
+        delAttention,
+        delDispatch,
+      ]) {
+        expect(memoryStore.getThread(blocked.threadId)?.archivedAt).toBeNull();
+      }
+
+      // 8. TOCTOU race: thread pinned / active task added during agents.list is skipped in tx
+      const delRacePin = await makeSettledDel(botA, "c_race_pin", hAgo(48));
+      const delRaceTask = await makeSettledDel(botA, "c_race_task", hAgo(48));
+      onAgentsList = () => {
+        memoryStore.setThreadPinned(delRacePin.threadId, true, hAgo(1));
+        memoryStore.createTask({
+          title: "Late active task",
+          status: "pending",
+          ownerBotId: botA.id,
+          sourceThreadId: delRaceTask.threadId,
+          nowIso: hAgo(1),
+        });
+      };
+      const rRace = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+      expect(rRace.archivedThreadIds).toEqual([]);
+      expect(memoryStore.getThread(delRacePin.threadId)?.archivedAt).toBeNull();
+      expect(memoryStore.getThread(delRaceTask.threadId)?.archivedAt).toBeNull();
+
+      // 9. Legacy findStaleSettledDelegationThreads respects pinned_at IS NULL
+      expect(
+        memoryStore
+          .findStaleSettledDelegationThreads(hAgo(1), 50)
+          .some((t) => t.threadId === delPinned.threadId),
+      ).toBe(false);
+    } finally {
+      ledger.close();
     }
   });
 });

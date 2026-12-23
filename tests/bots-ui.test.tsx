@@ -44,8 +44,10 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
-import { BotDock } from "../client/bot-dock.js";
+import { BotDock, computeCompactVisibleBotCount } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
+import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import {
@@ -206,6 +208,12 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
             status: "paused",
             theme: TEST_THEME,
           }),
+          React.createElement(BotAvatar, {
+            avatar: { kind: "lucide", iconName: "Bot", color: "sky" },
+            status: "running",
+            pinned: true,
+            theme: TEST_THEME,
+          }),
         ),
       );
     });
@@ -214,23 +222,21 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       (n) =>
         n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
     );
-    expect(avatarFrames).toHaveLength(4);
-    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.accent,
-    );
-    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderWidth).toBe(2);
-    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.statusDanger,
-    );
-    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderWidth).toBe(2);
-    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.border,
-    );
-    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderWidth).toBe(1);
-    expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.borderColor).toBe(
-      TEST_THEME.colors.border,
-    );
+    expect(avatarFrames).toHaveLength(5);
+    for (const frame of avatarFrames) {
+      expect(StyleSheet.flatten(frame.props.style)?.borderColor).toBe(TEST_THEME.colors.border);
+      expect(StyleSheet.flatten(frame.props.style)?.borderWidth).toBe(StyleSheet.hairlineWidth);
+    }
     expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.opacity).toBe(0.6);
+    // At most 1 primary status indicator: running + unreadCount=2 shows ONLY unread pill; running alone shows dot & suppresses pinned
+    const runningDots = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "bot-avatar-running-dot" &&
+        n.parent?.props?.testID !== "bot-avatar-running-dot",
+    );
+    expect(runningDots).toHaveLength(1);
+    const pinIcons = renderer.root.findAll((n) => n.props?.accessibilityLabel === "icon:Pin");
+    expect(pinIcons).toHaveLength(0);
     // Single-host default hides hostDot; explicit showHostDot renders it
     expect(
       renderer.root.findAll(
@@ -711,12 +717,23 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       }),
     );
 
-    // Collapsed mode keeps status indicators (?, running dot) visible
+    // Collapsed mode keeps status indicators (?, running dot) visible when container width fits
     await act(async () => {
       updateSidebarPreferences({ botDockCollapsed: true });
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    const collapsedDockRoot = dockRenderer.root.findAll(
+      (n) => typeof n.props?.onLayout === "function",
+    )[0];
+    const collapsedStrip = dockRenderer.root.findAll(
+      (n) =>
+        n.props?.testID === "bot-dock-compact-chips" && typeof n.props?.onLayout === "function",
+    )[0];
+    await act(async () => {
+      collapsedDockRoot?.props.onLayout({ nativeEvent: { layout: { width: 520, height: 48 } } });
+      collapsedStrip?.props.onLayout({ nativeEvent: { layout: { width: 360, height: 28 } } });
     });
     expect(collectNativeViolations(dockRenderer.root)).toEqual([]);
     const collapsedText = collectText(dockRenderer.root);
@@ -765,6 +782,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
   });
 
   it("renders AgentBotComposerItem, AgentBotsPanel, BotEditorModal autoAttachToAgents cleanly on iOS native and keeps i18n parity", async () => {
+    setPlatformOs("ios");
     const fs = await import("node:fs");
     const path = await import("node:path");
     const { Text: RNText } = await import("react-native");
@@ -1613,10 +1631,10 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
       )[0]!;
       const opsFrameStyle = StyleSheet.flatten(opsAvatarFrame.props.style);
-      expect(opsFrameStyle?.borderColor).toBe(TEST_THEME.colors.statusWarning);
-      expect(opsFrameStyle?.borderWidth).toBe(2);
+      expect(opsFrameStyle?.borderColor).toBe(TEST_THEME.colors.border);
+      expect(opsFrameStyle?.borderWidth).toBe(StyleSheet.hairlineWidth);
 
-      // Color discipline: unread bot (bot-3) uses statusDanger text & neutral border (no colored ring); idle uses border=1
+      // Color discipline: all avatar tiles use neutral hairline border; unread bot (bot-3) uses statusDanger text
       const liaisonTile = renderer!.root
         .findAll((n) => typeof n.props?.onPress === "function")
         .find((n) => n.props?.accessibilityLabel === "Liaison Gamma")!;
@@ -1628,7 +1646,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         )[0]!.props.style,
       );
       expect(liaisonAvatarStyle?.borderColor).toBe(TEST_THEME.colors.border);
-      expect(liaisonAvatarStyle?.borderWidth).toBe(1);
+      expect(liaisonAvatarStyle?.borderWidth).toBe(StyleSheet.hairlineWidth);
       const unreadStatusNode = liaisonTile.findAll(
         (n) =>
           n.props?.numberOfLines === 1 &&
@@ -2196,5 +2214,788 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       resetSidebarPreferencesForTests();
       reg.dispose();
     }
+  });
+
+  it("renders primary_fallback badge with tooltip on web and native-safe accessibilityHint on iOS in BotInboxSheet and BotSkillsTriggersPanels", async () => {
+    expect(zhCNMessages.bots.deliveryPrimaryFallback).toBe("回落主线程");
+    expect(enMessages.bots.deliveryPrimaryFallback).toBe("Fallback · primary thread");
+
+    const fallbackReason = "Provider quota exceeded";
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [SAMPLE_BOT_SUMMARY],
+        memberRoster: [],
+      }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [],
+        pendingEvolution: [
+          {
+            proposalId: "evo_inbox_user_1",
+            botId: "conductor-1",
+            botName: "Conductor",
+            target: "user_override",
+            skillId: null,
+            title: "Bot-local summary note",
+            createdAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        activities: [
+          {
+            id: "act_fb",
+            botId: "conductor-1",
+            botName: "Conductor",
+            kind: "schedule",
+            status: "queued",
+            summary: "Queued scheduled run 'Morning Patrol'",
+            delivery: "primary_fallback",
+            fallbackReason,
+            at: "2026-12-20T09:00:00.000Z",
+            threadId: null,
+            triggerRunId: "run_fb",
+          },
+          {
+            id: "act_ded",
+            botId: "conductor-1",
+            botName: "Conductor",
+            kind: "schedule",
+            status: "queued",
+            summary: "Queued scheduled run 'Evening Check'",
+            delivery: "dedicated",
+            at: "2026-12-20T08:00:00.000Z",
+            threadId: "thr_sched_1",
+            triggerRunId: "run_ded",
+          },
+        ],
+      }),
+    });
+
+    const sampleRuns = [
+      {
+        runId: "run_fb",
+        botId: "conductor-1",
+        source: "schedule" as const,
+        triggerId: "patrol",
+        status: "queued" as const,
+        summary: "Queued scheduled run 'Morning Patrol'",
+        delivery: "primary_fallback" as const,
+        fallbackReason,
+        createdAt: "2026-12-20T09:00:00.000Z",
+      },
+      {
+        runId: "run_ded",
+        botId: "conductor-1",
+        source: "schedule" as const,
+        triggerId: "evening",
+        status: "queued" as const,
+        summary: "Queued scheduled run 'Evening Check'",
+        delivery: "dedicated" as const,
+        createdAt: "2026-12-20T08:00:00.000Z",
+      },
+    ];
+
+    try {
+      for (const os of ["web", "ios"] as const) {
+        setPlatformOs(os);
+        const setAttrSpy = vi.fn();
+        const nodeMock = () => ({
+          setAttribute: setAttrSpy,
+          removeAttribute: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        });
+
+        let inboxRenderer: TestRenderer.ReactTestRenderer | null = null;
+        let triggersRenderer: TestRenderer.ReactTestRenderer | null = null;
+        try {
+          await act(async () => {
+            inboxRenderer = TestRenderer.create(
+              <BotInboxSheet
+                open
+                onOpenChange={() => {}}
+                theme={TEST_THEME}
+                actorMemberId="jerry"
+                summaries={[SAMPLE_BOT_SUMMARY]}
+                pinnedBotKeys={[]}
+                botOrder={[]}
+                activeBot={null}
+                scopeFilter="all"
+                onChangeScopeFilter={() => {}}
+                alertSignature="sig_1"
+                onOpenTarget={() => {}}
+                onTogglePin={() => {}}
+                onMoveBot={() => {}}
+                onOpenMenu={() => {}}
+                onCreateBot={() => {}}
+              />,
+              { createNodeMock: nodeMock },
+            );
+            await new Promise((r) => setTimeout(r, 25));
+          });
+
+          const inboxFallbackBadges = inboxRenderer!.root.findAll(
+            (n) =>
+              n.props?.testID === "bot-inbox-activity-fallback-act_fb" &&
+              n.parent?.props?.testID !== "bot-inbox-activity-fallback-act_fb",
+          );
+          expect(inboxFallbackBadges).toHaveLength(1);
+          expect(collectTextContent(inboxRenderer!.root)).toContain(
+            "bots.inboxEvolutionTagUserOverride",
+          );
+          expect(
+            inboxRenderer!.root.findAll(
+              (n) => n.props?.testID === "bot-inbox-activity-fallback-act_ded",
+            ),
+          ).toHaveLength(0);
+          expect(inboxFallbackBadges[0]!.props.accessibilityHint).toBe(fallbackReason);
+
+          await act(async () => {
+            triggersRenderer = TestRenderer.create(
+              <BotSkillsTriggersPanels
+                activeTab="triggers"
+                theme={TEST_THEME}
+                hostEntry={reg.entry}
+                bot={SAMPLE_BOT_SUMMARY.bot}
+                actorMemberId="jerry"
+                canEdit
+                skills={[]}
+                configuredSecretKeys={[]}
+                recentRuns={sampleRuns}
+                onRefreshBrain={async () => {}}
+              />,
+              { createNodeMock: nodeMock },
+            );
+          });
+
+          const runFallbackBadges = triggersRenderer!.root.findAll(
+            (n) =>
+              n.props?.testID === "bot-run-fallback-badge-run_fb" &&
+              n.parent?.props?.testID !== "bot-run-fallback-badge-run_fb",
+          );
+          expect(runFallbackBadges).toHaveLength(1);
+          expect(
+            triggersRenderer!.root.findAll(
+              (n) => n.props?.testID === "bot-run-fallback-badge-run_ded",
+            ),
+          ).toHaveLength(0);
+          expect(runFallbackBadges[0]!.props.accessibilityHint).toBe(fallbackReason);
+
+          if (os === "web") {
+            expect(setAttrSpy).toHaveBeenCalledWith("title", fallbackReason);
+          } else {
+            expect(setAttrSpy).not.toHaveBeenCalled();
+            expect(collectNativeViolations(inboxRenderer!.root)).toEqual([]);
+            expect(collectNativeViolations(triggersRenderer!.root)).toEqual([]);
+          }
+        } finally {
+          if (inboxRenderer) {
+            await act(async () => inboxRenderer!.unmount());
+          }
+          if (triggersRenderer) {
+            await act(async () => triggersRenderer!.unmount());
+          }
+        }
+      }
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("hides background bots in BotDock by default while keeping alert counts, persists showHiddenBots toggle, filters Composer, and keeps AgentBotsPanel unfiltered", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    const { AgentBotComposerItem } = await import("../client/agent-bot-composer.js");
+    const { AgentBotsPanel } = await import("../client/agent-bots-panel.js");
+
+    const visibleBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "vis-conductor",
+        name: "Visible Conductor",
+        shortName: "Vis",
+        scope: "team",
+        hidden: false,
+      },
+      status: "idle",
+      unreadCount: 0,
+      needsInputCount: 0,
+      unreadThreadCount: 0,
+      pendingEvolutionCount: 0,
+      driftAlertTaskCount: 0,
+      threads: [],
+    };
+    const hiddenBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bg-curator",
+        name: "Nightly Curator",
+        shortName: "Curator",
+        scope: "team",
+        hidden: true,
+      },
+      status: "waiting_permission",
+      unreadCount: 2,
+      needsInputCount: 1,
+      unreadThreadCount: 2,
+      pendingEvolutionCount: 1,
+      driftAlertTaskCount: 1,
+      threads: [],
+    };
+
+    const openedTargets: Array<{ hostId: string; botId: string }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [visibleBot, hiddenBot] }),
+      getAgentBots: async (input) => ({
+        hostId: "m4",
+        agentId: input.agentId,
+        attachedBotIds: ["bg-curator"],
+        attachedBotRoles: { "bg-curator": "collaborator" },
+        attachedBots: [hiddenBot],
+        availableBots: [visibleBot, hiddenBot],
+        delegations: [],
+        ownerClaimed: true,
+        pendingReload: false,
+      }),
+      setAgentBots: async (input) => ({
+        ok: true,
+        hostId: "m4",
+        agentId: input.agentId ?? "ag_human_1",
+        attachedBotIds: input.botIds,
+        attachedBotRoles: input.botRoles ?? {},
+        attachedBots: [hiddenBot],
+        reloadStatus: "reloaded",
+      }),
+    });
+
+    let dockRenderer: TestRenderer.ReactTestRenderer | null = null;
+    let composerRenderer: TestRenderer.ReactTestRenderer | null = null;
+    let panelRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      // Default: hidden bot is excluded from frontstage tiles, while alerts stay counted
+      const initialText = collectTextContent(dockRenderer!.root).join(" ").replace(/\s+/g, " ");
+      expect(initialText).toContain("Vis");
+      expect(initialText).not.toContain("Curator");
+      expect(initialText).toContain("! 1");
+      expect(initialText).toContain("✦ 1");
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-drift-alert-badge").length,
+      ).toBeGreaterThan(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group"),
+      ).toHaveLength(0);
+
+      // Open dock menu and enable "Show hidden bots"
+      const menuBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "bots.dockMenuA11y",
+      )[0]!;
+      await act(async () => {
+        menuBtn.props.onPress();
+      });
+      const toggleBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.testID === "bot-dock-toggle-hidden-bots",
+      )[0]!;
+      await act(async () => {
+        toggleBtn.props.onPress();
+      });
+
+      expect(getSidebarPreferences().botWorkbenchUi.showHiddenBots).toBe(true);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group").length,
+      ).toBeGreaterThan(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-hidden-badge-bg-curator")
+          .length,
+      ).toBeGreaterThan(0);
+
+      // Collapse and re-expand background group
+      const groupToggle = dockRenderer!.root.findAll(
+        (n) => n.props?.testID === "bot-dock-background-group-toggle",
+      )[0]!;
+      await act(async () => {
+        groupToggle.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-list"),
+      ).toHaveLength(0);
+      await act(async () => {
+        groupToggle.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-list").length,
+      ).toBeGreaterThan(0);
+
+      // Click hidden bot row opens Workbench
+      const bgRowBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "Nightly Curator",
+      )[0]!;
+      await act(async () => {
+        bgRowBtn.props.onPress();
+      });
+      expect(openedTargets[0]).toEqual(
+        expect.objectContaining({ hostId: "m4", botId: "bg-curator" }),
+      );
+
+      // Remount verifies persisted preference stays true
+      await act(async () => dockRenderer!.unmount());
+      dockRenderer = null;
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group").length,
+      ).toBeGreaterThan(0);
+
+      // Composer filters out hidden bots
+      composerMockBox.current = {
+        ...composerMockBox.current,
+        agent: { id: "ag_human_1", metadata: {} },
+      };
+      await act(async () => {
+        composerRenderer = TestRenderer.create(
+          <AgentBotComposerItem
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" } as never}
+            layout={{ compact: false, width: 800, height: 600, platform: "web" } as never}
+          />,
+        );
+      });
+      const triggerBtn = composerRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "bots.composerBtnA11y",
+      )[0]!;
+      await act(async () => {
+        triggerBtn.props.onPress();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const composerText = collectTextContent(composerRenderer!.root).join(" ");
+      expect(composerText).toContain("Visible Conductor");
+      expect(composerText).not.toContain("Nightly Curator");
+
+      // AgentBotsPanel does NOT filter hidden bots
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          React.createElement(AgentBotsPanel, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            params: { agentId: "ag_human_1" },
+          } as never),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const panelText = collectTextContent(panelRenderer!.root).join(" ");
+      expect(panelText).toContain("Nightly Curator");
+      expect(panelText).toContain("Visible Conductor");
+    } finally {
+      if (dockRenderer) await act(async () => dockRenderer!.unmount());
+      if (composerRenderer) await act(async () => composerRenderer!.unmount());
+      if (panelRenderer) await act(async () => panelRenderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("hides reorder actions for background bots and skips hidden neighbors when moving visible bots in all scope", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({
+      botDockScopeFilter: "all",
+      botWorkbenchUi: { showHiddenBots: true },
+      pinnedBotKeys: [],
+      botOrder: ["host-a:bot-bg", "host-a:bot-a", "host-a:bot-b"],
+    });
+
+    const makeBot = (id: string, name: string, hidden: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "host-a",
+      canEdit: true,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id,
+        name,
+        shortName: name,
+        scope: "team",
+        hidden,
+      },
+      status: "idle",
+      unreadCount: 0,
+      needsInputCount: 0,
+      unreadThreadCount: 0,
+      pendingEvolutionCount: 0,
+      driftAlertTaskCount: 0,
+      threads: [],
+    });
+
+    const botBg = makeBot("bot-bg", "BG", true);
+    const botA = makeBot("bot-a", "Alpha", false);
+    const botB = makeBot("bot-b", "Beta", false);
+
+    const reg = registerTeamCollabHost({
+      hostId: "host-a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "host-a", bots: [botBg, botA, botB] }),
+    });
+
+    const findMenuButtons = (root: TestRenderer.ReactTestInstance) =>
+      root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
+          n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
+      );
+
+    let dockRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // (a) Background bot ⋯ menu hides Pin / Move Left / Move Right while keeping Workbench & Edit
+      const initialMenuBtns = findMenuButtons(dockRenderer!.root);
+      expect(initialMenuBtns).toHaveLength(3); // Alpha, Beta, then BG in background group
+      await act(async () => {
+        initialMenuBtns[2]!.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-pin-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-left-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-right-bot-bg"),
+      ).toHaveLength(0);
+      const bgMenuText = collectTextContent(dockRenderer!.root).join(" ");
+      expect(bgMenuText).toContain("bots.menuOpenWorkbench");
+      expect(bgMenuText).toContain("bots.menuEdit");
+
+      // Dismiss BG menu via its modal onOpenChange or opening Alpha menu directly
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[0]!.props.onPress();
+      });
+
+      // (b1) With botOrder [bg, a, b], Move Left on Alpha does NOT swap with adjacent hidden BG
+      const moveLeftAlpha = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-a",
+      )[0]!;
+      await act(async () => {
+        moveLeftAlpha.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-a",
+        "host-a:bot-b",
+      ]);
+
+      // Move Left on Beta swaps Beta before Alpha while keeping BG at index 0
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta1 = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta1.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-b",
+        "host-a:bot-a",
+      ]);
+
+      // (b2) With botOrder [a, bg, b], Move Left on Beta skips hidden BG in one click
+      await act(async () => {
+        updateSidebarPreferences({
+          botOrder: ["host-a:bot-a", "host-a:bot-bg", "host-a:bot-b"],
+        });
+      });
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta2 = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta2.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-b",
+        "host-a:bot-a",
+        "host-a:bot-bg",
+      ]);
+    } finally {
+      if (dockRenderer) await act(async () => dockRenderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("renders Event Subscription threadMode selector, defaults to dedicated, and toggles existing subscription mode safely", async () => {
+    setPlatformOs("ios");
+    const updateBotCalls: Array<{
+      eventSubscriptions?: Array<{ id: string; threadMode?: string }>;
+    }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      updateBot: async (input) => {
+        updateBotCalls.push({
+          eventSubscriptions: input.eventSubscriptions?.map((e) => ({
+            id: e.id,
+            threadMode: e.threadMode,
+          })),
+        });
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              eventSubscriptions: [
+                {
+                  id: "watch-issue",
+                  eventKind: "triage.live_issue",
+                  promptTemplate: "Check {workspace}",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      const toggleBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-event-thread-mode-watch-issue",
+      )[0]!;
+      expect(toggleBtn).toBeDefined();
+      await act(async () => {
+        await toggleBtn.props.onPress();
+      });
+      expect(updateBotCalls[0]?.eventSubscriptions).toEqual([
+        { id: "watch-issue", threadMode: "primary" },
+      ]);
+      const newDedBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-event-thread-mode-dedicated",
+      )[0];
+      const newPriBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-event-thread-mode-primary",
+      )[0];
+      expect(newDedBtn).toBeDefined();
+      expect(newPriBtn).toBeDefined();
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("sends threadMode='dedicated' with periodic-learning triggerId when running learning ad-hoc without an existing schedule", async () => {
+    setPlatformOs("ios");
+    const triggerCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      triggerBotRun: async (input) => {
+        triggerCalls.push({ ...input });
+        return {
+          ok: true,
+          run: {
+            runId: "run_learn_1",
+            botId: input.botId,
+            source: "manual",
+            triggerId: input.dedicatedTriggerId ?? "manual",
+            status: "queued",
+            summary: "Queued",
+            delivery: "dedicated",
+            createdAt: "2026-12-20T10:00:00.000Z",
+          },
+        };
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotInspectorPanels, {
+            activeTab: "memory",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              schedules: [],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            soulMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            skills: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      const runBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.findAll(
+            (c) => Array.isArray(c.children) && c.children.includes("bots.learningRunNowAction"),
+          ).length > 0,
+      )[0]!;
+      expect(runBtn).toBeDefined();
+      await act(async () => {
+        await runBtn.props.onPress();
+      });
+      expect(triggerCalls).toHaveLength(1);
+      expect(triggerCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: SAMPLE_BOT_SUMMARY.bot.id,
+          actorMemberId: "jerry",
+          threadMode: "dedicated",
+          dedicatedTriggerId: "periodic-learning",
+        }),
+      );
+      expect(triggerCalls[0]?.scheduleId).toBeUndefined();
+      expect(typeof triggerCalls[0]?.dedicatedTitle).toBe("string");
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("caps compact BotDock visible bot count dynamically down to floor 1 instead of hardcoding 3", () => {
+    const chips = [
+      { label: "Conductor", isPrimary: true, hasStatusPill: true },
+      { label: "Ops", hasStatusPill: true },
+      { label: "QA", hasStatusPill: true },
+      { label: "Sec", hasStatusPill: true },
+    ];
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 320,
+        measuredStripWidth: 96,
+        alertPillCount: 3,
+        hasScopeChip: false,
+        hasAnyAttention: true,
+        hasExpandButton: false,
+      }),
+    ).toBe(1);
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 390,
+        measuredStripWidth: 165,
+        alertPillCount: 3,
+        hasScopeChip: false,
+        hasAnyAttention: true,
+        hasExpandButton: false,
+      }),
+    ).toBeLessThan(3);
+    expect(
+      computeCompactVisibleBotCount({
+        chips,
+        effectiveWidth: 390,
+        measuredStripWidth: 600,
+        alertPillCount: 0,
+        hasScopeChip: false,
+        hasAnyAttention: false,
+        hasExpandButton: false,
+      }),
+    ).toBe(4);
   });
 });

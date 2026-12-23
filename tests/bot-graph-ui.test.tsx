@@ -38,10 +38,21 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
-import { BotTopologyView } from "../client/bot-topology-view.js";
+import { BotTaskFlowView, groupFlowTasksByBot } from "../client/bot-task-flow-view.js";
+import {
+  BotTopologyView,
+  resolveTopologyEdgeCapsulePositions,
+} from "../client/bot-topology-view.js";
+import { withColorAlpha } from "../client/appearance.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
-import { getSidebarPreferences, resetSidebarPreferencesForTests } from "../client/web.js";
+import {
+  getSidebarPreferences,
+  resetSidebarPreferencesForTests,
+  updateSidebarPreferences,
+} from "../client/web.js";
+import { Pressable, StyleSheet } from "react-native";
+import { ActionButton } from "../client/ui-primitives.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 import {
   capturePlatformAndWindow,
@@ -135,20 +146,36 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const drawer = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
     expect(collectTextContent(drawer).join(" ")).toContain("Pay Canary Run #417");
 
-    // 30d History toggle hides history_30d edge & persists preference
+    // 30d History toggle defaults to hidden; toggling on shows history_30d edge & persists preference
     const histEdgeBefore = tree.root.findAll(
-      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
     );
-    expect(histEdgeBefore.length).toBeGreaterThan(0);
+    expect(histEdgeBefore).toHaveLength(0);
 
     const histToggle = findByTestIdUnique(tree.root, "bot-graph-history-toggle");
     await act(async () => {
       (histToggle.props as { onPress: () => void }).onPress();
       await flush();
     });
+    expect(getSidebarPreferences().botGraphShowHistory30d).toBe(true);
+    const histEdgeShown = tree.root.findAll(
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
+    );
+    expect(histEdgeShown.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      (histToggle.props as { onPress: () => void }).onPress();
+      await flush();
+    });
     expect(getSidebarPreferences().botGraphShowHistory30d).toBe(false);
     const histEdgeAfter = tree.root.findAll(
-      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+      (n) =>
+        n.props?.testID ===
+        "graph-edge-delegation:history_30d:bot:qa-triage->bot:release-conductor",
     );
     expect(histEdgeAfter).toHaveLength(0);
 
@@ -179,7 +206,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     // Click edge -> drawer localizes edge item kind and status
     const activeEdgeBtn = findByTestIdUnique(
       tree.root,
-      "graph-edge-bot_bot_active:release-conductor->qa-triage",
+      "graph-edge-delegation:active:task:tsk_checkout_cutover->thread:thr-qa-pay-del",
     );
     await act(async () => {
       (activeEdgeBtn.props as { onPress: () => void }).onPress();
@@ -248,6 +275,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       target: "Verify v2.4 Apple Pay checkout cutover & smoke suite",
     });
     expect(screenTextAfterLocate).not.toContain("tsk_checkout_cutover");
+    await act(async () => {
+      tree.unmount();
+    });
   });
 
   it("renders valid showcase topology & task flow payloads cleanly", () => {
@@ -670,5 +700,3707 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     await act(async () => {
       drawerTree.unmount();
     });
+  });
+
+  it("renders compact linked-thread pills on Task Flow cards and clickable thread rows in Detail Drawer", async () => {
+    setPlatformOs("web");
+    const openWorkbenchMock = vi.fn();
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+    });
+    const layout = { compact: false, platform: "web" as const };
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const firstTask = baseFlow.tasks[0]!;
+    const linkedThreads = [
+      {
+        threadId: "thr_flow_ui_1",
+        botId: firstTask.ownerBotId,
+        title: "v2.5 Cutover",
+        kind: "human" as const,
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "ready_to_archive" as const,
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: "2026-12-19T12:00:00.000Z",
+        relation: "source" as const,
+      },
+      {
+        threadId: "thr_flow_ui_2",
+        botId: firstTask.ownerBotId,
+        title: "Old Thread",
+        kind: "human" as const,
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "archived" as const,
+        archivedAt: "2026-12-18T12:00:00.000Z",
+        archivedReason: "tasks_completed" as const,
+        autoArchiveAt: null,
+        relation: "link" as const,
+      },
+    ];
+    const enrichedTask = {
+      ...firstTask,
+      sourceThreadId: "thr_flow_ui_1",
+      linkedThreads,
+    };
+    const enrichedFlow = {
+      ...baseFlow,
+      tasks: [enrichedTask, ...baseFlow.tasks.slice(1)],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={topo.rootTaskChoices}
+          selectedRootTaskId={enrichedFlow.rootTaskId}
+          flow={enrichedFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={enrichedTask.taskId}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onSelectRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const pill = findByTestIdUnique(flowTree.root, `bot-flow-thread-pill-${enrichedTask.taskId}`);
+    expect(collectTextContent(pill).join(" ")).toContain("v2.5 Cutover +1");
+    await act(async () => flowTree.unmount());
+
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: enrichedTask }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={enrichedFlow}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const section = findByTestIdUnique(drawerTree.root, "bot-graph-drawer-linked-threads");
+    const sectionText = collectTextContent(section).join(" ");
+    expect(sectionText).toContain("v2.5 Cutover");
+    expect(sectionText).toContain("bots.threadKindHuman");
+    expect(sectionText).toContain("bots.threadLifecycleReady");
+    expect(sectionText).toContain("Old Thread");
+    expect(sectionText).toContain("bots.threadLifecycleArchived");
+
+    const openBtn = findByTestIdUnique(
+      drawerTree.root,
+      "bot-graph-drawer-open-thread-thr_flow_ui_1",
+    );
+    await act(async () => {
+      (openBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: enrichedTask.ownerBotId,
+      botName: enrichedTask.ownerBotName,
+      threadId: "thr_flow_ui_1",
+      actorMemberId: "alice",
+    });
+
+    await act(async () => drawerTree.unmount());
+    reg.dispose();
+  });
+
+  it("renders unified member lifecycle summary without activeTaskCount on topology cards and member detail drawer", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const aliceCard = findByTestIdUnique(topoTree.root, "graph-node-member:alice");
+    const aliceText = collectTextContent(aliceCard).join(" ");
+    expect(aliceText).toContain("botGraph.memberBotsCount");
+    expect(aliceText).toContain("botGraph.memberRunningCount");
+    expect(aliceText).toContain("botGraph.memberNeedsReplyCount");
+    expect(aliceText).not.toContain("botGraph.activeTasksCount");
+    expect(aliceText).not.toContain("botGraph.activeTasksCountOne");
+
+    const bobCard = findByTestIdUnique(topoTree.root, "graph-node-member:bob");
+    const bobText = collectTextContent(bobCard).join(" ");
+    expect(bobText).toContain("botGraph.memberBotsCountOne");
+    expect(bobText).toContain("botGraph.memberAwaitingApprovalCount");
+    expect(bobText).not.toContain("botGraph.activeTasksCount");
+
+    await act(async () => topoTree.unmount());
+
+    const aliceMember = topo.members.find((m) => m.memberId === "alice")!;
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "member", member: aliceMember }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const drawerText = collectTextContent(drawerTree.root).join(" ");
+    expect(drawerText).toContain("botGraph.memberBotsCount");
+    expect(drawerText).toContain("botGraph.memberRunningCount");
+    expect(drawerText).toContain("botGraph.memberNeedsReplyCount");
+    expect(drawerText).not.toContain("botGraph.activeTasksCount");
+    expect(drawerText).not.toContain("botGraph.activeTasksCountOne");
+    await act(async () => drawerTree.unmount());
+  });
+
+  it("renders bot thread summary, expands subrows with kind/lifecycle/waiting duration, routes Needs reply click, and expands +N overflow in detail drawer", async () => {
+    setPlatformOs("web");
+    const openWorkbenchMock = vi.fn();
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const mkExtra = (id: string, title: string, idx: number) => ({
+      threadId: id,
+      botId: "release-conductor",
+      agentId: `ag-${id}`,
+      title,
+      kind: "human" as const,
+      lifecycleState: "active" as const,
+      runtimeStatus: "idle" as const,
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: `2026-12-18T10:0${idx}:00.000Z`,
+    });
+    const baseBot = topo.bots.find((b) => b.botId === "release-conductor")!;
+    const expandedTopo = {
+      ...topo,
+      threads: [],
+      tasks: [],
+      handoffTargets: [],
+      bots: topo.bots.map((b) =>
+        b.botId !== "release-conductor"
+          ? b
+          : {
+              ...baseBot,
+              activeThreadCount: 7,
+              needsReplyThreadCount: 1,
+              threadSummaries: [
+                ...baseBot.threadSummaries.slice(0, 3),
+                {
+                  ...mkExtra("thr-cond-4", "Canary Metrics Check", 4),
+                  lifecycleState: "ready_to_archive" as const,
+                },
+                mkExtra("thr-cond-5", "EU Rollout Sync", 5),
+              ],
+              extraThreads: [
+                mkExtra("thr-cond-6", "Post-Deploy Audit", 2),
+                mkExtra("thr-cond-7", "Rollback Runbook Review", 1),
+              ],
+            },
+      ),
+    };
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const host = { id: "mac-studio-01", label: "mac-studio-01" } as never;
+    let screenTree!: TestRenderer.ReactTestRenderer;
+    const regTopo = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+      getBotTopology: async () => expandedTopo,
+    });
+
+    await act(async () => {
+      screenTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={host}
+          layout={layout}
+          params={{ hostId: "mac-studio-01", tab: "topology", actorMemberId: "alice" }}
+        />,
+      );
+      await flush();
+    });
+    const screenRoot = findByTestIdUnique(screenTree.root, "bot-graph-screen");
+    await act(async () => {
+      (
+        screenRoot.props as {
+          onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+        }
+      ).onLayout({ nativeEvent: { layout: { width: 1280, height: 820 } } });
+      await flush();
+    });
+
+    const toggleBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-threads-toggle-release-conductor",
+    );
+    expect(collectTextContent(toggleBtn).join(" ")).toContain("botGraph.botThreadsCount");
+
+    // Needs reply pill opens the waiting thread directly
+    const needsReplyBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-needs-reply-release-conductor",
+    );
+    expect(collectTextContent(needsReplyBtn).join(" ")).toContain(
+      "botGraph.botThreadsNeedsReplyOne",
+    );
+    await act(async () => {
+      (needsReplyBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: "release-conductor",
+      botName: "Release Conductor",
+      threadId: "thr-conductor-apple-pay",
+      actorMemberId: "alice",
+    });
+
+    // Expand thread subrows
+    await act(async () => {
+      (toggleBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const subList = findByTestIdUnique(screenTree.root, "bot-card-threads-list-release-conductor");
+    const subText = collectTextContent(subList).join(" ");
+    expect(subText).toContain("v2.4 Checkout Cutover");
+    expect(subText).toContain("bots.threadKindHuman");
+    expect(subText).toContain("bots.threadLifecycleActive");
+    expect(subText).toContain("18m");
+    expect(subText).toContain("bots.threadLifecycleReady");
+
+    // Overflow +2 button opens Bot detail drawer listing all 7 threads
+    const overflowBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-threads-overflow-release-conductor",
+    );
+    expect(collectTextContent(overflowBtn).join(" ")).toContain("botGraph.botThreadsOverflow");
+    await act(async () => {
+      (overflowBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+
+    const drawerThreads = findByTestIdUnique(screenTree.root, "bot-graph-drawer-bot-threads");
+    const drawerThreadsText = collectTextContent(drawerThreads).join(" ");
+    expect(drawerThreadsText).toContain("v2.4 Checkout Cutover");
+    expect(drawerThreadsText).toContain("Post-Deploy Audit");
+    expect(drawerThreadsText).toContain("Rollback Runbook Review");
+
+    openWorkbenchMock.mockClear();
+    const openExtraBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-graph-drawer-open-bot-thread-thr-cond-7",
+    );
+    await act(async () => {
+      (openExtraBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: "release-conductor",
+      botName: "Release Conductor",
+      threadId: "thr-cond-7",
+      actorMemberId: "alice",
+    });
+
+    await act(async () => screenTree.unmount());
+    regTopo.dispose();
+    reg.dispose();
+  });
+
+  it("handles legacy empty lifecycleSummary without Idle, 0-thread static card/empty drawer, >50 thread truncation notice, and host-scoped expansion reset", async () => {
+    setPlatformOs("web");
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+
+    // 1. Legacy member with activeBotCount: 2 and lifecycleSummary.totalBots === 0 skips Idle
+    const legacyTopo = {
+      ...baseTopo,
+      threads: [],
+      tasks: [],
+      handoffTargets: [],
+      members: [
+        {
+          nodeKey: "member:legacy",
+          memberId: "legacy",
+          name: "Legacy Owner",
+          activeBotCount: 2,
+          lifecycleSummary: {
+            totalBots: 0,
+            runningBots: 0,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 0,
+          },
+        },
+      ],
+      bots: baseTopo.bots.map((b) =>
+        b.botId !== "alice-messenger"
+          ? b
+          : {
+              ...b,
+              activeThreadCount: 0,
+              needsReplyThreadCount: 0,
+              threadSummaries: [],
+              extraThreads: [],
+            },
+      ),
+    };
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={legacyTopo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const legacyMemberCard = findByTestIdUnique(topoTree.root, "graph-node-member:legacy");
+    const legacyMemberText = collectTextContent(legacyMemberCard).join(" ");
+    expect(legacyMemberText).toContain("botGraph.memberBotsCount");
+    expect(legacyMemberText).not.toContain("botGraph.runtimeStatusIdle");
+
+    // 2. 0-thread bot card is static (no toggle or needs-reply button)
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-threads-toggle-alice-messenger"),
+    ).toHaveLength(0);
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-needs-reply-alice-messenger"),
+    ).toHaveLength(0);
+
+    // 3. Expanding release-conductor on host A then switching topology.hostId collapses it cleanly
+    const toggleBtn = findByTestIdUnique(
+      topoTree.root,
+      "bot-card-threads-toggle-release-conductor",
+    );
+    await act(async () => {
+      (toggleBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(
+      findByTestIdUnique(topoTree.root, "bot-card-threads-list-release-conductor"),
+    ).toBeDefined();
+
+    await act(async () => {
+      topoTree.update(
+        <BotTopologyView
+          topology={{ ...legacyTopo, hostId: "linux-runner-eu" }}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-threads-list-release-conductor"),
+    ).toHaveLength(0);
+    await act(async () => topoTree.unmount());
+
+    // 4. Bot detail drawer shows empty hint for 0 threads
+    const emptyBot = legacyTopo.bots.find((b) => b.botId === "alice-messenger")!;
+    let emptyDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      emptyDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: emptyBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={legacyTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(collectTextContent(emptyDrawer.root).join(" ")).toContain(
+      "botGraph.botThreadsEmptyHint",
+    );
+    await act(async () => emptyDrawer.unmount());
+
+    // 5. Bot detail drawer displays truncation notice when activeThreadCount > shown threads (e.g. 55 > 50)
+    const mkThread = (id: string) => ({
+      threadId: id,
+      botId: "release-conductor",
+      agentId: `ag-${id}`,
+      title: `Thread ${id}`,
+      kind: "human" as const,
+      lifecycleState: "active" as const,
+      runtimeStatus: "idle" as const,
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-18T10:00:00.000Z",
+    });
+    const baseBot = baseTopo.bots.find((b) => b.botId === "release-conductor")!;
+    const truncatedBot = {
+      ...baseBot,
+      activeThreadCount: 55,
+      threadSummaries: Array.from({ length: 5 }, (_, idx) => mkThread(`s-${idx}`)),
+      extraThreads: Array.from({ length: 45 }, (_, idx) => mkThread(`e-${idx}`)),
+    };
+    let truncDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      truncDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: truncatedBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={baseTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const truncHint = findByTestIdUnique(
+      truncDrawer.root,
+      "bot-graph-drawer-bot-threads-truncated",
+    );
+    expect(collectTextContent(truncHint).join(" ")).toContain("botGraph.botThreadsTruncatedHint");
+    await act(async () => truncDrawer.unmount());
+  });
+
+  it("retains hidden bots in BotTopologyView (wide and compact) and BotGraphDetailDrawer with Background badge", async () => {
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const hiddenNode = {
+      ...baseTopo.bots[0]!,
+      nodeKey: "bot:bg-curator-ui",
+      botId: "bg-curator-ui",
+      name: "Nightly Curator",
+      hidden: true,
+    };
+    const topoWithHidden = {
+      ...baseTopo,
+      bots: [...baseTopo.bots, hiddenNode],
+    };
+
+    for (const width of [1200, 360]) {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotTopologyView
+            topology={topoWithHidden}
+            showHistory30d={false}
+            focusRootTaskId={null}
+            focusNodeKey={null}
+            selectedKey={null}
+            containerWidth={width}
+            theme={TEST_THEME}
+            onSelect={() => {}}
+            onClearFocus={() => {}}
+          />,
+        );
+        await flush();
+      });
+      const badge = findByTestIdUnique(tree.root, "graph-bot-hidden-badge-bg-curator-ui");
+      expect(collectTextContent(badge).join(" ")).toContain("bots.hiddenBadge");
+      await act(async () => tree.unmount());
+    }
+
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: hiddenNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topoWithHidden}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, width: 1280, height: 820, platform: "web" } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const drawerBadge = findByTestIdUnique(
+      drawerTree.root,
+      "bot-graph-drawer-hidden-bg-curator-ui",
+    );
+    expect(collectTextContent(drawerBadge).join(" ")).toContain("bots.hiddenBadge");
+    await act(async () => drawerTree.unmount());
+  });
+
+  it("defaults BotGraphScreen to task_flow, auto-selects <=3 active roots, persists per host, and restores on host switch (5.1)", async () => {
+    setPlatformOs("web");
+    const makeRootChoice = (id: string, title: string, activeTasks: number, updatedAt: string) => ({
+      rootTaskId: id,
+      title,
+      status: activeTasks > 0 ? ("in_progress" as const) : ("done" as const),
+      priority: "normal" as const,
+      ownerBotId: "release-conductor",
+      ownerBotName: "Release Conductor",
+      totalTasks: 2,
+      activeTasks,
+      blockedTasks: 0,
+      driftAlertTasks: 0,
+      pendingConfirmTasks: 0,
+      updatedAt,
+    });
+    const baseTopo = buildShowcaseBotTopology("host-a");
+    const topoA = {
+      ...baseTopo,
+      hostId: "host-a",
+      rootTaskChoices: [
+        makeRootChoice("r_a1", "Alpha Root 1", 2, "2026-12-20T12:00:00.000Z"),
+        makeRootChoice("r_a2", "Alpha Root 2", 1, "2026-12-20T11:00:00.000Z"),
+        makeRootChoice("r_a3", "Alpha Root 3", 1, "2026-12-20T10:00:00.000Z"),
+        makeRootChoice("r_a4", "Alpha Root 4", 1, "2026-12-20T09:00:00.000Z"),
+        makeRootChoice("r_a_closed", "Closed Root", 0, "2026-12-20T13:00:00.000Z"),
+      ],
+    };
+    const topoB = {
+      ...baseTopo,
+      hostId: "host-b",
+      rootTaskChoices: [
+        makeRootChoice("r_b1", "Beta Root 1", 1, "2026-12-20T12:00:00.000Z"),
+        makeRootChoice("r_b2", "Beta Root 2", 1, "2026-12-20T11:00:00.000Z"),
+      ],
+    };
+    updateSidebarPreferences({
+      botGraphLastRootTaskIdsByHost: {
+        "host-b": ["r_b2"],
+      },
+    });
+
+    const flowCallsA: Array<readonly string[] | undefined> = [];
+    const flowCallsB: Array<readonly string[] | undefined> = [];
+    const mkFlow = (hostId: string, rootIds: readonly string[]) => {
+      const base = buildShowcaseBotTaskFlow(hostId);
+      const nodes = rootIds.map((rid) => ({
+        ...base.tasks[0]!,
+        taskId: rid,
+        rootTaskId: rid,
+        parentTaskId: null,
+        title: `Title ${rid}`,
+      }));
+      return {
+        ...base,
+        hostId,
+        rootTaskId: rootIds[0] ?? "",
+        rootTask: nodes[0] ?? null,
+        rootTaskIds: [...rootIds],
+        tasks: nodes,
+        edges: [],
+        rootGroups: nodes.map((n) => ({
+          rootTaskId: n.rootTaskId,
+          rootTask: n,
+          tasks: [n],
+          lanes: [base.lanes[0]!],
+          edges: [],
+        })),
+        crossRootEdges: [],
+        truncatedTaskCount: 0,
+      };
+    };
+
+    const regA = registerTeamCollabHost({
+      hostId: "host-a",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topoA,
+      getBotTaskFlow: async (input) => {
+        flowCallsA.push(input.rootTaskIds);
+        return mkFlow("host-a", input.rootTaskIds ?? (input.rootTaskId ? [input.rootTaskId] : []));
+      },
+    });
+    const regB = registerTeamCollabHost({
+      hostId: "host-b",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topoB,
+      getBotTaskFlow: async (input) => {
+        flowCallsB.push(input.rootTaskIds);
+        return mkFlow("host-b", input.rootTaskIds ?? (input.rootTaskId ? [input.rootTaskId] : []));
+      },
+    });
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={{ id: "host-a", label: "Host A" } as never}
+          layout={layout}
+          params={{ hostId: "host-a", actorMemberId: "alice" }}
+        />,
+      );
+      await flush();
+    });
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+          onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+        }
+      ).onLayout({ nativeEvent: { layout: { width: 1280, height: 820 } } });
+      await flush();
+    });
+
+    // Opens on task_flow by default and selects first 3 active roots (excluding closed root)
+    expect(findByTestIdUnique(tree.root, "bot-flow-canvas")).toBeDefined();
+    expect(flowCallsA.at(-1)).toEqual(["r_a1", "r_a2", "r_a3"]);
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r_a1")).toBeDefined();
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r_a2")).toBeDefined();
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r_a3")).toBeDefined();
+
+    // Toggling r_a4 adds it and persists per host
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-flow-root-choice-r_a4").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(getSidebarPreferences().botGraphLastRootTaskIdsByHost["host-a"]).toEqual([
+      "r_a1",
+      "r_a2",
+      "r_a3",
+      "r_a4",
+    ]);
+
+    // Switching to host-b restores host-b's saved roots ["r_b2"]
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-graph-host-pill-host-b").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(flowCallsB.at(-1)).toEqual(["r_b2"]);
+    // Single root degrades cleanly without root block header chrome
+    expect(
+      tree.root.findAll((n) => n.props?.testID === "bot-flow-root-block-header-r_b2"),
+    ).toHaveLength(0);
+
+    await act(async () => tree.unmount());
+    regA.dispose();
+    regB.dispose();
+  });
+
+  it("renders multi-root stacked blocks, cross-root edges, cap-6 hint, truncation hint, badges, neutral pending rollup vs red drift, and zero standalone Thread nodes (5.2)", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const mkNode = (
+      id: string,
+      rootId: string,
+      over: Partial<(typeof baseFlow.tasks)[number]>,
+    ) => ({
+      ...baseFlow.tasks[0]!,
+      taskId: id,
+      rootTaskId: rootId,
+      parentTaskId: null,
+      title: `Node ${id}`,
+      blockedReason: null,
+      unmetDependencies: [],
+      deliverables: [],
+      mountedAgents: [],
+      linkedThreads: [],
+      ...over,
+    });
+
+    const r1 = mkNode("r1", "r1", {
+      title: "Root One Demand",
+      executorKind: "bot",
+      executorKinds: ["bot", "agent"],
+      delegationRunCount: 3,
+      reopenCount: 2,
+      delegationDepth: 2,
+      delegationDepthLimitReached: true,
+      driftState: "pending_confirm",
+      driftReason: "subtree_finished_unconfirmed",
+      linkedThreads: [
+        {
+          threadId: "thr_compact_1",
+          botId: "release-conductor",
+          title: "Alpha Thread",
+          kind: "human",
+          isPrimary: true,
+          pinned: false,
+          lifecycleState: "active",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source",
+        },
+        {
+          threadId: "thr_compact_2",
+          botId: "release-conductor",
+          title: "Beta Thread",
+          kind: "human",
+          isPrimary: false,
+          pinned: false,
+          lifecycleState: "active",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "link",
+        },
+      ],
+      progress: {
+        self: { acceptanceTotal: 3, acceptanceDone: 2, lastNote: null },
+        subtree: {
+          total: 4,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 3,
+          cancelled: 1,
+          failed: 0,
+          effectiveTotal: 3,
+          blockedReasons: [],
+          settled: true,
+          stuck: false,
+        },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 2,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 1,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+    const r2 = mkNode("r2", "r2", {
+      title: "Root Two Demand",
+      driftState: "needs_review",
+      driftReason: "execution_failed_or_closed",
+      progress: {
+        self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+        subtree: {
+          total: 2,
+          pending: 1,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 1,
+          done: 0,
+          cancelled: 0,
+          failed: 0,
+          effectiveTotal: 2,
+          blockedReasons: [],
+          settled: false,
+          stuck: true,
+        },
+        execution: {
+          agentActive: 1,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "r1",
+      rootTask: r1,
+      rootTaskIds: ["r1", "r2"],
+      tasks: [r1, r2],
+      edges: [
+        {
+          edgeKey: "depends_on:r1->r2",
+          kind: "depends_on" as const,
+          fromTaskId: "r1",
+          toTaskId: "r2",
+          satisfied: false,
+          crossBot: false,
+        },
+      ],
+      rootGroups: [
+        { rootTaskId: "r1", rootTask: r1, tasks: [r1], lanes: [baseFlow.lanes[0]!], edges: [] },
+        { rootTaskId: "r2", rootTask: r2, tasks: [r2], lanes: [baseFlow.lanes[0]!], edges: [] },
+      ],
+      crossRootEdges: [
+        {
+          edgeKey: "depends_on:r1->r2",
+          kind: "depends_on" as const,
+          fromTaskId: "r1",
+          toTaskId: "r2",
+          satisfied: false,
+          crossBot: false,
+        },
+      ],
+      truncatedTaskCount: 5,
+    };
+
+    const choices = Array.from({ length: 7 }, (_, i) => ({
+      rootTaskId: `r${i + 1}`,
+      title: `Choice ${i + 1}`,
+      status: "in_progress" as const,
+      priority: "normal" as const,
+      ownerBotId: "release-conductor",
+      ownerBotName: "Release Conductor",
+      totalTasks: 1,
+      activeTasks: 1,
+      blockedTasks: 0,
+      driftAlertTasks: 0,
+      pendingConfirmTasks: i === 0 ? 1 : 0,
+      subtreePendingRollupTasks: i === 0 ? 1 : 0,
+      updatedAt: "2026-12-20T10:00:00.000Z",
+    }));
+
+    const onToggleMock = vi.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={choices}
+          selectedRootTaskIds={["r1", "r2", "r3", "r4", "r5", "r6"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={onToggleMock}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // Cross-root legend, truncated hint, root blocks with independent progress
+    expect(findByTestIdUnique(tree.root, "bot-flow-cross-root-legend")).toBeDefined();
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-truncated-hint")).join(" "),
+    ).toContain("botGraph.flowTruncatedNodesHint");
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r1")).toBeDefined();
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r2")).toBeDefined();
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-progress-r1")).join(" "),
+    ).toContain("bots.tasksProgressSummary");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-progress-r2")).join(" "),
+    ).toContain("bots.tasksProgressSummary");
+
+    // Card badges on r1
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-executor-r1")).join(" "),
+    ).toContain("bots.tasksExecutorBot");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-delegation-runs-r1")).join(" "),
+    ).toContain("bots.tasksDelegationRunCountBadge");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-reopen-count-r1")).join(" "),
+    ).toContain("bots.tasksReopenHistoryCount");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-depth-limit-r1")).join(" "),
+    ).toContain("botGraph.flowDepthLimitShort");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-pending-confirm-r1")).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-root-choice-pending-r1")).join(
+        " ",
+      ),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+
+    // Pending Rollup keeps default border (NOT red), while needs_review keeps red border
+    const r1FrameStyle = StyleSheet.flatten(
+      findByTestIdUnique(tree.root, "bot-flow-card-frame-r1").props.style as never,
+    ) as { borderColor?: string };
+    const r2FrameStyle = StyleSheet.flatten(
+      findByTestIdUnique(tree.root, "bot-flow-card-frame-r2").props.style as never,
+    ) as { borderColor?: string };
+    expect(r1FrameStyle.borderColor).toBe(TEST_THEME.colors.border);
+    expect(r2FrameStyle.borderColor).toBe(TEST_THEME.colors.statusDanger);
+
+    // PR #69 R1 LOW redaction: subtree.blocked > 0 with empty blockedReasons renders generic count only
+    const r2BlockedText = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-flow-subtree-blocked-r2"),
+    ).join(" ");
+    expect(r2BlockedText).toContain("bots.tasksSubtreeBlockedCount");
+    expect(r2BlockedText).not.toContain("Secret");
+
+    // Compact thread pill rendered, zero standalone Thread nodes
+    expect(
+      collectTextContent(findByTestIdUnique(tree.root, "bot-flow-thread-pill-r1")).join(" "),
+    ).toContain("Alpha Thread +1");
+    expect(
+      tree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" && n.props.testID.startsWith("bot-flow-node-thread:"),
+      ),
+    ).toHaveLength(0);
+    expect(
+      tree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" && n.props.testID.startsWith("graph-node-thread:"),
+      ),
+    ).toHaveLength(0);
+
+    // Clicking 7th root when at cap 6 shows flowMaxRootsHint and does not invoke toggle
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-flow-root-choice-r7").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(onToggleMock).not.toHaveBeenCalled();
+    expect(findByTestIdUnique(tree.root, "bot-flow-max-roots-hint")).toBeDefined();
+
+    // Collapse r1 root block hides r1 card while keeping header
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-flow-root-block-toggle-r1").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(tree.root.findAll((n) => n.props?.testID === "bot-flow-node-r1")).toHaveLength(0);
+    expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r1")).toBeDefined();
+
+    await act(async () => tree.unmount());
+    void topo;
+  });
+
+  it("supports LRU replacement at 6 roots, multi-root focusRootTaskIds linking, 3-section drawer with PR #69 R1 LOW redaction, and stale async response guards (5.3)", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const choices = [
+      {
+        rootTaskId: "r7",
+        title: "Root 7",
+        status: "in_progress" as const,
+        priority: "normal" as const,
+        ownerBotId: "release-conductor",
+        ownerBotName: "Release Conductor",
+        totalTasks: 1,
+        activeTasks: 1,
+        blockedTasks: 0,
+        driftAlertTasks: 0,
+        updatedAt: "2026-12-20T11:00:00.000Z",
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        rootTaskId: `r${i + 1}`,
+        title: `Root ${i + 1}`,
+        status: "in_progress" as const,
+        priority: "normal" as const,
+        ownerBotId: "release-conductor",
+        ownerBotName: "Release Conductor",
+        totalTasks: 1,
+        activeTasks: 1,
+        blockedTasks: 0,
+        driftAlertTasks: 0,
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      })),
+    ];
+    const fullTopo = {
+      ...topo,
+      hostId: "lru-host",
+      rootTaskChoices: choices,
+    };
+    updateSidebarPreferences({
+      botGraphLastRootTaskIdsByHost: {
+        "lru-host": ["r1", "r2", "r3", "r4", "r5", "r6"],
+      },
+    });
+
+    let resolveFirstFlow!: (val: ReturnType<typeof buildShowcaseBotTaskFlow>) => void;
+    const firstFlowPromise = new Promise<ReturnType<typeof buildShowcaseBotTaskFlow>>((resolve) => {
+      resolveFirstFlow = resolve;
+    });
+    let flowCallIdx = 0;
+    const topoFocusHistory: Array<readonly string[] | undefined> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "lru-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => {
+        topoFocusHistory.push(input?.focusRootTaskIds);
+        return fullTopo;
+      },
+      getBotTaskFlow: async (input) => {
+        flowCallIdx += 1;
+        if (flowCallIdx === 1) {
+          return firstFlowPromise;
+        }
+        const ids = input.rootTaskIds ?? [];
+        const nodes = ids.map((rid) => ({
+          ...baseFlow.tasks[0]!,
+          taskId: rid,
+          rootTaskId: rid,
+          parentTaskId: null,
+          title: `Task ${rid}`,
+        }));
+        return {
+          ...baseFlow,
+          hostId: "lru-host",
+          rootTaskId: ids[0] ?? "",
+          rootTask: nodes[0] ?? null,
+          rootTaskIds: ids,
+          tasks: nodes,
+          edges: [],
+          rootGroups: nodes.map((n) => ({
+            rootTaskId: n.rootTaskId,
+            rootTask: n,
+            tasks: [n],
+            lanes: [baseFlow.lanes[0]!],
+            edges: [],
+          })),
+          crossRootEdges: [],
+          truncatedTaskCount: 0,
+        };
+      },
+    });
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    let screenTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      screenTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={{ id: "lru-host", label: "LRU Host" } as never}
+          layout={layout}
+          params={{ hostId: "lru-host", tab: "topology", actorMemberId: "alice" }}
+        />,
+      );
+      await flush();
+    });
+    await act(async () => {
+      (
+        findByTestIdUnique(screenTree.root, "bot-graph-screen").props as {
+          onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+        }
+      ).onLayout({ nativeEvent: { layout: { width: 1280, height: 820 } } });
+      await flush();
+    });
+
+    // Open release-conductor drawer and click r7 -> evicts least-recently-focused r1
+    await act(async () => {
+      (
+        findByTestIdUnique(screenTree.root, "graph-node-bot:release-conductor").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    await act(async () => {
+      (
+        findByTestIdUnique(screenTree.root, "bot-graph-drawer-flow-btn-r7").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+
+    expect(getSidebarPreferences().botGraphLastRootTaskIdsByHost["lru-host"]).toEqual([
+      "r2",
+      "r3",
+      "r4",
+      "r5",
+      "r6",
+      "r7",
+    ]);
+
+    // Trigger a newer refresh request while request #1 is still in flight
+    const refreshBtn = screenTree.root.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+        "botGraph.refreshAction",
+    );
+    await act(async () => {
+      (refreshBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+
+    // Stale earlier flow resolving with bogus node must NOT overwrite newer r2..r7 state
+    await act(async () => {
+      resolveFirstFlow({
+        ...baseFlow,
+        hostId: "lru-host",
+        tasks: [
+          {
+            ...baseFlow.tasks[0]!,
+            taskId: "stale_task_999",
+            rootTaskId: "stale_task_999",
+            title: "STALE FLOW RESPONSE",
+          },
+        ],
+      });
+      await flush();
+    });
+    expect(
+      collectTextContent(findByTestIdUnique(screenTree.root, "bot-flow-canvas")).join(" "),
+    ).not.toContain("STALE FLOW RESPONSE");
+
+    // Click Locate in Topology from multi-root toolbar -> passes all focusRootTaskIds
+    await act(async () => {
+      (
+        findByTestIdUnique(screenTree.root, "bot-flow-locate-roots-btn").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(topoFocusHistory.at(-1)).toEqual(["r2", "r3", "r4", "r5", "r6", "r7"]);
+    await act(async () => screenTree.unmount());
+    reg.dispose();
+
+    // Detail drawer fixed 3-section layout + PR #69 R1 LOW redaction + stale getBotTask guard
+    let resolveSlowDetail!: (val: { found: boolean; detail: never; canEdit: boolean }) => void;
+    const slowDetailPromise = new Promise<{ found: boolean; detail: never; canEdit: boolean }>(
+      (resolve) => {
+        resolveSlowDetail = resolve;
+      },
+    );
+    const getBotTaskMock = vi.fn(async (input: { taskId: string }) => {
+      if (input.taskId === "tsk_slow") {
+        return slowDetailPromise;
+      }
+      return {
+        found: true,
+        canEdit: false,
+        detail: {
+          task: {
+            ...baseFlow.tasks[0]!,
+            acceptanceCriteria: [
+              { id: "ac_1", text: "Smoke checks pass", done: true, doneAt: null, doneBy: null },
+              { id: "ac_2", text: "Rollout signed off", done: false, doneAt: null, doneBy: null },
+            ],
+            dependsOn: [],
+            autoCreated: false,
+            autoCreateSource: null,
+            requesterKind: "member" as const,
+            requesterId: "alice",
+            sourceAgentId: null,
+            sourceThreadId: null,
+            sourceScheduleId: null,
+            sourceTriggerRunId: null,
+            openspecRef: null,
+            progress: {
+              self: { acceptanceTotal: 2, acceptanceDone: 1, lastNote: null },
+              subtree: {
+                total: 2,
+                pending: 0,
+                inProgress: 1,
+                waiting: 0,
+                blocked: 1,
+                done: 0,
+                cancelled: 0,
+                failed: 0,
+                effectiveTotal: 2,
+                blockedReasons: [],
+                settled: false,
+                stuck: true,
+              },
+              execution: {
+                agentActive: 1,
+                agentTerminal: 0,
+                agentFailed: 0,
+                delegationActive: 0,
+                delegationSettled: 0,
+                delegationFailed: 0,
+                handoffActive: 0,
+                handoffSettled: 0,
+                pendingPermissions: 0,
+              },
+            },
+          },
+          events: [
+            {
+              eventId: "ev_note_1",
+              taskId: "tsk_fast",
+              eventKind: "progress_note" as const,
+              actorKind: "bot" as const,
+              actorId: "release-conductor",
+              fromStatus: null,
+              toStatus: null,
+              fromBotId: null,
+              toBotId: null,
+              summary: "Waiting on redacted downstream check",
+              detailJson: null,
+              createdAt: "2026-12-20T10:15:00.000Z",
+            },
+          ],
+          parentTask: null,
+          childTasks: [],
+          delegations: [],
+          outboundDelegations: [],
+          completedItems: [
+            {
+              id: "deliv:prior_1",
+              source: "deliverable" as const,
+              kind: "pr",
+              label: "PR #410 · Earlier attempt",
+              ref: "https://git.acme.example/acme/checkout/pull/410",
+              taskId: "tsk_fast",
+              createdAt: "2026-12-20T09:00:00.000Z",
+              isPriorAttempt: true,
+            },
+          ],
+        },
+      };
+    });
+    const drawerReg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTask: getBotTaskMock as never,
+    });
+
+    const slowTask = { ...baseFlow.tasks[0]!, taskId: "tsk_slow", title: "Slow Task" };
+    const fastTask = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_fast",
+      title: "Fast Task",
+      linkedThreads: [
+        {
+          threadId: "thr_drawer_keep",
+          botId: "release-conductor",
+          title: "Drawer Linked Thread",
+          kind: "human" as const,
+          isPrimary: true,
+          pinned: false,
+          lifecycleState: "active" as const,
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source" as const,
+        },
+      ],
+    };
+
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: slowTask }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={{
+            ...baseFlow,
+            tasks: [
+              fastTask,
+              {
+                ...baseFlow.tasks[0]!,
+                taskId: "tsk_secret_child",
+                parentTaskId: "tsk_fast",
+                status: "blocked",
+                title: "TOP SECRET BLOCKED SUBTASK",
+                blockedReason: "TOP SECRET REASON",
+              },
+            ],
+          }}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    await act(async () => {
+      drawerTree.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: fastTask }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={{
+            ...baseFlow,
+            tasks: [
+              fastTask,
+              {
+                ...baseFlow.tasks[0]!,
+                taskId: "tsk_secret_child",
+                parentTaskId: "tsk_fast",
+                status: "blocked",
+                title: "TOP SECRET BLOCKED SUBTASK",
+                blockedReason: "TOP SECRET REASON",
+              },
+            ],
+          }}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // Resolve slow request after switching to fastTask -> must be ignored
+    await act(async () => {
+      resolveSlowDetail({
+        found: true,
+        canEdit: false,
+        detail: {
+          task: {
+            ...slowTask,
+            acceptanceCriteria: [
+              {
+                id: "ac_stale",
+                text: "STALE SLOW CHECKLIST",
+                done: false,
+                doneAt: null,
+                doneBy: null,
+              },
+            ],
+          },
+          events: [],
+          parentTask: null,
+          childTasks: [],
+          delegations: [],
+          outboundDelegations: [],
+          completedItems: [],
+        } as never,
+      });
+      await flush();
+    });
+
+    const selfSec = collectTextContent(
+      findByTestIdUnique(drawerTree.root, "bot-graph-drawer-section-self"),
+    ).join(" ");
+    expect(selfSec).toContain("botGraph.drawerSectionSelf");
+    expect(selfSec).toContain("Smoke checks pass");
+    expect(selfSec).toContain("Waiting on redacted downstream check");
+    expect(selfSec).not.toContain("STALE SLOW CHECKLIST");
+
+    const subtreeSec = collectTextContent(
+      findByTestIdUnique(drawerTree.root, "bot-graph-drawer-section-subtree"),
+    ).join(" ");
+    expect(subtreeSec).toContain("botGraph.drawerSectionSubtree");
+    expect(subtreeSec).toContain("bots.tasksSubtreeBlockedCount");
+    // PR #69 R1 LOW: must NOT reverse-lookup private blocked child titles/reasons from flow.tasks
+    expect(subtreeSec).not.toContain("TOP SECRET BLOCKED SUBTASK");
+    expect(subtreeSec).not.toContain("TOP SECRET REASON");
+
+    const completedSec = collectTextContent(
+      findByTestIdUnique(drawerTree.root, "bot-graph-drawer-section-completed"),
+    ).join(" ");
+    expect(completedSec).toContain("botGraph.drawerSectionCompleted");
+    expect(completedSec).toContain("PR #410 · Earlier attempt");
+    expect(completedSec).toContain("bots.tasksPriorDeliveryBadge");
+
+    expect(
+      findByTestIdUnique(drawerTree.root, "bot-graph-drawer-open-thread-thr_drawer_keep"),
+    ).toBeDefined();
+
+    await act(async () => drawerTree.unmount());
+    drawerReg.dispose();
+  });
+
+  it("renders 4-stage first-class topology with Thread/Task/Handoff nodes, 9 semantic edges, filter chips, hidden 30d history hint, and zero static allowedDelegateBotIds edges (6.1/6.2)", async () => {
+    setPlatformOs("web");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const firstClassTopo = {
+      ...baseTopo,
+      hostId: "topo-v2",
+      bots: baseTopo.bots.slice(0, 2).map((b, idx) => ({
+        ...b,
+        // Even if allowedDelegateBotIds were present on a bot record, topology must never draw static edges from it
+        allowedDelegateBotIds: idx === 0 ? ["qa-triage"] : [],
+      })) as typeof baseTopo.bots,
+      threads: [
+        {
+          nodeKey: "thread:thr_rel_1",
+          threadId: "thr_rel_1",
+          botId: "release-conductor",
+          agentId: "ag_rel_1",
+          title: "Release Cutover Thread",
+          kind: "human" as const,
+          triggerSource: "member" as const,
+          lifecycleState: "active" as const,
+          runtimeStatus: "running" as const,
+          isPrimary: true,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-21T10:00:00.000Z",
+          taskCount: 1,
+          outboundCount: 2,
+          foldedTaskCount: 0,
+          isExpanded: true,
+          relatedRootTaskIds: ["root_1"],
+        },
+        {
+          nodeKey: "thread:thr_qa_1",
+          threadId: "thr_qa_1",
+          botId: "qa-triage",
+          agentId: "ag_qa_1",
+          title: "QA Verify Thread",
+          kind: "delegation" as const,
+          triggerSource: "delegation" as const,
+          lifecycleState: "active" as const,
+          runtimeStatus: "needs_input" as const,
+          isPrimary: false,
+          needsReply: true,
+          waitingSince: "2026-12-21T09:50:00.000Z",
+          waitingDurationMs: 600_000,
+          lastActivityAt: "2026-12-21T10:01:00.000Z",
+          taskCount: 1,
+          outboundCount: 1,
+          foldedTaskCount: 0,
+          isExpanded: true,
+          relatedRootTaskIds: ["root_2"],
+        },
+      ],
+      tasks: [
+        {
+          nodeKey: "task:tsk_1",
+          taskId: "tsk_1",
+          rootTaskId: "root_1",
+          threadId: "thr_rel_1",
+          ownerBotId: "release-conductor",
+          title: "Cutover Release Task",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: "subtree_finished_unconfirmed" as const,
+          executorKind: "bot" as const,
+          delegationDepth: 2,
+          delegationDepthLimitReached: true,
+          delegationRunCount: 2,
+          reopenCount: 1,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_2",
+          taskId: "tsk_2",
+          rootTaskId: "root_2",
+          threadId: "thr_qa_1",
+          ownerBotId: "qa-triage",
+          title: "QA Drift Task",
+          status: "waiting" as const,
+          driftState: "needs_review" as const,
+          driftReason: "execution_failed_or_closed" as const,
+          executorKind: "agent" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      handoffTargets: [
+        {
+          nodeKey: "handoff_member:bob",
+          targetKind: "member" as const,
+          targetId: "bob",
+          label: "Bob",
+          activeCount: 1,
+          relatedTaskIds: ["tsk_1"],
+          relatedRootTaskIds: ["root_1"],
+        },
+        {
+          nodeKey: "handoff_team:payments",
+          targetKind: "team" as const,
+          targetId: "payments",
+          label: "Payments Team",
+          activeCount: 2,
+          relatedTaskIds: ["tsk_2"],
+          relatedRootTaskIds: ["root_2"],
+        },
+      ],
+      edges: [
+        {
+          edgeKey: "member_thread:active:member:alice->thread:thr_rel_1",
+          kind: "member_thread" as const,
+          layer: "active" as const,
+          fromNodeKey: "member:alice",
+          toNodeKey: "thread:thr_rel_1",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [],
+        },
+        {
+          edgeKey: "trigger_thread:active:trigger:schedule->thread:thr_qa_1",
+          kind: "trigger_thread" as const,
+          layer: "active" as const,
+          fromNodeKey: "trigger:schedule",
+          toNodeKey: "thread:thr_qa_1",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_2"],
+          items: [],
+        },
+        {
+          edgeKey: "thread_task:active:thread:thr_rel_1->task:tsk_1",
+          kind: "thread_task" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr_rel_1",
+          toNodeKey: "task:tsk_1",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [],
+        },
+        {
+          edgeKey: "delegation:active:thread:thr_rel_1->thread:thr_qa_1",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr_rel_1",
+          toNodeKey: "thread:thr_qa_1",
+          count: 2,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [
+            {
+              kind: "delegation" as const,
+              id: "del_1",
+              title: "Verify cutover",
+              status: "running",
+              rootTaskId: "root_1",
+              createdAt: "2026-12-21T10:00:00.000Z",
+            },
+          ],
+        },
+        {
+          edgeKey: "cross_bot_task:active:task:tsk_1->task:tsk_2",
+          kind: "cross_bot_task" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_1",
+          toNodeKey: "task:tsk_2",
+          count: 1,
+          severity: "warning" as const,
+          rootTaskIds: ["root_1"],
+          items: [],
+        },
+        {
+          edgeKey: "task_event:active:task:tsk_1->thread:thr_qa_1",
+          kind: "task_event" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_1",
+          toNodeKey: "thread:thr_qa_1",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [],
+        },
+        {
+          edgeKey: "agent_dispatch:active:task:tsk_2->agent:ag-pay-verify",
+          kind: "agent_dispatch" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_2",
+          toNodeKey: "agent:ag-pay-verify",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_2"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:task:tsk_1->ws:ws-apple-pay",
+          kind: "workspace_link" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_1",
+          toNodeKey: "ws:ws-apple-pay",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [],
+        },
+        {
+          edgeKey: "handoff:active:task:tsk_1->handoff_member:bob",
+          kind: "handoff" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_1",
+          toNodeKey: "handoff_member:bob",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_1"],
+          items: [
+            {
+              kind: "handoff" as const,
+              id: "ho_1",
+              title: "Hand off cutover check",
+              status: "active",
+              rootTaskId: "root_1",
+              createdAt: "2026-12-21T10:02:00.000Z",
+            },
+          ],
+        },
+      ],
+      rootTaskChoices: [
+        {
+          rootTaskId: "root_1",
+          title: "Root One",
+          status: "in_progress" as const,
+          priority: "high" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 3,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
+          updatedAt: "2026-12-21T10:00:00.000Z",
+          progress: {
+            self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+            subtree: {
+              total: 3,
+              pending: 0,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 3,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 3,
+              blockedReasons: [],
+              settled: true,
+              stuck: false,
+            },
+            execution: {
+              agentActive: 0,
+              agentTerminal: 2,
+              agentFailed: 0,
+              delegationActive: 0,
+              delegationSettled: 1,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+        {
+          rootTaskId: "root_2",
+          title: "Root Two",
+          status: "waiting" as const,
+          priority: "normal" as const,
+          ownerBotId: "qa-triage",
+          ownerBotName: "QA Triage",
+          totalTasks: 2,
+          activeTasks: 1,
+          blockedTasks: 1,
+          driftAlertTasks: 1,
+          updatedAt: "2026-12-21T10:01:00.000Z",
+          progress: {
+            self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+            subtree: {
+              total: 2,
+              pending: 0,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 1,
+              done: 0,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 2,
+              blockedReasons: [],
+              settled: false,
+              stuck: true,
+            },
+            execution: {
+              agentActive: 1,
+              agentTerminal: 0,
+              agentFailed: 0,
+              delegationActive: 0,
+              delegationSettled: 0,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+      ],
+      hiddenHistoryEdgeCount: 0,
+      autoFolded: false,
+    };
+
+    const onSelect = vi.fn();
+    let wideTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wideTree = TestRenderer.create(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // 4-stage headers & sibling first-class nodes
+    const canvas = findByTestIdUnique(wideTree.root, "bot-topology-canvas");
+    const canvasText = collectTextContent(canvas).join(" ");
+    expect(canvasText).toContain("botGraph.tierTasksHeader");
+    expect(canvasText).toContain("botGraph.tierOutboundHeader");
+    expect(findByTestIdUnique(wideTree.root, "graph-node-thread:thr_rel_1")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "graph-node-thread:thr_qa_1")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "graph-node-task:tsk_1")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "graph-node-task:tsk_2")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "graph-node-handoff_member:bob")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "graph-node-handoff_team:payments")).toBeDefined();
+    expect(wideTree.root.findAll((n) => n.type === "svg").length).toBeGreaterThanOrEqual(1);
+
+    // Pending Rollup and needs_review both keep neutral borders; needs_review uses top accent bar
+    const tsk1Style = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-node-task:tsk_1").props.style as never,
+    ) as { borderColor?: string };
+    const tsk2Style = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-node-task:tsk_2").props.style as never,
+    ) as { borderColor?: string };
+    expect(tsk1Style.borderColor).toBe(TEST_THEME.colors.border);
+    expect(tsk2Style.borderColor).toBe(TEST_THEME.colors.border);
+    const tsk2AccentStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-node-accent-task:tsk_2").props.style as never,
+    ) as { backgroundColor?: string; height?: number };
+    expect(tsk2AccentStyle.backgroundColor).toBe(TEST_THEME.colors.statusDanger);
+    expect(tsk2AccentStyle.height).toBe(2);
+    expect(
+      collectTextContent(findByTestIdUnique(wideTree.root, "graph-task-depth-limit-tsk_1")).join(
+        " ",
+      ),
+    ).toContain("botGraph.flowDepthLimitShort");
+
+    // Focus root chips reuse progress.subtree, neutral pending rollup, and PR #69 R1 LOW generic blocked count
+    expect(
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "bot-topology-focus-root-progress-root_1"),
+      ).join(" "),
+    ).toContain("bots.tasksProgressSummary");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "graph-task-pending-confirm-tsk_1"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "bot-topology-focus-root-pending-root_1"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(wideTree.root, "bot-topology-focus-root-blocked-root_2"),
+      ).join(" "),
+    ).toContain("bots.tasksSubtreeBlockedCount");
+
+    // All 7 edge filter chips rendered & filtering works
+    for (const chip of [
+      "all",
+      "delegation",
+      "cross_bot_task",
+      "agent_dispatch",
+      "handoff",
+      "trigger",
+      "task_event",
+    ]) {
+      expect(findByTestIdUnique(wideTree.root, `bot-topology-edge-filter-${chip}`)).toBeDefined();
+    }
+    expect(
+      findByTestIdUnique(
+        wideTree.root,
+        "graph-edge-delegation:active:thread:thr_rel_1->thread:thr_qa_1",
+      ),
+    ).toBeDefined();
+    expect(
+      findByTestIdUnique(wideTree.root, "graph-edge-handoff:active:task:tsk_1->handoff_member:bob"),
+    ).toBeDefined();
+    expect(
+      wideTree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.includes("bot_bot_active:release-conductor->qa-triage"),
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      (
+        findByTestIdUnique(wideTree.root, "bot-topology-edge-filter-handoff").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(
+      findByTestIdUnique(wideTree.root, "graph-edge-handoff:active:task:tsk_1->handoff_member:bob"),
+    ).toBeDefined();
+    expect(
+      wideTree.root.findAll(
+        (n) => n.props?.testID === "graph-edge-delegation:active:thread:thr_rel_1->thread:thr_qa_1",
+      ),
+    ).toHaveLength(0);
+
+    // Narrow layout renders first-class nodes and collapsible Bot Tasks section
+    let narrowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      narrowTree = TestRenderer.create(
+        <BotTopologyView
+          topology={firstClassTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={420}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestIdUnique(narrowTree.root, "graph-node-thread:thr_rel_1")).toBeDefined();
+    expect(findByTestIdUnique(narrowTree.root, "graph-node-task:tsk_1")).toBeDefined();
+    expect(findByTestIdUnique(narrowTree.root, "graph-node-handoff_member:bob")).toBeDefined();
+    await act(async () => {
+      narrowTree.unmount();
+      wideTree.unmount();
+    });
+
+    // Hidden 30d history hint chip appears when active edges = 0 & hidden history edges > 0 and toggles preference on
+    const historyOnlyTopo = {
+      ...firstClassTopo,
+      edges: [
+        {
+          edgeKey: "delegation:history_30d:thread:thr_rel_1->thread:thr_qa_1",
+          kind: "delegation" as const,
+          layer: "history_30d" as const,
+          fromNodeKey: "thread:thr_rel_1",
+          toNodeKey: "thread:thr_qa_1",
+          count: 3,
+          severity: "normal" as const,
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+      hiddenHistoryEdgeCount: 3,
+    };
+    let hintTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      hintTree = TestRenderer.create(
+        <BotTopologyView
+          topology={historyOnlyTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const hintBtn = findByTestIdUnique(hintTree.root, "bot-topology-hidden-history-hint");
+    expect(collectTextContent(hintBtn).join(" ")).toContain("botGraph.hiddenHistoryHint");
+    await act(async () => {
+      (hintBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(getSidebarPreferences().botGraphShowHistory30d).toBe(true);
+    await act(async () => hintTree.unmount());
+  });
+
+  it("supports multi-root focus expansion with 0.25 dimming, auto-fold banner with single-Bot expand, and detail drawers for thread/task/handoff nodes with PR #69 R1 LOW redaction (6.3)", async () => {
+    setPlatformOs("web");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const threadA = {
+      nodeKey: "thread:thr_a",
+      threadId: "thr_a",
+      botId: "release-conductor",
+      agentId: "ag_a",
+      title: "Root A Thread",
+      kind: "human" as const,
+      triggerSource: "member" as const,
+      lifecycleState: "active" as const,
+      runtimeStatus: "running" as const,
+      isPrimary: true,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-21T10:00:00.000Z",
+      taskCount: 1,
+      outboundCount: 1,
+      foldedTaskCount: 0,
+      isExpanded: false,
+      relatedRootTaskIds: ["root_a"],
+    };
+    const threadB = {
+      ...threadA,
+      nodeKey: "thread:thr_b",
+      threadId: "thr_b",
+      botId: "qa-triage",
+      agentId: "ag_b",
+      title: "Root B Thread",
+      relatedRootTaskIds: ["root_b"],
+    };
+    const taskA = {
+      nodeKey: "task:tsk_a",
+      taskId: "tsk_a",
+      rootTaskId: "root_a",
+      threadId: "thr_a",
+      ownerBotId: "release-conductor",
+      title: "Focused Task A",
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      executorKind: "bot" as const,
+      delegationDepth: 0,
+      delegationDepthLimitReached: false,
+      delegationRunCount: 1,
+      reopenCount: 0,
+      isExpanded: false,
+    };
+    const taskB = {
+      ...taskA,
+      nodeKey: "task:tsk_b",
+      taskId: "tsk_b",
+      rootTaskId: "root_b",
+      threadId: "thr_b",
+      ownerBotId: "qa-triage",
+      title: "Unfocused Task B",
+    };
+    const handoffTeam = {
+      nodeKey: "handoff_team:core-eng",
+      targetKind: "team" as const,
+      targetId: "core-eng",
+      label: "Core Eng",
+      activeCount: 1,
+      relatedTaskIds: ["tsk_a"],
+      relatedRootTaskIds: ["root_a"],
+    };
+    const foldedTopo = {
+      ...baseTopo,
+      hostId: "fold-host",
+      bots: baseTopo.bots.slice(0, 2),
+      threads: [threadA, threadB],
+      tasks: [taskA, taskB],
+      handoffTargets: [handoffTeam],
+      edges: [
+        {
+          edgeKey: "handoff:active:task:tsk_a->handoff_team:core-eng",
+          kind: "handoff" as const,
+          layer: "active" as const,
+          fromNodeKey: "task:tsk_a",
+          toNodeKey: "handoff_team:core-eng",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["root_a"],
+          items: [
+            {
+              kind: "handoff" as const,
+              id: "ho_team_1",
+              title: "Escalated to Core Eng",
+              status: "active",
+              rootTaskId: "root_a",
+              createdAt: "2026-12-21T10:05:00.000Z",
+            },
+          ],
+        },
+      ],
+      rootTaskChoices: [
+        {
+          rootTaskId: "root_a",
+          title: "Root A",
+          status: "in_progress" as const,
+          priority: "normal" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 1,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          updatedAt: "2026-12-21T10:00:00.000Z",
+        },
+      ],
+      autoFolded: true,
+    };
+
+    // 1. Auto-fold banner visible; threads/tasks folded initially; single-Bot expand works
+    let foldTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      foldTree = TestRenderer.create(
+        <BotTopologyView
+          topology={foldedTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestIdUnique(foldTree.root, "bot-topology-autofolded-banner")).toBeDefined();
+    expect(
+      foldTree.root.findAll((n) => n.props?.testID === "graph-node-thread:thr_a"),
+    ).toHaveLength(0);
+    await act(async () => {
+      (
+        findByTestIdUnique(foldTree.root, "bot-card-threads-toggle-release-conductor").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(findByTestIdUnique(foldTree.root, "graph-node-thread:thr_a")).toBeDefined();
+    expect(
+      foldTree.root.findAll((n) => n.props?.testID === "graph-node-thread:thr_b"),
+    ).toHaveLength(0);
+    await act(async () => foldTree.unmount());
+
+    // 2. Focus on root_a expands matching thread/task & dims unrelated bot to 0.25
+    let focusTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      focusTree = TestRenderer.create(
+        <BotTopologyView
+          topology={foldedTopo}
+          showHistory30d={false}
+          focusRootTaskId="root_a"
+          focusRootTaskIds={["root_a"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestIdUnique(focusTree.root, "graph-node-thread:thr_a")).toBeDefined();
+    expect(findByTestIdUnique(focusTree.root, "graph-node-task:tsk_a")).toBeDefined();
+    expect(focusTree.root.findAll((n) => n.props?.testID === "graph-node-task:tsk_b")).toHaveLength(
+      0,
+    );
+    const dimmedBotNode = findByTestIdUnique(focusTree.root, "graph-node-bot:qa-triage");
+    const dimmedBotCard = dimmedBotNode.parent;
+    const dimmedStyle = StyleSheet.flatten(dimmedBotCard!.props.style as never) as {
+      opacity?: number;
+    };
+    expect(dimmedStyle.opacity).toBe(0.25);
+    await act(async () => focusTree.unmount());
+
+    // 3. Detail drawer for thread, topology_task (with PR #69 R1 LOW redaction), and handoff_target
+    const openFlowMock = vi.fn();
+    const openWsMock = vi.fn();
+    const openAgMock = vi.fn();
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const topoDrawerReg = registerTeamCollabHost({
+      hostId: "fold-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTask: async () => ({
+        found: true,
+        canEdit: false,
+        detail: {
+          task: {
+            ...buildShowcaseBotTaskFlow("mac-studio-01").tasks[0]!,
+            taskId: "tsk_a",
+            rootTaskId: "root_a",
+            title: "Focused Task A",
+            acceptanceCriteria: [],
+            dependsOn: [],
+            autoCreated: false,
+            autoCreateSource: null,
+            requesterKind: "member" as const,
+            requesterId: "alice",
+            sourceAgentId: null,
+            sourceThreadId: null,
+            sourceScheduleId: null,
+            sourceTriggerRunId: null,
+            openspecRef: null,
+            progress: {
+              self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+              subtree: {
+                total: 2,
+                pending: 0,
+                inProgress: 1,
+                waiting: 0,
+                blocked: 1,
+                done: 0,
+                cancelled: 0,
+                failed: 0,
+                effectiveTotal: 2,
+                blockedReasons: [],
+                settled: false,
+                stuck: true,
+              },
+              execution: {
+                agentActive: 1,
+                agentTerminal: 0,
+                agentFailed: 0,
+                delegationActive: 0,
+                delegationSettled: 0,
+                delegationFailed: 0,
+                handoffActive: 0,
+                handoffSettled: 0,
+                pendingPermissions: 0,
+              },
+            },
+          },
+          events: [],
+          parentTask: null,
+          childTasks: [],
+          delegations: [],
+          outboundDelegations: [],
+          completedItems: [],
+        },
+      }),
+    });
+
+    // Thread drawer
+    let threadDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      threadDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "thread", thread: threadA }}
+          hostId="fold-host"
+          actorMemberId="alice"
+          topology={foldedTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          navigation={{ openAgent: openAgMock, openWorkspace: openWsMock } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={openFlowMock}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      findByTestIdUnique(threadDrawer.root, "bot-graph-drawer-thread-open-workbench-btn"),
+    ).toBeDefined();
+    expect(findByTestIdUnique(threadDrawer.root, "bot-graph-drawer-thread-tasks")).toBeDefined();
+    await act(async () => {
+      (
+        findByTestIdUnique(threadDrawer.root, "bot-graph-drawer-thread-task-flow-tsk_a").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(openFlowMock).toHaveBeenCalledWith("root_a", "tsk_a");
+    await act(async () => threadDrawer.unmount());
+
+    // Topology task drawer (with PR #69 R1 LOW redaction)
+    let taskDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      taskDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "topology_task", task: taskA }}
+          hostId="fold-host"
+          actorMemberId="alice"
+          topology={{
+            ...foldedTopo,
+            tasks: [
+              taskA,
+              {
+                ...taskB,
+                taskId: "tsk_private",
+                rootTaskId: "root_a",
+                status: "blocked" as const,
+                title: "PRIVATE BLOCKED SUBTASK",
+              },
+            ],
+          }}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={openFlowMock}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const topoSubtreeText = collectTextContent(
+      findByTestIdUnique(taskDrawer.root, "bot-graph-drawer-section-subtree"),
+    ).join(" ");
+    expect(topoSubtreeText).toContain("bots.tasksSubtreeBlockedCount");
+    expect(topoSubtreeText).not.toContain("PRIVATE BLOCKED SUBTASK");
+    expect(
+      findByTestIdUnique(taskDrawer.root, "bot-graph-drawer-topology-task-thread-btn"),
+    ).toBeDefined();
+    await act(async () => taskDrawer.unmount());
+
+    // Handoff target drawer
+    let handoffDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      handoffDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "handoff_target", target: handoffTeam }}
+          hostId="fold-host"
+          actorMemberId="alice"
+          topology={foldedTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          navigation={{ openWorkspace: openWsMock } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={openFlowMock}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      collectTextContent(
+        findByTestIdUnique(handoffDrawer.root, "bot-graph-drawer-handoff-links"),
+      ).join(" "),
+    ).toContain("Escalated to Core Eng");
+    expect(findByTestIdUnique(handoffDrawer.root, "bot-graph-drawer-handoff-roots")).toBeDefined();
+    await act(async () => handoffDrawer.unmount());
+    topoDrawerReg.dispose();
+  });
+
+  it("distinguishes Pending Confirm from Pending Rollup across topology and flow views", async () => {
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const mkSubtree = (done: number, blocked: number, settled: boolean, stuck: boolean) => ({
+      self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+      subtree: {
+        total: done + blocked,
+        pending: 0,
+        inProgress: 0,
+        waiting: 0,
+        blocked,
+        done,
+        cancelled: 0,
+        failed: 0,
+        effectiveTotal: done + blocked,
+        blockedReasons: [],
+        settled,
+        stuck,
+      },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 1,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 1,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    });
+
+    const topo = {
+      ...baseTopo,
+      tasks: [
+        {
+          nodeKey: "task:tsk_exec_only",
+          taskId: "tsk_exec_only",
+          rootTaskId: "root_exec",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Exec Finish Only",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: "execution_finished_unconfirmed" as const,
+          executorKind: "bot" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 1,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_null_reason",
+          taskId: "tsk_null_reason",
+          rootTaskId: "root_exec",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Null Reason Pending",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: null,
+          executorKind: "self" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_rollup",
+          taskId: "tsk_rollup",
+          rootTaskId: "root_rollup",
+          threadId: null,
+          ownerBotId: "release-conductor",
+          title: "Subtree Rollup Ready",
+          status: "in_progress" as const,
+          driftState: "pending_confirm" as const,
+          driftReason: "subtree_finished_unconfirmed" as const,
+          executorKind: "bot" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 1,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      edges: [],
+      rootTaskChoices: [
+        {
+          rootTaskId: "root_exec",
+          title: "Blocked Exec Root",
+          status: "in_progress" as const,
+          priority: "high" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 2,
+          activeTasks: 2,
+          blockedTasks: 1,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 0,
+          updatedAt: "2026-12-22T01:00:00.000Z",
+          progress: mkSubtree(0, 1, false, true),
+        },
+        {
+          rootTaskId: "root_rollup",
+          title: "Settled Subtree Root",
+          status: "in_progress" as const,
+          priority: "normal" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 3,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
+          updatedAt: "2026-12-22T01:01:00.000Z",
+          progress: mkSubtree(2, 0, true, false),
+        },
+        {
+          rootTaskId: "root_group_fallback",
+          title: "Group Fallback Root",
+          status: "in_progress" as const,
+          priority: "normal" as const,
+          ownerBotId: "release-conductor",
+          ownerBotName: "Release Conductor",
+          totalTasks: 2,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 0,
+          updatedAt: "2026-12-22T01:02:00.000Z",
+        },
+      ],
+    };
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // execution_finished_unconfirmed & null reason -> Pending Confirm (NOT Pending Rollup)
+    const execRootBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "bot-topology-focus-root-pending-root_exec"),
+    ).join(" ");
+    expect(execRootBadge).toContain("botGraph.pendingConfirmBadge");
+    expect(execRootBadge).not.toContain("botGraph.subtreePendingConfirmBadge");
+
+    for (const taskId of ["tsk_exec_only", "tsk_null_reason"]) {
+      const taskBadge = collectTextContent(
+        findByTestIdUnique(topoTree.root, `graph-task-pending-confirm-${taskId}`),
+      ).join(" ");
+      expect(taskBadge).toContain("botGraph.pendingConfirmBadge");
+      expect(taskBadge).not.toContain("botGraph.subtreePendingConfirmBadge");
+    }
+
+    // subtree_finished_unconfirmed -> Pending Rollup
+    const rollupRootBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "bot-topology-focus-root-pending-root_rollup"),
+    ).join(" ");
+    expect(rollupRootBadge).toContain("botGraph.subtreePendingConfirmBadge");
+    const rollupTaskBadge = collectTextContent(
+      findByTestIdUnique(topoTree.root, "graph-task-pending-confirm-tsk_rollup"),
+    ).join(" ");
+    expect(rollupTaskBadge).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => topoTree.unmount());
+
+    // Verify BotTaskFlowView root selector chips + task cards bidirectionally
+    const execFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_exec_only",
+      rootTaskId: "root_exec",
+      parentTaskId: null,
+      title: "Exec Finish Only",
+      driftState: "pending_confirm" as const,
+      driftReason: "execution_finished_unconfirmed" as const,
+      progress: mkSubtree(0, 1, false, true),
+    };
+    const rollupFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_rollup",
+      rootTaskId: "root_rollup",
+      parentTaskId: null,
+      title: "Subtree Rollup Ready",
+      driftState: "pending_confirm" as const,
+      driftReason: "subtree_finished_unconfirmed" as const,
+      progress: mkSubtree(2, 0, true, false),
+    };
+    const fallbackFlowNode = {
+      ...baseFlow.tasks[0]!,
+      taskId: "tsk_group_fallback",
+      rootTaskId: "root_group_fallback",
+      parentTaskId: null,
+      title: "Loaded Group Rollup",
+      driftState: "pending_confirm" as const,
+      driftReason: "execution_finished_unconfirmed" as const,
+      progress: mkSubtree(2, 0, true, false),
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "root_exec",
+      rootTask: execFlowNode,
+      rootTaskIds: ["root_exec", "root_rollup", "root_group_fallback"],
+      tasks: [execFlowNode, rollupFlowNode, fallbackFlowNode],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "root_exec",
+          rootTask: execFlowNode,
+          tasks: [execFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "root_rollup",
+          rootTask: rollupFlowNode,
+          tasks: [rollupFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "root_group_fallback",
+          rootTask: fallbackFlowNode,
+          tasks: [fallbackFlowNode],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={topo.rootTaskChoices}
+          selectedRootTaskIds={["root_exec", "root_rollup", "root_group_fallback"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const flowExecChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_exec"),
+    ).join(" ");
+    expect(flowExecChip).toContain("botGraph.pendingConfirmBadge");
+    expect(flowExecChip).not.toContain("botGraph.subtreePendingConfirmBadge");
+    const flowExecCard = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-pending-confirm-tsk_exec_only"),
+    ).join(" ");
+    expect(flowExecCard).toContain("botGraph.pendingConfirmBadge");
+    expect(flowExecCard).not.toContain("botGraph.subtreePendingConfirmBadge");
+
+    const flowRollupChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_rollup"),
+    ).join(" ");
+    expect(flowRollupChip).toContain("botGraph.subtreePendingConfirmBadge");
+    const flowRollupCard = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-pending-confirm-tsk_rollup"),
+    ).join(" ");
+    expect(flowRollupCard).toContain("botGraph.subtreePendingConfirmBadge");
+
+    const flowFallbackChip = collectTextContent(
+      findByTestIdUnique(flowTree.root, "bot-flow-root-choice-pending-root_group_fallback"),
+    ).join(" ");
+    expect(flowFallbackChip).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => flowTree.unmount());
+
+    // Showcase fixture sanity: tsk_checkout_cutover has NO pending badge, tsk_release_notes_prep has Pending Rollup
+    let showcaseTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      showcaseTree = TestRenderer.create(
+        <BotTopologyView
+          topology={baseTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1320}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      showcaseTree.root.findAll(
+        (n) =>
+          n.props?.testID === "bot-topology-focus-root-pending-tsk_checkout_cutover" ||
+          n.props?.testID === "graph-task-pending-confirm-tsk_checkout_cutover",
+      ),
+    ).toHaveLength(0);
+    expect(
+      collectTextContent(
+        findByTestIdUnique(
+          showcaseTree.root,
+          "bot-topology-focus-root-pending-tsk_release_notes_prep",
+        ),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(showcaseTree.root, "graph-task-pending-confirm-tsk_release_notes_prep"),
+      ).join(" "),
+    ).toContain("botGraph.subtreePendingConfirmBadge");
+    await act(async () => showcaseTree.unmount());
+  });
+
+  it("renders compact Bot Graph topbar host row, hides legend on narrow canvas, and groups narrow task flow by collapsible Bot sections", async () => {
+    setPlatformOs("ios");
+    const regMac = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => buildShowcaseBotTopology("mac-studio-01"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("mac-studio-01"),
+    });
+    const regEu = registerTeamCollabHost({
+      hostId: "linux-runner-eu",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => buildShowcaseBotTopology("linux-runner-eu"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("linux-runner-eu"),
+    });
+
+    const compactLayout = {
+      compact: true,
+      platform: "ios" as const,
+      width: 390,
+      height: 844,
+    } as never;
+
+    let screenTree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        screenTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "mac-studio-01" } as never}
+            layout={compactLayout}
+            params={{ hostId: "mac-studio-01", tab: "task_flow", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      const hostRow = findByTestIdUnique(screenTree.root, "bot-graph-compact-host-row");
+      expect(hostRow).toBeDefined();
+      expect(
+        findByTestIdUnique(screenTree.root, "bot-graph-host-pill-linux-runner-eu"),
+      ).toBeDefined();
+
+      // Legend is hidden when canvas is narrow
+      expect(
+        screenTree.root.findAll((n) => n.props?.testID === "bot-flow-legend-row"),
+      ).toHaveLength(0);
+
+      // Collapsible Bot sections render expanded by default and collapse/expand on toggle
+      const firstToggle = screenTree.root.findAll((n) =>
+        String(n.props?.testID ?? "").startsWith("bot-flow-narrow-bot-toggle-"),
+      )[0]!;
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: true });
+      await act(async () => {
+        firstToggle.props.onPress();
+        await flush();
+      });
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: false });
+      await act(async () => {
+        firstToggle.props.onPress();
+        await flush();
+      });
+      expect(firstToggle.props.accessibilityState).toMatchObject({ expanded: true });
+
+      // Pure helper places tasks without ownerBotId in unassigned group last
+      const sampleFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+      const grouped = groupFlowTasksByBot(
+        [{ ...sampleFlow.tasks[0]!, ownerBotId: "", ownerBotName: "" }, sampleFlow.tasks[0]!],
+        sampleFlow.lanes,
+        "Unassigned",
+      );
+      expect(grouped.at(-1)?.botKey).toBe("__unassigned__");
+      expect(grouped.at(-1)?.botName).toBe("Unassigned");
+
+      await act(async () => screenTree.unmount());
+    } finally {
+      regMac.dispose();
+      regEu.dispose();
+    }
+  });
+
+  it("dims non-adjacent topology edges to 0.12 on hover/selection, offsets overlapping edge capsules by 24px, and adapts zoom to viewport", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseEdge = topo.edges[0]!;
+    const collidingPositions = resolveTopologyEdgeCapsulePositions([
+      {
+        edge: { ...baseEdge, edgeKey: "cap_a", kind: "delegation", count: 2 },
+        midX: 200,
+        midY: 120,
+      },
+      {
+        edge: { ...baseEdge, edgeKey: "cap_b", kind: "handoff", count: 3 },
+        midX: 204,
+        midY: 124,
+      },
+      {
+        edge: { ...baseEdge, edgeKey: "cap_c", kind: "cross_bot_task", count: 1 },
+        midX: 200,
+        midY: 120,
+      },
+    ]);
+    expect(collidingPositions.get("cap_a")?.top).toBe(110);
+    expect(collidingPositions.get("cap_c")?.top).toBe(134);
+    expect(collidingPositions.get("cap_b")?.top).toBe(162);
+
+    const idleTopo = {
+      ...topo,
+      edges: [
+        {
+          ...baseEdge,
+          edgeKey: "adj_edge",
+          kind: "delegation" as const,
+          fromNodeKey: topo.bots[0]!.nodeKey,
+          toNodeKey: topo.bots[1]!.nodeKey,
+          layer: "active" as const,
+          count: 2,
+          severity: "normal" as const,
+        },
+        {
+          ...baseEdge,
+          edgeKey: "other_edge",
+          kind: "handoff" as const,
+          fromNodeKey: topo.members[0]?.nodeKey ?? "member:alice",
+          toNodeKey: topo.triggers[0]?.nodeKey ?? "trigger:daily",
+          layer: "active" as const,
+          count: 1,
+          severity: "warning" as const,
+        },
+      ],
+    };
+
+    let wideTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wideTree = TestRenderer.create(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={960}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestIdUnique(wideTree.root, "bot-topology-legend")).toBeDefined();
+    expect(findByTestIdUnique(wideTree.root, "bot-topology-zoom-controls")).toBeDefined();
+    const fitTextBefore = collectTextContent(
+      findByTestIdUnique(wideTree.root, "bot-topology-zoom-fit"),
+    ).join(" ");
+    expect(fitTextBefore).toContain("botGraph.zoomFitAction");
+
+    const zoomOutBtn = findByTestIdUnique(wideTree.root, "bot-topology-zoom-out");
+    const zoomInBtn = findByTestIdUnique(wideTree.root, "bot-topology-zoom-in");
+    await act(async () => {
+      zoomOutBtn.props.onPress();
+      await flush();
+    });
+    const viewportAfterOut = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "bot-topology-canvas-viewport").props.style as never,
+    ) as { width?: number };
+    await act(async () => {
+      zoomInBtn.props.onPress();
+      await flush();
+    });
+    const viewportAfterIn = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "bot-topology-canvas-viewport").props.style as never,
+    ) as { width?: number };
+    expect(viewportAfterIn.width!).toBeGreaterThan(viewportAfterOut.width!);
+
+    // Hovering first bot highlights adj_edge and dims other_edge SVG + capsule to 0.12
+    const bot0Node = findByTestIdUnique(wideTree.root, `graph-node-${topo.bots[0]!.nodeKey}`);
+    await act(async () => {
+      bot0Node.props.onHoverIn();
+      await flush();
+    });
+    const otherCapsuleStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-other_edge").props.style as never,
+    ) as { opacity?: number };
+    const adjCapsuleStyle = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-adj_edge").props.style as never,
+    ) as { opacity?: number };
+    expect(otherCapsuleStyle.opacity).toBe(0.12);
+    expect(adjCapsuleStyle.opacity).toBe(1);
+
+    const svgPaths = wideTree.root.findAll((n) => n.type === "path");
+    const opacities = svgPaths.map((p) => p.props.opacity);
+    expect(opacities).toContain(0.12);
+    expect(opacities).toContain(0.95);
+
+    // Selecting first bot keeps the exact same dimming without hover
+    await act(async () => {
+      bot0Node.props.onHoverOut();
+      wideTree.update(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={topo.bots[0]!.nodeKey}
+          containerWidth={960}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const otherCapsuleSelected = StyleSheet.flatten(
+      findByTestIdUnique(wideTree.root, "graph-edge-other_edge").props.style as never,
+    ) as { opacity?: number };
+    expect(otherCapsuleSelected.opacity).toBe(0.12);
+
+    await act(async () => wideTree.unmount());
+
+    // Mobile width shows legend and avoids desktop zoom controls
+    let mobileTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTree = TestRenderer.create(
+        <BotTopologyView
+          topology={idleTopo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestIdUnique(mobileTree.root, "bot-topology-legend")).toBeDefined();
+    expect(
+      mobileTree.root.findAll((n) => n.props?.testID === "bot-topology-zoom-controls"),
+    ).toHaveLength(0);
+    await act(async () => mobileTree.unmount());
+  });
+
+  it("removes line-through from completed drawer criteria and uses soft tinted blocker callouts without red perimeter borders", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const flow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskNode = {
+      ...flow.tasks[0]!,
+      blockedReason: "Waiting on schema approval",
+      progress: {
+        self: {
+          acceptanceDone: 1,
+          acceptanceTotal: 1,
+          lastNote: null,
+        },
+        subtree: {
+          total: 1,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 1,
+          done: 0,
+          cancelled: 0,
+          failed: 0,
+          effectiveTotal: 1,
+          settled: false,
+          stuck: true,
+          truncated: false,
+          blockedReasons: [
+            {
+              taskId: "blk_1",
+              title: "DB Migration",
+              ownerBotName: "Release Conductor",
+              reason: "Pending review",
+            },
+          ],
+        },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTask: async () => ({
+        found: true,
+        canEdit: false,
+        detail: {
+          task: {
+            ...taskNode,
+            taskId: taskNode.taskId,
+            rootTaskId: taskNode.rootTaskId,
+            ownerBotId: taskNode.ownerBotId,
+            title: taskNode.title,
+            summary: "",
+            status: "blocked",
+            priority: "high",
+            createdByMemberId: "alice",
+            parentTaskId: null,
+            dependsOn: [],
+            openspecRef: null,
+            blockedReason: taskNode.blockedReason,
+            acceptanceCriteria: [
+              { id: "c1", text: "Smoke test green", done: true, doneAt: null, doneBy: null },
+            ],
+            deliverables: [],
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          } as never,
+          parentTask: null,
+          events: [],
+          childTasks: [],
+          completedItems: [],
+          delegations: [],
+          outboundDelegations: [],
+        },
+      }),
+    });
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        drawerTree = TestRenderer.create(
+          <BotGraphDetailDrawer
+            selection={{ kind: "task_node", task: taskNode }}
+            hostId="mac-studio-01"
+            actorMemberId="alice"
+            topology={topo}
+            flow={flow}
+            wideDesktop
+            theme={TEST_THEME}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            onClose={() => {}}
+            onOpenTaskFlow={() => {}}
+            onLocateInTopology={() => {}}
+            onPermissionCompleted={() => {}}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+
+      const criterionStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-criterion-c1").props.style as never,
+      ) as { textDecorationLine?: string };
+      expect(criterionStyle.textDecorationLine).not.toBe("line-through");
+
+      const blockerStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-subtree-blocker-blk_1").props
+          .style as never,
+      ) as { backgroundColor?: string; borderWidth?: number };
+      expect(blockerStyle.backgroundColor).toBe(
+        withColorAlpha(TEST_THEME.colors.statusDanger, 0.08),
+      );
+      expect(blockerStyle.borderWidth).toBeUndefined();
+
+      const blockedReasonStyle = StyleSheet.flatten(
+        findByTestIdUnique(drawerTree.root, "bot-graph-drawer-blocked-reason").props.style as never,
+      ) as { backgroundColor?: string; borderWidth?: number };
+      expect(blockedReasonStyle.backgroundColor).toBe(
+        withColorAlpha(TEST_THEME.colors.statusDanger, 0.08),
+      );
+      expect(blockedReasonStyle.borderWidth).toBeUndefined();
+
+      await act(async () => drawerTree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("renders 3-layer task flow cards, pending/drift header badges, cross-root destination labels, and 12px legend text", async () => {
+    setPlatformOs("web");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskA = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_a",
+      rootTaskId: "t_a",
+      title: "Root Alpha",
+      status: "in_progress" as const,
+      driftState: "needs_review" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [
+        {
+          nodeKey: "agent:ag_perm",
+          agentId: "ag_perm",
+          workspaceId: "ws_1",
+          ownerBotId: baseFlow.tasks[0]!.ownerBotId,
+          isArchived: false,
+          title: "Deployer",
+          runtimeStatus: "waiting_permission" as const,
+          lastActivityAt: null,
+          relatedTaskIds: ["t_a"],
+          pendingPermissions: [
+            {
+              requestId: "perm_1",
+              kind: "tool" as const,
+              name: "shell",
+              title: "Run migrate",
+              description: null,
+              command: null,
+              filePath: null,
+              canApproveInPlace: true,
+              actions: [],
+            },
+          ],
+        },
+      ],
+    };
+    const taskB = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_b",
+      rootTaskId: "t_b",
+      title: "Release Gate",
+      status: "pending" as const,
+      driftState: "none" as const,
+      columnIndex: 1,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "t_a",
+      rootTaskIds: ["t_a", "t_b"],
+      rootTask: taskA,
+      tasks: [taskA, taskB],
+      lanes: [baseFlow.lanes[0]!],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "t_a",
+          rootTask: taskA,
+          tasks: [taskA],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_b",
+          rootTask: taskB,
+          tasks: [taskB],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [
+        {
+          edgeKey: "cross_a_b",
+          kind: "depends_on" as const,
+          fromTaskId: "t_a",
+          toTaskId: "t_b",
+          crossBot: false,
+          satisfied: false,
+        },
+      ],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={[
+            {
+              rootTaskId: "t_a",
+              title: "Root Alpha",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskA.ownerBotId,
+              ownerBotName: taskA.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 1,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_b",
+              title: "Release Gate",
+              status: "pending",
+              priority: "normal",
+              ownerBotId: taskB.ownerBotId,
+              ownerBotName: taskB.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ]}
+          selectedRootTaskIds={["t_a", "t_b"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer1-t_a")).toBeDefined();
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer2-t_a")).toBeDefined();
+    expect(findByTestIdUnique(flowTree.root, "bot-flow-card-layer3-t_a")).toBeDefined();
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-header-pending-approval-t_a"),
+      ).join(" "),
+    ).toContain("botGraph.flowPendingApprovalBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-header-needs-review-t_a"),
+      ).join(" "),
+    ).toContain("botGraph.flowNeedsReviewBadge");
+    expect(
+      collectTextContent(
+        findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_a_b"),
+      ).join(" "),
+    ).toContain("→ Release Gate");
+
+    const legendRow = findByTestIdUnique(flowTree.root, "bot-flow-legend-row");
+    const legendTexts = legendRow.findAll(
+      (n) => n.props?.style && collectTextContent(n).length > 0,
+    );
+    const fontSizes = legendTexts
+      .map((n) => (StyleSheet.flatten(n.props.style as never) as { fontSize?: number })?.fontSize)
+      .filter((s): s is number => typeof s === "number");
+    expect(fontSizes.length).toBeGreaterThanOrEqual(4);
+    expect(fontSizes.every((s) => s === 12)).toBe(true);
+
+    await act(async () => flowTree.unmount());
+  });
+
+  it("offsets colliding cross-root target labels vertically when multiple edges converge on the same task", async () => {
+    setPlatformOs("web");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const taskA = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_a",
+      rootTaskId: "t_a",
+      title: "Root Alpha",
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const taskB = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_b",
+      rootTaskId: "t_b",
+      title: "Root Beta",
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      columnIndex: 0,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const taskC = {
+      ...baseFlow.tasks[0]!,
+      taskId: "t_c",
+      rootTaskId: "t_c",
+      title: "Shared Release Gate",
+      status: "pending" as const,
+      driftState: "none" as const,
+      columnIndex: 1,
+      treeRowIndex: 0,
+      mountedAgents: [],
+    };
+    const multiFlow = {
+      ...baseFlow,
+      rootTaskId: "t_a",
+      rootTaskIds: ["t_a", "t_b", "t_c"],
+      rootTask: taskA,
+      tasks: [taskA, taskB, taskC],
+      lanes: [baseFlow.lanes[0]!],
+      edges: [],
+      rootGroups: [
+        {
+          rootTaskId: "t_a",
+          rootTask: taskA,
+          tasks: [taskA],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_b",
+          rootTask: taskB,
+          tasks: [taskB],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+        {
+          rootTaskId: "t_c",
+          rootTask: taskC,
+          tasks: [taskC],
+          lanes: [baseFlow.lanes[0]!],
+          edges: [],
+        },
+      ],
+      crossRootEdges: [
+        {
+          edgeKey: "cross_a_c",
+          kind: "depends_on" as const,
+          fromTaskId: "t_a",
+          toTaskId: "t_c",
+          crossBot: false,
+          satisfied: false,
+        },
+        {
+          edgeKey: "cross_b_c",
+          kind: "depends_on" as const,
+          fromTaskId: "t_b",
+          toTaskId: "t_c",
+          crossBot: false,
+          satisfied: false,
+        },
+      ],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={[
+            {
+              rootTaskId: "t_a",
+              title: "Root Alpha",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskA.ownerBotId,
+              ownerBotName: taskA.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_b",
+              title: "Root Beta",
+              status: "in_progress",
+              priority: "normal",
+              ownerBotId: taskB.ownerBotId,
+              ownerBotName: taskB.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+            {
+              rootTaskId: "t_c",
+              title: "Shared Release Gate",
+              status: "pending",
+              priority: "normal",
+              ownerBotId: taskC.ownerBotId,
+              ownerBotName: taskC.ownerBotName,
+              totalTasks: 1,
+              activeTasks: 1,
+              blockedTasks: 0,
+              driftAlertTasks: 0,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ]}
+          selectedRootTaskIds={["t_a", "t_b", "t_c"]}
+          flow={multiFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const labelAC = StyleSheet.flatten(
+      findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_a_c").props
+        .style as never,
+    ) as { top?: number };
+    const labelBC = StyleSheet.flatten(
+      findByTestIdUnique(flowTree.root, "bot-flow-cross-root-target-cross_b_c").props
+        .style as never,
+    ) as { top?: number };
+    expect(typeof labelAC.top).toBe("number");
+    expect(typeof labelBC.top).toBe("number");
+    expect(Math.abs(labelBC.top! - labelAC.top!)).toBeGreaterThanOrEqual(20);
+    await act(async () => flowTree.unmount());
+  });
+
+  it("forwards hitSlop in ActionButton and clamps narrow graph controls, topology legend, and compact task flow selector", async () => {
+    setPlatformOs("web");
+    let btnTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      btnTree = TestRenderer.create(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          hitSlop={5}
+          theme={TEST_THEME}
+          compactLayout
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toBe(5);
+
+    const insetHitSlop = { top: 10, bottom: 10, left: 4, right: 4 };
+    await act(async () => {
+      btnTree.update(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          hitSlop={insetHitSlop}
+          theme={TEST_THEME}
+          compactLayout
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toEqual(insetHitSlop);
+
+    await act(async () => {
+      btnTree.update(
+        <ActionButton
+          accessibilityLabel="Refresh"
+          icon="RefreshCw"
+          theme={TEST_THEME}
+          compactLayout={false}
+          onPress={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(btnTree.root.findByType(Pressable).props.hitSlop).toBeUndefined();
+    await act(async () => btnTree.unmount());
+
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const flow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const regMac = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topo,
+      getBotTaskFlow: async () => flow,
+    });
+    const regEu = registerTeamCollabHost({
+      hostId: "linux-runner-eu",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => buildShowcaseBotTopology("linux-runner-eu"),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("linux-runner-eu"),
+    });
+
+    try {
+      let nonCompactGraph!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        nonCompactGraph = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "Mac Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", tab: "topology" }}
+            navigation={{ openWorkspace: vi.fn(), openAgent: vi.fn() }}
+          />,
+        );
+        await flush();
+      });
+
+      const nonCompactControlsStyle = StyleSheet.flatten(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-controls-row").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(nonCompactControlsStyle.maxWidth).toBe("100%");
+      expect(nonCompactControlsStyle.flexShrink).toBe(1);
+      expect(nonCompactControlsStyle.flexWrap).toBe("wrap");
+      expect(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-host-pill-mac-studio-01").props.hitSlop,
+      ).toBeUndefined();
+      expect(
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+      ).toBeUndefined();
+      await act(async () => nonCompactGraph.unmount());
+
+      setPlatformOs("ios");
+      let compactGraph!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        compactGraph = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "mac-studio-01", label: "Mac Studio" } as never}
+            layout={{ compact: true, platform: "ios", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", tab: "topology" }}
+            navigation={{ openWorkspace: vi.fn(), openAgent: vi.fn() }}
+          />,
+        );
+        await flush();
+      });
+
+      const compactControlsStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactGraph.root, "bot-graph-controls-row").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(compactControlsStyle.maxWidth).toBe("100%");
+      expect(compactControlsStyle.flexShrink).toBe(1);
+      expect(compactControlsStyle.flexWrap).toBe("wrap");
+
+      const compactRefreshBtn = compactGraph.root.find(
+        (n) => n.type === Pressable && n.props?.accessibilityLabel === "botGraph.refreshAction",
+      );
+      expect(compactRefreshBtn.props.hitSlop).toBe(5);
+      expect(
+        findByTestIdUnique(compactGraph.root, "bot-graph-host-pill-mac-studio-01").props.hitSlop,
+      ).toEqual({ top: 10, bottom: 10, left: 4, right: 4 });
+      expect(
+        findByTestIdUnique(compactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+      ).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
+      await act(async () => compactGraph.unmount());
+
+      let topoTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        topoTree = TestRenderer.create(
+          <BotTopologyView
+            topology={topo}
+            showHistory30d={false}
+            focusRootTaskId={null}
+            focusRootTaskIds={[]}
+            focusNodeKey={null}
+            selectedKey={null}
+            containerWidth={390}
+            theme={TEST_THEME}
+            onSelect={() => {}}
+            onClearFocus={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const legendBarStyle = StyleSheet.flatten(
+        findByTestIdUnique(topoTree.root, "bot-topology-legend-bar").props.style as never,
+      ) as { maxWidth?: string; flexWrap?: string };
+      const legendRowStyle = StyleSheet.flatten(
+        findByTestIdUnique(topoTree.root, "bot-topology-legend").props.style as never,
+      ) as { maxWidth?: string; flexShrink?: number; flexWrap?: string };
+      expect(legendBarStyle.maxWidth).toBe("100%");
+      expect(legendBarStyle.flexWrap).toBe("wrap");
+      expect(legendRowStyle.maxWidth).toBe("100%");
+      expect(legendRowStyle.flexShrink).toBe(1);
+      expect(legendRowStyle.flexWrap).toBe("wrap");
+      await act(async () => topoTree.unmount());
+
+      let compactFlowTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        compactFlowTree = TestRenderer.create(
+          <BotTaskFlowView
+            rootTaskChoices={topo.rootTaskChoices}
+            selectedRootTaskIds={[flow.rootTaskId]}
+            flow={flow}
+            loading={false}
+            layoutMode="swimlane"
+            selectedTaskId={null}
+            containerWidth={390}
+            compactLayout
+            theme={TEST_THEME}
+            onToggleRootTask={() => {}}
+            onChangeLayoutMode={() => {}}
+            onSelectTask={() => {}}
+            onLocateInTopology={() => {}}
+            onSelectAgent={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const compactSelectorStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactFlowTree.root, "bot-flow-selector-group").props.style as never,
+      ) as { width?: string; flexBasis?: string | number; flexGrow?: number; minWidth?: number };
+      const compactActionsStyle = StyleSheet.flatten(
+        findByTestIdUnique(compactFlowTree.root, "bot-flow-toolbar-actions").props.style as never,
+      ) as { maxWidth?: string; flexWrap?: string };
+      expect(compactSelectorStyle.width).toBe("100%");
+      expect(compactSelectorStyle.flexBasis).toBe("100%");
+      expect(compactSelectorStyle.flexGrow).toBe(0);
+      expect(compactSelectorStyle.minWidth).toBe(0);
+      expect(compactActionsStyle.maxWidth).toBe("100%");
+      expect(compactActionsStyle.flexWrap).toBe("wrap");
+      await act(async () => compactFlowTree.unmount());
+
+      setPlatformOs("web");
+      let desktopFlowTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        desktopFlowTree = TestRenderer.create(
+          <BotTaskFlowView
+            rootTaskChoices={topo.rootTaskChoices}
+            selectedRootTaskIds={[flow.rootTaskId]}
+            flow={flow}
+            loading={false}
+            layoutMode="swimlane"
+            selectedTaskId={null}
+            containerWidth={1280}
+            compactLayout={false}
+            theme={TEST_THEME}
+            onToggleRootTask={() => {}}
+            onChangeLayoutMode={() => {}}
+            onSelectTask={() => {}}
+            onLocateInTopology={() => {}}
+            onSelectAgent={() => {}}
+          />,
+        );
+        await flush();
+      });
+
+      const desktopSelectorStyle = StyleSheet.flatten(
+        findByTestIdUnique(desktopFlowTree.root, "bot-flow-selector-group").props.style as never,
+      ) as { flex?: number; flexBasis?: string | number; minWidth?: number };
+      expect(desktopSelectorStyle.flexBasis).not.toBe("100%");
+      expect(desktopSelectorStyle.minWidth).toBe(220);
+      expect(desktopSelectorStyle.flex).toBe(1);
+      await act(async () => desktopFlowTree.unmount());
+    } finally {
+      regMac.dispose();
+      regEu.dispose();
+    }
   });
 });

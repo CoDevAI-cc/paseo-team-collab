@@ -6,6 +6,7 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AttributionGuard } from "../server/attribution-guard.js";
+import { BotDelegationCoordinator } from "../server/bot-delegation.js";
 import { BotMemoryStore, buildBotPromptInstructions } from "../server/bot-memory.js";
 import { BotNotifier, formatWebhookPayload, validateWebhookUrl } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
@@ -16,6 +17,7 @@ import {
   resolveBotSkills,
 } from "../server/bot-skills.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools, resolveLocalDateWindow } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { GitConfigurator } from "../server/git-configurator.js";
@@ -29,8 +31,12 @@ import {
   extractDurablePreferenceCandidate,
   parseBotSlashArgs,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
+  TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  parseWorkspaceDispatchedBotMetadata,
   type BotTriggerRunRecord,
   type SoundAlertEventPayload,
 } from "../shared/contracts.js";
@@ -370,6 +376,8 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
           writePolicy: "confirm",
           allowedProjectKeys: ["storefront"],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
         },
       },
       mockPaseo,
@@ -644,8 +652,11 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         writePolicy: "confirm",
         allowedProjectKeys: ["storefront"],
         pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -777,6 +788,23 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     );
     expect(schedBlocked.structuredContent).toEqual({ confirmationRequired: true });
 
+    // notify group disabled on ops-guard -> non-empty notifyMemberIds is rejected
+    const notifyGroupBlocked = await byName.get("bot_manage_schedule")!.execute(
+      {
+        action: "upsert",
+        scheduleId: "blocked-notify",
+        label: "Blocked Notify",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect host",
+        notifyMemberIds: ["jerry"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(notifyGroupBlocked.isError).toBe(true);
+    expect(notifyGroupBlocked.text).toContain("notify tool group is disabled for this bot");
+
     const schedUpsert = await byName.get("bot_manage_schedule")!.execute(
       {
         action: "upsert",
@@ -812,6 +840,217 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       .get("bot_manage_schedule")!
       .execute({ action: "delete", scheduleId: "daily-host", confirmed: true }, ctx);
     expect(botStore.getBot("ops-guard")?.schedules).toHaveLength(0);
+
+    // 1b. With notify tool group enabled, bot_manage_schedule validates roster and round-trips notify fields
+    const notifyBot = botStore.upsertBot({
+      ...bot,
+      id: "ops-notify",
+      scope: "team",
+      enabledBuiltinToolGroups: ["orchestration", "ops", "notify"],
+      schedules: [],
+    });
+    const notifyTools = createBotBuiltinTools({
+      bot: notifyBot,
+      hostId: "m4",
+      botStore,
+      usageLedger,
+      attributionGuard,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+        { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: false },
+      ],
+    });
+    const manageNotifySched = notifyTools.find((t) => t.name === "bot_manage_schedule")!;
+
+    const badDisabledMember = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "bad-member",
+        label: "Bad Member",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect",
+        notifyMemberIds: ["bob"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(badDisabledMember.isError).toBe(true);
+    expect(badDisabledMember.text).toContain("Unknown or disabled team member 'bob'");
+
+    const badUnknownMember = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "bad-unknown",
+        label: "Bad Unknown",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect",
+        notifyMemberIds: ["ghost"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(badUnknownMember.isError).toBe(true);
+    expect(badUnknownMember.text).toContain("Unknown or disabled team member 'ghost'");
+
+    const okNotifyUpsert = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        label: "Daily Notify",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect host",
+        notifyMemberIds: ["jerry", "alice"],
+        notifySeverity: "urgent",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(okNotifyUpsert.isError).toBeUndefined();
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toEqual([
+      "jerry",
+      "alice",
+    ]);
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifySeverity).toBe("urgent");
+
+    const preserveOnRename = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        label: "Daily Notify Renamed",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(preserveOnRename.isError).toBeUndefined();
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toEqual([
+      "jerry",
+      "alice",
+    ]);
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifySeverity).toBe("urgent");
+
+    const listedNotify = await manageNotifySched.execute({ action: "list", confirmed: false }, ctx);
+    const listedNotifySchedules = (
+      listedNotify.structuredContent as {
+        schedules: Array<{ notifyMemberIds?: string[]; notifySeverity?: string }>;
+      }
+    ).schedules;
+    expect(listedNotifySchedules[0]?.notifyMemberIds).toEqual(["jerry", "alice"]);
+    expect(listedNotifySchedules[0]?.notifySeverity).toBe("urgent");
+
+    const clearedNotify = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        notifyMemberIds: null,
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(clearedNotify.isError).toBeUndefined();
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toBeUndefined();
+
+    // 1c. MEDIUM-3: notify group disabled allows omitting notifyMemberIds on rename/toggle preserving existing targets,
+    //     while rejecting explicitly passing a different non-empty list
+    await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        notifyMemberIds: ["jerry"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    const liveNotifyBot = botStore.getBot("ops-notify")!;
+    botStore.upsertBot({ ...liveNotifyBot, enabledBuiltinToolGroups: [] });
+    const renameWithoutNotifyGroup = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        label: "Renamed With Group Off",
+        enabled: false,
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(renameWithoutNotifyGroup.isError).toBeUndefined();
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.name).toBe("Renamed With Group Off");
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.enabled).toBe(false);
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toEqual(["jerry"]);
+
+    const changeWithNotifyGroupOff = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        notifyMemberIds: ["alice"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(changeWithNotifyGroupOff.isError).toBe(true);
+    expect(changeWithNotifyGroupOff.text).toMatch(/notify tool group is disabled/i);
+
+    // 1d. MEDIUM-3: personal bot only allows notifying ownerMemberId
+    const personalBot = botStore.getBot("ops-notify")!;
+    botStore.upsertBot({
+      ...personalBot,
+      scope: "personal",
+      ownerMemberId: "jerry",
+      enabledBuiltinToolGroups: ["notify"],
+    });
+    const personalAllowOwner = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "personal-ok",
+        label: "Personal Ok",
+        kind: "interval",
+        intervalMinutes: 60,
+        prompt: "Check personal",
+        notifyMemberIds: ["jerry"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(personalAllowOwner.isError).toBeUndefined();
+    const personalRejectOther = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "personal-bad",
+        label: "Personal Bad",
+        kind: "interval",
+        intervalMinutes: 60,
+        prompt: "Check personal",
+        notifyMemberIds: ["alice"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(personalRejectOther.isError).toBe(true);
+    expect(personalRejectOther.text).toMatch(/owner/i);
+    const noOwnerBot = { ...botStore.getBot("ops-notify")!, ownerMemberId: "" };
+    const getBotSpy = vi.spyOn(botStore, "getBot").mockReturnValue(noOwnerBot);
+    try {
+      const personalRejectNoOwner = await manageNotifySched.execute(
+        {
+          action: "upsert",
+          scheduleId: "personal-no-owner",
+          label: "Personal No Owner",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Check personal",
+          notifyMemberIds: ["jerry"],
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(personalRejectNoOwner.isError).toBe(true);
+      expect(personalRejectNoOwner.text).toMatch(/ownerMemberId/i);
+    } finally {
+      getBotSpy.mockRestore();
+    }
 
     // 2. bot_create_workspace blocks managed bot dir & out-of-scope projects, resolves projectId allowlist & assigns owner
     const botDirRejected = await byName.get("bot_create_workspace")!.execute(
@@ -988,6 +1227,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["prj_allowed"],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -1205,6 +1445,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["prj_allowed"],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -1516,12 +1757,17 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       expect(fs.existsSync(path.join(repoDir, ".paseo", "HANDOFF.md"))).toBe(true);
       expect(localTriage.getRevision()).not.toBe(revBefore);
 
-      // Flush async handlePluginEvent microtasks
-      await Promise.resolve();
-      await Promise.resolve();
+      // Flush async handlePluginEvent dedicated thread creation + send
+      await new Promise((r) => setTimeout(r, 15));
       expect(receivedOriginBotIds).toEqual(["conductor"]);
       expect(sentToBots.some((m) => m.agentId === conductorAgentId)).toBe(false);
-      expect(sentToBots.some((m) => m.agentId === messengerAgentId)).toBe(true);
+      const messengerEvtThread = memoryStore
+        .listThreads("messenger")
+        .find((t) => t.threadId.startsWith("thr_evt_"));
+      expect(messengerEvtThread).toBeDefined();
+      expect(messengerEvtThread?.isPrimary).toBe(false);
+      expect(sentToBots.some((m) => m.agentId === messengerEvtThread!.agentId)).toBe(true);
+      expect(sentToBots.some((m) => m.agentId === messengerAgentId)).toBe(false);
     } finally {
       localScheduler.dispose();
     }
@@ -2147,6 +2393,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2178,6 +2425,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2485,6 +2733,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: options.allowedProjectKeys ?? [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2993,6 +3242,1198 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(turnIds).toEqual(["turn_own_bot", "turn_p2", "turn_p1"]);
   });
 
+  it("persists team-collab.dispatched-bot write-once across bot tools without mutating owner or writing on bot_assign_workspace", async () => {
+    const repoDir = path.join(tmpDir, "dispatched-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const botA = {
+      id: "alpha-bot",
+      name: "Alpha Bot",
+      shortName: "Alpha",
+      scope: "team" as const,
+      ownerMemberId: "jerry",
+      teamSlug: "core",
+      maintainerMemberIds: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        writePolicy: "safe-auto" as const,
+        allowedProjectKeys: [],
+      },
+      primaryAgentId: "ag_alpha",
+      avatar: {
+        kind: "preset" as const,
+        color: "indigo" as const,
+        updatedAt: null,
+        hasImage: false,
+      },
+      memoryPolicy: {
+        mode: "local" as const,
+        coreMemoryMaxBytes: 4096,
+        autoExtractMemory: false,
+      },
+      modelConfig: { provider: null, model: null, mode: null },
+      allowedDelegateBotIds: [],
+      schedules: [],
+      eventTriggers: [],
+      enabledSkillIds: [],
+      attachedMcpIds: [],
+      enabledBuiltinToolGroups: ["orchestration" as const],
+      rolePrompt: "",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      isPrimaryPersonalBot: false,
+      teamVisibility: "team" as const,
+    };
+    const botB = {
+      ...botA,
+      id: "beta-bot",
+      name: "Beta Bot",
+      shortName: "Beta",
+      primaryAgentId: "ag_beta",
+    };
+    botStore.upsertBot(botA as never);
+    botStore.upsertBot(botB as never);
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const wsMetaStore = new Map<string, Record<string, unknown>>([
+      [
+        "ws_assign_only",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+      [
+        "ws_send_existing",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+      [
+        "ws_handoff_only",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+    ]);
+
+    const makeWsRef = (id: string) => ({
+      id,
+      workspaceDirectory: repoDir,
+      projectRootPath: repoDir,
+      refresh: async () => ({
+        id,
+        workspaceDirectory: repoDir,
+        projectRootPath: repoDir,
+        metadata: { ...wsMetaStore.get(id) },
+      }),
+      current: () => ({
+        id,
+        workspaceDirectory: repoDir,
+        projectRootPath: repoDir,
+        metadata: { ...wsMetaStore.get(id) },
+      }),
+      setMetadata: async (patch: Record<string, unknown>) => {
+        wsMetaStore.set(id, { ...wsMetaStore.get(id), ...patch });
+      },
+      agents: {
+        create: async () => ({ id: "ag_dispatched_created" }),
+      },
+    });
+
+    const paseoStub = {
+      workspaces: {
+        create: async () => {
+          wsMetaStore.set("ws_created_by_bot", {});
+          return makeWsRef("ws_created_by_bot");
+        },
+        ref: (id: string) => makeWsRef(id),
+        list: async () => ({
+          entries: Array.from(wsMetaStore.keys()).map((id) => ({
+            id,
+            workspaceDirectory: repoDir,
+            projectRootPath: repoDir,
+            metadata: { ...wsMetaStore.get(id) },
+          })),
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({ id, workspaceId: "ws_send_existing" }),
+          current: () => ({ id, workspaceId: "ws_send_existing" }),
+          send: async () => {},
+        }),
+        list: async () => ({ entries: [] }),
+      },
+      providers: {
+        list: async () => ({ entries: [{ id: "claude", available: true }] }),
+      },
+    };
+
+    const toolsA = createBotBuiltinTools({
+      bot: botA as never,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      triageMonitor,
+      botTaskService: taskService,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const toolsB = createBotBuiltinTools({
+      bot: botB as never,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      triageMonitor,
+      botTaskService: taskService,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const ctx = opsToolCtx("ag_alpha", paseoStub);
+
+    // 1. bot_create_workspace writes initial dispatched-bot while owner stays jerry
+    await toolsA
+      .find((t) => t.name === "bot_create_workspace")!
+      .execute({ path: repoDir, ownerMemberId: "jerry", isolation: "local", confirmed: true }, ctx);
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_created_by_bot"))).toMatchObject(
+      {
+        botId: "alpha-bot",
+        botName: "Alpha Bot",
+        botShortName: "Alpha",
+        source: "create_workspace",
+      },
+    );
+    expect(wsMetaStore.get("ws_created_by_bot")?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "jerry",
+    });
+
+    // 2. Second bot dispatching into ws_created_by_bot MUST NOT overwrite alpha-bot
+    await toolsB
+      .find((t) => t.name === "bot_dispatch_agent")!
+      .execute(
+        {
+          action: "create",
+          workspaceId: "ws_created_by_bot",
+          prompt: "follow-up check",
+          provider: "claude",
+          confirmed: true,
+        },
+        opsToolCtx("ag_beta", paseoStub),
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_created_by_bot"))?.botId).toBe(
+      "alpha-bot",
+    );
+
+    // 3. bot_dispatch_agent send writes dispatched-bot when missing
+    await toolsA
+      .find((t) => t.name === "bot_dispatch_agent")!
+      .execute(
+        {
+          action: "send",
+          agentId: "ag_existing_1",
+          prompt: "run checks",
+          confirmed: true,
+        },
+        ctx,
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_send_existing"))).toMatchObject({
+      botId: "alpha-bot",
+      source: "dispatch",
+    });
+
+    // 4. bot_handoff_workspace writes dispatched-bot
+    await toolsA
+      .find((t) => t.name === "bot_handoff_workspace")!
+      .execute(
+        {
+          workspaceId: "ws_handoff_only",
+          targetKind: "member",
+          targetMemberId: "jerry",
+          confirmed: true,
+        },
+        ctx,
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_handoff_only"))).toMatchObject({
+      botId: "alpha-bot",
+      source: "handoff",
+    });
+
+    // 5. bot_assign_workspace MUST NOT write dispatched-bot
+    await toolsA
+      .find((t) => t.name === "bot_assign_workspace")!
+      .execute({ workspaceId: "ws_assign_only", memberId: "jerry", confirmed: true }, ctx);
+    expect(
+      wsMetaStore.get("ws_assign_only")?.[TEAM_COLLAB_DISPATCHED_BOT_META_KEY],
+    ).toBeUndefined();
+  });
+
+  it("applies unattended modeId guardrail and stamps bot-origin metadata in bot_dispatch_agent(create)", async () => {
+    const createCalls: Array<{
+      config?: { provider?: string; modeId?: string };
+      metadata?: Record<string, unknown>;
+    }> = [];
+    const autoBot = botStore.upsertBot({
+      id: "dispatch-guard-bot",
+      name: "Dispatch Guard",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 60,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const tools = createBotBuiltinTools({
+      bot: autoBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const paseoStub = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              defaultModeId: "auto",
+              modes: [
+                { id: "plan", isUnattended: false },
+                { id: "auto", isUnattended: false },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              provider: "pi",
+              enabled: true,
+              status: "ready",
+              modes: [],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: {
+              config?: { provider?: string; modeId?: string };
+              metadata?: Record<string, unknown>;
+            }) => {
+              createCalls.push(opts);
+              return { id: `ag_disp_${createCalls.length}` };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    // 1. Coerces antigravity "auto" -> "full-access" (isUnattended=true) and stamps origin metadata
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Run checks",
+        provider: "antigravity",
+        modeId: "auto",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect(createCalls[0]?.config?.modeId).toBe("full-access");
+    expect(createCalls[0]?.metadata?.["team-collab.dispatched-by-bot"]).toBe("dispatch-guard-bot");
+    expect(String(createCalls[0]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
+      '"to":"full-access"',
+    );
+
+    // 2. pi omits modeId completely
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Pi task",
+        provider: "pi",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
+
+    // 3. block mode returns tool error without calling create
+    botStore.upsertBot({
+      ...autoBot,
+      guardrails: { ...autoBot.guardrails, unattendedChildModeGuard: "block" },
+    });
+    const blockedRes = (await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Blocked task",
+        provider: "antigravity",
+        modeId: "plan",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    )) as { isError?: boolean; text: string };
+    expect(blockedRes.isError).toBe(true);
+    expect(blockedRes.text).toContain("Blocked interactive mode 'plan'");
+    expect(createCalls).toHaveLength(2);
+  });
+
+  it("times out hanging providers.snapshot() and writes accurate per-attempt metadata and post-create audit on fallback retries", async () => {
+    const autoBot = botStore.upsertBot({
+      id: "dispatch-retry-bot",
+      name: "Dispatch Retry",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 60,
+        writePolicy: "auto",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    // 1. Hanging providers.snapshot() times out within ~2000ms instead of stalling create
+    const timeoutTools = createBotBuiltinTools({
+      bot: autoBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const timeoutDispatch = timeoutTools.find((t) => t.name === "bot_dispatch_agent")!;
+    const timeoutCreates: Array<{ config?: { modeId?: string } }> = [];
+    const hangingPaseo = {
+      providers: {
+        snapshot: () => new Promise(() => {}),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: { config?: { modeId?: string } }) => {
+              timeoutCreates.push(opts);
+              return { id: "ag_after_timeout" };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    vi.useFakeTimers();
+    try {
+      const execPromise = timeoutDispatch.execute(
+        {
+          action: "create",
+          workspaceId: "storefront",
+          prompt: "Timeout resilience",
+          provider: "antigravity",
+          confirmed: true,
+        },
+        opsToolCtx("ag_timeout_caller", hangingPaseo),
+      );
+      await vi.advanceTimersByTimeAsync(2100);
+      await execPromise;
+      expect(timeoutCreates).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Retry loop updates metadata per attempt and logs accurate post-create audit (no false coerced audit on throw)
+    const attempts: Array<{ modeId?: string; modeGuard?: string }> = [];
+    const retryTools = createBotBuiltinTools({
+      bot: autoBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const retryDispatch = retryTools.find((t) => t.name === "bot_dispatch_agent")!;
+    let callIdx = 0;
+    const retryPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "custom-prov",
+              enabled: true,
+              status: "ready",
+              defaultModeId: "plan",
+              modes: [
+                { id: "plan", isUnattended: false },
+                { id: "full-access", isUnattended: true },
+                { id: "auto", isUnattended: true },
+              ],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: {
+              config?: { modeId?: string };
+              metadata?: Record<string, unknown>;
+            }) => {
+              callIdx += 1;
+              attempts.push({
+                modeId: opts.config?.modeId,
+                modeGuard: String(opts.metadata?.["team-collab.mode-guard"] ?? ""),
+              });
+              if (callIdx <= 2) {
+                throw new Error(`Unsupported modeId '${opts.config?.modeId}'`);
+              }
+              return { id: "ag_fallback_ok" };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    await retryDispatch.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Fallback retry",
+        provider: "custom-prov",
+        modeId: "plan",
+        confirmed: true,
+      },
+      opsToolCtx("ag_retry_caller", retryPaseo),
+    );
+    expect(attempts).toHaveLength(3);
+    expect(attempts[0]?.modeId).toBe("full-access");
+    expect(attempts[0]?.modeGuard).toContain('"to":"full-access"');
+    expect(attempts[1]?.modeId).toBe("auto");
+    expect(attempts[1]?.modeGuard).toContain('"to":"auto"');
+    expect(attempts[2]?.modeId).toBeUndefined();
+    expect(attempts[2]?.modeGuard).toContain('"action":"fallback"');
+
+    const audit = usageLedger.queryAuditEvents({ category: "policy_guard", limit: 20 });
+    expect(
+      audit.events.some(
+        (e) =>
+          e.agentId === "ag_fallback_ok" &&
+          e.action === "bot.child_mode_guard.warned" &&
+          e.summary.includes("Fell back to provider default"),
+      ),
+    ).toBe(true);
+    expect(
+      audit.events.some(
+        (e) => e.agentId === "ag_fallback_ok" && e.action === "bot.child_mode_guard.coerced",
+      ),
+    ).toBe(false);
+  });
+
+  it("forwards labels, thinkingOptionId, systemPrompt, forces parent-agent-id, and deduplicates handleNativeCreateAgentAfter in bot_dispatch_agent(create)", async () => {
+    const bot = botStore.upsertBot({
+      id: "dispatch-unified-bot",
+      name: "Dispatch Unified",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_bot_primary_fallback",
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 60,
+        writePolicy: "auto",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const botThread = {
+      threadId: "thr_dispatch_unified_1",
+      botId: bot.id,
+      title: "Unified Dispatch Thread",
+      agentId: "ag_bot_thread_src",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      lastActivityAt: "2026-12-15T00:00:00.000Z",
+    };
+    memoryStore.upsertThread(botThread);
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const createCalls: Array<{
+      config?: {
+        provider?: string;
+        modeId?: string;
+        thinkingOptionId?: string;
+        systemPrompt?: string;
+      };
+      background?: boolean;
+      labels?: Record<string, string>;
+      metadata?: Record<string, unknown>;
+    }> = [];
+    let captureDuringCreate: { captured: boolean; taskId: string | null } | null = null;
+    let createPromiseResolve: (() => void) | null = null;
+    let hookSettled!: Promise<void>;
+
+    const paseoStub = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "claude",
+              enabled: true,
+              status: "ready",
+              modes: [{ id: "bypassPermissions", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: (typeof createCalls)[number]) => {
+              createCalls.push(opts);
+              const createdId = `ag_uni_${createCalls.length}`;
+              // Simulate async agent.create.after firing right as agents.create resolves
+              // while beginPluginDispatchCreate is still active (before finally runs).
+              hookSettled = new Promise<void>((resolve) => {
+                createPromiseResolve = resolve;
+              });
+              queueMicrotask(async () => {
+                try {
+                  captureDuringCreate = await taskService.handleNativeCreateAgentAfter(
+                    {
+                      id: createdId,
+                      title: "Worker",
+                      workspaceId: "storefront",
+                      parentAgentId: opts.labels?.["paseo.parent-agent-id"] ?? null,
+                      background: opts.background ?? false,
+                      metadata: (opts.metadata ?? {}) as Record<string, unknown>,
+                      labels: opts.labels ?? {},
+                    },
+                    paseoStub,
+                  );
+                } finally {
+                  createPromiseResolve?.();
+                }
+              });
+              return { id: createdId };
+            },
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, workspaceId: "storefront", status: "idle" } }),
+          current: () => ({ id, workspaceId: "storefront", status: "idle" }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      botTaskService: taskService,
+      usageLedger,
+      sourceThreadId: botThread.threadId,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const res = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Implement feature",
+        provider: "claude",
+        thinkingOptionId: "high",
+        systemPrompt: "Be concise.",
+        labels: {
+          role: "backend",
+          "paseo.parent-agent-id": "",
+        },
+        confirmed: true,
+      },
+      opsToolCtx("ag_ctx_caller", paseoStub),
+    );
+    await hookSettled;
+    expect(res.isError).toBeUndefined();
+    expect(createCalls[0]?.background).toBe(false);
+    expect(createCalls[0]?.config?.thinkingOptionId).toBe("high");
+    expect(createCalls[0]?.config?.systemPrompt).toBe("Be concise.");
+    expect(createCalls[0]?.labels).toEqual({
+      role: "backend",
+      "paseo.parent-agent-id": "ag_ctx_caller",
+    });
+    expect(captureDuringCreate).toEqual({
+      captured: false,
+      taskId: null,
+      autoCreated: false,
+    });
+    const allTasks = memoryStore.listTasks({ ownerBotIds: [bot.id], includeClosed: true }).rows;
+    expect(allTasks).toHaveLength(1);
+    const createdDispatch = memoryStore.getBotDispatch(
+      (res.structuredContent as { dispatchId: string }).dispatchId,
+    );
+    expect(createdDispatch?.taskId).toBe(allTasks[0]!.taskId);
+
+    // Also verify forged non-empty parent-agent-id is overridden using sourceThread agentId fallback
+    const res2 = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Second task",
+        provider: "claude",
+        labels: { "paseo.parent-agent-id": "ag_forged" },
+        confirmed: true,
+      },
+      { agent: {} as never, paseo: paseoStub, signal: new AbortController().signal },
+    );
+    await hookSettled;
+    expect(res2.isError).toBeUndefined();
+    expect(createCalls[1]?.labels?.["paseo.parent-agent-id"]).toBe("ag_bot_thread_src");
+
+    // And fallback to primaryAgentId when neither context.agent.id nor sourceThreadId is set
+    const toolsNoThread = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchNoThread = toolsNoThread.find((t) => t.name === "bot_dispatch_agent")!;
+    await dispatchNoThread.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Fallback primary",
+        provider: "claude",
+        confirmed: true,
+      },
+      { agent: {} as never, paseo: paseoStub, signal: new AbortController().signal },
+    );
+    await hookSettled;
+    expect(createCalls[2]?.labels?.["paseo.parent-agent-id"]).toBe("ag_bot_primary_fallback");
+  });
+
+  it("skips auto-attaching bots in handleAgentCreateBefore and handleAgentOpenBefore for bot-dispatched workers", async () => {
+    botStore.upsertBot({
+      id: "auto-attach-ops",
+      name: "OPS",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      autoAttachToAgents: "all",
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => null,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const paseoStub = {
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_1",
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]: {
+                id: "jerry",
+                name: "Jerry",
+                email: "jerry@acme.example",
+                kind: "member",
+                assignedAt: "2026-12-15T00:00:00.000Z",
+              },
+            },
+          }),
+          current: () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const baseMeta = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "member",
+        assignedAt: "2026-12-15T00:00:00.000Z",
+      },
+    };
+    try {
+      // 1. Metadata TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY with NO labels in agent.create.before
+      const byMetaRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: { cwd: "/tmp/ws_1", provider: "claude" },
+            metadata: { ...baseMeta, [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "cto" },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(byMetaRes).toBeUndefined();
+
+      // 2. config.labels["paseo.parent-agent-id"]
+      const byConfigLabelRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: {
+              cwd: "/tmp/ws_1",
+              provider: "claude",
+              labels: { "paseo.parent-agent-id": "ag_parent_bot" },
+            },
+            metadata: { ...baseMeta },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(byConfigLabelRes).toBeUndefined();
+
+      // 3. Top-level parentAgentId / callerAgentId / labels
+      for (const reqPatch of [
+        { parentAgentId: "ag_parent_bot" },
+        { callerAgentId: "ag_caller_bot" },
+        { labels: { "paseo.parent-agent-id": "ag_label_bot" } },
+      ]) {
+        const res = await coordinator.handleAgentCreateBefore(
+          {
+            request: {
+              workspaceId: "ws_1",
+              config: { cwd: "/tmp/ws_1", provider: "claude" },
+              metadata: { ...baseMeta },
+              ...reqPatch,
+            },
+          } as never,
+          { paseo: paseoStub } as never,
+        );
+        expect(res).toBeUndefined();
+      }
+
+      // 4. Control: regular human top-level session DOES still get auto-attached OPS bot
+      const humanRes = await coordinator.handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "ws_1",
+            config: { cwd: "/tmp/ws_1", provider: "claude" },
+            metadata: { ...baseMeta },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(humanRes?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual(["auto-attach-ops"]);
+
+      // 5. handleAgentOpenBefore skips worker carrying dispatched-by-bot without explicit attached bots
+      const openSkip = await coordinator.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_worker_open_skip",
+            workspaceId: "ws_1",
+            cwd: "/tmp/ws_1",
+            purpose: "interactive",
+            background: false,
+            labels: {},
+            metadata: { ...baseMeta, [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "cto" },
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        { paseo: paseoStub } as never,
+      );
+      expect(openSkip).toBeUndefined();
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("settles bot_dispatch_agent(send) strictly one per turn via FIFO and turnId binding, avoiding preexisting turn collapse and failed-send orphans", async () => {
+    const bot = botStore.upsertBot({
+      id: "queue-fifo-bot",
+      name: "Queue FIFO",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        writePolicy: "auto",
+        allowedProjectKeys: ["storefront"],
+      },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const srcThread = {
+      threadId: "thr_queue_fifo",
+      botId: bot.id,
+      title: "Queue Thread",
+      agentId: "ag_queue_bot_thr",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      lastActivityAt: "2026-12-15T00:00:00.000Z",
+    };
+    memoryStore.upsertThread(srcThread);
+    const sentCallbacks: string[] = [];
+    let shouldFailSend = false;
+    let activeTurn: { turnId?: string; id?: string } | null = null;
+    const paseoStub = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "storefront",
+              cwd: "/tmp/storefront",
+              status: activeTurn ? "running" : "idle",
+              ...(activeTurn ? { activeTurn } : {}),
+              metadata: {},
+            },
+          }),
+          current: () => ({
+            id,
+            workspaceId: "storefront",
+            cwd: "/tmp/storefront",
+            status: activeTurn ? "running" : "idle",
+            ...(activeTurn ? { activeTurn } : {}),
+            metadata: {},
+          }),
+          send: async (text: string) => {
+            if (id === srcThread.agentId) {
+              sentCallbacks.push(text);
+              return;
+            }
+            if (shouldFailSend) {
+              throw new Error("Target agent unavailable");
+            }
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      sourceThreadId: srcThread.threadId,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+
+    // 1. Two consecutive sends with IDENTICAL millisecond createdAt settle strictly FIFO, 1 per turn
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-20T10:00:00.123Z"));
+      const r1 = await dispatchTool.execute(
+        { action: "send", agentId: "ag_fifo_target", prompt: "First task", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      );
+      const r2 = await dispatchTool.execute(
+        { action: "send", agentId: "ag_fifo_target", prompt: "Second task", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      );
+      const d1 = (r1.structuredContent as { dispatchId: string }).dispatchId;
+      const d2 = (r2.structuredContent as { dispatchId: string }).dispatchId;
+      expect(memoryStore.getBotDispatch(d1)?.createdAt).toBe(
+        memoryStore.getBotDispatch(d2)?.createdAt,
+      );
+
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_fifo_target",
+        workspaceId: "storefront",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "First done",
+        paseo: paseoStub,
+      });
+      expect(memoryStore.getBotDispatch(d1)?.status).toBe("completed");
+      expect(memoryStore.getBotDispatch(d2)?.status).toBe("running");
+      expect(sentCallbacks).toHaveLength(1);
+      expect(sentCallbacks[0]).toContain(d1);
+
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_fifo_target",
+        workspaceId: "storefront",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Second done",
+        paseo: paseoStub,
+      });
+      expect(memoryStore.getBotDispatch(d2)?.status).toBe("completed");
+      expect(sentCallbacks).toHaveLength(2);
+      expect(sentCallbacks[1]).toContain(d2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Preexisting activeTurn ({ turnId } from @getpaseo/client and legacy { id }) does NOT settle newly queued send; turn_1 binds & settles it
+    activeTurn = { turnId: "turn_0" };
+    const rQueued = await dispatchTool.execute(
+      { action: "send", agentId: "ag_busy_target", prompt: "Queued work", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", paseoStub),
+    );
+    const dQueued = (rQueued.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(dQueued)?.queuedBehindTurnId).toBe("turn_0");
+
+    // turn_0 ending must NOT settle dQueued
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_busy_target",
+      workspaceId: "storefront",
+      turnId: "turn_0",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Old turn done",
+      paseo: paseoStub,
+    });
+    expect(memoryStore.getBotDispatch(dQueued)?.status).toBe("running");
+    expect(sentCallbacks).toHaveLength(2);
+
+    // turn_1 starts (binds FIFO head), then finishes -> settles dQueued
+    const bound = memoryStore.bindNextActiveDispatchToTurn("ag_busy_target", "turn_1");
+    expect(bound?.dispatchId).toBe(dQueued);
+    expect(bound?.turnId).toBe("turn_1");
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_busy_target",
+      workspaceId: "storefront",
+      turnId: "turn_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Queued work done",
+      paseo: paseoStub,
+    });
+    expect(memoryStore.getBotDispatch(dQueued)?.status).toBe("completed");
+    expect(sentCallbacks).toHaveLength(3);
+    expect(sentCallbacks[2]).toContain(dQueued);
+
+    // Legacy activeTurn.id shape is also supported
+    activeTurn = { id: "turn_legacy_0" };
+    const rLegacyQueued = await dispatchTool.execute(
+      { action: "send", agentId: "ag_legacy_target", prompt: "Legacy queued", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", paseoStub),
+    );
+    const dLegacyQueued = (rLegacyQueued.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(dLegacyQueued)?.queuedBehindTurnId).toBe("turn_legacy_0");
+
+    // 3. ref.send throwing marks the newly created dispatch as failed (no orphan running row)
+    activeTurn = null;
+    shouldFailSend = true;
+    await expect(
+      dispatchTool.execute(
+        { action: "send", agentId: "ag_fail_target", prompt: "Will fail", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      ),
+    ).rejects.toThrow("Target agent unavailable");
+    const failedRows = memoryStore.listDispatchesByTargetAgentId("ag_fail_target", 5);
+    expect(failedRows).toHaveLength(1);
+    expect(failedRows[0]?.status).toBe("failed");
+    expect(failedRows[0]?.completedAt).toBeTruthy();
+    expect(memoryStore.listActiveDispatchesByTargetAgentId("ag_fail_target")).toHaveLength(0);
+  });
+
+  it("renders updated bot_dispatch_agent-first guidance and JSON labels example in [Bot Tooling Conventions]", () => {
+    const bot = botStore.upsertBot({
+      id: "prompt-conv-bot",
+      name: "Prompt Conv",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS },
+      planGateEnabled: true,
+      hidden: false,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const prompt = buildBotPromptInstructions({
+      bot,
+      soulMarkdown: "# Ops",
+      coreMemoryMarkdown: "",
+      externalMemoryMcpNames: [],
+    });
+    expect(prompt).toContain("Prefer bot_dispatch_agent");
+    expect(prompt).toContain('{ "team-collab.task-id": "<taskId>" }');
+    expect(prompt).toContain("thinkingOptionId, systemPrompt, and labels");
+    expect(prompt).toContain('scope="thread"');
+    expect(prompt).toContain('scope="mine"');
+    expect(prompt).toContain('scope="related"');
+    expect(prompt).not.toContain('labels["team-collab.task-id"]');
+    expect(prompt).not.toContain("explicit foreground background=false");
+  });
+
   it("bot_usage_turns aligns local calendar window with bot_usage_summary and exposes fromDate/toDate/truncated", async () => {
     const teamBot = upsertScopedOpsBot("curator-d1-window", "ag_d1", { scope: "team" });
     const previousTz = process.env.TZ;
@@ -3460,6 +4901,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["storefront"],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });

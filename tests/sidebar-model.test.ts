@@ -14,12 +14,15 @@ import {
 } from "../shared/contracts.js";
 import {
   applyStoredOrder,
+  buildPinnedSection,
+  buildProjectGroupTree,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
   computeSidebarFilterSummary,
   computeToggleAllSectionsStoredIds,
   groupSidebarItems,
+  isMetaBotVisibleToActor,
   isWorkspaceRunning,
   makeWorkspaceKey,
   matchesQuickFilter,
@@ -35,10 +38,13 @@ import {
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
   resolveQuickFilterOnPerspectiveChange,
+  resolveWorkspaceBotAttribution,
   resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
   resolveWorkspaceStatusBucket,
   resolveWorkspaceTopUrgencyBadge,
+  SIDEBAR_BOT_MANUAL_KEY,
+  SIDEBAR_BOT_SYSTEM_KEY,
   sortSidebarItems,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
@@ -107,6 +113,7 @@ function makeItem(
     ...(overrides.openActionRequiredCount !== undefined
       ? { openActionRequiredCount: overrides.openActionRequiredCount }
       : {}),
+    ...(overrides.botAttribution !== undefined ? { botAttribution: overrides.botAttribution } : {}),
   };
 }
 
@@ -1596,7 +1603,7 @@ describe("sidebar contracts & pure domain model", () => {
       lastActivityAtMs: 1_700_000_030_000,
     });
 
-    const modes = ["owner", "project", "host", "pr", "status", "label", "none"] as const;
+    const modes = ["owner", "bot", "project", "host", "pr", "status", "label", "none"] as const;
     for (const groupBy of modes) {
       const sections = groupSidebarItems({
         items: [a, b, c],
@@ -1826,5 +1833,702 @@ describe("sidebar contracts & pure domain model", () => {
         (i) => i.workspaceId,
       ),
     ).toEqual(["ws_human", "ws_legacy", "ws_bg_busy"]);
+  });
+
+  it("resolves dispatched bot attribution across 4 tiers, tie-breaks deterministically, and enforces privacy", () => {
+    const catalog = new Map([
+      [
+        "bot-a",
+        {
+          botId: "bot-a",
+          name: "Release Conductor",
+          shortName: "RC",
+          color: "indigo" as const,
+          scope: "team" as const,
+          ownerMemberId: "alice",
+          teamSlug: null,
+        },
+      ],
+      [
+        "bot-b",
+        {
+          botId: "bot-b",
+          name: "QA Triage",
+          shortName: "QA",
+          color: "emerald" as const,
+          scope: "team" as const,
+          ownerMemberId: "alice",
+          teamSlug: null,
+        },
+      ],
+    ]);
+
+    // Active agent overrides initial bot; initial bot moves to otherBots
+    const activeOverrides = resolveWorkspaceBotAttribution({
+      owner: makeMemberOwner("alice", "Alice"),
+      metadataBot: {
+        botId: "bot-a",
+        botName: "Old Name",
+        botScope: "team",
+        ownerMemberId: "alice",
+        dispatchedAt: "2026-12-01T00:00:00.000Z",
+        source: "create_workspace",
+      },
+      serverBrief: {
+        workspaceId: "ws_1",
+        participants: [
+          {
+            botId: "bot-b",
+            hasActiveAgent: true,
+            activeAgentLastActivityAt: "2026-12-01T05:00:00.000Z",
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T04:00:00.000Z",
+            lastActivityAt: "2026-12-01T05:00:00.000Z",
+            isDeleted: false,
+          },
+        ],
+      },
+      botCatalogById: catalog,
+      catalogKnown: true,
+      actingMemberId: "alice",
+    })!;
+    expect(activeOverrides.primaryBotId).toBe("bot-b");
+    expect(activeOverrides.otherBots.map((b) => [b.botId, b.name, b.isInitial])).toEqual([
+      ["bot-a", "Release Conductor", true],
+    ]);
+
+    // Equal activeAgentLastActivityAt breaks ties by isInitial -> firstSeenAtMs ASC -> botId ASC
+    const tiedActive = resolveWorkspaceBotAttribution({
+      owner: makeMemberOwner("alice", "Alice"),
+      metadataBot: {
+        botId: "bot-a",
+        botScope: "team",
+        ownerMemberId: "alice",
+        dispatchedAt: "2026-12-01T00:00:00.000Z",
+        source: "create_workspace",
+      },
+      serverBrief: {
+        workspaceId: "ws_2",
+        participants: [
+          {
+            botId: "bot-b",
+            hasActiveAgent: true,
+            activeAgentLastActivityAt: "2026-12-01T05:00:00.000Z",
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T01:00:00.000Z",
+            lastActivityAt: "2026-12-01T05:00:00.000Z",
+            isDeleted: false,
+          },
+          {
+            botId: "bot-a",
+            hasActiveAgent: true,
+            activeAgentLastActivityAt: "2026-12-01T05:00:00.000Z",
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T00:00:00.000Z",
+            lastActivityAt: "2026-12-01T05:00:00.000Z",
+            isDeleted: false,
+          },
+        ],
+      },
+      botCatalogById: catalog,
+      catalogKnown: true,
+      actingMemberId: "alice",
+    })!;
+    expect(tiedActive.primaryBotId).toBe("bot-a");
+
+    // Active task supersedes inactive initial bot; inactive workspace falls back to initial bot
+    const taskWins = resolveWorkspaceBotAttribution({
+      owner: makeMemberOwner("alice", "Alice"),
+      metadataBot: {
+        botId: "bot-a",
+        botScope: "team",
+        ownerMemberId: "alice",
+        dispatchedAt: "2026-12-01T00:00:00.000Z",
+        source: "dispatch",
+      },
+      serverBrief: {
+        workspaceId: "ws_3",
+        participants: [
+          {
+            botId: "bot-b",
+            hasActiveAgent: false,
+            activeAgentLastActivityAt: null,
+            hasActiveTask: true,
+            activeTaskUpdatedAt: "2026-12-01T06:00:00.000Z",
+            firstSeenAt: "2026-12-01T02:00:00.000Z",
+            lastActivityAt: "2026-12-01T06:00:00.000Z",
+            isDeleted: false,
+          },
+        ],
+      },
+      botCatalogById: catalog,
+      catalogKnown: true,
+      actingMemberId: "bob",
+    })!;
+    expect(taskWins.primaryBotId).toBe("bot-b");
+
+    const fallbackInitial = resolveWorkspaceBotAttribution({
+      owner: makeMemberOwner("alice", "Alice"),
+      metadataBot: {
+        botId: "bot-a",
+        botScope: "team",
+        ownerMemberId: "alice",
+        dispatchedAt: "2026-12-01T00:00:00.000Z",
+        source: "dispatch",
+      },
+      serverBrief: {
+        workspaceId: "ws_4",
+        participants: [
+          {
+            botId: "bot-b",
+            hasActiveAgent: false,
+            activeAgentLastActivityAt: null,
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T02:00:00.000Z",
+            lastActivityAt: "2026-12-01T06:00:00.000Z",
+            isDeleted: false,
+          },
+        ],
+      },
+      botCatalogById: catalog,
+      catalogKnown: true,
+      actingMemberId: "bob",
+    })!;
+    expect(fallbackInitial.primaryBotId).toBe("bot-a");
+
+    // Personal bot metadata is hidden from teammates (fail-closed)
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: makeMemberOwner("alice", "Alice"),
+        metadataBot: {
+          botId: "alice-secret",
+          botName: "Alice Secret",
+          botScope: "personal",
+          ownerMemberId: "alice",
+          dispatchedAt: "2026-12-01T00:00:00.000Z",
+          source: "dispatch",
+        },
+        catalogKnown: true,
+        actingMemberId: "bob",
+      }),
+    ).toBeNull();
+
+    // Legacy metadata lacking botScope fails closed when not in catalog or serverBrief
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: makeMemberOwner("alice", "Alice"),
+        metadataBot: {
+          botId: "unknown-legacy",
+          dispatchedAt: "2026-12-01T00:00:00.000Z",
+          source: "dispatch",
+        },
+        catalogKnown: true,
+        actingMemberId: "bob",
+      }),
+    ).toBeNull();
+  });
+
+  it("groups by dispatched bot without duplicate rows, orders deleted/system/manual tail, unifies quickFilter bot, and indexes bot search tokens", () => {
+    const wsActive = makeItem({
+      workspaceId: "ws_active",
+      owner: makeMemberOwner("alice", "Alice"),
+      botAttribution: resolveWorkspaceBotAttribution({
+        owner: makeMemberOwner("alice", "Alice"),
+        metadataBot: {
+          botId: "bot-a",
+          botName: "Alpha Bot",
+          botShortName: "AB",
+          botScope: "team",
+          ownerMemberId: "alice",
+          dispatchedAt: "2026-12-01T00:00:00.000Z",
+          source: "create_workspace",
+        },
+        serverBrief: {
+          workspaceId: "ws_active",
+          participants: [
+            {
+              botId: "bot-b",
+              botName: "Beta Bot",
+              botShortName: "BB",
+              hasActiveAgent: true,
+              activeAgentLastActivityAt: "2026-12-01T03:00:00.000Z",
+              hasActiveTask: false,
+              activeTaskUpdatedAt: null,
+              firstSeenAt: "2026-12-01T01:00:00.000Z",
+              lastActivityAt: "2026-12-01T03:00:00.000Z",
+              isDeleted: false,
+            },
+          ],
+        },
+        catalogKnown: false,
+        actingMemberId: "alice",
+      }),
+    });
+    const wsDeleted = makeItem({
+      workspaceId: "ws_del",
+      owner: makeMemberOwner("alice", "Alice"),
+      botAttribution: resolveWorkspaceBotAttribution({
+        owner: makeMemberOwner("alice", "Alice"),
+        serverBrief: {
+          workspaceId: "ws_del",
+          participants: [
+            {
+              botId: "bot-old",
+              botName: "Old Bot",
+              hasActiveAgent: false,
+              activeAgentLastActivityAt: null,
+              hasActiveTask: false,
+              activeTaskUpdatedAt: null,
+              firstSeenAt: "2026-11-01T00:00:00.000Z",
+              lastActivityAt: "2026-11-01T00:00:00.000Z",
+              isDeleted: true,
+            },
+          ],
+        },
+        catalogKnown: true,
+        actingMemberId: "alice",
+      }),
+    });
+    const wsSys = makeItem({
+      workspaceId: "ws_sys",
+      owner: {
+        id: "system-bot",
+        name: "System Bot",
+        email: "bot@acme.dev",
+        kind: "bot",
+        assignedAt: "2026-12-01T00:00:00.000Z",
+      },
+      botAttribution: {
+        primaryBotId: null,
+        primaryBot: null,
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: true,
+      },
+    });
+    const wsManual = makeItem({
+      workspaceId: "ws_manual",
+      owner: makeMemberOwner("bob", "Bob"),
+      botAttribution: null,
+    });
+
+    const sections = groupSidebarItems({
+      items: [wsManual, wsSys, wsDeleted, wsActive],
+      groupBy: "bot",
+      sortBy: "recent",
+      actingMemberId: "alice",
+    });
+
+    expect(sections.map((s) => s.id)).toEqual([
+      "bot:bot-b",
+      "bot:bot-old",
+      `bot:${SIDEBAR_BOT_SYSTEM_KEY}`,
+      `bot:${SIDEBAR_BOT_MANUAL_KEY}`,
+    ]);
+    expect(sections.map((s) => s.kind)).toEqual([
+      "dispatched_bot",
+      "dispatched_bot",
+      "dispatched_bot",
+      "manual_no_bot",
+    ]);
+    // Every workspace renders strictly once
+    expect(sections.flatMap((s) => s.items.map((i) => i.workspaceId))).toHaveLength(4);
+
+    // Unified quickFilter: "bot" includes both dispatched team bot and system-bot
+    expect(matchesQuickFilter(wsActive, "bot", "alice")).toBe(true);
+    expect(matchesQuickFilter(wsSys, "bot", "alice")).toBe(true);
+    expect(matchesQuickFilter(wsManual, "bot", "alice")).toBe(false);
+
+    // Search tokens cover bot:<id>, bot name, and shortName
+    expect(matchesSidebarSearch(wsActive, "bot:bot-a")).toBe(true);
+    expect(matchesSidebarSearch(wsActive, "alpha")).toBe(true);
+    expect(matchesSidebarSearch(wsActive, "bb")).toBe(true);
+  });
+
+  it("enforces fail-closed isMetaBotVisibleToActor and authoritative botCatalog gating in resolveWorkspaceBotAttribution (HIGH-1)", () => {
+    const missingScopeMeta = {
+      botId: "legacy-no-scope",
+      botName: "Legacy Bot",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "dispatch" as const,
+    };
+    const personalMeta = {
+      botId: "alice-personal",
+      botName: "Alice Helper",
+      botScope: "personal" as const,
+      ownerMemberId: "alice",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "create_workspace" as const,
+    };
+    const staleTeamMeta = {
+      botId: "narrowed-bot",
+      botName: "Narrowed Bot",
+      botShortName: "Nrw",
+      botScope: "team" as const,
+      ownerMemberId: "alice",
+      teamSlug: "release",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "create_workspace" as const,
+    };
+    const openTeamMeta = {
+      botId: "open-team-bot",
+      botName: "Open Bot",
+      botScope: "team" as const,
+      ownerMemberId: "alice",
+      teamSlug: null,
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "dispatch" as const,
+    };
+
+    // Missing botScope always fails closed
+    expect(isMetaBotVisibleToActor(missingScopeMeta, "alice", ["release"])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, null, [])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, "bob", ["release"])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, "alice", [])).toBe(true);
+    expect(isMetaBotVisibleToActor(staleTeamMeta, "bob", ["infra"])).toBe(false);
+    expect(isMetaBotVisibleToActor(staleTeamMeta, "carol", ["release"])).toBe(true);
+    expect(isMetaBotVisibleToActor(openTeamMeta, "bob", ["infra"])).toBe(true);
+
+    // team -> personal narrowed bot: stale metadata still claims botScope="team",
+    // but authoritative catalogKnown=true omits it -> teammate MUST NOT see it.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: staleTeamMeta,
+        serverBrief: null,
+        botCatalogById: new Map(),
+        catalogKnown: true,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
+
+    // Deleted private bot with stale metadata while catalogKnown=true -> dropped.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: personalMeta,
+        serverBrief: null,
+        botCatalogById: new Map(),
+        catalogKnown: true,
+        actingMemberId: "alice",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
+
+    // Live visible bot with bot_create_workspace-only (no tasks/serverBrief, present in botCatalog) -> visible.
+    const liveOnly = resolveWorkspaceBotAttribution({
+      owner: null,
+      metadataBot: staleTeamMeta,
+      serverBrief: null,
+      botCatalogById: new Map([
+        [
+          "narrowed-bot",
+          {
+            botId: "narrowed-bot",
+            name: "Narrowed Bot",
+            shortName: "Nrw",
+            scope: "team",
+            ownerMemberId: "alice",
+            teamSlug: "release",
+          },
+        ],
+      ]),
+      catalogKnown: true,
+      actingMemberId: "carol",
+      actingMemberTeams: ["release"],
+    });
+    expect(liveOnly?.primaryBotId).toBe("narrowed-bot");
+
+    // Legacy daemon (catalogKnown=false): falls back to fail-closed isMetaBotVisibleToActor.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: staleTeamMeta,
+        serverBrief: null,
+        botCatalogById: null,
+        catalogKnown: false,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      })?.primaryBotId,
+    ).toBe("narrowed-bot");
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: missingScopeMeta,
+        serverBrief: null,
+        botCatalogById: null,
+        catalogKnown: false,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
+  });
+
+  it("reverses item order under sortDirection='desc' while keeping sortDirection='asc' identical to default", () => {
+    const alice = makeMemberOwner("alice", "Alice");
+    const wsA = makeItem({
+      workspaceId: "ws_a",
+      title: "Alpha",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 1_000,
+      lastActivityAtMs: 2_000,
+      lastInteractionAtMs: 2_000,
+    });
+    const wsB = makeItem({
+      workspaceId: "ws_b",
+      title: "Beta",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 3_000,
+      lastActivityAtMs: 5_000,
+      lastInteractionAtMs: 5_000,
+    });
+    const wsC = makeItem({
+      workspaceId: "ws_c",
+      title: "Gamma",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 2_000,
+      lastActivityAtMs: 3_500,
+      lastInteractionAtMs: 3_500,
+    });
+    const items = [wsA, wsB, wsC];
+
+    for (const sortBy of ["recent", "name", "newest"] as const) {
+      const defaultOrder = sortSidebarItems(items, sortBy).map((i) => i.workspaceId);
+      const ascOrder = sortSidebarItems(items, sortBy, "asc").map((i) => i.workspaceId);
+      const descOrder = sortSidebarItems(items, sortBy, "desc").map((i) => i.workspaceId);
+      expect(ascOrder).toEqual(defaultOrder);
+      expect(descOrder).toEqual([...defaultOrder].reverse());
+    }
+
+    const groupedAsc = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "name",
+      sortDirection: "asc",
+      actingMemberId: "alice",
+    });
+    const groupedDesc = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(groupedAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_b", "ws_c"]);
+    expect(groupedDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_c", "ws_b", "ws_a"]);
+
+    const pinnedItems = [
+      makeItem({ ...wsA, pinned: true }),
+      makeItem({ ...wsB, pinned: true }),
+      makeItem({ ...wsC, pinned: true }),
+    ];
+    expect(
+      buildPinnedSection(pinnedItems, "recent", undefined, "asc").pinnedSection?.items.map(
+        (i) => i.workspaceId,
+      ),
+    ).toEqual(["ws_b", "ws_c", "ws_a"]);
+    expect(
+      buildPinnedSection(pinnedItems, "recent", undefined, "desc").pinnedSection?.items.map(
+        (i) => i.workspaceId,
+      ),
+    ).toEqual(["ws_a", "ws_c", "ws_b"]);
+
+    const treeDesc = buildProjectGroupTree({
+      items,
+      groupsDoc: { groups: [], membership: {}, projectOrder: [] },
+      sortBy: "newest",
+      sortDirection: "desc",
+    });
+    expect(treeDesc.ungroupedProjects[0]?.items.map((i) => i.workspaceId)).toEqual([
+      "ws_a",
+      "ws_c",
+      "ws_b",
+    ]);
+  });
+
+  it("keeps pinned items ahead of unpinned under sortDirection='desc' and reverses across all groupBy modes and manualOrder fallback", () => {
+    const alice = makeMemberOwner("alice", "Alice");
+    const pinnedA = makeItem({
+      workspaceId: "p_a",
+      title: "Pinned Alpha",
+      pinned: true,
+      owner: alice,
+      createdAtMs: 1_000,
+      lastActivityAtMs: 1_000,
+      lastInteractionAtMs: 1_000,
+    });
+    const pinnedZ = makeItem({
+      workspaceId: "p_z",
+      title: "Pinned Zeta",
+      pinned: true,
+      owner: alice,
+      createdAtMs: 2_000,
+      lastActivityAtMs: 2_000,
+      lastInteractionAtMs: 2_000,
+    });
+    const unpinnedB = makeItem({
+      workspaceId: "u_b",
+      title: "Unpinned Beta",
+      pinned: false,
+      owner: alice,
+      createdAtMs: 3_000,
+      lastActivityAtMs: 3_000,
+      lastInteractionAtMs: 3_000,
+    });
+    const unpinnedY = makeItem({
+      workspaceId: "u_y",
+      title: "Unpinned Yonder",
+      pinned: false,
+      owner: alice,
+      createdAtMs: 4_000,
+      lastActivityAtMs: 4_000,
+      lastInteractionAtMs: 4_000,
+    });
+
+    const mixedDesc = sortSidebarItems([unpinnedB, pinnedA, unpinnedY, pinnedZ], "name", "desc");
+    expect(mixedDesc.map((i) => i.workspaceId)).toEqual(["p_z", "p_a", "u_y", "u_b"]);
+
+    // groupBy: "none" (flat)
+    const flatAsc = groupSidebarItems({
+      items: [unpinnedB, unpinnedY],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "asc",
+      actingMemberId: "alice",
+    });
+    const flatDesc = groupSidebarItems({
+      items: [unpinnedB, unpinnedY],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(flatAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["u_b", "u_y"]);
+    expect(flatDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["u_y", "u_b"]);
+
+    // groupBy: "bot" (dispatched bot, system bot, and manual)
+    const bot1 = makeItem({
+      workspaceId: "b_1",
+      title: "Alpha",
+      hostId: "h1",
+      labels: ["Bug"],
+      agentStatus: "idle",
+      owner: alice,
+      botAttribution: {
+        primaryBotId: "bot-a",
+        primaryBot: {
+          botId: "bot-a",
+          name: "Bot A",
+          isInitial: true,
+          hasActiveAgent: false,
+          hasActiveTask: false,
+          activeAtMs: 0,
+          firstSeenAtMs: 1_000,
+          lastActivityAtMs: 1_000,
+        },
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: false,
+      },
+    });
+    const bot2 = makeItem({
+      ...bot1,
+      workspaceId: "b_2",
+      title: "Beta",
+    });
+    const sys1 = makeItem({
+      workspaceId: "s_1",
+      title: "Sys A",
+      owner: createSystemBotOwnerMetadata(),
+      botAttribution: {
+        primaryBotId: null,
+        primaryBot: null,
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: true,
+      },
+    });
+    const sys2 = makeItem({
+      ...sys1,
+      workspaceId: "s_2",
+      title: "Sys B",
+    });
+    const man1 = makeItem({
+      workspaceId: "m_1",
+      title: "Man A",
+      owner: alice,
+      botAttribution: null,
+    });
+    const man2 = makeItem({
+      workspaceId: "m_2",
+      title: "Man B",
+      owner: alice,
+      botAttribution: null,
+    });
+
+    const botDesc = groupSidebarItems({
+      items: [bot1, bot2, sys1, sys2, man1, man2],
+      groupBy: "bot",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(botDesc.find((s) => s.id === "bot:bot-a")?.items.map((i) => i.workspaceId)).toEqual([
+      "b_2",
+      "b_1",
+    ]);
+    expect(
+      botDesc
+        .find((s) => s.id === `bot:${SIDEBAR_BOT_SYSTEM_KEY}`)
+        ?.items.map((i) => i.workspaceId),
+    ).toEqual(["s_2", "s_1"]);
+    expect(
+      botDesc
+        .find((s) => s.id === `bot:${SIDEBAR_BOT_MANUAL_KEY}`)
+        ?.items.map((i) => i.workspaceId),
+    ).toEqual(["m_2", "m_1"]);
+
+    // groupBy: "host", "pr", "status", "label"
+    for (const groupBy of ["host", "pr", "status", "label"] as const) {
+      const secAsc = groupSidebarItems({
+        items: [bot1, bot2],
+        groupBy,
+        sortBy: "name",
+        sortDirection: "asc",
+        actingMemberId: "alice",
+      });
+      const secDesc = groupSidebarItems({
+        items: [bot1, bot2],
+        groupBy,
+        sortBy: "name",
+        sortDirection: "desc",
+        actingMemberId: "alice",
+      });
+      expect(secAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["b_1", "b_2"]);
+      expect(secDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["b_2", "b_1"]);
+    }
+
+    // manualOrder: stored key stays ranked first, remaining items follow sortDirection="desc"
+    const ws1 = makeItem({ workspaceId: "ws_1", title: "Alpha", owner: alice });
+    const ws2 = makeItem({ workspaceId: "ws_2", title: "Beta", owner: alice });
+    const ws3 = makeItem({ workspaceId: "ws_3", title: "Gamma", owner: alice });
+    const manualDesc = groupSidebarItems({
+      items: [ws1, ws2, ws3],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+      manualOrder: true,
+      workspaceOrder: { flat: [ws2.key] },
+    });
+    expect(manualDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_2", "ws_3", "ws_1"]);
   });
 });

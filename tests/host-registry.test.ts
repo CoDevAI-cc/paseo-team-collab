@@ -34,11 +34,14 @@ import {
   isUnsupportedRpcError,
 } from "../client/federated-observability.js";
 import {
+  cacheBotName,
   callHostHandoffAnnotate,
   callHostHandoffClaim,
   callHostHandoffCreate,
   callHostHandoffDetail,
   callHostHandoffResolveAnnotation,
+  clearCachedBotNames,
+  getCachedBotName,
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
@@ -80,6 +83,7 @@ import {
   SIDEBAR_PREFS_STORAGE_KEY,
   toggleCollapsedGroup,
   togglePinnedWorkspace,
+  updateBotWorkbenchShowHiddenBots,
   updateSidebarPreferences,
   useDefaultMemberId,
   useSidebarPreferenceSelector,
@@ -617,6 +621,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       defaultMemberId: null,
       groupBy: "owner",
       sortBy: "recent",
+      sortDirection: "asc",
       pinnedKeys: [],
       pinnedOrder: [],
       manualOrder: false,
@@ -654,6 +659,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
         draftByThread: {},
         inspectorTabByBot: {},
         splitWidth: 1200,
+        showHiddenBots: false,
       },
       pinnedBotKeys: [],
       botOrder: [],
@@ -663,7 +669,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
@@ -790,6 +798,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
           projectKeys: [],
           labels: [],
           prStates: ["open"],
+          botIds: [],
         },
         updatedAt: "2026-11-28T10:00:00.000Z",
       },
@@ -880,6 +889,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
           projectKeys: [],
           labels: ["=urgent"],
           prStates: [],
+          botIds: [],
         },
         updatedAt: "2026-11-28T11:00:00.000Z",
       },
@@ -1115,6 +1125,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     let casValues: SidebarDevicePreferences = {
       groupBy: "pr",
       sortBy: "recent",
+      sortDirection: "asc",
       pinnedKeys: [],
       pinnedOrder: [],
       manualOrder: false,
@@ -1152,6 +1163,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
         draftByThread: {},
         inspectorTabByBot: {},
         splitWidth: 1200,
+        showHiddenBots: false,
       },
       pinnedBotKeys: [],
       botOrder: [],
@@ -1161,7 +1173,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
@@ -1247,6 +1261,62 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     updateSidebarPreferences({ defaultMemberId: null });
     expect(getDefaultMemberId()).toBeNull();
     expect(store.has(DEFAULT_MEMBER_STORAGE_KEY)).toBe(false);
+  });
+
+  it("preserves persisted botWorkbenchUi fields when reconciling a pre-hydration showHiddenBots patch", async () => {
+    vi.useRealTimers();
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    resetSidebarPreferencesForTests();
+
+    // Queue sparse showHiddenBots patch pre-hydration, then merge an unrelated patch
+    // so mergePendingLocalPatch executes with existing !== null.
+    updateBotWorkbenchShowHiddenBots(true);
+    updateSidebarPreferences({ stickyHeaders: false });
+
+    let casRevision = "rev_disk_1";
+    let casValues: SidebarDevicePreferences = {
+      ...getSidebarPreferences(),
+      stickyHeaders: true,
+      botWorkbenchUi: {
+        lastThreadByBot: { "srv-a:bot-1": "thr-42" },
+        draftByThread: { "srv-a:bot-1:thr-42": "unsent draft" },
+        inspectorTabByBot: { "srv-a:bot-1": "runtime" },
+        splitWidth: 920,
+        showHiddenBots: false,
+      },
+    };
+
+    const bridge = {
+      getSnapshot: () => ({
+        status: "ready" as const,
+        revision: casRevision,
+        values: casValues,
+      }),
+      save: async (values: SidebarDevicePreferences, expectedRevision: string) => {
+        if (expectedRevision !== casRevision) {
+          return false;
+        }
+        casValues = values;
+        casRevision = "rev_disk_2";
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    bindSidebarDeviceSettingsBridge(bridge);
+    await flushSidebarPreferencesWritesForTests();
+
+    const expectedWorkbenchUi = {
+      lastThreadByBot: { "srv-a:bot-1": "thr-42" },
+      draftByThread: { "srv-a:bot-1:thr-42": "unsent draft" },
+      inspectorTabByBot: { "srv-a:bot-1": "runtime" },
+      splitWidth: 920,
+      showHiddenBots: true,
+    };
+    expect(getSidebarPreferences().stickyHeaders).toBe(false);
+    expect(casValues.stickyHeaders).toBe(false);
+    expect(getSidebarPreferences().botWorkbenchUi).toEqual(expectedWorkbenchUi);
+    expect(casValues.botWorkbenchUi).toEqual(expectedWorkbenchUi);
   });
 
   it("cleans up unmounted useSidebarPreferences bridges so remaining mounted component continues CAS saving with its live revision", async () => {
@@ -3350,12 +3420,36 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       getBotTaskFlow: async (input) => ({
         hostId: "srv_bot_reg",
         generatedAt: "2026-12-18T12:00:00.000Z",
-        rootTaskId: input.rootTaskId,
+        rootTaskId: input.rootTaskId ?? input.rootTaskIds?.[0] ?? "",
         rootTask: null,
         tasks: [],
         edges: [],
         lanes: [],
+        rootTaskIds: input.rootTaskIds ?? (input.rootTaskId ? [input.rootTaskId] : []),
       }),
+      listBotTasks: async (input) => {
+        openCalls.push({ kind: "listTasks", ...input });
+        return {
+          hostId: "srv_bot_reg",
+          tasks: [],
+          counts: {
+            total: 0,
+            active: 0,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+            receivedActive: 0,
+            outboundActive: 0,
+          },
+          legacyUnlinkedDelegations: [],
+        };
+      },
       openBotGraph: (params) => {
         openCalls.push({ kind: "graph", ...params });
       },
@@ -3391,6 +3485,8 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         threadId: "thr_main",
         actorMemberId: "jerry",
         inspectorTab: "soul",
+        tasksDirection: "outbound",
+        focusTaskId: "tsk_1",
       });
       expect(opened).toBe(true);
       expect(openCalls).toEqual([
@@ -3400,6 +3496,8 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
           threadId: "thr_main",
           actorMemberId: "jerry",
           inspectorTab: "soul",
+          tasksDirection: "outbound",
+          focusTaskId: "tsk_1",
         },
       ]);
 
@@ -3410,20 +3508,271 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         rootTaskId: "tsk_root",
       });
       expect(graphFlow?.rootTaskId).toBe("tsk_root");
+      const multiFlow = await entry!.getBotTaskFlow?.({
+        actorMemberId: "jerry",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
+      });
+      expect(multiFlow?.rootTaskIds).toEqual(["tsk_r1", "tsk_r2"]);
+      await entry!.listBotTasks?.({
+        actorMemberId: "jerry",
+        direction: "outbound",
+      });
+      expect(openCalls[1]).toEqual({
+        kind: "listTasks",
+        actorMemberId: "jerry",
+        direction: "outbound",
+      });
       const openedGraph = openHostBotGraph({
         hostId: "srv_bot_reg",
         tab: "task_flow",
         rootTaskId: "tsk_root",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
       expect(openedGraph).toBe(true);
-      expect(openCalls[1]).toEqual({
+      expect(openCalls[2]).toEqual({
         kind: "graph",
         hostId: "srv_bot_reg",
         tab: "task_flow",
         rootTaskId: "tsk_root",
+        rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("caches bot names per host with botId fallback via listBots, getBot, and openHostBotWorkbench", async () => {
+    clearCachedBotNames();
+    const reg = registerTeamCollabHost({
+      hostId: "srv_cache_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "srv_cache_a",
+        bots: [
+          {
+            hostId: "srv_cache_a",
+            bot: { id: "bot-1", name: "Alpha on A" },
+          } as never,
+        ],
+      }),
+      getBot: async () => ({
+        found: true,
+        summary: {
+          hostId: "srv_cache_b",
+          bot: { id: "bot-1", name: "Alpha on B" },
+        } as never,
+      }),
+      openBotWorkbench: () => {},
+    });
+
+    try {
+      const entry = getTeamCollabHostEntry("srv_cache_a")!;
+      await entry.listBots!({});
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName(undefined, "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName("srv_unknown", "bot-1")).toBe("Alpha on A");
+
+      await entry.getBot!({ botId: "bot-1" });
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBe("Alpha on A");
+      expect(getCachedBotName("srv_cache_b", "bot-1")).toBe("Alpha on B");
+      expect(getCachedBotName(null, "bot-1")).toBe("Alpha on B");
+
+      openHostBotWorkbench({
+        hostId: "srv_cache_c",
+        botId: "bot-2",
+        botName: "  Gamma  ",
+      });
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBe("Gamma");
+      expect(getCachedBotName("other", "bot-2")).toBe("Gamma");
+
+      cacheBotName("srv_cache_c", "bot-2", "Gamma Updated");
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBe("Gamma Updated");
+
+      clearCachedBotNames();
+      expect(getCachedBotName("srv_cache_a", "bot-1")).toBeNull();
+      expect(getCachedBotName("srv_cache_c", "bot-2")).toBeNull();
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("merges partial workspaceBots, keys in-flight full snapshots by actor, and drops out-of-order responses", async () => {
+    const makeBaseSnap = (
+      workspaceBots: TeamCollabSidebarSnapshotOutput["workspaceBots"],
+      botCatalog?: TeamCollabSidebarSnapshotOutput["botCatalog"],
+    ): TeamCollabSidebarSnapshotOutput => ({
+      hostId: "srv_bot_race",
+      members: [],
+      policies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+      workspaceBots,
+      ...(botCatalog !== undefined ? { botCatalog } : {}),
+      labelColors: [],
+      savedViews: [],
+      memberPrefs: [],
+    });
+
+    let resolveAlice!: (snap: TeamCollabSidebarSnapshotOutput) => void;
+    let resolveBob!: (snap: TeamCollabSidebarSnapshotOutput) => void;
+    const callActors: Array<string | null | undefined> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_bot_race",
+      latestSnapshot: makeBaseSnap(
+        [
+          {
+            workspaceId: "ws_keep",
+            participants: [
+              {
+                botId: "keep-bot",
+                hasActiveAgent: false,
+                activeAgentLastActivityAt: null,
+                hasActiveTask: true,
+                activeTaskUpdatedAt: "2026-12-01T10:00:00.000Z",
+                firstSeenAt: "2026-12-01T09:00:00.000Z",
+                lastActivityAt: "2026-12-01T10:00:00.000Z",
+                isDeleted: false,
+              },
+            ],
+          },
+          {
+            workspaceId: "ws_replace",
+            participants: [
+              {
+                botId: "old-bot",
+                hasActiveAgent: false,
+                activeAgentLastActivityAt: null,
+                hasActiveTask: false,
+                activeTaskUpdatedAt: null,
+                firstSeenAt: "2026-12-01T08:00:00.000Z",
+                lastActivityAt: "2026-12-01T08:00:00.000Z",
+                isDeleted: false,
+              },
+            ],
+          },
+        ],
+        [
+          {
+            botId: "keep-bot",
+            name: "Keep Bot",
+            scope: "team",
+            ownerMemberId: "alice",
+          },
+        ],
+      ),
+      latestSnapshotActorKey: "alice",
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async (wsIds, options) => {
+        callActors.push(options?.actorMemberId);
+        if (wsIds && wsIds.length > 0) {
+          return makeBaseSnap([
+            {
+              workspaceId: "ws_replace",
+              participants: [
+                {
+                  botId: "new-bot",
+                  hasActiveAgent: true,
+                  activeAgentLastActivityAt: "2026-12-01T12:00:00.000Z",
+                  hasActiveTask: false,
+                  activeTaskUpdatedAt: null,
+                  firstSeenAt: "2026-12-01T11:00:00.000Z",
+                  lastActivityAt: "2026-12-01T12:00:00.000Z",
+                  isDeleted: false,
+                },
+              ],
+            },
+          ]);
+        }
+        return new Promise<TeamCollabSidebarSnapshotOutput>((resolve) => {
+          if (options?.actorMemberId === "alice") {
+            resolveAlice = resolve;
+          } else {
+            resolveBob = resolve;
+          }
+        });
+      },
+    });
+
+    try {
+      // 1. Partial snapshot merges workspaceBots by workspaceId and preserves botCatalog
+      await reg.entry.fetchSnapshot(["ws_replace"], { actorMemberId: "alice" });
+      const afterPartial = getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot;
+      expect(
+        afterPartial?.workspaceBots?.map((w) => [w.workspaceId, w.participants[0]?.botId]),
+      ).toEqual([
+        ["ws_keep", "keep-bot"],
+        ["ws_replace", "new-bot"],
+      ]);
+      expect(afterPartial?.botCatalog?.map((b) => b.botId)).toEqual(["keep-bot"]);
+
+      // 2. Concurrent fetches for alice and bob do NOT coalesce, and out-of-order alice reply is dropped
+      const pAlice = reg.entry.fetchSnapshot(undefined, { actorMemberId: "alice" });
+      const pBob = reg.entry.fetchSnapshot(undefined, { actorMemberId: "bob" });
+      expect(pAlice).not.toBe(pBob);
+      expect(callActors).toEqual(["alice", "alice", "bob"]);
+
+      // Bob finishes first (newer seq), then Alice finishes later (older seq)
+      resolveBob(
+        makeBaseSnap(
+          [
+            {
+              workspaceId: "ws_bob",
+              participants: [],
+            },
+          ],
+          [],
+        ),
+      );
+      await pBob;
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshotActorKey).toBe("bob");
+      expect(
+        getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot?.workspaceBots?.map(
+          (w) => w.workspaceId,
+        ),
+      ).toEqual(["ws_bob"]);
+
+      resolveAlice(
+        makeBaseSnap(
+          [
+            {
+              workspaceId: "ws_stale_alice",
+              participants: [],
+            },
+          ],
+          [
+            {
+              botId: "alice-secret",
+              name: "Alice Secret",
+              scope: "personal",
+              ownerMemberId: "alice",
+            },
+          ],
+        ),
+      );
+      await pAlice;
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshotActorKey).toBe("bob");
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot?.botCatalog).toEqual([]);
     } finally {
       reg.dispose();
     }

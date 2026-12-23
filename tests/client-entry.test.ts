@@ -1,12 +1,17 @@
 // @vitest-environment node
+import type { ComponentType } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { z } from "zod";
+import type { PluginButton, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 
 vi.mock("@getpaseo/plugin/client", () => {
   const noop = () => {};
   const noopAsync = async () => {};
   return {
-    defineTranslations: <T>(config: T) => config,
+    defineTranslations: <T>(config: T) => ({
+      ...config,
+      message: (key: string, params?: Record<string, unknown>) => ({ key, params }),
+    }),
     getPaseoClient: () => null,
     openExternalUrl: noopAsync,
     useAgents: () => [],
@@ -50,14 +55,121 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import contributeClient from "../index.client.js";
-import { getTeamCollabHostEntry, resetTeamCollabHostRegistry } from "../client/host-registry.js";
-import { TEAM_BOT_WORKBENCH_SCREEN_ID } from "../client/messages.js";
-import { resetSidebarPreferencesForTests } from "../client/web.js";
-import { DEFAULT_TEAM_COLLAB_SETTINGS, teamCollabSidebarSnapshotRpc } from "../shared/contracts.js";
+import {
+  DEFAULT_LOCAL_HOST_WAIT_MS,
+  cacheBotName,
+  clearCachedBotNames,
+  getCachedBotName,
+  getTeamCollabHostEntry,
+  publishSharedBotSummaries,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
+import {
+  TEAM_BOT_GRAPH_SCREEN_ID,
+  TEAM_BOT_LEARNING_SCREEN_ID,
+  TEAM_BOT_WORKBENCH_SCREEN_ID,
+  TEAM_HANDOFF_FILE_PANEL_ID,
+  TEAM_HANDOFF_PANEL_ID,
+  TEAM_LINKS_SCREEN_ID,
+  TEAM_SETTINGS_SCREEN_ID,
+  TEAM_USAGE_SCREEN_ID,
+} from "../client/messages.js";
+import { TASKS_HEADER_BUTTON_ID } from "../client/tasks-header-badge.js";
+import { resetSidebarPreferencesForTests, updateSidebarPreferences } from "../client/web.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_AGENT_BOTS_PANEL_ID,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  teamCollabBotsListRpc,
+  teamCollabSidebarSnapshotRpc,
+} from "../shared/contracts.js";
+import { makeBotRuntimeSummary } from "./helpers/bot-fixtures.js";
+import { SAMPLE_BOT_SUMMARY } from "./helpers/rnw-test-utils.js";
+import {
+  PASEO_CONTRIBUTION_ID_RE,
+  assertPaseoBareId,
+  assertPaseoButtonId,
+  assertPaseoContributionId,
+  createStrictPluginClientContext,
+  type StrictPluginClientContext,
+} from "./helpers/strict-plugin-client-context.js";
 
 type NotificationOpenHandler = Parameters<
   NonNullable<PluginClientContext["onNotificationOpen"]>
 >[0];
+
+function createTeamCollabRpcMock(extraHandler?: (contract: { name?: string }) => unknown) {
+  return vi.fn(async (contract: { name?: string }) => {
+    if (contract.name === teamCollabSidebarSnapshotRpc.name) {
+      return {
+        hostId: "srv_test",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
+          blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
+          allowSharedLocalCheckoutCommit:
+            DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
+          retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        labelColors: [],
+        savedViews: [],
+      };
+    }
+    const extra = extraHandler?.(contract);
+    if (extra !== undefined) {
+      return extra;
+    }
+    if (contract.name?.startsWith("settings.")) {
+      return { status: "missing" };
+    }
+    return {};
+  });
+}
+
+const StubComponent: ComponentType<any> = () => null;
+const ValidButton: PluginButton<PluginText> = {
+  title: "Valid button",
+  icon: "Bot",
+  behavior: {
+    kind: "action",
+    onPress: () => {},
+  },
+};
+
+const EXPECTED_COMMAND_CENTER_IDS = [
+  "team-collab-open-usage",
+  "team-collab-open-board",
+  "team-collab-open-audit",
+  "team-collab-open-handoff",
+  "team-collab-find-links",
+  "team-collab-open-settings",
+  "team-collab-sound-toggle-mute",
+  "team-collab-sound-dnd-30m",
+  "team-collab-sound-dnd-1h",
+  "team-collab-sound-dnd-clear",
+  "team-collab-sound-open-settings",
+  "team-collab-naming-workspace",
+  "team-collab-naming-agent",
+  "team-collab-naming-open-settings",
+  "team-collab-open-bots",
+  "team-collab-open-bot-graph",
+  "team-collab-open-bot-learning",
+];
+
+const INVALID_CONTRIBUTION_IDS = [
+  "team-collab.bots.learning",
+  "foo.bar",
+  "UpperCase",
+  "has_underscore",
+  "",
+  "1starts-with-digit",
+];
 
 describe("index.client.tsx entry wiring", () => {
   afterEach(() => {
@@ -72,7 +184,6 @@ describe("index.client.tsx entry wiring", () => {
     resetSidebarPreferencesForTests();
 
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const capturedNotifHandlers: NotificationOpenHandler[] = [];
 
     const wireSnapshot = {
       entries: [],
@@ -105,38 +216,8 @@ describe("index.client.tsx entry wiring", () => {
       },
     };
 
-    const mockClient = {
-      rpc: vi.fn(async (contract: { name?: string }) => {
-        if (contract.name === teamCollabSidebarSnapshotRpc.name) {
-          return {
-            hostId: "srv_test",
-            members: [],
-            policies: {
-              enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
-              blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
-              allowSharedLocalCheckoutCommit:
-                DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
-              retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
-            },
-            memberToday: [],
-            workspaceUsage: [],
-            workspaceGuards: [],
-            labelColors: [],
-            savedViews: [],
-          };
-        }
-        if (contract.name?.startsWith("settings.")) {
-          return { status: "missing" };
-        }
-        return {};
-      }),
-      openScreen: vi.fn(),
-      openSettings: vi.fn(),
-      openPanel: vi.fn(),
-      onNotificationOpen: vi.fn((handler: NotificationOpenHandler) => {
-        capturedNotifHandlers.push(handler);
-        return () => {};
-      }),
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
       paseo: {
         providers: {
           snapshot: vi.fn(async () => wireSnapshot),
@@ -155,9 +236,9 @@ describe("index.client.tsx entry wiring", () => {
           })),
         },
       },
-    } as unknown as PluginClientContext;
+    });
 
-    const cleanup = contributeClient(mockClient);
+    const cleanup = contributeClient(harness.client);
     try {
       await vi.waitFor(() => {
         expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
@@ -185,8 +266,8 @@ describe("index.client.tsx entry wiring", () => {
       vi.useRealTimers();
 
       // Notification open routing (threadId, workspaceId, agentId, unrelated)
-      expect(capturedNotifHandlers).toHaveLength(1);
-      const handleOpen = capturedNotifHandlers[0]!;
+      expect(harness.registered.notificationOpenHandlers).toHaveLength(1);
+      const handleOpen = harness.registered.notificationOpenHandlers[0]!;
       const openScreenSpy = vi.fn();
       const openWorkspaceSpy = vi.fn();
       const openAgentSpy = vi.fn();
@@ -244,5 +325,763 @@ describe("index.client.tsx entry wiring", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("wires showTasksHeaderButton independently alongside team-collab-owner header button", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "ws_alpha", workspaceKind: "worktree" }],
+            subscription: { subscribe: () => () => {}, close: async () => {} },
+          })),
+        },
+      },
+    });
+
+    const cleanup = contributeClient(harness.client);
+    let ownerHandle!: ReturnType<typeof harness.registered.headerButtons.get> extends infer E
+      ? E extends { handle: infer H }
+        ? H
+        : never
+      : never;
+    try {
+      await vi.waitFor(() => {
+        expect(harness.registered.headerButtons.has("team-collab-owner:ws_alpha")).toBe(true);
+      });
+      ownerHandle = harness.registered.headerButtons.get("team-collab-owner:ws_alpha")!.handle;
+
+      // Default off: tasks header button must not be registered
+      expect(harness.registered.headerButtons.has(`${TASKS_HEADER_BUTTON_ID}:ws_alpha`)).toBe(
+        false,
+      );
+
+      // Flipping preference on registers icon-only button alongside owner button
+      updateSidebarPreferences({ showTasksHeaderButton: true });
+      const tasksEntry = harness.registered.headerButtons.get(`${TASKS_HEADER_BUTTON_ID}:ws_alpha`);
+      expect(tasksEntry).toBeDefined();
+      const tasksHandle = tasksEntry!.handle;
+      const tasksCall = harness.spies.addHeaderButton.mock.calls.find(
+        (c) => (c[0] as { id: string }).id === TASKS_HEADER_BUTTON_ID,
+      );
+      expect(tasksCall).toBeDefined();
+      expect("label" in (tasksCall![0] as { button: Record<string, unknown> }).button).toBe(false);
+
+      // Updating intervention / drift counts updates title in place without removing or re-adding
+      const initialTasksCalls = harness.spies.addHeaderButton.mock.calls.filter(
+        (c) => (c[0] as { id: string }).id === TASKS_HEADER_BUTTON_ID,
+      ).length;
+      publishSharedBotSummaries([
+        makeBotRuntimeSummary({
+          hostId: "srv_test",
+          status: "needs_input",
+          needsInputCount: 1,
+          driftAlertTaskCount: 2,
+          threads: [],
+        }),
+      ]);
+      expect(
+        harness.spies.addHeaderButton.mock.calls.filter(
+          (c) => (c[0] as { id: string }).id === TASKS_HEADER_BUTTON_ID,
+        ).length,
+      ).toBe(initialTasksCalls);
+      expect(tasksHandle.update).toHaveBeenCalledTimes(1);
+
+      // Flipping preference off removes immediately while keeping owner button intact
+      updateSidebarPreferences({ showTasksHeaderButton: false });
+      expect(tasksHandle.remove).toHaveBeenCalledTimes(1);
+      expect(ownerHandle.remove).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+    expect(ownerHandle.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("excludes hidden bots from /bot slash command and prefers non-hidden bot in open-bots command with all-hidden fallback", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const hiddenBot = {
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "srv_test",
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "hidden-bg",
+        name: "Hidden BG",
+        shortName: "hbg",
+        hidden: true,
+      },
+    };
+    const visibleBot = {
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "srv_test",
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "visible-fg",
+        name: "Visible FG",
+        shortName: "vfg",
+        hidden: false,
+      },
+    };
+    let rpcBots = [hiddenBot, visibleBot];
+
+    const openScreenSpy = vi.fn();
+    const rpcSpy = createTeamCollabRpcMock((contract) => {
+      if (contract.name === teamCollabBotsListRpc.name) {
+        return { hostId: "srv_test", bots: rpcBots };
+      }
+      return undefined;
+    });
+
+    const harness = createStrictPluginClientContext({
+      rpc: rpcSpy,
+      openScreen: openScreenSpy,
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      const botSlash = harness.registered.slashCommands.get("bot")!;
+      if (botSlash.context !== "workspace") {
+        throw new Error("Expected /bot slash command to use workspace context");
+      }
+      const openBotsCmd = harness.registered.commandCenterItems.get("team-collab-open-bots")!;
+      if (!("onSelect" in openBotsCmd) || openBotsCmd.context !== "global") {
+        throw new Error("Expected team-collab-open-bots to be a global command with onSelect");
+      }
+
+      // 1. /bot "" opens first visible bot (skips hiddenBot at index 0)
+      await botSlash.onSubmit({
+        args: "",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      } as unknown as Parameters<typeof botSlash.onSubmit>[0]);
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
+      });
+
+      // 2. /bot list also opens first visible bot
+      await botSlash.onSubmit({
+        args: "list",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      } as unknown as Parameters<typeof botSlash.onSubmit>[0]);
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
+      });
+
+      // 3. /bot hbg (query targeting hidden bot) does NOT open hidden bot
+      openScreenSpy.mockClear();
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await botSlash.onSubmit({
+        args: "hbg",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      } as unknown as Parameters<typeof botSlash.onSubmit>[0]);
+      expect(openScreenSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("not found"));
+
+      // 4. open-bots command prefers visible-fg over hidden-bg
+      const cmdOpenSpy = vi.fn();
+      await openBotsCmd.onSelect({ openScreen: cmdOpenSpy } as unknown as Parameters<
+        typeof openBotsCmd.onSelect
+      >[0]);
+      expect(cmdOpenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg", botName: "Visible FG" },
+      });
+
+      // 5. When all bots are hidden, open-bots falls back to first hidden bot
+      rpcBots = [hiddenBot];
+      cmdOpenSpy.mockClear();
+      await openBotsCmd.onSelect({ openScreen: cmdOpenSpy } as unknown as Parameters<
+        typeof openBotsCmd.onSelect
+      >[0]);
+      expect(cmdOpenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "hidden-bg", botName: "Hidden BG" },
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("resolves dynamic workbench screen title from params.botName, cached bot names, or fallback message", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    clearCachedBotNames();
+
+    const openScreenSpy = vi.fn();
+    const rpcSpy = createTeamCollabRpcMock((contract) => {
+      if (contract.name === teamCollabBotsListRpc.name) {
+        return {
+          hostId: "srv_test",
+          bots: [
+            makeBotRuntimeSummary({
+              hostId: "srv_test",
+              bot: {
+                ...SAMPLE_BOT_SUMMARY.bot,
+                id: "bot-alpha",
+                name: "Alpha Cached",
+              },
+            }),
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    const harness = createStrictPluginClientContext({
+      rpc: rpcSpy,
+      openScreen: openScreenSpy,
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      const screen = harness.registered.screens.get(TEAM_BOT_WORKBENCH_SCREEN_ID)!;
+      expect(typeof screen.title).toBe("function");
+      const titleFn = screen.title as (params: Record<string, string>) => unknown;
+
+      // 1. Default fallback message when neither params.botName nor cache is populated
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toEqual({
+        key: "bots.workbenchTitle",
+        params: undefined,
+      });
+
+      // 2. listBots populates cache; titleFn and openBotWorkbench both pick up cached name
+      const entry = getTeamCollabHostEntry("srv_test")!;
+      await entry.listBots!({});
+      expect(getCachedBotName("srv_test", "bot-alpha")).toBe("Alpha Cached");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toBe("Alpha Cached");
+      expect(titleFn({ botId: "bot-alpha" })).toBe("Alpha Cached");
+
+      entry.openBotWorkbench!({ hostId: "srv_test", botId: "bot-alpha" });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "bot-alpha", botName: "Alpha Cached" },
+      });
+
+      // 3. Explicit params.botName overrides cache and updates cache via openBotWorkbench
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha", botName: "Explicit Name" })).toBe(
+        "Explicit Name",
+      );
+      entry.openBotWorkbench!({
+        hostId: "srv_test",
+        botId: "bot-alpha",
+        botName: "  Fresh Bot Name  ",
+      });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "bot-alpha", botName: "Fresh Bot Name" },
+      });
+      expect(getCachedBotName("srv_test", "bot-alpha")).toBe("Fresh Bot Name");
+
+      // 4. Clearing cache restores fallback title
+      clearCachedBotNames();
+      cacheBotName("other_host", "bot-beta", "Beta Bot");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-beta" })).toBe("Beta Bot");
+      expect(titleFn({ hostId: "srv_test", botId: "bot-alpha" })).toEqual({
+        key: "bots.workbenchTitle",
+        params: undefined,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("registers team-collab-bot-learning screen and command center entry", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      expect(TEAM_BOT_LEARNING_SCREEN_ID).toBe("team-collab-bot-learning");
+      expect(harness.registered.screens.has(TEAM_BOT_LEARNING_SCREEN_ID)).toBe(true);
+      for (const id of [
+        ...harness.registered.screens.keys(),
+        ...harness.registered.commandCenterItems.keys(),
+      ]) {
+        expect(id).toMatch(PASEO_CONTRIBUTION_ID_RE);
+      }
+      const learningCmd = harness.registered.commandCenterItems.get(
+        "team-collab-open-bot-learning",
+      );
+      expect(learningCmd).toBeDefined();
+      if (!learningCmd || !("onSelect" in learningCmd) || learningCmd.context !== "global") {
+        throw new Error(
+          "Expected team-collab-open-bot-learning to be a global command with onSelect",
+        );
+      }
+      expect(learningCmd.keywords).toEqual(
+        expect.arrayContaining(["learning", "evolution", "学习", "提案"]),
+      );
+      const openScreenSpy = vi.fn();
+      learningCmd.onSelect({ openScreen: openScreenSpy } as unknown as Parameters<
+        typeof learningCmd.onSelect
+      >[0]);
+      expect(openScreenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("registers every index.client.tsx contribution through strict validation and tears down cleanly", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    vi.useFakeTimers();
+    updateSidebarPreferences({ showTasksHeaderButton: true });
+
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "ws_alpha", workspaceKind: "worktree" }],
+            subscription: { subscribe: () => () => {}, close: async () => {} },
+          })),
+        },
+        agents: {
+          list: vi.fn(async () => ({
+            entries: [{ agent: { id: "ag_alpha", workspaceId: "ws_alpha" } }],
+            subscription: { subscribe: () => () => {}, close: async () => {} },
+          })),
+        },
+      },
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.advanceTimersByTimeAsync(DEFAULT_LOCAL_HOST_WAIT_MS);
+
+      expect([...harness.registered.sidebarViews.keys()]).toEqual(["team-collab-workspaces"]);
+      expect([...harness.registered.newWorkspaceItems.keys()]).toEqual(["team-collab-owner"]);
+      expect([...harness.registered.workspaceRowBadgeItems.keys()]).toEqual([
+        "team-collab-owner-badge",
+      ]);
+      expect([...harness.registered.screens.keys()]).toEqual([
+        TEAM_USAGE_SCREEN_ID,
+        TEAM_LINKS_SCREEN_ID,
+        TEAM_BOT_WORKBENCH_SCREEN_ID,
+        TEAM_BOT_GRAPH_SCREEN_ID,
+        TEAM_BOT_LEARNING_SCREEN_ID,
+      ]);
+      expect([...harness.registered.sidebarFooterItems.keys()]).toEqual([
+        "team-collab-usage-footer",
+      ]);
+      expect([...harness.registered.settingsScreens.keys()]).toEqual([TEAM_SETTINGS_SCREEN_ID]);
+      expect([...harness.registered.timelineRenderers.keys()]).toEqual([
+        `${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND}/${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION}`,
+        `${TEAM_COLLAB_BOT_TASK_TIMELINE_KIND}/${TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION}`,
+      ]);
+      expect([...harness.registered.composerItems.keys()]).toEqual([
+        "team-collab-agent-bots-composer",
+      ]);
+      expect([...harness.registered.agentPanels.keys()]).toEqual([TEAM_COLLAB_AGENT_BOTS_PANEL_ID]);
+      expect([...harness.registered.workspacePanels.keys()]).toEqual([TEAM_HANDOFF_PANEL_ID]);
+      expect([...harness.registered.filePanels.keys()]).toEqual([TEAM_HANDOFF_FILE_PANEL_ID]);
+      expect([...harness.registered.commandCenterItems.keys()]).toEqual(
+        EXPECTED_COMMAND_CENTER_IDS,
+      );
+      expect([...harness.registered.slashCommands.keys()]).toEqual([
+        "handoff",
+        "iam",
+        "sound",
+        "autoname",
+        "bot",
+      ]);
+      expect([...harness.registered.headerButtons.keys()]).toEqual([
+        "team-collab-owner:ws_alpha",
+        `${TASKS_HEADER_BUTTON_ID}:ws_alpha`,
+      ]);
+      expect([...harness.registered.composerPills.keys()]).toEqual([
+        "team-collab-claim:ws_alpha:ag_alpha",
+      ]);
+      expect(harness.registered.notificationOpenHandlers).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+
+    expect(harness.registered.sidebarViews.size).toBe(0);
+    expect(harness.registered.newWorkspaceItems.size).toBe(0);
+    expect(harness.registered.workspaceRowBadgeItems.size).toBe(0);
+    expect(harness.registered.screens.size).toBe(0);
+    expect(harness.registered.sidebarFooterItems.size).toBe(0);
+    expect(harness.registered.settingsScreens.size).toBe(0);
+    expect(harness.registered.timelineRenderers.size).toBe(0);
+    expect(harness.registered.composerItems.size).toBe(0);
+    expect(harness.registered.agentPanels.size).toBe(0);
+    expect(harness.registered.workspacePanels.size).toBe(0);
+    expect(harness.registered.filePanels.size).toBe(0);
+    expect(harness.registered.commandCenterItems.size).toBe(0);
+    expect(harness.registered.slashCommands.size).toBe(0);
+    expect(harness.registered.headerButtons.size).toBe(0);
+    expect(harness.registered.composerPills.size).toBe(0);
+    expect(harness.registered.notificationOpenHandlers).toHaveLength(0);
+  });
+});
+
+interface ContributionIdTestCase {
+  method: string;
+  label: string;
+  invoke: (client: StrictPluginClientContext, id: string) => void;
+}
+
+const CONTRIBUTION_ID_CASES: readonly ContributionIdTestCase[] = [
+  {
+    method: "addScreen",
+    label: "screen id",
+    invoke: (client, id) => {
+      client.addScreen({ id, title: "Screen", Component: StubComponent });
+    },
+  },
+  {
+    method: "addCommandCenterItem",
+    label: "Command Center item id",
+    invoke: (client, id) => {
+      client.addCommandCenterItem({
+        id,
+        title: "Command",
+        icon: "Bot",
+        context: "global",
+        onSelect: () => {},
+      });
+    },
+  },
+  {
+    method: "addSidebarView",
+    label: "sidebar view id",
+    invoke: (client, id) => {
+      client.addSidebarView({ id, title: "Sidebar View", Component: StubComponent });
+    },
+  },
+  {
+    method: "addSidebarItem (id)",
+    label: "sidebar item id",
+    invoke: (client, id) => {
+      client.addSidebarItem({ id, title: "Legacy Item", icon: "Bot", surface: "valid-surface" });
+    },
+  },
+  {
+    method: "addSidebarItem (surface)",
+    label: "sidebar surface id",
+    invoke: (client, id) => {
+      client.addSidebarItem({ id: "valid-item", title: "Legacy Item", icon: "Bot", surface: id });
+    },
+  },
+  {
+    method: "addSidebarHeaderItem",
+    label: "sidebar header item id",
+    invoke: (client, id) => {
+      client.addSidebarHeaderItem({ id, title: "Header Item", Component: StubComponent });
+    },
+  },
+  {
+    method: "addSidebarFooterItem",
+    label: "sidebar footer item id",
+    invoke: (client, id) => {
+      client.addSidebarFooterItem({ id, title: "Footer Item", Component: StubComponent });
+    },
+  },
+  {
+    method: "addSidebarFooterIcon",
+    label: "sidebar footer item id",
+    invoke: (client, id) => {
+      client.addSidebarFooterIcon({ id, title: "Footer Icon", Component: StubComponent });
+    },
+  },
+  {
+    method: "addSettingsScreen",
+    label: "settings screen id",
+    invoke: (client, id) => {
+      client.addSettingsScreen({ id, title: "Settings", icon: "Users", Component: StubComponent });
+    },
+  },
+  {
+    method: "addWorkspacePanel",
+    label: "workspace panel id",
+    invoke: (client, id) => {
+      client.addWorkspacePanel({ id, title: "WS Panel", icon: "Bot", Component: StubComponent });
+    },
+  },
+  {
+    method: "addAgentPanel",
+    label: "workspace panel id",
+    invoke: (client, id) => {
+      client.addAgentPanel({ id, title: "Agent Panel", icon: "Bot", Component: StubComponent });
+    },
+  },
+  {
+    method: "addFilePanel",
+    label: "file panel id",
+    invoke: (client, id) => {
+      client.addFilePanel({
+        id,
+        title: "File Panel",
+        icon: "File",
+        files: { extensions: ["md"] },
+        Component: StubComponent,
+      });
+    },
+  },
+  {
+    method: "addComposerItem",
+    label: "composer item id",
+    invoke: (client, id) => {
+      client.addComposerItem({ id, Component: StubComponent });
+    },
+  },
+  {
+    method: "addComposerPillItem",
+    label: "composer pill item id",
+    invoke: (client, id) => {
+      client.addComposerPillItem({ id, title: "Pill Item", Component: StubComponent });
+    },
+  },
+  {
+    method: "addComposerPill",
+    label: "plugin button id",
+    invoke: (client, id) => {
+      client.addComposerPill({ id, workspaceId: "ws_1", agentId: "ag_1", button: ValidButton });
+    },
+  },
+  {
+    method: "addHeaderButton",
+    label: "plugin button id",
+    invoke: (client, id) => {
+      client.addHeaderButton({ id, workspaceId: "ws_1", button: ValidButton });
+    },
+  },
+  {
+    method: "addNewWorkspaceItem",
+    label: "New workspace item id",
+    invoke: (client, id) => {
+      client.addNewWorkspaceItem({ id, Component: StubComponent });
+    },
+  },
+  {
+    method: "addWorkspaceRowBadgeItem",
+    label: "workspace row badge item id",
+    invoke: (client, id) => {
+      client.addWorkspaceRowBadgeItem({
+        id,
+        title: "Badge",
+        icon: "UserCheck",
+        Component: StubComponent,
+      });
+    },
+  },
+  {
+    method: "addSurface",
+    label: "screen id",
+    invoke: (client, id) => {
+      client.addSurface(id, StubComponent);
+    },
+  },
+  {
+    method: "addSlashCommand",
+    label: "client slash command name",
+    invoke: (client, id) => {
+      client.addSlashCommand({
+        name: id,
+        description: "Desc",
+        argumentHint: "arg",
+        context: "workspace",
+        onSubmit: () => {},
+      });
+    },
+  },
+  {
+    method: "addAttachmentSource",
+    label: "attachment source id",
+    invoke: (client, id) => {
+      client.addAttachmentSource({
+        id,
+        title: "Source",
+        icon: "Paperclip",
+        pickerTitle: "Pick",
+        searchPlaceholder: "Search",
+        search: { name: "team.collab.search" },
+      } as unknown as Parameters<StrictPluginClientContext["addAttachmentSource"]>[0]);
+    },
+  },
+  {
+    method: "addTheme",
+    label: "theme id",
+    invoke: (client, id) => {
+      client.addTheme({
+        id,
+        label: "Theme",
+      } as unknown as Parameters<StrictPluginClientContext["addTheme"]>[0]);
+    },
+  },
+  {
+    method: "addChatFooterItem",
+    label: "chat footer item id",
+    invoke: (client, id) => {
+      client.addChatFooterItem({ id, Component: StubComponent });
+    },
+  },
+  {
+    method: "addTimelineTransformer",
+    label: "timeline transformer id",
+    invoke: (client, id) => {
+      client.addTimelineTransformer({
+        id,
+        query: { itemType: "user_message" },
+        transform: () => undefined,
+      });
+    },
+  },
+  {
+    method: "addTimelineRenderer",
+    label: "timeline renderer kind",
+    invoke: (client, id) => {
+      client.addTimelineRenderer({
+        kind: id,
+        version: 1,
+        schema: z.object({}),
+        Component: StubComponent,
+      });
+    },
+  },
+];
+
+describe("strict PluginClientContext contribution ID validation", () => {
+  it.each(CONTRIBUTION_ID_CASES)(
+    "$method rejects dotted, uppercase, underscore, empty, and digit-leading IDs",
+    ({ label, invoke }) => {
+      const harness = createStrictPluginClientContext();
+      for (const badId of INVALID_CONTRIBUTION_IDS) {
+        expect(() => invoke(harness.client, badId)).toThrowError(`Invalid ${label}: ${badId}`);
+      }
+    },
+  );
+
+  it("explicitly rejects dotted, uppercase, and underscore IDs on addSidebarView", () => {
+    const harness = createStrictPluginClientContext();
+    expect(() =>
+      harness.client.addSidebarView({
+        id: "team-collab.workspaces",
+        title: "Workspaces",
+        Component: StubComponent,
+      }),
+    ).toThrowError("Invalid sidebar view id: team-collab.workspaces");
+    expect(() =>
+      harness.client.addSidebarView({
+        id: "TeamCollab",
+        title: "Workspaces",
+        Component: StubComponent,
+      }),
+    ).toThrowError("Invalid sidebar view id: TeamCollab");
+    expect(() =>
+      harness.client.addSidebarView({
+        id: "team_collab",
+        title: "Workspaces",
+        Component: StubComponent,
+      }),
+    ).toThrowError("Invalid sidebar view id: team_collab");
+  });
+
+  it("matches upstream requireBareId semantics on addAction and addKeybinding", () => {
+    const harness = createStrictPluginClientContext();
+    const removeAction = harness.client.addAction({
+      id: "list.next",
+      title: "Next",
+      context: "global",
+    });
+    const removeBinding = harness.client.addKeybinding({
+      id: "list.next-alt",
+      action: "list.next",
+      combo: "Cmd+J",
+    });
+    expect(harness.registered.actions.has("list.next")).toBe(true);
+    expect(harness.registered.keybindings.has("list.next-alt")).toBe(true);
+
+    for (const badBareId of ["List.Next", "list_next", ".leading-dot", "a..b", ""]) {
+      expect(() =>
+        harness.client.addAction({ id: badBareId, title: "Bad", context: "global" }),
+      ).toThrowError(`Invalid action id: ${badBareId}`);
+      expect(() =>
+        harness.client.addKeybinding({ id: badBareId, action: "list.next", combo: "Cmd+K" }),
+      ).toThrowError(`Invalid keybinding id: ${badBareId}`);
+    }
+
+    removeBinding();
+    removeAction();
+    expect(harness.registered.actions.size).toBe(0);
+    expect(harness.registered.keybindings.size).toBe(0);
+  });
+
+  it("rejects duplicate IDs, frees them on cleanup, and validates component types", () => {
+    const harness = createStrictPluginClientContext();
+
+    const removeScreen = harness.client.addScreen({
+      id: "valid-screen",
+      title: "Valid",
+      Component: StubComponent,
+    });
+    expect(() =>
+      harness.client.addScreen({
+        id: "valid-screen",
+        title: "Dup",
+        Component: StubComponent,
+      }),
+    ).toThrowError("Duplicate screen: valid-screen");
+    removeScreen();
+    expect(() =>
+      harness.client.addScreen({
+        id: "valid-screen",
+        title: "Re-added",
+        Component: StubComponent,
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      harness.client.addScreen({
+        id: "valid-id",
+        title: "Not a component",
+        Component: "nope" as unknown as ComponentType<any>,
+      }),
+    ).toThrowError("Screen valid-id is not a component");
+
+    expect(() =>
+      harness.client.addSidebarView({
+        id: "valid-view",
+        title: "Not a component",
+        Component: {} as unknown as ComponentType<any>,
+      }),
+    ).toThrowError("Sidebar view valid-view is not a component");
+
+    // Helper functions also enforce host trimming/non-trimming rules directly
+    expect(assertPaseoContributionId(" valid-id ", "screen id")).toBe("valid-id");
+    expect(() => assertPaseoButtonId(" valid-id ")).toThrowError(
+      "Invalid plugin button id:  valid-id ",
+    );
+    expect(assertPaseoBareId("decision.next", "action id")).toBe("decision.next");
+    harness.cleanupAll();
+    expect(harness.registered.screens.size).toBe(0);
   });
 });

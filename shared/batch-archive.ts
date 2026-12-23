@@ -352,9 +352,60 @@ export function summarizeBatchArchiveSelection(
   };
 }
 
+export interface PaseoArchiveWarningLike {
+  message?: unknown;
+  code?: unknown;
+  plugin?: unknown;
+}
+
+export interface PaseoWorkspaceArchiveOptionsLike {
+  force?: boolean;
+  requestId?: string;
+}
+
+export interface PaseoWorkspaceArchiveResultLike {
+  requestId?: string;
+  workspaceId?: string;
+  archivedAt?: string | null;
+  error?: unknown;
+  warnings?: readonly PaseoArchiveWarningLike[] | null;
+}
+
+interface PaseoWorkspaceRefArchiveLike {
+  archive?: (options?: PaseoWorkspaceArchiveOptionsLike) => Promise<unknown> | unknown;
+}
+
+interface PaseoWorkspacesApiArchiveLike {
+  archive?: (
+    workspaceId: string,
+    options?: PaseoWorkspaceArchiveOptionsLike,
+  ) => Promise<unknown> | unknown;
+  ref?: (workspaceId: string) => PaseoWorkspaceRefArchiveLike | null | undefined;
+}
+
+export function extractWorkspaceArchiveWarnings(
+  result: PaseoWorkspaceArchiveResultLike | null | undefined,
+): string[] {
+  if (!result || !Array.isArray(result.warnings)) {
+    return [];
+  }
+  const warnings: string[] = [];
+  for (const w of result.warnings) {
+    if (!w || typeof w !== "object") {
+      continue;
+    }
+    if (typeof w.message === "string" && w.message.trim().length > 0) {
+      warnings.push(w.message.trim());
+    } else if (typeof w.code === "string" && w.code.trim().length > 0) {
+      warnings.push(w.code.trim());
+    }
+  }
+  return warnings;
+}
+
 export function verifyWorkspaceArchiveResult(
-  result: { error?: unknown; archivedAt?: string | null } | null | undefined,
-): { ok: true; archivedAt: string } | { ok: false; error: string } {
+  result: PaseoWorkspaceArchiveResultLike | null | undefined,
+): { ok: true; archivedAt: string } | { ok: false; error: string; warnings?: string[] } {
   if (!result || typeof result !== "object") {
     return { ok: false, error: "Empty archive response" };
   }
@@ -377,5 +428,35 @@ export function verifyWorkspaceArchiveResult(
   if (typeof result.archivedAt === "string" && result.archivedAt.trim().length > 0) {
     return { ok: true, archivedAt: result.archivedAt.trim() };
   }
+  const warnings = extractWorkspaceArchiveWarnings(result);
+  if (warnings.length > 0) {
+    return { ok: false, error: warnings.join("; "), warnings };
+  }
   return { ok: false, error: "Workspace archive was not confirmed by daemon" };
+}
+
+export async function archiveWorkspaceWithOptions(
+  workspacesApi: unknown,
+  workspaceId: string,
+  options?: PaseoWorkspaceArchiveOptionsLike,
+): Promise<PaseoWorkspaceArchiveResultLike | undefined> {
+  if (!workspacesApi || typeof workspacesApi !== "object") {
+    return undefined;
+  }
+  const api = workspacesApi as PaseoWorkspacesApiArchiveLike;
+  if (typeof api.archive === "function") {
+    const res =
+      options !== undefined
+        ? await api.archive(workspaceId, options)
+        : await api.archive(workspaceId);
+    return res && typeof res === "object" ? (res as PaseoWorkspaceArchiveResultLike) : undefined;
+  }
+  if (typeof api.ref === "function") {
+    const wsRef = api.ref(workspaceId);
+    if (wsRef && typeof wsRef.archive === "function") {
+      const res = options !== undefined ? await wsRef.archive(options) : await wsRef.archive();
+      return res && typeof res === "object" ? (res as PaseoWorkspaceArchiveResultLike) : undefined;
+    }
+  }
+  return undefined;
 }

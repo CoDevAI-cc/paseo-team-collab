@@ -1,6 +1,6 @@
 import { Component, createElement, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Pressable, Text, View } from "react-native";
+import { Keyboard, Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type {
   PluginHostNavigationActions,
@@ -8,25 +8,30 @@ import type {
   PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
+import { BotEditorModal } from "../client/bot-editor-modal";
 import { BotGraphScreen } from "../client/bot-graph-screen";
+import { BotLearningTab } from "../client/bot-learning-tab";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
-import { setActiveTeamCollabBot } from "../client/host-registry";
+import { getCachedBotName, setActiveTeamCollabBot } from "../client/host-registry";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
+import { updateBotWorkbenchShowHiddenBots, updateSidebarPreferences } from "../client/web";
 import {
   getPreviewTheme,
   initShowcaseHostRegistry,
   setPreviewBotGraphNavigationHandler,
   setPreviewBotNavigationHandler,
 } from "./host";
+import type { BotGraphViewMode, BotTaskListDirection } from "../shared/contracts";
 import {
   buildShowcaseCrossHostProbe,
   SHOWCASE_BOTS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_MEMBERS,
 } from "./showcase";
+import { Icon } from "./ui";
 
 Reflect.set(globalThis, "global", globalThis);
 initShowcaseHostRegistry();
@@ -35,6 +40,8 @@ const win = Reflect.get(globalThis, "window") as { location: { search: string } 
 const ALLOWED_VIEWS = new Set([
   "sidebar",
   "bots",
+  "bot-editor",
+  "bot-learning",
   "bot-graph",
   "handoff",
   "board",
@@ -52,9 +59,39 @@ const rawWidth = Number(search.get("width"));
 const sidebarWidth =
   Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
 const activeBotParam = search.get("activeBot")?.trim() || null;
+const botIdParam = search.get("botId")?.trim() || null;
+const threadIdParam = search.get("threadId")?.trim() || null;
+const compactParam = search.get("compact") === "1";
+const rawPlatformParam = search.get("platform")?.trim() || "";
+let platformParam: "ios" | "android" | "web" = compactParam ? "ios" : "web";
+if (rawPlatformParam === "ios" || rawPlatformParam === "android" || rawPlatformParam === "web") {
+  platformParam = rawPlatformParam;
+}
+const keyboardParam = search.get("keyboard") === "1";
+const showHiddenBotsParam = search.get("showHiddenBots") === "1";
 const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
-const graphTabParam = search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
+const tasksDirectionRaw = search.get("tasksDirection")?.trim() || null;
+const tasksDirectionParam: BotTaskListDirection | undefined =
+  tasksDirectionRaw === "outbound" || tasksDirectionRaw === "received"
+    ? tasksDirectionRaw
+    : undefined;
+const graphTabParam: BotGraphViewMode =
+  search.get("tab")?.trim() === "topology" ? "topology" : "task_flow";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
+const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
+const graphRootTaskIdsParam = graphRootTaskIdsRaw
+  ? graphRootTaskIdsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(",")
+  : "";
+const graphTaskIdParam = search.get("taskId")?.trim() || null;
+const groupByParam = search.get("groupBy")?.trim() || null;
+if (view === "sidebar") {
+  updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
+  updateBotWorkbenchShowHiddenBots(showHiddenBotsParam);
+}
 if (activeBotParam) {
   const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
   if (matchedBot) {
@@ -72,16 +109,54 @@ const doc = Reflect.get(globalThis, "document") as {
 };
 doc.body.style.background = view === "logo" ? "transparent" : activeTheme.colors.surface0;
 
+if (keyboardParam) {
+  const originalAddListener = Keyboard.addListener?.bind(Keyboard);
+  const listenersByEvent = new Map<string, Set<() => void>>();
+  Keyboard.addListener = ((eventName: string, handler: () => void) => {
+    let bucket = listenersByEvent.get(eventName);
+    if (!bucket) {
+      bucket = new Set();
+      listenersByEvent.set(eventName, bucket);
+    }
+    bucket.add(handler);
+    const nativeSub = originalAddListener ? originalAddListener(eventName as never, handler) : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (eventName === "keyboardDidShow") {
+      timer = setTimeout(() => {
+        timer = null;
+        if (listenersByEvent.get("keyboardDidShow")?.has(handler)) {
+          handler();
+        }
+      }, 30);
+    }
+    return {
+      remove: () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        listenersByEvent.get(eventName)?.delete(handler);
+        nativeSub?.remove?.();
+      },
+    };
+  }) as typeof Keyboard.addListener;
+}
+
+let layoutHeight = 820;
+if (compactParam) {
+  layoutHeight = keyboardParam ? 540 : 844;
+}
+
 const desktopLayout: PluginHostProps["layout"] = {
-  compact: false,
-  platform: "web",
-  width: 1280,
-  height: 820,
+  compact: compactParam,
+  platform: platformParam,
+  width: compactParam ? 390 : 1280,
+  height: layoutHeight,
 } as unknown as PluginHostProps["layout"];
 
 const sidebarLayout: PluginHostProps["layout"] = {
-  compact: false,
-  platform: "web",
+  compact: compactParam,
+  platform: platformParam,
   width: sidebarWidth,
   height: 860,
 } as unknown as PluginHostProps["layout"];
@@ -112,22 +187,57 @@ function SingleView({
   botParams?: {
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: string;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   };
   graphParams?: {
     hostId: string;
     tab?: string;
     rootTaskId?: string;
+    rootTaskIds?: string;
+    taskId?: string;
     focusBotId?: string;
   };
 }) {
+  if (activeView === "bot-editor") {
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={activeTheme}
+          actorMemberId="alice"
+          defaultHostId="mac-studio-01"
+          initialTemplateId="custom"
+        />
+      </View>
+    );
+  }
+
+  if (activeView === "bot-learning") {
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotLearningTab
+          theme={activeTheme}
+          layout={desktopLayout}
+          host={macHost}
+          params={{ actorMemberId: "alice" }}
+          navigation={hostNavigation}
+        />
+      </View>
+    );
+  }
+
   if (activeView === "bot-graph") {
     const resolvedGraph = graphParams ?? {
       hostId: "mac-studio-01",
       tab: graphTabParam,
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
+      ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
+      ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
     };
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
@@ -143,19 +253,74 @@ function SingleView({
   }
 
   if (activeView === "bots") {
+    const matchedParamBot = botIdParam
+      ? SHOWCASE_BOTS.find((item) => item.bot.id === botIdParam)
+      : null;
+    const baseTarget = matchedParamBot
+      ? {
+          hostId: matchedParamBot.hostId,
+          botId: matchedParamBot.bot.id,
+          botName: matchedParamBot.bot.name,
+        }
+      : (botParams ?? {
+          hostId: "mac-studio-01",
+          botId: "release-conductor",
+          botName:
+            SHOWCASE_BOTS.find((item) => item.bot.id === "release-conductor")?.bot.name ??
+            undefined,
+        });
     const resolvedTarget = {
-      ...(botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" }),
+      ...baseTarget,
+      ...(threadIdParam && !botParams?.threadId ? { threadId: threadIdParam } : {}),
       ...(inspectorTabParam && !botParams?.inspectorTab ? { inspectorTab: inspectorTabParam } : {}),
+      ...(tasksDirectionParam && !botParams?.tasksDirection
+        ? { tasksDirection: tasksDirectionParam }
+        : {}),
     };
+    const simulatedHeaderTitle =
+      resolvedTarget.botName?.trim() ||
+      getCachedBotName(resolvedTarget.hostId, resolvedTarget.botId) ||
+      "Team Bot Workbench";
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
-        <BotWorkbenchScreen
-          theme={activeTheme}
-          layout={desktopLayout}
-          host={macHost}
-          params={resolvedTarget}
-          navigation={hostNavigation}
-        />
+        {compactParam ? (
+          <View
+            testID="preview-simulated-compact-header"
+            style={{
+              height: 60,
+              paddingTop: 12,
+              paddingHorizontal: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              backgroundColor: activeTheme.colors.surface1,
+              borderBottomWidth: 1,
+              borderBottomColor: activeTheme.colors.border,
+            }}
+          >
+            <Icon name="ChevronLeft" size={18} color={activeTheme.colors.foreground} />
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontSize: 16,
+                fontWeight: "600",
+                color: activeTheme.colors.foreground,
+              }}
+            >
+              {simulatedHeaderTitle}
+            </Text>
+          </View>
+        ) : null}
+        <View style={{ flex: 1, minHeight: 0 }}>
+          <BotWorkbenchScreen
+            theme={activeTheme}
+            layout={desktopLayout}
+            host={macHost}
+            params={resolvedTarget}
+            navigation={hostNavigation}
+          />
+        </View>
       </View>
     );
   }
@@ -266,6 +431,8 @@ const DEMO_TABS = [
   { id: "board", label: "Flow Board" },
   { id: "sidebar", label: "Team Sidebar" },
   { id: "bots", label: "Team Bots" },
+  { id: "bot-editor", label: "Create Bot" },
+  { id: "bot-learning", label: "Learning Proposals" },
   { id: "bot-graph", label: "Bot Graph" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
@@ -279,22 +446,31 @@ function PreviewApp() {
   const [botTarget, setBotTarget] = useState<{
     hostId: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     inspectorTab?: string;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }>({
     hostId: "mac-studio-01",
     botId: "release-conductor",
+    botName:
+      SHOWCASE_BOTS.find((item) => item.bot.id === "release-conductor")?.bot.name ?? undefined,
+    ...(tasksDirectionParam ? { tasksDirection: tasksDirectionParam } : {}),
   });
   const [graphTarget, setGraphTarget] = useState<{
     hostId: string;
     tab?: string;
     rootTaskId?: string;
+    rootTaskIds?: string;
+    taskId?: string;
     focusBotId?: string;
   }>({
     hostId: "mac-studio-01",
     tab: graphTabParam,
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
+    ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
+    ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
   });
 
   setPreviewBotNavigationHandler((target) => {
@@ -302,7 +478,14 @@ function PreviewApp() {
     setTab("bots");
   });
   setPreviewBotGraphNavigationHandler((target) => {
-    setGraphTarget(target);
+    setGraphTarget({
+      hostId: target.hostId,
+      ...(target.tab ? { tab: target.tab } : {}),
+      ...(target.rootTaskId ? { rootTaskId: target.rootTaskId } : {}),
+      ...(target.rootTaskIds?.length ? { rootTaskIds: target.rootTaskIds.join(",") } : {}),
+      ...(target.taskId ? { taskId: target.taskId } : {}),
+      ...(target.focusBotId ? { focusBotId: target.focusBotId } : {}),
+    });
     setTab("bot-graph");
   });
 

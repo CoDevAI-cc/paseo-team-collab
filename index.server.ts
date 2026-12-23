@@ -11,11 +11,16 @@ import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
 import { BotScheduler } from "./server/bot-scheduler.js";
 import { BotStore } from "./server/bot-store.js";
-import { BotTaskService } from "./server/bot-task-service.js";
+import { BotTaskService, pickTaskIdFromMetaAndLabels } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
+import { DecisionProxyService } from "./server/decision-proxy.js";
+import {
+  applyDispatchOpenBeforeGuard,
+  evaluateReadonlyDispatchPermissionGuard,
+} from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
   addWorkspaceHandoffAnnotation,
@@ -27,8 +32,10 @@ import {
   syncHandoffFileMirror,
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
+import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
+import { ModelRouter } from "./server/model-router.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
@@ -36,13 +43,17 @@ import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
+import { createProviderModeCapabilitiesReader } from "./shared/bot-model-picker.js";
 import {
   appearanceSettings,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  evaluateUnattendedChildModeGuard,
   extractDurablePreferenceCandidate,
+  getBotModePermissivenessRank,
   groupsSettings,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
@@ -54,6 +65,9 @@ import {
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
   resolveEffectiveAgentTitle,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_MODE_GUARD_META_KEY,
   teamBotsSettings,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
@@ -64,9 +78,15 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsHubBlueprintApplyRpc,
+  teamCollabBotsHubBlueprintPreviewRpc,
+  teamCollabBotsHubDetachRpc,
+  teamCollabBotsHubPromoteSkillRpc,
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
   teamCollabBotsKnowledgeReadRpc,
@@ -150,6 +170,7 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  TEAM_COLLAB_TASK_ID_META_KEY,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
@@ -162,7 +183,62 @@ import {
   isPersistentPermissionAction,
   type PermissionRequestLike,
 } from "./shared/permission-view.js";
-import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
+import {
+  classifyTurnStop,
+  extractTurnArtifacts,
+  hasTurnIdInTimeline,
+  readTimelineEntries,
+} from "./shared/turn-classifier.js";
+
+const TIMELINE_TURN_FALLBACK_LIMITS = [20, 50] as const;
+
+async function fetchTimelineForTurn(
+  handle: {
+    timeline?: {
+      refetch?: (opts: {
+        direction: "tail";
+        limit: number;
+        wholeTurns: boolean;
+      }) => Promise<unknown>;
+    };
+  },
+  turnId: string | null | undefined,
+  fallbackLimits: readonly number[] = TIMELINE_TURN_FALLBACK_LIMITS,
+): Promise<unknown> {
+  if (typeof handle.timeline?.refetch !== "function") {
+    return null;
+  }
+  const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
+  let page = await handle.timeline
+    .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+    .catch(() => null);
+  if (!cleanTurnId || hasTurnIdInTimeline(page, cleanTurnId)) {
+    return page;
+  }
+  let prevCount = readTimelineEntries(page).length;
+  const hasMore = Boolean((page as { pageInfo?: { hasMore?: boolean } } | null)?.pageInfo?.hasMore);
+  if (prevCount === 0 && !hasMore) {
+    return page;
+  }
+  for (const limit of fallbackLimits) {
+    const nextPage = await handle.timeline
+      .refetch({ direction: "tail", limit, wholeTurns: true })
+      .catch(() => null);
+    if (!nextPage) {
+      break;
+    }
+    page = nextPage;
+    if (hasTurnIdInTimeline(page, cleanTurnId)) {
+      return page;
+    }
+    const nextCount = readTimelineEntries(page).length;
+    if (nextCount <= prevCount) {
+      break;
+    }
+    prevCount = nextCount;
+  }
+  return page;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -263,6 +339,11 @@ export default function contribute(
   server: PluginServerContext,
   options?: ContributeTeamCollabOptions,
 ) {
+  const hostServicePaseo =
+    (server as { readonly paseo?: PluginHookContext["paseo"] }).paseo ?? null;
+  const supportsBlockingPermissionHook =
+    typeof (server as { registerAccessAuthenticator?: unknown }).registerAccessAuthenticator ===
+    "function";
   const settingsHandle = server.registerSettings(teamCollabSettings);
   server.registerSettings(groupsSettings);
   server.registerSettings(appearanceSettings);
@@ -315,6 +396,8 @@ export default function contribute(
     auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
+    decisionProxy: cachedSettings.decisionProxy,
+    botThreadTaskAutoArchiveHours: cachedSettings.botThreadTaskAutoArchiveHours,
   });
 
   const secretStore = new SecretStore({
@@ -335,7 +418,16 @@ export default function contribute(
     dataDir: secretStore.dataDir,
   });
   const botMemoryStore = new BotMemoryStore(botStore);
-  let latestPaseo: PluginHookContext["paseo"] | null = null;
+  let latestPaseo: PluginHookContext["paseo"] | null = hostServicePaseo;
+  function resolveServicePaseo(callerPaseo: PluginHookContext["paseo"]): PluginHookContext["paseo"];
+  function resolveServicePaseo(
+    callerPaseo?: PluginHookContext["paseo"] | null,
+  ): PluginHookContext["paseo"] | null;
+  function resolveServicePaseo(
+    callerPaseo?: PluginHookContext["paseo"] | null,
+  ): PluginHookContext["paseo"] | null {
+    return hostServicePaseo ?? callerPaseo ?? latestPaseo;
+  }
   let botScheduler: BotScheduler | null = null;
   const botTaskService = new BotTaskService({
     botStore,
@@ -343,13 +435,23 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
+    getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
+    excludeDataDir: secretStore.dataDir,
   });
+  const daemonStartedAtMs = Date.now();
+  let botDelegationRef: BotDelegationCoordinator | null = null;
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
+    if (hostServicePaseo) return;
     if (!paseo) return;
     const wasMissing = !latestPaseo;
     latestPaseo = paseo;
     if (wasMissing && botScheduler) {
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
+    }
+    if (wasMissing && botDelegationRef) {
+      void botDelegationRef.sweepActiveDelegations(paseo).catch((err) => {
+        console.warn("[TeamCollab] Startup delegation sweep failed:", err);
+      });
     }
   };
   let serverDisposed = false;
@@ -381,9 +483,13 @@ export default function contribute(
   );
   const gitConfigurator = new GitConfigurator({
     secretStore,
+    hostGtConfigDirs: options?.hostDiscovery?.hostGtConfigDirs
+      ? [...options.hostDiscovery.hostGtConfigDirs]
+      : undefined,
     hostTeaConfigPaths: options?.hostDiscovery?.hostTeaConfigPaths
       ? [...options.hostDiscovery.hostTeaConfigPaths]
       : undefined,
+    realGtBin: options?.hostDiscovery?.realGtBin,
   });
   const modelsDevPricing = new ModelsDevPricingService({
     dataDir: secretStore.dataDir,
@@ -399,6 +505,7 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     estimateTurnCost: (input) => modelsDevPricing.estimateTurnCost(input),
   });
+  botTaskService.setUsageLedger(usageLedger);
 
   const recordPolicyDiffAudit = (prev: TeamCollabSettings, next: TeamCollabSettings): void => {
     const policyKeys = [
@@ -409,6 +516,7 @@ export default function contribute(
       "auditRetentionDays",
       "dailyMemberBudgetUsd",
       "dailyWorkspaceBudgetUsd",
+      "botThreadTaskAutoArchiveHours",
     ] as const;
 
     const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -417,18 +525,32 @@ export default function contribute(
         changes[key] = { from: prev[key], to: next[key] };
       }
     }
+    const prevDp = prev.decisionProxy;
+    const nextDp = next.decisionProxy;
+    const decisionProxyChanged = JSON.stringify(prevDp) !== JSON.stringify(nextDp);
+    if (decisionProxyChanged) {
+      changes.decisionProxy = { from: prevDp, to: nextDp };
+    }
     const changedKeys = Object.keys(changes);
     if (changedKeys.length === 0) {
       return;
     }
 
+    const decisionProxyLeftShadow =
+      decisionProxyChanged && prevDp.mode === "shadow" && nextDp.mode !== "shadow";
     const highRiskWeakened =
       (prev.blockUnclaimedGitCommitPush && !next.blockUnclaimedGitCommitPush) ||
-      (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit);
+      (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit) ||
+      decisionProxyLeftShadow;
     const riskLevel = highRiskWeakened ? "high" : "medium";
-    const summaryParts = changedKeys.map(
-      (k) => `${k}: ${String(changes[k].from)} -> ${String(changes[k].to)}`,
-    );
+    const summaryParts = changedKeys.map((k) => {
+      if (k === "decisionProxy") {
+        const fromLabel = prevDp.enabled ? prevDp.mode : "off";
+        const toLabel = nextDp.enabled ? nextDp.mode : "off";
+        return `decisionProxy: ${fromLabel} -> ${toLabel}`;
+      }
+      return `${k}: ${String(changes[k].from)} -> ${String(changes[k].to)}`;
+    });
 
     try {
       usageLedger.recordAuditEvent({
@@ -610,18 +732,27 @@ export default function contribute(
     getPolicies,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     notifications: server.notifications,
+    queryWorkspaceBots: ({ workspaceIds, workspacesById, actorMemberId, paseo, nowMs }) =>
+      botTaskService.buildWorkspaceBotBriefs({
+        workspaceIds,
+        workspacesById,
+        actorMemberId,
+        paseo,
+        nowMs,
+      }),
     onLiveIssueDetected: ({ agent, liveIssue, paseo }) => {
       capturePaseo(paseo);
+      const servicePaseo = resolveServicePaseo(paseo);
       void (async () => {
         try {
           if (isManagedBotMetadata(agent.metadata)) {
             return;
           }
-          const host = await ensureHostIdentity(paseo);
+          const host = await ensureHostIdentity(servicePaseo);
           const wsId = agent.workspaceId ?? null;
           let wsMeta = wsId ? workspaceSoundMetaCache.get(wsId) : undefined;
           if (wsId) {
-            const wsSnap = await fetchWorkspaceSnapshot(wsId, paseo);
+            const wsSnap = await fetchWorkspaceSnapshot(wsId, servicePaseo);
             if (wsSnap) {
               wsMeta = workspaceSoundMetaCache.get(wsId);
             }
@@ -663,7 +794,7 @@ export default function contribute(
                 summary: liveIssue.summary || liveIssue.kind,
                 isBotOrigin: false,
               },
-              paseo,
+              servicePaseo,
             )
             .catch(() => {});
         } catch {
@@ -739,6 +870,10 @@ export default function contribute(
         )
         .catch(() => {});
     },
+  });
+  botTaskService.setOnTaskChange(() => {
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
   });
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
@@ -839,10 +974,17 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
   });
+  const hubLeaseBroker = new HubLeaseBroker();
+  const modelRouter = new ModelRouter({
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+  });
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
     secretStore,
+    hubLeaseBroker,
+    modelRouter,
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     usageLedger,
@@ -850,13 +992,14 @@ export default function contribute(
     triageMonitor,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getScheduler: () => botScheduler ?? null,
     getPolicies,
     onWorkspaceAssigned: (workspaceId, paseo) => {
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
       void namingManager
-        .syncWorkspaceOwnershipTitle(workspaceId, paseo ?? undefined)
+        .syncWorkspaceOwnershipTitle(workspaceId, resolveServicePaseo(paseo) ?? undefined)
         .catch(() => {});
     },
     onPrimaryPersonalBotChanged: ({ memberId, primaryBotKey, updatedAt, clearedBotKey }) => {
@@ -919,56 +1062,166 @@ export default function contribute(
     }
   };
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
+  const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
+  const WAITING_PR_RECONCILE_INTERVAL_MS = 30 * 60_000;
+  const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   let lastStaleSweepMs = 0;
+  let lastTaskCompletedSweepMs = 0;
+  let lastWaitingPrReconcileMs = 0;
+  let staleDelegationSweepInFlight = false;
+  let taskCompletedSweepInFlight = false;
+  let waitingPrReconcileInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
+    botTaskService,
     usageLedger,
     botNotifier,
     getHostId: () => cachedHostId ?? "local",
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
+      try {
+        await botDelegation.retryPendingCallbacks(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation callback retry failed:", err);
+      }
+      try {
+        await botDelegation.sweepActiveDelegations(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation active sweep failed:", err);
+      }
       if (
-        lastStaleSweepMs === 0 ||
-        nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS
+        !staleDelegationSweepInFlight &&
+        (lastStaleSweepMs === 0 || nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS)
       ) {
+        staleDelegationSweepInFlight = true;
         lastStaleSweepMs = nowMs;
         try {
           await botRuntime.sweepStaleDelegationThreads(paseo, nowMs);
         } catch (err) {
           console.warn("[TeamCollab] Stale delegation sweep failed:", err);
+        } finally {
+          staleDelegationSweepInFlight = false;
+        }
+      }
+      if (
+        !taskCompletedSweepInFlight &&
+        (lastTaskCompletedSweepMs === 0 ||
+          nowMs - lastTaskCompletedSweepMs >= TASK_COMPLETED_SWEEP_INTERVAL_MS)
+      ) {
+        taskCompletedSweepInFlight = true;
+        lastTaskCompletedSweepMs = nowMs;
+        try {
+          await botRuntime.sweepTaskCompletedHumanThreads(paseo, nowMs);
+        } catch (err) {
+          console.warn("[TeamCollab] Task-completed human thread sweep failed:", err);
+        } finally {
+          taskCompletedSweepInFlight = false;
+        }
+      }
+      const waitingPrDue =
+        lastWaitingPrReconcileMs === 0
+          ? nowMs - daemonStartedAtMs >= WAITING_PR_RECONCILE_INITIAL_DELAY_MS
+          : nowMs - lastWaitingPrReconcileMs >= WAITING_PR_RECONCILE_INTERVAL_MS;
+      if (paseo && !waitingPrReconcileInFlight && waitingPrDue) {
+        waitingPrReconcileInFlight = true;
+        lastWaitingPrReconcileMs = nowMs;
+        try {
+          await botTaskService.reconcileWaitingPrTasks({ paseo, nowMs });
+        } catch (err) {
+          console.warn("[TeamCollab] Waiting PR task reconciliation failed:", err);
+        } finally {
+          waitingPrReconcileInFlight = false;
         }
       }
     },
   });
   botScheduler.start(() => latestPaseo);
+  const decisionProxyService = new DecisionProxyService({
+    botStore,
+    memoryStore: botMemoryStore,
+    usageLedger,
+    getPolicies,
+  });
   const botDelegation = new BotDelegationCoordinator({
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
     botTaskService,
+    decisionProxy: decisionProxyService,
     getScheduler: () => botScheduler ?? null,
     usageLedger,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
+  botDelegationRef = botDelegation;
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });
-  botTaskService.setDispatchSender(({ botId, threadId, actorMemberId, message, paseo }) =>
-    botRuntime.sendMessage(
-      {
-        botId,
-        ...(threadId ? { threadId } : {}),
-        actorMemberId,
-        text: message,
-      },
-      (paseo ?? latestPaseo) as PluginHookContext["paseo"],
-    ),
+  botRuntime.setDispatchWakeupHooks({
+    onQueued: (threadId, dispatchId, nowIso) => {
+      botDelegation.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+    },
+    onCleared: (threadId, dispatchId) => {
+      botDelegation.clearDispatchWakeupQueued(threadId, dispatchId);
+    },
+    onUnavailable: (dispatch, reason, paseo, nowIso) =>
+      botDelegation.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+  });
+  botTaskService.setDelegationTaskTransitionHook(async (params) => {
+    await botDelegation.handleDelegatedTaskStatusChanged({
+      ...params,
+      paseo: resolveServicePaseo(params.paseo as PluginHookContext["paseo"] | null | undefined),
+    });
+  });
+  botTaskService.setDispatchSender(
+    ({
+      botId,
+      threadId,
+      actorMemberId,
+      message,
+      paseo,
+      allowArchivedFallback,
+      fallbackThreadTitle,
+    }) =>
+      botRuntime.sendMessage(
+        {
+          botId,
+          ...(threadId ? { threadId } : {}),
+          actorMemberId,
+          text: message,
+          ...(allowArchivedFallback !== undefined ? { allowArchivedFallback } : {}),
+          ...(fallbackThreadTitle ? { fallbackThreadTitle } : {}),
+        },
+        resolveServicePaseo(
+          paseo as PluginHookContext["paseo"] | null | undefined,
+        ) as PluginHookContext["paseo"],
+      ),
   );
+  botTaskService.setThreadReopener(
+    ({ threadIds, expectedBotId, allowedReasons, mode, probeOnly, skipProbe, paseo }) =>
+      botRuntime.reopenThreadIfSoftArchived({
+        threadIds,
+        expectedBotId,
+        allowedReasons,
+        mode,
+        probeOnly,
+        skipProbe,
+        paseo: resolveServicePaseo(
+          paseo as PluginHookContext["paseo"] | null | undefined,
+        ) as PluginHookContext["paseo"],
+      }),
+  );
+  if (hostServicePaseo) {
+    void botScheduler.flushBufferedEvents(hostServicePaseo).catch(() => {});
+    void botDelegation.sweepActiveDelegations(hostServicePaseo).catch((err) => {
+      console.warn("[TeamCollab] Startup delegation sweep failed:", err);
+    });
+  }
   const crossHostHandoff = new CrossHostHandoffCoordinator({
     secretStore,
     usageLedger,
@@ -994,12 +1247,12 @@ export default function contribute(
     },
   });
 
-  // Background auto-seed on startup so host tea / Git accounts are pre-populated before first UI open
+  // Background auto-seed on startup so host gt / tea / Git accounts are pre-populated before first UI open
   const initialSeedReady = initialSettingsReady
     .then(() => secretStore.seedHostAccountsIfNeeded(cachedSettings.members))
     .catch(() => {});
 
-  // 1. Roster & Policy Status RPC (auto-seeds host tea logins when roster is empty and not removed)
+  // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
     await initialSettingsReady;
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
@@ -1029,7 +1282,7 @@ export default function contribute(
     };
   });
 
-  // 1b. Sync Host Accounts RPC (imports selected or all unimported host tea / git-global accounts)
+  // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
@@ -1062,7 +1315,7 @@ export default function contribute(
 
   // 2. Member Upsert RPC (atomic profile + masked credentials + full workspace discovery & refresh)
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
-    const updated = secretStore.upsertMember(input.member, input.credentials);
+    const updated = await secretStore.upsertMemberAsync(input.member, input.credentials);
     await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
     const credFields: string[] = [];
     if (input.credentials) {
@@ -1169,7 +1422,9 @@ export default function contribute(
     triageMonitor.bumpRevision();
     invalidateSnapshotCache();
     if (prevId !== nextId) {
-      void namingManager.syncWorkspaceOwnershipTitle(input.workspaceId, paseo).catch(() => {});
+      void namingManager
+        .syncWorkspaceOwnershipTitle(input.workspaceId, resolveServicePaseo(paseo))
+        .catch(() => {});
     }
     return assigned;
   });
@@ -1215,8 +1470,31 @@ export default function contribute(
       if (snapshotCache && snapshotGeneration === genAtCacheRead) {
         await resolveHostId(paseo);
         reconcileInitialMemberPrimaryBotsIfReady();
+        const cachedWorkspacesById = new Map(
+          snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
+        );
+        let botBriefs: {
+          workspaceBots: NonNullable<TeamCollabSidebarSnapshotOutput["workspaceBots"]>;
+          botCatalog: NonNullable<TeamCollabSidebarSnapshotOutput["botCatalog"]>;
+        } | null = null;
+        try {
+          botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+            workspaceIds: requestedWorkspaceIds,
+            workspacesById: cachedWorkspacesById,
+            actorMemberId: input?.actorMemberId ?? null,
+            paseo,
+          });
+        } catch {
+          botBriefs = null;
+        }
         return {
           ...(refreshedValue ?? snapshotCache.value),
+          ...(botBriefs
+            ? {
+                workspaceBots: botBriefs.workspaceBots,
+                botCatalog: botBriefs.botCatalog,
+              }
+            : {}),
           labelColors: labelColorsReader.read(),
           savedViews: savedViewsStore.list(),
           memberPrefs: memberPrefsStore.list(),
@@ -1308,6 +1586,23 @@ export default function contribute(
 
     return {
       ...baseSnapshot,
+      ...(await (async () => {
+        try {
+          const workspacesById = new Map(activeWorkspaces.map((ws) => [ws.id, ws] as const));
+          const botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+            workspaceIds: requestedWorkspaceIds,
+            workspacesById,
+            actorMemberId: input?.actorMemberId ?? null,
+            paseo,
+          });
+          return {
+            workspaceBots: botBriefs.workspaceBots,
+            botCatalog: botBriefs.botCatalog,
+          };
+        } catch {
+          return {};
+        }
+      })()),
       labelColors,
       savedViews,
       memberPrefs,
@@ -1340,9 +1635,10 @@ export default function contribute(
   // 4c. Real-Time Triage Snapshot RPC
   server.handle(teamCollabTriageSnapshotRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    const effectiveHostId = await resolveHostId(paseo);
-    return triageMonitor.getSnapshot(input, paseo, effectiveHostId);
+    const effectiveHostId = await resolveHostId(servicePaseo);
+    return triageMonitor.getSnapshot(input, servicePaseo, effectiveHostId);
   });
 
   // 4d. Member-Scoped Read Receipt / Ack / Snooze RPC
@@ -1637,7 +1933,10 @@ export default function contribute(
 
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
-      void namingManager.syncWorkspaceOwnershipTitle(input.workspaceId, paseo).catch(() => {});
+      const servicePaseo = resolveServicePaseo(paseo);
+      void namingManager
+        .syncWorkspaceOwnershipTitle(input.workspaceId, servicePaseo)
+        .catch(() => {});
       const claimWsMeta = workspaceSoundMetaCache.get(input.workspaceId);
       const claimProjectName = synced.wsSnap?.projectName ?? claimWsMeta?.projectName ?? null;
       const claimWorkspaceName =
@@ -1667,7 +1966,7 @@ export default function contribute(
               : `@${input.memberId} claimed workspace ${claimWorkspaceName}`,
             isBotOrigin: false,
           },
-          paseo,
+          servicePaseo,
         )
         .catch(() => {});
 
@@ -1806,7 +2105,7 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostExportStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.startExport(input, paseo);
+    return crossHostHandoff.startExport(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostArchiveChunkPullRpc, async (input) => {
     await initialSettingsReady;
@@ -1826,7 +2125,7 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostImportStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.startImport(input, paseo);
+    return crossHostHandoff.startImport(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostJobStatusRpc, async (input) => {
     await initialSettingsReady;
@@ -1864,7 +2163,7 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostTransferStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.startTransfer(input, paseo);
+    return crossHostHandoff.startTransfer(input, resolveServicePaseo(paseo));
   });
 
   let lastUsageRepoSyncAtMs = 0;
@@ -1879,7 +2178,7 @@ export default function contribute(
       let syncTask: Promise<void> | null = null;
       syncTask = (async () => {
         try {
-          const entries = await listAllWorkspaces(paseo);
+          const entries = await listAllWorkspaces(resolveServicePaseo(paseo));
           for (const ws of entries) {
             if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
             const dir = ws.workspaceDirectory ?? ws.projectRootPath;
@@ -1993,20 +2292,24 @@ export default function contribute(
   // 9. Rule-Based Naming RPCs
   server.handle(teamCollabNamingStatusRpc, async (_input, { paseo }) => {
     await initialSettingsReady;
-    return namingManager.getStatus(paseo);
+    return namingManager.getStatus(resolveServicePaseo(paseo));
   });
   server.handle(teamCollabNamingPreviewRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return namingManager.previewNaming(input, paseo);
+    return namingManager.previewNaming(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabNamingApplyWorkspaceRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    const res = await namingManager.applyWorkspaceNaming(input.workspaceId, paseo, {
-      prompt: input.prompt ?? null,
-      forceOverwriteLocked: input.forceOverwriteLocked,
-      unlock: input.unlock,
-      ignoreEnabledFlags: true,
-    });
+    const res = await namingManager.applyWorkspaceNaming(
+      input.workspaceId,
+      resolveServicePaseo(paseo),
+      {
+        prompt: input.prompt ?? null,
+        forceOverwriteLocked: input.forceOverwriteLocked,
+        unlock: input.unlock,
+        ignoreEnabledFlags: true,
+      },
+    );
     if (res.applied) {
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
@@ -2015,7 +2318,7 @@ export default function contribute(
   });
   server.handle(teamCollabNamingApplyAgentRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    const res = await namingManager.applyAgentNaming(input.agentId, paseo, {
+    const res = await namingManager.applyAgentNaming(input.agentId, resolveServicePaseo(paseo), {
       prompt: input.prompt ?? null,
       forceOverwriteLocked: input.forceOverwriteLocked,
       unlock: input.unlock,
@@ -2034,7 +2337,7 @@ export default function contribute(
       locked: input.locked,
       title: input.title ?? null,
       reason: input.reason,
-      paseo,
+      paseo: resolveServicePaseo(paseo),
     });
   });
   server.handle(teamCollabNamingBatchWorkspacesRpc, async (input, { paseo }) => {
@@ -2042,7 +2345,7 @@ export default function contribute(
     const res = await namingManager.batchApplyWorkspaceNaming({
       workspaceIds: input.workspaceIds,
       forceOverwriteLocked: input.forceOverwriteLocked,
-      paseo,
+      paseo: resolveServicePaseo(paseo),
     });
     if (res.succeededCount > 0) {
       triageMonitor.bumpRevision();
@@ -2054,66 +2357,84 @@ export default function contribute(
   // 10. Team Bots & MCP Registry RPCs
   server.handle(teamCollabBotsListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.listBots(input?.actorMemberId ?? null, paseo);
+    return botRuntime.listBots(input?.actorMemberId ?? null, servicePaseo);
   });
   server.handle(teamCollabBotsInboxRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.getBotInbox(input, paseo);
+    return botRuntime.getBotInbox(input, servicePaseo);
   });
   server.handle(teamCollabBotsGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.getBot(input.botId, input.actorMemberId ?? null, paseo);
+    return botRuntime.getBot(input.botId, input.actorMemberId ?? null, servicePaseo);
   });
   server.handle(teamCollabBotsCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.createBot(input, paseo);
+    const res = await botRuntime.createBot(input, servicePaseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.updateBot(input, paseo);
+    const res = await botRuntime.updateBot(input, servicePaseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsDeleteRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.deleteBot(input, paseo);
+    const res = await botRuntime.deleteBot(input, servicePaseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsEnsurePrimaryRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.ensurePrimaryBot(input, paseo);
+    return botRuntime.ensurePrimaryBot(input, servicePaseo);
   });
   server.handle(teamCollabBotsBrainReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     botRuntime.assertCanViewById(input.botId, input.actorMemberId);
-    const liveMap = await botRuntime.reconcileArchivedThreads(input.botId, paseo);
+    const liveMap = await botRuntime.reconcileArchivedThreads(input.botId, servicePaseo);
     return botRuntime.readBrain(input, liveMap);
   });
   server.handle(teamCollabBotsMarkReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.markRead(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.markRead(input, servicePaseo);
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
     await initialSettingsReady;
@@ -2129,21 +2450,24 @@ export default function contribute(
   });
   server.handle(teamCollabBotsAvatarUploadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.uploadAvatar(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.uploadAvatar(input, servicePaseo);
   });
   server.handle(teamCollabBotsThreadCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.createThread(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.createThread(input, servicePaseo);
   });
   server.handle(teamCollabBotsSendRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.sendMessage(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.sendMessage(input, servicePaseo);
   });
   server.handle(teamCollabMcpRegistryListRpc, async () => {
     await initialSettingsReady;
@@ -2207,114 +2531,160 @@ export default function contribute(
   });
   server.handle(teamCollabBotsTriggerRunRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botScheduler.triggerManualRun(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botScheduler.triggerManualRun(input, servicePaseo);
   });
   server.handle(teamCollabBotsGuardrailResetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botScheduler.resetGuardrailPause(input.botId, input.actorMemberId, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botScheduler.resetGuardrailPause(input.botId, input.actorMemberId, servicePaseo);
   });
   server.handle(teamCollabBotsWebhookTestRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     return botRuntime.testWebhookChannel(input);
   });
   server.handle(teamCollabBotsThreadUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.updateThread(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.updateThread(input, servicePaseo);
   });
   server.handle(teamCollabBotsThreadsBatchArchiveRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botRuntime.batchArchiveThreads(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botRuntime.batchArchiveThreads(input, servicePaseo);
+  });
+  server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    return botRuntime.listPendingEvolutionProposals(input);
+  });
+  server.handle(teamCollabBotsEvolutionBatchAcceptRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.batchAcceptEvolutionProposals(input);
   });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.resolveEvolutionProposal(input);
   });
+  server.handle(teamCollabBotsHubBlueprintPreviewRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.previewHubBlueprint(input);
+  });
+  server.handle(teamCollabBotsHubBlueprintApplyRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.applyHubBlueprint(input);
+  });
+  server.handle(teamCollabBotsHubDetachRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.detachHubBinding(input);
+  });
+  server.handle(teamCollabBotsHubPromoteSkillRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.promoteHubSkill(input);
+  });
   server.handle(teamCollabTextOptimizeRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTextOptimizer.optimize(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botTextOptimizer.optimize(input, servicePaseo);
   });
   server.handle(teamCollabAgentBotsGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botDelegation.getAgentBots(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botDelegation.getAgentBots(input, servicePaseo);
   });
   server.handle(teamCollabAgentBotsSetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botDelegation.setAgentBots(input, paseo);
+    await resolveHostIdentity(servicePaseo);
+    return botDelegation.setAgentBots(input, servicePaseo);
   });
   server.handle(teamCollabBotsTasksListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.listTasksForMember({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.listTasksForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.getTaskForMember({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.getTaskForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.createTaskForMember({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.createTaskForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.updateTaskForMember({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.updateTaskForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskLinkRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.linkTaskForMember({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.linkTaskForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskDispatchRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
-    return botTaskService.dispatchTaskToBot({ ...input, paseo });
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.dispatchTaskToBot({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);
   });
   server.handle(teamCollabBotsTopologyRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     return botGraphService.getTopology({
       actorMemberId: input.actorMemberId ?? null,
       includeHistory30d: input.includeHistory30d,
       focusRootTaskId: input.focusRootTaskId ?? null,
-      paseo,
+      focusRootTaskIds: input.focusRootTaskIds,
+      paseo: servicePaseo,
     });
   });
   server.handle(teamCollabBotsTaskFlowRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    await resolveHostIdentity(paseo);
+    await resolveHostIdentity(servicePaseo);
     return botGraphService.getTaskFlow({
       actorMemberId: input.actorMemberId ?? null,
       rootTaskId: input.rootTaskId,
-      paseo,
+      rootTaskIds: input.rootTaskIds,
+      paseo: servicePaseo,
     });
   });
 
@@ -2397,6 +2767,12 @@ export default function contribute(
             reqRec.labels ?? (payload.request.agent as { labels?: unknown } | undefined)?.labels,
           metadata: payload.request.metadata ?? payload.request.agent?.metadata,
           cwd: candidateDir,
+        }) ||
+        isInternalDecisionProxyAgentRecord({
+          labels:
+            reqRec.labels ?? (payload.request.agent as { labels?: unknown } | undefined)?.labels,
+          metadata: payload.request.metadata ?? payload.request.agent?.metadata,
+          cwd: candidateDir,
         })
       ) {
         return;
@@ -2467,13 +2843,146 @@ export default function contribute(
       invalidateSnapshotCache();
     },
   );
+  const MANAGED_BOT_CHILD_CACHE_MAX = 500;
+  const managedBotChildAgentToBotId = new Map<string, string>();
+  const providerModeCapsReader = createProviderModeCapabilitiesReader();
+
+  const rememberManagedBotChild = (agentId: string | null | undefined, botId: string) => {
+    const cleanAgent = agentId?.trim();
+    const cleanBot = botId.trim();
+    if (!cleanAgent || !cleanBot) return;
+    if (managedBotChildAgentToBotId.has(cleanAgent)) {
+      managedBotChildAgentToBotId.delete(cleanAgent);
+    } else if (managedBotChildAgentToBotId.size >= MANAGED_BOT_CHILD_CACHE_MAX) {
+      const oldest = managedBotChildAgentToBotId.keys().next().value;
+      if (oldest) {
+        managedBotChildAgentToBotId.delete(oldest);
+      }
+    }
+    managedBotChildAgentToBotId.set(cleanAgent, cleanBot);
+  };
+
+  const isAllowInteractiveOverride = (
+    labels: unknown,
+    metadata: Record<string, unknown> | null | undefined,
+  ): boolean => {
+    const isTruthy = (val: unknown): boolean =>
+      val === true || val === "true" || val === "1" || val === 1;
+    if (metadata && isTruthy(metadata[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY])) {
+      return true;
+    }
+    if (labels && typeof labels === "object") {
+      const rec = labels as Record<string, unknown>;
+      if (
+        isTruthy(rec[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]) ||
+        isTruthy(rec[`"${TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY}"`])
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const resolveSpawningManagedBot = (
+    reqRec: Record<string, unknown>,
+    metadata: Record<string, unknown> | null | undefined,
+    paseo: PluginHookContext["paseo"] | null | undefined,
+  ) => {
+    const labels =
+      reqRec.labels && typeof reqRec.labels === "object"
+        ? (reqRec.labels as Record<string, unknown>)
+        : null;
+    const directCandidates: string[] = [];
+    for (const rawId of [
+      reqRec.parentAgentId,
+      reqRec.callerAgentId,
+      labels?.["paseo.parent-agent-id"],
+      labels?.['"paseo.parent-agent-id"'],
+    ]) {
+      if (typeof rawId === "string" && rawId.trim() && !directCandidates.includes(rawId.trim())) {
+        directCandidates.push(rawId.trim());
+      }
+    }
+
+    const resolveDirectBotId = (agentId: string): string | null => {
+      const thr = botMemoryStore.getThreadByAgentId(agentId);
+      if (thr?.botId) {
+        return thr.botId;
+      }
+      const primaryMatch = botStore.listBots().find((b) => b.primaryAgentId === agentId);
+      return primaryMatch?.id ?? null;
+    };
+
+    // Signal A: direct parent is a managed bot thread / primary agent
+    for (const cand of directCandidates) {
+      const botId = resolveDirectBotId(cand);
+      if (botId) {
+        const bot = botStore.getBot(botId);
+        if (bot) return bot;
+      }
+    }
+
+    // Signal B: multi-hop <= 4 via bot_dispatches, managedBotChildAgentToBotId, or live parent chain
+    const queue: Array<{ agentId: string; depth: number }> = directCandidates.map((agentId) => ({
+      agentId,
+      depth: 0,
+    }));
+    const visited = new Set<string>(directCandidates);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= 4) continue;
+      const directBotId = resolveDirectBotId(current.agentId);
+      if (directBotId) {
+        const bot = botStore.getBot(directBotId);
+        if (bot) return bot;
+      }
+      const cachedBotId = managedBotChildAgentToBotId.get(current.agentId);
+      if (cachedBotId) {
+        const bot = botStore.getBot(cachedBotId);
+        if (bot) return bot;
+      }
+      const dispatch = botMemoryStore
+        .listLatestDispatchesByTargetAgentIds([current.agentId])
+        .get(current.agentId);
+      if (dispatch?.sourceBotId) {
+        const bot = botStore.getBot(dispatch.sourceBotId);
+        if (bot) return bot;
+      }
+      try {
+        const snapCurrent = paseo?.agents?.ref?.(current.agentId)?.current?.() as
+          | { parentAgentId?: unknown }
+          | null
+          | undefined;
+        const snapParent = snapCurrent?.parentAgentId;
+        const nextParent = typeof snapParent === "string" ? snapParent.trim() : "";
+        if (nextParent && !visited.has(nextParent)) {
+          visited.add(nextParent);
+          queue.push({ agentId: nextParent, depth: current.depth + 1 });
+        }
+      } catch {
+        // Ignore unavailable agent handle
+      }
+    }
+
+    // Signal C: explicit bot-origin dispatch metadata (never workspace ownership/history metadata)
+    const metaBotId = metadata?.[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY];
+    if (typeof metaBotId === "string" && metaBotId.trim()) {
+      return botStore.getBot(metaBotId.trim()) ?? null;
+    }
+    return null;
+  };
+
   const removeAgentCreateBefore = server.addHook("agent.create.before", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
+    const servicePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx?.paseo;
     const reqRec = payload.request as Record<string, unknown>;
     if (
-      reqRec.background === true ||
       reqRec.internal === true ||
       isInternalOptimizerAgentRecord({
+        labels: reqRec.labels,
+        metadata: payload.request.metadata,
+      }) ||
+      isInternalDecisionProxyAgentRecord({
         labels: reqRec.labels,
         metadata: payload.request.metadata,
       }) ||
@@ -2492,13 +3001,162 @@ export default function contribute(
       }
       return;
     }
-    const guardResult = await attributionGuard.handleAgentCreateBefore(payload, ctx);
+
+    // Unattended child modeId guardrail runs BEFORE background early return.
+    let effectiveConfig = payload.request.config;
+    let configCoerced = false;
+    let guardMetaPatch: Record<string, string> | null = null;
+    const spawningBot = resolveSpawningManagedBot(
+      reqRec,
+      payload.request.metadata as Record<string, unknown> | null | undefined,
+      servicePaseo,
+    );
+    if (spawningBot) {
+      const configRec = (payload.request.config ?? {}) as unknown as Record<string, unknown>;
+      const rawConfigProvider =
+        typeof configRec.provider === "string" ? configRec.provider.trim() : "";
+      const providerSpec = rawConfigProvider || spawningBot.provider?.trim() || "";
+      const requestedModeId = typeof configRec.modeId === "string" ? configRec.modeId : null;
+      const alreadyGuarded = Boolean(
+        payload.request.metadata &&
+        typeof payload.request.metadata === "object" &&
+        (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_MODE_GUARD_META_KEY],
+      );
+      if (!alreadyGuarded) {
+        const capabilities = await providerModeCapsReader.get(servicePaseo, providerSpec);
+        const guardEval = evaluateUnattendedChildModeGuard({
+          writePolicy: spawningBot.guardrails.writePolicy,
+          guardAction: spawningBot.guardrails.unattendedChildModeGuard ?? "coerce",
+          requestedModeId,
+          capabilities,
+          allowInteractiveOverride: isAllowInteractiveOverride(
+            reqRec.labels,
+            payload.request.metadata as Record<string, unknown> | null | undefined,
+          ),
+        });
+        if (guardEval.outcome === "block") {
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.blocked",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${spawningBot.id}' child (${guardEval.reason})`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+          throw new Error(
+            `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for unattended child spawned by bot '${spawningBot.id}' (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set labels["${TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY}"]="true" only when human confirmation is required.`,
+          );
+        }
+        if (guardEval.outcome === "coerce" && guardEval.effectiveModeId) {
+          effectiveConfig = {
+            ...payload.request.config,
+            modeId: guardEval.effectiveModeId,
+          };
+          configCoerced = true;
+          guardMetaPatch = {
+            [TEAM_COLLAB_MODE_GUARD_META_KEY]: JSON.stringify({
+              action: "coerced",
+              from: guardEval.requestedModeId ?? "default",
+              to: guardEval.effectiveModeId,
+              botId: spawningBot.id,
+            }),
+          };
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.coerced",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Coerced child mode '${guardEval.requestedModeId ?? "default"}' -> '${guardEval.effectiveModeId}' for bot '${spawningBot.id}'`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+        } else if (guardEval.outcome === "warn") {
+          console.warn(
+            `[TeamCollab] Unattended child mode warning for bot '${spawningBot.id}': mode='${guardEval.requestedModeId ?? "default"}' (${guardEval.reason})`,
+          );
+          guardMetaPatch = {
+            [TEAM_COLLAB_MODE_GUARD_META_KEY]: JSON.stringify({
+              action: "warned",
+              modeId: guardEval.requestedModeId ?? "default",
+              botId: spawningBot.id,
+            }),
+          };
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.warned",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Warned on interactive child mode '${guardEval.requestedModeId ?? "default"}' for bot '${spawningBot.id}' (${guardEval.reason})`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+        }
+      }
+    }
+
+    const bridgedTaskId = pickTaskIdFromMetaAndLabels(payload.request.metadata, reqRec.labels);
+    const rawMetaTaskId =
+      payload.request.metadata && typeof payload.request.metadata === "object"
+        ? (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY]
+        : undefined;
+    const needsTaskIdBridge = Boolean(bridgedTaskId && rawMetaTaskId !== bridgedTaskId);
+    const mergedExtraMeta: Record<string, string> | null =
+      needsTaskIdBridge || guardMetaPatch
+        ? {
+            ...guardMetaPatch,
+            ...(needsTaskIdBridge && bridgedTaskId
+              ? { [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId }
+              : {}),
+          }
+        : null;
+
+    if (reqRec.background === true) {
+      if (configCoerced || mergedExtraMeta) {
+        return {
+          config: effectiveConfig,
+          ...(payload.request.env ? { env: payload.request.env } : {}),
+          ...(mergedExtraMeta
+            ? {
+                metadata: {
+                  ...payload.request.metadata,
+                  ...mergedExtraMeta,
+                },
+              }
+            : {}),
+        };
+      }
+      return;
+    }
+
+    const payloadForGuards = configCoerced
+      ? {
+          ...payload,
+          request: {
+            ...payload.request,
+            config: effectiveConfig,
+          },
+        }
+      : payload;
+    const guardResult = await attributionGuard.handleAgentCreateBefore(payloadForGuards, ctx);
     const effectiveRequest = guardResult
       ? {
           ...guardResult,
           workspaceId: guardResult.workspaceId ?? payload.request.workspaceId,
         }
-      : payload.request;
+      : payloadForGuards.request;
     const namingResult = namingManager.handleAgentCreateBefore({ request: effectiveRequest }, ctx);
     const afterNamingRequest = namingResult
       ? {
@@ -2509,12 +3167,46 @@ export default function contribute(
       : effectiveRequest;
     const delegationResult = await botDelegation.handleAgentCreateBefore(
       { request: afterNamingRequest },
-      ctx,
+      { ...ctx, paseo: servicePaseo },
     );
-    return delegationResult ?? namingResult ?? guardResult;
+    const baseResult = delegationResult ?? namingResult ?? guardResult;
+    if (baseResult) {
+      if (configCoerced || mergedExtraMeta) {
+        return {
+          ...baseResult,
+          ...(configCoerced ? { config: baseResult.config ?? effectiveConfig } : {}),
+          ...(mergedExtraMeta
+            ? {
+                metadata: {
+                  ...payload.request.metadata,
+                  ...baseResult.metadata,
+                  ...mergedExtraMeta,
+                },
+              }
+            : {}),
+        };
+      }
+      return baseResult;
+    }
+    if (configCoerced || mergedExtraMeta) {
+      return {
+        config: effectiveConfig,
+        ...(payload.request.env ? { env: payload.request.env } : {}),
+        ...(mergedExtraMeta
+          ? {
+              metadata: {
+                ...payload.request.metadata,
+                ...mergedExtraMeta,
+              },
+            }
+          : {}),
+      };
+    }
+    return undefined;
   });
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
+    const servicePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx?.paseo;
     if (!payload.agent) return;
     const rawLabels = (payload.agent as { labels?: Record<string, unknown> }).labels;
     const hasParentAgentId = Boolean(
@@ -2524,13 +3216,14 @@ export default function contribute(
     );
     if (
       isInternalOptimizerAgentRecord(payload.agent) ||
+      isInternalDecisionProxyAgentRecord(payload.agent) ||
       namingManager.isInternalAgent(payload.agent) ||
       (isManagedBotMetadata(payload.agent.metadata) && !hasParentAgentId)
     ) {
       return;
     }
     try {
-      await botTaskService.handleNativeCreateAgentAfter(
+      const captureRes = await botTaskService.handleNativeCreateAgentAfter(
         payload.agent as unknown as {
           id: string;
           title?: string | null;
@@ -2540,32 +3233,74 @@ export default function contribute(
           metadata?: Record<string, unknown> | null;
           labels?: Record<string, unknown> | null;
         },
-        ctx?.paseo,
+        servicePaseo,
       );
+      if (captureRes.captured && captureRes.taskId) {
+        const capturedTask = botMemoryStore.getTask(captureRes.taskId);
+        if (capturedTask?.ownerBotId) {
+          rememberManagedBotChild(payload.agent.id, capturedTask.ownerBotId);
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(
         `[TeamCollab] agent.create.after task capture failed (${payload.agent.id}): ${msg}`,
       );
     }
+    const postSpawningBot = resolveSpawningManagedBot(
+      payload.agent as unknown as Record<string, unknown>,
+      payload.agent.metadata as Record<string, unknown> | null | undefined,
+      servicePaseo,
+    );
+    if (postSpawningBot) {
+      rememberManagedBotChild(payload.agent.id, postSpawningBot.id);
+      const agentRec = payload.agent as unknown as {
+        currentModeId?: unknown;
+        runtimeInfo?: { modeId?: unknown };
+      };
+      let postModeId: string | null = null;
+      if (typeof agentRec.currentModeId === "string") {
+        postModeId = agentRec.currentModeId;
+      } else if (typeof agentRec.runtimeInfo?.modeId === "string") {
+        postModeId = agentRec.runtimeInfo.modeId;
+      }
+      const postRank = getBotModePermissivenessRank(postModeId);
+      const hasGuardMeta = Boolean(payload.agent.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY]);
+      if (
+        (postSpawningBot.guardrails.unattendedChildModeGuard ?? "coerce") !== "off" &&
+        postSpawningBot.guardrails.writePolicy !== "confirm" &&
+        (postRank === 0 || postRank === 1) &&
+        !hasGuardMeta &&
+        !isAllowInteractiveOverride(rawLabels, payload.agent.metadata)
+      ) {
+        console.warn(
+          `[TeamCollab] Unattended child agent '${payload.agent.id}' spawned by bot '${postSpawningBot.id}' started in interactive mode '${postModeId}' (agent.create.before may have been bypassed).`,
+        );
+      }
+    }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
-    namingManager.handleAgentCreateAfter(payload, ctx);
+    namingManager.handleAgentCreateAfter(payload, { ...ctx, paseo: servicePaseo });
   });
   const removeAgentOpenBefore = server.addHook("agent.open.before", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
-    if (isInternalOptimizerAgentRecord(payload.request)) {
+    const servicePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx?.paseo;
+    const serviceCtx = { ...ctx, paseo: servicePaseo };
+    if (
+      isInternalOptimizerAgentRecord(payload.request) ||
+      isInternalDecisionProxyAgentRecord(payload.request)
+    ) {
       return;
     }
     if (isManagedBotMetadata(payload.request?.metadata)) {
-      const runtimeResult = await botRuntime.handleAgentOpenBefore(payload, ctx);
+      const runtimeResult = await botRuntime.handleAgentOpenBefore(payload, serviceCtx);
       const delegationResult = await botDelegation.handleManagedBotOpenBefore(
         payload,
         runtimeResult,
-        ctx,
+        serviceCtx,
       );
       return delegationResult ?? runtimeResult;
     }
@@ -2585,9 +3320,25 @@ export default function contribute(
       : payload.request;
     const delegationResult = await botDelegation.handleAgentOpenBefore(
       { request: mergedOpenRequest },
-      ctx,
+      serviceCtx,
     );
-    return delegationResult ?? guardResult;
+    const postDelegationRequest = delegationResult
+      ? {
+          ...mergedOpenRequest,
+          ...delegationResult,
+          env: delegationResult.env ?? mergedOpenRequest.env,
+          tools: delegationResult.tools ?? mergedOpenRequest.tools,
+          appendSystemPrompt:
+            delegationResult.appendSystemPrompt ?? mergedOpenRequest.appendSystemPrompt,
+          metadata: delegationResult.metadata ?? mergedOpenRequest.metadata,
+        }
+      : mergedOpenRequest;
+    const dispatchGuardResult = applyDispatchOpenBeforeGuard({
+      request: postDelegationRequest,
+      modelRouter,
+      usageLedger,
+    });
+    return (dispatchGuardResult as typeof delegationResult) ?? delegationResult ?? guardResult;
   });
   const removeAgentPermissionBefore = server.addHook(
     "agent.permission.before",
@@ -2598,11 +3349,21 @@ export default function contribute(
         (isManagedBotMetadata(payload.agent.metadata) || isManagedBotDirectory(payload.agent.cwd))
       ) {
         botDelegation.handleBotPermissionRequested(payload.agent.id);
+        const permSummary = payload.request
+          ? buildTriagePermissionSummary(payload.request as PermissionRequestLike)
+          : null;
+        const permDetail = permSummary
+          ? `Permission '${permSummary.name}' requested (${permSummary.command ?? permSummary.filePath ?? permSummary.title ?? permSummary.name})`
+          : null;
+        void botRuntime
+          .handleScheduledRunPermissionRequested(payload.agent.id, permDetail)
+          .catch(() => {});
         return;
       }
       if (
         payload.agent?.background ||
         isInternalOptimizerAgentRecord(payload.agent) ||
+        isInternalDecisionProxyAgentRecord(payload.agent) ||
         isManagedBotMetadata(payload.agent?.metadata) ||
         namingManager.isInternalAgent(payload.agent)
       ) {
@@ -2645,134 +3406,200 @@ export default function contribute(
           actionLabelsById,
         });
       }
-      await attributionGuard.handleAgentPermissionBefore(payload, ctx);
+      const effectivePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx.paseo;
+      const guardDecision = await attributionGuard.handleAgentPermissionBefore(
+        payload,
+        { ...ctx, paseo: effectivePaseo },
+        { blockingDecision: supportsBlockingPermissionHook },
+      );
 
-      if (payload.request?.id && payload.agent?.id) {
-        const blockedByGuard = blockedPermissionRequestIds.delete(payload.request.id);
-        if (blockedByGuard) {
-          pendingPermissionMetaByRequestId.delete(payload.request.id);
+      const deletedFromBlocked = payload.request?.id
+        ? blockedPermissionRequestIds.delete(payload.request.id)
+        : false;
+      let blockedByGuard = deletedFromBlocked || Boolean(guardDecision);
+      let finalGuardDecision = guardDecision;
+      if (!blockedByGuard && payload.request && payload.agent?.id) {
+        let agentMeta: unknown = payload.agent.metadata;
+        let agentLabels: Readonly<Record<string, string | undefined>> | null =
+          (payload.agent as { labels?: Readonly<Record<string, string | undefined>> }).labels ??
+          null;
+        if (effectivePaseo?.agents?.ref) {
+          try {
+            const snap = effectivePaseo.agents.ref(payload.agent.id).current?.() ?? null;
+            if (snap?.metadata && (!agentMeta || Object.keys(agentMeta as object).length === 0)) {
+              agentMeta = snap.metadata;
+            }
+            if (!agentLabels && snap?.labels) {
+              agentLabels = snap.labels;
+            }
+          } catch {
+            // Ignore optional cached snapshot read
+          }
         }
-        try {
-          const agent = payload.agent;
-          let snapLabels: Readonly<Record<string, string>> | null = null;
-          let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
-          let snapTitle: string | null = agent.title;
-          if (ctx.paseo?.agents?.ref) {
+        const readonlyDecision = evaluateReadonlyDispatchPermissionGuard({
+          payload,
+          modelRouter,
+          usageLedger,
+          agentMetadata: agentMeta,
+          agentLabels,
+        });
+        if (readonlyDecision) {
+          blockedByGuard = true;
+          finalGuardDecision = readonlyDecision;
+          if (
+            !supportsBlockingPermissionHook &&
+            payload.request.id &&
+            effectivePaseo?.agents?.ref
+          ) {
             try {
-              const handle = ctx.paseo.agents.ref(agent.id);
-              const snap =
-                handle.current?.() ?? (await handle.refresh().catch(() => null))?.agent ?? null;
-              if (snap?.labels && Object.keys(snap.labels).length > 0) {
-                snapLabels = snap.labels;
-              }
-              if (
-                (!snapMetadata || Object.keys(snapMetadata).length === 0) &&
-                snap?.metadata &&
-                Object.keys(snap.metadata).length > 0
-              ) {
-                snapMetadata = snap.metadata;
-              }
-              if (snap?.title) {
-                snapTitle = snap.title;
-              }
+              await effectivePaseo.agents.ref(payload.agent.id).respondToPermission({
+                requestId: payload.request.id,
+                response: {
+                  behavior: "deny",
+                  message: readonlyDecision.message,
+                },
+              });
             } catch {
-              // Ignore optional agent snapshot lookup error
+              // Ignore permission race if already resolved
             }
           }
-          const resolvedOwner = await attributionGuard
-            .resolveAgentEffectiveOwner(
-              {
-                id: agent.id,
-                workspaceId: agent.workspaceId,
-                cwd: agent.cwd,
-                title: snapTitle,
-                metadata: snapMetadata,
-                labels: snapLabels,
-              },
-              ctx.paseo,
-            )
-            .catch(() => null);
-          const effectiveWsId = resolvedOwner?.workspaceId ?? agent.workspaceId ?? null;
-          const [host, wsSnap] = await Promise.all([
-            ensureHostIdentity(ctx.paseo),
-            effectiveWsId
-              ? fetchWorkspaceSnapshot(effectiveWsId, ctx.paseo)
-              : Promise.resolve(null),
-          ]);
-          const pendingMeta = pendingPermissionMetaByRequestId.get(payload.request.id);
-          if (pendingMeta) {
-            const refreshedMeta = effectiveWsId
-              ? workspaceSoundMetaCache.get(effectiveWsId)
-              : undefined;
-            pendingMeta.workspaceId = effectiveWsId;
-            pendingMeta.ownerId =
-              resolvedOwner?.owner?.id ??
-              parseWorkspaceOwnerMetadata(snapMetadata)?.id ??
-              pendingMeta.ownerId;
-            pendingMeta.ownerName =
-              resolvedOwner?.owner?.name ??
-              parseWorkspaceOwnerMetadata(snapMetadata)?.name ??
-              pendingMeta.ownerName;
-            pendingMeta.projectName =
-              wsSnap?.projectName ?? refreshedMeta?.projectName ?? pendingMeta.projectName;
-            pendingMeta.workspaceName =
-              wsSnap?.name ??
-              wsSnap?.title ??
-              refreshedMeta?.workspaceName ??
-              pendingMeta.workspaceName;
-            pendingMeta.workspaceDir =
-              wsSnap?.workspaceDirectory ??
-              wsSnap?.projectRootPath ??
-              refreshedMeta?.workspaceDir ??
-              pendingMeta.workspaceDir;
-          }
-          const harness = extractAgentHarnessSnapshot(snapMetadata);
-          const parentAgentId =
-            agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
-          let wsSoundOverride: WorkspaceSoundOverride | null = null;
-          if (wsSnap) {
-            wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
-          } else if (effectiveWsId) {
-            wsSoundOverride = workspaceSoundMetaCache.get(effectiveWsId)?.workspaceOverride ?? null;
-          }
-          soundAlertHub.emitPermissionAlert({
-            agentId: agent.id,
-            request: payload.request as PermissionRequestLike,
-            blockedByGuard,
-            hostId: host.hostId,
-            hostLabel: host.hostLabel,
-            workspaceId: effectiveWsId,
-            workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
-            projectName: wsSnap?.projectName ?? null,
-            branch: wsSnap?.branch ?? null,
-            workspaceLabels: wsSnap?.labels ?? [],
-            workspaceOverride: wsSoundOverride,
-            hostSettingsRevision: cachedSoundSettingsRevision,
-            agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
-            isSubagent: Boolean(parentAgentId),
-            isBackground: Boolean(agent.background),
-            agentHarnessRole: harness?.role ?? null,
-            owner: resolvedOwner?.owner ?? parseWorkspaceOwnerMetadata(snapMetadata),
-          });
-          if (!blockedByGuard) {
-            void botDelegation
-              .handleCallerPermissionBefore({
-                agent: {
+        }
+      }
+      if (blockedByGuard && payload.request?.id) {
+        pendingPermissionMetaByRequestId.delete(payload.request.id);
+      }
+
+      if (payload.request?.id && payload.agent?.id) {
+        const request = payload.request;
+        const agent = payload.agent;
+        void (async () => {
+          try {
+            let snapLabels: Readonly<Record<string, string>> | null = null;
+            let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
+            let snapTitle: string | null = agent.title;
+            if (effectivePaseo?.agents?.ref) {
+              try {
+                const handle = effectivePaseo.agents.ref(agent.id);
+                const snap =
+                  handle.current?.() ?? (await handle.refresh().catch(() => null))?.agent ?? null;
+                if (snap?.labels && Object.keys(snap.labels).length > 0) {
+                  snapLabels = snap.labels;
+                }
+                if (
+                  (!snapMetadata || Object.keys(snapMetadata).length === 0) &&
+                  snap?.metadata &&
+                  Object.keys(snap.metadata).length > 0
+                ) {
+                  snapMetadata = snap.metadata;
+                }
+                if (snap?.title) {
+                  snapTitle = snap.title;
+                }
+              } catch {
+                // Ignore optional agent snapshot lookup error
+              }
+            }
+            const resolvedOwner = await attributionGuard
+              .resolveAgentEffectiveOwner(
+                {
                   id: agent.id,
-                  workspaceId: effectiveWsId,
+                  workspaceId: agent.workspaceId,
                   cwd: agent.cwd,
                   title: snapTitle,
                   metadata: snapMetadata,
+                  labels: snapLabels,
                 },
-                request: payload.request as PermissionRequestLike,
-                paseo: ctx.paseo,
-                blockedByGuard,
-              })
-              .catch(() => {});
+                effectivePaseo,
+              )
+              .catch(() => null);
+            const effectiveWsId = resolvedOwner?.workspaceId ?? agent.workspaceId ?? null;
+            const [host, wsSnap] = await Promise.all([
+              ensureHostIdentity(effectivePaseo),
+              effectiveWsId
+                ? fetchWorkspaceSnapshot(effectiveWsId, effectivePaseo)
+                : Promise.resolve(null),
+            ]);
+            const pendingMeta = pendingPermissionMetaByRequestId.get(request.id);
+            if (pendingMeta) {
+              const refreshedMeta = effectiveWsId
+                ? workspaceSoundMetaCache.get(effectiveWsId)
+                : undefined;
+              pendingMeta.workspaceId = effectiveWsId;
+              pendingMeta.ownerId =
+                resolvedOwner?.owner?.id ??
+                parseWorkspaceOwnerMetadata(snapMetadata)?.id ??
+                pendingMeta.ownerId;
+              pendingMeta.ownerName =
+                resolvedOwner?.owner?.name ??
+                parseWorkspaceOwnerMetadata(snapMetadata)?.name ??
+                pendingMeta.ownerName;
+              pendingMeta.projectName =
+                wsSnap?.projectName ?? refreshedMeta?.projectName ?? pendingMeta.projectName;
+              pendingMeta.workspaceName =
+                wsSnap?.name ??
+                wsSnap?.title ??
+                refreshedMeta?.workspaceName ??
+                pendingMeta.workspaceName;
+              pendingMeta.workspaceDir =
+                wsSnap?.workspaceDirectory ??
+                wsSnap?.projectRootPath ??
+                refreshedMeta?.workspaceDir ??
+                pendingMeta.workspaceDir;
+            }
+            const harness = extractAgentHarnessSnapshot(snapMetadata);
+            const parentAgentId =
+              agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
+            let wsSoundOverride: WorkspaceSoundOverride | null = null;
+            if (wsSnap) {
+              wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
+            } else if (effectiveWsId) {
+              wsSoundOverride =
+                workspaceSoundMetaCache.get(effectiveWsId)?.workspaceOverride ?? null;
+            }
+            soundAlertHub.emitPermissionAlert({
+              agentId: agent.id,
+              request: request as PermissionRequestLike,
+              blockedByGuard,
+              hostId: host.hostId,
+              hostLabel: host.hostLabel,
+              workspaceId: effectiveWsId,
+              workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
+              projectName: wsSnap?.projectName ?? null,
+              branch: wsSnap?.branch ?? null,
+              workspaceLabels: wsSnap?.labels ?? [],
+              workspaceOverride: wsSoundOverride,
+              hostSettingsRevision: cachedSoundSettingsRevision,
+              agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
+              isSubagent: Boolean(parentAgentId),
+              isBackground: Boolean(agent.background),
+              agentHarnessRole: harness?.role ?? null,
+              owner: resolvedOwner?.owner ?? parseWorkspaceOwnerMetadata(snapMetadata),
+            });
+            if (!blockedByGuard) {
+              void botDelegation
+                .handleCallerPermissionBefore({
+                  agent: {
+                    id: agent.id,
+                    workspaceId: effectiveWsId,
+                    cwd: agent.cwd,
+                    title: snapTitle,
+                    metadata: snapMetadata,
+                  },
+                  request: request as PermissionRequestLike,
+                  paseo: effectivePaseo,
+                  blockedByGuard,
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // Ignore sound alert emission errors in permission hook
           }
-        } catch {
-          // Ignore sound alert emission errors in permission hook
-        }
+        })();
+      }
+
+      if (supportsBlockingPermissionHook && finalGuardDecision) {
+        // Paseo 0.22.2+ accepts a blocking decision return from `agent.permission.before`; @getpaseo/plugin@0.18.x declares Promise<void>.
+        return finalGuardDecision as unknown as void;
       }
     },
   );
@@ -2791,6 +3618,7 @@ export default function contribute(
       if (
         payload.agent.background ||
         isInternalOptimizerAgentRecord(payload.agent) ||
+        isInternalDecisionProxyAgentRecord(payload.agent) ||
         isManagedBotMetadata(payload.agent.metadata) ||
         namingManager.isInternalAgent(payload.agent)
       ) {
@@ -2879,7 +3707,11 @@ export default function contribute(
     capturePaseo(context?.paseo);
     const { agent, turnId } = payload;
     if (!agent) return;
-    if (isInternalOptimizerAgentRecord(agent) || namingManager.isInternalAgent(agent)) {
+    if (
+      isInternalOptimizerAgentRecord(agent) ||
+      isInternalDecisionProxyAgentRecord(agent) ||
+      namingManager.isInternalAgent(agent)
+    ) {
       return;
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
@@ -2906,19 +3738,39 @@ export default function contribute(
           : null) ??
         null;
       const isAutomatedSend = botRuntime.consumeRecentAutomatedSend(agent.id);
-      if (managedBot && activeThreadId && !isChildSubagent) {
-        try {
-          botMemoryStore.clearThreadTurnStop(activeThreadId);
-          if (!isAutomatedSend && managedBot.scope === "personal") {
-            botMemoryStore.markThreadRead(managedBot.id, managedBot.ownerMemberId, activeThreadId);
+      if (managedBot && !isChildSubagent) {
+        botDelegation.bindTurnToPendingDelegation(agent.id, turnId ?? null, isAutomatedSend);
+        botDelegation.beginTurnMutatedTaskTracking(agent.id);
+        if (activeThreadId) {
+          botDelegation.handleBotTurnBefore(activeThreadId);
+          try {
+            const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
+            if (
+              !isAutomatedSend &&
+              targetThread?.archivedAt &&
+              targetThread.archivedReason !== "paseo_archived"
+            ) {
+              botRuntime.reopenSoftArchivedThreadOnLiveTurn(managedBot.id, activeThreadId);
+            }
+            botMemoryStore.clearThreadTurnStop(activeThreadId);
+            if (!isAutomatedSend && managedBot.scope === "personal") {
+              botMemoryStore.markThreadRead(
+                managedBot.id,
+                managedBot.ownerMemberId,
+                activeThreadId,
+              );
+            }
+          } catch {
+            // Ignore thread turn-start state update errors
           }
-        } catch {
-          // Ignore thread turn-start state update errors
         }
       }
     } else {
       triageMonitor.markAgentLive(agent.id);
       triageMonitor.clearLiveIssueForAgent(agent.id);
+      if (typeof turnId === "string" && turnId.trim()) {
+        botMemoryStore.bindNextActiveDispatchToTurn(agent.id, turnId.trim());
+      }
     }
     if (agent.cwd) {
       usageLedger.registerRepoDirectory(agent.cwd);
@@ -2946,17 +3798,16 @@ export default function contribute(
       baselineUsage,
     });
 
+    const servicePaseo = resolveServicePaseo(context?.paseo) ?? context.paseo;
     if (
       !isManagedBot &&
       (cachedSettings.naming.enabled || cachedSettings.naming.projectOverrides.length > 0) &&
-      context.paseo?.agents?.ref
+      servicePaseo?.agents?.ref
     ) {
       void (async () => {
         try {
-          const handle = context.paseo.agents.ref(agent.id);
-          const tl = await handle.timeline
-            ?.refetch?.({ direction: "tail", limit: 1, wholeTurns: true })
-            .catch(() => null);
+          const handle = servicePaseo.agents.ref(agent.id);
+          const tl = await fetchTimelineForTurn(handle, turnId);
           const turnArtifacts = extractTurnArtifacts(tl, turnId, agent.cwd);
           if (turnArtifacts.promptPreview) {
             namingManager.handleAgentTurnPrompt({
@@ -2970,7 +3821,7 @@ export default function contribute(
                 metadata: (agent.metadata ?? {}) as Record<string, unknown>,
               },
               prompt: turnArtifacts.promptPreview,
-              paseo: context.paseo,
+              paseo: servicePaseo,
             });
           }
         } catch {
@@ -2981,9 +3832,14 @@ export default function contribute(
   });
 
   const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
+    const servicePaseo = resolveServicePaseo(context?.paseo) ?? context.paseo;
     const { agent, turnId, outcome } = payload;
     if (!agent) return;
-    if (isInternalOptimizerAgentRecord(agent) || namingManager.isInternalAgent(agent)) {
+    if (
+      isInternalOptimizerAgentRecord(agent) ||
+      isInternalDecisionProxyAgentRecord(agent) ||
+      namingManager.isInternalAgent(agent)
+    ) {
       return;
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
@@ -2993,414 +3849,472 @@ export default function contribute(
           agentId: agent.id,
           workspaceId: agent.workspaceId ?? null,
           outcomeKind: outcome?.kind ?? "completed",
-          paseo: context.paseo,
+          paseo: servicePaseo,
         });
       }
       return;
     }
-    const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
-    const activeStartKey = `${agent.id}:__active__`;
-    const recordedStartMs =
-      turnStartedAtMsByKey.get(exactStartKey) ?? turnStartedAtMsByKey.get(activeStartKey);
-    turnStartedAtMsByKey.delete(exactStartKey);
-    turnStartedAtMsByKey.delete(activeStartKey);
-    const turnDurationMs =
-      recordedStartMs !== undefined ? Math.max(0, Date.now() - recordedStartMs) : null;
-
-    if (!isManagedBot) {
-      triageMonitor.markAgentLive(agent.id);
-      triageMonitor.clearLiveIssueForAgent(agent.id);
-    }
-    const userInterrupted = isManagedBot
-      ? false
-      : triageMonitor.consumeRecentUserInterrupt(agent.id);
-
-    let currentUsage = undefined;
-    let model: string | null = null;
-    let snapProvider: string | null = null;
-    let timelinePage: unknown = null;
-    let snapLabels: Readonly<Record<string, string>> | null = null;
-    let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
-    let snapTitle: string | null = agent.title;
-
-    if (context.paseo?.agents?.ref) {
-      try {
-        const handle = context.paseo.agents.ref(agent.id);
-        const [refreshed, fetchedTimeline] = await Promise.all([
-          handle.refresh().catch(() => null),
-          handle.timeline?.refetch
-            ? handle.timeline
-                .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-                .catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        const snap = refreshed?.agent ?? handle.current?.() ?? null;
-        currentUsage = snap?.lastUsage ?? undefined;
-        model = snap?.model ?? snap?.runtimeInfo?.model ?? null;
-        snapProvider =
-          typeof snap?.provider === "string" && snap.provider.trim().length > 0
-            ? snap.provider.trim()
-            : null;
-        if (snap?.labels && Object.keys(snap.labels).length > 0) {
-          snapLabels = snap.labels;
-        }
-        if (snap?.metadata && Object.keys(snap.metadata).length > 0) {
-          snapMetadata = snap.metadata;
-        }
-        if (snap?.title) {
-          snapTitle = snap.title;
-        }
-        timelinePage = fetchedTimeline;
-      } catch {
-        // Ignore snapshot/timeline inspection errors
-      }
-    }
-
-    if (context.paseo) {
-      capturePaseo(context.paseo);
-    }
-    const { owner, workspaceId, cwd } = await attributionGuard.resolveAgentEffectiveOwner(
-      {
-        id: agent.id,
-        workspaceId: agent.workspaceId,
-        cwd: agent.cwd,
-        title: snapTitle,
-        parentAgentId: agent.parentAgentId,
-        metadata: snapMetadata,
-        labels: snapLabels,
-      },
-      context.paseo,
-    );
-
-    const isManagedBotAfter = isManagedBot || isManagedBotMetadata(snapMetadata);
-    const managedBotMeta = isManagedBotAfter
-      ? parseManagedBotMetadata(snapMetadata ?? agent.metadata)
-      : null;
-    const threadByAgentAfter = isManagedBotAfter
-      ? botMemoryStore.getThreadByAgentId(agent.id)
-      : null;
-    const resolvedAfterBotId = managedBotMeta?.botId ?? threadByAgentAfter?.botId ?? null;
-    const managedBot = resolvedAfterBotId ? botStore.getBot(resolvedAfterBotId) : null;
-
-    let effectiveOwner = owner;
-    let effectiveWorkspaceId = workspaceId ?? agent.workspaceId;
-    if (managedBot) {
-      effectiveWorkspaceId = `bot:${managedBot.id}`;
-      if (managedBot.scope === "team") {
-        effectiveOwner = {
-          kind: "bot",
-          id: `bot:${managedBot.id}`,
-          name: managedBot.name,
-          email: `${managedBot.id}@bot.local`,
-          assignedAt: managedBot.createdAt,
-        };
-      } else {
-        const roster = secretStore.getEffectiveRoster(cachedSettings.members);
-        const ownerMember = roster.find((m) => m.id === managedBot.ownerMemberId);
-        effectiveOwner = {
-          kind: "member",
-          id: managedBot.ownerMemberId,
-          name: ownerMember?.name ?? managedBot.ownerMemberId,
-          email: ownerMember?.email?.trim() || `${managedBot.ownerMemberId}@team.local`,
-          assignedAt: managedBot.createdAt,
-        };
-      }
-    }
-
-    const effectiveCwd = cwd || agent.cwd;
-    let branch: string | null = null;
-    if (effectiveCwd && !isManagedBotAfter) {
-      usageLedger.registerRepoDirectory(effectiveCwd);
-      const gitInfo = await gitConfigurator.inspectGitDirectory(effectiveCwd);
-      branch = gitInfo.currentBranch;
-    }
-
-    const artifacts = extractTurnArtifacts(timelinePage, turnId, effectiveCwd);
-    const outcomeKind = outcome?.kind ?? "completed";
-    const outcomeErrorMessage =
-      outcome && outcome.kind === "failed"
-        ? (outcome.error?.message ?? null)
-        : artifacts.errorMessage;
-    const classification = classifyTurnStop({
-      outcomeKind,
-      errorMessage: outcomeErrorMessage,
-      assistantText: artifacts.assistantText,
-      toolCallCount: artifacts.toolCallCount,
-      hasAssistantMessage: artifacts.hasAssistantMessage,
-      userInterrupted,
-    });
-
     try {
-      usageLedger.recordTurnEnd({
-        agentId: agent.id,
-        turnId,
-        owner: effectiveOwner,
-        workspaceId: effectiveWorkspaceId,
-        branch,
-        provider: agent.provider,
-        model,
-        currentUsage,
-        outcome: outcomeKind,
-        promptPreview: artifacts.promptPreview,
-        resultSummary: artifacts.resultSummary,
-        changedFiles: artifacts.changedFiles,
-        toolCallCount: artifacts.toolCallCount,
-        prUrl: artifacts.prUrl,
-        stopKind: classification.stopKind,
-        asksUser: classification.asksUser,
-        nudgeKind: classification.nudgeKind,
-        nudgeQuote: classification.nudgeQuote,
-        quotaResetAt: classification.quotaResetAt,
-      });
-    } catch (error) {
-      console.error("[TeamCollab] Failed to record turn usage:", error);
-    }
+      const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
+      const activeStartKey = `${agent.id}:__active__`;
+      const recordedStartMs =
+        turnStartedAtMsByKey.get(exactStartKey) ?? turnStartedAtMsByKey.get(activeStartKey);
+      turnStartedAtMsByKey.delete(exactStartKey);
+      turnStartedAtMsByKey.delete(activeStartKey);
+      const turnDurationMs =
+        recordedStartMs !== undefined ? Math.max(0, Date.now() - recordedStartMs) : null;
 
-    if (managedBot) {
-      const afterLabels =
-        snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
-      const isChildSubagent = Boolean(
-        agent.parentAgentId?.trim() || afterLabels?.["paseo.parent-agent-id"]?.trim(),
+      if (!isManagedBot) {
+        triageMonitor.markAgentLive(agent.id);
+        triageMonitor.clearLiveIssueForAgent(agent.id);
+      }
+      const userInterrupted = isManagedBot
+        ? false
+        : triageMonitor.consumeRecentUserInterrupt(agent.id);
+
+      let currentUsage = undefined;
+      let model: string | null = null;
+      let snapProvider: string | null = null;
+      let timelinePage: unknown = null;
+      let snapLabels: Readonly<Record<string, string>> | null = null;
+      let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
+      let snapTitle: string | null = agent.title;
+
+      if (context.paseo?.agents?.ref) {
+        try {
+          const handle = context.paseo.agents.ref(agent.id);
+          const [refreshed, fetchedTimeline] = await Promise.all([
+            handle.refresh().catch(() => null),
+            fetchTimelineForTurn(handle, turnId),
+          ]);
+          const snap = refreshed?.agent ?? handle.current?.() ?? null;
+          currentUsage = snap?.lastUsage ?? undefined;
+          model = snap?.model ?? snap?.runtimeInfo?.model ?? null;
+          snapProvider =
+            typeof snap?.provider === "string" && snap.provider.trim().length > 0
+              ? snap.provider.trim()
+              : null;
+          if (snap?.labels && Object.keys(snap.labels).length > 0) {
+            snapLabels = snap.labels;
+          }
+          if (snap?.metadata && Object.keys(snap.metadata).length > 0) {
+            snapMetadata = snap.metadata;
+          }
+          if (snap?.title) {
+            snapTitle = snap.title;
+          }
+          timelinePage = fetchedTimeline;
+        } catch {
+          // Ignore snapshot/timeline inspection errors
+        }
+      }
+
+      if (context.paseo) {
+        capturePaseo(context.paseo);
+      }
+      const { owner, workspaceId, cwd } = await attributionGuard.resolveAgentEffectiveOwner(
+        {
+          id: agent.id,
+          workspaceId: agent.workspaceId,
+          cwd: agent.cwd,
+          title: snapTitle,
+          parentAgentId: agent.parentAgentId,
+          metadata: snapMetadata,
+          labels: snapLabels,
+        },
+        context.paseo,
       );
-      if (!isChildSubagent) {
-        const activeThreadId =
-          threadByAgentAfter?.threadId ??
-          managedBotMeta?.threadId ??
-          botMemoryStore.listThreads(managedBot.id).find((t) => t.agentId === agent.id)?.threadId ??
-          null;
-        if (activeThreadId) {
+
+      const isManagedBotAfter = isManagedBot || isManagedBotMetadata(snapMetadata);
+      const managedBotMeta = isManagedBotAfter
+        ? parseManagedBotMetadata(snapMetadata ?? agent.metadata)
+        : null;
+      const threadByAgentAfter = isManagedBotAfter
+        ? botMemoryStore.getThreadByAgentId(agent.id)
+        : null;
+      const resolvedAfterBotId = managedBotMeta?.botId ?? threadByAgentAfter?.botId ?? null;
+      const managedBot = resolvedAfterBotId ? botStore.getBot(resolvedAfterBotId) : null;
+
+      let effectiveOwner = owner;
+      let effectiveWorkspaceId = workspaceId ?? agent.workspaceId;
+      if (managedBot) {
+        effectiveWorkspaceId = `bot:${managedBot.id}`;
+        if (managedBot.scope === "team") {
+          effectiveOwner = {
+            kind: "bot",
+            id: `bot:${managedBot.id}`,
+            name: managedBot.name,
+            email: `${managedBot.id}@bot.local`,
+            assignedAt: managedBot.createdAt,
+          };
+        } else {
+          const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+          const ownerMember = roster.find((m) => m.id === managedBot.ownerMemberId);
+          effectiveOwner = {
+            kind: "member",
+            id: managedBot.ownerMemberId,
+            name: ownerMember?.name ?? managedBot.ownerMemberId,
+            email: ownerMember?.email?.trim() || `${managedBot.ownerMemberId}@team.local`,
+            assignedAt: managedBot.createdAt,
+          };
+        }
+      }
+
+      const effectiveCwd = cwd || agent.cwd;
+      let branch: string | null = null;
+      let workspaceRemoteUrls: string[] = [];
+      if (effectiveCwd && !isManagedBotAfter) {
+        usageLedger.registerRepoDirectory(effectiveCwd);
+        const [gitInfo, remotes] = await Promise.all([
+          gitConfigurator.inspectGitDirectory(effectiveCwd),
+          gitConfigurator.listRemoteUrls(effectiveCwd).catch(() => []),
+        ]);
+        branch = gitInfo.currentBranch;
+        workspaceRemoteUrls = remotes;
+      }
+
+      const artifacts = extractTurnArtifacts(
+        timelinePage,
+        turnId,
+        effectiveCwd,
+        workspaceRemoteUrls.length > 0 ? { workspaceRemoteUrls } : undefined,
+      );
+      const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
+      if (timelineMissing) {
+        console.warn(
+          `[TeamCollab] Timeline turn '${turnId}' not found for agent '${agent.id}' after tail window expansion; skipping silent fallback.`,
+        );
+      }
+      const outcomeKind = outcome?.kind ?? "completed";
+      const outcomeErrorMessage =
+        outcome && outcome.kind === "failed"
+          ? (outcome.error?.message ?? null)
+          : artifacts.errorMessage;
+      const classification = classifyTurnStop({
+        outcomeKind,
+        errorMessage: outcomeErrorMessage,
+        assistantText: artifacts.assistantText,
+        toolCallCount: artifacts.toolCallCount,
+        hasAssistantMessage: artifacts.hasAssistantMessage,
+        timelineMissing,
+        userInterrupted,
+      });
+
+      try {
+        usageLedger.recordTurnEnd({
+          agentId: agent.id,
+          turnId,
+          owner: effectiveOwner,
+          workspaceId: effectiveWorkspaceId,
+          branch,
+          provider: agent.provider,
+          model,
+          currentUsage,
+          outcome: outcomeKind,
+          promptPreview: artifacts.promptPreview,
+          resultSummary: artifacts.resultSummary,
+          changedFiles: artifacts.changedFiles,
+          toolCallCount: artifacts.toolCallCount,
+          prUrl: artifacts.prUrl,
+          stopKind: classification.stopKind,
+          asksUser: classification.asksUser,
+          nudgeKind: classification.nudgeKind,
+          nudgeQuote: classification.nudgeQuote,
+          quotaResetAt: classification.quotaResetAt,
+        });
+      } catch (error) {
+        console.error("[TeamCollab] Failed to record turn usage:", error);
+      }
+
+      if (managedBot) {
+        const afterLabels =
+          snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
+        const isChildSubagent = Boolean(
+          agent.parentAgentId?.trim() || afterLabels?.["paseo.parent-agent-id"]?.trim(),
+        );
+        if (!isChildSubagent) {
+          const activeThreadId =
+            threadByAgentAfter?.threadId ??
+            managedBotMeta?.threadId ??
+            botMemoryStore.listThreads(managedBot.id).find((t) => t.agentId === agent.id)
+              ?.threadId ??
+            null;
+          if (activeThreadId) {
+            try {
+              botMemoryStore.recordThreadTurnCompletion(activeThreadId, {
+                stopKind: classification.stopKind,
+                asksUser: classification.asksUser,
+              });
+            } catch {
+              // Ignore thread turn completion persistence errors
+            }
+            try {
+              const activeThread = botMemoryStore.getThread(activeThreadId);
+              if (activeThread) {
+                const named = await botRuntime.maybeAutoNameThreadFromMessage({
+                  bot: managedBot,
+                  thread: activeThread,
+                  messageText: artifacts.promptExtractText ?? artifacts.promptPreview,
+                  paseo: servicePaseo,
+                });
+                botRuntime.maybeAdoptHostThreadTitle({
+                  bot: managedBot,
+                  thread: named ?? activeThread,
+                  hostTitle: snapTitle,
+                });
+              }
+            } catch {
+              // Ignore auto-naming / host title adoption errors
+            }
+          }
+          const resolvedProvider =
+            snapProvider ??
+            (typeof agent.provider === "string" && agent.provider.trim().length > 0
+              ? agent.provider.trim()
+              : null);
           try {
-            botMemoryStore.recordThreadTurnCompletion(activeThreadId, {
+            const liveBot = botStore.getBot(managedBot.id) ?? managedBot;
+            if (!liveBot.provider && agent.id === liveBot.primaryAgentId && resolvedProvider) {
+              botStore.upsertBot({
+                ...liveBot,
+                provider: resolvedProvider,
+                ...(model ? { model } : {}),
+                updatedAt: new Date().toISOString(),
+              });
+            }
+            if (
+              liveBot.memoryPolicy.autoExtractMemory &&
+              liveBot.memoryPolicy.mode !== "mcp" &&
+              outcomeKind === "completed"
+            ) {
+              const candidate = extractDurablePreferenceCandidate(
+                artifacts.promptExtractText ?? artifacts.promptPreview,
+              );
+              if (candidate) {
+                botMemoryStore.appendLearnedPreferenceIfNovel(liveBot.id, candidate);
+              }
+            }
+          } catch {
+            // Ignore provider sync / auto-extract failure
+          }
+          await botDelegation.handleBotTurnAfter({
+            botAgentId: agent.id,
+            outcomeKind,
+            stopKind: classification.stopKind,
+            asksUser: classification.asksUser,
+            resultText: artifacts.assistantText || artifacts.resultSummary,
+            errorMessage: outcomeErrorMessage,
+            turnId: turnId ?? null,
+            turnStartedAtMs: recordedStartMs ?? null,
+            paseo: servicePaseo,
+          });
+          try {
+            await botRuntime.handleScheduledRunTurnAfter({
+              botId: managedBot.id,
+              botAgentId: agent.id,
+              threadId: activeThreadId,
+              outcomeKind,
               stopKind: classification.stopKind,
               asksUser: classification.asksUser,
+              promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
+              resultSummary: artifacts.assistantText || artifacts.resultSummary,
+              errorMessage: outcomeErrorMessage,
             });
-          } catch {
-            // Ignore thread turn completion persistence errors
-          }
-          try {
-            const activeThread = botMemoryStore.getThread(activeThreadId);
-            if (activeThread) {
-              const named = await botRuntime.maybeAutoNameThreadFromMessage({
-                bot: managedBot,
-                thread: activeThread,
-                messageText: artifacts.promptExtractText ?? artifacts.promptPreview,
-                paseo: context.paseo,
-              });
-              botRuntime.maybeAdoptHostThreadTitle({
-                bot: managedBot,
-                thread: named ?? activeThread,
-                hostTitle: snapTitle,
-              });
-            }
-          } catch {
-            // Ignore auto-naming / host title adoption errors
+          } catch (error) {
+            console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
           }
         }
-        const resolvedProvider =
-          snapProvider ??
-          (typeof agent.provider === "string" && agent.provider.trim().length > 0
-            ? agent.provider.trim()
-            : null);
+        void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
+      }
+
+      if (!isManagedBotAfter) {
+        await botDelegation.handleCallerTurnAfter(agent.id, servicePaseo);
+      }
+
+      // Async budget threshold evaluation (non-blocking)
+      if (!isManagedBotAfter) {
         try {
-          const liveBot = botStore.getBot(managedBot.id) ?? managedBot;
-          if (!liveBot.provider && agent.id === liveBot.primaryAgentId && resolvedProvider) {
-            botStore.upsertBot({
-              ...liveBot,
-              provider: resolvedProvider,
-              ...(model ? { model } : {}),
-              updatedAt: new Date().toISOString(),
-            });
-          }
-          if (
-            liveBot.memoryPolicy.autoExtractMemory &&
-            liveBot.memoryPolicy.mode !== "mcp" &&
-            outcomeKind === "completed"
-          ) {
-            const candidate = extractDurablePreferenceCandidate(
-              artifacts.promptExtractText ?? artifacts.promptPreview,
-            );
-            if (candidate) {
-              botMemoryStore.appendLearnedPreferenceIfNovel(liveBot.id, candidate);
-            }
-          }
+          triageMonitor.evaluateAndNotifyBudgets({
+            ownerId: effectiveOwner?.id ?? null,
+            ownerName: effectiveOwner?.name ?? null,
+            workspaceId: effectiveWorkspaceId ?? null,
+          });
         } catch {
-          // Ignore provider sync / auto-extract failure
+          // Ignore budget alert evaluation failure
         }
-        await botDelegation.handleBotTurnAfter({
-          botAgentId: agent.id,
+      }
+
+      // Real-time sound alert emission (non-bot agents only; bots notify via BotNotifier)
+      let resolvedWsSnap: Awaited<ReturnType<typeof fetchWorkspaceSnapshot>> = null;
+      if (!isManagedBotAfter && effectiveWorkspaceId) {
+        resolvedWsSnap = await fetchWorkspaceSnapshot(effectiveWorkspaceId, context.paseo).catch(
+          () => null,
+        );
+      }
+      if (!isManagedBotAfter) {
+        try {
+          const host = await ensureHostIdentity(context.paseo);
+          const wsSnap = resolvedWsSnap;
+          const harness = extractAgentHarnessSnapshot(snapMetadata);
+          const parentAgentId =
+            agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
+          let wsSoundOverride: WorkspaceSoundOverride | null = null;
+          if (wsSnap) {
+            wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
+          } else if (effectiveWorkspaceId) {
+            wsSoundOverride =
+              workspaceSoundMetaCache.get(effectiveWorkspaceId)?.workspaceOverride ?? null;
+          }
+          soundAlertHub.emitTurnStopAlert({
+            agentId: agent.id,
+            turnId,
+            stopKind: classification.stopKind,
+            prUrl: artifacts.prUrl,
+            nudgeKind: classification.nudgeKind,
+            durationMs: turnDurationMs,
+            hostId: host.hostId,
+            hostLabel: host.hostLabel,
+            workspaceId: effectiveWorkspaceId ?? null,
+            workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
+            projectName: wsSnap?.projectName ?? null,
+            branch: branch ?? wsSnap?.branch ?? null,
+            workspaceLabels: wsSnap?.labels ?? [],
+            workspaceOverride: wsSoundOverride,
+            hostSettingsRevision: cachedSoundSettingsRevision,
+            agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
+            isSubagent: Boolean(parentAgentId),
+            isBackground: Boolean(agent.background),
+            agentHarnessRole: harness?.role ?? null,
+            owner: effectiveOwner,
+          });
+        } catch {
+          // Ignore sound alert emission failure
+        }
+      }
+
+      if (!isManagedBotAfter) {
+        triageMonitor.bumpRevision();
+        markSnapshotBriefsDirty();
+
+        const cachedMeta = effectiveWorkspaceId
+          ? workspaceSoundMetaCache.get(effectiveWorkspaceId)
+          : undefined;
+        const eventProjectName = resolvedWsSnap?.projectName ?? cachedMeta?.projectName ?? null;
+        const eventWorkspaceName =
+          resolvedWsSnap?.name ?? resolvedWsSnap?.title ?? cachedMeta?.workspaceName ?? snapTitle;
+        const eventWorkspaceDir =
+          resolvedWsSnap?.workspaceDirectory ??
+          resolvedWsSnap?.projectRootPath ??
+          cachedMeta?.workspaceDir ??
+          effectiveCwd ??
+          null;
+
+        if (outcomeKind === "failed") {
+          void botScheduler
+            .handlePluginEvent(
+              {
+                kind: "turn.failed",
+                hostId: cachedHostId ?? "local",
+                projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
+                projectName: eventProjectName,
+                workspaceId: effectiveWorkspaceId ?? null,
+                workspaceName: eventWorkspaceName,
+                workspaceDir: eventWorkspaceDir,
+                agentId: agent.id,
+                memberId: effectiveOwner?.id ?? null,
+                summary: outcomeErrorMessage || `Agent ${agent.id} turn failed`,
+                isBotOrigin: false,
+              },
+              servicePaseo,
+            )
+            .catch(() => {});
+        } else if (artifacts.createdPrUrl && artifacts.createdPrKey) {
+          let claimed = false;
+          try {
+            claimed = botMemoryStore.claimEmittedPrEvent({
+              prKey: artifacts.createdPrKey,
+              canonicalUrl: artifacts.createdPrUrl,
+              workspaceId: effectiveWorkspaceId ?? null,
+              agentId: agent.id,
+              turnId: turnId ?? null,
+            });
+          } catch (error) {
+            console.error("[TeamCollab] Failed to claim emitted PR event:", error);
+            claimed = false;
+          }
+          if (claimed) {
+            void botScheduler
+              .handlePluginEvent(
+                {
+                  kind: "turn.pr_created",
+                  hostId: cachedHostId ?? "local",
+                  projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
+                  projectName: eventProjectName,
+                  workspaceId: effectiveWorkspaceId ?? null,
+                  workspaceName: eventWorkspaceName,
+                  workspaceDir: eventWorkspaceDir,
+                  agentId: agent.id,
+                  memberId: effectiveOwner?.id ?? null,
+                  summary: `Created PR: ${artifacts.createdPrUrl}`,
+                  prUrl: artifacts.createdPrUrl,
+                  entityKey: artifacts.createdPrKey,
+                  isBotOrigin: false,
+                },
+                servicePaseo,
+              )
+              .catch(() => {});
+          }
+        }
+
+        await botRuntime.handleDispatchedAgentTurnAfter({
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId ?? null,
           outcomeKind,
           stopKind: classification.stopKind,
           asksUser: classification.asksUser,
-          resultText: artifacts.assistantText || artifacts.resultSummary,
+          resultSummary: artifacts.resultSummary || artifacts.assistantText,
           errorMessage: outcomeErrorMessage,
-          paseo: context.paseo,
-        });
-      }
-      void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
-    }
-
-    if (!isManagedBotAfter) {
-      await botDelegation.handleCallerTurnAfter(agent.id, context.paseo);
-    }
-
-    // Async budget threshold evaluation (non-blocking)
-    if (!isManagedBotAfter) {
-      try {
-        triageMonitor.evaluateAndNotifyBudgets({
-          ownerId: effectiveOwner?.id ?? null,
-          ownerName: effectiveOwner?.name ?? null,
-          workspaceId: effectiveWorkspaceId ?? null,
-        });
-      } catch {
-        // Ignore budget alert evaluation failure
-      }
-    }
-
-    // Real-time sound alert emission (non-bot agents only; bots notify via BotNotifier)
-    let resolvedWsSnap: Awaited<ReturnType<typeof fetchWorkspaceSnapshot>> = null;
-    if (!isManagedBotAfter && effectiveWorkspaceId) {
-      resolvedWsSnap = await fetchWorkspaceSnapshot(effectiveWorkspaceId, context.paseo).catch(
-        () => null,
-      );
-    }
-    if (!isManagedBotAfter) {
-      try {
-        const host = await ensureHostIdentity(context.paseo);
-        const wsSnap = resolvedWsSnap;
-        const harness = extractAgentHarnessSnapshot(snapMetadata);
-        const parentAgentId =
-          agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
-        let wsSoundOverride: WorkspaceSoundOverride | null = null;
-        if (wsSnap) {
-          wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
-        } else if (effectiveWorkspaceId) {
-          wsSoundOverride =
-            workspaceSoundMetaCache.get(effectiveWorkspaceId)?.workspaceOverride ?? null;
-        }
-        soundAlertHub.emitTurnStopAlert({
-          agentId: agent.id,
-          turnId,
-          stopKind: classification.stopKind,
           prUrl: artifacts.prUrl,
-          nudgeKind: classification.nudgeKind,
-          durationMs: turnDurationMs,
-          hostId: host.hostId,
-          hostLabel: host.hostLabel,
-          workspaceId: effectiveWorkspaceId ?? null,
-          workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
-          projectName: wsSnap?.projectName ?? null,
-          branch: branch ?? wsSnap?.branch ?? null,
-          workspaceLabels: wsSnap?.labels ?? [],
-          workspaceOverride: wsSoundOverride,
-          hostSettingsRevision: cachedSoundSettingsRevision,
-          agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
-          isSubagent: Boolean(parentAgentId),
-          isBackground: Boolean(agent.background),
-          agentHarnessRole: harness?.role ?? null,
-          owner: effectiveOwner,
+          changedFiles: artifacts.changedFiles?.files ?? [],
+          turnId: turnId ?? null,
+          turnStartedAtMs: recordedStartMs ?? null,
+          paseo: servicePaseo,
         });
-      } catch {
-        // Ignore sound alert emission failure
-      }
-    }
+        invalidateSnapshotCache();
+        triageMonitor.bumpRevision();
 
-    if (!isManagedBotAfter) {
-      triageMonitor.bumpRevision();
-      markSnapshotBriefsDirty();
+        // If workspace owner changed while this turn was running, reload session now for the next turn
+        await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
 
-      const cachedMeta = effectiveWorkspaceId
-        ? workspaceSoundMetaCache.get(effectiveWorkspaceId)
-        : undefined;
-      const eventProjectName = resolvedWsSnap?.projectName ?? cachedMeta?.projectName ?? null;
-      const eventWorkspaceName =
-        resolvedWsSnap?.name ?? resolvedWsSnap?.title ?? cachedMeta?.workspaceName ?? snapTitle;
-      const eventWorkspaceDir =
-        resolvedWsSnap?.workspaceDirectory ??
-        resolvedWsSnap?.projectRootPath ??
-        cachedMeta?.workspaceDir ??
-        effectiveCwd ??
-        null;
-
-      if (outcomeKind === "failed") {
-        void botScheduler
-          .handlePluginEvent(
-            {
-              kind: "turn.failed",
-              hostId: cachedHostId ?? "local",
-              projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
-              projectName: eventProjectName,
-              workspaceId: effectiveWorkspaceId ?? null,
-              workspaceName: eventWorkspaceName,
-              workspaceDir: eventWorkspaceDir,
-              agentId: agent.id,
-              memberId: effectiveOwner?.id ?? null,
-              summary: outcomeErrorMessage || `Agent ${agent.id} turn failed`,
-              isBotOrigin: false,
-            },
-            context.paseo,
-          )
-          .catch(() => {});
-      } else if (artifacts.prUrl) {
-        void botScheduler
-          .handlePluginEvent(
-            {
-              kind: "turn.pr_created",
-              hostId: cachedHostId ?? "local",
-              projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
-              projectName: eventProjectName,
-              workspaceId: effectiveWorkspaceId ?? null,
-              workspaceName: eventWorkspaceName,
-              workspaceDir: eventWorkspaceDir,
-              agentId: agent.id,
-              memberId: effectiveOwner?.id ?? null,
-              summary: `Created PR: ${artifacts.prUrl}`,
-              isBotOrigin: false,
-            },
-            context.paseo,
-          )
-          .catch(() => {});
+        // Trigger deferred naming for blank-created workspace/agent on first captured user prompt
+        namingManager.handleAgentTurnPrompt({
+          agent: {
+            id: agent.id,
+            workspaceId: effectiveWorkspaceId ?? null,
+            parentAgentId: agent.parentAgentId,
+            cwd: effectiveCwd || agent.cwd,
+            title: snapTitle,
+            background: Boolean(agent.background),
+            metadata: (snapMetadata ?? {}) as Record<string, unknown>,
+          },
+          prompt: artifacts.promptPreview,
+          paseo: servicePaseo,
+        });
       }
 
-      await botRuntime.handleDispatchedAgentTurnAfter({
-        agentId: agent.id,
-        workspaceId: effectiveWorkspaceId ?? null,
-        outcomeKind,
-        stopKind: classification.stopKind,
-        asksUser: classification.asksUser,
-        resultSummary: artifacts.resultSummary || artifacts.assistantText,
-        errorMessage: outcomeErrorMessage,
-        prUrl: artifacts.prUrl,
-        changedFiles: artifacts.changedFiles?.files ?? [],
-        paseo: context.paseo,
-      });
-
-      // If workspace owner changed while this turn was running, reload session now for the next turn
-      await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
-
-      // Trigger deferred naming for blank-created workspace/agent on first captured user prompt
-      namingManager.handleAgentTurnPrompt({
-        agent: {
-          id: agent.id,
+      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+        await botTaskService.handleLinkedAgentTurnAfter({
+          agentId: agent.id,
           workspaceId: effectiveWorkspaceId ?? null,
-          parentAgentId: agent.parentAgentId,
-          cwd: effectiveCwd || agent.cwd,
-          title: snapTitle,
-          background: Boolean(agent.background),
-          metadata: (snapMetadata ?? {}) as Record<string, unknown>,
-        },
-        prompt: artifacts.promptPreview,
-        paseo: context.paseo,
-      });
-    }
-
-    if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
-      await botTaskService.handleLinkedAgentTurnAfter({
-        agentId: agent.id,
-        workspaceId: effectiveWorkspaceId ?? null,
-        outcomeKind,
-        prUrl: artifacts.prUrl,
-        paseo: context.paseo,
-      });
+          outcomeKind,
+          prUrl: artifacts.prUrl,
+          paseo: servicePaseo,
+        });
+      }
+    } finally {
+      if (isManagedBot) {
+        botDelegation.clearTurnMutatedTasks(agent.id);
+      }
     }
   });
 
@@ -3422,9 +4336,10 @@ export default function contribute(
     attributionGuard.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
-    botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+    botDelegation.releaseAgentRuntimeState(agent.id);
+    void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
-      .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
+      .handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo))
       .catch(() => {});
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
   });
@@ -3440,11 +4355,12 @@ export default function contribute(
       attributionGuard.markAgentGone(agent.id);
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
+      modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
-      botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
-      void botRuntime
-        .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
-        .catch(() => {});
+      const servicePaseo = resolveServicePaseo(ctx?.paseo);
+      botDelegation.handleAgentArchived(agent.id, servicePaseo);
+      void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
+      void botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo).catch(() => {});
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
     },
   );
@@ -3471,11 +4387,15 @@ export default function contribute(
     blockedPermissionRequestIds.clear();
     pendingPermissionMetaByRequestId.clear();
     workspaceSoundMetaCache.clear();
+    managedBotChildAgentToBotId.clear();
+    providerModeCapsReader.clear();
+    modelRouter.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();
     botDelegation.dispose();
     botScheduler.dispose();
     botTaskService.dispose();
+    void hubLeaseBroker.dispose();
     botMemoryStore.close();
     usageLedger.close();
   };

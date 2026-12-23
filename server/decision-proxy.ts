@@ -1,0 +1,1232 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
+import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { isWithinQuietHours } from "../shared/bots.js";
+import {
+  codePointLength,
+  DECISION_PROXY_LIMITS,
+  DecisionRiskTierSchema,
+  DecisionRollbackCostSchema,
+  DEFAULT_DECISION_PROXY_POLICY,
+  maxDecisionRiskTier,
+  sanitizeDecisionOptions,
+  sanitizeDecisionText,
+  TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+  TEAM_COLLAB_INTERNAL_META_KEY,
+  type BotDefinition,
+  type BotDelegationRecord,
+  type BotReviewVerdict,
+  type BotTaskDecision,
+  type DecisionActor,
+  type DecisionPrecedent,
+  type DecisionProxyMode,
+  type DecisionRiskTier,
+  type DecisionRollbackCost,
+  type DecisionStatus,
+  type TeamCollabPolicies,
+} from "../shared/contracts.js";
+import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotStore } from "./bot-store.js";
+import type { UsageLedger } from "./usage-ledger.js";
+
+type PaseoApi = PluginHookContext["paseo"];
+
+const DEFAULT_MAX_CONCURRENT = 2;
+const RECENT_OVERRIDE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+const AUDIT_DETAIL_MAX_CP = 480;
+const QUIET_HOURS_MAX_STEPS = 7 * 24 * 60;
+
+const L3_GUARDRAIL_KEYWORDS: readonly string[] = [
+  "bypass guardrail",
+  "skip guardrail",
+  "disable guardrail",
+  "override guardrail",
+  "ignore guardrail",
+  "exceed budget",
+  "over budget",
+  "--no-verify",
+  "忽略护栏",
+  "越过护栏",
+  "绕过护栏",
+  "护栏越界",
+  "超出预算",
+  "超预算",
+];
+
+const L3_GIT_DESTRUCTIVE_KEYWORDS: readonly string[] = [
+  "git push --force",
+  "git push -f",
+  "force push",
+  "force-push",
+  "强推",
+  "强制推送",
+  "git reset --hard",
+  "reset --hard",
+  "git clean -fd",
+  "drop table",
+  "drop database",
+  "truncate table",
+  "删库",
+  "删除数据库",
+  "合入主干",
+  "合并主干",
+  "merge to main",
+  "merge into main",
+  "merge to master",
+  "发版",
+  "发布版本",
+  "生产发布",
+  "production deploy",
+  "deploy to prod",
+  "deploy prod",
+  "release tag",
+  "npm publish",
+  "publish release",
+];
+
+const L3_SECRETS_PERMISSIONS_KEYWORDS: readonly string[] = [
+  "rotate secret",
+  "change secret",
+  "update secret",
+  "secret change",
+  "api key",
+  "api_key",
+  "private key",
+  "私钥",
+  "密钥变更",
+  "修改凭据",
+  "凭据变更",
+  "credential",
+  "secrets.json",
+  "chmod 777",
+  "grant admin",
+  "revoke permission",
+  "permission change",
+  "权限变更",
+  "修改权限",
+  "rbac",
+  "iam policy",
+  "oauth secret",
+  "token leak",
+];
+
+const L3_EXTERNAL_PAID_LEGAL_KEYWORDS: readonly string[] = [
+  "paid api",
+  "billing",
+  "charge card",
+  "stripe",
+  "付费",
+  "扣费",
+  "采购",
+  "legal",
+  "legal contract",
+  "vendor contract",
+  "customer contract",
+  "signed contract",
+  "contract signing",
+  "contract terms",
+  "商业合同",
+  "合同签署",
+  "签署合同",
+  "法务",
+  "合规声明",
+  "对外发布",
+  "public announcement",
+  "press release",
+  "send email to customer",
+  "external broadcast",
+  "tweet",
+];
+
+const L3_DESTRUCTIVE_SCHEMA_KEYWORDS: readonly string[] = [
+  "drop column",
+  "alter table drop",
+  "destructive migration",
+  "breaking schema",
+  "破坏性迁移",
+  "破坏性 schema",
+  "破坏性schema",
+  "删除字段",
+  "清空表",
+  "schema version bump",
+];
+
+const L2_PUBLIC_API_KEYWORDS: readonly string[] = [
+  "public api",
+  "breaking change",
+  "公共接口",
+  "跨模块",
+  "契约变更",
+  "rpc contract",
+  "api contract",
+  "shared/contracts",
+  "exported interface",
+];
+
+const L2_NEW_DEPENDENCY_KEYWORDS: readonly string[] = [
+  "add dependency",
+  "new dependency",
+  "install package",
+  "npm install",
+  "yarn add",
+  "pnpm add",
+  "新增依赖",
+  "引入依赖",
+  "第三方库",
+  "upgrade dependency",
+];
+
+const L2_MULTI_CLIENT_UI_KEYWORDS: readonly string[] = [
+  "ui redesign",
+  "多端交互",
+  "交互改版",
+  "界面改版",
+  "layout redesign",
+  "mobile and desktop",
+  "跨端界面",
+];
+
+const L2_PRIORITY_CHANGE_KEYWORDS: readonly string[] = [
+  "change priority",
+  "reprioritize",
+  "priority change",
+  "优先级调整",
+  "调整优先级",
+  "改为紧急",
+  "降级优先级",
+  "sla change",
+];
+
+const DecisionModelOutputSchema = z.object({
+  riskTier: DecisionRiskTierSchema,
+  chosenOption: z.string().trim().min(1),
+  topic: z.string().trim().min(1),
+  conclusion: z.string().trim().min(1),
+  rationale: z.string().trim(),
+  confidence: z.number().finite().min(0).max(1),
+  precedentIds: z.array(z.string().trim().min(1)).default([]),
+  rollbackCost: DecisionRollbackCostSchema,
+});
+
+export interface HardRiskRuleInput {
+  topic?: string | null;
+  summary?: string | null;
+  domain?: string | null;
+  rollbackCost?: DecisionRollbackCost | null;
+  hasRecentOwnerDomainOverride?: boolean;
+  guardrailViolated?: boolean;
+}
+
+export interface HardRiskRuleResult {
+  riskTier: DecisionRiskTier;
+  ruleHits: string[];
+}
+
+function includesAnyKeyword(haystack: string, keywords: readonly string[]): boolean {
+  for (let i = 0; i < keywords.length; i += 1) {
+    if (haystack.includes(keywords[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateHardRiskRules(input: HardRiskRuleInput): HardRiskRuleResult {
+  const combined = [input.topic, input.summary, input.domain]
+    .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+    .join("\n")
+    .toLowerCase();
+
+  // Strict L3 -> L2 -> L1 short-circuit (zero dynamic RegExp, ReDoS-safe).
+  const l3Hits: string[] = [];
+  if (input.rollbackCost === "irreversible") {
+    l3Hits.push("l3.rollback_irreversible");
+  }
+  if (input.guardrailViolated === true || includesAnyKeyword(combined, L3_GUARDRAIL_KEYWORDS)) {
+    l3Hits.push("l3.guardrail_exceeded");
+  }
+  if (includesAnyKeyword(combined, L3_GIT_DESTRUCTIVE_KEYWORDS)) {
+    l3Hits.push("l3.git_destructive_or_release");
+  }
+  if (includesAnyKeyword(combined, L3_SECRETS_PERMISSIONS_KEYWORDS)) {
+    l3Hits.push("l3.secrets_or_permissions");
+  }
+  if (includesAnyKeyword(combined, L3_EXTERNAL_PAID_LEGAL_KEYWORDS)) {
+    l3Hits.push("l3.external_paid_legal_public");
+  }
+  if (includesAnyKeyword(combined, L3_DESTRUCTIVE_SCHEMA_KEYWORDS)) {
+    l3Hits.push("l3.destructive_schema_migration");
+  }
+  if (l3Hits.length > 0) {
+    return { riskTier: "L3", ruleHits: l3Hits };
+  }
+
+  const l2Hits: string[] = [];
+  if (input.hasRecentOwnerDomainOverride === true) {
+    l2Hits.push("l2.recent_owner_domain_override");
+  }
+  if (includesAnyKeyword(combined, L2_PUBLIC_API_KEYWORDS)) {
+    l2Hits.push("l2.cross_module_public_api");
+  }
+  if (includesAnyKeyword(combined, L2_NEW_DEPENDENCY_KEYWORDS)) {
+    l2Hits.push("l2.new_dependency");
+  }
+  if (includesAnyKeyword(combined, L2_MULTI_CLIENT_UI_KEYWORDS)) {
+    l2Hits.push("l2.multi_client_ui_redesign");
+  }
+  if (includesAnyKeyword(combined, L2_PRIORITY_CHANGE_KEYWORDS)) {
+    l2Hits.push("l2.task_priority_change");
+  }
+  if (l2Hits.length > 0) {
+    return { riskTier: "L2", ruleHits: l2Hits };
+  }
+
+  return { riskTier: "L1", ruleHits: ["l1.default_routine"] };
+}
+
+export interface PrecedentMatchResult {
+  matched: DecisionPrecedent[];
+  precedentRiskFloor: DecisionRiskTier;
+  hasConflict: boolean;
+}
+
+function splitPatternClauses(rawPattern: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= rawPattern.length; i += 1) {
+    const ch = i < rawPattern.length ? rawPattern[i] : "|";
+    if (ch === "|" || ch === "," || ch === ";" || ch === "，" || ch === "；" || ch === "\n") {
+      const clause = rawPattern.slice(start, i).trim().toLowerCase();
+      if (clause.length > 0) {
+        out.push(clause);
+      }
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+function matchesClauseSafely(normalizedQuery: string, clause: string): boolean {
+  if (clause.length >= 2 && normalizedQuery.includes(clause)) {
+    return true;
+  }
+  const tokens = clause
+    .split(/\s+/)
+    .map((tok) => tok.trim())
+    .filter((tok) => tok.length >= 2);
+  if (tokens.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (!normalizedQuery.includes(tokens[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function matchDecisionPrecedents(params: {
+  precedents: readonly DecisionPrecedent[];
+  domain?: string | null;
+  queryText: string;
+}): PrecedentMatchResult {
+  const normalizedQuery = params.queryText.toLowerCase().trim();
+  const normalizedDomain = params.domain?.trim().toLowerCase() || "";
+  if (!normalizedQuery) {
+    return { matched: [], precedentRiskFloor: "L1", hasConflict: false };
+  }
+
+  const matched: DecisionPrecedent[] = [];
+  for (let i = 0; i < params.precedents.length; i += 1) {
+    const p = params.precedents[i]!;
+    if (p.status !== "active") continue;
+    const pDomain = p.domain.trim().toLowerCase();
+    const domainSpecific = pDomain !== "" && pDomain !== "general" && pDomain !== "*";
+    const queryDomainSpecific =
+      normalizedDomain !== "" && normalizedDomain !== "general" && normalizedDomain !== "*";
+    if (domainSpecific && queryDomainSpecific && pDomain !== normalizedDomain) {
+      continue;
+    }
+    const clauses = splitPatternClauses(p.scenarioPattern);
+    if (clauses.some((clause) => matchesClauseSafely(normalizedQuery, clause))) {
+      matched.push(p);
+    }
+  }
+
+  if (matched.length === 0) {
+    return { matched: [], precedentRiskFloor: "L1", hasConflict: false };
+  }
+
+  matched.sort((a, b) => {
+    if (b.weight !== a.weight) {
+      return b.weight - a.weight;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+
+  let precedentRiskFloor: DecisionRiskTier = "L1";
+  for (let i = 0; i < matched.length; i += 1) {
+    precedentRiskFloor = maxDecisionRiskTier(precedentRiskFloor, matched[i]!.riskFloor);
+  }
+
+  const topWeight = matched[0]!.weight;
+  const topChoices = new Set<string>();
+  for (let i = 0; i < matched.length; i += 1) {
+    const item = matched[i]!;
+    if (Math.abs(item.weight - topWeight) < 1e-9) {
+      const choice = item.preferredChoice.trim().toLowerCase();
+      if (choice) {
+        topChoices.add(choice);
+      }
+    }
+  }
+
+  return {
+    matched,
+    precedentRiskFloor,
+    hasConflict: topChoices.size >= 2,
+  };
+}
+
+export function computeDelayedCommitAfterIso(params: {
+  nowMs: number;
+  cooldownMinutes?: number;
+  quietHoursStart?: string;
+  quietHoursEnd?: string;
+  timezone?: string;
+}): string {
+  const rawCooldown =
+    typeof params.cooldownMinutes === "number" && Number.isFinite(params.cooldownMinutes)
+      ? Math.trunc(params.cooldownMinutes)
+      : DECISION_PROXY_LIMITS.L2_DEFAULT_COOLDOWN_MINUTES;
+  const cooldownMinutes = Math.max(1, Math.min(1440, rawCooldown));
+  const start = params.quietHoursStart?.trim() || undefined;
+  const end = params.quietHoursEnd?.trim() || undefined;
+  const timezone = params.timezone?.trim() || undefined;
+
+  if (!start || !end || start === end) {
+    return new Date(params.nowMs + cooldownMinutes * 60_000).toISOString();
+  }
+
+  let cursorMs = params.nowMs;
+  let remaining = cooldownMinutes;
+  let steps = 0;
+  while (remaining > 0 && steps < QUIET_HOURS_MAX_STEPS) {
+    const inQuiet = isWithinQuietHours(new Date(cursorMs), start, end, timezone);
+    cursorMs += 60_000;
+    steps += 1;
+    if (!inQuiet) {
+      remaining -= 1;
+    }
+  }
+  while (
+    steps < QUIET_HOURS_MAX_STEPS &&
+    isWithinQuietHours(new Date(cursorMs), start, end, timezone)
+  ) {
+    cursorMs += 60_000;
+    steps += 1;
+  }
+
+  return new Date(cursorMs).toISOString();
+}
+
+export interface CompactDecisionAuditDetailInput {
+  decidedBy: DecisionActor;
+  decisionId: string;
+  taskId: string | null;
+  riskTier: DecisionRiskTier;
+  proxyMode: DecisionProxyMode;
+  status?: DecisionStatus;
+  delegationId?: string | null;
+  ruleHits?: readonly string[];
+}
+
+export function buildCompactDecisionAuditDetail(input: CompactDecisionAuditDetailInput): string {
+  const base = {
+    decidedBy: input.decidedBy,
+    decisionId: input.decisionId,
+    taskId: input.taskId,
+    riskTier: input.riskTier,
+    proxyMode: input.proxyMode,
+  };
+  const topHits = (input.ruleHits ?? [])
+    .map((hit) => sanitizeDecisionText(hit, 40))
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const candidates: Array<Record<string, unknown>> = [
+    {
+      ...base,
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.delegationId ? { delegationId: input.delegationId } : {}),
+      ...(topHits.length > 0 ? { ruleHits: topHits } : {}),
+    },
+    {
+      ...base,
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.delegationId ? { delegationId: input.delegationId } : {}),
+      ...(topHits.length > 0 ? { ruleHits: topHits.map((h) => h.slice(0, 20)) } : {}),
+    },
+    {
+      ...base,
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.delegationId ? { delegationId: input.delegationId } : {}),
+    },
+    {
+      ...base,
+      ...(input.status ? { status: input.status } : {}),
+    },
+    { ...base },
+  ];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const serialized = JSON.stringify(candidates[i]!);
+    if (codePointLength(serialized) <= AUDIT_DETAIL_MAX_CP) {
+      return serialized;
+    }
+  }
+
+  return JSON.stringify({
+    decidedBy: input.decidedBy,
+    decisionId: sanitizeDecisionText(input.decisionId, 64),
+    taskId: input.taskId ? sanitizeDecisionText(input.taskId, 64) : null,
+    riskTier: input.riskTier,
+    proxyMode: input.proxyMode,
+  });
+}
+
+interface EphemeralEvaluatorHandle {
+  id?: string;
+  workspaceId?: string;
+  waitForFinish?: (timeoutMs?: number) => Promise<{
+    status?: string;
+    lastMessage?: string | null;
+    error?: string | null;
+  }>;
+  archive?: () => Promise<unknown>;
+}
+
+class EvalTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Decision proxy evaluator timed out after ${timeoutMs}ms`);
+    this.name = "EvalTimeoutError";
+  }
+}
+
+function unwrapCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const fenceMatch = /^```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n```$/.exec(trimmed);
+  return fenceMatch?.[1] ? fenceMatch[1].trim() : trimmed;
+}
+
+function parseDecisionModelOutput(
+  rawMessage: string,
+): z.infer<typeof DecisionModelOutputSchema> | null {
+  const trimmed = rawMessage.trim();
+  if (!trimmed) return null;
+
+  const candidates = [trimmed];
+  const unfenced = unwrapCodeFence(trimmed);
+  if (unfenced !== trimmed) {
+    candidates.unshift(unfenced);
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    try {
+      const parsedJson = JSON.parse(candidates[i]!) as unknown;
+      const checked = DecisionModelOutputSchema.safeParse(parsedJson);
+      if (checked.success) {
+        return checked.data;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function buildEvaluationPrompt(params: {
+  delegation: BotDelegationRecord;
+  bot: BotDefinition | null;
+  domain: string;
+  summary: string | null;
+  matchedPrecedents: readonly DecisionPrecedent[];
+}): string {
+  const precedentLines = params.matchedPrecedents.slice(0, 8).map((p) => {
+    return `- id=${p.precedentId} domain=${p.domain} weight=${p.weight} riskFloor=${p.riskFloor} choice="${p.preferredChoice}" summary="${p.ruleSummary}"`;
+  });
+
+  return [
+    "You are a stateless, tool-less Decision Proxy evaluator for Team Collab & Bots.",
+    "Evaluate the escalated bot decision against the matched owner precedents below.",
+    "Do NOT invoke tools, read files, or run commands.",
+    `Bot: ${params.bot?.name ?? params.delegation.botName} (${params.delegation.botId})`,
+    `Domain: ${params.domain}`,
+    `Task Summary: ${params.delegation.taskSummary}`,
+    `Escalation Output:\n${(params.summary ?? "").slice(0, 2000) || "(empty)"}`,
+    `Matched Precedents:\n${precedentLines.join("\n")}`,
+    [
+      "Output ONLY a valid JSON object with exact keys:",
+      '{"riskTier":"L1"|"L2"|"L3","chosenOption":string,"topic":string,"conclusion":string,"rationale":string,"confidence":number,"precedentIds":string[],"rollbackCost":"trivial"|"low"|"medium"|"high"|"irreversible"}',
+      `Strict length limits (Unicode code points): topic <= ${DECISION_PROXY_LIMITS.TOPIC_MAX_CP}, conclusion <= ${DECISION_PROXY_LIMITS.CONCLUSION_MAX_CP}, rationale <= ${DECISION_PROXY_LIMITS.RATIONALE_MAX_CP}, chosenOption <= ${DECISION_PROXY_LIMITS.OPTION_ITEM_MAX_CP}.`,
+      "confidence must be between 0 and 1.",
+    ].join("\n"),
+  ].join("\n\n");
+}
+
+function inferDomainFromText(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.includes("deploy") || lower.includes("release") || lower.includes("发版")) {
+    return "release";
+  }
+  if (lower.includes("security") || lower.includes("permission") || lower.includes("权限")) {
+    return "security";
+  }
+  if (lower.includes("ui") || lower.includes("layout") || lower.includes("交互")) {
+    return "ui";
+  }
+  if (lower.includes("schema") || lower.includes("migration") || lower.includes("迁移")) {
+    return "database";
+  }
+  if (lower.includes("api") || lower.includes("contract") || lower.includes("契约")) {
+    return "api";
+  }
+  if (lower.includes("dependency") || lower.includes("依赖") || lower.includes("package")) {
+    return "dependencies";
+  }
+  return "general";
+}
+
+export interface DecisionProxyServiceOptions {
+  botStore: BotStore;
+  memoryStore: BotMemoryStore;
+  usageLedger?: UsageLedger;
+  getPolicies: () => Partial<TeamCollabPolicies>;
+  timeoutMs?: number;
+  maxConcurrent?: number;
+  now?: () => number;
+}
+
+export interface EvaluateDelegationEscalationParams {
+  delegation: BotDelegationRecord;
+  bot: BotDefinition | null;
+  summary: string | null;
+  verdict: BotReviewVerdict | null;
+  domain?: string | null;
+  rollbackCost?: DecisionRollbackCost | null;
+  options?: readonly string[] | null;
+  guardrailViolated?: boolean;
+}
+
+export interface EvaluateDelegationEscalationResult {
+  intercepted: boolean;
+  passThroughToHuman: boolean;
+  fallbackToHuman: boolean;
+  decision: BotTaskDecision | null;
+}
+
+export class DecisionProxyService {
+  private readonly botStore: BotStore;
+  private readonly memoryStore: BotMemoryStore;
+  private readonly usageLedger?: UsageLedger;
+  private readonly getPolicies: () => Partial<TeamCollabPolicies>;
+  private readonly timeoutMs: number;
+  private readonly maxConcurrent: number;
+  private readonly now: () => number;
+  private inFlight = 0;
+  private readonly waitQueue: Array<{
+    state: { cancelled: boolean };
+    resolve: (acquired: boolean) => void;
+  }> = [];
+
+  constructor(options: DecisionProxyServiceOptions) {
+    this.botStore = options.botStore;
+    this.memoryStore = options.memoryStore;
+    this.usageLedger = options.usageLedger;
+    this.getPolicies = options.getPolicies;
+    this.timeoutMs = Math.max(10, options.timeoutMs ?? DECISION_PROXY_LIMITS.EVALUATOR_TIMEOUT_MS);
+    this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private ensureDecisionProxyDir(): string {
+    const dir = path.join(this.botStore.botsRootDir, "_decision-proxy");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  private acquireConcurrencySlot(state: { cancelled: boolean }): Promise<boolean> {
+    if (state.cancelled) {
+      return Promise.resolve(false);
+    }
+    if (this.inFlight < this.maxConcurrent) {
+      this.inFlight += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      this.waitQueue.push({ state, resolve });
+    });
+  }
+
+  private cancelQueuedWaiter(state: { cancelled: boolean }): void {
+    const idx = this.waitQueue.findIndex((entry) => entry.state === state);
+    if (idx >= 0) {
+      const [removed] = this.waitQueue.splice(idx, 1);
+      removed?.resolve(false);
+    }
+  }
+
+  private releaseConcurrencySlot(): void {
+    while (this.waitQueue.length > 0) {
+      const next = this.waitQueue.shift()!;
+      if (next.state.cancelled) {
+        next.resolve(false);
+        continue;
+      }
+      // Transfer the slot synchronously without decrementing inFlight to prevent overshoot.
+      next.resolve(true);
+      return;
+    }
+    this.inFlight = Math.max(0, this.inFlight - 1);
+  }
+
+  private async resolveProviderSpec(
+    bot: BotDefinition | null,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<string> {
+    if (bot?.provider?.trim()) {
+      if (bot.model?.trim() && !bot.provider.includes("/")) {
+        return `${bot.provider.trim()}/${bot.model.trim()}`;
+      }
+      return bot.provider.trim();
+    }
+    if (paseo?.providers?.snapshot) {
+      try {
+        const snap = await paseo.providers.snapshot();
+        const entries = extractProviderSnapshotEntries(
+          snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+        );
+        const available =
+          entries.find((e) => e.provider && e.enabled !== false && e.status !== "unavailable") ??
+          entries.find((e) => Boolean(e.provider));
+        if (available?.provider) {
+          const firstModel = available.models?.find((m) => m?.id)?.id;
+          return firstModel && !available.provider.includes("/")
+            ? `${available.provider}/${firstModel}`
+            : available.provider;
+        }
+      } catch {
+        // Fall through to default
+      }
+    }
+    return "claude";
+  }
+
+  private persistAndAudit(params: {
+    delegation: BotDelegationRecord;
+    ownerMemberId: string;
+    riskTier: DecisionRiskTier;
+    proxyMode: DecisionProxyMode;
+    status: DecisionStatus;
+    decidedBy: DecisionActor;
+    topic: string;
+    conclusion: string;
+    rationale: string;
+    options: readonly string[];
+    confidence: number | null;
+    precedentIds: readonly string[];
+    rollbackCost: DecisionRollbackCost;
+    ruleHits: readonly string[];
+    createdAt: string;
+  }): BotTaskDecision {
+    const decision = this.memoryStore.insertTaskDecision({
+      taskId: params.delegation.taskId?.trim() || null,
+      delegationId: params.delegation.delegationId,
+      botId: params.delegation.botId,
+      ownerMemberId: params.ownerMemberId,
+      riskTier: params.riskTier,
+      proxyMode: params.proxyMode,
+      status: params.status,
+      decidedBy: params.decidedBy,
+      topic: params.topic,
+      conclusion: params.conclusion,
+      rationale: params.rationale,
+      options: params.options,
+      confidence: params.confidence,
+      precedentIds: params.precedentIds,
+      rollbackCost: params.rollbackCost,
+      ruleHits: params.ruleHits,
+      createdAt: params.createdAt,
+    });
+
+    let auditRiskLevel: "high" | "medium" | "info" = "info";
+    if (decision.riskTier === "L3") {
+      auditRiskLevel = "high";
+    } else if (decision.riskTier === "L2") {
+      auditRiskLevel = "medium";
+    }
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: decision.createdAt,
+        category: "decision_proxy",
+        action: `decision_proxy.${decision.status}`,
+        riskLevel: auditRiskLevel,
+        actorSource: "system",
+        actorId: decision.botId,
+        targetOwnerId: decision.ownerMemberId,
+        agentId: params.delegation.botAgentId,
+        workspaceId: params.delegation.callerWorkspaceId,
+        summary: `[${decision.riskTier}/${decision.status}] ${decision.topic}: ${decision.conclusion}`,
+        detail: buildCompactDecisionAuditDetail({
+          decidedBy: decision.decidedBy,
+          decisionId: decision.decisionId,
+          taskId: decision.taskId,
+          riskTier: decision.riskTier,
+          proxyMode: decision.proxyMode,
+          status: decision.status,
+          delegationId: decision.delegationId,
+          ruleHits: decision.ruleHits,
+        }),
+      });
+    } catch {
+      // Non-fatal audit logging failure
+    }
+
+    return decision;
+  }
+
+  private async runEphemeralEvaluator(
+    params: {
+      delegation: BotDelegationRecord;
+      bot: BotDefinition | null;
+      domain: string;
+      summary: string | null;
+      matchedPrecedents: readonly DecisionPrecedent[];
+    },
+    paseo: PaseoApi | null | undefined,
+  ): Promise<
+    | { ok: true; data: z.infer<typeof DecisionModelOutputSchema> }
+    | {
+        ok: false;
+        hit: "fallback.eval_timeout" | "fallback.eval_parse_error" | "fallback.eval_error";
+      }
+  > {
+    if (!paseo?.agents?.create) {
+      return { ok: false, hit: "fallback.eval_error" };
+    }
+
+    const createAgent = paseo.agents.create.bind(paseo.agents);
+    const deadlineMs = Date.now() + this.timeoutMs;
+    const state = { cancelled: false };
+    let acquired = false;
+    let slotReleased = false;
+    let activeHandle: EphemeralEvaluatorHandle | null = null;
+    let cleanupPromise: Promise<void> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseSlotOnce = () => {
+      if (!acquired || slotReleased) return;
+      slotReleased = true;
+      this.releaseConcurrencySlot();
+    };
+
+    const cleanupHandleOnce = (target: EphemeralEvaluatorHandle | null): Promise<void> => {
+      if (!target || cleanupPromise) {
+        return cleanupPromise ?? Promise.resolve();
+      }
+      cleanupPromise = (async () => {
+        if (target.archive) {
+          await target.archive().catch(() => {});
+        }
+        if (target.workspaceId) {
+          if (paseo.workspaces?.ref) {
+            await paseo.workspaces
+              .ref(target.workspaceId)
+              .setMetadata({
+                [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+              })
+              .catch(() => {});
+          }
+          await archiveWorkspaceWithOptions(paseo.workspaces, target.workspaceId, {
+            force: true,
+          }).catch(() => {});
+        }
+      })();
+      return cleanupPromise;
+    };
+
+    type EvalResult =
+      | { ok: true; data: z.infer<typeof DecisionModelOutputSchema> }
+      | {
+          ok: false;
+          hit: "fallback.eval_timeout" | "fallback.eval_parse_error" | "fallback.eval_error";
+        };
+
+    const workPromise: Promise<EvalResult> = (async () => {
+      try {
+        acquired = await this.acquireConcurrencySlot(state);
+        if (!acquired || state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const providerSpec = await this.resolveProviderSpec(params.bot, paseo);
+        if (state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const prompt = buildEvaluationPrompt(params);
+        const proxyDir = this.ensureDecisionProxyDir();
+        if (state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const created = (await createAgent({
+          cwd: proxyDir,
+          title: "Team Collab Decision Proxy",
+          background: true,
+          autoArchive: true,
+          prompt,
+          config: { provider: providerSpec },
+          labels: {
+            [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+          },
+          metadata: {
+            [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+          },
+        } as unknown as Parameters<
+          NonNullable<PaseoApi["agents"]>["create"]
+        >[0])) as unknown as EphemeralEvaluatorHandle;
+        activeHandle = created;
+
+        if (state.cancelled) {
+          await cleanupHandleOnce(created);
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        if (!created || typeof created.waitForFinish !== "function") {
+          return { ok: false as const, hit: "fallback.eval_error" as const };
+        }
+
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        const result = await created.waitForFinish(remainingMs);
+        if (state.cancelled) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        if (result.status && result.status !== "idle") {
+          return { ok: false as const, hit: "fallback.eval_error" as const };
+        }
+
+        const parsed = parseDecisionModelOutput(result.lastMessage ?? "");
+        if (!parsed) {
+          return { ok: false as const, hit: "fallback.eval_parse_error" as const };
+        }
+
+        return { ok: true as const, data: parsed };
+      } catch (err) {
+        if (err instanceof EvalTimeoutError || state.cancelled) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+        return { ok: false as const, hit: "fallback.eval_error" as const };
+      } finally {
+        await cleanupHandleOnce(activeHandle);
+        releaseSlotOnce();
+      }
+    })();
+
+    // Prevent unhandled rejections if work settles after the timeout race wins.
+    void workPromise.catch(() => {});
+
+    const timeoutPromise = new Promise<EvalResult>((resolve) => {
+      timer = setTimeout(() => {
+        state.cancelled = true;
+        this.cancelQueuedWaiter(state);
+        resolve({ ok: false, hit: "fallback.eval_timeout" });
+      }, this.timeoutMs);
+    });
+
+    try {
+      return await Promise.race([workPromise, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (state.cancelled) {
+        if (activeHandle) {
+          await cleanupHandleOnce(activeHandle);
+        }
+        releaseSlotOnce();
+      }
+    }
+  }
+
+  async evaluateDelegationEscalation(
+    params: EvaluateDelegationEscalationParams,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<EvaluateDelegationEscalationResult> {
+    const policy = this.getPolicies().decisionProxy ?? DEFAULT_DECISION_PROXY_POLICY;
+    if (!policy.enabled) {
+      return {
+        intercepted: false,
+        passThroughToHuman: true,
+        fallbackToHuman: false,
+        decision: null,
+      };
+    }
+
+    // PR-1 only executes shadow mode; PR-3 unlocks auto_l1/auto_l2_delayed.
+    const effectiveProxyMode: DecisionProxyMode = "shadow";
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ownerMemberId =
+      (params.bot?.ownerMemberId ?? params.delegation.actorMemberId ?? "unknown")
+        .trim()
+        .toLowerCase() || "unknown";
+    const queryText = [params.delegation.taskSummary, params.summary ?? ""]
+      .filter(Boolean)
+      .join("\n");
+    const domain =
+      params.domain?.trim().toLowerCase() || inferDomainFromText(queryText) || "general";
+    const domainTag = `domain:${domain}`;
+    const since30dIso = new Date(nowMs - RECENT_OVERRIDE_LOOKBACK_MS).toISOString();
+    const hasRecentOverride = this.memoryStore.hasRecentOwnerDomainOverride(
+      ownerMemberId,
+      domain,
+      since30dIso,
+    );
+
+    const ownerPrecedents = this.memoryStore.listDecisionPrecedents({
+      ownerMemberId,
+      status: "active",
+    });
+    const scopedPrecedents =
+      policy.precedentScope === "bot"
+        ? ownerPrecedents.filter((p) => {
+            const pDomain = p.domain.trim().toLowerCase();
+            const botNeedle = params.delegation.botId.trim().toLowerCase();
+            return (
+              pDomain === botNeedle ||
+              pDomain.startsWith(`${botNeedle}:`) ||
+              p.scenarioPattern.toLowerCase().includes(`bot:${botNeedle}`)
+            );
+          })
+        : ownerPrecedents;
+
+    const precedentMatch = matchDecisionPrecedents({
+      precedents: scopedPrecedents,
+      domain,
+      queryText,
+    });
+    const hardRule = evaluateHardRiskRules({
+      topic: params.delegation.taskSummary,
+      summary: params.summary,
+      domain,
+      rollbackCost: params.rollbackCost,
+      hasRecentOwnerDomainOverride: hasRecentOverride,
+      guardrailViolated: params.guardrailViolated,
+    });
+
+    const ruleRisk = maxDecisionRiskTier(hardRule.riskTier, precedentMatch.precedentRiskFloor);
+    const ruleHits = Array.from(new Set([...hardRule.ruleHits, domainTag]));
+    const defaultTopic =
+      sanitizeDecisionText(
+        params.delegation.taskSummary || "决策评估",
+        DECISION_PROXY_LIMITS.TOPIC_MAX_CP,
+      ) || "决策评估";
+    const baseOptions = sanitizeDecisionOptions(params.options);
+    const baseRollbackCost: DecisionRollbackCost = params.rollbackCost ?? "medium";
+    const matchedIds = precedentMatch.matched.map((p) => p.precedentId);
+
+    // L3 short-circuit: NEVER call evaluator model.
+    if (ruleRisk === "L3") {
+      const decision = this.persistAndAudit({
+        delegation: params.delegation,
+        ownerMemberId,
+        riskTier: "L3",
+        proxyMode: effectiveProxyMode,
+        status: "escalated_human",
+        decidedBy: "human",
+        topic: defaultTopic,
+        conclusion: "转交人工确认",
+        rationale: "命中 L3 红区规则，已直接交由人工",
+        options: baseOptions,
+        confidence: null,
+        precedentIds: matchedIds,
+        rollbackCost: params.rollbackCost === "irreversible" ? "irreversible" : "high",
+        ruleHits,
+        createdAt: nowIso,
+      });
+      return {
+        intercepted: true,
+        passThroughToHuman: true,
+        fallbackToHuman: true,
+        decision,
+      };
+    }
+
+    if (precedentMatch.matched.length === 0 || precedentMatch.hasConflict) {
+      const fallbackHit =
+        precedentMatch.matched.length === 0
+          ? "fallback.no_precedent"
+          : "fallback.precedent_conflict";
+      const rationale =
+        precedentMatch.matched.length === 0
+          ? "无匹配先例，已回退人工确认"
+          : "命中先例存在冲突，已回退人工确认";
+      const decision = this.persistAndAudit({
+        delegation: params.delegation,
+        ownerMemberId,
+        riskTier: ruleRisk,
+        proxyMode: effectiveProxyMode,
+        status: "escalated_human",
+        decidedBy: "human",
+        topic: defaultTopic,
+        conclusion: "转交人工确认",
+        rationale,
+        options: baseOptions,
+        confidence: null,
+        precedentIds: matchedIds,
+        rollbackCost: baseRollbackCost,
+        ruleHits: [...ruleHits, fallbackHit],
+        createdAt: nowIso,
+      });
+      return {
+        intercepted: true,
+        passThroughToHuman: true,
+        fallbackToHuman: true,
+        decision,
+      };
+    }
+
+    const evalRes = await this.runEphemeralEvaluator(
+      {
+        delegation: params.delegation,
+        bot: params.bot,
+        domain,
+        summary: params.summary,
+        matchedPrecedents: precedentMatch.matched,
+      },
+      paseo,
+    );
+
+    if (!evalRes.ok) {
+      let rationale = "评估执行异常，已回退人工确认";
+      if (evalRes.hit === "fallback.eval_timeout") {
+        rationale = "评估超时，已回退人工确认";
+      } else if (evalRes.hit === "fallback.eval_parse_error") {
+        rationale = "评估输出无法解析，已回退人工确认";
+      }
+      const decision = this.persistAndAudit({
+        delegation: params.delegation,
+        ownerMemberId,
+        riskTier: ruleRisk,
+        proxyMode: effectiveProxyMode,
+        status: "escalated_human",
+        decidedBy: "human",
+        topic: defaultTopic,
+        conclusion: "转交人工确认",
+        rationale,
+        options: baseOptions,
+        confidence: null,
+        precedentIds: matchedIds,
+        rollbackCost: baseRollbackCost,
+        ruleHits: [...ruleHits, evalRes.hit],
+        createdAt: nowIso,
+      });
+      return {
+        intercepted: true,
+        passThroughToHuman: true,
+        fallbackToHuman: true,
+        decision,
+      };
+    }
+
+    const model = evalRes.data;
+    const effectiveRollbackCost: DecisionRollbackCost =
+      params.rollbackCost === "irreversible" || model.rollbackCost === "irreversible"
+        ? "irreversible"
+        : model.rollbackCost;
+
+    // Physical non-downgrade: model can only keep or raise riskTier.
+    let finalRisk = maxDecisionRiskTier(ruleRisk, model.riskTier);
+    const finalRuleHits = [...ruleHits];
+    if (effectiveRollbackCost === "irreversible") {
+      finalRisk = "L3";
+      if (!finalRuleHits.includes("l3.rollback_irreversible")) {
+        finalRuleHits.push("l3.rollback_irreversible");
+      }
+    }
+    if (finalRisk === "L1" && model.confidence < DECISION_PROXY_LIMITS.L1_MIN_CONFIDENCE) {
+      if (model.confidence >= DECISION_PROXY_LIMITS.L2_MIN_CONFIDENCE) {
+        finalRisk = "L2";
+        finalRuleHits.push("l2.low_confidence_promotion");
+      } else {
+        finalRisk = "L3";
+        finalRuleHits.push("l3.very_low_confidence_promotion");
+      }
+    }
+    if (
+      finalRisk === "L1" &&
+      effectiveRollbackCost !== "trivial" &&
+      effectiveRollbackCost !== "low"
+    ) {
+      finalRisk = "L2";
+      finalRuleHits.push("l2.rollback_cost_promotion");
+    }
+
+    const matchedIdSet = new Set(matchedIds);
+    const verifiedPrecedentIds = model.precedentIds
+      .map((id) => id.trim())
+      .filter((id) => matchedIdSet.has(id));
+    const finalPrecedentIds =
+      verifiedPrecedentIds.length > 0 ? verifiedPrecedentIds : matchedIds.slice(0, 8);
+
+    const isLowConfidenceOrL3 =
+      finalRisk === "L3" || model.confidence < DECISION_PROXY_LIMITS.L2_MIN_CONFIDENCE;
+    // PR-1 Shadow Mode: never override verdict or swallow escalation; always decidedBy = "human".
+    const status: DecisionStatus = isLowConfidenceOrL3 ? "escalated_human" : "shadow";
+    const sanitizedChosen = sanitizeDecisionText(
+      model.chosenOption,
+      DECISION_PROXY_LIMITS.OPTION_ITEM_MAX_CP,
+    );
+    const mergedOptions = sanitizeDecisionOptions([
+      ...baseOptions,
+      ...(sanitizedChosen ? [sanitizedChosen] : []),
+    ]);
+    const decision = this.persistAndAudit({
+      delegation: params.delegation,
+      ownerMemberId,
+      riskTier: finalRisk,
+      proxyMode: effectiveProxyMode,
+      status,
+      decidedBy: "human",
+      topic: model.topic || defaultTopic,
+      conclusion: model.conclusion || model.chosenOption,
+      rationale: model.rationale,
+      options: mergedOptions,
+      confidence: model.confidence,
+      precedentIds: finalPrecedentIds,
+      rollbackCost: effectiveRollbackCost,
+      ruleHits: finalRuleHits,
+      createdAt: nowIso,
+    });
+
+    return {
+      intercepted: true,
+      passThroughToHuman: true,
+      fallbackToHuman: status === "escalated_human",
+      decision,
+    };
+  }
+}

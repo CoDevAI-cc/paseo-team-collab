@@ -5,11 +5,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   BotRuntimeSummarySchema,
+  BotTaskDelegationRunSchema,
+  BotTaskDetailSchema,
+  BotTaskRecordSchema,
   CacheWarmthEntrySchema,
   RosterMemberStatusSchema,
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
   teamCollabBotsBrainReadRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsTaskFlowRpc,
   teamCollabBotsTopologyRpc,
   teamCollabHandoffCrossHostProbeRpc,
@@ -21,16 +25,20 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskDetail,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
+  buildShowcasePendingEvolutions,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
   buildShowcaseUsageOutput,
   SHOWCASE_BOTS,
+  SHOWCASE_BOT_TASKS,
   SHOWCASE_CACHE_WARMTH,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
+  SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_MEMBERS,
   SHOWCASE_ROSTER_MEMBERS,
   SHOWCASE_SAVED_VIEWS,
@@ -191,14 +199,97 @@ describe("manifest, assets, version, and overview compliance", () => {
         teamCollabAuditQueryRpc.output.parse(buildShowcaseAuditOutput(host.serverId)),
       ).not.toThrow();
       expect(() =>
-        teamCollabBotsTopologyRpc.output.parse(buildShowcaseBotTopology(host.serverId)),
+        teamCollabBotsTopologyRpc.output.parse(
+          buildShowcaseBotTopology(host.serverId, { includeHistory30d: false }),
+        ),
       ).not.toThrow();
+      const topoWithHistory = teamCollabBotsTopologyRpc.output.parse(
+        buildShowcaseBotTopology(host.serverId, { includeHistory30d: true }),
+      );
+      expect((topoWithHistory.threads ?? []).length).toBeGreaterThanOrEqual(4);
+      expect((topoWithHistory.tasks ?? []).length).toBeGreaterThanOrEqual(4);
+      expect((topoWithHistory.handoffTargets ?? []).length).toBeGreaterThanOrEqual(2);
+      const edgeKinds = new Set(topoWithHistory.edges.map((e) => e.kind));
+      for (const expectedKind of [
+        "member_thread",
+        "trigger_thread",
+        "thread_task",
+        "delegation",
+        "cross_bot_task",
+        "task_event",
+        "agent_dispatch",
+        "workspace_link",
+        "handoff",
+      ] as const) {
+        expect(edgeKinds.has(expectedKind), `missing edge kind ${expectedKind}`).toBe(true);
+      }
+      const edgeLayers = new Set(topoWithHistory.edges.map((e) => e.layer));
+      expect(edgeLayers.has("active")).toBe(true);
+      expect(edgeLayers.has("history_30d")).toBe(true);
+      if (host.serverId === "mac-studio-01") {
+        expect(topoWithHistory.rootTaskChoices.length).toBe(3);
+        for (const choice of topoWithHistory.rootTaskChoices) {
+          expect(choice.progress).toBeDefined();
+        }
+      }
       expect(() =>
         teamCollabBotsTaskFlowRpc.output.parse(
           buildShowcaseBotTaskFlow(host.serverId, "tsk_checkout_cutover"),
         ),
       ).not.toThrow();
+      const multiFlow = teamCollabBotsTaskFlowRpc.output.parse(
+        buildShowcaseBotTaskFlow(host.serverId, [
+          "tsk_checkout_cutover",
+          "tsk_release_notes_prep",
+          "tsk_jwks_rollover_audit",
+        ]),
+      );
+      expect((multiFlow.rootGroups ?? []).length).toBe(3);
+      expect((multiFlow.crossRootEdges ?? []).length).toBeGreaterThanOrEqual(1);
+      expect(
+        multiFlow.tasks.some(
+          (t) =>
+            t.delegationDepth === 2 &&
+            t.delegationDepthLimitReached === true &&
+            t.delegationRunCount === 3 &&
+            t.reopenCount === 1,
+        ),
+      ).toBe(true);
+      expect(
+        multiFlow.tasks.some(
+          (t) =>
+            t.driftReason === "subtree_finished_unconfirmed" &&
+            t.progress?.subtree?.done === 3 &&
+            t.progress?.subtree?.effectiveTotal === 3 &&
+            (t.progress?.subtree?.cancelled ?? 0) > 0,
+        ),
+      ).toBe(true);
+      expect(() =>
+        teamCollabBotsEvolutionListPendingRpc.output.parse(
+          buildShowcasePendingEvolutions(host.serverId),
+        ),
+      ).not.toThrow();
     }
+    for (const task of SHOWCASE_BOT_TASKS) {
+      expect(() => BotTaskRecordSchema.parse(task)).not.toThrow();
+      expect(() =>
+        BotTaskDetailSchema.parse(buildShowcaseBotTaskDetail(task, SHOWCASE_BOT_TASKS)),
+      ).not.toThrow();
+    }
+    for (const orphan of SHOWCASE_LEGACY_UNLINKED_DELEGATIONS) {
+      expect(() => BotTaskDelegationRunSchema.parse(orphan)).not.toThrow();
+    }
+    const announceDetail = BotTaskDetailSchema.parse(
+      buildShowcaseBotTaskDetail(
+        SHOWCASE_BOT_TASKS.find((t) => t.taskId === "tsk_cutover_announce")!,
+        SHOWCASE_BOT_TASKS,
+      ),
+    );
+    expect((announceDetail.delegations ?? []).map((d) => d.attemptIndex)).toEqual([1, 2, 3]);
+    expect(new Set((announceDetail.completedItems ?? []).map((i) => i.source))).toEqual(
+      new Set(["deliverable", "delegation", "openspec"]),
+    );
+    expect((announceDetail.completedItems ?? []).some((i) => i.isPriorAttempt === true)).toBe(true);
     for (const botSummary of SHOWCASE_BOTS) {
       expect(() => BotRuntimeSummarySchema.parse(botSummary)).not.toThrow();
       expect(() =>

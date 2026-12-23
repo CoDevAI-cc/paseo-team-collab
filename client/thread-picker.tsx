@@ -8,6 +8,7 @@ import {
   type BotRuntimeStatus,
   type BotThreadSummary,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
 export interface ThreadPickerBodyProps {
@@ -107,6 +108,7 @@ export function ThreadPickerBody({
   onOpenArchived,
 }: ThreadPickerBodyProps) {
   const { t } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const [query, setQuery] = useState("");
   const [multiSelect, setMultiSelect] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -226,7 +228,7 @@ export function ThreadPickerBody({
                 },
               ]}
             >
-              {isChecked ? <Icon name="Check" size={11} color="#ffffff" /> : null}
+              {isChecked ? <Icon name="Check" size={11} color={accentFg} /> : null}
             </Pressable>
           ) : null}
 
@@ -303,6 +305,42 @@ export function ThreadPickerBody({
                   </Text>
                 </View>
               ) : null}
+              {(() => {
+                const ts = thr.taskSummary;
+                if (!ts || ts.totalCount <= 0) return null;
+                let pillTestId: string;
+                let pillColor: string;
+                let pillLabel: string;
+                if (ts.readyToArchive) {
+                  pillTestId = `thread-task-ready-${thr.threadId}`;
+                  pillColor = theme.colors.statusWarning;
+                  pillLabel = t("bots.threadReadyToArchiveBadge");
+                } else if (ts.activeCount > 0) {
+                  pillTestId = `thread-task-active-${thr.threadId}`;
+                  pillColor = theme.colors.accent;
+                  pillLabel = t("bots.threadActiveTasksBadge", { count: ts.activeCount });
+                } else if (ts.allTasksTerminal && (thr.isPrimary || Boolean(thr.pinnedAt))) {
+                  pillTestId = `thread-task-done-${thr.threadId}`;
+                  pillColor = theme.colors.statusSuccess;
+                  pillLabel = t("bots.threadAllTasksDoneBadge", { count: ts.totalCount });
+                } else {
+                  return null;
+                }
+                return (
+                  <View
+                    testID={pillTestId}
+                    style={[
+                      styles.metaTag,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: pillColor,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.metaTagText, { color: pillColor }]}>{pillLabel}</Text>
+                  </View>
+                );
+              })()}
               {showCreator && thr.createdByMemberId ? (
                 <Text
                   numberOfLines={1}
@@ -586,7 +624,7 @@ export function ThreadPickerBody({
               },
             ]}
           >
-            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
               {t("bots.threadPickerArchiveSelected", { count: selectableSelectedIds.length })}
             </Text>
           </Pressable>

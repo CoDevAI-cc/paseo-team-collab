@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
 import {
   canMemberViewBot,
   getDefaultAgentsMarkdown,
@@ -542,19 +543,9 @@ export class BotTextOptimizer {
               })
               .catch(() => {});
           }
-          const workspacesApi = paseo.workspaces as
-            | (NonNullable<PaseoApi["workspaces"]> & {
-                archive?: (workspaceId: string) => Promise<unknown>;
-              })
-            | undefined;
-          if (typeof workspacesApi?.archive === "function") {
-            await workspacesApi.archive(handle.workspaceId).catch(() => {});
-          } else if (typeof workspacesApi?.ref === "function") {
-            const wsRef = workspacesApi.ref(handle.workspaceId) as
-              | { archive?: () => Promise<unknown> }
-              | undefined;
-            await wsRef?.archive?.().catch(() => {});
-          }
+          await archiveWorkspaceWithOptions(paseo.workspaces, handle.workspaceId, {
+            force: true,
+          }).catch(() => {});
         }
       }
     });

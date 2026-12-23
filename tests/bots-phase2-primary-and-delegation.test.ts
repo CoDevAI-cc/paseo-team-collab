@@ -467,8 +467,11 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         writePolicy: "safe-auto",
         allowedProjectKeys: [],
         pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-16T00:00:00.000Z",
       updatedAt: "2026-12-16T00:00:00.000Z",
       ...overrides,
@@ -1217,7 +1220,7 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         return {
           ...handle,
           send: async () => {
-            throw new Error("Parent agent closed unexpectedly");
+            throw new Error("Parent agent was archived");
           },
         };
       }
@@ -1619,5 +1622,301 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
     expect(harness.wsCreateCalls).toHaveLength(1);
     expect(harness.wsCreateCalls[0]?.workspaceId).toBe("ws_app");
     expect(harness.wsCreateCalls[0]?.background).toBe(false);
+  });
+
+  it("preserves depth<=2 chain deferred settlement when leaf bot dispatches workspace worker", async () => {
+    const harness = createPhase2Harness();
+    await runtime.createBot(
+      {
+        id: "chain-leaf",
+        name: "Chain Leaf",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: [],
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "chain-mid",
+        name: "Chain Mid",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["chain-leaf"],
+      },
+      harness.paseo,
+    );
+    const session: MockAgentState = {
+      id: "ag_chain_session",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Chain Session",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["chain-mid"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(session);
+
+    const openSess = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: session.id,
+          workspaceId: session.workspaceId,
+          cwd: session.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: session.title,
+          background: false,
+          labels: session.labels,
+          metadata: session.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const sessDelegate = (
+      openSess as { tools: Array<{ name: string; execute: Function }> }
+    ).tools.find((t) => t.name === "team_bot_delegate")!;
+
+    await sessDelegate.execute(
+      { botId: "chain-mid", task: "Orchestrate fix", mode: "async" },
+      makeToolCtx(session, harness.paseo),
+    );
+    const midDel = memoryStore.listDelegationsForCaller(session.id)[0]!;
+    expect(midDel.depth).toBe(1);
+
+    const midOpen = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midDel.botAgentId,
+          cwd: botStore.resolveBotDir("chain-mid"),
+          purpose: "interactive",
+          tools: [],
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "chain-mid",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: midDel.botThreadId,
+          },
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const midDelegate = (
+      midOpen as { tools: Array<{ name: string; execute: Function }> }
+    ).tools.find((t) => t.name === "team_bot_delegate")!;
+
+    await midDelegate.execute(
+      { botId: "chain-leaf", task: "Dispatch worker fix", mode: "async" },
+      makeToolCtx(harness.agents.get(midDel.botAgentId)!, harness.paseo),
+    );
+    const leafDel = memoryStore.listDelegationsForCaller(midDel.botAgentId)[0]!;
+    expect(leafDel.depth).toBe(2);
+
+    // Leaf bot dispatches a workspace worker and finishes turn 1 -> stays running (mid also stays running)
+    memoryStore.createBotDispatch({
+      sourceBotId: "chain-leaf",
+      sourceThreadId: leafDel.botThreadId,
+      targetAgentId: "ag_chain_worker",
+      workspaceId: "ws_app",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Apply patch",
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: leafDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Worker dispatched",
+      paseo: harness.paseo,
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: midDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Waiting for leaf",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(leafDel.delegationId)?.status).toBe("running");
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("running");
+    expect(harness.sentMessages.filter((m) => m.agentId === session.id)).toHaveLength(0);
+
+    // Worker completes -> leaf settles -> mid settles -> session receives final result
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_chain_worker",
+      workspaceId: "ws_app",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Patch green",
+      paseo: harness.paseo,
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: leafDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Leaf verified patch green",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(leafDel.delegationId)?.status).toBe("completed");
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("running");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: midDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Chain complete: patch green",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("completed");
+    expect(
+      harness.sentMessages.some(
+        (m) => m.agentId === session.id && m.text.includes("Chain complete: patch green"),
+      ),
+    ).toBe(true);
+  });
+
+  it("inherits depth=2 and delegationChain from settled delegation thread history and blocks 3rd hop on follow-up", async () => {
+    const harness = createPhase2Harness();
+    await runtime.createBot(
+      {
+        id: "d2-leaf",
+        name: "D2 Leaf",
+        templateId: "ops",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "d2-mid",
+        name: "D2 Mid",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["d2-leaf"],
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "d2-root",
+        name: "D2 Root",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["d2-mid"],
+      },
+      harness.paseo,
+    );
+
+    const midDelThread = "thr_del_settled_d2";
+    const midDelAgentId = "ag_settled_d2";
+    memoryStore.upsertThread({
+      threadId: midDelThread,
+      botId: "d2-mid",
+      agentId: midDelAgentId,
+      title: "Delegate · D2 settled",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      kind: "delegation",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      lastActivityAt: "2026-12-21T00:10:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_settled_d2",
+      callerAgentId: "ag_root_src",
+      callerWorkspaceId: null,
+      callerTitle: "Root",
+      callerBotId: "d2-root",
+      depth: 2,
+      delegationChain: ["d2-root", "d2-mid"],
+      botId: "d2-mid",
+      botName: "D2 Mid",
+      botThreadId: midDelThread,
+      botAgentId: midDelAgentId,
+      actorMemberId: "jerry",
+      taskSummary: "Already settled depth 2 work",
+      intent: "task",
+      mode: "async",
+      status: "completed",
+      resultSummary: "Completed earlier",
+      callbackDelivered: true,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:10:00.000Z",
+      completedAt: "2026-12-21T00:10:00.000Z",
+    });
+
+    const midAgent = {
+      id: midDelAgentId,
+      cwd: "",
+      title: "Delegate · D2 settled",
+      metadata: {
+        "team-collab.bot-id": "d2-mid",
+        "team-collab.bot-thread-id": midDelThread,
+      },
+      labels: {},
+    };
+    const openMid = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midAgent.id,
+          cwd: midAgent.cwd,
+          purpose: "interactive",
+          tools: [],
+          metadata: midAgent.metadata,
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    // Settled depth=2 thread inherits depth=2 so open.before withholds delegation tools
+    const midTools =
+      (openMid as { tools?: Array<{ name: string; execute: Function }> })?.tools ?? [];
+    expect(midTools.find((t) => t.name === "team_bot_delegate")).toBeUndefined();
+
+    // Even if team_bot_delegate is invoked directly from that settled depth=2 thread,
+    // runtime execution still hard-blocks hop 3 with depth_limit_exceeded.
+    const rootThread = memoryStore.listThreads("d2-root")[0]!;
+    const rootAgent = harness.agents.get(rootThread.agentId)!;
+    const openRoot = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: rootAgent.id,
+          cwd: rootAgent.cwd,
+          purpose: "interactive",
+          tools: [],
+          metadata: rootAgent.metadata,
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const rootTools =
+      (openRoot as { tools?: Array<{ name: string; execute: Function }> })?.tools ?? [];
+    const delegateTool = rootTools.find((t) => t.name === "team_bot_delegate");
+    expect(delegateTool).toBeDefined();
+    const hop3Res = (await delegateTool!.execute(
+      { botId: "d2-leaf", task: "Attempt 3rd hop after settlement", mode: "async" },
+      makeToolCtx(midAgent as never, harness.paseo) as never,
+    )) as { isError?: boolean; structuredContent?: { errorCode?: string; currentDepth?: number } };
+    expect(hop3Res.isError).toBe(true);
+    expect(hop3Res.structuredContent?.errorCode).toBe("depth_limit_exceeded");
+    expect(hop3Res.structuredContent?.currentDepth).toBe(2);
   });
 });

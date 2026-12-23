@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,7 +51,7 @@ export function parseGiteaEndpoint(rawUrl: string | null | undefined): ParsedGit
 }
 
 export interface ParsedTeaLogin {
-  source?: "tea" | "glab" | "gh";
+  source?: "gt" | "tea" | "glab" | "gh";
   gitProvider?: GitProviderKind;
   loginName: string;
   giteaUrl: string | null;
@@ -59,7 +60,17 @@ export interface ParsedTeaLogin {
   token: string | null;
   sshKeyPath: string | null;
   isDefault: boolean;
+  gtConfigDir?: string;
+  gtCredentialStore?: string;
+  gtAuthMethod?: string;
 }
+
+export type ReadGtTokenAsyncFn = (params: {
+  configDir: string;
+  hostUrl: string;
+  username: string;
+  signal?: AbortSignal;
+}) => Promise<string | null> | string | null;
 
 export interface GitGlobalIdentity {
   name: string | null;
@@ -86,9 +97,13 @@ export interface MemberPlatformBindingHint {
 }
 
 export interface HostDiscoveryOptions {
+  hostGtConfigDirs?: readonly string[];
   hostTeaConfigPaths?: readonly string[];
   hostGlabConfigPaths?: readonly string[];
   hostGhConfigPaths?: readonly string[];
+  realGtBin?: string;
+  readGtTokenAsync?: ReadGtTokenAsyncFn;
+  excludeDataDir?: string;
   homeDir?: string;
   existingRosterMembers?: readonly TeamMemberProfile[];
   existingMemberGiteaUrls?: Readonly<Record<string, string | null | undefined>>;
@@ -104,6 +119,59 @@ export interface DiscoveredHostAccountInternal {
   publicAccount: DiscoveredHostAccount;
   rawToken: string | null;
   rawSshKeyPath: string | null;
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function isInsideDir(candidatePath: string, rootDir: string): boolean {
+  const resolvedCandidate = path.resolve(candidatePath);
+  const resolvedRoot = path.resolve(rootDir);
+  if (resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + path.sep)) {
+    return true;
+  }
+  const realCandidate = safeRealpath(candidatePath);
+  const realRoot = safeRealpath(rootDir);
+  return realCandidate === realRoot || realCandidate.startsWith(realRoot + path.sep);
+}
+
+export function getDefaultHostGtConfigDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+  excludeDataDir?: string,
+): string[] {
+  const explicitDir = env.GITEA_CLI_CONFIG_DIR?.trim();
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  const candidates = [
+    ...(explicitDir ? [explicitDir] : []),
+    ...(xdgConfigHome ? [path.join(xdgConfigHome, "gitea-cli")] : []),
+    path.join(homeDir, "Library", "Application Support", "gitea-cli"),
+    path.join(homeDir, ".config", "gitea-cli"),
+  ];
+  const excludeXdgRoot = excludeDataDir ? path.join(path.resolve(excludeDataDir), "xdg") : null;
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const resolved = path.resolve(raw);
+    if (seen.has(resolved)) {
+      continue;
+    }
+    if (excludeXdgRoot && isInsideDir(resolved, excludeXdgRoot)) {
+      continue;
+    }
+    seen.add(resolved);
+    deduped.push(resolved);
+  }
+  return deduped;
+}
+
+export function computeGtCredentialFileHash(hostUrl: string, username: string): string {
+  return crypto.createHash("sha256").update(`${hostUrl}\0${username}`).digest("hex");
 }
 
 export function getDefaultHostTeaConfigPaths(
@@ -270,6 +338,573 @@ function resolveExistingSshKeyPath(
   } catch {
     return null;
   }
+}
+
+export function parseGtConfigDefaultHost(yamlContent: string): string | null {
+  const lines = yamlContent.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (line.startsWith(" ") || line.startsWith("\t")) {
+      continue;
+    }
+    const match = trimmed.match(/^default_host\s*:\s*(.*)$/i);
+    if (match) {
+      const val = stripYamlScalar(match[1]);
+      return parseGiteaEndpoint(val)?.baseUrl ?? null;
+    }
+  }
+  return null;
+}
+
+function readGtFileStoreToken(configDir: string, hostUrl: string, username: string): string | null {
+  const hash = computeGtCredentialFileHash(hostUrl, username);
+  const credPath = path.join(configDir, "credentials", `${hash}.json`);
+  try {
+    if (!fs.existsSync(credPath) || !fs.statSync(credPath).isFile()) {
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(credPath, "utf8")) as Record<string, unknown>;
+    const raw = typeof parsed?.access_token === "string" ? parsed.access_token.trim() : "";
+    return raw && !CONTROL_CHAR_REGEX.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseGtHostsFromYaml(
+  yamlContent: string,
+  options?: {
+    defaultHost?: string | null;
+    configDir?: string;
+    homeDir?: string;
+    checkSshKeyExists?: (candidatePath: string) => boolean;
+  },
+): ParsedTeaLogin[] {
+  const homeDir = options?.homeDir ?? os.homedir();
+  const normalizedDefaultHost = parseGiteaEndpoint(options?.defaultHost)?.baseUrl ?? null;
+  const lines = yamlContent.split(/\r?\n/);
+
+  interface RawGtUserItem {
+    username: string;
+    auth_method?: string;
+    credential_store?: string;
+    ssh_key?: string;
+  }
+  interface RawGtHostItem {
+    hostKey: string;
+    user?: string;
+    ssh_key?: string;
+    users: RawGtUserItem[];
+  }
+
+  const rawHosts: RawGtHostItem[] = [];
+  let inHosts = false;
+  let hostIndent: number | null = null;
+  let currentHost: RawGtHostItem | null = null;
+  let inUsers = false;
+  let usersIndent: number | null = null;
+  let userEntryIndent: number | null = null;
+  let currentUser: RawGtUserItem | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const indent = line.match(/^[ \t]*/)?.[0].length ?? 0;
+    const uncommented = trimmed.replace(/\s+#.*$/, "").trim();
+
+    if (indent === 0) {
+      if (/^hosts\s*:\s*$/i.test(uncommented)) {
+        inHosts = true;
+        hostIndent = null;
+        currentHost = null;
+        inUsers = false;
+        usersIndent = null;
+        userEntryIndent = null;
+        currentUser = null;
+      } else if (/^[a-zA-Z0-9_.-]+\s*:/.test(uncommented)) {
+        inHosts = false;
+        currentHost = null;
+        inUsers = false;
+        currentUser = null;
+      }
+      continue;
+    }
+
+    if (!inHosts) {
+      continue;
+    }
+
+    if (hostIndent !== null && indent <= hostIndent) {
+      inUsers = false;
+      usersIndent = null;
+      userEntryIndent = null;
+      currentUser = null;
+      if (!uncommented.endsWith(":")) {
+        continue;
+      }
+      const rawHostKey = stripYamlScalar(uncommented.slice(0, -1));
+      if (!rawHostKey) {
+        currentHost = null;
+        continue;
+      }
+      currentHost = { hostKey: rawHostKey, users: [] };
+      rawHosts.push(currentHost);
+      continue;
+    }
+
+    if (hostIndent === null && uncommented.endsWith(":")) {
+      const rawHostKey = stripYamlScalar(uncommented.slice(0, -1));
+      if (!rawHostKey) {
+        continue;
+      }
+      hostIndent = indent;
+      currentHost = { hostKey: rawHostKey, users: [] };
+      rawHosts.push(currentHost);
+      continue;
+    }
+
+    if (!currentHost) {
+      continue;
+    }
+
+    if (inUsers && usersIndent !== null && indent <= usersIndent) {
+      inUsers = false;
+      usersIndent = null;
+      userEntryIndent = null;
+      currentUser = null;
+    }
+
+    if (inUsers) {
+      if (uncommented.endsWith(":") && (userEntryIndent === null || indent <= userEntryIndent)) {
+        const username = stripYamlScalar(uncommented.slice(0, -1));
+        if (username) {
+          userEntryIndent = indent;
+          currentUser = { username };
+          currentHost.users.push(currentUser);
+        }
+        continue;
+      }
+      if (currentUser && userEntryIndent !== null && indent > userEntryIndent) {
+        const match = uncommented.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+        if (!match) {
+          continue;
+        }
+        const key = match[1].toLowerCase();
+        const val = stripYamlScalar(match[2]);
+        if (key === "auth_method" && val) {
+          currentUser.auth_method = val;
+        } else if (key === "credential_store" && val) {
+          currentUser.credential_store = val;
+        } else if (key === "ssh_key" && val) {
+          currentUser.ssh_key = val;
+        }
+      }
+      continue;
+    }
+
+    if (/^users\s*:\s*$/i.test(uncommented)) {
+      inUsers = true;
+      usersIndent = indent;
+      userEntryIndent = null;
+      currentUser = null;
+      continue;
+    }
+
+    const match = uncommented.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+    if (!match) {
+      continue;
+    }
+    const key = match[1].toLowerCase();
+    const val = stripYamlScalar(match[2]);
+    if (key === "user" && val) {
+      currentHost.user = val;
+    } else if (key === "ssh_key" && val) {
+      currentHost.ssh_key = val;
+    }
+  }
+
+  const results: ParsedTeaLogin[] = [];
+  rawHosts.forEach((hostItem, hostIdx) => {
+    const parsedEndpoint = parseGiteaEndpoint(hostItem.hostKey);
+    if (!parsedEndpoint) {
+      return;
+    }
+    const activeUser = hostItem.user?.trim() || "";
+    let hostUsers: RawGtUserItem[];
+    if (hostItem.users.length > 0) {
+      hostUsers = hostItem.users;
+    } else if (activeUser) {
+      hostUsers = [{ username: activeUser }];
+    } else {
+      hostUsers = [];
+    }
+    if (hostUsers.length === 0) {
+      return;
+    }
+    const isHostDefault = normalizedDefaultHost
+      ? parsedEndpoint.baseUrl === normalizedDefaultHost
+      : hostIdx === 0;
+    for (const userEntry of hostUsers) {
+      const username = userEntry.username.trim();
+      if (!username) {
+        continue;
+      }
+      const authMethod = (userEntry.auth_method?.trim() || "token").toLowerCase();
+      const credentialStore = (userEntry.credential_store?.trim() || "keyring").toLowerCase();
+      const token =
+        authMethod !== "ssh" && credentialStore === "file" && options?.configDir
+          ? readGtFileStoreToken(options.configDir, parsedEndpoint.baseUrl, username)
+          : null;
+      const sshKeyPath = resolveExistingSshKeyPath(
+        userEntry.ssh_key ?? hostItem.ssh_key,
+        homeDir,
+        options?.checkSshKeyExists,
+      );
+      const isActiveUser = activeUser ? username === activeUser : hostUsers.length === 1;
+      results.push({
+        source: "gt",
+        gitProvider: "gitea",
+        loginName: `${username}@${parsedEndpoint.host}`,
+        giteaUrl: parsedEndpoint.baseUrl,
+        giteaHostname: parsedEndpoint.hostname,
+        giteaUsername: username,
+        token,
+        sshKeyPath,
+        isDefault: isHostDefault && isActiveUser,
+        ...(options?.configDir ? { gtConfigDir: options.configDir } : {}),
+        gtCredentialStore: credentialStore,
+        gtAuthMethod: authMethod,
+      });
+    }
+  });
+
+  return results;
+}
+
+export function readHostGtLoginsFromFiles(
+  hostGtConfigDirs?: readonly string[],
+  options?: {
+    homeDir?: string;
+    excludeDataDir?: string;
+    checkSshKeyExists?: (candidatePath: string) => boolean;
+  },
+): ParsedTeaLogin[] {
+  const homeDir = options?.homeDir ?? os.homedir();
+  const dirs =
+    hostGtConfigDirs ?? getDefaultHostGtConfigDirs(process.env, homeDir, options?.excludeDataDir);
+  const seenDirs = new Set<string>();
+  const seenLogins = new Set<string>();
+  const allLogins: ParsedTeaLogin[] = [];
+
+  for (const candidateDir of dirs) {
+    let realDir = path.resolve(candidateDir);
+    try {
+      if (!fs.existsSync(candidateDir) || !fs.statSync(candidateDir).isDirectory()) {
+        continue;
+      }
+      realDir = fs.realpathSync(candidateDir);
+    } catch {
+      continue;
+    }
+    if (seenDirs.has(realDir)) {
+      continue;
+    }
+    seenDirs.add(realDir);
+
+    const hostsPath = path.join(realDir, "hosts.yml");
+    try {
+      if (!fs.existsSync(hostsPath) || !fs.statSync(hostsPath).isFile()) {
+        continue;
+      }
+      const configPath = path.join(realDir, "config.yml");
+      let defaultHost: string | null = null;
+      if (fs.existsSync(configPath) && fs.statSync(configPath).isFile()) {
+        defaultHost = parseGtConfigDefaultHost(fs.readFileSync(configPath, "utf8"));
+      }
+      const hostsYaml = fs.readFileSync(hostsPath, "utf8");
+      const parsed = parseGtHostsFromYaml(hostsYaml, {
+        defaultHost,
+        configDir: realDir,
+        homeDir,
+        checkSshKeyExists: options?.checkSshKeyExists,
+      });
+      for (const login of parsed) {
+        const key = `gt:${login.loginName.toLowerCase()}`;
+        if (seenLogins.has(key)) {
+          continue;
+        }
+        seenLogins.add(key);
+        allLogins.push(login);
+      }
+    } catch {
+      // Ignore unreadable gt config files
+    }
+  }
+
+  return allLogins;
+}
+
+export function resolveHostRealCliBinary(
+  binaryName: "gh" | "gt",
+  options?: {
+    explicitBin?: string;
+    excludeDataDir?: string;
+    pathEnv?: string;
+  },
+): string | null {
+  if (binaryName !== "gh" && binaryName !== "gt") {
+    return null;
+  }
+  if (options?.explicitBin?.trim()) {
+    return options.explicitBin.trim();
+  }
+  const shimsRoot = options?.excludeDataDir
+    ? safeRealpath(path.join(options.excludeDataDir, "shims"))
+    : null;
+  const isInsideShims = (candidatePath: string): boolean => {
+    if (
+      shimsRoot &&
+      (candidatePath === shimsRoot || candidatePath.startsWith(shimsRoot + path.sep))
+    ) {
+      return true;
+    }
+    const normalized = candidatePath.replaceAll("\\", "/");
+    return (
+      normalized.includes("/plugin-data/team-collab/shims/") ||
+      normalized.endsWith("/plugin-data/team-collab/shims")
+    );
+  };
+  const pathEntries = (options?.pathEnv ?? process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const fallbackCandidates = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+  for (const dir of [...pathEntries, ...fallbackCandidates]) {
+    const resolvedDir = safeRealpath(dir);
+    if (isInsideShims(resolvedDir)) {
+      continue;
+    }
+    const binPath = path.join(dir, binaryName);
+    try {
+      fs.accessSync(binPath, fs.constants.X_OK);
+      if (!fs.statSync(binPath).isFile()) {
+        continue;
+      }
+      const realBin = safeRealpath(binPath);
+      if (isInsideShims(realBin)) {
+        continue;
+      }
+      return binPath;
+    } catch {
+      // Continue scanning PATH
+    }
+  }
+  return null;
+}
+
+function resolveHostRealGtBinary(
+  explicitRealGtBin?: string,
+  excludeDataDir?: string,
+): string | null {
+  return resolveHostRealCliBinary("gt", {
+    explicitBin: explicitRealGtBin,
+    excludeDataDir,
+  });
+}
+
+export async function resolveGtKeyringTokenAsync(params: {
+  configDir: string;
+  hostUrl: string;
+  username: string;
+  realGtBin?: string;
+  excludeDataDir?: string;
+  readGtTokenAsync?: ReadGtTokenAsyncFn;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const timeoutMs = Math.min(1500, Math.max(100, params.timeoutMs ?? 1500));
+  const reqController = new AbortController();
+  const onParentAbort = () => reqController.abort();
+  params.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  const sanitize = (raw: unknown): string | null => {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const trimmed = raw.trim();
+    return trimmed && !CONTROL_CHAR_REGEX.test(trimmed) ? trimmed : null;
+  };
+
+  try {
+    if (params.readGtTokenAsync) {
+      const value = await withTimeout(
+        Promise.resolve(
+          params.readGtTokenAsync({
+            configDir: params.configDir,
+            hostUrl: params.hostUrl,
+            username: params.username,
+            signal: reqController.signal,
+          }),
+        ).catch(() => null),
+        timeoutMs,
+        null,
+        () => reqController.abort(),
+      );
+      return sanitize(value);
+    }
+
+    const gtBin = resolveHostRealGtBinary(params.realGtBin, params.excludeDataDir);
+    if (!gtBin) {
+      return null;
+    }
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.GITEA_TOKEN;
+    delete cleanEnv.GITEA_INSTANCE_URL;
+    delete cleanEnv.GITEA_CLI_HOST;
+    delete cleanEnv.GITEA_CLI_USER;
+    cleanEnv.GITEA_CLI_CONFIG_DIR = params.configDir;
+
+    const { stdout } = await execFileAsync(
+      gtBin,
+      ["auth", "token", "--host", params.hostUrl, "--user", params.username],
+      {
+        env: cleanEnv,
+        timeout: timeoutMs,
+        signal: reqController.signal,
+      },
+    );
+    return sanitize(stdout);
+  } catch {
+    return null;
+  } finally {
+    params.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+async function hydrateGtKeyringTokensAsync(
+  logins: readonly ParsedTeaLogin[],
+  options: {
+    budgetMs: number;
+    realGtBin?: string;
+    excludeDataDir?: string;
+    readGtTokenAsync?: ReadGtTokenAsyncFn;
+    overallSignal?: AbortSignal;
+    onTimeout?: () => void;
+  },
+): Promise<ParsedTeaLogin[]> {
+  const needsLookup = logins.some(
+    (l) =>
+      l.source === "gt" &&
+      !l.token &&
+      l.gtAuthMethod !== "ssh" &&
+      l.gtCredentialStore === "keyring" &&
+      Boolean(l.gtConfigDir && l.giteaUrl && l.giteaUsername),
+  );
+  if (!needsLookup) {
+    return [...logins];
+  }
+
+  const stageController = new AbortController();
+  const onOverallAbort = () => stageController.abort();
+  options.overallSignal?.addEventListener("abort", onOverallAbort, { once: true });
+  const perCallTimeout = Math.min(1500, options.budgetMs);
+  const hydrated: ParsedTeaLogin[] = [...logins];
+
+  try {
+    const resolved = await withTimeout(
+      Promise.all(
+        logins.map(async (login, idx) => {
+          if (
+            login.source !== "gt" ||
+            login.token ||
+            login.gtAuthMethod === "ssh" ||
+            login.gtCredentialStore !== "keyring" ||
+            !login.gtConfigDir ||
+            !login.giteaUrl ||
+            !login.giteaUsername
+          ) {
+            return login;
+          }
+          const token = await resolveGtKeyringTokenAsync({
+            configDir: login.gtConfigDir,
+            hostUrl: login.giteaUrl,
+            username: login.giteaUsername,
+            realGtBin: options.realGtBin,
+            excludeDataDir: options.excludeDataDir,
+            readGtTokenAsync: options.readGtTokenAsync,
+            timeoutMs: perCallTimeout,
+            signal: stageController.signal,
+          });
+          if (token) {
+            hydrated[idx] = { ...login, token };
+          }
+          return hydrated[idx];
+        }),
+      ),
+      options.budgetMs,
+      hydrated,
+      () => {
+        options.onTimeout?.();
+        stageController.abort();
+      },
+    );
+    return [...resolved];
+  } finally {
+    options.overallSignal?.removeEventListener("abort", onOverallAbort);
+  }
+}
+
+function makeGiteaDedupKey(login: ParsedTeaLogin): string | null {
+  if (login.source !== "gt" && login.source !== "tea") {
+    return null;
+  }
+  const baseUrl = parseGiteaEndpoint(login.giteaUrl)?.baseUrl;
+  const user = login.giteaUsername?.trim().toLowerCase();
+  if (!baseUrl || !user) {
+    return null;
+  }
+  return `${baseUrl}\0${user}`;
+}
+
+export function dedupeDiscoveredCliLogins(rawLogins: readonly ParsedTeaLogin[]): ParsedTeaLogin[] {
+  const usableKeys = new Map<string, "gt" | "tea">();
+  for (const login of rawLogins) {
+    const key = makeGiteaDedupKey(login);
+    if (!key) {
+      continue;
+    }
+    const usable = Boolean(login.token || login.sshKeyPath);
+    const existing = usableKeys.get(key);
+    if (login.source === "gt" && usable) {
+      usableKeys.set(key, "gt");
+    } else if (login.source === "tea" && usable && existing !== "gt") {
+      usableKeys.set(key, "tea");
+    }
+  }
+
+  const out: ParsedTeaLogin[] = [];
+  const emittedGiteaKeys = new Set<string>();
+  for (const login of rawLogins) {
+    const key = makeGiteaDedupKey(login);
+    if (!key) {
+      out.push(login);
+      continue;
+    }
+    if (emittedGiteaKeys.has(key)) {
+      continue;
+    }
+    const winner = usableKeys.get(key);
+    if (winner && login.source !== winner) {
+      continue;
+    }
+    emittedGiteaKeys.add(key);
+    out.push(login);
+  }
+  return out;
 }
 
 export function parseTeaLoginsFromYaml(
@@ -742,60 +1377,32 @@ export function readHostGhLogins(
 }
 
 function resolveEffectiveCliPaths(options?: {
+  hostGtConfigDirs?: readonly string[];
   hostTeaConfigPaths?: readonly string[];
   hostGlabConfigPaths?: readonly string[];
   hostGhConfigPaths?: readonly string[];
   homeDir?: string;
 }): {
+  gtDirs: readonly string[] | undefined;
+  teaPaths: readonly string[] | undefined;
   glabPaths: readonly string[] | undefined;
   ghPaths: readonly string[] | undefined;
 } {
-  const isIsolatedTeaOverride =
-    options?.hostTeaConfigPaths !== undefined && options?.homeDir === undefined;
+  const hasExplicitGiteaOverride =
+    options?.homeDir === undefined &&
+    (options?.hostTeaConfigPaths !== undefined || options?.hostGtConfigDirs !== undefined);
   return {
-    glabPaths: options?.hostGlabConfigPaths ?? (isIsolatedTeaOverride ? [] : undefined),
-    ghPaths: options?.hostGhConfigPaths ?? (isIsolatedTeaOverride ? [] : undefined),
+    gtDirs: options?.hostGtConfigDirs ?? (hasExplicitGiteaOverride ? [] : undefined),
+    teaPaths: options?.hostTeaConfigPaths ?? (hasExplicitGiteaOverride ? [] : undefined),
+    glabPaths: options?.hostGlabConfigPaths ?? (hasExplicitGiteaOverride ? [] : undefined),
+    ghPaths: options?.hostGhConfigPaths ?? (hasExplicitGiteaOverride ? [] : undefined),
   };
 }
 
-export function findHostTeaLoginByName(
-  requestedLoginName: string,
-  hostTeaConfigPaths?: readonly string[],
-  options?: {
-    homeDir?: string;
-    hostGlabConfigPaths?: readonly string[];
-    hostGhConfigPaths?: readonly string[];
-    checkSshKeyExists?: (candidatePath: string) => boolean;
-  },
+function matchLoginByName(
+  logins: readonly ParsedTeaLogin[],
+  targetName: string,
 ): ParsedTeaLogin | null {
-  const needle = requestedLoginName.trim();
-  if (!needle) {
-    return null;
-  }
-  const prefixMatch = needle.match(/^(tea|glab|gh):(.+)$/i);
-  const requestedSource = prefixMatch
-    ? (prefixMatch[1].toLowerCase() as "tea" | "glab" | "gh")
-    : null;
-  const targetName = prefixMatch ? prefixMatch[2].trim() : needle;
-  if (!targetName) {
-    return null;
-  }
-
-  const { glabPaths, ghPaths } = resolveEffectiveCliPaths({
-    hostTeaConfigPaths,
-    hostGlabConfigPaths: options?.hostGlabConfigPaths,
-    hostGhConfigPaths: options?.hostGhConfigPaths,
-    homeDir: options?.homeDir,
-  });
-  const allLogins = [
-    ...readHostTeaLogins(hostTeaConfigPaths, options),
-    ...readHostGlabLogins(glabPaths, options),
-    ...readHostGhLogins(ghPaths, options),
-  ];
-  const logins = requestedSource
-    ? allLogins.filter((l) => (l.source ?? "tea") === requestedSource)
-    : allLogins;
-
   const exact = logins.find((l) => l.loginName === targetName);
   if (exact) {
     return exact;
@@ -807,6 +1414,145 @@ export function findHostTeaLoginByName(
     logins.find((l) => l.giteaHostname?.toLowerCase() === lower) ??
     null
   );
+}
+
+function matchGtLoginByEndpointAndUser(
+  gtLogins: readonly ParsedTeaLogin[],
+  serverUrl: string | null | undefined,
+  username: string | null | undefined,
+): ParsedTeaLogin | null {
+  const baseUrl = parseGiteaEndpoint(serverUrl)?.baseUrl;
+  const lowerUser = username?.trim().toLowerCase();
+  if (!baseUrl || !lowerUser) {
+    return null;
+  }
+  return (
+    gtLogins.find(
+      (g) =>
+        parseGiteaEndpoint(g.giteaUrl)?.baseUrl === baseUrl &&
+        g.giteaUsername?.trim().toLowerCase() === lowerUser,
+    ) ?? null
+  );
+}
+
+function selectLoginFromUnDedupedList(
+  requestedLoginName: string,
+  allLogins: readonly ParsedTeaLogin[],
+  fallbackHint?: { serverUrl?: string | null; username?: string | null },
+): ParsedTeaLogin | null {
+  const needle = requestedLoginName.trim();
+  if (!needle) {
+    return null;
+  }
+  const prefixMatch = needle.match(/^(gt|tea|glab|gh):(.+)$/i);
+  const requestedSource = prefixMatch
+    ? (prefixMatch[1].toLowerCase() as "gt" | "tea" | "glab" | "gh")
+    : null;
+  const targetName = prefixMatch ? prefixMatch[2].trim() : needle;
+  if (!targetName) {
+    return null;
+  }
+
+  const gtLogins = allLogins.filter((l) => l.source === "gt");
+  const teaLogins = allLogins.filter((l) => (l.source ?? "tea") === "tea");
+
+  // CTO Revision 2: search un-deduplicated logins; tea:<name> upgrades/falls back to matching gt account
+  if (requestedSource === "tea") {
+    const teaMatch = matchLoginByName(teaLogins, targetName);
+    if (teaMatch) {
+      const gtUpgrade = matchGtLoginByEndpointAndUser(
+        gtLogins,
+        teaMatch.giteaUrl,
+        teaMatch.giteaUsername,
+      );
+      if (gtUpgrade?.token) {
+        return {
+          ...teaMatch,
+          source: "gt",
+          token: gtUpgrade.token,
+          sshKeyPath: teaMatch.sshKeyPath ?? gtUpgrade.sshKeyPath,
+        };
+      }
+      return teaMatch;
+    }
+    return (
+      matchGtLoginByEndpointAndUser(gtLogins, fallbackHint?.serverUrl, fallbackHint?.username) ??
+      matchLoginByName(gtLogins, targetName)
+    );
+  }
+
+  const pool = requestedSource
+    ? allLogins.filter((l) => (l.source ?? "tea") === requestedSource)
+    : allLogins;
+  return matchLoginByName(pool, targetName);
+}
+
+export function findHostTeaLoginByName(
+  requestedLoginName: string,
+  hostTeaConfigPaths?: readonly string[],
+  options?: {
+    homeDir?: string;
+    hostGtConfigDirs?: readonly string[];
+    hostGlabConfigPaths?: readonly string[];
+    hostGhConfigPaths?: readonly string[];
+    excludeDataDir?: string;
+    checkSshKeyExists?: (candidatePath: string) => boolean;
+    fallbackHint?: { serverUrl?: string | null; username?: string | null };
+  },
+): ParsedTeaLogin | null {
+  const { gtDirs, teaPaths, glabPaths, ghPaths } = resolveEffectiveCliPaths({
+    hostGtConfigDirs: options?.hostGtConfigDirs,
+    hostTeaConfigPaths,
+    hostGlabConfigPaths: options?.hostGlabConfigPaths,
+    hostGhConfigPaths: options?.hostGhConfigPaths,
+    homeDir: options?.homeDir,
+  });
+  const allLogins = [
+    ...readHostGtLoginsFromFiles(gtDirs, options),
+    ...readHostTeaLogins(teaPaths, options),
+    ...readHostGlabLogins(glabPaths, options),
+    ...readHostGhLogins(ghPaths, options),
+  ];
+  return selectLoginFromUnDedupedList(requestedLoginName, allLogins, options?.fallbackHint);
+}
+
+export async function findHostTeaLoginByNameAsync(
+  requestedLoginName: string,
+  hostTeaConfigPaths?: readonly string[],
+  options?: {
+    homeDir?: string;
+    hostGtConfigDirs?: readonly string[];
+    hostGlabConfigPaths?: readonly string[];
+    hostGhConfigPaths?: readonly string[];
+    excludeDataDir?: string;
+    realGtBin?: string;
+    readGtTokenAsync?: ReadGtTokenAsyncFn;
+    timeoutMs?: number;
+    checkSshKeyExists?: (candidatePath: string) => boolean;
+    fallbackHint?: { serverUrl?: string | null; username?: string | null };
+  },
+): Promise<ParsedTeaLogin | null> {
+  const { gtDirs, teaPaths, glabPaths, ghPaths } = resolveEffectiveCliPaths({
+    hostGtConfigDirs: options?.hostGtConfigDirs,
+    hostTeaConfigPaths,
+    hostGlabConfigPaths: options?.hostGlabConfigPaths,
+    hostGhConfigPaths: options?.hostGhConfigPaths,
+    homeDir: options?.homeDir,
+  });
+  const gtLoginsRaw = readHostGtLoginsFromFiles(gtDirs, options);
+  const gtLogins = await hydrateGtKeyringTokensAsync(gtLoginsRaw, {
+    budgetMs: options?.timeoutMs ?? 2500,
+    realGtBin: options?.realGtBin,
+    excludeDataDir: options?.excludeDataDir,
+    readGtTokenAsync: options?.readGtTokenAsync,
+  });
+  const allLogins = [
+    ...gtLogins,
+    ...readHostTeaLogins(teaPaths, options),
+    ...readHostGlabLogins(glabPaths, options),
+    ...readHostGhLogins(ghPaths, options),
+  ];
+  return selectLoginFromUnDedupedList(requestedLoginName, allLogins, options?.fallbackHint);
 }
 
 export function normalizeMemberIdSlug(raw: string, fallback = "member"): string {
@@ -844,7 +1590,11 @@ function normalizeEmailLocalPart(raw: string): string {
 export async function readHostGitGlobalIdentity(options?: {
   timeoutMs?: number;
   gitConfigFile?: string;
+  signal?: AbortSignal;
 }): Promise<GitGlobalIdentity> {
+  if (options?.signal?.aborted) {
+    return { name: null, email: null };
+  }
   const timeoutMs = options?.timeoutMs ?? 1500;
   const scopeArgs = options?.gitConfigFile ? ["--file", options.gitConfigFile] : ["--global"];
 
@@ -852,6 +1602,7 @@ export async function readHostGitGlobalIdentity(options?: {
     try {
       const { stdout } = await execFileAsync("git", ["config", ...scopeArgs, "--get", key], {
         timeout: timeoutMs,
+        signal: options?.signal,
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: "0",
@@ -1076,71 +1827,107 @@ async function withTimeout<T>(
 export async function discoverHostAccountsWithSecrets(
   options?: HostDiscoveryOptions,
 ): Promise<DiscoveredHostAccountInternal[]> {
+  const startedAtMs = Date.now();
   const budgetMs = options?.timeoutMs ?? 2500;
   const homeDir = options?.homeDir ?? os.homedir();
   const existingRoster = options?.existingRosterMembers ?? [];
   const existingMemberGiteaUrls = options?.existingMemberGiteaUrls;
   const existingMemberPlatformBindings = options?.existingMemberPlatformBindings;
-  const { glabPaths, ghPaths } = resolveEffectiveCliPaths(options);
-  const teaLogins = readHostTeaLogins(options?.hostTeaConfigPaths, { homeDir });
+  const { gtDirs, teaPaths, glabPaths, ghPaths } = resolveEffectiveCliPaths(options);
+  const gtLoginsRaw = readHostGtLoginsFromFiles(gtDirs, {
+    homeDir,
+    excludeDataDir: options?.excludeDataDir,
+  });
+  const teaLogins = readHostTeaLogins(teaPaths, { homeDir });
   const glabLogins = readHostGlabLogins(glabPaths, { homeDir });
   const ghLogins = readHostGhLogins(ghPaths, { homeDir });
-  const allCliLogins = [...teaLogins, ...glabLogins, ...ghLogins];
-
-  const resolveGitGlobal = async (): Promise<GitGlobalIdentity> => {
-    if (options?.gitGlobalIdentity) {
-      if (typeof options.gitGlobalIdentity === "function") {
-        return options.gitGlobalIdentity();
-      }
-      return options.gitGlobalIdentity;
-    }
-    return readHostGitGlobalIdentity({
-      timeoutMs: Math.min(1500, budgetMs),
-      gitConfigFile: options?.gitGlobalConfigPath,
-    });
-  };
-
-  const fetchProfileFn: FetchGiteaUserProfileFn | null =
-    options?.skipNetworkFetch || options?.fetchUserProfile === null
-      ? null
-      : (options?.fetchUserProfile ?? defaultFetchGiteaUserProfile);
 
   const overallController = new AbortController();
 
-  const [gitGlobal, apiProfiles] = await withTimeout(
-    Promise.all([
-      resolveGitGlobal().catch((): GitGlobalIdentity => ({ name: null, email: null })),
-      Promise.all(
-        allCliLogins.map(async (login) => {
-          const isTeaSource = (login.source ?? "tea") === "tea";
-          if (!isTeaSource || !fetchProfileFn || !login.token || !login.giteaUrl) {
-            return null;
-          }
-          const reqController = new AbortController();
-          const onOverallAbort = () => reqController.abort();
-          overallController.signal.addEventListener("abort", onOverallAbort, { once: true });
-          try {
-            return await withTimeout(
-              fetchProfileFn({
-                baseUrl: login.giteaUrl,
-                token: login.token,
-                loginName: login.loginName,
-                signal: reqController.signal,
-              }).catch(() => null),
-              Math.min(2000, budgetMs),
-              null,
-              () => reqController.abort(),
-            );
-          } finally {
-            overallController.signal.removeEventListener("abort", onOverallAbort);
-          }
-        }),
-      ),
-    ]),
+  // Stage A: hydrate gt keyring tokens asynchronously within total budget (never synchronous)
+  let stageATimedOut = false;
+  const gtLogins = await hydrateGtKeyringTokensAsync(gtLoginsRaw, {
     budgetMs,
-    [{ name: null, email: null }, allCliLogins.map(() => null)] as const,
-    () => overallController.abort(),
-  );
+    realGtBin: options?.realGtBin,
+    excludeDataDir: options?.excludeDataDir,
+    readGtTokenAsync: options?.readGtTokenAsync,
+    overallSignal: overallController.signal,
+    onTimeout: () => {
+      stageATimedOut = true;
+    },
+  });
+
+  // Deduplication applies ONLY to discovery display and auto-seeding
+  const allCliLogins = dedupeDiscoveredCliLogins([
+    ...gtLogins,
+    ...teaLogins,
+    ...glabLogins,
+    ...ghLogins,
+  ]);
+  const remainingBudgetMs = stageATimedOut ? 0 : Math.max(0, budgetMs - (Date.now() - startedAtMs));
+
+  let gitGlobal: GitGlobalIdentity = { name: null, email: null };
+  let apiProfiles: (GiteaUserProfileResponse | null)[] = allCliLogins.map(() => null);
+
+  if (remainingBudgetMs > 0) {
+    const resolveGitGlobal = async (): Promise<GitGlobalIdentity> => {
+      if (options?.gitGlobalIdentity) {
+        if (typeof options.gitGlobalIdentity === "function") {
+          return options.gitGlobalIdentity();
+        }
+        return options.gitGlobalIdentity;
+      }
+      return readHostGitGlobalIdentity({
+        timeoutMs: Math.min(1500, remainingBudgetMs),
+        gitConfigFile: options?.gitGlobalConfigPath,
+        signal: overallController.signal,
+      });
+    };
+
+    const fetchProfileFn: FetchGiteaUserProfileFn | null =
+      options?.skipNetworkFetch || options?.fetchUserProfile === null
+        ? null
+        : (options?.fetchUserProfile ?? defaultFetchGiteaUserProfile);
+
+    [gitGlobal, apiProfiles] = await withTimeout(
+      Promise.all([
+        resolveGitGlobal().catch((): GitGlobalIdentity => ({ name: null, email: null })),
+        Promise.all(
+          allCliLogins.map(async (login) => {
+            const src = login.source ?? "tea";
+            const isGiteaSource = src === "gt" || src === "tea";
+            if (!isGiteaSource || !fetchProfileFn || !login.token || !login.giteaUrl) {
+              return null;
+            }
+            const reqController = new AbortController();
+            const onOverallAbort = () => reqController.abort();
+            overallController.signal.addEventListener("abort", onOverallAbort, { once: true });
+            try {
+              return await withTimeout(
+                fetchProfileFn({
+                  baseUrl: login.giteaUrl,
+                  token: login.token,
+                  loginName: login.loginName,
+                  signal: reqController.signal,
+                }).catch(() => null),
+                Math.min(2000, remainingBudgetMs),
+                null,
+                () => reqController.abort(),
+              );
+            } finally {
+              overallController.signal.removeEventListener("abort", onOverallAbort);
+            }
+          }),
+        ),
+      ]),
+      remainingBudgetMs,
+      [{ name: null, email: null }, allCliLogins.map(() => null)] as [
+        GitGlobalIdentity,
+        (GiteaUserProfileResponse | null)[],
+      ],
+      () => overallController.abort(),
+    );
+  }
 
   const gitGlobalName = gitGlobal.name?.trim() || null;
   const gitGlobalEmail = isValidEmailAddress(gitGlobal.email) ? gitGlobal.email.trim() : null;

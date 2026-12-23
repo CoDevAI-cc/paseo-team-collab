@@ -9,59 +9,104 @@ import {
   buildBotPromptInstructions,
   BotMemoryStore,
   type BotAttachedMcpSummary,
+  type BotDispatchRecord,
   type BotMemoryAccessContext,
+  type BotTrackedTriggerRunRow,
+  type ThreadTaskClosureRecord,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
+import {
+  confirmMissingAgentForSweep,
+  isAgentNotFoundError,
+  isIsoBeforeMs,
+  isLiveAgentActive,
+  listLiveAgentsForSweep,
+  type SweepLiveAgentInfo,
+} from "./bot-sweep-helpers.js";
 import { createBotTaskTools } from "./bot-task-tools.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import { createBotBuiltinTools } from "./bot-tools.js";
+import {
+  assertValidScheduleNotifyMemberIds,
+  createBotBuiltinTools,
+  sameNotifyMemberIds,
+} from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
   AddWorkspaceHandoffAnnotationOutput,
   ExecuteWorkspaceHandoffInput,
 } from "./handoff-executor.js";
+import {
+  applyBlueprintForBot,
+  previewBlueprintForBot,
+  type ApplyBlueprintForBotResult,
+  type PreviewBlueprintForBotResult,
+} from "./hub-blueprint-sync.js";
+import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
+import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
+import type { ModelRouter } from "./model-router.js";
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { normalizeHubBaseUrl } from "../shared/bots.js";
+import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
+  BOT_LEARNING_PROMPT_VERSION,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  buildDefaultLearningSchedule,
   canMemberEditBot,
   canMemberViewBot,
   classifyMemoryRelPath,
+  computeDedicatedEventThreadId,
+  computeThreadAutoArchiveAt,
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_BOT_KNOWLEDGE_POLICY,
   DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  deriveBotTaskThreadLifecycleState,
+  detectLegacyLearningPromptVersion,
   formatAutoThreadTitleFromMessage,
   formatBotTeamAttributedMessage,
   formatDelegationThreadTitle,
   getBotStarterTemplate,
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
+  isLegacyDefaultLearningPrompt,
+  isThreadTaskCooldownElapsed,
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
+  pickLaterIsoTimestamp,
+  pickPrimaryBotThreadId,
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
+  resolveEffectiveTaskAutoArchiveHours,
+  resolveEvolutionProposalRelPath,
+  resolveEvolutionRiskTier,
   resolveMcpSecretHeader,
   sanitizeAllowedDelegateBotIds,
   sanitizeMcpEndpointHint,
   shouldSyncBotThreadMode,
+  sortPendingEvolutionItems,
   splitBotProviderSpec,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   type BotAvatar,
   type BotDefinition,
+  type BotEventSubscription,
+  type BotEvolutionPendingItem,
+  type BotEvolutionProposal,
   type BotInboxActivityItem,
   type BotInboxActivityKind,
   type BotInboxNeedsInputItem,
@@ -71,8 +116,16 @@ import {
   type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotSchedule,
+  type BotScheduleThreadMode,
+  type BotThreadArchivedReason,
+  type BotThreadAutoArchivePauseReason,
   type BotThreadSummary,
+  type BotThreadTaskBrief,
+  type BotThreadTaskSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
+  type BotTriggerSource,
+  type HostModelRoutingSettings,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
   type TeamCollabBotsBrainSaveInput,
@@ -80,8 +133,14 @@ import {
   type TeamCollabBotsDeleteInput,
   type TeamCollabBotsEnsurePrimaryInput,
   type TeamCollabBotsEnsurePrimaryOutput,
+  type TeamCollabBotsEvolutionBatchAcceptInput,
+  type TeamCollabBotsEvolutionBatchAcceptOutput,
+  type TeamCollabBotsEvolutionListPendingInput,
+  type TeamCollabBotsEvolutionListPendingOutput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
+  type TeamCollabBotsHubDetachInput,
+  type TeamCollabBotsHubDetachOutput,
   type TeamCollabBotsInboxInput,
   type TeamCollabBotsInboxOutput,
   type TeamCollabBotsKnowledgeDeleteInput,
@@ -129,10 +188,159 @@ export interface PrimaryPersonalBotChangeEvent {
   clearedBotKey: string | null;
 }
 
+export type ScheduledRunSettlementStatus =
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "waiting_permission"
+  | "canceled";
+
+const SCHEDULE_RUN_ACTIVE_WINDOW_MS = 24 * 60 * 60_000;
+
+export interface ParsedTriggerPromptTag {
+  kind: "scheduled" | "manual";
+  name: string | null;
+}
+
+export function parseLeadingTriggerPromptTag(trimmedPrompt: string): ParsedTriggerPromptTag | null {
+  if (!trimmedPrompt) {
+    return null;
+  }
+  // Keep index-0 strict so Branch A `[Scheduled: <name>] [FALLBACK · ...]` keeps matching
+  // while `[from @user] [Scheduled: ...]` or arbitrary leading prefixes are rejected.
+  const scheduledMatch = /^\[Scheduled:\s*([^\]]+)\]/.exec(trimmedPrompt);
+  if (scheduledMatch?.[1]) {
+    const name = scheduledMatch[1].trim();
+    if (name) {
+      return { kind: "scheduled", name };
+    }
+  }
+  // Manual runs sent on team-scoped bots are prefixed by formatBotTeamAttributedMessage.
+  const manualBody = trimmedPrompt.replace(/^\[from @[^\]]+\]\s+/, "");
+  const namedManualMatch = /^\[Manual Run ·\s*([^\]]+)\]/.exec(manualBody);
+  if (namedManualMatch?.[1]) {
+    const name = namedManualMatch[1].trim();
+    if (name) {
+      return { kind: "manual", name };
+    }
+  }
+  if (/^\[Manual Run\](?:\s|$)/.test(manualBody)) {
+    return { kind: "manual", name: null };
+  }
+  return null;
+}
+
+export function formatSettledTriggerRunSummary(
+  scheduleName: string,
+  status: ScheduledRunSettlementStatus,
+  detail?: string | null,
+  source: BotTriggerSource = "schedule",
+): string {
+  const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
+  const label = source === "manual" ? "Manual run" : "Scheduled run";
+  const prefix = `${label} '${scheduleName}' · ${status}`;
+  return cleaned
+    ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
+    : truncateCodePoints(prefix, 400);
+}
+
+function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): string {
+  switch (status) {
+    case "completed":
+      return "成功";
+    case "failed":
+      return "失败";
+    case "needs_input":
+      return "需介入";
+    case "waiting_permission":
+      return "等待权限";
+    case "canceled":
+      return "已取消";
+  }
+}
+
+function truncateWithEllipsis(text: string, maxCodePoints: number, maxUtf16Units: number): string {
+  if (maxCodePoints <= 0 || maxUtf16Units <= 0) {
+    return "";
+  }
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints && text.length <= maxUtf16Units) {
+    return text;
+  }
+  const ellipsis = "...";
+  if (maxCodePoints <= ellipsis.length || maxUtf16Units <= ellipsis.length) {
+    const out: string[] = [];
+    let units = 0;
+    for (const ch of chars) {
+      if (out.length >= maxCodePoints || units + ch.length > maxUtf16Units) break;
+      out.push(ch);
+      units += ch.length;
+    }
+    return out.join("");
+  }
+  const out: string[] = [];
+  let units = 0;
+  const limitCp = maxCodePoints - ellipsis.length;
+  const limitUnits = maxUtf16Units - ellipsis.length;
+  for (const ch of chars) {
+    if (out.length >= limitCp || units + ch.length > limitUnits) break;
+    out.push(ch);
+    units += ch.length;
+  }
+  return `${out.join("")}${ellipsis}`;
+}
+
+function buildScheduledRunNotificationBody(params: {
+  rawSummary?: string | null;
+  fallbackLabel: string;
+  threadTitle?: string | null;
+  threadId?: string | null;
+  targetMemberIds: readonly string[];
+}): string {
+  const targetPrefixLen =
+    params.targetMemberIds.length > 0
+      ? params.targetMemberIds.map((id) => `@${id}`).join(" ").length + 3
+      : 0;
+  const bodyBudget = Math.max(0, 400 - targetPrefixLen);
+
+  const threadTitle = params.threadTitle?.trim() || "";
+  const threadId = params.threadId?.trim() || "";
+  let threadRef = "";
+  if (threadTitle && threadId) {
+    threadRef = `Thread: ${threadTitle} (${threadId})`;
+  } else if (threadTitle) {
+    threadRef = `Thread: ${threadTitle}`;
+  } else if (threadId) {
+    threadRef = `Thread: ${threadId}`;
+  }
+  if (threadRef.length > bodyBudget) {
+    threadRef = truncateWithEllipsis(threadRef, bodyBudget, bodyBudget);
+  }
+
+  const tailCost = threadRef ? threadRef.length + 1 : 0;
+  const summaryUtf16Budget = Math.max(0, bodyBudget - tailCost);
+  const summaryCodePointBudget = Math.min(300, summaryUtf16Budget);
+  const cleaned = params.rawSummary
+    ? redactSecrets(params.rawSummary).replace(/\s+/g, " ").trim()
+    : "";
+  const summary = truncateWithEllipsis(
+    cleaned || params.fallbackLabel,
+    summaryCodePointBudget,
+    summaryUtf16Budget,
+  );
+  if (!threadRef) {
+    return summary;
+  }
+  return summary ? `${summary}\n${threadRef}` : threadRef;
+}
+
 export interface BotRuntimeOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   secretStore: SecretStore;
+  hubLeaseBroker?: HubLeaseBroker;
+  modelRouter?: ModelRouter;
+  getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
   usageLedger?: UsageLedger;
@@ -141,8 +349,12 @@ export interface BotRuntimeOptions {
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
   hostSkillRoots?: readonly string[];
+  daemonStartedAtMs?: number;
   getScheduler?: () => BotScheduler | null;
-  getPolicies?: () => { enforceWorktreeOnCreate: boolean };
+  getPolicies?: () => {
+    enforceWorktreeOnCreate: boolean;
+    botThreadTaskAutoArchiveHours?: number;
+  };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
   executeWorkspaceHandoff?: (
@@ -161,6 +373,26 @@ export function computeDelegationThreadId(botId: string, callerAgentId: string):
     .update(`${botId}:${callerAgentId}`)
     .digest("hex")
     .slice(0, 12)}`;
+}
+
+export function computeTaskDelegationThreadId(botId: string, taskId: string): string {
+  return `thr_del_tsk_${crypto
+    .createHash("sha256")
+    .update(`${botId}:task:${taskId}`)
+    .digest("hex")
+    .slice(0, 12)}`;
+}
+
+export function isTaskDelegationThreadId(threadId: string): boolean {
+  return threadId.startsWith("thr_del_tsk_");
+}
+
+function extractTaskKeyFromSourceAgentRef(ref: string | null | undefined): string | null {
+  if (!ref) return null;
+  const idx = ref.lastIndexOf("|task:");
+  if (idx === -1) return null;
+  const key = ref.slice(idx + "|task:".length).trim();
+  return key || null;
 }
 
 function slugifyBotId(rawName: string, templateId?: string): string {
@@ -245,11 +477,6 @@ function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
   );
 }
 
-function isAgentNotFoundError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(?:not\s*found|404|does\s+not\s+exist|unknown\s+agent)\b/i.test(msg);
-}
-
 function pickNonEmptyString(...values: unknown[]): string | null {
   for (const value of values) {
     if (typeof value === "string") {
@@ -282,6 +509,28 @@ function toNonNegCount(val: unknown): number {
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
 }
 
+export function isLiveAgentBusy(
+  state:
+    | {
+        status?: string | null;
+        waitingOn?: number;
+        localWaitingOn?: number;
+        backgroundWorkCount?: number;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!state) return false;
+  const waitingOnCount = Math.max(
+    toNonNegCount(state.waitingOn),
+    toNonNegCount(state.localWaitingOn),
+    toNonNegCount(state.backgroundWorkCount),
+  );
+  const normalizedStatus =
+    typeof state.status === "string" ? state.status.trim().toLowerCase() : "";
+  return normalizedStatus === "running" || waitingOnCount > 0;
+}
+
 function resolveBotReaderKey(
   bot: Pick<BotDefinition, "scope" | "ownerMemberId">,
   actorMemberId: string | null | undefined,
@@ -312,12 +561,242 @@ function isIsoAfter(
 
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
-export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DELEGATION_AUTO_STALE_TTL_MS =
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS * 60 * 60 * 1000;
+
+export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
+
+export function formatScheduleFallbackReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const withoutStack = firstLine.replace(
+    /\s+at\s+(?:(?:(?:async|new)\s+)?[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
+    "",
+  );
+  const cleaned = redactSecrets(withoutStack)
+    .replace(/file:\/\/\/[^\s'"`()[\]{},;<>]+/gi, "<path>")
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()[\]{},;<>:]+/g,
+      "<path>",
+    )
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:~\/(?:[A-Za-z0-9._~@+-]+\/)*|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g,
+      "<path>",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return "Unknown error";
+  }
+  return truncateCodePoints(cleaned, 200).trim();
+}
+
+export function applyScheduleFallbackPrefix(
+  text: string,
+  reason: string,
+  scheduleName?: string,
+): string {
+  const notice = `[FALLBACK · 专属线程创建失败，本次回落主线程: ${reason}]`;
+  if (scheduleName) {
+    for (const prefix of [`[Scheduled: ${scheduleName}]`, `[Manual Run · ${scheduleName}]`]) {
+      if (text.startsWith(`${prefix} `)) {
+        return `${prefix} ${notice} ${text.slice(prefix.length + 1)}`;
+      }
+      if (text === prefix) {
+        return `${prefix} ${notice}`;
+      }
+    }
+  }
+  const namedManualMatch = /^(\[Manual Run ·\s*[^\]]+\])(?:\s+(.*))?$/s.exec(text);
+  if (namedManualMatch?.[1]) {
+    const rest = namedManualMatch[2];
+    return rest ? `${namedManualMatch[1]} ${notice} ${rest}` : `${namedManualMatch[1]} ${notice}`;
+  }
+  const manualPrefix = "[Manual Run]";
+  if (text.startsWith(`${manualPrefix} `)) {
+    return `${manualPrefix} ${notice} ${text.slice(manualPrefix.length + 1)}`;
+  }
+  if (text === manualPrefix) {
+    return `${manualPrefix} ${notice}`;
+  }
+  return `${notice} ${text}`;
+}
+
+function getHttpMcpOrigin(config: unknown): string | null {
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    return null;
+  }
+  const rec = config as { type?: unknown; url?: unknown };
+  if (rec.type === "stdio" || typeof rec.url !== "string") {
+    return null;
+  }
+  try {
+    const parsed = new URL(rec.url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function looksLikeHubMcp(
+  entry: { id: string; name?: string; role?: string; url: string },
+  kind: "knowledge" | "memory",
+): boolean {
+  if (entry.role === kind) {
+    return true;
+  }
+  if (entry.id.toLowerCase().includes(kind)) {
+    return true;
+  }
+  if ((entry.name ?? "").toLowerCase().includes(kind)) {
+    return true;
+  }
+  try {
+    return new URL(entry.url.trim()).pathname.toLowerCase().includes(kind);
+  } catch {
+    return false;
+  }
+}
+
+function resolveHubLeaseScopesForBot(params: {
+  bot: BotDefinition;
+  boundHubOrigin: string;
+  mcpServers: Record<string, ProviderMcpServerConfig>;
+  attachedMcpServers: readonly BotAttachedMcpSummary[];
+  requestMcpServers?: Record<string, unknown>;
+}): string[] {
+  const sameOriginEntries: Array<{ id: string; name?: string; role?: string; url: string }> = [];
+  const attachedById = new Map(params.attachedMcpServers.map((item) => [item.id, item]));
+
+  for (const [id, cfg] of Object.entries(params.mcpServers)) {
+    if (getHttpMcpOrigin(cfg) !== params.boundHubOrigin || cfg.type === "stdio") {
+      continue;
+    }
+    const summary = attachedById.get(id);
+    sameOriginEntries.push({
+      id,
+      name: summary?.name,
+      role: summary?.role,
+      url: cfg.url,
+    });
+  }
+
+  for (const [id, cfg] of Object.entries(params.requestMcpServers ?? {})) {
+    if (getHttpMcpOrigin(cfg) !== params.boundHubOrigin) {
+      continue;
+    }
+    const rec = cfg as { url: string; name?: unknown; role?: unknown };
+    sameOriginEntries.push({
+      id,
+      name: typeof rec.name === "string" ? rec.name : undefined,
+      role: typeof rec.role === "string" ? rec.role : undefined,
+      url: rec.url,
+    });
+  }
+
+  const scopes = new Set<string>();
+  const knowledgeMode = params.bot.knowledgePolicy?.mode;
+  if (
+    knowledgeMode === "hub" ||
+    knowledgeMode === "hybrid" ||
+    sameOriginEntries.some((entry) => looksLikeHubMcp(entry, "knowledge"))
+  ) {
+    scopes.add("knowledge");
+  }
+
+  const memoryMode = params.bot.memoryPolicy?.mode;
+  if (
+    (memoryMode === "mcp" || memoryMode === "hybrid") &&
+    sameOriginEntries.some((entry) => looksLikeHubMcp(entry, "memory"))
+  ) {
+    scopes.add("memory");
+  }
+
+  scopes.delete("hub_control");
+  return Array.from(scopes).sort((a, b) => a.localeCompare(b));
+}
+
+function injectHubLeaseBearerHeader<T extends Record<string, unknown>>(
+  mcpServers: T,
+  boundHubOrigin: string,
+  token: string,
+): T {
+  const cloned: Record<string, unknown> = {};
+  let changed = false;
+  for (const [key, entry] of Object.entries(mcpServers)) {
+    if (getHttpMcpOrigin(entry) !== boundHubOrigin) {
+      cloned[key] = entry;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const rawHeaders =
+      typeof rec.headers === "object" && rec.headers !== null && !Array.isArray(rec.headers)
+        ? (rec.headers as Record<string, unknown>)
+        : {};
+    const nextHeaders: Record<string, string> = {};
+    for (const [headerName, headerVal] of Object.entries(rawHeaders)) {
+      if (headerName.toLowerCase() === "authorization") {
+        continue;
+      }
+      if (typeof headerVal === "string") {
+        nextHeaders[headerName] = headerVal;
+      }
+    }
+    nextHeaders.Authorization = `Bearer ${token}`;
+    cloned[key] = {
+      ...rec,
+      headers: nextHeaders,
+    };
+    changed = true;
+  }
+  return changed ? (cloned as T) : mcpServers;
+}
+
+function sanitizeLeaseStatusToken(raw: string | undefined): string {
+  if (!raw) {
+    return "";
+  }
+  return redactSecrets(raw)
+    .replace(/cdah_env_\S*/gi, "[REDACTED]")
+    .replace(/Bearer\s+\S+/gi, "[REDACTED]")
+    .replace(/\s+/g, "_")
+    .replace(/[\r\n]+/g, "")
+    .slice(0, 80);
+}
+
+function formatHubLeaseDegradedStatusLine(
+  result: Exclude<HubLeaseResult, { status: "not_needed" } | { status: "active" }>,
+): string {
+  if (result.status === "pending_approval") {
+    const approvalId = sanitizeLeaseStatusToken(result.approvalId) || "unknown";
+    const provider = sanitizeLeaseStatusToken(result.provider) || "builtin_web";
+    return `[Hub Lease Status] status=pending_approval approval_id=${approvalId} provider=${provider} (local capabilities remain active; approve in Hub console if needed)`;
+  }
+  if (result.status === "standalone") {
+    const reason = sanitizeLeaseStatusToken(result.reason) || "no_credentials";
+    return `[Hub Lease Status] status=standalone reason=${reason} (local capabilities remain active)`;
+  }
+  if (result.status === "cluster_mode_required") {
+    return `[Hub Lease Status] status=cluster_mode_required code=CLUSTER_MODE_REQUIRED (local capabilities remain active)`;
+  }
+  const code = sanitizeLeaseStatusToken(result.code);
+  return `[Hub Lease Status] status=${result.status}${code ? ` code=${code}` : ""} (local capabilities remain active)`;
+}
 
 export class BotRuntime {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly secretStore: SecretStore;
+  private readonly hubLeaseBroker?: HubLeaseBroker;
+  private readonly modelRouter?: ModelRouter;
+  private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly usageLedger?: UsageLedger;
@@ -327,7 +806,10 @@ export class BotRuntime {
   private readonly botNotifier?: BotNotifier;
   private readonly hostSkillRoots?: readonly string[];
   private readonly getScheduler?: () => BotScheduler | null;
-  private readonly getPolicies?: () => { enforceWorktreeOnCreate: boolean };
+  private readonly getPolicies?: () => {
+    enforceWorktreeOnCreate: boolean;
+    botThreadTaskAutoArchiveHours?: number;
+  };
   private readonly onWorkspaceAssigned?: (
     workspaceId: string,
     paseo: PaseoApi | null | undefined,
@@ -342,14 +824,47 @@ export class BotRuntime {
     paseo: PaseoApi,
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   private readonly recentAutomatedSendAtByAgent = new Map<string, number>();
+  private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
+  private readonly activeRunThreadIds = new Set<string>();
+  private readonly activeRunAgentIds = new Set<string>();
+  private activeRunTargetsHydrated = false;
+  private readonly daemonStartedAtMs: number;
+  private orphanDispatchSweepInFlight = false;
+  private lastOrphanSweepMs = 0;
+  private orphanSweepCount = 0;
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
+  private dispatchWakeupHooks: {
+    onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
+    onCleared?: (threadId: string, dispatchId: string) => void;
+    onUnavailable?: (
+      dispatch: BotDispatchRecord,
+      reason: string,
+      paseo: PaseoApi | null | undefined,
+      nowIso: string,
+    ) => Promise<void> | void;
+  } | null = null;
 
   setBeforeDeleteBotHook(
     hook: ((botId: string, paseo: PaseoApi | null | undefined) => void) | null,
   ): void {
     this.beforeDeleteBotHook = hook;
+  }
+
+  setDispatchWakeupHooks(
+    hooks: {
+      onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
+      onCleared?: (threadId: string, dispatchId: string) => void;
+      onUnavailable?: (
+        dispatch: BotDispatchRecord,
+        reason: string,
+        paseo: PaseoApi | null | undefined,
+        nowIso: string,
+      ) => Promise<void> | void;
+    } | null,
+  ): void {
+    this.dispatchWakeupHooks = hooks;
   }
 
   setBotTaskService(service: BotTaskService | undefined): void {
@@ -360,6 +875,9 @@ export class BotRuntime {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.secretStore = options.secretStore;
+    this.hubLeaseBroker = options.hubLeaseBroker;
+    this.modelRouter = options.modelRouter;
+    this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
     this.usageLedger = options.usageLedger;
@@ -368,6 +886,7 @@ export class BotRuntime {
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
     this.hostSkillRoots = options.hostSkillRoots;
+    this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
     this.getScheduler = options.getScheduler;
     this.getPolicies = options.getPolicies;
     this.onWorkspaceAssigned = options.onWorkspaceAssigned;
@@ -409,8 +928,27 @@ export class BotRuntime {
   }
 
   private assertValidSchedules(
-    schedules?: ReadonlyArray<{ id: string; kind: string; cronExpr?: string; timezone?: string }>,
+    schedules?: ReadonlyArray<{
+      id: string;
+      kind: string;
+      cronExpr?: string;
+      timezone?: string;
+      notifyMemberIds?: readonly string[];
+    }>,
+    options?: {
+      existingSchedules?: ReadonlyArray<{ id: string; notifyMemberIds?: readonly string[] }>;
+      scope?: "personal" | "team";
+      existingScope?: "personal" | "team";
+      ownerMemberId?: string | null;
+    },
   ): void {
+    const roster = this.getRosterMembers();
+    const existingById = new Map((options?.existingSchedules ?? []).map((s) => [s.id, s]));
+    const transitioningToPersonal =
+      options?.scope === "personal" && options?.existingScope !== "personal";
+    const botContext = options?.scope
+      ? { scope: options.scope, ownerMemberId: options.ownerMemberId }
+      : undefined;
     for (const sched of schedules ?? []) {
       if (sched.kind === "cron") {
         const expr = sched.cronExpr?.trim() ?? "";
@@ -426,6 +964,15 @@ export class BotRuntime {
           );
         }
       }
+      const existingSched = existingById.get(sched.id);
+      if (
+        existingSched &&
+        !transitioningToPersonal &&
+        sameNotifyMemberIds(existingSched.notifyMemberIds, sched.notifyMemberIds)
+      ) {
+        continue;
+      }
+      assertValidScheduleNotifyMemberIds(sched.notifyMemberIds, roster, sched.id, botContext);
     }
   }
 
@@ -671,35 +1218,182 @@ export class BotRuntime {
     return alignedCount;
   }
 
+  private getHostTaskAutoArchiveHours(): number {
+    const raw = this.getPolicies?.()?.botThreadTaskAutoArchiveHours;
+    return typeof raw === "number" && Number.isFinite(raw)
+      ? Math.max(0, Math.min(720, Math.trunc(raw)))
+      : DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+  }
+
   private async inspectManagedAgentRefreshState(
     agentId: string,
     paseo: PaseoApi | null | undefined,
-  ): Promise<{ deleted: boolean; archivedAt: string | null }> {
+  ): Promise<{
+    deleted: boolean;
+    archivedAt: string | null;
+    probeStatus: "confirmed_alive" | "confirmed_dead" | "transient_error" | "unavailable";
+    errorMessage?: string;
+  }> {
     const ref = paseo?.agents?.ref?.(agentId) as
       | { refresh?: () => Promise<{ agent?: { archivedAt?: unknown } | null } | null> }
       | undefined;
     if (typeof ref?.refresh !== "function") {
-      return { deleted: false, archivedAt: null };
+      return {
+        deleted: false,
+        archivedAt: null,
+        probeStatus: "unavailable",
+        errorMessage: "Paseo agents.ref().refresh is unavailable",
+      };
     }
     let refreshed: { agent?: { archivedAt?: unknown } | null } | null = null;
     let refreshResolved = false;
     let agentNotFound = false;
+    let transientErrorMessage: string | undefined;
     try {
       refreshed = await ref.refresh();
       refreshResolved = true;
     } catch (err) {
       if (isAgentNotFoundError(err)) {
         agentNotFound = true;
+      } else {
+        transientErrorMessage = err instanceof Error ? err.message : String(err);
       }
     }
     const deleted = agentNotFound || (refreshResolved && (!refreshed || !refreshed.agent));
     if (deleted) {
-      return { deleted: true, archivedAt: null };
+      return { deleted: true, archivedAt: null, probeStatus: "confirmed_dead" };
+    }
+    if (transientErrorMessage !== undefined) {
+      return {
+        deleted: false,
+        archivedAt: null,
+        probeStatus: "transient_error",
+        errorMessage: transientErrorMessage,
+      };
     }
     const rawArchivedAt = refreshed?.agent?.archivedAt;
     const archivedAt =
       typeof rawArchivedAt === "string" && rawArchivedAt.trim().length > 0 ? rawArchivedAt : null;
-    return { deleted: false, archivedAt };
+    return {
+      deleted: false,
+      archivedAt,
+      probeStatus: archivedAt ? "confirmed_dead" : "confirmed_alive",
+    };
+  }
+
+  async reopenThreadIfSoftArchived(params: {
+    threadIds: readonly string[];
+    expectedBotId?: string;
+    allowedReasons: readonly BotThreadArchivedReason[];
+    mode: "explicit" | "system";
+    probeOnly?: boolean;
+    skipProbe?: boolean;
+    paseo?: PaseoApi | null;
+    nowIso?: string;
+  }): Promise<{
+    reopenedThreadIds: string[];
+    reopenedBotIds: string[];
+    paseoArchivedThreadIds: string[];
+  }> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const reopenedThreadIds: string[] = [];
+    const reopenedBotIdSet = new Set<string>();
+    const paseoArchivedThreadIds: string[] = [];
+    const uniqueThreadIds = Array.from(
+      new Set(params.threadIds.map((id) => id.trim()).filter(Boolean)),
+    );
+
+    for (const threadId of uniqueThreadIds) {
+      const thread = this.memoryStore.getThread(threadId);
+      if (!thread) {
+        continue;
+      }
+      if (params.expectedBotId && thread.botId !== params.expectedBotId) {
+        if (params.mode === "explicit") {
+          throw new Error(
+            `Thread '${threadId}' belongs to bot '${thread.botId}', not '${params.expectedBotId}'.`,
+          );
+        }
+        continue;
+      }
+      if (!thread.archivedAt) {
+        continue;
+      }
+      if (thread.archivedReason === "paseo_archived") {
+        paseoArchivedThreadIds.push(thread.threadId);
+        if (params.mode === "explicit") {
+          throw new Error(
+            `Cannot reopen thread '${thread.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+          );
+        }
+        continue;
+      }
+      if (!thread.archivedReason || !params.allowedReasons.includes(thread.archivedReason)) {
+        continue;
+      }
+
+      if (params.skipProbe !== true) {
+        const refreshState = await this.inspectManagedAgentRefreshState(
+          thread.agentId,
+          params.paseo,
+        );
+        if (refreshState.probeStatus === "confirmed_dead") {
+          this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt ?? nowIso);
+          paseoArchivedThreadIds.push(thread.threadId);
+          if (params.mode === "explicit") {
+            throw new Error(
+              `Cannot reopen thread '${thread.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+            );
+          }
+          continue;
+        }
+        if (refreshState.probeStatus !== "confirmed_alive") {
+          // Never flip archived_reason to paseo_archived on unavailable/transient probe errors.
+          const detail = refreshState.errorMessage ?? refreshState.probeStatus;
+          if (params.mode === "explicit") {
+            throw new Error(
+              `Unable to verify Paseo agent status for thread '${thread.threadId}' right now (${detail}); please retry.`,
+            );
+          }
+          console.warn(
+            `[TeamCollab] Skipping automatic reopen of thread '${thread.threadId}' because agent probe returned '${refreshState.probeStatus}': ${detail}`,
+          );
+          continue;
+        }
+      }
+
+      if (params.probeOnly === true) {
+        continue;
+      }
+
+      const res = this.memoryStore.reopenSoftArchivedThread(thread.threadId, {
+        allowedReasons: params.allowedReasons,
+        timestamp: nowIso,
+      });
+      if (res.reopened) {
+        reopenedThreadIds.push(thread.threadId);
+        reopenedBotIdSet.add(thread.botId);
+        if (res.promotedToPrimary && res.thread) {
+          this.syncBotPrimaryAgentId(thread.botId, res.thread.agentId, nowIso);
+        }
+      }
+    }
+
+    return {
+      reopenedThreadIds,
+      reopenedBotIds: Array.from(reopenedBotIdSet),
+      paseoArchivedThreadIds,
+    };
+  }
+
+  reopenSoftArchivedThreadOnLiveTurn(botId: string, threadId: string): boolean {
+    const res = this.memoryStore.reopenSoftArchivedThread(threadId, {
+      allowedReasons: ["tasks_completed", "user", "auto_stale"],
+    });
+    if (res.reopened && res.promotedToPrimary && res.thread) {
+      this.syncBotPrimaryAgentId(botId, res.thread.agentId);
+    }
+    return res.reopened;
   }
 
   private async reloadManagedAgentIfIdle(
@@ -783,11 +1477,68 @@ export class BotRuntime {
     }
   }
 
+  private async createReplacementHumanThread(params: {
+    bot: BotDefinition;
+    actorMemberId: string | null | undefined;
+    title?: string;
+    paseo: PaseoApi | null | undefined;
+    reasonContext: string;
+  }): Promise<BotThreadSummary> {
+    const activeThreads = this.memoryStore.listThreads(params.bot.id);
+    const allThreads = this.memoryStore.listThreads(params.bot.id, { includeArchived: true });
+    const threadId = this.generateUniqueThreadId("thr");
+    const explicitTitle = typeof params.title === "string" ? params.title.trim() : "";
+    const baseTitle = explicitTitle || `${params.bot.name} · #${allThreads.length + 1}`;
+    const activeTitleKeys = new Set(activeThreads.map((t) => t.title.trim().toLowerCase()));
+    let title = baseTitle.slice(0, 120);
+    if (activeTitleKeys.has(title.toLowerCase())) {
+      let suffix = 2;
+      const formatTagged = (n: number): string => {
+        const tag = ` #${n}`;
+        return `${baseTitle.slice(0, 120 - tag.length)}${tag}`;
+      };
+      while (activeTitleKeys.has(formatTagged(suffix).toLowerCase())) {
+        suffix += 1;
+      }
+      title = formatTagged(suffix);
+    }
+    const createdAgentId = await this.createManagedThreadAgent({
+      bot: params.bot,
+      threadId,
+      title,
+      paseo: params.paseo,
+    });
+    if (!createdAgentId) {
+      throw new Error(
+        `Failed to create replacement thread '${title}' (${threadId}) for bot '${params.bot.id}' (${params.reasonContext}): Paseo agents.create returned no agent ID`,
+      );
+    }
+    const now = new Date().toISOString();
+    const record: BotThreadSummary = {
+      threadId,
+      botId: params.bot.id,
+      agentId: createdAgentId,
+      title,
+      isPrimary: false,
+      kind: "human",
+      titleSource: explicitTitle ? "user" : "auto",
+      createdByMemberId: params.actorMemberId ?? params.bot.ownerMemberId,
+      createdAt: now,
+      lastActivityAt: now,
+    };
+    this.memoryStore.upsertThread(record);
+    return record;
+  }
+
   private async ensureThreadAgent(params: {
     bot: BotDefinition;
     requestedThreadId?: string;
     actorMemberId: string | null | undefined;
     paseo: PaseoApi | null | undefined;
+    reopenSoftArchived?: boolean;
+    allowArchivedFallback?: boolean;
+    fallbackThreadTitle?: string;
+    strictThreadId?: boolean;
   }): Promise<BotThreadSummary> {
     const { bot, requestedThreadId, actorMemberId, paseo } = params;
     const threads = this.memoryStore.listThreads(bot.id);
@@ -795,6 +1546,60 @@ export class BotRuntime {
       const matched = threads.find((t) => t.threadId === requestedThreadId);
       if (matched) {
         return matched;
+      }
+      const archived = this.memoryStore.getThread(requestedThreadId);
+      if (params.allowArchivedFallback) {
+        if (
+          archived &&
+          archived.botId === bot.id &&
+          archived.archivedAt &&
+          archived.archivedReason === "tasks_completed" &&
+          params.reopenSoftArchived
+        ) {
+          const reopenRes = await this.reopenThreadIfSoftArchived({
+            threadIds: [archived.threadId],
+            expectedBotId: bot.id,
+            allowedReasons: ["tasks_completed"],
+            mode: "system",
+            paseo,
+          });
+          if (reopenRes.reopenedThreadIds.includes(archived.threadId)) {
+            return this.memoryStore.getThread(archived.threadId) ?? archived;
+          }
+        }
+        const reasonContext =
+          archived && archived.botId === bot.id
+            ? `source thread '${requestedThreadId}' archived (${archived.archivedReason ?? "unknown"})`
+            : `source thread '${requestedThreadId}' unavailable`;
+        return this.createReplacementHumanThread({
+          bot,
+          actorMemberId,
+          title: params.fallbackThreadTitle?.trim() || archived?.title?.trim(),
+          paseo,
+          reasonContext,
+        });
+      }
+      if (archived && archived.botId === bot.id && archived.archivedAt) {
+        if (archived.archivedReason === "paseo_archived") {
+          throw new Error(
+            `Cannot send message to thread '${archived.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+          );
+        }
+        if (params.reopenSoftArchived) {
+          await this.reopenThreadIfSoftArchived({
+            threadIds: [archived.threadId],
+            expectedBotId: bot.id,
+            allowedReasons: ["tasks_completed", "user", "auto_stale"],
+            mode: "explicit",
+            paseo,
+          });
+          return this.memoryStore.getThread(archived.threadId) ?? archived;
+        }
+      }
+      if (params.strictThreadId) {
+        throw new Error(
+          `Target thread '${requestedThreadId}' is archived or unavailable for bot '${bot.id}'; refusing to fall back to primary thread.`,
+        );
       }
     }
     const primary = threads.find((t) => t.isPrimary);
@@ -878,6 +1683,35 @@ export class BotRuntime {
     const readerKey = resolveBotReaderKey(bot, actorMemberId);
     const readMap = this.memoryStore.getThreadReadMap(bot.id, readerKey);
     const pendingEvolutionCount = this.memoryStore.countPendingEvolutionProposals(bot.id);
+    const taskClosures: Map<string, ThreadTaskClosureRecord> =
+      rawThreads.length > 0
+        ? this.memoryStore.queryThreadTaskClosures(rawThreads.map((t) => t.threadId))
+        : new Map<string, ThreadTaskClosureRecord>();
+    const hostDefaultHours = this.getHostTaskAutoArchiveHours();
+    const cooldownHours = resolveEffectiveTaskAutoArchiveHours(bot.guardrails, hostDefaultHours);
+    const botById =
+      taskClosures.size > 0 ? new Map(this.botStore.listBots().map((b) => [b.id, b])) : null;
+    const tombstones = taskClosures.size > 0 ? this.memoryStore.listBotTombstones() : null;
+    const actorTeams = taskClosures.size > 0 ? this.getMemberTeams(actorMemberId) : [];
+    const canViewTaskBot = (ownerBotId: string): boolean => {
+      if (!botById || !tombstones) return false;
+      const target = botById.get(ownerBotId);
+      if (target) {
+        return canMemberViewBot(target, actorMemberId, actorTeams);
+      }
+      const tombstone = tombstones.get(ownerBotId);
+      if (!tombstone) return false;
+      return canMemberViewBot(
+        {
+          scope: tombstone.scope,
+          ownerMemberId: tombstone.ownerMemberId,
+          teamSlug: tombstone.teamSlug,
+          maintainerMemberIds: tombstone.maintainerMemberIds,
+        },
+        actorMemberId,
+        actorTeams,
+      );
+    };
 
     let pendingPermissionTotal = 0;
     let delegatedRunningCount = 0;
@@ -899,7 +1733,7 @@ export class BotRuntime {
         st?.localWaitingOn ?? 0,
         st?.backgroundWorkCount ?? 0,
       );
-      const isLiveRunning = st?.status === "running" || waitingOnCount > 0;
+      const isLiveRunning = isLiveAgentBusy(st);
       const isLiveError = Boolean(st?.error);
       const isCompletedUnread = isIsoAfter(
         thread.lastTurnCompletedAt ?? null,
@@ -978,6 +1812,51 @@ export class BotRuntime {
           }) ?? thread;
       }
 
+      let taskSummary: BotThreadTaskSummary | undefined;
+      const closure = taskClosures.get(effectiveThread.threadId);
+      if (closure && closure.totalCount > 0) {
+        const lifecycleState = deriveBotTaskThreadLifecycleState({
+          thread: { ...effectiveThread, kind: threadKind },
+          allTasksTerminal: closure.allTasksTerminal,
+        });
+        const readyToArchive = lifecycleState === "ready_to_archive";
+        const cooldownBaseAt = closure.allTasksTerminal
+          ? pickLaterIsoTimestamp(closure.lastTaskActivityAt, effectiveThread.lastActivityAt)
+          : null;
+        const autoArchiveAt = readyToArchive
+          ? computeThreadAutoArchiveAt(cooldownBaseAt, cooldownHours)
+          : null;
+        const pauseBlock = readyToArchive
+          ? this.getThreadAutoArchiveBlockReason(
+              { ...effectiveThread, kind: threadKind },
+              liveStates,
+              { respectPin: true, respectAsksUser: true },
+            )
+          : null;
+        const visibleDirectTasks: BotThreadTaskBrief[] = closure.directTasks
+          .filter((t) => canViewTaskBot(t.ownerBotId))
+          .slice(0, 8)
+          .map((t) => ({
+            taskId: t.taskId,
+            title: t.title,
+            status: t.status,
+            ownerBotId: t.ownerBotId,
+            isDirect: true,
+          }));
+        taskSummary = {
+          totalCount: closure.totalCount,
+          activeCount: closure.activeCount,
+          terminalCount: closure.terminalCount,
+          allTasksTerminal: closure.allTasksTerminal,
+          readyToArchive,
+          cooldownBaseAt,
+          cooldownHours,
+          autoArchiveAt,
+          autoArchivePausedReason: pauseBlock && pauseBlock !== "exempt" ? pauseBlock : null,
+          directTasks: visibleDirectTasks,
+        };
+      }
+
       return {
         ...effectiveThread,
         kind: threadKind,
@@ -985,6 +1864,7 @@ export class BotRuntime {
         unread: countsAsUnread,
         pendingPermissions,
         waitingOnCount,
+        ...(taskSummary ? { taskSummary } : {}),
         ...(st?.provider ? { liveProvider: st.provider } : {}),
         ...(st?.model ? { liveModel: st.model } : {}),
         ...(st?.thinkingOptionId ? { liveThinkingOptionId: st.thinkingOptionId } : {}),
@@ -1025,7 +1905,12 @@ export class BotRuntime {
     actorMemberId: string | null | undefined,
     paseo: PaseoApi | null | undefined,
     agentStates?: Map<string, LiveAgentState>,
-    precomputedTaskCounts?: { activeTaskCount: number; driftAlertTaskCount: number },
+    precomputedTaskCounts?: {
+      activeTaskCount: number;
+      driftAlertTaskCount: number;
+      pendingConfirmTaskCount?: number;
+      waitingPermissionTaskCount?: number;
+    },
   ): Promise<BotRuntimeSummary> {
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
@@ -1065,6 +1950,12 @@ export class BotRuntime {
         ? {
             activeTaskCount: taskCounts.activeTaskCount,
             driftAlertTaskCount: taskCounts.driftAlertTaskCount,
+            ...(taskCounts.pendingConfirmTaskCount !== undefined
+              ? { pendingConfirmTaskCount: taskCounts.pendingConfirmTaskCount }
+              : {}),
+            ...(taskCounts.waitingPermissionTaskCount !== undefined
+              ? { waitingPermissionTaskCount: taskCounts.waitingPermissionTaskCount }
+              : {}),
           }
         : {}),
       threads: evaluated.threads,
@@ -1074,9 +1965,13 @@ export class BotRuntime {
 
   private async fetchLiveAgentStatusMap(
     paseo: PaseoApi | null | undefined,
+    options?: { throwOnError?: boolean },
   ): Promise<Map<string, LiveAgentState>> {
     const map = new Map<string, LiveAgentState>();
     if (!paseo?.agents?.list) {
+      if (options?.throwOnError) {
+        throw new Error("Paseo agents.list is unavailable");
+      }
       return map;
     }
     try {
@@ -1173,7 +2068,10 @@ export class BotRuntime {
         }
         cursor = pageInfo.endCursor;
       }
-    } catch {
+    } catch (err) {
+      if (options?.throwOnError) {
+        throw err;
+      }
       // Ignore agent list failure when daemon is starting up
     }
     return map;
@@ -1313,8 +2211,13 @@ export class BotRuntime {
       }
 
       let resolvedThreadId: string | null = null;
-      if (kind === "schedule" && run.triggerId) {
-        const botThreads = activeThreadsByBot.get(run.botId) ?? [];
+      const activeIds = activeThreadIdSetByBot.get(run.botId);
+      const botThreads = activeThreadsByBot.get(run.botId) ?? [];
+      if (run.threadId && activeIds?.has(run.threadId)) {
+        resolvedThreadId = run.threadId;
+      } else if (run.delivery === "primary_fallback") {
+        resolvedThreadId = pickPrimaryBotThreadId(botThreads) ?? null;
+      } else if (kind === "schedule" && run.triggerId) {
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
         if (usesDedicated) {
@@ -1329,6 +2232,23 @@ export class BotRuntime {
             resolvedThreadId = matched.threadId;
           }
         }
+      } else if (kind === "event" && run.triggerId) {
+        const sub = bot?.eventSubscriptions.find((s) => s.id === run.triggerId);
+        const usesDedicated = !sub || (sub.threadMode ?? "dedicated") === "dedicated";
+        if (usesDedicated) {
+          const deterministicId = computeDedicatedEventThreadId(run.botId, run.triggerId);
+          const dedicatedTitle = sub ? `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120) : null;
+          const matched = botThreads.find(
+            (thr) =>
+              thr.threadId === deterministicId ||
+              (dedicatedTitle !== null &&
+                resolveBotThreadKind(thr) === "schedule" &&
+                thr.title === dedicatedTitle),
+          );
+          if (matched) {
+            resolvedThreadId = matched.threadId;
+          }
+        }
       }
 
       return {
@@ -1338,6 +2258,8 @@ export class BotRuntime {
         kind,
         status: run.status,
         summary: run.summary,
+        ...(run.delivery ? { delivery: run.delivery } : {}),
+        ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
         at: run.createdAt,
         threadId: resolvedThreadId,
         triggerRunId: run.runId,
@@ -1379,6 +2301,7 @@ export class BotRuntime {
   async createBot(
     input: TeamCollabBotsCreateInput,
     paseo: PaseoApi | null | undefined,
+    locale?: string,
   ): Promise<{ ok: boolean; summary: BotRuntimeSummary }> {
     const actorMemberId = input.actorMemberId.trim();
     const requestedId = input.id?.trim();
@@ -1387,7 +2310,13 @@ export class BotRuntime {
       throw new Error(`Bot '${botId}' already exists`);
     }
 
-    this.assertValidSchedules(input.schedules);
+    const resolvedSchedules = input.enablePeriodicLearning
+      ? [buildDefaultLearningSchedule({ id: botId, name: input.name, scope: input.scope }, locale)]
+      : (input.schedules ?? []);
+    this.assertValidSchedules(resolvedSchedules, {
+      scope: input.scope,
+      ownerMemberId: actorMemberId,
+    });
 
     const template = getBotStarterTemplate(input.templateId);
     const now = new Date().toISOString();
@@ -1396,6 +2325,9 @@ export class BotRuntime {
     const normalizedSpec = splitBotProviderSpec(input.provider, input.model);
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${botId}:`);
+
+    const nextIsPrimaryPersonalBot =
+      input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false;
 
     const bot: BotDefinition = {
       id: botId,
@@ -1422,7 +2354,7 @@ export class BotRuntime {
         input.enabledBuiltinToolGroups ??
         (template ? [...template.recommendedToolGroups] : ["orchestration"]),
       webhooks: input.webhooks ?? [],
-      schedules: input.schedules ?? [],
+      schedules: resolvedSchedules,
       eventSubscriptions: input.eventSubscriptions ?? [],
       guardrails: input.guardrails ?? { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
       ...(input.autoAttachToAgents ? { autoAttachToAgents: input.autoAttachToAgents } : {}),
@@ -1430,9 +2362,10 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? true,
-      isPrimaryPersonalBot:
-        input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
+      hidden: nextIsPrimaryPersonalBot ? false : Boolean(input.hidden ?? false),
+      isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, botId),
+      ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1463,6 +2396,7 @@ export class BotRuntime {
     }
 
     this.botStore.upsertBotWithPrimaryExclusivity(bot);
+    this.memoryStore.clearBotTombstone(bot.id);
     if (bot.scope === "personal" && bot.isPrimaryPersonalBot === true) {
       this.onPrimaryPersonalBotChanged?.({
         memberId: bot.ownerMemberId,
@@ -1523,7 +2457,16 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanEdit(existing, input.actorMemberId);
-    this.assertValidSchedules(input.schedules);
+    const nextScope = input.scope ?? existing.scope;
+    const schedulesToValidate =
+      input.schedules ??
+      (nextScope === "personal" && existing.scope !== "personal" ? existing.schedules : undefined);
+    this.assertValidSchedules(schedulesToValidate, {
+      existingSchedules: existing.schedules,
+      scope: nextScope,
+      existingScope: existing.scope,
+      ownerMemberId: existing.ownerMemberId,
+    });
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${existing.id}:`);
 
@@ -1531,7 +2474,6 @@ export class BotRuntime {
       this.botStore.saveAvatarDataUri(existing.id, null);
     }
 
-    const nextScope = input.scope ?? existing.scope;
     const candidateTeamSlug = input.teamSlug !== undefined ? input.teamSlug : existing.teamSlug;
     const nextTeamSlug = nextScope === "team" ? candidateTeamSlug : null;
     let nextIsPrimaryPersonalBot = false;
@@ -1540,6 +2482,10 @@ export class BotRuntime {
         input.isPrimaryPersonalBot !== undefined
           ? Boolean(input.isPrimaryPersonalBot)
           : Boolean(existing.isPrimaryPersonalBot);
+    }
+    let nextHidden = false;
+    if (!nextIsPrimaryPersonalBot) {
+      nextHidden = input.hidden !== undefined ? Boolean(input.hidden) : Boolean(existing.hidden);
     }
     const nextAllowedDelegateBotIds =
       input.allowedDelegateBotIds !== undefined
@@ -1588,6 +2534,13 @@ export class BotRuntime {
         providerChanged || modelChanged ? undefined : existing.thinkingOptionId;
     }
 
+    let nextRoutingPolicy = existing.routingPolicy;
+    if (input.routingPolicy === null) {
+      nextRoutingPolicy = undefined;
+    } else if (input.routingPolicy !== undefined) {
+      nextRoutingPolicy = input.routingPolicy;
+    }
+
     const nextBot: BotDefinition = {
       ...existing,
       name: input.name ?? existing.name,
@@ -1619,13 +2572,16 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole ?? existing.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? existing.planGateEnabled ?? true,
+      hidden: nextHidden,
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: nextAllowedDelegateBotIds,
+      ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
       updatedAt: new Date().toISOString(),
     };
 
     if (input.shortName === null) delete nextBot.shortName;
     if (input.description === null) delete nextBot.description;
+    if (input.routingPolicy === null) delete nextBot.routingPolicy;
     if (!nextProvider) delete nextBot.provider;
     if (!nextModel) delete nextBot.model;
     if (!nextThinkingOptionId) delete nextBot.thinkingOptionId;
@@ -1736,6 +2692,7 @@ export class BotRuntime {
       const promoted: BotDefinition = {
         ...target,
         isPrimaryPersonalBot: true,
+        hidden: false,
         updatedAt: new Date().toISOString(),
       };
       const { bot: saved } = this.botStore.upsertBotWithPrimaryExclusivity(promoted);
@@ -1831,6 +2788,7 @@ export class BotRuntime {
       return { ok: true, deleted: false, botId: input.botId };
     }
     this.assertCanEdit(existing, input.actorMemberId);
+    void this.hubLeaseBroker?.revokeBotLeases(existing.id).catch(() => {});
     this.beforeDeleteBotHook?.(existing.id, paseo);
 
     const threads = this.memoryStore.listThreads(existing.id, { includeArchived: true });
@@ -1850,7 +2808,7 @@ export class BotRuntime {
         this.secretStore.deleteBotSecret(secretKey);
       }
     }
-    this.memoryStore.deleteBotData(existing.id);
+    this.memoryStore.deleteBotData(existing.id, existing);
     this.botStore.deleteBotDir(existing.id);
     this.botStore.removeBotRecord(existing.id);
     if (existing.scope === "personal" && existing.isPrimaryPersonalBot === true) {
@@ -2184,6 +3142,319 @@ export class BotRuntime {
     };
   }
 
+  private readCurrentEvolutionMarkdown(
+    botId: string,
+    proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+  ): string {
+    switch (proposal.target) {
+      case "soul":
+        return this.botStore.readSoul(botId);
+      case "agents": {
+        const agentsFile = this.botStore.readAgents(botId);
+        return agentsFile.exists ? agentsFile.content : "";
+      }
+      case "user_override":
+        return this.botStore.readUserOverride(botId);
+      case "knowledge": {
+        const targetPath = proposal.targetPath?.trim();
+        if (!targetPath) return "";
+        try {
+          return this.botStore.readKnowledgeDoc("bot", targetPath, botId)?.content ?? "";
+        } catch {
+          return "";
+        }
+      }
+      case "private_skill": {
+        if (!proposal.skillId) return "";
+        try {
+          if (proposal.targetPath && proposal.targetPath !== "SKILL.md") {
+            return (
+              this.botStore.readPrivateSkillReference(
+                botId,
+                proposal.skillId,
+                proposal.targetPath,
+              ) ?? ""
+            );
+          }
+          return this.botStore.readPrivateSkill(botId, proposal.skillId) ?? "";
+        } catch {
+          return "";
+        }
+      }
+      default: {
+        const _exhaustive: never = proposal.target;
+        void _exhaustive;
+        return "";
+      }
+    }
+  }
+
+  listPendingEvolutionProposals(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): TeamCollabBotsEvolutionListPendingOutput {
+    const hostId = this.getHostId();
+    const actorMemberId = input?.actorMemberId ?? null;
+    const memberTeams = this.getMemberTeams(actorMemberId);
+    const visible = this.botStore
+      .listBots()
+      .filter((bot) => canMemberViewBot(bot, actorMemberId, memberTeams));
+    if (visible.length === 0) {
+      return { hostId, items: [] };
+    }
+    const botById = new Map(visible.map((bot) => [bot.id, bot]));
+    const rows = this.memoryStore.listPendingEvolutionProposalsForBots(
+      visible.map((bot) => bot.id),
+      {
+        ...(input?.target ? { target: input.target } : {}),
+        limit: 500,
+      },
+    );
+    const items: BotEvolutionPendingItem[] = rows.map((proposal) => {
+      const bot = botById.get(proposal.botId)!;
+      return {
+        proposalId: proposal.proposalId,
+        botId: proposal.botId,
+        botName: bot.name,
+        target: proposal.target,
+        skillId: proposal.skillId ?? null,
+        targetPath: proposal.targetPath ?? null,
+        relPath: resolveEvolutionProposalRelPath(proposal),
+        title: proposal.title,
+        rationale: proposal.rationale,
+        createdAt: proposal.createdAt,
+        riskTier: resolveEvolutionRiskTier(proposal.target),
+        currentMarkdown: this.readCurrentEvolutionMarkdown(proposal.botId, proposal),
+        proposedMarkdown: proposal.proposedMarkdown,
+        canEdit: canMemberEditBot(bot, actorMemberId),
+      };
+    });
+    return {
+      hostId,
+      items: sortPendingEvolutionItems(items),
+    };
+  }
+
+  batchAcceptEvolutionProposals(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): TeamCollabBotsEvolutionBatchAcceptOutput {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    const uniqueIds = Array.from(new Set(input.proposalIds));
+    const validated: Array<{ existing: BotEvolutionProposal; targetPath: string }> = [];
+    for (const proposalId of uniqueIds) {
+      const existing = this.memoryStore.getEvolutionProposal(proposalId);
+      if (!existing || existing.botId !== bot.id) {
+        throw new Error(`Evolution proposal '${proposalId}' not found on bot '${bot.id}'`);
+      }
+      if (existing.status !== "pending") {
+        throw new Error(`Evolution proposal '${proposalId}' is already ${existing.status}`);
+      }
+      if (existing.target !== "knowledge") {
+        throw new Error(
+          `Batch accept only supports 'knowledge' proposals; rejected '${existing.proposalId}' with target '${existing.target}'.`,
+        );
+      }
+      const targetPath = normalizeKnowledgeRelPath(
+        existing.targetPath || "knowledge/evolved-note.md",
+      );
+      validated.push({ existing, targetPath });
+    }
+
+    const nowIso = new Date().toISOString();
+    const accepted: BotEvolutionProposal[] = [];
+    for (const { existing, targetPath } of validated) {
+      this.botStore.writeKnowledgeDoc("bot", targetPath, existing.proposedMarkdown, bot.id);
+      const resolved = this.memoryStore.resolveEvolutionProposal({
+        proposalId: existing.proposalId,
+        status: "accepted",
+        decidedByMemberId: input.actorMemberId,
+        decisionNote: input.decisionNote ?? null,
+        decidedAt: nowIso,
+      })!;
+      accepted.push(resolved);
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.evolution.accept",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId,
+          summary: `Accepted ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+          detail: JSON.stringify({
+            proposalId: existing.proposalId,
+            targetPath,
+            batch: true,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
+
+    return {
+      ok: true,
+      accepted,
+      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+    };
+  }
+
+  async previewHubBlueprint(input: {
+    botId: string;
+    actorMemberId?: string | null;
+    memberId?: string;
+    forceRefresh?: boolean;
+  }): Promise<PreviewBlueprintForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanView(bot, input.actorMemberId);
+    return previewBlueprintForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      memberId: input.memberId?.trim() || input.actorMemberId?.trim() || bot.ownerMemberId,
+      forceRefresh: input.forceRefresh,
+    });
+  }
+
+  async applyHubBlueprint(input: {
+    botId: string;
+    actorMemberId: string;
+    memberId?: string;
+    expectedDetailDigest: string;
+    soulStrategy?: "merge" | "keep_local" | "use_remote";
+    agentsStrategy?: "merge" | "keep_local" | "use_remote";
+    resolvedSoulMarkdown?: string;
+    resolvedAgentsMarkdown?: string;
+    confirmed?: true;
+  }): Promise<ApplyBlueprintForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    // Enforce editor authorization strictly before any network request or disk write.
+    this.assertCanEdit(bot, input.actorMemberId);
+    return applyBlueprintForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      usageLedger: this.usageLedger,
+      actorMemberId: input.actorMemberId,
+      memberId: input.memberId?.trim() || input.actorMemberId.trim() || bot.ownerMemberId,
+      expectedDetailDigest: input.expectedDetailDigest,
+      soulStrategy: input.soulStrategy,
+      agentsStrategy: input.agentsStrategy,
+      resolvedSoulMarkdown: input.resolvedSoulMarkdown,
+      resolvedAgentsMarkdown: input.resolvedAgentsMarkdown,
+    });
+  }
+
+  detachHubBinding(input: TeamCollabBotsHubDetachInput): TeamCollabBotsHubDetachOutput {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    if (!bot.hubBinding) {
+      return { ok: true, detached: false, alreadyDetached: false, binding: null };
+    }
+    if (bot.hubBinding.state === "detached") {
+      return { ok: true, detached: true, alreadyDetached: true, binding: bot.hubBinding };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = this.botStore.patchBot(bot.id, (current) => {
+      if (!current.hubBinding) {
+        return current;
+      }
+      return {
+        ...current,
+        hubBinding: {
+          ...current.hubBinding,
+          state: "detached",
+        },
+        updatedAt: nowIso,
+      };
+    });
+    if (!updated) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    if (!updated.hubBinding) {
+      return { ok: true, detached: false, alreadyDetached: false, binding: null };
+    }
+    void this.hubLeaseBroker?.revokeBotLeases(bot.id).catch(() => {});
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "policy_change",
+        action: "bot.hub.detach",
+        riskLevel: "info",
+        actorSource: "plugin_rpc",
+        actorId: input.actorMemberId,
+        actorName: bot.name,
+        summary: `Detached Hub blueprint binding for bot '${bot.id}'`,
+        detail: JSON.stringify({
+          hubUrl: updated.hubBinding.hubUrl,
+          envId: updated.hubBinding.envId,
+          envSlug: updated.hubBinding.envSlug,
+          blueprintId: updated.hubBinding.blueprintId,
+        }),
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    return { ok: true, detached: true, alreadyDetached: false, binding: updated.hubBinding };
+  }
+
+  async promoteHubSkill(input: {
+    botId: string;
+    actorMemberId: string;
+    memberId?: string;
+    proposalId?: string;
+    skillId?: string;
+    skillSlug?: string;
+    title?: string;
+    summary?: string;
+    sourceId?: number | null;
+    confirmScripts?: boolean;
+    prTitle?: string;
+    prBody?: string;
+    idempotencyKey?: string;
+    confirmed?: true;
+  }): Promise<PromoteSkillForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    // Enforce editor authorization strictly before any disk read, preflight, credential load, or network call.
+    this.assertCanEdit(bot, input.actorMemberId);
+    return promoteSkillForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      memoryStore: this.memoryStore,
+      usageLedger: this.usageLedger,
+      actorMemberId: input.actorMemberId,
+      memberId: input.memberId?.trim() || input.actorMemberId.trim() || bot.ownerMemberId,
+      proposalId: input.proposalId,
+      skillId: input.skillId,
+      skillSlug: input.skillSlug,
+      title: input.title,
+      summary: input.summary,
+      sourceId: input.sourceId,
+      confirmScripts: input.confirmScripts,
+      prTitle: input.prTitle,
+      prBody: input.prBody,
+      idempotencyKey: input.idempotencyKey,
+    });
+  }
+
   resolveEvolutionProposal(
     input: TeamCollabBotsEvolutionResolveInput,
   ): TeamCollabBotsEvolutionResolveOutput {
@@ -2204,26 +3475,40 @@ export class BotRuntime {
     const nowIso = new Date().toISOString();
     if (input.decision === "accept") {
       const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
-      if (existing.target === "soul") {
-        this.botStore.writeSoul(bot.id, finalMarkdown);
-      } else if (existing.target === "agents") {
-        this.botStore.writeAgents(bot.id, finalMarkdown);
-      } else if (existing.target === "knowledge") {
-        const targetPath = existing.targetPath || "knowledge/evolved-note.md";
-        this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
-      } else {
-        if (!existing.skillId) {
-          throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
+      switch (existing.target) {
+        case "soul":
+          this.botStore.writeSoul(bot.id, finalMarkdown);
+          break;
+        case "agents":
+          this.botStore.writeAgents(bot.id, finalMarkdown);
+          break;
+        case "user_override":
+          this.botStore.writeUserOverride(bot.id, finalMarkdown);
+          break;
+        case "knowledge": {
+          const targetPath = existing.targetPath || "knowledge/evolved-note.md";
+          this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
+          break;
         }
-        if (existing.targetPath && existing.targetPath !== "SKILL.md") {
-          this.botStore.writePrivateSkillReference(
-            bot.id,
-            existing.skillId,
-            existing.targetPath,
-            finalMarkdown,
-          );
-        } else {
-          this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+        case "private_skill": {
+          if (!existing.skillId) {
+            throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
+          }
+          if (existing.targetPath && existing.targetPath !== "SKILL.md") {
+            this.botStore.writePrivateSkillReference(
+              bot.id,
+              existing.skillId,
+              existing.targetPath,
+              finalMarkdown,
+            );
+          } else {
+            this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+          }
+          break;
+        }
+        default: {
+          const _exhaustive: never = existing.target;
+          throw new Error(`Unsupported evolution target '${String(_exhaustive)}'`);
         }
       }
       const resolved = this.memoryStore.resolveEvolutionProposal({
@@ -2487,6 +3772,16 @@ export class BotRuntime {
     return this.resolveBotMcpServers(bot).attachedMcpServers.map((item) => item.name || item.id);
   }
 
+  private generateUniqueThreadId(prefix: string): string {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+      if (!this.memoryStore.getThread(candidate)) {
+        return candidate;
+      }
+    }
+    throw new Error(`Failed to allocate unique thread ID with prefix '${prefix}' after 8 attempts`);
+  }
+
   private async ensureIsolatedNamedThread(params: {
     bot: BotDefinition;
     deterministicId: string;
@@ -2505,7 +3800,7 @@ export class BotRuntime {
     }
     const existingRow = this.memoryStore.getThread(params.deterministicId);
     const threadId = existingRow
-      ? `${params.randomPrefix}_${crypto.randomBytes(6).toString("hex")}`
+      ? this.generateUniqueThreadId(params.randomPrefix)
       : params.deterministicId;
     params.onBeforeCreateThreadAgent?.(threadId);
     const createdAgentId = await this.createManagedThreadAgent({
@@ -2515,11 +3810,9 @@ export class BotRuntime {
       paseo: params.paseo,
     });
     if (!createdAgentId) {
-      return this.ensureThreadAgent({
-        bot: params.bot,
-        actorMemberId: params.createdByMemberId,
-        paseo: params.paseo,
-      });
+      throw new Error(
+        `Failed to create isolated ${params.kind} thread '${params.title}' (${threadId}) for bot '${params.bot.id}': Paseo agents.create returned no agent ID`,
+      );
     }
     const now = new Date().toISOString();
     const record: BotThreadSummary = {
@@ -2541,7 +3834,7 @@ export class BotRuntime {
 
   async ensureDedicatedScheduleThread(
     bot: BotDefinition,
-    schedule: BotSchedule,
+    schedule: Pick<BotSchedule, "id" | "name"> & Partial<BotSchedule>,
     paseo: PaseoApi | null | undefined,
   ): Promise<BotThreadSummary> {
     const dedicatedTitle = `Auto · ${schedule.name}`.slice(0, 120);
@@ -2563,81 +3856,192 @@ export class BotRuntime {
     });
   }
 
+  async ensureDedicatedEventThread(
+    bot: BotDefinition,
+    sub: BotEventSubscription,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<BotThreadSummary> {
+    const dedicatedTitle = `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120);
+    const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
+    const activeThreads = this.memoryStore.listThreads(bot.id);
+    const matchedThread = activeThreads.find(
+      (t) =>
+        t.threadId === deterministicId ||
+        (resolveBotThreadKind(t) === "schedule" && t.title === dedicatedTitle),
+    );
+    return this.ensureIsolatedNamedThread({
+      bot,
+      deterministicId,
+      title: dedicatedTitle,
+      randomPrefix: "thr_evt",
+      kind: "schedule",
+      titleSource: "auto",
+      createdByMemberId: bot.ownerMemberId,
+      matchedThread,
+      paseo,
+    });
+  }
+
   async ensureDelegationThread(params: {
     bot: BotDefinition;
     callerAgentId: string;
     callerTitle?: string | null;
     taskSummary?: string | null;
     actorMemberId?: string | null;
+    threadMode: "reuse_caller" | "per_task" | "new_thread";
+    taskId?: string | null;
     paseo: PaseoApi | null | undefined;
     onBeforeCreateThreadAgent?: (threadId: string) => void;
   }): Promise<BotThreadSummary> {
     const { bot, callerAgentId, callerTitle, taskSummary, actorMemberId, paseo } = params;
+    const resolvedMode = params.threadMode;
+    if (
+      resolvedMode !== "reuse_caller" &&
+      resolvedMode !== "per_task" &&
+      resolvedMode !== "new_thread"
+    ) {
+      throw new Error(
+        `ensureDelegationThread requires an explicit threadMode ('reuse_caller' | 'per_task' | 'new_thread'), got '${String(resolvedMode)}'`,
+      );
+    }
+    const cleanTaskId = params.taskId?.trim() || null;
+    if (resolvedMode === "per_task" && !cleanTaskId) {
+      throw new Error(
+        "ensureDelegationThread with threadMode='per_task' requires a non-empty taskId",
+      );
+    }
     const label = callerTitle?.trim() || callerAgentId.slice(0, 8);
     const delegationTitle = formatDelegationThreadTitle(label, taskSummary);
-    const sourceAgentRef = `${this.getHostId()}:${callerAgentId}`;
-    const deterministicId = computeDelegationThreadId(bot.id, callerAgentId);
-    const activeThreads = this.memoryStore.listThreads(bot.id);
-    const matchedThread = activeThreads.find(
-      (t) =>
-        t.threadId === deterministicId ||
-        (t.sourceAgentRef &&
-          t.sourceAgentRef === sourceAgentRef &&
-          resolveBotThreadKind(t) === "delegation") ||
-        (t.title === delegationTitle && resolveBotThreadKind(t) === "delegation"),
-    );
-    if (matchedThread) {
-      this.memoryStore.setThreadDelegationSettled(matchedThread.threadId, null);
-      return this.memoryStore.getThread(matchedThread.threadId) ?? matchedThread;
+    const baseCallerRef = `${this.getHostId()}:${callerAgentId}`;
+    const createdByMemberId = actorMemberId?.trim() || bot.ownerMemberId;
+
+    if (resolvedMode === "new_thread") {
+      const threadId = this.generateUniqueThreadId("thr_del");
+      const sourceAgentRef = `${baseCallerRef}|new`;
+      params.onBeforeCreateThreadAgent?.(threadId);
+      const createdAgentId = await this.createManagedThreadAgent({
+        bot,
+        threadId,
+        title: delegationTitle,
+        paseo,
+      });
+      if (!createdAgentId) {
+        throw new Error(
+          `Failed to create delegation thread '${delegationTitle}' (${threadId}) for bot '${bot.id}': Paseo agents.create returned no agent ID`,
+        );
+      }
+      const now = new Date().toISOString();
+      const record: BotThreadSummary = {
+        threadId,
+        botId: bot.id,
+        agentId: createdAgentId,
+        title: delegationTitle,
+        isPrimary: false,
+        kind: "delegation",
+        sourceAgentRef,
+        titleSource: "auto",
+        createdByMemberId,
+        createdAt: now,
+        lastActivityAt: now,
+      };
+      this.memoryStore.upsertThread(record);
+      return record;
     }
 
-    const existingRow = this.memoryStore.getThread(deterministicId);
-    if (existingRow?.archivedAt && existingRow.archivedReason === "auto_stale") {
-      let agentArchived = false;
-      if (paseo?.agents?.ref) {
-        const refreshed = await paseo.agents
-          .ref(existingRow.agentId)
-          .refresh()
-          .catch(() => null);
-        const hostArchivedAt = refreshed?.agent?.archivedAt ?? null;
-        if (typeof hostArchivedAt === "string" && hostArchivedAt.trim().length > 0) {
-          this.handleManagedAgentArchived(existingRow.agentId, hostArchivedAt);
+    const deterministicId =
+      resolvedMode === "per_task"
+        ? computeTaskDelegationThreadId(bot.id, cleanTaskId!)
+        : computeDelegationThreadId(bot.id, callerAgentId);
+    const sourceAgentRef =
+      resolvedMode === "per_task" ? `${baseCallerRef}|task:${cleanTaskId!}` : baseCallerRef;
+    const flightKey = `${bot.id}:${deterministicId}`;
+    const existingFlight = this.inFlightDelegationThreadById.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const promise = (async (): Promise<BotThreadSummary> => {
+      const activeThreads = this.memoryStore.listThreads(bot.id);
+      const matchedThread =
+        resolvedMode === "per_task"
+          ? (activeThreads.find((t) => t.threadId === deterministicId) ??
+            activeThreads.find(
+              (t) =>
+                resolveBotThreadKind(t) === "delegation" &&
+                isTaskDelegationThreadId(t.threadId) &&
+                extractTaskKeyFromSourceAgentRef(t.sourceAgentRef) === cleanTaskId,
+            ))
+          : (activeThreads.find((t) => t.threadId === deterministicId) ??
+            activeThreads.find(
+              (t) =>
+                resolveBotThreadKind(t) === "delegation" &&
+                !isTaskDelegationThreadId(t.threadId) &&
+                t.sourceAgentRef === sourceAgentRef,
+            ));
+      if (matchedThread) {
+        this.memoryStore.setThreadDelegationSettled(matchedThread.threadId, null);
+        return this.memoryStore.getThread(matchedThread.threadId) ?? matchedThread;
+      }
+
+      const existingRow = this.memoryStore.getThread(deterministicId);
+      if (existingRow?.archivedAt && existingRow.archivedReason === "auto_stale") {
+        let agentArchived = false;
+        const refreshState = await this.inspectManagedAgentRefreshState(existingRow.agentId, paseo);
+        if (refreshState.deleted || refreshState.archivedAt) {
+          this.handleManagedAgentArchived(
+            existingRow.agentId,
+            refreshState.archivedAt ?? new Date().toISOString(),
+          );
           agentArchived = true;
         }
-      }
-      if (!agentArchived) {
-        const revived = this.memoryStore.reviveAutoStaleThread(existingRow.threadId, {
-          title: delegationTitle,
-          sourceAgentRef,
-          timestamp: new Date().toISOString(),
-        });
-        if (revived) {
-          if (paseo?.agents?.ref) {
-            const ref = paseo.agents.ref(revived.agentId) as {
-              setTitle?: (title: string) => Promise<unknown>;
-            };
-            if (typeof ref?.setTitle === "function") {
-              await ref.setTitle(delegationTitle).catch(() => {});
+        if (!agentArchived) {
+          const revived = this.memoryStore.reviveAutoStaleThread(existingRow.threadId, {
+            title: delegationTitle,
+            sourceAgentRef,
+            timestamp: new Date().toISOString(),
+          });
+          if (revived) {
+            if (paseo?.agents?.ref) {
+              const ref = paseo.agents.ref(revived.agentId) as {
+                setTitle?: (title: string) => Promise<unknown>;
+              };
+              if (typeof ref?.setTitle === "function") {
+                await ref.setTitle(delegationTitle).catch(() => {});
+              }
             }
+            return revived;
           }
-          return revived;
+          const current = this.memoryStore.getThread(existingRow.threadId);
+          if (current && !current.archivedAt) {
+            this.memoryStore.setThreadDelegationSettled(current.threadId, null);
+            return this.memoryStore.getThread(current.threadId) ?? current;
+          }
         }
       }
-    }
 
-    return this.ensureIsolatedNamedThread({
-      bot,
-      deterministicId,
-      title: delegationTitle,
-      randomPrefix: "thr_del",
-      kind: "delegation",
-      sourceAgentRef,
-      titleSource: "auto",
-      createdByMemberId: actorMemberId?.trim() || bot.ownerMemberId,
-      matchedThread,
-      paseo,
-      onBeforeCreateThreadAgent: params.onBeforeCreateThreadAgent,
-    });
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId,
+        title: delegationTitle,
+        randomPrefix: resolvedMode === "per_task" ? "thr_del_tsk" : "thr_del",
+        kind: "delegation",
+        sourceAgentRef,
+        titleSource: "auto",
+        createdByMemberId,
+        matchedThread,
+        paseo,
+        onBeforeCreateThreadAgent: params.onBeforeCreateThreadAgent,
+      });
+    })();
+
+    this.inFlightDelegationThreadById.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightDelegationThreadById.get(flightKey) === promise) {
+        this.inFlightDelegationThreadById.delete(flightKey);
+      }
+    }
   }
 
   async createThread(
@@ -2841,21 +4245,14 @@ export class BotRuntime {
         );
       }
     } else if (input.archived === false && thread.archivedAt) {
-      if (thread.archivedReason === "paseo_archived") {
-        throw new Error(
-          "Cannot restore a thread whose underlying Paseo agent was archived; open a new thread instead.",
-        );
-      }
-      thread = this.memoryStore.setThreadArchived(thread.threadId, false, "user") ?? thread;
-      const hasActivePrimary = this.memoryStore.listThreads(bot.id).some((t) => t.isPrimary);
-      if (!hasActivePrimary && resolveBotThreadKind(thread) === "human") {
-        thread = this.memoryStore.setPrimaryThread(bot.id, thread.threadId, {
-          requireHuman: true,
-        }).thread;
-        this.syncBotPrimaryAgentId(bot.id, thread.agentId);
-      } else if (!hasActivePrimary) {
-        this.syncBotPrimaryAgentId(bot.id, null);
-      }
+      await this.reopenThreadIfSoftArchived({
+        threadIds: [thread.threadId],
+        expectedBotId: bot.id,
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        paseo,
+      });
+      thread = this.memoryStore.getThread(thread.threadId) ?? thread;
     }
 
     let syncedModeId: string | null = null;
@@ -2918,34 +4315,60 @@ export class BotRuntime {
     };
   }
 
+  private getThreadAutoArchiveBlockReason(
+    thread: BotThreadSummary,
+    liveStates?: Map<string, LiveAgentState>,
+    options?: { respectPin?: boolean; respectAsksUser?: boolean },
+  ): BotThreadAutoArchivePauseReason | "exempt" | null {
+    if (thread.isPrimary || thread.archivedAt || (options?.respectPin && thread.pinnedAt)) {
+      return "exempt";
+    }
+    if (
+      this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0 ||
+      this.memoryStore.listActiveDelegationsByCallerAgentId(thread.agentId).length > 0 ||
+      this.memoryStore.hasRunningDispatchForThread(thread.threadId)
+    ) {
+      return "active_delegation";
+    }
+    const st = liveStates?.get(thread.agentId);
+    if (st) {
+      const waitingOn = Math.max(
+        st.waitingOn ?? 0,
+        st.localWaitingOn ?? 0,
+        st.backgroundWorkCount ?? 0,
+      );
+      if ((st.pendingPermissions ?? 0) > 0) {
+        return "pending_permission";
+      }
+      if (st.requiresAttention === true) {
+        return "requires_attention";
+      }
+      if (st.status === "running") {
+        return "running";
+      }
+      if (waitingOn > 0) {
+        return "waiting_on";
+      }
+    }
+    if (
+      options?.respectAsksUser &&
+      (thread.lastTurnAsksUser || thread.lastTurnStopKind === "asks_user")
+    ) {
+      return "asks_user";
+    }
+    return null;
+  }
+
   private isThreadSafeToAutoArchive(
     thread: BotThreadSummary,
     liveStates?: Map<string, LiveAgentState>,
   ): boolean {
-    if (thread.isPrimary || thread.archivedAt) {
-      return false;
-    }
-    if (this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0) {
-      return false;
-    }
-    const st = liveStates?.get(thread.agentId);
-    if (!st) {
-      return true;
-    }
-    const waitingOn = Math.max(
-      st.waitingOn ?? 0,
-      st.localWaitingOn ?? 0,
-      st.backgroundWorkCount ?? 0,
+    return (
+      this.getThreadAutoArchiveBlockReason(thread, liveStates, {
+        respectPin: false,
+        respectAsksUser: false,
+      }) === null
     );
-    if (
-      (st.pendingPermissions ?? 0) > 0 ||
-      st.requiresAttention === true ||
-      st.status === "running" ||
-      waitingOn > 0
-    ) {
-      return false;
-    }
-    return true;
   }
 
   async batchArchiveThreads(
@@ -3029,40 +4452,346 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
   ): Promise<{ archivedThreadIds: string[] }> {
-    const cutoffIso = new Date(nowMs - DELEGATION_AUTO_STALE_TTL_MS).toISOString();
-    const candidates = this.memoryStore.findStaleSettledDelegationThreads(cutoffIso, 200);
-    if (candidates.length === 0) {
+    const hostDefaultHours = this.getHostTaskAutoArchiveHours();
+    const cooldownByBotId = new Map<string, number>();
+    for (const bot of this.botStore.listBots()) {
+      const effectiveHours = resolveEffectiveTaskAutoArchiveHours(bot.guardrails, hostDefaultHours);
+      if (effectiveHours > 0) {
+        cooldownByBotId.set(bot.id, effectiveHours);
+      }
+    }
+    if (cooldownByBotId.size === 0) {
       return { archivedThreadIds: [] };
     }
-    const liveStates = await this.fetchLiveAgentStatusMap(paseo);
-    const byBot = new Map<string, string[]>();
-    for (const candidate of candidates) {
-      if (!this.isThreadSafeToAutoArchive(candidate, liveStates)) {
-        continue;
+
+    const enabledBotIds = Array.from(cooldownByBotId.keys());
+    const PAGE_SIZE = 200;
+    const MAX_SCAN_THREADS = 1000;
+    const MAX_DUE_ARCHIVES = 200;
+    const cooldownBaseByThreadId = new Map<string, string>();
+    const byBot = new Map<
+      string,
+      Array<{
+        threadId: string;
+        expectedDelegationSettledAt: string;
+        expectedLastActivityAt: string;
+        cooldownHours: number;
+      }>
+    >();
+    let liveStates: Map<string, LiveAgentState> | null = null;
+    let cursor: { delegationSettledAt: string; threadId: string } | null = null;
+    let scannedCount = 0;
+    let selectedCount = 0;
+
+    while (scannedCount < MAX_SCAN_THREADS && selectedCount < MAX_DUE_ARCHIVES) {
+      const pageLimit = Math.min(PAGE_SIZE, MAX_SCAN_THREADS - scannedCount);
+      const page = this.memoryStore.findSettledDelegationAutoArchiveCandidateThreads(
+        enabledBotIds,
+        {
+          limit: pageLimit,
+          cursor,
+        },
+      );
+      if (page.length === 0) {
+        break;
       }
-      const bucket = byBot.get(candidate.botId);
-      if (bucket) {
-        bucket.push(candidate.threadId);
-      } else {
-        byBot.set(candidate.botId, [candidate.threadId]);
+      scannedCount += page.length;
+      const last = page[page.length - 1]!;
+      if (!last.delegationSettledAt) {
+        break;
+      }
+      cursor = { delegationSettledAt: last.delegationSettledAt, threadId: last.threadId };
+
+      const closures = this.memoryStore.queryThreadTaskClosures(page.map((c) => c.threadId));
+      const dueCandidates: typeof page = [];
+      for (const candidate of page) {
+        const cooldownHours = cooldownByBotId.get(candidate.botId) ?? 0;
+        if (!candidate.delegationSettledAt || cooldownHours <= 0) {
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (closure && closure.totalCount > 0 && !closure.allTasksTerminal) {
+          continue;
+        }
+        const threadBase = pickLaterIsoTimestamp(
+          candidate.delegationSettledAt,
+          candidate.lastActivityAt,
+        );
+        const cooldownBaseAt =
+          closure && closure.totalCount > 0
+            ? pickLaterIsoTimestamp(threadBase, closure.lastTaskActivityAt)
+            : threadBase;
+        if (cooldownBaseAt) {
+          cooldownBaseByThreadId.set(candidate.threadId, cooldownBaseAt);
+        }
+        if (isThreadTaskCooldownElapsed(cooldownBaseAt, cooldownHours, nowMs)) {
+          dueCandidates.push(candidate);
+        }
+      }
+
+      if (dueCandidates.length > 0) {
+        if (liveStates === null) {
+          try {
+            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+          } catch (err) {
+            console.warn(
+              "[TeamCollab] Skipping stale delegation thread sweep because agents.list failed:",
+              err,
+            );
+            return { archivedThreadIds: [] };
+          }
+        }
+
+        for (const candidate of dueCandidates) {
+          if (selectedCount >= MAX_DUE_ARCHIVES) {
+            break;
+          }
+          const st = liveStates.get(candidate.agentId);
+          if (st?.archivedAt) {
+            this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
+            continue;
+          }
+          if (
+            this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
+              respectPin: true,
+              respectAsksUser: false,
+            }) !== null
+          ) {
+            continue;
+          }
+          const cooldownHours = cooldownByBotId.get(candidate.botId);
+          if (!candidate.delegationSettledAt || !cooldownHours || cooldownHours <= 0) {
+            continue;
+          }
+          const entry = {
+            threadId: candidate.threadId,
+            expectedDelegationSettledAt: candidate.delegationSettledAt,
+            expectedLastActivityAt: candidate.lastActivityAt,
+            cooldownHours,
+          };
+          const bucket = byBot.get(candidate.botId);
+          if (bucket) {
+            bucket.push(entry);
+          } else {
+            byBot.set(candidate.botId, [entry]);
+          }
+          selectedCount += 1;
+        }
+      }
+
+      if (page.length < pageLimit) {
+        break;
       }
     }
+
+    if (selectedCount === 0) {
+      return { archivedThreadIds: [] };
+    }
+
     const archivedAtIso = new Date(nowMs).toISOString();
     const archivedThreadIds: string[] = [];
-    for (const [botId, threadIds] of byBot) {
-      const res = this.memoryStore.archiveThreadsBatch({
+    for (const [botId, botCandidates] of byBot) {
+      const res = this.memoryStore.archiveStaleDelegationThreadsBatch({
         botId,
-        threadIds,
-        reason: "auto_stale",
+        candidates: botCandidates,
+        nowMs,
         timestamp: archivedAtIso,
       });
-      archivedThreadIds.push(...res.archivedThreadIds);
+      if (res.archivedThreadIds.length > 0) {
+        archivedThreadIds.push(...res.archivedThreadIds);
+        const cooldownHours = cooldownByBotId.get(botId) ?? hostDefaultHours;
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "bot.thread.auto_archived_stale_delegation",
+            riskLevel: "info",
+            actorSource: "system",
+            targetOwnerId: `bot:${botId}`,
+            summary: `Soft-archived ${res.archivedThreadIds.length} stale settled delegation thread(s) for bot '${botId}'`,
+            detail: JSON.stringify({
+              botId,
+              cooldownHours,
+              archivedThreadIds: res.archivedThreadIds,
+              cooldownBaseAtByThreadId: Object.fromEntries(
+                res.archivedThreadIds.map((tid) => [tid, cooldownBaseByThreadId.get(tid) ?? null]),
+              ),
+            }),
+            timestamp: archivedAtIso,
+            referenceNowMs: nowMs,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
     }
+
+    return { archivedThreadIds };
+  }
+
+  async sweepTaskCompletedHumanThreads(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+  ): Promise<{ archivedThreadIds: string[] }> {
+    const hostDefaultHours = this.getHostTaskAutoArchiveHours();
+    const cooldownByBotId = new Map<string, number>();
+    for (const bot of this.botStore.listBots()) {
+      const effectiveHours = resolveEffectiveTaskAutoArchiveHours(bot.guardrails, hostDefaultHours);
+      if (effectiveHours > 0) {
+        cooldownByBotId.set(bot.id, effectiveHours);
+      }
+    }
+    if (cooldownByBotId.size === 0) {
+      return { archivedThreadIds: [] };
+    }
+
+    const enabledBotIds = Array.from(cooldownByBotId.keys());
+    const PAGE_SIZE = 200;
+    const MAX_SCAN_THREADS = 1000;
+    const MAX_DUE_ARCHIVES = 200;
+    const cooldownBaseByThreadId = new Map<string, string>();
+    const byBot = new Map<
+      string,
+      Array<{ threadId: string; expectedLastActivityAt: string; cooldownHours: number }>
+    >();
+    let liveStates: Map<string, LiveAgentState> | null = null;
+    let cursor: { lastActivityAt: string; threadId: string } | null = null;
+    let scannedCount = 0;
+    let selectedCount = 0;
+
+    while (scannedCount < MAX_SCAN_THREADS && selectedCount < MAX_DUE_ARCHIVES) {
+      const pageLimit = Math.min(PAGE_SIZE, MAX_SCAN_THREADS - scannedCount);
+      const page = this.memoryStore.findHumanAutoArchiveCandidateThreads(enabledBotIds, {
+        limit: pageLimit,
+        cursor,
+      });
+      if (page.length === 0) {
+        break;
+      }
+      scannedCount += page.length;
+      const last = page[page.length - 1]!;
+      cursor = { lastActivityAt: last.lastActivityAt, threadId: last.threadId };
+
+      const closures = this.memoryStore.queryThreadTaskClosures(page.map((c) => c.threadId));
+      const dueCandidates = page.filter((candidate) => {
+        const closure = closures.get(candidate.threadId);
+        const cooldownHours = cooldownByBotId.get(candidate.botId) ?? 0;
+        if (!closure || !closure.allTasksTerminal || cooldownHours <= 0) {
+          return false;
+        }
+        const cooldownBaseAt = pickLaterIsoTimestamp(
+          closure.lastTaskActivityAt,
+          candidate.lastActivityAt,
+        );
+        if (cooldownBaseAt) {
+          cooldownBaseByThreadId.set(candidate.threadId, cooldownBaseAt);
+        }
+        return isThreadTaskCooldownElapsed(cooldownBaseAt, cooldownHours, nowMs);
+      });
+
+      if (dueCandidates.length > 0) {
+        if (liveStates === null) {
+          try {
+            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+          } catch (err) {
+            console.warn(
+              "[TeamCollab] Skipping task-completed human thread sweep because agents.list failed:",
+              err,
+            );
+            return { archivedThreadIds: [] };
+          }
+        }
+
+        for (const candidate of dueCandidates) {
+          if (selectedCount >= MAX_DUE_ARCHIVES) {
+            break;
+          }
+          const st = liveStates.get(candidate.agentId);
+          if (st?.archivedAt) {
+            this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
+            continue;
+          }
+          if (
+            this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
+              respectPin: true,
+              respectAsksUser: true,
+            }) !== null
+          ) {
+            continue;
+          }
+          const cooldownHours = cooldownByBotId.get(candidate.botId);
+          if (!cooldownHours || cooldownHours <= 0) {
+            continue;
+          }
+          const entry = {
+            threadId: candidate.threadId,
+            expectedLastActivityAt: candidate.lastActivityAt,
+            cooldownHours,
+          };
+          const bucket = byBot.get(candidate.botId);
+          if (bucket) {
+            bucket.push(entry);
+          } else {
+            byBot.set(candidate.botId, [entry]);
+          }
+          selectedCount += 1;
+        }
+      }
+
+      if (page.length < pageLimit) {
+        break;
+      }
+    }
+
+    if (selectedCount === 0) {
+      return { archivedThreadIds: [] };
+    }
+
+    const archivedAtIso = new Date(nowMs).toISOString();
+    const archivedThreadIds: string[] = [];
+    for (const [botId, botCandidates] of byBot) {
+      const res = this.memoryStore.archiveTaskCompletedThreadsBatch({
+        botId,
+        candidates: botCandidates,
+        nowMs,
+        timestamp: archivedAtIso,
+      });
+      if (res.archivedThreadIds.length > 0) {
+        archivedThreadIds.push(...res.archivedThreadIds);
+        const cooldownHours = cooldownByBotId.get(botId) ?? hostDefaultHours;
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "bot.thread.auto_archived_tasks_completed",
+            riskLevel: "info",
+            actorSource: "system",
+            targetOwnerId: `bot:${botId}`,
+            summary: `Soft-archived ${res.archivedThreadIds.length} human thread(s) for bot '${botId}' after linked tasks completed`,
+            detail: JSON.stringify({
+              botId,
+              cooldownHours,
+              archivedThreadIds: res.archivedThreadIds,
+              cooldownBaseAtByThreadId: Object.fromEntries(
+                res.archivedThreadIds.map((tid) => [tid, cooldownBaseByThreadId.get(tid) ?? null]),
+              ),
+            }),
+            timestamp: archivedAtIso,
+            referenceNowMs: nowMs,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
+    }
+
     return { archivedThreadIds };
   }
 
   async sendMessage(
-    input: TeamCollabBotsSendInput,
+    input: TeamCollabBotsSendInput & {
+      allowArchivedFallback?: boolean;
+      fallbackThreadTitle?: string;
+      strictThreadId?: boolean;
+    },
     paseo: PaseoApi | null | undefined,
   ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
     const bot = this.botStore.getBot(input.botId);
@@ -3079,6 +4808,10 @@ export class BotRuntime {
       requestedThreadId: input.threadId,
       actorMemberId: input.actorMemberId,
       paseo,
+      reopenSoftArchived: true,
+      allowArchivedFallback: input.allowArchivedFallback,
+      fallbackThreadTitle: input.fallbackThreadTitle,
+      strictThreadId: input.strictThreadId,
     });
 
     const formatted = formatBotTeamAttributedMessage(input.actorMemberId, input.text, bot.scope);
@@ -3197,12 +4930,123 @@ export class BotRuntime {
     }
   }
 
+  async resolveScheduleTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule,
+    paseo: PaseoApi,
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
+    const useDedicated = (schedule.threadMode ?? "dedicated") === "dedicated";
+    if (useDedicated) {
+      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+      if (thread.isPrimary) {
+        throw new Error(
+          `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+        );
+      }
+      return { thread, delivery: "dedicated" };
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId: bot.ownerMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
+  async resolveEventTargetThread(
+    bot: BotDefinition,
+    sub: BotEventSubscription,
+    paseo: PaseoApi,
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: "dedicated" | "primary";
+  }> {
+    const useDedicated = (sub.threadMode ?? "dedicated") === "dedicated";
+    if (useDedicated) {
+      const thread = await this.ensureDedicatedEventThread(bot, sub, paseo);
+      if (thread.isPrimary) {
+        throw new Error(
+          `Dedicated event thread creation for bot '${bot.id}' subscription '${sub.id}' (${sub.eventKind}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+        );
+      }
+      return { thread, delivery: "dedicated" };
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId: bot.ownerMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
+  async resolveManualRunTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule | null,
+    actorMemberId: string | null | undefined,
+    paseo: PaseoApi,
+    options?: {
+      threadMode?: BotScheduleThreadMode;
+      dedicatedTriggerId?: string | null;
+      dedicatedTitle?: string | null;
+    },
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
+    if (schedule) {
+      const effectiveMode = options?.threadMode ?? schedule.threadMode ?? "dedicated";
+      if (effectiveMode === "dedicated") {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          throw new Error(
+            `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+          );
+        }
+        return { thread, delivery: "dedicated" };
+      }
+    } else if (options?.threadMode === "dedicated") {
+      const triggerId = options.dedicatedTriggerId?.trim() || "manual";
+      const name =
+        options.dedicatedTitle?.trim() ||
+        (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
+      const thread = await this.ensureDedicatedScheduleThread(bot, { id: triggerId, name }, paseo);
+      if (thread.isPrimary) {
+        throw new Error(
+          `Dedicated manual run thread creation for bot '${bot.id}' trigger '${name}' (${triggerId}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+        );
+      }
+      return { thread, delivery: "dedicated" };
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
   async sendAutomatedMessage(
     botId: string,
     text: string,
     paseo: PaseoApi | null | undefined,
-    options?: { schedule?: BotSchedule; threadId?: string | null; strictThreadId?: boolean },
-  ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
+    options?: {
+      schedule?: BotSchedule;
+      threadId?: string | null;
+      strictThreadId?: boolean;
+      alreadyPersisted?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    threadId: string;
+    agentId: string;
+    delivery?: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
     const bot = this.botStore.getBot(botId);
     if (!bot) {
       throw new Error(`Bot '${botId}' not found`);
@@ -3215,6 +5059,7 @@ export class BotRuntime {
       options?.schedule !== undefined &&
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
     let thread: BotThreadSummary;
+    let delivery: BotTriggerRunDelivery | undefined;
     if (options?.strictThreadId && options.threadId) {
       const matched = this.memoryStore
         .listThreads(bot.id)
@@ -3231,14 +5076,22 @@ export class BotRuntime {
         this.memoryStore.listThreads(bot.id).some((thr) => thr.threadId === options.threadId)
           ? options.threadId
           : undefined;
-      thread = useDedicated
-        ? await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo)
-        : await this.ensureThreadAgent({
-            bot,
-            ...(requestedThreadId ? { requestedThreadId } : {}),
-            actorMemberId: bot.ownerMemberId,
-            paseo,
-          });
+      if (useDedicated) {
+        thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo);
+        if (thread.isPrimary) {
+          throw new Error(
+            `Dedicated schedule thread creation for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+          );
+        }
+        delivery = "dedicated";
+      } else {
+        thread = await this.ensureThreadAgent({
+          bot,
+          ...(requestedThreadId ? { requestedThreadId } : {}),
+          actorMemberId: bot.ownerMemberId,
+          paseo,
+        });
+      }
     }
     await this.sendMarkedTextWithQueueFallback(thread.agentId, text, paseo);
 
@@ -3248,7 +5101,69 @@ export class BotRuntime {
       ok: true,
       threadId: thread.threadId,
       agentId: thread.agentId,
+      ...(delivery ? { delivery } : {}),
     };
+  }
+
+  private resolveDispatchCallbackThread(
+    bot: BotDefinition,
+    dispatch: BotDispatchRecord,
+  ): { kind: "explicit" | "recovered"; threadId: string } | { kind: "missing" } {
+    const explicitThreadId = dispatch.sourceThreadId?.trim();
+    if (explicitThreadId) {
+      return { kind: "explicit", threadId: explicitThreadId };
+    }
+    const cleanTaskId = dispatch.taskId?.trim();
+    if (cleanTaskId) {
+      const task = this.memoryStore.getTask(cleanTaskId);
+      const taskSourceThreadId = task?.sourceThreadId?.trim();
+      if (taskSourceThreadId) {
+        const thr = this.memoryStore.getThread(taskSourceThreadId);
+        if (thr && thr.botId === bot.id && !thr.archivedAt) {
+          return { kind: "recovered", threadId: thr.threadId };
+        }
+      }
+      const links = this.memoryStore.listTaskLinks(cleanTaskId);
+      for (const link of links) {
+        if (link.kind !== "thread" || link.relation !== "origin") {
+          continue;
+        }
+        const candidateId = link.targetId?.trim();
+        if (!candidateId) {
+          continue;
+        }
+        const thr = this.memoryStore.getThread(candidateId);
+        if (thr && thr.botId === bot.id && !thr.archivedAt) {
+          return { kind: "recovered", threadId: thr.threadId };
+        }
+      }
+    }
+    return { kind: "missing" };
+  }
+
+  private async notifyMissingDispatchCallbackThread(
+    bot: BotDefinition,
+    dispatch: BotDispatchRecord,
+    errMsg: string,
+  ): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title: `派发回调「${dispatch.dispatchId}」缺少目标线程`,
+        body: errMsg,
+        severity: "warning",
+        targetMemberIds: [bot.ownerMemberId],
+      });
+    } catch (notifyErr) {
+      console.warn(
+        `[TeamCollab] Failed to notify owner for missing dispatch callback thread '${dispatch.dispatchId}':`,
+        notifyErr,
+      );
+    }
   }
 
   async handleDispatchedAgentTurnAfter(params: {
@@ -3261,6 +5176,9 @@ export class BotRuntime {
     errorMessage?: string | null;
     prUrl?: string | null;
     changedFiles?: readonly string[];
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
+    dispatchId?: string | null;
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
   }): Promise<void> {
@@ -3269,6 +5187,43 @@ export class BotRuntime {
       return;
     }
     if (params.asksUser || params.stopKind === "asks_user") {
+      return;
+    }
+
+    const normalizedDispatchId = params.dispatchId?.trim() || null;
+    const normalizedTurnId = params.turnId?.trim() || null;
+    let dispatch: BotDispatchRecord | undefined;
+    if (normalizedDispatchId) {
+      dispatch = active.find((d) => d.dispatchId === normalizedDispatchId);
+    } else {
+      if (normalizedTurnId) {
+        dispatch = active.find((d) => d.turnId === normalizedTurnId);
+      }
+      if (!dispatch) {
+        const eligible = active.filter((d) => {
+          if (normalizedTurnId && d.queuedBehindTurnId === normalizedTurnId) {
+            return false;
+          }
+          if (normalizedTurnId && d.turnId && d.turnId !== normalizedTurnId) {
+            return false;
+          }
+          if (
+            !d.turnId &&
+            d.action === "send" &&
+            typeof params.turnStartedAtMs === "number" &&
+            Number.isFinite(params.turnStartedAtMs)
+          ) {
+            const createdMs = Date.parse(d.createdAt);
+            if (Number.isFinite(createdMs) && params.turnStartedAtMs < createdMs) {
+              return false;
+            }
+          }
+          return true;
+        });
+        dispatch = eligible[0];
+      }
+    }
+    if (!dispatch) {
       return;
     }
 
@@ -3282,114 +5237,216 @@ export class BotRuntime {
     }
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
-    for (const dispatch of active) {
-      this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
-        status: nextStatus,
-        resultSummary: rawSummary,
-        completedAt: nowIso,
-        updatedAt: nowIso,
+    const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+      status: nextStatus,
+      resultSummary: rawSummary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
+    if (!dispatch.notifyOnComplete) {
+      return;
+    }
+    if (!params.paseo?.agents?.ref) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        "Paseo agents API is unavailable",
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    const bot = this.botStore.getBot(dispatch.sourceBotId);
+    if (!bot) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        `Source bot '${dispatch.sourceBotId}' was not found`,
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    const triggerId = `dispatch:${dispatch.dispatchId}`;
+    const scheduler = this.getScheduler?.();
+    if (scheduler) {
+      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
+        skipHourlyRateLimit: true,
       });
-      if (!dispatch.notifyOnComplete || !params.paseo?.agents?.ref) {
-        continue;
-      }
-      const bot = this.botStore.getBot(dispatch.sourceBotId);
-      if (!bot) {
-        continue;
-      }
-      const triggerId = `dispatch:${dispatch.dispatchId}`;
-      const scheduler = this.getScheduler?.();
-      if (scheduler) {
-        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
-        if (blocked) {
-          continue;
-        }
-      } else if (bot.guardrails.pausedByGuardrail) {
-        continue;
-      }
-      if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
-        continue;
-      }
-      const filesList = (params.changedFiles ?? []).slice(0, 8);
-      const workspaceId = params.workspaceId ?? dispatch.workspaceId;
-      const lines = [
-        "[Dispatched Agent Result]",
-        `Dispatch ID: ${dispatch.dispatchId}`,
-        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
-        `Agent ID: ${dispatch.targetAgentId}`,
-        ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
-        `Status: ${nextStatus}`,
-        ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
-        ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
-        `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
-      ];
-      try {
-        await this.sendAutomatedMessage(
-          bot.id,
-          lines.join("\n"),
+      if (blocked) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          blocked.summary || `Blocked by guardrail (${blocked.status})`,
           params.paseo,
-          dispatch.sourceThreadId
-            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
-            : undefined,
+          nowIso,
         );
-        this.memoryStore.recordTriggerRun({
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "queued",
-          summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
-            0,
-            240,
-          ),
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        });
-      } catch (err) {
-        this.memoryStore.recordTriggerRun({
+        return;
+      }
+    } else if (bot.guardrails.pausedByGuardrail) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        `Bot '${bot.id}' is paused by guardrail`,
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+      return;
+    }
+    const filesList = (params.changedFiles ?? []).slice(0, 8);
+    const workspaceId = params.workspaceId ?? dispatch.workspaceId;
+    const lines = [
+      "[Dispatched Agent Result]",
+      `Dispatch ID: ${dispatch.dispatchId}`,
+      ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
+      `Agent ID: ${dispatch.targetAgentId}`,
+      ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
+      `Status: ${nextStatus}`,
+      ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
+      ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
+      `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
+    ];
+    const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
+    if (callbackTarget.kind === "missing") {
+      const errMsg = `Dispatch callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
+      this.memoryStore.recordTriggerRun(
+        {
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
           source: "event",
           triggerId,
           status: "failed",
-          summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          summary: errMsg.slice(0, 240),
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
-        });
-      }
+        },
+        { settlementStatus: "failed", settledAt: nowIso },
+      );
+      await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        errMsg,
+        params.paseo,
+        nowIso,
+      );
+      return;
     }
+    const callbackThreadId = callbackTarget.threadId;
+    this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
+    try {
+      await this.sendAutomatedMessage(bot.id, lines.join("\n"), params.paseo, {
+        threadId: callbackThreadId,
+        strictThreadId: true,
+      });
+      this.memoryStore.recordTriggerRun({
+        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+        botId: bot.id,
+        source: "event",
+        triggerId,
+        status: "queued",
+        summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
+          0,
+          240,
+        ),
+        threadId: callbackThreadId,
+        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+        createdAt: nowIso,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
+      this.memoryStore.recordTriggerRun({
+        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+        botId: bot.id,
+        source: "event",
+        triggerId,
+        status: "failed",
+        summary: errMsg.slice(0, 240),
+        threadId: callbackThreadId,
+        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+        createdAt: nowIso,
+      });
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        { ...updatedDispatch, sourceThreadId: callbackThreadId },
+        errMsg,
+        params.paseo,
+        nowIso,
+      );
+    }
+  }
+
+  getLastOrphanSweepMs(): number {
+    return this.lastOrphanSweepMs;
+  }
+
+  getOrphanSweepCount(): number {
+    return this.orphanSweepCount;
   }
 
   async handleDispatchedAgentClosedOrArchived(
     agentId: string,
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
+    options?: { dispatchId?: string | null },
   ): Promise<void> {
-    const active = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+    const normalizedDispatchId = options?.dispatchId?.trim() || null;
+    const allActive = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+    const active = normalizedDispatchId
+      ? allActive.filter((d) => d.dispatchId === normalizedDispatchId)
+      : allActive;
     if (active.length === 0) {
       return;
     }
     const nowIso = new Date(nowMs).toISOString();
     for (const dispatch of active) {
-      this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+      const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
         status: "closed",
         completedAt: nowIso,
         updatedAt: nowIso,
-      });
-      if (!dispatch.notifyOnComplete || !paseo?.agents?.ref) {
+      }) ?? { ...dispatch, status: "closed" as const };
+      if (!dispatch.notifyOnComplete) {
+        continue;
+      }
+      if (!paseo?.agents?.ref) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          "Paseo agents API is unavailable",
+          paseo,
+          nowIso,
+        );
         continue;
       }
       const bot = this.botStore.getBot(dispatch.sourceBotId);
       if (!bot) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Source bot '${dispatch.sourceBotId}' was not found`,
+          paseo,
+          nowIso,
+        );
         continue;
       }
       const triggerId = `dispatch:${dispatch.dispatchId}`;
       const scheduler = this.getScheduler?.();
       if (scheduler) {
-        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
+        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
+          skipHourlyRateLimit: true,
+        });
         if (blocked) {
+          await this.dispatchWakeupHooks?.onUnavailable?.(
+            updatedDispatch,
+            blocked.summary || `Blocked by guardrail (${blocked.status})`,
+            paseo,
+            nowIso,
+          );
           continue;
         }
       } else if (bot.guardrails.pausedByGuardrail) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Bot '${bot.id}' is paused by guardrail`,
+          paseo,
+          nowIso,
+        );
         continue;
       }
       if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
@@ -3404,15 +5461,33 @@ export class BotRuntime {
         "Status: closed",
         "Summary: Target agent was closed or archived before completing its active turn.",
       ];
-      try {
-        await this.sendAutomatedMessage(
-          bot.id,
-          lines.join("\n"),
-          paseo,
-          dispatch.sourceThreadId
-            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
-            : undefined,
+      const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
+      if (callbackTarget.kind === "missing") {
+        const errMsg = `Dispatch close callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+            botId: bot.id,
+            source: "event",
+            triggerId,
+            status: "failed",
+            summary: errMsg.slice(0, 240),
+            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+            createdAt: nowIso,
+          },
+          { settlementStatus: "failed", settledAt: nowIso },
         );
+        await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
+        await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
+        continue;
+      }
+      const callbackThreadId = callbackTarget.threadId;
+      this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
+      try {
+        await this.sendAutomatedMessage(bot.id, lines.join("\n"), paseo, {
+          threadId: callbackThreadId,
+          strictThreadId: true,
+        });
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
@@ -3420,20 +5495,750 @@ export class BotRuntime {
           triggerId,
           status: "queued",
           summary: `Dispatched agent ${dispatch.targetAgentId} closed/archived`.slice(0, 240),
+          threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
           source: "event",
           triggerId,
           status: "failed",
-          summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          summary: errMsg.slice(0, 240),
+          threadId: callbackThreadId,
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          { ...updatedDispatch, sourceThreadId: callbackThreadId },
+          errMsg,
+          paseo,
+          nowIso,
+        );
       }
+    }
+  }
+
+  async sweepOrphanRunningDispatches(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+    options?: {
+      liveMap?: Map<string, SweepLiveAgentInfo>;
+      excludeDispatchIds?: ReadonlySet<string>;
+      activeDelegationThreadIds?: ReadonlySet<string>;
+      daemonStartedAtMs?: number;
+    },
+  ): Promise<{ scanned: number; recovered: number; silent: number; notified: number }> {
+    if (this.orphanDispatchSweepInFlight || !paseo || (!options?.liveMap && !paseo.agents?.list)) {
+      return { scanned: 0, recovered: 0, silent: 0, notified: 0 };
+    }
+
+    this.orphanDispatchSweepInFlight = true;
+    try {
+      this.lastOrphanSweepMs = nowMs;
+      this.orphanSweepCount += 1;
+
+      const effectiveActiveDelegationThreadIds =
+        options?.activeDelegationThreadIds ??
+        new Set(this.memoryStore.listAllActiveDelegations(200).map((d) => d.botThreadId));
+      const allRunning = this.memoryStore.listAllRunningDispatches(200);
+      const candidates = allRunning.filter((dsp) => {
+        if (options?.excludeDispatchIds?.has(dsp.dispatchId)) {
+          return false;
+        }
+        if (dsp.sourceThreadId && effectiveActiveDelegationThreadIds.has(dsp.sourceThreadId)) {
+          return false;
+        }
+        return true;
+      });
+      if (candidates.length === 0) {
+        return { scanned: 0, recovered: 0, silent: 0, notified: 0 };
+      }
+
+      const liveMap =
+        options?.liveMap ?? (await listLiveAgentsForSweep(paseo, "Orphan dispatch sweep"));
+      if (!liveMap) {
+        return { scanned: candidates.length, recovered: 0, silent: 0, notified: 0 };
+      }
+
+      const effectiveDaemonStartedAtMs = options?.daemonStartedAtMs ?? this.daemonStartedAtMs;
+      const nowIso = new Date(nowMs).toISOString();
+      let recovered = 0;
+      let silent = 0;
+      let notified = 0;
+
+      for (const dsp of candidates) {
+        let liveTarget = liveMap.get(dsp.targetAgentId);
+        if (!liveTarget && dsp.targetAgentId.length >= 6) {
+          let prefixMatch: SweepLiveAgentInfo | undefined;
+          let matchCount = 0;
+          for (const [id, info] of liveMap) {
+            if (id.startsWith(dsp.targetAgentId)) {
+              prefixMatch = info;
+              matchCount += 1;
+              if (matchCount > 1) break;
+            }
+          }
+          if (matchCount === 1 && prefixMatch) {
+            liveTarget = prefixMatch;
+          }
+        }
+        if (!liveTarget) {
+          const confirmed = await confirmMissingAgentForSweep(
+            dsp.targetAgentId,
+            paseo,
+            "Orphan dispatch sweep",
+          );
+          if (confirmed.kind === "uncertain") {
+            continue;
+          }
+          if (confirmed.kind === "alive") {
+            liveTarget = confirmed.info;
+            liveMap.set(dsp.targetAgentId, confirmed.info);
+          }
+        }
+
+        let targetTerminalKind: "closed" | "completed" | null = null;
+        if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
+          targetTerminalKind = "closed";
+        } else if (
+          liveTarget.status === "idle" &&
+          !isLiveAgentActive(liveTarget) &&
+          isIsoBeforeMs(dsp.createdAt, effectiveDaemonStartedAtMs) &&
+          (!liveTarget.lastActivityAt ||
+            isIsoBeforeMs(liveTarget.lastActivityAt, effectiveDaemonStartedAtMs))
+        ) {
+          targetTerminalKind = "completed";
+        }
+        if (!targetTerminalKind) {
+          continue;
+        }
+
+        const sourceBot = this.botStore.getBot(dsp.sourceBotId);
+        const sourceThread = dsp.sourceThreadId
+          ? (this.memoryStore.getThread(dsp.sourceThreadId) ?? null)
+          : null;
+        let shouldSilentClose =
+          !dsp.notifyOnComplete ||
+          !sourceBot ||
+          !dsp.sourceThreadId ||
+          !sourceThread ||
+          sourceThread.archivedAt != null ||
+          sourceThread.botId !== dsp.sourceBotId ||
+          sourceThread.kind === "delegation";
+
+        if (!shouldSilentClose && sourceThread) {
+          let liveSource = liveMap.get(sourceThread.agentId);
+          if (!liveSource) {
+            const confirmedSource = await confirmMissingAgentForSweep(
+              sourceThread.agentId,
+              paseo,
+              "Orphan dispatch sweep",
+            );
+            if (confirmedSource.kind === "uncertain") {
+              continue;
+            }
+            if (confirmedSource.kind === "alive") {
+              liveSource = confirmedSource.info;
+              liveMap.set(sourceThread.agentId, confirmedSource.info);
+            } else {
+              shouldSilentClose = true;
+            }
+          }
+          if (liveSource?.archivedAt) {
+            shouldSilentClose = true;
+          }
+        }
+
+        if (shouldSilentClose) {
+          const resultSummary =
+            targetTerminalKind === "closed"
+              ? "Orphan dispatch target agent was closed, archived, or missing; silently reconciled."
+              : "Orphan dispatch target agent finished prior to daemon restart; silently reconciled.";
+          this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+            status: targetTerminalKind,
+            resultSummary,
+            completedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          this.memoryStore.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
+          this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
+          recovered += 1;
+          silent += 1;
+          continue;
+        }
+
+        if (targetTerminalKind === "closed") {
+          await this.handleDispatchedAgentClosedOrArchived(dsp.targetAgentId, paseo, nowMs, {
+            dispatchId: dsp.dispatchId,
+          });
+        } else {
+          await this.handleDispatchedAgentTurnAfter({
+            agentId: dsp.targetAgentId,
+            dispatchId: dsp.dispatchId,
+            workspaceId: dsp.workspaceId,
+            outcomeKind: "completed",
+            stopKind: "completed",
+            asksUser: false,
+            resultSummary:
+              "Dispatched agent finished prior to daemon restart; inspect workspace/thread for full output.",
+            paseo,
+            nowMs,
+          });
+        }
+        const after = this.memoryStore.getBotDispatch(dsp.dispatchId);
+        if (after && after.status !== "running") {
+          this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
+          recovered += 1;
+          if (after.callbackDelivered) {
+            notified += 1;
+          }
+        }
+      }
+
+      return { scanned: candidates.length, recovered, silent, notified };
+    } finally {
+      this.orphanDispatchSweepInFlight = false;
+    }
+  }
+
+  private ensureActiveRunTargetsHydrated(nowMs: number): void {
+    if (this.activeRunTargetsHydrated) {
+      return;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const targets = this.memoryStore.listActiveRunTargetsSince(sinceIso);
+    for (const target of targets) {
+      const threadId = target.threadId?.trim();
+      if (threadId) {
+        this.activeRunThreadIds.add(threadId);
+      }
+      const agentId = target.agentId?.trim();
+      if (agentId) {
+        this.activeRunAgentIds.add(agentId);
+      }
+    }
+    this.activeRunTargetsHydrated = true;
+  }
+
+  registerActiveRunTarget(threadId?: string | null, agentId?: string | null): void {
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      this.activeRunThreadIds.add(trimmedThread);
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      this.activeRunAgentIds.add(trimmedAgent);
+    }
+  }
+
+  refreshActiveRunTarget(
+    threadId?: string | null,
+    agentId?: string | null,
+    nowMs: number = Date.now(),
+  ): void {
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      if (this.memoryStore.hasActiveScheduleRunForThread(trimmedThread, sinceIso)) {
+        this.activeRunThreadIds.add(trimmedThread);
+      } else {
+        this.activeRunThreadIds.delete(trimmedThread);
+      }
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      if (this.memoryStore.hasActiveScheduleRunForAgent(trimmedAgent, sinceIso)) {
+        this.activeRunAgentIds.add(trimmedAgent);
+      } else {
+        this.activeRunAgentIds.delete(trimmedAgent);
+      }
+    }
+  }
+
+  private hasActiveRunTarget(
+    threadId: string | null,
+    agentId: string | null,
+    nowMs: number,
+  ): boolean {
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    return Boolean(
+      (threadId && this.activeRunThreadIds.has(threadId)) ||
+      (agentId && this.activeRunAgentIds.has(agentId)),
+    );
+  }
+
+  async settleScheduledRun(params: {
+    runId: string;
+    botId: string;
+    scheduleId: string;
+    scheduleName?: string | null;
+    source: BotTriggerSource;
+    status: ScheduledRunSettlementStatus;
+    resultSummary?: string | null;
+    errorMessage?: string | null;
+    threadId?: string | null;
+    threadTitle?: string | null;
+    agentId?: string | null;
+    alreadyPersisted?: boolean;
+    nowMs?: number;
+  }): Promise<{ notified: boolean }> {
+    if ((params.source !== "schedule" && params.source !== "manual") || !params.runId.trim()) {
+      return { notified: false };
+    }
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const isTerminal = params.status !== "waiting_permission";
+    const existingRun = this.memoryStore.getTriggerRunTracking(params.runId);
+    const bot = this.botStore.getBot(params.botId);
+    const schedule = bot?.schedules.find((s) => s.id === params.scheduleId);
+    const scheduleName = schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
+    let resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
+    if (!resolvedThreadId && (schedule?.threadMode ?? "dedicated") === "dedicated") {
+      const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
+      resolvedThreadId = this.memoryStore.getThread(deterministicId)?.threadId ?? null;
+    }
+    const thread = resolvedThreadId ? this.memoryStore.getThread(resolvedThreadId) : null;
+    const resolvedThreadTitle =
+      params.threadTitle?.trim() || thread?.title?.trim() || existingRun?.threadTitle || null;
+    const resolvedAgentId =
+      params.agentId?.trim() || existingRun?.agentId || thread?.agentId || null;
+    const rawSummary =
+      params.status === "failed"
+        ? params.errorMessage?.trim() || params.resultSummary?.trim() || null
+        : params.resultSummary?.trim() || params.errorMessage?.trim() || null;
+    const settledSummary = formatSettledTriggerRunSummary(
+      scheduleName,
+      params.status,
+      rawSummary,
+      params.source,
+    );
+
+    if (!params.alreadyPersisted) {
+      if (!existingRun) {
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: params.runId,
+            botId: params.botId,
+            source: params.source,
+            triggerId: params.scheduleId,
+            status: params.status === "failed" ? "failed" : "queued",
+            summary: settledSummary,
+            createdAt: nowIso,
+          },
+          {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            settlementStatus: params.status,
+            settledAt: isTerminal ? nowIso : null,
+          },
+        );
+      } else {
+        const updated = this.memoryStore.updateTriggerRunSettlement(params.runId, {
+          settlementStatus: params.status,
+          summary: settledSummary,
+          threadId: resolvedThreadId,
+          threadTitle: resolvedThreadTitle,
+          agentId: resolvedAgentId,
+          ...(isTerminal ? { settledAt: nowIso } : {}),
+        });
+        if (!updated) {
+          if (isTerminal) {
+            this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+          }
+          return { notified: false };
+        }
+      }
+    }
+
+    if (!isTerminal) {
+      this.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+    } else {
+      this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+      if (
+        (existingRun?.threadId && existingRun.threadId !== resolvedThreadId) ||
+        (existingRun?.agentId && existingRun.agentId !== resolvedAgentId)
+      ) {
+        this.refreshActiveRunTarget(
+          existingRun?.threadId !== resolvedThreadId ? existingRun?.threadId : null,
+          existingRun?.agentId !== resolvedAgentId ? existingRun?.agentId : null,
+          nowMs,
+        );
+      }
+    }
+
+    if (!isTerminal || params.source !== "schedule") {
+      return { notified: false };
+    }
+
+    if (!bot || !schedule || !this.botNotifier) {
+      return { notified: false };
+    }
+    const enabledRosterIds = new Set(
+      this.getRosterMembers()
+        .filter((m) => m.enabled !== false)
+        .map((m) => m.id.trim())
+        .filter((id) => id.length > 0),
+    );
+    const targetMemberIds = Array.from(
+      new Set(
+        (schedule.notifyMemberIds ?? [])
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && enabledRosterIds.has(id)),
+      ),
+    ).slice(0, 20);
+    if (targetMemberIds.length === 0) {
+      return { notified: false };
+    }
+    if (!this.memoryStore.claimTriggerRunNotification(params.runId, nowIso)) {
+      return { notified: false };
+    }
+
+    const statusLabel = formatScheduledRunStatusLabel(params.status);
+    const title = truncateCodePoints(`「${scheduleName}」 · ${statusLabel}`, 120);
+    const body = buildScheduledRunNotificationBody({
+      rawSummary,
+      fallbackLabel: statusLabel,
+      threadTitle: resolvedThreadTitle,
+      threadId: resolvedThreadId,
+      targetMemberIds,
+    });
+    const severity = schedule.notifySeverity ?? "info";
+
+    let inAppSent = false;
+    let webhookCount = 0;
+    try {
+      const res = await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title,
+        body,
+        severity,
+        targetMemberIds,
+        threadId: resolvedThreadId,
+      });
+      inAppSent = res.inAppSent;
+      webhookCount = res.webhookResults.length;
+      if (!inAppSent) {
+        console.warn(
+          `[TeamCollab] Scheduled run '${params.runId}' notification was not delivered in-app.`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        `[TeamCollab] Failed to deliver scheduled run '${params.runId}' notification:`,
+        error,
+      );
+    }
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "handoff",
+        action: "bot.schedule.notify",
+        riskLevel: severity === "urgent" ? "medium" : "info",
+        actorSource: "system",
+        actorId: `bot:${bot.id}`,
+        actorName: bot.name,
+        summary: inAppSent
+          ? `Scheduled run '${params.runId}' (${scheduleName}) notified teammates: ${statusLabel}`
+          : `Scheduled run '${params.runId}' (${scheduleName}) skipped/failed to notify teammates: ${statusLabel}`,
+        detail: JSON.stringify({
+          runId: params.runId,
+          scheduleId: params.scheduleId,
+          status: params.status,
+          severity,
+          targetMemberIds,
+          inAppSent,
+          webhookCount,
+        }),
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+    return { notified: inAppSent };
+  }
+
+  async handleScheduledRunTurnAfter(params: {
+    botId?: string | null;
+    botAgentId: string;
+    threadId?: string | null;
+    outcomeKind: string;
+    stopKind: string;
+    asksUser: boolean;
+    promptText?: string | null;
+    resultSummary?: string | null;
+    errorMessage?: string | null;
+    nowMs?: number;
+  }): Promise<{ settledRunId: string | null; notified: boolean }> {
+    const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
+    const trimmedThreadId = params.threadId?.trim() || "";
+    const trimmedAgentId = params.botAgentId.trim();
+    const nowMs = params.nowMs ?? Date.now();
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    let matched: BotTrackedTriggerRunRow | null = null;
+    let matchedScheduleName: string | null = null;
+
+    if (!trimmedPrompt) {
+      if (!trimmedThreadId) {
+        return { settledRunId: null, notified: false };
+      }
+      this.ensureActiveRunTargetsHydrated(nowMs);
+      if (!this.activeRunThreadIds.has(trimmedThreadId)) {
+        return { settledRunId: null, notified: false };
+      }
+      const threadCandidates = this.memoryStore.listActiveScheduleRunsByThreadId(
+        trimmedThreadId,
+        sinceIso,
+      );
+      if (threadCandidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId, null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
+      const dedicatedCandidate =
+        threadCandidates.find(
+          (row) => row.threadId === trimmedThreadId && row.delivery === "dedicated",
+        ) ?? null;
+      if (!dedicatedCandidate || !dedicatedCandidate.triggerId) {
+        console.warn(
+          `[TeamCollab] Turn on thread '${trimmedThreadId}' missing promptText; refusing to claim non-dedicated active run(s).`,
+        );
+        return { settledRunId: null, notified: false };
+      }
+      matched = dedicatedCandidate;
+      matchedScheduleName =
+        this.botStore
+          .getBot(dedicatedCandidate.botId)
+          ?.schedules.find((s) => s.id === dedicatedCandidate.triggerId)
+          ?.name?.trim() || null;
+    } else {
+      const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
+      if (!tag) {
+        return { settledRunId: null, notified: false };
+      }
+      if (!this.hasActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs)) {
+        return { settledRunId: null, notified: false };
+      }
+      const expectedSource: "schedule" | "manual" =
+        tag.kind === "scheduled" ? "schedule" : "manual";
+      const candidates: BotTrackedTriggerRunRow[] = [];
+      const seenRunIds = new Set<string>();
+      const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+        for (const row of rows) {
+          if (!seenRunIds.has(row.runId)) {
+            seenRunIds.add(row.runId);
+            candidates.push(row);
+          }
+        }
+      };
+      if (trimmedThreadId) {
+        addCandidates(
+          this.memoryStore.listActiveScheduleRunsByThreadId(
+            trimmedThreadId,
+            sinceIso,
+            expectedSource,
+          ),
+        );
+      }
+      addCandidates(
+        this.memoryStore.listActiveScheduleRunsByAgentId(
+          params.botAgentId,
+          sinceIso,
+          expectedSource,
+        ),
+      );
+      if (candidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
+
+      for (const candidate of candidates) {
+        if (candidate.source !== expectedSource || !candidate.triggerId) {
+          continue;
+        }
+        if (tag.kind === "manual" && tag.name === null) {
+          if (candidate.triggerId === "manual") {
+            matched = candidate;
+            matchedScheduleName = "manual";
+            break;
+          }
+          continue;
+        }
+        const schedule = this.botStore
+          .getBot(candidate.botId)
+          ?.schedules.find((s) => s.id === candidate.triggerId);
+        let name = schedule?.name?.trim() ?? "";
+        if (
+          !name &&
+          candidate.source === "manual" &&
+          candidate.threadTitle?.startsWith("Auto · ")
+        ) {
+          name = candidate.threadTitle.slice("Auto · ".length).trim();
+        }
+        if (name && name === tag.name) {
+          matched = candidate;
+          matchedScheduleName = name;
+          break;
+        }
+      }
+    }
+    if (!matched || !matched.triggerId) {
+      return { settledRunId: null, notified: false };
+    }
+    let status: ScheduledRunSettlementStatus = "failed";
+    if (params.asksUser || params.stopKind === "asks_user") {
+      status = "needs_input";
+    } else if (params.outcomeKind === "completed") {
+      status = "completed";
+    } else if (params.outcomeKind === "canceled") {
+      status = "canceled";
+    }
+    const res = await this.settleScheduledRun({
+      runId: matched.runId,
+      botId: matched.botId,
+      scheduleId: matched.triggerId,
+      scheduleName: matchedScheduleName,
+      source: matched.source,
+      status,
+      resultSummary: params.resultSummary,
+      errorMessage: params.errorMessage,
+      threadId: trimmedThreadId || matched.threadId,
+      threadTitle: matched.threadTitle,
+      agentId: params.botAgentId,
+      nowMs,
+    });
+    return { settledRunId: matched.runId, notified: res.notified };
+  }
+
+  async handleScheduledRunPermissionRequested(
+    botAgentId: string,
+    summary?: string | null,
+    nowMs: number = Date.now(),
+  ): Promise<{ settledRunId: string | null; notified: boolean }> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return { settledRunId: null, notified: false };
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return { settledRunId: null, notified: false };
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const active =
+      this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso)[0] ?? null;
+    if (!active || !active.triggerId) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
+      return { settledRunId: null, notified: false };
+    }
+    const res = await this.settleScheduledRun({
+      runId: active.runId,
+      botId: active.botId,
+      scheduleId: active.triggerId,
+      source: active.source,
+      status: "waiting_permission",
+      resultSummary: summary ?? "Scheduled run is waiting for permission approval.",
+      threadId: active.threadId,
+      threadTitle: active.threadTitle,
+      agentId: trimmedAgentId,
+      nowMs,
+    });
+    return { settledRunId: active.runId, notified: res.notified };
+  }
+
+  async handleScheduledRunAgentClosedOrArchived(
+    botAgentId: string,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return;
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso);
+    if (activeRuns.length === 0) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
+      return;
+    }
+    for (const run of activeRuns) {
+      if (!run.triggerId) {
+        continue;
+      }
+      await this.settleScheduledRun({
+        runId: run.runId,
+        botId: run.botId,
+        scheduleId: run.triggerId,
+        source: run.source,
+        status: "failed",
+        errorMessage: "Bot agent closed or archived before scheduled run completed.",
+        threadId: run.threadId,
+        threadTitle: run.threadTitle,
+        agentId: trimmedAgentId,
+        nowMs,
+      });
+    }
+  }
+
+  async inspectLiveAgentBusyState(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<{ available: boolean; busy: boolean; status: string | null; waitingOn: number }> {
+    const cleanId = agentId.trim();
+    if (!cleanId || !paseo?.agents?.ref) {
+      return { available: false, busy: false, status: null, waitingOn: 0 };
+    }
+    try {
+      const ref = paseo.agents.ref(cleanId) as {
+        refresh?: () => Promise<unknown>;
+        current?: () => unknown;
+      };
+      let raw: unknown = null;
+      if (typeof ref?.refresh === "function") {
+        const refreshed = await ref.refresh().catch(() => null);
+        if (refreshed && typeof refreshed === "object") {
+          raw = "agent" in refreshed ? (refreshed as { agent?: unknown }).agent : refreshed;
+        }
+      }
+      if (!raw && typeof ref?.current === "function") {
+        raw = ref.current();
+      }
+      if (!raw || typeof raw !== "object") {
+        return { available: false, busy: false, status: null, waitingOn: 0 };
+      }
+      const ag = raw as {
+        status?: unknown;
+        waitingOn?: unknown;
+        localWaitingOn?: unknown;
+        backgroundWork?: unknown;
+      };
+      const backgroundWorkCount =
+        ag.backgroundWork && typeof ag.backgroundWork === "object"
+          ? toNonNegCount((ag.backgroundWork as { count?: unknown }).count)
+          : 0;
+      const status =
+        typeof ag.status === "string" && ag.status.trim().length > 0
+          ? ag.status.trim().toLowerCase()
+          : null;
+      const waitingOn = Math.max(
+        toNonNegCount(ag.waitingOn),
+        toNonNegCount(ag.localWaitingOn),
+        backgroundWorkCount,
+      );
+      return {
+        available: true,
+        busy: isLiveAgentBusy({ status, waitingOn }),
+        status,
+        waitingOn,
+      };
+    } catch {
+      return { available: false, busy: false, status: null, waitingOn: 0 };
     }
   }
 
@@ -4087,6 +6892,12 @@ export class BotRuntime {
           .filter((tool) => !disabledTools.has(tool.name))
       : [];
 
+    const sourceThread = sourceThreadId ? this.memoryStore.getThread(sourceThreadId) : null;
+    const triggeredByMemberId =
+      bot.scope === "team"
+        ? sourceThread?.createdByMemberId?.trim() || null
+        : bot.ownerMemberId?.trim() || null;
+
     const builtinTools = allowTools
       ? createBotBuiltinTools({
           bot,
@@ -4102,9 +6913,12 @@ export class BotRuntime {
           getPolicies: this.getPolicies,
           onWorkspaceAssigned: this.onWorkspaceAssigned,
           sourceThreadId,
+          triggeredByMemberId,
           executeWorkspaceHandoff: this.executeWorkspaceHandoff,
           addWorkspaceHandoffAnnotation: this.addWorkspaceHandoffAnnotation,
           disabledTools,
+          modelRouter: this.modelRouter,
+          getHostModelRoutingSettings: this.getHostModelRoutingSettings,
         })
       : [];
 
@@ -4128,10 +6942,6 @@ export class BotRuntime {
       TEAM_COLLAB_BOT_SCOPE: bot.scope,
     };
 
-    const nextAppendSystemPrompt = nextPromptBlock
-      ? [...(payload.request.appendSystemPrompt ?? []), nextPromptBlock]
-      : payload.request.appendSystemPrompt;
-
     const nextTools =
       combinedInjectedTools.length > 0
         ? [...(payload.request.tools ?? []), ...combinedInjectedTools]
@@ -4145,28 +6955,118 @@ export class BotRuntime {
           }
         : payload.request.mcpServers;
 
+    let finalMcpServers = nextMcpServers;
+    let finalPromptBlock = nextPromptBlock;
+
+    const isInternalRequest = (payload.request as { internal?: unknown }).internal === true;
+    if (
+      this.hubLeaseBroker &&
+      payload.request.purpose !== "history" &&
+      !isInternalRequest &&
+      bot.hubBinding?.state === "attached"
+    ) {
+      const boundHubUrl = normalizeHubBaseUrl(bot.hubBinding.hubUrl);
+      const boundHubOrigin = boundHubUrl
+        ? getHttpMcpOrigin({ type: "http", url: boundHubUrl })
+        : null;
+      if (boundHubUrl && boundHubOrigin) {
+        const requestedScopes = resolveHubLeaseScopesForBot({
+          bot,
+          boundHubOrigin,
+          mcpServers,
+          attachedMcpServers,
+          requestMcpServers: allowMcp ? payload.request.mcpServers : undefined,
+        });
+        if (requestedScopes.length > 0) {
+          const leaseMemberId = (
+            bot.scope === "team" ? (triggeredByMemberId ?? bot.ownerMemberId) : bot.ownerMemberId
+          ).trim();
+          const maxCostUsd =
+            bot.guardrails.dailyBudgetUsd > 0 ? Math.min(1000, bot.guardrails.dailyBudgetUsd) : 5;
+          let leaseResult: HubLeaseResult;
+          try {
+            leaseResult = await this.hubLeaseBroker.resolveLease({
+              hubBinding: bot.hubBinding,
+              botId: bot.id,
+              memberId: leaseMemberId,
+              hostId: this.getHostId(),
+              scopes: requestedScopes,
+              maxCostUsd,
+              purpose: "agent.open.before",
+            });
+          } catch {
+            leaseResult = { status: "error", code: "LEASE_RESOLVE_EXCEPTION" };
+          }
+          if (leaseResult.status === "active") {
+            if (allowMcp && nextMcpServers) {
+              finalMcpServers = injectHubLeaseBearerHeader(
+                nextMcpServers,
+                boundHubOrigin,
+                leaseResult.token,
+              );
+            }
+          } else if (leaseResult.status !== "not_needed" && allowPrompt) {
+            const statusLine = formatHubLeaseDegradedStatusLine(leaseResult);
+            finalPromptBlock = finalPromptBlock
+              ? `${finalPromptBlock}\n\n${statusLine}`
+              : statusLine;
+          }
+        }
+      }
+    }
+
+    const nextAppendSystemPrompt = finalPromptBlock
+      ? [...(payload.request.appendSystemPrompt ?? []), finalPromptBlock]
+      : payload.request.appendSystemPrompt;
+
     return {
       ...payload.request,
       env: nextEnv,
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
       tools: nextTools,
-      mcpServers: nextMcpServers,
+      mcpServers: finalMcpServers,
     };
   }
 
   refreshLegacyLearningSchedules(locale?: string): number {
     let refreshedCount = 0;
     const nowIso = new Date().toISOString();
+    const toVersion = `v${BOT_LEARNING_PROMPT_VERSION}`;
     for (const bot of this.botStore.listBots()) {
+      const prevSchedule = bot.schedules.find(
+        (s) =>
+          s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID && isLegacyDefaultLearningPrompt(s.prompt),
+      );
       const { schedules, refreshed } = refreshLegacyLearningSchedule(bot, locale);
       if (!refreshed) {
         continue;
       }
+      const fromVersion = detectLegacyLearningPromptVersion(prevSchedule?.prompt);
       this.botStore.upsertBot({
         ...bot,
         schedules,
         updatedAt: nowIso,
       });
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.schedule.auto_refresh",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId: "system",
+          targetOwnerId: bot.ownerMemberId,
+          summary: `Auto-refreshed periodic-learning schedule for bot '${bot.id}' (${fromVersion} -> ${toVersion})`,
+          detail: JSON.stringify({
+            botId: bot.id,
+            scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            fromVersion,
+            toVersion,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
       refreshedCount += 1;
     }
     return refreshedCount;

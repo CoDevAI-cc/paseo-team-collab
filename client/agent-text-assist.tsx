@@ -7,6 +7,7 @@ import type {
   TeamCollabTextOptimizeOutput,
   TextOptimizeFieldKind,
 } from "../shared/contracts.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
 export interface AgentTextAssistProps {
@@ -39,6 +40,7 @@ export function AgentTextAssist({
   resetKey,
 }: AgentTextAssistProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
 
   const [expanded, setExpanded] = useState(false);
@@ -290,7 +292,7 @@ export function AgentTextAssist({
                 },
               ]}
             >
-              <Text style={styles.runBtnText}>
+              <Text style={[styles.runBtnText, { color: accentFg }]}>
                 {loading ? t("bots.aiOptimizeRunning") : t("bots.aiOptimizeRun")}
               </Text>
             </Pressable>
@@ -339,7 +341,7 @@ export function AgentTextAssist({
                 >
                   <Text
                     style={{
-                      color: onApplyAndSave ? theme.colors.foreground : "#ffffff",
+                      color: onApplyAndSave ? theme.colors.foreground : accentFg,
                       fontSize: 11,
                       fontWeight: onApplyAndSave ? "500" : "600",
                     }}
@@ -361,7 +363,7 @@ export function AgentTextAssist({
                       },
                     ]}
                   >
-                    <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+                    <Text style={{ color: accentFg, fontSize: 11, fontWeight: "600" }}>
                       {applyingSave ? t("bots.savingAction") : t("bots.aiOptimizeApplyAndSave")}
                     </Text>
                   </Pressable>
@@ -440,7 +442,6 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   runBtnText: {
-    color: "#ffffff",
     fontSize: 11,
     fontWeight: "600",
   },

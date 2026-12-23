@@ -455,6 +455,22 @@ export interface RawHostProviderModel {
   readonly thinkingOptions?: readonly RawHostProviderThinkingOption[] | null;
 }
 
+export interface RawHostProviderMode {
+  readonly id?: string | null;
+  readonly label?: string | null;
+  readonly isUnattended?: boolean | null;
+}
+
+export interface ProviderModeCapability {
+  readonly id: string;
+  readonly isUnattended?: boolean;
+}
+
+export interface ProviderModeCapabilities {
+  readonly modes: readonly ProviderModeCapability[] | null;
+  readonly defaultModeId: string | null;
+}
+
 export interface RawHostProviderSnapshotEntry {
   readonly id?: string | null;
   readonly provider?: string | null;
@@ -466,6 +482,55 @@ export interface RawHostProviderSnapshotEntry {
   readonly shownModels?: readonly string[] | null;
   readonly models?: readonly RawHostProviderModel[] | null;
   readonly modes?: unknown;
+  readonly availableModes?: unknown;
+  readonly defaultModeId?: string | null;
+  readonly defaultMode?: string | null;
+}
+
+/**
+ * Extracts normalized mode capabilities from a raw host provider snapshot entry.
+ * Preserves `modes: []` (providers with no dynamic modes such as `pi`) distinctly from `modes: null`.
+ */
+export function extractProviderModeCapabilities(
+  entry: RawHostProviderSnapshotEntry | null | undefined,
+): ProviderModeCapabilities {
+  if (!entry || typeof entry !== "object") {
+    return { modes: null, defaultModeId: null };
+  }
+  let rawDefault: string | null = null;
+  if (typeof entry.defaultModeId === "string" && entry.defaultModeId.trim()) {
+    rawDefault = entry.defaultModeId.trim();
+  } else if (typeof entry.defaultMode === "string" && entry.defaultMode.trim()) {
+    rawDefault = entry.defaultMode.trim();
+  }
+  let rawList: unknown[] | null = null;
+  if (Array.isArray(entry.availableModes)) {
+    rawList = entry.availableModes;
+  } else if (Array.isArray(entry.modes)) {
+    rawList = entry.modes;
+  }
+  if (!rawList) {
+    return { modes: null, defaultModeId: rawDefault };
+  }
+  const modes: ProviderModeCapability[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item === "string") {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      modes.push({ id });
+    } else if (item && typeof item === "object") {
+      const rec = item as RawHostProviderMode;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      modes.push(
+        typeof rec.isUnattended === "boolean" ? { id, isUnattended: rec.isUnattended } : { id },
+      );
+    }
+  }
+  return { modes, defaultModeId: rawDefault };
 }
 
 export interface RawHostProviderSnapshot {
@@ -759,4 +824,70 @@ export async function readProviderCatalogFromApi(
   }
 
   return catalog;
+}
+
+export interface ProviderModeCapabilitiesReader {
+  get(
+    paseo:
+      | { readonly providers?: { readonly snapshot?: () => Promise<unknown> } }
+      | null
+      | undefined,
+    providerSpec: string | null | undefined,
+  ): Promise<ProviderModeCapabilities | null>;
+  clear(): void;
+}
+
+/**
+ * Shared 30s-TTL, 2000ms-timeout reader for provider mode capabilities (decoded via
+ * `extractProviderSnapshotEntries`, never caching failed/timed-out snapshots).
+ */
+export function createProviderModeCapabilitiesReader(options?: {
+  readonly ttlMs?: number;
+  readonly timeoutMs?: number;
+}): ProviderModeCapabilitiesReader {
+  const ttlMs = options?.ttlMs ?? 30_000;
+  const timeoutMs = options?.timeoutMs ?? 2_000;
+  let cache: {
+    paseo: unknown;
+    fetchedAtMs: number;
+    byProvider: Map<string, ProviderModeCapabilities>;
+  } | null = null;
+
+  return {
+    async get(paseo, providerSpec) {
+      const cleanSpec = providerSpec?.trim() || "";
+      const providersObj = paseo?.providers;
+      const snapshotFn = providersObj?.snapshot;
+      if (!cleanSpec || !providersObj || typeof snapshotFn !== "function") {
+        return null;
+      }
+      const targetProvider = splitBotProviderSpec(cleanSpec).provider;
+      if (!targetProvider) {
+        return null;
+      }
+      const nowMs = Date.now();
+      if (cache && cache.paseo === paseo && nowMs - cache.fetchedAtMs < ttlMs) {
+        return cache.byProvider.get(targetProvider) ?? null;
+      }
+      const snapRes = await withTimeoutResult(
+        Promise.resolve().then(() => snapshotFn.call(providersObj)),
+        timeoutMs,
+      );
+      if (snapRes.timedOut || !snapRes.value) {
+        return null;
+      }
+      const entries = extractProviderSnapshotEntries(snapRes.value as RawHostProviderSnapshot);
+      const byProvider = new Map<string, ProviderModeCapabilities>();
+      for (const entry of entries) {
+        const providerId = entry.provider?.trim() || entry.id?.trim() || "";
+        if (!providerId) continue;
+        byProvider.set(providerId, extractProviderModeCapabilities(entry));
+      }
+      cache = { paseo, fetchedAtMs: Date.now(), byProvider };
+      return byProvider.get(targetProvider) ?? null;
+    },
+    clear() {
+      cache = null;
+    },
+  };
 }

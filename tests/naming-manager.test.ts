@@ -82,6 +82,7 @@ function createMockPaseo(options?: {
   const createdWsAgents: Array<{ workspaceId: string; opts: Record<string, unknown> }> = [];
   const archivedAgentIds: string[] = [];
   const archivedWorkspaceIds: string[] = [];
+  const archivedWorkspaceCalls: Array<{ id: string; options?: unknown }> = [];
   const agentSdkSetTitleCalls: Array<{ agentId: string; title: string }> = [];
   const projectList = options?.projects ?? [
     {
@@ -178,8 +179,9 @@ function createMockPaseo(options?: {
         entries: Array.from(workspaces.values()),
         pageInfo: { hasMore: false, nextCursor: null },
       }),
-      archive: async (id: string) => {
+      archive: async (id: string, opts?: unknown) => {
         archivedWorkspaceIds.push(id);
+        archivedWorkspaceCalls.push({ id, options: opts });
         const ws = workspaces.get(id);
         if (ws) ws.archivingAt = "2026-12-04T00:00:00.000Z";
         return {
@@ -216,8 +218,9 @@ function createMockPaseo(options?: {
           ws.labels = Array.from(set);
           return { labels: ws.labels };
         },
-        archive: async () => {
+        archive: async (opts?: unknown) => {
           archivedWorkspaceIds.push(id);
+          archivedWorkspaceCalls.push({ id, options: opts });
           const ws = workspaces.get(id);
           if (ws) ws.archivingAt = "2026-12-04T00:00:00.000Z";
           return {
@@ -350,6 +353,7 @@ function createMockPaseo(options?: {
     createdWsAgents,
     archivedAgentIds,
     archivedWorkspaceIds,
+    archivedWorkspaceCalls,
     agentSdkSetTitleCalls,
   };
 }
@@ -1916,6 +1920,10 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     expect(cacheMock.createdBgAgents).toHaveLength(2);
     expect(cacheMock.archivedAgentIds).toHaveLength(2);
     expect(cacheMock.archivedWorkspaceIds).toEqual(["bg_ws_1", "bg_ws_2"]);
+    expect(cacheMock.archivedWorkspaceCalls).toEqual([
+      { id: "bg_ws_1", options: { force: true } },
+      { id: "bg_ws_2", options: { force: true } },
+    ]);
 
     // Second call with same provider must omit outputSchema from the start (only 1 agent created)
     const secondRes = await manager.previewNaming(
@@ -1931,6 +1939,11 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     expect("outputSchema" in (cacheMock.createdBgAgents[2] ?? {})).toBe(false);
     expect(cacheMock.archivedAgentIds).toHaveLength(3);
     expect(cacheMock.archivedWorkspaceIds).toEqual(["bg_ws_1", "bg_ws_2", "bg_ws_3"]);
+    expect(cacheMock.archivedWorkspaceCalls).toEqual([
+      { id: "bg_ws_1", options: { force: true } },
+      { id: "bg_ws_2", options: { force: true } },
+      { id: "bg_ws_3", options: { force: true } },
+    ]);
 
     // 2. Timeout / rejection in waitForFinish still cleans up both agent and transient workspace in finally
     const timeoutMock = createMockPaseo({
@@ -1952,6 +1965,9 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     expect(timeoutRes.degradedReason).toBe("waitForFinish timed out");
     expect(timeoutMock.archivedAgentIds).toHaveLength(1);
     expect(timeoutMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+    expect(timeoutMock.archivedWorkspaceCalls).toEqual([
+      { id: "bg_ws_1", options: { force: true } },
+    ]);
 
     // 3. If agents.create throws after creating an agent/workspace on daemon, finally recovers via agents.ref(id).refresh()
     const partialThrowMock = createMockPaseo({
@@ -1973,6 +1989,9 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     expect(partialRes.sourceKind).toBe("fallback");
     expect(partialThrowMock.archivedAgentIds).toHaveLength(1);
     expect(partialThrowMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+    expect(partialThrowMock.archivedWorkspaceCalls).toEqual([
+      { id: "bg_ws_1", options: { force: true } },
+    ]);
 
     manager.dispose();
   });

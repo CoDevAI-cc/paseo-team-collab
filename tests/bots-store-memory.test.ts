@@ -438,11 +438,31 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 6 (Phase 1 primary thread unique constraint + Phase 2 task schema)
+      // Verify PRAGMA user_version = 13 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column + v12 bot_emitted_pr_events table + v13 outbound ledger caller cols & indexes)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(14);
+      const triggerRunCols = (
+        checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(triggerRunCols).toEqual(
+        expect.arrayContaining([
+          "thread_id",
+          "thread_title",
+          "agent_id",
+          "delivery",
+          "fallback_reason",
+          "settlement_status",
+          "settled_at",
+          "notified_at",
+        ]),
+      );
+      expect(
+        checkVerDb
+          .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='bot_schedule_runs'`)
+          .get(),
+      ).toBeUndefined();
       const delegationCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -538,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(14);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -624,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(14);
       expect(() =>
         verifyDb
           .prepare(
@@ -808,5 +828,2027 @@ describe("BotStore and BotMemoryStore", () => {
     } finally {
       fs.rmSync(migDir, { recursive: true, force: true });
     }
+  });
+
+  it("migrates v6 task schema to v9 idempotently with reconcile and last_terminal_at columns", () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-v9-mig-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      fs.mkdirSync(migStore.botsRootDir, { recursive: true });
+      const rawDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      rawDb.exec(`
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          blocked_reason TEXT,
+          openspec_ref TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, kind, target_id)
+        );
+        INSERT INTO bot_tasks (
+          task_id, root_task_id, title, owner_bot_id, status, created_at, updated_at
+        ) VALUES (
+          'tsk_legacy_v6', 'tsk_legacy_v6', 'Legacy V6 Task', 'bot-v6', 'in_progress',
+          '2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z'
+        );
+        INSERT INTO bot_task_links (
+          link_id, task_id, kind, target_id, relation, created_at
+        ) VALUES (
+          'lnk_legacy_v6', 'tsk_legacy_v6', 'agent', 'ag_legacy_v6', 'executes',
+          '2026-12-10T00:00:00.000Z'
+        );
+        PRAGMA user_version = 6;
+      `);
+      rawDb.close();
+
+      // First migration pass
+      const mem1 = new BotMemoryStore(migStore);
+      const task1 = mem1.getTask("tsk_legacy_v6");
+      expect(task1?.title).toBe("Legacy V6 Task");
+      expect(task1?.lastReconcileFingerprint).toBeNull();
+      expect(task1?.lastReconcileNudgedAt).toBeNull();
+      const links1 = mem1.listTaskLinks("tsk_legacy_v6");
+      expect(links1).toHaveLength(1);
+      expect(links1[0]?.lastTerminalAt).toBeUndefined();
+      expect(
+        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:00:00.000Z"),
+      ).toBe(true);
+      expect(
+        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:01:00.000Z"),
+      ).toBe(false);
+      expect(
+        mem1.markTaskLinksTerminalAt("agent", "ag_legacy_v6", "2026-12-10T05:00:00.000Z"),
+      ).toBe(1);
+      mem1.close();
+
+      // Second open is idempotent and preserves existing rows + claimed fingerprint
+      const mem2 = new BotMemoryStore(migStore);
+      expect(mem2.getTask("tsk_legacy_v6")?.lastReconcileFingerprint).toBe("fp_abc");
+      expect(mem2.listTaskLinks("tsk_legacy_v6")[0]?.lastTerminalAt).toBe(
+        "2026-12-10T05:00:00.000Z",
+      );
+      mem2.close();
+
+      const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const taskCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const linkCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(taskCols).toEqual(
+        expect.arrayContaining(["last_reconcile_fingerprint", "last_reconcile_nudged_at"]),
+      );
+      expect(linkCols).toContain("last_terminal_at");
+      verifyDb.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades PR #41 v7 DB (with schedule settlement columns, without reconcile cols) seamlessly to v9", () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-pr41-v7-to-v9-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      fs.mkdirSync(migStore.botsRootDir, { recursive: true });
+      const dbPath = path.join(migStore.botsRootDir, "bots.sqlite");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          task_id TEXT,
+          thread_id TEXT,
+          thread_title TEXT,
+          agent_id TEXT,
+          delivery TEXT,
+          fallback_reason TEXT,
+          settlement_status TEXT,
+          settled_at TEXT,
+          notified_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          blocked_reason TEXT,
+          openspec_ref TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, kind, target_id)
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, task_id,
+          thread_id, thread_title, agent_id, delivery, fallback_reason,
+          settlement_status, settled_at, notified_at, created_at
+        ) VALUES (
+          'run_pr41_v7', 'bot-v7', 'schedule', 'daily', 'completed',
+          'PR41 scheduled run', 'tsk_pr41_v7',
+          'thr_pr41', 'Daily Check', 'ag_pr41', 'primary_fallback', 'Timed out',
+          'completed', '2026-12-19T08:05:00.000Z', '2026-12-19T08:05:01.000Z', '2026-12-19T08:00:00.000Z'
+        );
+        INSERT INTO bot_tasks (
+          task_id, root_task_id, title, owner_bot_id, status, created_at, updated_at
+        ) VALUES (
+          'tsk_pr41_v7', 'tsk_pr41_v7', 'PR41 Existing Task', 'bot-v7', 'in_progress',
+          '2026-12-19T08:00:00.000Z', '2026-12-19T08:00:00.000Z'
+        );
+        INSERT INTO bot_task_links (
+          link_id, task_id, kind, target_id, relation, created_at
+        ) VALUES (
+          'lnk_pr41_v7', 'tsk_pr41_v7', 'agent', 'ag_pr41_child', 'executes',
+          '2026-12-19T08:01:00.000Z'
+        );
+        PRAGMA user_version = 7;
+      `);
+      rawDb.close();
+
+      // First open upgrades PR #41 v7 -> v9
+      const mem1 = new BotMemoryStore(migStore);
+      const runs = mem1.listTriggerRuns("bot-v7", 10);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.runId).toBe("run_pr41_v7");
+      expect(runs[0]?.delivery).toBe("primary_fallback");
+      expect(runs[0]?.fallbackReason).toBe("Timed out");
+      expect(mem1.getTriggerRunTracking("run_pr41_v7")?.settlementStatus).toBe("completed");
+      expect(mem1.getTask("tsk_pr41_v7")?.title).toBe("PR41 Existing Task");
+      expect(mem1.getTask("tsk_pr41_v7")?.lastReconcileFingerprint).toBeNull();
+      expect(mem1.listTaskLinks("tsk_pr41_v7")[0]?.lastTerminalAt).toBeUndefined();
+      expect(
+        mem1.claimTaskReconcileNudge("tsk_pr41_v7", "fp_v7_to_v8", "2026-12-20T00:00:00.000Z"),
+      ).toBe(true);
+      expect(
+        mem1.markTaskLinksTerminalAt("agent", "ag_pr41_child", "2026-12-19T08:10:00.000Z"),
+      ).toBe(1);
+      mem1.close();
+
+      // Second open is idempotent
+      const mem2 = new BotMemoryStore(migStore);
+      expect(mem2.getTask("tsk_pr41_v7")?.lastReconcileFingerprint).toBe("fp_v7_to_v8");
+      expect(mem2.listTaskLinks("tsk_pr41_v7")[0]?.lastTerminalAt).toBe("2026-12-19T08:10:00.000Z");
+      expect(mem2.listTriggerRuns("bot-v7", 10)[0]?.runId).toBe("run_pr41_v7");
+      mem2.close();
+
+      const verifyDb = new DatabaseSync(dbPath);
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const taskCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const linkCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const triggerCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(taskCols).toEqual(
+        expect.arrayContaining(["last_reconcile_fingerprint", "last_reconcile_nudged_at"]),
+      );
+      expect(linkCols).toContain("last_terminal_at");
+      expect(triggerCols).toEqual(
+        expect.arrayContaining([
+          "thread_id",
+          "thread_title",
+          "agent_id",
+          "delivery",
+          "fallback_reason",
+          "settlement_status",
+          "settled_at",
+          "notified_at",
+        ]),
+      );
+      verifyDb.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists trigger run delivery and fallbackReason and migrates legacy bot_trigger_runs to schema v9", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-trigger-delivery-"));
+    try {
+      const store = new BotStore({ dataDir: dir });
+      fs.mkdirSync(store.botsRootDir, { recursive: true });
+      const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          task_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        ) VALUES (
+          'run_legacy_1', 'bot-deliv', 'schedule', 'daily', 'queued',
+          'Legacy run', NULL, '2026-12-19T08:00:00.000Z'
+        );
+        PRAGMA user_version = 6;
+      `);
+      rawDb.close();
+
+      const mem = new BotMemoryStore(store);
+
+      const colsDb = new DatabaseSync(dbPath);
+      const cols = colsDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{
+        name: string;
+      }>;
+      colsDb.close();
+      expect(cols.map((c) => c.name)).toEqual(
+        expect.arrayContaining(["delivery", "fallback_reason"]),
+      );
+
+      const verDb = new DatabaseSync(path.join(dbPath));
+      expect(
+        (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      verDb.close();
+
+      mem.recordTriggerRun({
+        runId: "run_dedicated_1",
+        botId: "bot-deliv",
+        source: "schedule",
+        triggerId: "daily",
+        status: "queued",
+        summary: "Dedicated run",
+        delivery: "dedicated",
+        createdAt: "2026-12-19T09:00:00.000Z",
+      });
+      mem.recordTriggerRun({
+        runId: "run_fallback_1",
+        botId: "bot-deliv",
+        source: "schedule",
+        triggerId: "daily",
+        status: "queued",
+        summary: "Fallback run",
+        delivery: "primary_fallback",
+        fallbackReason: "Spawn timed out",
+        createdAt: "2026-12-19T10:00:00.000Z",
+      });
+
+      const listed = mem.listTriggerRuns("bot-deliv", 10);
+      const byId = new Map(listed.map((r) => [r.runId, r]));
+
+      expect(byId.get("run_legacy_1")?.delivery).toBeUndefined();
+      expect(byId.get("run_legacy_1")?.fallbackReason).toBeUndefined();
+      expect("delivery" in byId.get("run_legacy_1")!).toBe(false);
+      expect("fallbackReason" in byId.get("run_legacy_1")!).toBe(false);
+
+      expect(byId.get("run_dedicated_1")?.delivery).toBe("dedicated");
+      expect(byId.get("run_dedicated_1")?.fallbackReason).toBeUndefined();
+
+      expect(byId.get("run_fallback_1")?.delivery).toBe("primary_fallback");
+      expect(byId.get("run_fallback_1")?.fallbackReason).toBe("Spawn timed out");
+
+      const recent = mem.listRecentTriggerRunsForBots(
+        ["bot-deliv"],
+        "2026-12-19T00:00:00.000Z",
+        10,
+      );
+      const recentById = new Map(recent.map((r) => [r.runId, r]));
+      expect(recentById.get("run_legacy_1")?.delivery).toBeUndefined();
+      expect(recentById.get("run_dedicated_1")?.delivery).toBe("dedicated");
+      expect(recentById.get("run_fallback_1")?.delivery).toBe("primary_fallback");
+      expect(recentById.get("run_fallback_1")?.fallbackReason).toBe("Spawn timed out");
+
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("creates bot_trigger_runs with delivery, fallback_reason, and task_id columns on fresh DBs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-trigger-fresh-"));
+    try {
+      const store = new BotStore({ dataDir: dir });
+      const mem = new BotMemoryStore(store);
+      const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+      const checkDb = new DatabaseSync(dbPath);
+      const cols = checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{
+        name: string;
+      }>;
+      const ddl = checkDb
+        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_trigger_runs'`)
+        .get() as { sql?: string } | undefined;
+      checkDb.close();
+
+      expect(cols.map((c) => c.name)).toEqual(
+        expect.arrayContaining(["task_id", "delivery", "fallback_reason"]),
+      );
+      expect(ddl?.sql).toContain("delivery");
+      expect(ddl?.sql).toContain("fallback_reason");
+      expect(ddl?.sql).toContain("task_id");
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades v7 -> v9 idempotently, accepts tasks_completed reason, and enforces idx_bot_threads_human_auto_archive", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-v7-v9-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, kind
+        ) VALUES (
+          'thr_v7_keep', 'bot-a', 'ag_v7_keep', 'Keep V7', 0, 'jerry',
+          '2026-12-10T00:00:00.000Z', '2026-12-10T01:00:00.000Z', 'human'
+        );
+        PRAGMA user_version = 7;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.getThread("thr_v7_keep")?.title).toBe("Keep V7");
+      mem1.close();
+
+      // Re-open to verify idempotency
+      const mem2 = new BotMemoryStore(s);
+      const thr = mem2.getThread("thr_v7_keep")!;
+      expect(
+        BotThreadSummarySchema.parse({ ...thr, archivedReason: "tasks_completed" }).archivedReason,
+      ).toBe("tasks_completed");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const indexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_threads'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(indexes).toContain("idx_bot_threads_human_auto_archive");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades PR #43 v8 DB (with reconcile & last_terminal_at cols, without idx_bot_threads_human_auto_archive) seamlessly to v9", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-pr43-v8-to-v9-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          task_id TEXT,
+          thread_id TEXT,
+          thread_title TEXT,
+          agent_id TEXT,
+          delivery TEXT,
+          fallback_reason TEXT,
+          settlement_status TEXT,
+          settled_at TEXT,
+          notified_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          blocked_reason TEXT,
+          openspec_ref TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_reconcile_fingerprint TEXT,
+          last_reconcile_nudged_at TEXT
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          last_terminal_at TEXT,
+          UNIQUE(task_id, kind, target_id)
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, kind
+        ) VALUES (
+          'thr_pr43_v8', 'bot-v8', 'ag_pr43_v8', 'PR43 Existing Human Thread', 0, 'jerry',
+          '2026-12-19T00:00:00.000Z', '2026-12-19T01:00:00.000Z', 'human'
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, task_id,
+          thread_id, thread_title, agent_id, delivery, fallback_reason,
+          settlement_status, settled_at, notified_at, created_at
+        ) VALUES (
+          'run_pr43_v8', 'bot-v8', 'schedule', 'daily', 'completed',
+          'PR43 existing run', 'tsk_pr43_v8',
+          'thr_pr43_v8', 'PR43 Existing Human Thread', 'ag_pr43_v8',
+          'dedicated', NULL, 'completed', '2026-12-19T02:05:00.000Z',
+          '2026-12-19T02:05:01.000Z', '2026-12-19T02:00:00.000Z'
+        );
+        INSERT INTO bot_tasks (
+          task_id, root_task_id, title, owner_bot_id, status,
+          created_at, updated_at, last_reconcile_fingerprint, last_reconcile_nudged_at
+        ) VALUES (
+          'tsk_pr43_v8', 'tsk_pr43_v8', 'PR43 Existing Task', 'bot-v8', 'in_progress',
+          '2026-12-19T01:00:00.000Z', '2026-12-19T01:30:00.000Z',
+          'fp_pr43_keep', '2026-12-19T01:45:00.000Z'
+        );
+        INSERT INTO bot_task_links (
+          link_id, task_id, kind, target_id, relation, created_at, last_terminal_at
+        ) VALUES (
+          'lnk_pr43_v8', 'tsk_pr43_v8', 'agent', 'ag_pr43_child', 'executes',
+          '2026-12-19T01:05:00.000Z', '2026-12-19T01:20:00.000Z'
+        );
+        PRAGMA user_version = 8;
+      `);
+      raw.close();
+
+      // Confirm PR #43 index precondition: index missing before upgrade
+      const preDb = new DatabaseSync(dbPath);
+      const preIndexes = (
+        preDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_threads'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(preIndexes).not.toContain("idx_bot_threads_human_auto_archive");
+      preDb.close();
+
+      // First open upgrades PR #43 v8 -> v9
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.getThread("thr_pr43_v8")?.title).toBe("PR43 Existing Human Thread");
+      expect(mem1.listTriggerRuns("bot-v8", 10)[0]?.runId).toBe("run_pr43_v8");
+      expect(mem1.getTask("tsk_pr43_v8")?.lastReconcileFingerprint).toBe("fp_pr43_keep");
+      expect(mem1.getTask("tsk_pr43_v8")?.lastReconcileNudgedAt).toBe("2026-12-19T01:45:00.000Z");
+      expect(mem1.listTaskLinks("tsk_pr43_v8")[0]?.lastTerminalAt).toBe("2026-12-19T01:20:00.000Z");
+      mem1.close();
+
+      // Second open is completely idempotent with zero data loss
+      const mem2 = new BotMemoryStore(s);
+      expect(mem2.getThread("thr_pr43_v8")?.title).toBe("PR43 Existing Human Thread");
+      expect(mem2.listTriggerRuns("bot-v8", 10)[0]?.runId).toBe("run_pr43_v8");
+      expect(mem2.getTask("tsk_pr43_v8")?.lastReconcileFingerprint).toBe("fp_pr43_keep");
+      expect(mem2.getTask("tsk_pr43_v8")?.lastReconcileNudgedAt).toBe("2026-12-19T01:45:00.000Z");
+      expect(mem2.listTaskLinks("tsk_pr43_v8")[0]?.lastTerminalAt).toBe("2026-12-19T01:20:00.000Z");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const indexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_threads'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(indexes).toContain("idx_bot_threads_human_auto_archive");
+      const taskCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const linkCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const triggerCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(taskCols).toEqual(
+        expect.arrayContaining(["last_reconcile_fingerprint", "last_reconcile_nudged_at"]),
+      );
+      expect(linkCols).toContain("last_terminal_at");
+      expect(triggerCols).toEqual(
+        expect.arrayContaining([
+          "thread_id",
+          "thread_title",
+          "agent_id",
+          "delivery",
+          "fallback_reason",
+          "settlement_status",
+          "settled_at",
+          "notified_at",
+        ]),
+      );
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes cycle-safe task closures, re-verifies cooldown inside archive TX (TOCTOU), and respects single-primary on reopen", () => {
+    const oldTs = "2026-12-18T00:00:00.000Z";
+    const recentTs = "2026-12-19T23:00:00.000Z";
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    memoryStore.upsertThread({
+      threadId: "thr_pri",
+      botId: "bot-a",
+      agentId: "ag_pri",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_zero",
+      botId: "bot-a",
+      agentId: "ag_zero",
+      title: "Zero Tasks",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_closed",
+      botId: "bot-a",
+      agentId: "ag_closed",
+      title: "Closed Tasks",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_toctou",
+      botId: "bot-a",
+      agentId: "ag_toctou",
+      title: "TOCTOU",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_cycle",
+      botId: "bot-a",
+      agentId: "ag_cycle",
+      title: "Cycle",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const rootTask = memoryStore.createTask({
+      title: "Root done",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_closed",
+      initialLinks: [
+        {
+          kind: "thread",
+          targetId: "thr_closed",
+          hostId: "m4",
+          targetBotId: "bot-a",
+          relation: "origin",
+          label: "Closed Tasks",
+        },
+      ],
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    // Cross-bot grandchild via bot-b
+    const childTask = memoryStore.createTask({
+      parentTaskId: rootTask.taskId,
+      title: "Child done",
+      status: "done",
+      ownerBotId: "bot-b",
+      requesterKind: "bot",
+      requesterId: "bot:bot-a",
+      eventActorKind: "bot",
+      eventActorId: "bot-a",
+    });
+
+    // TOCTOU thread with one completed task
+    const toctouTask = memoryStore.createTask({
+      title: "TOCTOU task",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_toctou",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+
+    // Deep chain > depth 6 + cycle safety (rows 6-7 inserted detached then linked via SQL to simulate legacy depth>6 data)
+    let prevId: string | null = null;
+    const chainIds: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const t = memoryStore.createTask({
+        parentTaskId: i < 6 ? prevId : null,
+        title: `Chain ${i}`,
+        status: i === 7 ? "in_progress" : "done",
+        ownerBotId: "bot-a",
+        requesterKind: "member",
+        requesterId: "jerry",
+        ...(i === 0 ? { sourceThreadId: "thr_cycle" } : {}),
+        eventActorKind: "member",
+        eventActorId: "jerry",
+      });
+      chainIds.push(t.taskId);
+      prevId = t.taskId;
+    }
+
+    // Backdate timestamps directly in SQLite; push TOCTOU task's updated_at/completed_at to 1h ago
+    // while keeping thr_toctou.last_activity_at at 48h ago to test Revision 1 TX cooldown re-check.
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ?`).run(oldTs, oldTs);
+    rawDb
+      .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+      .run(recentTs, recentTs, toctouTask.taskId);
+    // Attach rows 6 and 7 under rows 5 and 6 directly in SQL to verify BFS stops at BOT_TASK_MAX_TREE_DEPTH=6
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(chainIds[5]!, chainIds[6]!);
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(chainIds[6]!, chainIds[7]!);
+    // Inject a cycle on rootTask <-> childTask to verify BFS terminates cleanly
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(childTask.taskId, rootTask.taskId);
+    rawDb.close();
+
+    const closures = memoryStore.queryThreadTaskClosures([
+      "thr_zero",
+      "thr_closed",
+      "thr_toctou",
+      "thr_cycle",
+    ]);
+    expect(closures.has("thr_zero")).toBe(false);
+    // Direct task deduped across source_thread_id + kind='thread' link, includes childTask across cycle
+    expect(closures.get("thr_closed")).toMatchObject({
+      threadId: "thr_closed",
+      totalCount: 2,
+      activeCount: 0,
+      terminalCount: 2,
+      allTasksTerminal: true,
+      lastTaskActivityAt: oldTs,
+    });
+    expect(closures.get("thr_closed")?.directTasks).toHaveLength(1);
+    // Depth > 6 node (index 7) is beyond BOT_TASK_MAX_TREE_DEPTH=6
+    expect(closures.get("thr_cycle")?.totalCount).toBe(7);
+    expect(closures.get("thr_cycle")?.allTasksTerminal).toBe(true);
+
+    const archiveRes = memoryStore.archiveTaskCompletedThreadsBatch({
+      botId: "bot-a",
+      candidates: [
+        { threadId: "thr_closed", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+        { threadId: "thr_toctou", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+        { threadId: "thr_pri", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+      ],
+      nowMs,
+      timestamp: "2026-12-20T00:00:00.000Z",
+    });
+    expect(archiveRes.archivedThreadIds).toEqual(["thr_closed"]);
+    expect(archiveRes.skippedThreadIds).toEqual(["thr_toctou", "thr_pri"]);
+    expect(memoryStore.getThread("thr_closed")?.archivedReason).toBe("tasks_completed");
+    expect(memoryStore.getThread("thr_toctou")?.archivedAt).toBeNull();
+
+    // CAS mismatch on last_activity_at skips
+    const casRes = memoryStore.archiveTaskCompletedThreadsBatch({
+      botId: "bot-a",
+      candidates: [{ threadId: "thr_cycle", expectedLastActivityAt: recentTs, cooldownHours: 24 }],
+      nowMs,
+    });
+    expect(casRes.archivedThreadIds).toEqual([]);
+    expect(casRes.skippedThreadIds).toEqual(["thr_cycle"]);
+
+    // Reopen while active primary exists -> stays isPrimary = false
+    const reopenWithPri = memoryStore.reopenSoftArchivedThread("thr_closed", {
+      allowedReasons: ["tasks_completed"],
+      timestamp: "2026-12-20T01:00:00.000Z",
+    });
+    expect(reopenWithPri.reopened).toBe(true);
+    expect(reopenWithPri.promotedToPrimary).toBe(false);
+    expect(reopenWithPri.thread?.isPrimary).toBe(false);
+    expect(reopenWithPri.thread?.archivedAt).toBeNull();
+
+    // Reopen when no active primary exists -> atomically promotes human thread to primary
+    memoryStore.setThreadArchived("thr_pri", true, "user", "2026-12-20T01:10:00.000Z");
+    memoryStore.setThreadArchived(
+      "thr_closed",
+      true,
+      "tasks_completed",
+      "2026-12-20T01:11:00.000Z",
+    );
+    const reopenNoPri = memoryStore.reopenSoftArchivedThread("thr_closed", {
+      allowedReasons: ["tasks_completed"],
+      timestamp: "2026-12-20T01:20:00.000Z",
+    });
+    expect(reopenNoPri.reopened).toBe(true);
+    expect(reopenNoPri.promotedToPrimary).toBe(true);
+    expect(reopenNoPri.thread?.isPrimary).toBe(true);
+
+    // paseo_archived is never reopened even if mistakenly passed in allowedReasons
+    memoryStore.setThreadArchived("thr_cycle", true, "paseo_archived", "2026-12-20T01:30:00.000Z");
+    const blockedPaseo = memoryStore.reopenSoftArchivedThread("thr_cycle", {
+      allowedReasons: ["paseo_archived", "tasks_completed"],
+    });
+    expect(blockedPaseo.reopened).toBe(false);
+    expect(memoryStore.getThread("thr_cycle")?.archivedReason).toBe("paseo_archived");
+
+    // H3 & L2 store helpers: task-existence filter + keyset cursor + subtree active check
+    expect(memoryStore.findHumanAutoArchiveCandidateThreads(["bot-a"], 200)).toEqual(
+      expect.not.arrayContaining([expect.objectContaining({ threadId: "thr_zero" })]),
+    );
+    const subRoot = memoryStore.createTask({
+      title: "Subtree check root",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    expect(memoryStore.hasActiveTaskInSubtree(subRoot.taskId)).toBe(false);
+    const activeChild = memoryStore.createTask({
+      parentTaskId: subRoot.taskId,
+      title: "Active sub-descendant",
+      status: "waiting",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    expect(memoryStore.hasActiveTaskInSubtree(subRoot.taskId)).toBe(true);
+    expect(memoryStore.hasActiveTaskInSubtree(activeChild.taskId)).toBe(true);
+  });
+
+  it("upgrades v9 bots.sqlite idempotently to v10 with callback_attempts and callback_last_error only", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mig-v9-v10-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          task_summary, intent, mode, status, result_summary, callback_delivered,
+          created_at, updated_at, completed_at
+        ) VALUES (
+          'del_v9_keep', 'ag_c', 'b1', 'Bot 1', 'thr_1', 'ag_b1',
+          'Legacy v9 delegation', 'task', 'async', 'completed', 'Done', 0,
+          '2026-12-20T00:00:00.000Z', '2026-12-20T00:01:00.000Z', '2026-12-20T00:01:00.000Z'
+        );
+        PRAGMA user_version = 9;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      const legacy = mem1.getDelegation("del_v9_keep");
+      expect(legacy?.taskSummary).toBe("Legacy v9 delegation");
+      expect(legacy?.callbackAttempts).toBe(0);
+      expect(legacy?.callbackLastError).toBeNull();
+      expect(mem1.claimDelegationDelivery("del_v9_keep", "2026-12-20T00:02:00.000Z")).toBe(true);
+      expect(
+        mem1.releaseDelegationDeliveryForRetry("del_v9_keep", {
+          attempts: 1,
+          lastError: "Transient timeout",
+          updatedAt: "2026-12-20T00:02:01.000Z",
+        }),
+      ).toBe(true);
+      const undelivered = mem1.listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 10 });
+      expect(undelivered.map((d) => d.delegationId)).toEqual(["del_v9_keep"]);
+      mem1.close();
+
+      const mem2 = new BotMemoryStore(s);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackDelivered).toBe(false);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackAttempts).toBe(1);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackLastError).toBe("Transient timeout");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const delCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(delCols).toEqual(
+        expect.arrayContaining([
+          "callback_attempts",
+          "callback_last_error",
+          "last_notified_task_status",
+        ]),
+      );
+      expect(delCols).not.toContain("callback_next_retry_at");
+      expect(delCols).not.toContain("task_milestone_notify_count");
+      const dspIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_dispatches'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(dspIndexes).toContain("idx_bot_dispatches_source_thread");
+      expect(dspIndexes).toContain("idx_bot_dispatches_running");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v10 bots.sqlite cleanly to v11 with cooldown_key, idx_bot_trigger_runs_cooldown, and idx_bot_dispatches_running", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v10-v11-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          delivery TEXT,
+          fallback_reason TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, created_at
+        ) VALUES (
+          'run_v10_keep', 'b1', 'event', 'sub_pr', 'queued', 'Legacy v10 event', '2026-12-20T00:00:00.000Z'
+        );
+        CREATE TABLE bot_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          source_bot_id TEXT NOT NULL,
+          source_thread_id TEXT,
+          target_agent_id TEXT NOT NULL,
+          workspace_id TEXT,
+          action TEXT NOT NULL,
+          status TEXT NOT NULL,
+          notify_on_complete INTEGER NOT NULL DEFAULT 1,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          prompt_preview TEXT NOT NULL DEFAULT '',
+          result_summary TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        PRAGMA user_version = 10;
+      `);
+      raw.close();
+
+      const mem = new BotMemoryStore(s);
+      const runs = mem.listTriggerRuns("b1", 10);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.runId).toBe("run_v10_keep");
+      expect(runs[0]?.triggerId).toBe("sub_pr");
+      expect(mem.getLastTriggerRunAtForCooldown("b1", "sub_pr", null)).toBe(
+        "2026-12-20T00:00:00.000Z",
+      );
+      expect(mem.getLastTriggerRunAtForCooldown("b1", "sub_pr", "ws:ws_1")).toBeNull();
+      mem.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const trigCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(trigCols).toContain("cooldown_key");
+      const trigIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_trigger_runs'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(trigIndexes).toContain("idx_bot_trigger_runs_cooldown");
+      const dspIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_dispatches'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(dspIndexes).toContain("idx_bot_dispatches_running");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v11 bots.sqlite cleanly to v13 with bot_emitted_pr_events and enforces cross-restart idempotency and 90-day retention", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v11-v12-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          cooldown_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, cooldown_key, created_at
+        ) VALUES (
+          'run_v11_keep', 'b1', 'event', 'sub_pr', 'queued', 'Legacy v11 event', 'pr:git.team.local:org/app#1', '2026-12-20T00:00:00.000Z'
+        );
+        PRAGMA user_version = 11;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.listTriggerRuns("b1", 10)[0]?.runId).toBe("run_v11_keep");
+      expect(mem1.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(false);
+
+      const t0 = "2026-12-21T10:00:00.000Z";
+      expect(
+        mem1.claimEmittedPrEvent({
+          prKey: "GIT.TEAM.LOCAL:Org/App#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          workspaceId: "ws_1",
+          agentId: "ag_1",
+          turnId: "t_1",
+          nowIso: t0,
+        }),
+      ).toBe(true);
+      expect(mem1.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
+      expect(
+        mem1.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          workspaceId: "ws_2",
+          agentId: "ag_2",
+          turnId: "t_2",
+          nowIso: "2026-12-21T11:00:00.000Z",
+        }),
+      ).toBe(false);
+      mem1.close();
+
+      // Simulate daemon / plugin reload by reopening the same SQLite file
+      const mem2 = new BotMemoryStore(new BotStore({ dataDir: dir }));
+      expect(mem2.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: "2027-01-10T00:00:00.000Z",
+        }),
+      ).toBe(false);
+
+      // 89 days later: still deduplicated
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: new Date(Date.parse(t0) + 89 * 86_400_000).toISOString(),
+        }),
+      ).toBe(false);
+
+      // 91 days later: expired row is pruned automatically and can be reclaimed
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: new Date(Date.parse(t0) + 91 * 86_400_000).toISOString(),
+        }),
+      ).toBe(true);
+
+      // Explicit prune removes entries strictly before cutoff
+      const pruned = mem2.pruneExpiredEmittedPrEvents(
+        new Date(Date.parse(t0) + 92 * 86_400_000).toISOString(),
+      );
+      expect(pruned).toBe(1);
+      expect(mem2.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(false);
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const prIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_emitted_pr_events'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(prIndexes).toContain("idx_bot_emitted_pr_events_created_at");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v11 DB to v13 preserving PR #60/#62 columns & indexes and creating all 5 new indexes idempotently", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v11-v13-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          delivery TEXT,
+          fallback_reason TEXT,
+          task_id TEXT,
+          cooldown_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, cooldown_key, created_at
+        ) VALUES (
+          'run_v11_keep', 'bot-a', 'event', 'ev_pr', 'queued', 'PR #62 run', 'pr:42', '2026-12-21T00:00:00.000Z'
+        );
+        CREATE TABLE bot_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          source_bot_id TEXT NOT NULL,
+          source_thread_id TEXT,
+          target_agent_id TEXT NOT NULL,
+          workspace_id TEXT,
+          action TEXT NOT NULL,
+          status TEXT NOT NULL,
+          notify_on_complete INTEGER NOT NULL DEFAULT 1,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          prompt_preview TEXT NOT NULL DEFAULT '',
+          result_summary TEXT,
+          task_id TEXT,
+          turn_id TEXT,
+          queued_behind_turn_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_dispatches (
+          dispatch_id, source_bot_id, source_thread_id, target_agent_id, workspace_id,
+          action, status, turn_id, queued_behind_turn_id, created_at, updated_at
+        ) VALUES (
+          'dsp_v11_keep', 'bot-a', 'thr_a', 'ag_work', 'ws_1',
+          'send', 'running', 'turn_1', 'turn_0', '2026-12-21T00:00:00.000Z', '2026-12-21T00:00:00.000Z'
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          callback_attempts INTEGER NOT NULL DEFAULT 0,
+          callback_last_error TEXT,
+          last_notified_task_status TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        PRAGMA user_version = 11;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.getLastTriggerRunAtForCooldown("bot-a", "ev_pr", "pr:42")).toBe(
+        "2026-12-21T00:00:00.000Z",
+      );
+      expect(mem1.getBotDispatch("dsp_v11_keep")?.turnId).toBe("turn_1");
+      expect(mem1.getBotDispatch("dsp_v11_keep")?.queuedBehindTurnId).toBe("turn_0");
+      mem1.close();
+
+      // Re-open to verify idempotency
+      const mem2 = new BotMemoryStore(s);
+      expect(mem2.getBotDispatch("dsp_v11_keep")?.turnId).toBe("turn_1");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const delCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(delCols).toEqual(expect.arrayContaining(["caller_thread_id", "caller_task_id"]));
+      const dspCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_dispatches)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(dspCols).toEqual(expect.arrayContaining(["turn_id", "queued_behind_turn_id"]));
+      const trigCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(trigCols).toContain("cooldown_key");
+
+      const allIndexes = (
+        checkDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{
+          name: string;
+        }>
+      ).map((r) => r.name);
+      expect(allIndexes).toEqual(
+        expect.arrayContaining([
+          "idx_bot_tasks_requester_status",
+          "idx_bot_task_links_relation_target_bot",
+          "idx_bot_delegations_task_created",
+          "idx_bot_delegations_caller_task",
+          "idx_bot_delegations_caller_bot_orphan",
+          "idx_bot_trigger_runs_cooldown",
+          "idx_bot_dispatches_running",
+          "idx_bot_emitted_pr_events_created_at",
+        ]),
+      );
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("backfills legacy orphan delegations conservatively and idempotently on v11 -> v13 upgrade", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-orphan-backfill-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          callback_attempts INTEGER NOT NULL DEFAULT 0,
+          callback_last_error TEXT,
+          last_notified_task_status TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          source_schedule_id TEXT,
+          source_trigger_run_id TEXT,
+          openspec_ref TEXT,
+          blocked_reason TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_reconcile_fingerprint TEXT,
+          last_reconcile_nudged_at TEXT
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          last_terminal_at TEXT,
+          UNIQUE(task_id, kind, target_id)
+        );
+        CREATE TABLE bot_task_events (
+          event_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          event_kind TEXT NOT NULL,
+          actor_kind TEXT NOT NULL,
+          actor_id TEXT,
+          from_status TEXT,
+          to_status TEXT,
+          from_bot_id TEXT,
+          to_bot_id TEXT,
+          summary TEXT NOT NULL,
+          detail_json TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        -- Caller threads
+        INSERT INTO bot_threads (thread_id, bot_id, agent_id, title, is_primary, created_by_member_id, created_at, last_activity_at, kind) VALUES
+          ('thr_uniq', 'bot-a', 'ag_uniq', 'Release cutover', 1, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z', 'human'),
+          ('thr_zero_active', 'bot-a', 'ag_zero_act', 'General', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z', 'human'),
+          ('thr_zero_done', 'bot-a', 'ag_zero_done', 'Old done thread', 0, 'alice', '2026-12-19T00:00:00.000Z', '2026-12-19T01:00:00.000Z', 'human'),
+          ('thr_ambig', 'bot-a', 'ag_ambig', 'Ambiguous thread', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z', 'human');
+
+        -- Tasks:
+        -- Case 1: Unique active candidate + child with grandchild to verify root_task_id cascade
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at) VALUES
+          ('tsk_caller_uniq', 'tsk_caller_uniq', NULL, 'Caller Unique Root', 'in_progress', 'bot-a', 'thr_uniq', '2026-12-20T00:05:00.000Z', '2026-12-20T00:05:00.000Z'),
+          ('tsk_o2_uniq', 'tsk_o2_uniq', NULL, 'O2 Unique Child', 'in_progress', 'bot-b', 'thr_b_uniq', '2026-12-20T00:10:00.000Z', '2026-12-20T00:10:00.000Z'),
+          ('tsk_o2_uniq_grand', 'tsk_o2_uniq', 'tsk_o2_uniq', 'O2 Grandchild', 'pending', 'bot-c', 'thr_c_uniq', '2026-12-20T00:12:00.000Z', '2026-12-20T00:12:00.000Z');
+
+        -- Case 2: 0 candidates + active O2 -> auto-create delegation_caller_backfill
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at) VALUES
+          ('tsk_o2_zero_act', 'tsk_o2_zero_act', NULL, 'O2 Zero Active', 'in_progress', 'bot-b', 'thr_b_zero', '2026-12-20T00:20:00.000Z', '2026-12-20T00:20:00.000Z');
+
+        -- Case 3: 0 candidates + terminal O2 -> must NOT fabricate caller task
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, completed_at, created_at, updated_at) VALUES
+          ('tsk_o2_zero_done', 'tsk_o2_zero_done', NULL, 'O2 Zero Done', 'done', 'bot-b', 'thr_b_done', '2026-12-19T02:00:00.000Z', '2026-12-19T01:00:00.000Z', '2026-12-19T02:00:00.000Z');
+
+        -- Case 4: >= 2 active candidates (ambiguous) -> must NOT guess/reparent
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at) VALUES
+          ('tsk_ambig_1', 'tsk_ambig_1', NULL, 'Ambiguous 1', 'in_progress', 'bot-a', 'thr_ambig', '2026-12-20T00:01:00.000Z', '2026-12-20T00:01:00.000Z'),
+          ('tsk_ambig_2', 'tsk_ambig_2', NULL, 'Ambiguous 2', 'waiting', 'bot-a', 'thr_ambig', '2026-12-20T00:02:00.000Z', '2026-12-20T00:02:00.000Z'),
+          ('tsk_o2_ambig', 'tsk_o2_ambig', NULL, 'O2 Ambiguous Child', 'in_progress', 'bot-b', 'thr_b_ambig', '2026-12-20T00:30:00.000Z', '2026-12-20T00:30:00.000Z');
+
+        -- Case 5: Already parented under caller_bot_id -> Step B sets caller_task_id
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at) VALUES
+          ('tsk_known_parent', 'tsk_known_parent', NULL, 'Known Parent', 'in_progress', 'bot-a', 'thr_uniq', '2026-12-20T00:03:00.000Z', '2026-12-20T00:03:00.000Z'),
+          ('tsk_known_child', 'tsk_known_parent', 'tsk_known_parent', 'Known Child', 'in_progress', 'bot-b', 'thr_b_known', '2026-12-20T00:04:00.000Z', '2026-12-20T00:04:00.000Z');
+        -- Ensure Case 1 only has 1 candidate at 00:10: mark tsk_known_parent completed before 00:10
+        UPDATE bot_tasks SET status = 'done', completed_at = '2026-12-20T00:06:00.000Z' WHERE task_id = 'tsk_known_parent';
+
+        -- Delegations
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, caller_bot_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          actor_member_id, task_summary, mode, status, task_id, created_at, updated_at
+        ) VALUES
+          ('del_uniq', 'ag_uniq', 'bot-a', 'bot-b', 'Bot B', 'thr_b_uniq', 'ag_b_uniq', 'alice', 'Unique child task', 'async', 'running', 'tsk_o2_uniq', '2026-12-20T00:10:00.000Z', '2026-12-20T00:10:00.000Z'),
+          ('del_zero_act', 'ag_zero_act', 'bot-a', 'bot-b', 'Bot B', 'thr_b_zero', 'ag_b_zero', 'alice', 'Active orphan summary', 'async', 'running', 'tsk_o2_zero_act', '2026-12-20T00:20:00.000Z', '2026-12-20T00:20:00.000Z'),
+          ('del_zero_done', 'ag_zero_done', 'bot-a', 'bot-b', 'Bot B', 'thr_b_done', 'ag_b_done', 'alice', 'Terminal orphan summary', 'async', 'completed', 'tsk_o2_zero_done', '2026-12-19T01:00:00.000Z', '2026-12-19T02:00:00.000Z'),
+          ('del_ambig', 'ag_ambig', 'bot-a', 'bot-b', 'Bot B', 'thr_b_ambig', 'ag_b_ambig', 'alice', 'Ambiguous orphan summary', 'async', 'running', 'tsk_o2_ambig', '2026-12-20T00:30:00.000Z', '2026-12-20T00:30:00.000Z'),
+          ('del_known', 'ag_uniq', 'bot-a', 'bot-b', 'Bot B', 'thr_b_known', 'ag_b_known', 'alice', 'Known parent child', 'async', 'running', 'tsk_known_child', '2026-12-20T00:04:00.000Z', '2026-12-20T00:04:00.000Z'),
+          ('del_o1_orphan', 'ag_uniq', 'bot-a', 'bot-b', 'Bot B', 'thr_b_o1', 'ag_b_o1', 'alice', 'Class O1 unlinked', 'async', 'completed', NULL, '2026-12-20T00:40:00.000Z', '2026-12-20T00:45:00.000Z');
+
+        PRAGMA user_version = 11;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+
+      // Step A: caller_thread_id populated
+      expect(mem1.getDelegation("del_uniq")?.callerThreadId).toBe("thr_uniq");
+      expect(mem1.getDelegation("del_o1_orphan")?.callerThreadId).toBe("thr_uniq");
+
+      // Step B: known caller_task_id populated
+      expect(mem1.getDelegation("del_known")?.callerTaskId).toBe("tsk_known_parent");
+
+      // Case 1: Unique O2 reparented + root_task_id cascaded + delegates link
+      expect(mem1.getTask("tsk_o2_uniq")?.parentTaskId).toBe("tsk_caller_uniq");
+      expect(mem1.getTask("tsk_o2_uniq")?.rootTaskId).toBe("tsk_caller_uniq");
+      expect(mem1.getTask("tsk_o2_uniq_grand")?.rootTaskId).toBe("tsk_caller_uniq");
+      expect(mem1.getDelegation("del_uniq")?.callerTaskId).toBe("tsk_caller_uniq");
+      expect(
+        mem1
+          .listTaskLinks("tsk_caller_uniq")
+          .some(
+            (l) =>
+              l.kind === "delegation" && l.targetId === "del_uniq" && l.relation === "delegates",
+          ),
+      ).toBe(true);
+
+      // Case 2: 0 candidates + active O2 -> auto-backfilled caller task P
+      const zeroActDel = mem1.getDelegation("del_zero_act");
+      expect(zeroActDel?.callerTaskId).toBeTruthy();
+      const backfillParent = mem1.getTask(zeroActDel!.callerTaskId!);
+      expect(backfillParent?.autoCreated).toBe(true);
+      expect(backfillParent?.autoCreateSource).toBe("delegation_caller_backfill");
+      expect(backfillParent?.status).toBe("in_progress");
+      expect(backfillParent?.ownerBotId).toBe("bot-a");
+      expect(backfillParent?.requesterKind).toBe("member");
+      expect(backfillParent?.requesterId).toBe("alice");
+      expect(backfillParent?.title).toBe("Active orphan summary");
+      expect(mem1.getTask("tsk_o2_zero_act")?.parentTaskId).toBe(backfillParent!.taskId);
+      expect(mem1.getTask("tsk_o2_zero_act")?.rootTaskId).toBe(backfillParent!.taskId);
+      const backfillLinks = mem1.listTaskLinks(backfillParent!.taskId);
+      expect(
+        backfillLinks.some(
+          (l) => l.kind === "thread" && l.targetId === "thr_zero_active" && l.relation === "origin",
+        ),
+      ).toBe(true);
+      expect(
+        backfillLinks.some(
+          (l) =>
+            l.kind === "delegation" && l.targetId === "del_zero_act" && l.relation === "delegates",
+        ),
+      ).toBe(true);
+
+      // Case 3: 0 candidates + terminal O2 -> untouched
+      expect(mem1.getTask("tsk_o2_zero_done")?.parentTaskId).toBeNull();
+      expect(mem1.getDelegation("del_zero_done")?.callerTaskId).toBeNull();
+
+      // Case 4: >= 2 candidates ambiguous -> untouched
+      expect(mem1.getTask("tsk_o2_ambig")?.parentTaskId).toBeNull();
+      expect(mem1.getDelegation("del_ambig")?.callerTaskId).toBeNull();
+
+      // Case 5: Class O1 unlinked -> untouched & queryable
+      const o1Orphans = mem1.listOrphanDelegationsByCallerBotId("bot-a");
+      expect(o1Orphans.map((d) => d.delegationId)).toEqual(["del_o1_orphan"]);
+
+      const taskCount1 = mem1.listTasks({ includeClosed: true, limit: 200 }).totalCount;
+      const linkCount1 = mem1.listTaskLinks(backfillParent!.taskId).length;
+      mem1.close();
+
+      // Re-open to verify migration/backfill idempotency
+      const mem2 = new BotMemoryStore(s);
+      expect(mem2.listTasks({ includeClosed: true, limit: 200 }).totalCount).toBe(taskCount1);
+      expect(mem2.listTaskLinks(backfillParent!.taskId)).toHaveLength(linkCount1);
+      expect(mem2.getTask("tsk_o2_uniq")?.parentTaskId).toBe("tsk_caller_uniq");
+      expect(mem2.getTask("tsk_o2_ambig")?.parentTaskId).toBeNull();
+      expect(mem2.getTask("tsk_o2_zero_done")?.parentTaskId).toBeNull();
+      expect(mem2.listOrphanDelegationsByCallerBotId("bot-a").map((d) => d.delegationId)).toEqual([
+        "del_o1_orphan",
+      ]);
+      mem2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Batch 1 delegation caller read/write and settled-thread lookup helpers", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-del-helpers-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      const mem = new BotMemoryStore(s);
+
+      mem.createDelegation({
+        delegationId: "del_q_1",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: "Main",
+        callerBotId: "bot-a",
+        callerThreadId: "thr_c",
+        callerTaskId: null,
+        depth: 1,
+        delegationChain: ["bot-a"],
+        botId: "bot-b",
+        botName: "Bot B",
+        botThreadId: "thr_del_b",
+        botAgentId: "ag_del_b",
+        actorMemberId: "alice",
+        taskSummary: "First attempt",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: "revise",
+        resultSummary: "Need fixes",
+        callbackDelivered: true,
+        taskId: "tsk_b",
+        createdAt: "2026-12-21T01:00:00.000Z",
+        updatedAt: "2026-12-21T01:05:00.000Z",
+        completedAt: "2026-12-21T01:05:00.000Z",
+      });
+      mem.createDelegation({
+        delegationId: "del_q_2",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: "Main",
+        callerBotId: "bot-a",
+        callerThreadId: "thr_c",
+        callerTaskId: "tsk_p",
+        depth: 2,
+        delegationChain: ["bot-a", "bot-b"],
+        botId: "bot-b",
+        botName: "Bot B",
+        botThreadId: "thr_del_b",
+        botAgentId: "ag_del_b",
+        actorMemberId: "alice",
+        taskSummary: "Follow-up attempt",
+        intent: "task",
+        mode: "async",
+        status: "failed",
+        verdict: null,
+        resultSummary: "Timed out",
+        callbackDelivered: true,
+        taskId: "tsk_b",
+        createdAt: "2026-12-21T02:00:00.000Z",
+        updatedAt: "2026-12-21T02:05:00.000Z",
+        completedAt: "2026-12-21T02:05:00.000Z",
+      });
+      mem.createDelegation({
+        delegationId: "del_q_orphan_old",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: null,
+        callerBotId: "bot-a",
+        botId: "bot-b",
+        botName: "Bot B",
+        botThreadId: "thr_del_o1",
+        botAgentId: "ag_del_o1",
+        actorMemberId: "alice",
+        taskSummary: "Older orphan",
+        mode: "async",
+        status: "completed",
+        resultSummary: null,
+        callbackDelivered: true,
+        taskId: null,
+        createdAt: "2026-12-21T00:10:00.000Z",
+        updatedAt: "2026-12-21T00:12:00.000Z",
+        completedAt: "2026-12-21T00:12:00.000Z",
+      });
+      mem.createDelegation({
+        delegationId: "del_q_orphan_new",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: null,
+        callerBotId: "bot-a",
+        botId: "bot-c",
+        botName: "Bot C",
+        botThreadId: "thr_del_o2",
+        botAgentId: "ag_del_o2",
+        actorMemberId: "alice",
+        taskSummary: "Newer orphan",
+        mode: "async",
+        status: "completed",
+        resultSummary: null,
+        callbackDelivered: true,
+        taskId: null,
+        createdAt: "2026-12-21T03:10:00.000Z",
+        updatedAt: "2026-12-21T03:12:00.000Z",
+        completedAt: "2026-12-21T03:12:00.000Z",
+      });
+
+      expect(mem.getDelegation("del_q_1")?.callerThreadId).toBe("thr_c");
+      expect(mem.getDelegation("del_q_1")?.callerTaskId).toBeNull();
+      mem.setDelegationCallerTaskId("del_q_1", "tsk_p");
+      expect(mem.getDelegation("del_q_1")?.callerTaskId).toBe("tsk_p");
+
+      expect(mem.listDelegationsByTaskId("tsk_b").map((d) => d.delegationId)).toEqual([
+        "del_q_1",
+        "del_q_2",
+      ]);
+      expect(mem.listDelegationsByTaskIds(["tsk_b"]).get("tsk_b")).toHaveLength(2);
+      expect(mem.listDelegationsByCallerTaskId("tsk_p").map((d) => d.delegationId)).toEqual([
+        "del_q_1",
+        "del_q_2",
+      ]);
+      expect(mem.listDelegationsByCallerTaskIds(["tsk_p"]).get("tsk_p")).toHaveLength(2);
+      expect(mem.listOrphanDelegationsByCallerBotId("bot-a").map((d) => d.delegationId)).toEqual([
+        "del_q_orphan_new",
+        "del_q_orphan_old",
+      ]);
+
+      // Latest lookup includes settled (completed/failed) rows
+      expect(mem.getLatestDelegationByBotThreadId("thr_del_b")?.delegationId).toBe("del_q_2");
+      expect(mem.getLatestDelegationByBotThreadId("thr_del_b")?.depth).toBe(2);
+      expect(mem.getLatestDelegationByBotAgentId("ag_del_b")?.delegationId).toBe("del_q_2");
+      expect(mem.getLatestDelegationByBotThreadId("thr_missing")).toBeNull();
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v12 bots.sqlite (with existing bot_emitted_pr_events rows) idempotently to v13", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v12-v13-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          delivery TEXT,
+          fallback_reason TEXT,
+          thread_id TEXT,
+          thread_title TEXT,
+          agent_id TEXT,
+          settlement_status TEXT,
+          settled_at TEXT,
+          notified_at TEXT,
+          task_id TEXT,
+          cooldown_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          source_bot_id TEXT NOT NULL,
+          source_thread_id TEXT,
+          target_agent_id TEXT NOT NULL,
+          workspace_id TEXT,
+          action TEXT NOT NULL,
+          status TEXT NOT NULL,
+          notify_on_complete INTEGER NOT NULL DEFAULT 1,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          prompt_preview TEXT NOT NULL DEFAULT '',
+          result_summary TEXT,
+          task_id TEXT,
+          turn_id TEXT,
+          queued_behind_turn_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          callback_attempts INTEGER NOT NULL DEFAULT 0,
+          callback_last_error TEXT,
+          last_notified_task_status TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          source_schedule_id TEXT,
+          source_trigger_run_id TEXT,
+          openspec_ref TEXT,
+          blocked_reason TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_reconcile_fingerprint TEXT,
+          last_reconcile_nudged_at TEXT
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          last_terminal_at TEXT,
+          UNIQUE(task_id, kind, target_id)
+        );
+        CREATE TABLE bot_emitted_pr_events (
+          pr_key TEXT PRIMARY KEY,
+          canonical_url TEXT NOT NULL,
+          workspace_id TEXT,
+          agent_id TEXT,
+          turn_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_bot_emitted_pr_events_created_at
+          ON bot_emitted_pr_events(created_at);
+        INSERT INTO bot_emitted_pr_events (
+          pr_key, canonical_url, workspace_id, agent_id, turn_id, created_at
+        ) VALUES (
+          'git.team.local:org/app#64',
+          'https://git.team.local/org/app/pulls/64',
+          'ws_64',
+          'ag_64',
+          't_64',
+          '2026-12-21T12:00:00.000Z'
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id, created_at, last_activity_at, kind
+        ) VALUES (
+          'thr_v12_caller', 'bot-a', 'ag_v12_caller', 'Caller v12', 1, 'alice',
+          '2026-12-21T00:00:00.000Z', '2026-12-21T01:00:00.000Z', 'human'
+        );
+        INSERT INTO bot_tasks (
+          task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at
+        ) VALUES (
+          'tsk_v12_keep', 'tsk_v12_keep', NULL, 'V12 Root Task', 'in_progress', 'bot-a', 'thr_v12_caller',
+          '2026-12-21T00:05:00.000Z', '2026-12-21T00:05:00.000Z'
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, caller_bot_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          actor_member_id, task_summary, mode, status, task_id, created_at, updated_at
+        ) VALUES (
+          'del_v12_keep', 'ag_v12_caller', 'bot-a', 'bot-b', 'Bot B', 'thr_v12_b', 'ag_v12_b',
+          'alice', 'Legacy v12 unlinked', 'async', 'completed', NULL,
+          '2026-12-21T00:10:00.000Z', '2026-12-21T00:15:00.000Z'
+        );
+        PRAGMA user_version = 12;
+      `);
+      raw.close();
+
+      // First open: upgrades v12 -> v13
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.hasEmittedPrEvent("git.team.local:org/app#64")).toBe(true);
+      expect(
+        mem1.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#64",
+          canonicalUrl: "https://git.team.local/org/app/pulls/64",
+          nowIso: "2026-12-21T13:00:00.000Z",
+        }),
+      ).toBe(false);
+      expect(mem1.getDelegation("del_v12_keep")?.callerThreadId).toBe("thr_v12_caller");
+      const taskCount1 = mem1.listTasks({ includeClosed: true, limit: 200 }).totalCount;
+      const delCount1 = mem1.listOrphanDelegationsByCallerBotId("bot-a").length;
+      expect(taskCount1).toBe(1);
+      expect(delCount1).toBe(1);
+      mem1.close();
+
+      const checkDb1 = new DatabaseSync(dbPath);
+      expect(
+        (checkDb1.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const delCols = (
+        checkDb1.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(delCols).toEqual(expect.arrayContaining(["caller_thread_id", "caller_task_id"]));
+      const allIndexes = (
+        checkDb1.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{
+          name: string;
+        }>
+      ).map((r) => r.name);
+      expect(allIndexes).toEqual(
+        expect.arrayContaining([
+          "idx_bot_tasks_requester_status",
+          "idx_bot_task_links_relation_target_bot",
+          "idx_bot_delegations_task_created",
+          "idx_bot_delegations_caller_task",
+          "idx_bot_delegations_caller_bot_orphan",
+          "idx_bot_emitted_pr_events_created_at",
+        ]),
+      );
+      checkDb1.close();
+
+      // Second open: idempotent
+      const mem2 = new BotMemoryStore(new BotStore({ dataDir: dir }));
+      expect(mem2.hasEmittedPrEvent("git.team.local:org/app#64")).toBe(true);
+      expect(mem2.getDelegation("del_v12_keep")?.callerThreadId).toBe("thr_v12_caller");
+      expect(mem2.listTasks({ includeClosed: true, limit: 200 }).totalCount).toBe(taskCount1);
+      expect(mem2.listOrphanDelegationsByCallerBotId("bot-a")).toHaveLength(delCount1);
+      mem2.close();
+
+      const checkDb2 = new DatabaseSync(dbPath);
+      expect(
+        (checkDb2.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(14);
+      const prRowCount = (
+        checkDb2.prepare(`SELECT COUNT(*) AS cnt FROM bot_emitted_pr_events`).get() as {
+          cnt: number;
+        }
+      ).cnt;
+      expect(prRowCount).toBe(1);
+      checkDb2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("indexes bot_threads(agent_id) and returns only unique matches from getUniqueThreadByAgentId", () => {
+    const baseThread = {
+      isPrimary: false,
+      kind: "human" as const,
+      titleSource: "user" as const,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:01:00.000Z",
+    };
+
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_unique",
+      botId: "bot-a",
+      agentId: "ag_unique",
+      title: "Unique Thread",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_same_bot_1",
+      botId: "bot-a",
+      agentId: "ag_same_bot_dup",
+      title: "Same Bot Dup 1",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_same_bot_2",
+      botId: "bot-a",
+      agentId: "ag_same_bot_dup",
+      title: "Same Bot Dup 2",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_cross_bot_1",
+      botId: "bot-a",
+      agentId: "ag_cross_bot_dup",
+      title: "Cross Bot Dup 1",
+    });
+    memoryStore.upsertThread({
+      ...baseThread,
+      threadId: "thr_cross_bot_2",
+      botId: "bot-b",
+      agentId: "ag_cross_bot_dup",
+      title: "Cross Bot Dup 2",
+    });
+
+    expect(memoryStore.getUniqueThreadByAgentId("ag_unique")?.threadId).toBe("thr_unique");
+    expect(memoryStore.getUniqueThreadByAgentId("  ag_unique  ")?.threadId).toBe("thr_unique");
+    expect(memoryStore.getUniqueThreadByAgentId("")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("   ")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_missing")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_same_bot_dup")).toBeNull();
+    expect(memoryStore.getUniqueThreadByAgentId("ag_cross_bot_dup")).toBeNull();
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const db = new DatabaseSync(dbPath);
+    const indexes = (
+      db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name);
+    db.close();
+    expect(indexes).toContain("idx_bot_threads_agent_id");
   });
 });

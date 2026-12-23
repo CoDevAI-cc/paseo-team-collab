@@ -16,12 +16,12 @@ import {
   SettingsCard,
   SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
@@ -70,8 +70,10 @@ import {
 } from "../shared/identity-palette.js";
 import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { NamingSettingsSection } from "./naming-settings-section.js";
+import { ResponsiveSettingsRow, ResponsiveSettingsSelect } from "./settings-layout-primitives.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
 import { SoundSettingsSection } from "./sound-settings-section.js";
 import {
@@ -227,6 +229,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const getDiscoveredSourceLabel = useCallback(
     (source: DiscoveredHostAccount["source"]): string => {
       switch (source) {
+        case "gt":
+          return t("settings.discoveredSourceGt");
         case "tea":
           return t("settings.discoveredSourceTea");
         case "gh":
@@ -558,6 +562,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     auditRetentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
     dailyMemberBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyWorkspaceBudgetUsd,
+    botThreadTaskAutoArchiveHours: DEFAULT_TEAM_COLLAB_SETTINGS.botThreadTaskAutoArchiveHours,
   });
   const [memberBudgetDraft, setMemberBudgetDraft] = useState<string>("");
   const [workspaceBudgetDraft, setWorkspaceBudgetDraft] = useState<string>("");
@@ -925,6 +930,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           settings.values.auditRetentionDays ?? DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
         dailyMemberBudgetUsd: settings.values.dailyMemberBudgetUsd ?? 0,
         dailyWorkspaceBudgetUsd: settings.values.dailyWorkspaceBudgetUsd ?? 0,
+        botThreadTaskAutoArchiveHours:
+          settings.values.botThreadTaskAutoArchiveHours ??
+          DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
       };
     }
     return rpcPolicies;
@@ -1157,6 +1165,33 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         value: String(days),
       }));
   }, [auditRetentionDays, effectivePolicies.retentionDays, t]);
+
+  const effectiveTaskAutoArchiveHours =
+    effectivePolicies.botThreadTaskAutoArchiveHours ?? DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+  const taskAutoArchiveOptions = useMemo(() => {
+    const presetHours = [0, 1, 6, 12, 24, 72, 168];
+    const hoursSet = new Set(presetHours);
+    if (Number.isFinite(effectiveTaskAutoArchiveHours) && effectiveTaskAutoArchiveHours >= 0) {
+      hoursSet.add(Math.trunc(effectiveTaskAutoArchiveHours));
+    }
+    return Array.from(hoursSet)
+      .sort((a, b) => a - b)
+      .map((hours) => {
+        if (hours === 0) {
+          return { label: t("settings.policyBotThreadTaskAutoArchiveOff"), value: "0" };
+        }
+        if (hours % 24 === 0 && hours >= 168) {
+          return {
+            label: t("settings.policyBotThreadTaskAutoArchiveDays", { days: hours / 24 }),
+            value: String(hours),
+          };
+        }
+        return {
+          label: t("settings.policyBotThreadTaskAutoArchiveHours", { hours }),
+          value: String(hours),
+        };
+      });
+  }, [effectiveTaskAutoArchiveHours, t]);
 
   const titleLineOptions: readonly SegmentedOption<"1" | "2" | "3">[] = useMemo(
     () => [
@@ -1840,102 +1875,219 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
 
   return (
     <>
-      {/* 1. Device Identity Section */}
-      <SettingsSection title={t("settings.deviceSection")} info={t("settings.deviceInfo")}>
-        <SettingsCard>
-          <SettingsSelect
-            label={t("settings.deviceMemberLabel")}
-            hint={
-              layout.platform === "web"
-                ? t("settings.deviceHintWeb")
-                : t("settings.deviceHintNative")
-            }
-            value={defaultMemberId ?? NONE_DEVICE_MEMBER}
-            options={deviceSelectOptions}
-            onValueChange={(next) => setDefaultMemberId(next === NONE_DEVICE_MEMBER ? null : next)}
-          />
-          <SettingsRow
-            label={t("settings.languageOverrideLabel")}
-            hint={t("settings.languageOverrideHint", { hostLocale: hostLocale || "unknown" })}
-          >
-            <SegmentedTabs<LanguageOverride>
-              options={languageOverrideOptions}
-              value={sidebarPrefs.languageOverride}
-              onChange={(val) => updateSidebarPrefs({ languageOverride: val })}
+      <View
+        testID="settings-screen-container"
+        style={[styles.settingsContainer, !layout.compact && styles.settingsContainerDesktop]}
+      >
+        {/* 1. Device Identity Section */}
+        <SettingsSection title={t("settings.deviceSection")} info={t("settings.deviceInfo")}>
+          <SettingsCard>
+            <ResponsiveSettingsSelect
+              label={t("settings.deviceMemberLabel")}
+              hint={
+                layout.platform === "web"
+                  ? t("settings.deviceHintWeb")
+                  : t("settings.deviceHintNative")
+              }
+              value={defaultMemberId ?? NONE_DEVICE_MEMBER}
+              options={deviceSelectOptions}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
+              onValueChange={(next) =>
+                setDefaultMemberId(next === NONE_DEVICE_MEMBER ? null : next)
+              }
             />
-          </SettingsRow>
-          <SettingsAction
-            label={t("settings.openUsageLabel")}
-            hint={t("settings.openUsageHint")}
-            actionLabel={t("settings.openUsageAction")}
-            onPress={onOpenUsage}
-          />
-        </SettingsCard>
-      </SettingsSection>
+            <ResponsiveSettingsRow
+              label={t("settings.languageOverrideLabel")}
+              hint={t("settings.languageOverrideHint", { hostLocale: hostLocale || "unknown" })}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <SegmentedTabs<LanguageOverride>
+                options={languageOverrideOptions}
+                value={sidebarPrefs.languageOverride}
+                onChange={(val) => updateSidebarPrefs({ languageOverride: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+            <SettingsAction
+              label={t("settings.openUsageLabel")}
+              hint={t("settings.openUsageHint")}
+              actionLabel={t("settings.openUsageAction")}
+              onPress={onOpenUsage}
+            />
+          </SettingsCard>
+        </SettingsSection>
 
-      {/* 1a. Device Notification Filter Section */}
-      <SettingsSection title={t("settings.notifySection")} info={t("settings.notifyInfo")}>
-        <SettingsCard>
-          {(() => {
-            if (notifyFilterLoading) {
-              return <SettingsRow key="loading" label={t("settings.notifyLoading")} />;
-            }
-            if (notifyFilterLoadError) {
-              return (
-                <SettingsAction
-                  key="load-error"
-                  label={t("settings.notifyLoadFailed")}
-                  hint={t("settings.notifyLoadFailedHint")}
-                  actionLabel={t("settings.notifyRetryAction")}
-                  onPress={() => setNotifyFilterRefreshVersion((prev) => prev + 1)}
-                />
-              );
-            }
-            if (!notifyFilterSupported) {
-              return (
-                <SettingsRow
-                  key="unsupported"
-                  label={t("settings.notifyUnsupported")}
-                  hint={t("settings.notifyUnsupportedHint")}
-                />
-              );
-            }
-
-            const rows: React.ReactNode[] = [
-              <SettingsRow
-                key="mode"
-                label={t("settings.notifyModeLabel")}
-                hint={t("settings.notifyModeHint")}
-              >
-                <SegmentedTabs<"all" | "selected">
-                  options={notifyModeOptions}
-                  value={notifyFilter.mode}
-                  onChange={handleNotifyModeChange}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  disabled={notifyControlsDisabled}
-                />
-              </SettingsRow>,
-            ];
-
-            if (notifyFilter.mode === "selected") {
-              if (showQuickOnlyMeAction && defaultMemberId) {
-                rows.push(
+        {/* 1a. Device Notification Filter Section */}
+        <SettingsSection title={t("settings.notifySection")} info={t("settings.notifyInfo")}>
+          <SettingsCard>
+            {(() => {
+              if (notifyFilterLoading) {
+                return <SettingsRow key="loading" label={t("settings.notifyLoading")} />;
+              }
+              if (notifyFilterLoadError) {
+                return (
                   <SettingsAction
-                    key="quick-only-me"
-                    label={t("settings.notifyQuickOnlyMeLabel", { id: defaultMemberId })}
-                    hint={t("settings.notifyQuickOnlyMeHint")}
-                    actionLabel={t("settings.notifyQuickOnlyMeAction", { id: defaultMemberId })}
+                    key="load-error"
+                    label={t("settings.notifyLoadFailed")}
+                    hint={t("settings.notifyLoadFailedHint")}
+                    actionLabel={t("settings.notifyRetryAction")}
+                    onPress={() => setNotifyFilterRefreshVersion((prev) => prev + 1)}
+                  />
+                );
+              }
+              if (!notifyFilterSupported) {
+                return (
+                  <SettingsRow
+                    key="unsupported"
+                    label={t("settings.notifyUnsupported")}
+                    hint={t("settings.notifyUnsupportedHint")}
+                  />
+                );
+              }
+
+              const rows: React.ReactNode[] = [
+                <ResponsiveSettingsRow
+                  key="mode"
+                  label={t("settings.notifyModeLabel")}
+                  hint={t("settings.notifyModeHint")}
+                  compact={layout.compact}
+                  theme={theme}
+                >
+                  <SegmentedTabs<"all" | "selected">
+                    options={notifyModeOptions}
+                    value={notifyFilter.mode}
+                    onChange={handleNotifyModeChange}
+                    theme={theme}
+                    compactLayout={layout.compact}
                     disabled={notifyControlsDisabled}
-                    onPress={() =>
+                  />
+                </ResponsiveSettingsRow>,
+              ];
+
+              if (notifyFilter.mode === "selected") {
+                if (showQuickOnlyMeAction && defaultMemberId) {
+                  rows.push(
+                    <SettingsAction
+                      key="quick-only-me"
+                      label={t("settings.notifyQuickOnlyMeLabel", { id: defaultMemberId })}
+                      hint={t("settings.notifyQuickOnlyMeHint")}
+                      actionLabel={t("settings.notifyQuickOnlyMeAction", { id: defaultMemberId })}
+                      disabled={notifyControlsDisabled}
+                      onPress={() =>
+                        void saveNotificationFilter({
+                          ...notifyFilter,
+                          mode: "selected",
+                          ownerIds: [defaultMemberId],
+                          includeUnclaimed: false,
+                          includeSystemBot: false,
+                        })
+                      }
+                    />,
+                  );
+                }
+
+                rows.push(
+                  <View key="members" style={styles.notifyMembersBlock}>
+                    <View style={styles.stepHeaderBlock}>
+                      <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                        {t("settings.notifyMembersLabel")}
+                      </Text>
+                      <Text style={[styles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                        {t("settings.notifyMembersHint")}
+                      </Text>
+                    </View>
+
+                    {notifyMemberChoices.length === 0 ? (
+                      <Text
+                        style={[styles.notifyEmptyText, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {t("settings.notifyMembersEmpty")}
+                      </Text>
+                    ) : (
+                      <View style={styles.notifyChipsRow}>
+                        {notifyMemberChoices.map((choice) => {
+                          const selected = notifyFilter.ownerIds.includes(choice.id);
+                          return (
+                            <Pressable
+                              key={choice.id}
+                              accessibilityRole="button"
+                              accessibilityLabel={choice.label}
+                              accessibilityState={{ selected, disabled: notifyControlsDisabled }}
+                              disabled={notifyControlsDisabled}
+                              onPress={() => handleToggleNotifyOwner(choice.id)}
+                              style={({ pressed }) => [
+                                styles.quickFillChip,
+                                {
+                                  minHeight: layout.compact ? 40 : 32,
+                                  backgroundColor: selected
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                  borderColor: selected ? theme.colors.accent : theme.colors.border,
+                                  opacity: notifyControlsDisabled ? 0.5 : 1,
+                                },
+                                !notifyControlsDisabled && pressed && { opacity: 0.78 },
+                              ]}
+                            >
+                              <Icon
+                                name={selected ? "Check" : "UserCheck"}
+                                size={12}
+                                color={
+                                  selected ? theme.colors.accent : theme.colors.foregroundMuted
+                                }
+                              />
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.quickFillChipText,
+                                  {
+                                    color: selected
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  },
+                                ]}
+                              >
+                                {choice.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    )}
+
+                    {notifyFilterPaused ? (
+                      <Text
+                        style={[styles.notifyPausedText, { color: theme.colors.statusWarning }]}
+                      >
+                        {t("settings.notifyPausedHint")}
+                      </Text>
+                    ) : null}
+                  </View>,
+                  <SettingsSwitch
+                    key="include-unclaimed"
+                    label={t("settings.notifyIncludeUnclaimedLabel")}
+                    hint={t("settings.notifyIncludeUnclaimedHint")}
+                    value={notifyFilter.includeUnclaimed}
+                    disabled={notifyControlsDisabled}
+                    onValueChange={(val) =>
                       void saveNotificationFilter({
                         ...notifyFilter,
-                        mode: "selected",
-                        ownerIds: [defaultMemberId],
-                        includeUnclaimed: false,
-                        includeSystemBot: false,
+                        includeUnclaimed: val,
+                      })
+                    }
+                  />,
+                  <SettingsSwitch
+                    key="include-bot"
+                    label={t("settings.notifyIncludeBotLabel")}
+                    hint={t("settings.notifyIncludeBotHint")}
+                    value={notifyFilter.includeSystemBot}
+                    disabled={notifyControlsDisabled}
+                    onValueChange={(val) =>
+                      void saveNotificationFilter({
+                        ...notifyFilter,
+                        includeSystemBot: val,
                       })
                     }
                   />,
@@ -1943,1053 +2095,897 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               }
 
               rows.push(
-                <View key="members" style={styles.notifyMembersBlock}>
-                  <View style={styles.stepHeaderBlock}>
-                    <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
-                      {t("settings.notifyMembersLabel")}
-                    </Text>
-                    <Text style={[styles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                      {t("settings.notifyMembersHint")}
-                    </Text>
-                  </View>
-
-                  {notifyMemberChoices.length === 0 ? (
-                    <Text style={[styles.notifyEmptyText, { color: theme.colors.foregroundMuted }]}>
-                      {t("settings.notifyMembersEmpty")}
-                    </Text>
-                  ) : (
-                    <View style={styles.notifyChipsRow}>
-                      {notifyMemberChoices.map((choice) => {
-                        const selected = notifyFilter.ownerIds.includes(choice.id);
-                        return (
-                          <Pressable
-                            key={choice.id}
-                            accessibilityRole="button"
-                            accessibilityLabel={choice.label}
-                            accessibilityState={{ selected, disabled: notifyControlsDisabled }}
-                            disabled={notifyControlsDisabled}
-                            onPress={() => handleToggleNotifyOwner(choice.id)}
-                            style={({ pressed }) => [
-                              styles.quickFillChip,
-                              {
-                                minHeight: layout.compact ? 40 : 32,
-                                backgroundColor: selected
-                                  ? theme.colors.surface2
-                                  : theme.colors.surface0,
-                                borderColor: selected ? theme.colors.accent : theme.colors.border,
-                                opacity: notifyControlsDisabled ? 0.5 : 1,
-                              },
-                              !notifyControlsDisabled && pressed && { opacity: 0.78 },
-                            ]}
-                          >
-                            <Icon
-                              name={selected ? "Check" : "UserCheck"}
-                              size={12}
-                              color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
-                            />
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                styles.quickFillChipText,
-                                {
-                                  color: selected
-                                    ? theme.colors.foreground
-                                    : theme.colors.foregroundMuted,
-                                },
-                              ]}
-                            >
-                              {choice.label}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  )}
-
-                  {notifyFilterPaused ? (
-                    <Text style={[styles.notifyPausedText, { color: theme.colors.statusWarning }]}>
-                      {t("settings.notifyPausedHint")}
-                    </Text>
-                  ) : null}
-                </View>,
                 <SettingsSwitch
-                  key="include-unclaimed"
-                  label={t("settings.notifyIncludeUnclaimedLabel")}
-                  hint={t("settings.notifyIncludeUnclaimedHint")}
-                  value={notifyFilter.includeUnclaimed}
+                  key="event-finished"
+                  label={t("settings.notifyEventFinished")}
+                  hint={t("settings.notifyEventFinishedHint")}
+                  value={notifyFilter.events.agentFinished}
                   disabled={notifyControlsDisabled}
-                  onValueChange={(val) =>
-                    void saveNotificationFilter({
-                      ...notifyFilter,
-                      includeUnclaimed: val,
-                    })
-                  }
+                  onValueChange={(val) => handleToggleNotifyEvent("agentFinished", val)}
                 />,
                 <SettingsSwitch
-                  key="include-bot"
-                  label={t("settings.notifyIncludeBotLabel")}
-                  hint={t("settings.notifyIncludeBotHint")}
-                  value={notifyFilter.includeSystemBot}
+                  key="event-permission"
+                  label={t("settings.notifyEventPermission")}
+                  hint={t("settings.notifyEventPermissionHint")}
+                  value={notifyFilter.events.agentPermission}
                   disabled={notifyControlsDisabled}
-                  onValueChange={(val) =>
-                    void saveNotificationFilter({
-                      ...notifyFilter,
-                      includeSystemBot: val,
-                    })
-                  }
+                  onValueChange={(val) => handleToggleNotifyEvent("agentPermission", val)}
+                />,
+                <SettingsSwitch
+                  key="event-error"
+                  label={t("settings.notifyEventError")}
+                  hint={t("settings.notifyEventErrorHint")}
+                  value={notifyFilter.events.agentError}
+                  disabled={notifyControlsDisabled}
+                  onValueChange={(val) => handleToggleNotifyEvent("agentError", val)}
+                />,
+                <SettingsSwitch
+                  key="event-terminal"
+                  label={t("settings.notifyEventTerminal")}
+                  hint={t("settings.notifyEventTerminalHint")}
+                  value={notifyFilter.events.terminal}
+                  disabled={notifyControlsDisabled}
+                  onValueChange={(val) => handleToggleNotifyEvent("terminal", val)}
+                />,
+                <SettingsSwitch
+                  key="event-plugin"
+                  label={t("settings.notifyEventPlugin")}
+                  hint={t("settings.notifyEventPluginHint")}
+                  value={notifyFilter.events.plugin}
+                  disabled={notifyControlsDisabled}
+                  onValueChange={(val) => handleToggleNotifyEvent("plugin", val)}
+                />,
+                <SettingsRow
+                  key="native-reminder"
+                  label={t("settings.notifyNativeReminder")}
+                  hint={t("settings.notifyNativeReminderHint")}
                 />,
               );
-            }
 
-            rows.push(
-              <SettingsSwitch
-                key="event-finished"
-                label={t("settings.notifyEventFinished")}
-                hint={t("settings.notifyEventFinishedHint")}
-                value={notifyFilter.events.agentFinished}
-                disabled={notifyControlsDisabled}
-                onValueChange={(val) => handleToggleNotifyEvent("agentFinished", val)}
-              />,
-              <SettingsSwitch
-                key="event-permission"
-                label={t("settings.notifyEventPermission")}
-                hint={t("settings.notifyEventPermissionHint")}
-                value={notifyFilter.events.agentPermission}
-                disabled={notifyControlsDisabled}
-                onValueChange={(val) => handleToggleNotifyEvent("agentPermission", val)}
-              />,
-              <SettingsSwitch
-                key="event-error"
-                label={t("settings.notifyEventError")}
-                hint={t("settings.notifyEventErrorHint")}
-                value={notifyFilter.events.agentError}
-                disabled={notifyControlsDisabled}
-                onValueChange={(val) => handleToggleNotifyEvent("agentError", val)}
-              />,
-              <SettingsSwitch
-                key="event-terminal"
-                label={t("settings.notifyEventTerminal")}
-                hint={t("settings.notifyEventTerminalHint")}
-                value={notifyFilter.events.terminal}
-                disabled={notifyControlsDisabled}
-                onValueChange={(val) => handleToggleNotifyEvent("terminal", val)}
-              />,
-              <SettingsSwitch
-                key="event-plugin"
-                label={t("settings.notifyEventPlugin")}
-                hint={t("settings.notifyEventPluginHint")}
-                value={notifyFilter.events.plugin}
-                disabled={notifyControlsDisabled}
-                onValueChange={(val) => handleToggleNotifyEvent("plugin", val)}
-              />,
-              <SettingsRow
-                key="native-reminder"
-                label={t("settings.notifyNativeReminder")}
-                hint={t("settings.notifyNativeReminderHint")}
-              />,
-            );
+              if (syncableHosts.length > 1) {
+                rows.push(
+                  <SettingsAction
+                    key="sync-hosts"
+                    label={t("settings.notifySyncHostsLabel")}
+                    hint={t("settings.notifySyncHostsHint")}
+                    actionLabel={
+                      syncingNotifyHosts
+                        ? t("settings.notifySyncingHostsAction")
+                        : t("settings.notifySyncHostsAction")
+                    }
+                    disabled={notifyControlsDisabled}
+                    onPress={() => void handleSyncNotificationFilterAllHosts()}
+                  />,
+                );
+              }
 
-            if (syncableHosts.length > 1) {
-              rows.push(
-                <SettingsAction
-                  key="sync-hosts"
-                  label={t("settings.notifySyncHostsLabel")}
-                  hint={t("settings.notifySyncHostsHint")}
-                  actionLabel={
-                    syncingNotifyHosts
-                      ? t("settings.notifySyncingHostsAction")
-                      : t("settings.notifySyncHostsAction")
-                  }
-                  disabled={notifyControlsDisabled}
-                  onPress={() => void handleSyncNotificationFilterAllHosts()}
-                />,
-              );
-            }
+              return rows;
+            })()}
+          </SettingsCard>
+        </SettingsSection>
 
-            return rows;
-          })()}
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* 1b. Sidebar View Preferences Section */}
-      <SettingsSection title={t("settings.sidebarSection")} info={t("settings.sidebarSectionInfo")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("settings.sidebarEnableGuideLabel")}
-            hint={t("settings.sidebarEnableGuideHint")}
-          />
-          <SettingsRow
-            label={t("settings.sidebarDensityLabel")}
-            hint={t("settings.sidebarDensityHint")}
-          >
-            <SegmentedTabs<SidebarDensityMode>
-              options={densityOptions}
-              value={effectiveSidebarDensityMode}
-              onChange={(val) => updateSidebarPrefs({ densityMode: val, densityModeUserSet: true })}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-          {effectiveSidebarDensityMode !== "compact" ? (
+        {/* 1b. Sidebar View Preferences Section */}
+        <SettingsSection
+          title={t("settings.sidebarSection")}
+          info={t("settings.sidebarSectionInfo")}
+        >
+          <SettingsCard>
             <SettingsRow
-              label={t("settings.sidebarLabelLimitLabel")}
-              hint={t("settings.sidebarLabelLimitHint")}
+              label={t("settings.sidebarEnableGuideLabel")}
+              hint={t("settings.sidebarEnableGuideHint")}
+            />
+            <ResponsiveSettingsRow
+              label={t("settings.sidebarDensityLabel")}
+              hint={t("settings.sidebarDensityHint")}
+              compact={layout.compact}
+              theme={theme}
             >
-              <SegmentedTabs<SidebarLabelLimit>
-                options={labelLimitOptions}
-                value={sidebarPrefs.labelLimit}
-                onChange={(val) => updateSidebarPrefs({ labelLimit: val })}
+              <SegmentedTabs<SidebarDensityMode>
+                options={densityOptions}
+                value={effectiveSidebarDensityMode}
+                onChange={(val) =>
+                  updateSidebarPrefs({ densityMode: val, densityModeUserSet: true })
+                }
                 theme={theme}
                 compactLayout={layout.compact}
               />
-            </SettingsRow>
-          ) : null}
-          {effectiveSidebarDensityMode === "custom"
-            ? customFieldRows.map((field) => (
-                <SettingsSwitch
-                  key={field.key}
-                  label={field.label}
-                  value={sidebarPrefs.customFields[field.key]}
-                  onValueChange={(val) =>
-                    updateSidebarPrefs((prev) => {
-                      const nextCustomFields = {
-                        ...prev.customFields,
-                        [field.key]: val,
-                      };
-                      const mappedKey = CUSTOM_FIELD_TO_FIELD_PLACEMENT[field.key];
-                      if (!mappedKey) {
-                        return { customFields: nextCustomFields };
-                      }
-                      const defaultLine =
-                        DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey] !== "hidden"
-                          ? DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey]
-                          : "line3";
-                      return {
-                        customFields: nextCustomFields,
-                        fieldPlacements: {
-                          ...prev.fieldPlacements,
-                          [mappedKey]: val ? defaultLine : "hidden",
-                        },
-                      };
-                    })
-                  }
+            </ResponsiveSettingsRow>
+            {effectiveSidebarDensityMode !== "compact" ? (
+              <ResponsiveSettingsRow
+                label={t("settings.sidebarLabelLimitLabel")}
+                hint={t("settings.sidebarLabelLimitHint")}
+                compact={layout.compact}
+                theme={theme}
+              >
+                <SegmentedTabs<SidebarLabelLimit>
+                  options={labelLimitOptions}
+                  value={sidebarPrefs.labelLimit}
+                  onChange={(val) => updateSidebarPrefs({ labelLimit: val })}
+                  theme={theme}
+                  compactLayout={layout.compact}
                 />
-              ))
-            : null}
-          <SettingsRow
-            label={t("settings.sidebarTextSizeLabel")}
-            hint={t("settings.sidebarTextSizeHint")}
-          >
-            <SegmentedTabs<SidebarTextSize>
-              options={textSizeOptions}
-              value={sidebarPrefs.textSize}
-              onChange={(val) => updateSidebarPrefs({ textSize: val })}
+              </ResponsiveSettingsRow>
+            ) : null}
+            {effectiveSidebarDensityMode === "custom"
+              ? customFieldRows.map((field) => (
+                  <SettingsSwitch
+                    key={field.key}
+                    label={field.label}
+                    value={sidebarPrefs.customFields[field.key]}
+                    onValueChange={(val) =>
+                      updateSidebarPrefs((prev) => {
+                        const nextCustomFields = {
+                          ...prev.customFields,
+                          [field.key]: val,
+                        };
+                        const mappedKey = CUSTOM_FIELD_TO_FIELD_PLACEMENT[field.key];
+                        if (!mappedKey) {
+                          return { customFields: nextCustomFields };
+                        }
+                        const defaultLine =
+                          DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey] !== "hidden"
+                            ? DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey]
+                            : "line3";
+                        return {
+                          customFields: nextCustomFields,
+                          fieldPlacements: {
+                            ...prev.fieldPlacements,
+                            [mappedKey]: val ? defaultLine : "hidden",
+                          },
+                        };
+                      })
+                    }
+                  />
+                ))
+              : null}
+            <ResponsiveSettingsRow
+              label={t("settings.sidebarTextSizeLabel")}
+              hint={t("settings.sidebarTextSizeHint")}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label={t("settings.sidebarRowHeightLabel")}
-            hint={t("settings.sidebarRowHeightHint")}
-          >
-            <SegmentedTabs<SidebarRowHeight>
-              options={rowHeightOptions}
-              value={sidebarPrefs.rowHeight}
-              onChange={(val) => updateSidebarPrefs({ rowHeight: val })}
+            >
+              <SegmentedTabs<SidebarTextSize>
+                options={textSizeOptions}
+                value={sidebarPrefs.textSize}
+                onChange={(val) => updateSidebarPrefs({ textSize: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.sidebarRowHeightLabel")}
+              hint={t("settings.sidebarRowHeightHint")}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label={t("settings.sidebarIndentationLabel")}
-            hint={t("settings.sidebarIndentationHint")}
-          >
-            <SegmentedTabs<SidebarIndentation>
-              options={indentationOptions}
-              value={sidebarPrefs.indentation}
-              onChange={(val) => updateSidebarPrefs({ indentation: val })}
+            >
+              <SegmentedTabs<SidebarRowHeight>
+                options={rowHeightOptions}
+                value={sidebarPrefs.rowHeight}
+                onChange={(val) => updateSidebarPrefs({ rowHeight: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.sidebarIndentationLabel")}
+              hint={t("settings.sidebarIndentationHint")}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label={t("settings.sidebarTitleLinesLabel")}
-            hint={t("settings.sidebarTitleLinesHint")}
-          >
-            <SegmentedTabs<"1" | "2" | "3">
-              options={titleLineOptions}
-              value={String(sidebarPrefs.titleLines) as "1" | "2" | "3"}
-              onChange={(val) => updateSidebarPrefs({ titleLines: Number(val) as 1 | 2 | 3 })}
+            >
+              <SegmentedTabs<SidebarIndentation>
+                options={indentationOptions}
+                value={sidebarPrefs.indentation}
+                onChange={(val) => updateSidebarPrefs({ indentation: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.sidebarTitleLinesLabel")}
+              hint={t("settings.sidebarTitleLinesHint")}
+              compact={layout.compact}
               theme={theme}
-              compactLayout={layout.compact}
-            />
-          </SettingsRow>
-          <SettingsSwitch
-            label={t("settings.sidebarManualOrderLabel")}
-            hint={t("settings.sidebarManualOrderHint")}
-            value={sidebarPrefs.manualOrder}
-            onValueChange={(val) => updateSidebarPrefs({ manualOrder: val })}
-          />
-          <SettingsSwitch
-            label={t("settings.sidebarStickyHeadersLabel")}
-            hint={t("settings.sidebarStickyHeadersHint")}
-            value={sidebarPrefs.stickyHeaders}
-            onValueChange={(val) => updateSidebarPrefs({ stickyHeaders: val })}
-          />
-          {layout.platform === "web" ? (
+            >
+              <SegmentedTabs<"1" | "2" | "3">
+                options={titleLineOptions}
+                value={String(sidebarPrefs.titleLines) as "1" | "2" | "3"}
+                onChange={(val) => updateSidebarPrefs({ titleLines: Number(val) as 1 | 2 | 3 })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </ResponsiveSettingsRow>
             <SettingsSwitch
-              label={t("settings.sidebarBracketShortcutsLabel")}
-              hint={t("settings.sidebarBracketShortcutsHint")}
-              value={sidebarPrefs.useBracketHistoryShortcuts}
-              onValueChange={(val) => updateSidebarPrefs({ useBracketHistoryShortcuts: val })}
+              label={t("settings.sidebarManualOrderLabel")}
+              hint={t("settings.sidebarManualOrderHint")}
+              value={sidebarPrefs.manualOrder}
+              onValueChange={(val) => updateSidebarPrefs({ manualOrder: val })}
             />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+            <SettingsSwitch
+              label={t("settings.sidebarStickyHeadersLabel")}
+              hint={t("settings.sidebarStickyHeadersHint")}
+              value={sidebarPrefs.stickyHeaders}
+              onValueChange={(val) => updateSidebarPrefs({ stickyHeaders: val })}
+            />
+            <SettingsSwitch
+              label={t("settings.sidebarTasksHeaderButtonLabel")}
+              hint={t("settings.sidebarTasksHeaderButtonHint")}
+              value={sidebarPrefs.showTasksHeaderButton}
+              onValueChange={(val) => updateSidebarPrefs({ showTasksHeaderButton: val })}
+            />
+            {layout.platform === "web" ? (
+              <SettingsSwitch
+                label={t("settings.sidebarBracketShortcutsLabel")}
+                hint={t("settings.sidebarBracketShortcutsHint")}
+                value={sidebarPrefs.useBracketHistoryShortcuts}
+                onValueChange={(val) => updateSidebarPrefs({ useBracketHistoryShortcuts: val })}
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
 
-      {/* 1c. Sound Alerts & Voice Routing Section */}
-      <SoundSettingsSection
-        theme={theme}
-        layout={layout}
-        members={members}
-        defaultMemberId={defaultMemberId}
-        hostSoundSettings={effectiveSoundAlerts}
-        hostEditable={policiesEditable}
-        hostSaving={settings.status === "ready" ? settings.saving : false}
-        syncableSoundHosts={syncableSoundHosts}
-        onSaveHostSoundSettings={handleSaveHostSoundSettings}
-      />
+        {/* 1c. Sound Alerts & Voice Routing Section */}
+        <SoundSettingsSection
+          theme={theme}
+          layout={layout}
+          members={members}
+          defaultMemberId={defaultMemberId}
+          hostSoundSettings={effectiveSoundAlerts}
+          hostEditable={policiesEditable}
+          hostSaving={settings.status === "ready" ? settings.saving : false}
+          syncableSoundHosts={syncableSoundHosts}
+          onSaveHostSoundSettings={handleSaveHostSoundSettings}
+        />
 
-      {/* 1d. Rule-Based Naming Section */}
-      <NamingSettingsSection
-        theme={theme}
-        layout={layout}
-        hostNamingSettings={effectiveNamingSettings}
-        hostEditable={policiesEditable}
-        hostSaving={settings.status === "ready" ? settings.saving : false}
-        syncableNamingHosts={syncableNamingHosts}
-        onSaveHostNamingSettings={handleSaveHostNamingSettings}
-      />
+        {/* 1d. Rule-Based Naming Section */}
+        <NamingSettingsSection
+          theme={theme}
+          layout={layout}
+          hostNamingSettings={effectiveNamingSettings}
+          hostEditable={policiesEditable}
+          hostSaving={settings.status === "ready" ? settings.saving : false}
+          syncableNamingHosts={syncableNamingHosts}
+          onSaveHostNamingSettings={handleSaveHostNamingSettings}
+        />
 
-      {/* 2. Team Roster & Masked Credentials Section */}
-      <SettingsSection title={t("settings.rosterSection")} info={t("settings.rosterInfo")}>
-        <SettingsCard>
-          {(() => {
-            const rosterRows: React.ReactNode[] = [
-              <SettingsAction
-                key="add-member"
-                label={t("settings.addMemberLabel")}
-                hint={t("settings.addMemberHint")}
-                actionLabel={t("settings.addMemberAction")}
-                onPress={handleOpenAddModal}
-              />,
-              <SettingsAction
-                key="sync-host"
-                label={t("settings.syncHostLabel")}
-                hint={t("settings.syncHostHint")}
-                actionLabel={
-                  syncingHostKey === "__all__"
-                    ? t("settings.syncingHostAction")
-                    : t("settings.syncHostAction")
-                }
-                disabled={syncingHostKey !== null}
-                onPress={() => void handleSyncAllHostAccounts()}
-              />,
-            ];
-
-            if (unboundDiscoveredAccounts.length > 0) {
-              rosterRows.push(
+        {/* 2. Team Roster & Masked Credentials Section */}
+        <SettingsSection title={t("settings.rosterSection")} info={t("settings.rosterInfo")}>
+          <SettingsCard>
+            {(() => {
+              const rosterRows: React.ReactNode[] = [
                 <SettingsAction
-                  key="unbound-banner"
-                  label={t("settings.unboundHostBannerLabel", {
-                    count: unboundDiscoveredAccounts.length,
-                  })}
-                  hint={t("settings.unboundHostBannerHint")}
-                  actionLabel={
-                    unboundPanelOpen
-                      ? t("settings.unboundHostCollapseAction")
-                      : t("settings.unboundHostReviewAction")
-                  }
-                  onPress={() => setUnboundPanelOpen((prev) => !prev)}
+                  key="add-member"
+                  label={t("settings.addMemberLabel")}
+                  hint={t("settings.addMemberHint")}
+                  actionLabel={t("settings.addMemberAction")}
+                  onPress={handleOpenAddModal}
                 />,
-              );
+                <SettingsAction
+                  key="sync-host"
+                  label={t("settings.syncHostLabel")}
+                  hint={t("settings.syncHostHint")}
+                  actionLabel={
+                    syncingHostKey === "__all__"
+                      ? t("settings.syncingHostAction")
+                      : t("settings.syncHostAction")
+                  }
+                  disabled={syncingHostKey !== null}
+                  onPress={() => void handleSyncAllHostAccounts()}
+                />,
+              ];
 
-              if (unboundPanelOpen) {
-                const showBindTargetSelector =
-                  members.length > 1 &&
-                  Boolean(effectiveBindMemberId) &&
-                  unboundDiscoveredAccounts.some(
-                    (item) => item.source !== "git-global" && (item.hasToken || item.hasSshKey),
-                  );
-                const newMemberActionLabel =
-                  members.length > 0
-                    ? t("settings.importAsNewMemberAction")
-                    : t("settings.importAsMemberAction");
-
+              if (unboundDiscoveredAccounts.length > 0) {
                 rosterRows.push(
-                  <View
-                    key="unbound-panel"
-                    style={[styles.discoveredContainer, { backgroundColor: theme.colors.surface1 }]}
-                  >
-                    {showBindTargetSelector ? (
-                      <View style={styles.bindTargetBlock}>
-                        <Text
-                          style={[
-                            styles.discoveredSectionHeading,
-                            { color: theme.colors.foregroundMuted },
-                          ]}
-                        >
-                          {t("settings.unboundBindTargetLabel")}
-                        </Text>
-                        <View style={styles.notifyChipsRow}>
-                          {members.map((m) => {
-                            const isTarget = effectiveBindMemberId === m.id;
-                            return (
-                              <Pressable
-                                key={m.id}
-                                accessibilityRole="button"
-                                accessibilityLabel={`@${m.id}`}
-                                accessibilityState={{ selected: isTarget }}
-                                disabled={syncingHostKey !== null}
-                                onPress={() => setSelectedBindMemberId(m.id)}
-                                style={({ pressed }) => [
-                                  styles.quickFillChip,
-                                  {
-                                    minHeight: layout.compact ? 36 : 28,
-                                    backgroundColor: isTarget
-                                      ? theme.colors.surface2
-                                      : theme.colors.surface0,
-                                    borderColor: isTarget
-                                      ? theme.colors.accent
-                                      : theme.colors.border,
-                                  },
-                                  pressed && { opacity: 0.78 },
-                                ]}
-                              >
-                                <Text
-                                  numberOfLines={1}
-                                  style={[
-                                    styles.quickFillChipText,
+                  <SettingsAction
+                    key="unbound-banner"
+                    label={t("settings.unboundHostBannerLabel", {
+                      count: unboundDiscoveredAccounts.length,
+                    })}
+                    hint={t("settings.unboundHostBannerHint")}
+                    actionLabel={
+                      unboundPanelOpen
+                        ? t("settings.unboundHostCollapseAction")
+                        : t("settings.unboundHostReviewAction")
+                    }
+                    onPress={() => setUnboundPanelOpen((prev) => !prev)}
+                  />,
+                );
+
+                if (unboundPanelOpen) {
+                  const showBindTargetSelector =
+                    members.length > 1 &&
+                    Boolean(effectiveBindMemberId) &&
+                    unboundDiscoveredAccounts.some(
+                      (item) => item.source !== "git-global" && (item.hasToken || item.hasSshKey),
+                    );
+                  const newMemberActionLabel =
+                    members.length > 0
+                      ? t("settings.importAsNewMemberAction")
+                      : t("settings.importAsMemberAction");
+
+                  rosterRows.push(
+                    <View
+                      key="unbound-panel"
+                      style={[
+                        styles.discoveredContainer,
+                        { backgroundColor: theme.colors.surface1 },
+                      ]}
+                    >
+                      {showBindTargetSelector ? (
+                        <View style={styles.bindTargetBlock}>
+                          <Text
+                            style={[
+                              styles.discoveredSectionHeading,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {t("settings.unboundBindTargetLabel")}
+                          </Text>
+                          <View style={styles.notifyChipsRow}>
+                            {members.map((m) => {
+                              const isTarget = effectiveBindMemberId === m.id;
+                              return (
+                                <Pressable
+                                  key={m.id}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`@${m.id}`}
+                                  accessibilityState={{ selected: isTarget }}
+                                  disabled={syncingHostKey !== null}
+                                  onPress={() => setSelectedBindMemberId(m.id)}
+                                  style={({ pressed }) => [
+                                    styles.quickFillChip,
                                     {
-                                      color: isTarget
-                                        ? theme.colors.foreground
-                                        : theme.colors.foregroundMuted,
-                                      fontFamily: mono,
+                                      minHeight: layout.compact ? 36 : 28,
+                                      backgroundColor: isTarget
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface0,
+                                      borderColor: isTarget
+                                        ? theme.colors.accent
+                                        : theme.colors.border,
                                     },
+                                    pressed && { opacity: 0.78 },
                                   ]}
                                 >
-                                  @{m.id}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.quickFillChipText,
+                                      {
+                                        color: isTarget
+                                          ? theme.colors.foreground
+                                          : theme.colors.foregroundMuted,
+                                        fontFamily: mono,
+                                      },
+                                    ]}
+                                  >
+                                    @{m.id}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
                         </View>
-                      </View>
-                    ) : null}
+                      ) : null}
 
-                    {unboundDiscoveredAccounts.map((acc, idx) => {
-                      const isBusy = syncingHostKey === `${acc.source}:${acc.loginName}`;
-                      const discoveredBadges = buildDiscoveredAccountCredentialBadges(acc);
-                      const displayPrimary =
-                        acc.source === "git-global"
-                          ? acc.suggestedName
-                          : acc.giteaUsername || acc.loginName;
-                      const showSecondaryLogin =
-                        acc.source !== "git-global" &&
-                        Boolean(acc.giteaUsername && acc.loginName !== acc.giteaUsername);
-                      const canBindToMember = Boolean(
-                        effectiveBindMemberId &&
-                        acc.source !== "git-global" &&
-                        (acc.hasToken || acc.hasSshKey),
-                      );
+                      {unboundDiscoveredAccounts.map((acc, idx) => {
+                        const isBusy = syncingHostKey === `${acc.source}:${acc.loginName}`;
+                        const discoveredBadges = buildDiscoveredAccountCredentialBadges(acc);
+                        const displayPrimary =
+                          acc.source === "git-global"
+                            ? acc.suggestedName
+                            : acc.giteaUsername || acc.loginName;
+                        const showSecondaryLogin =
+                          acc.source !== "git-global" &&
+                          Boolean(acc.giteaUsername && acc.loginName !== acc.giteaUsername);
+                        const canBindToMember = Boolean(
+                          effectiveBindMemberId &&
+                          acc.source !== "git-global" &&
+                          (acc.hasToken || acc.hasSshKey),
+                        );
 
-                      return (
-                        <View
-                          key={`${acc.source}:${acc.loginName}`}
-                          style={[
-                            styles.discoveredRow,
-                            {
-                              borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
-                              borderTopColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <View style={styles.memberInfoCol}>
-                            <View style={styles.memberTitleLine}>
-                              <Text
-                                style={[styles.memberNameText, { color: theme.colors.foreground }]}
-                              >
-                                {displayPrimary}
-                              </Text>
-                              {showSecondaryLogin ? (
+                        return (
+                          <View
+                            key={`${acc.source}:${acc.loginName}`}
+                            style={[
+                              styles.discoveredRow,
+                              {
+                                borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
+                                borderTopColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <View style={styles.memberInfoCol}>
+                              <View style={styles.memberTitleLine}>
                                 <Text
                                   style={[
-                                    styles.memberHandleText,
-                                    {
-                                      color: theme.colors.foregroundMuted,
-                                      fontFamily: mono,
-                                    },
+                                    styles.memberNameText,
+                                    { color: theme.colors.foreground },
                                   ]}
                                 >
-                                  {acc.loginName}
+                                  {displayPrimary}
                                 </Text>
-                              ) : null}
-                              <StatusTag
-                                label={getDiscoveredSourceLabel(acc.source)}
-                                platform={layout.platform}
-                                theme={theme}
-                              />
-                            </View>
-
-                            {acc.source === "git-global" ? (
-                              <Text
-                                style={[
-                                  styles.memberEmailText,
-                                  { color: theme.colors.foregroundMuted },
-                                ]}
-                              >
-                                {acc.suggestedEmail}
-                              </Text>
-                            ) : null}
-
-                            <View style={styles.badgeWrapRow}>
-                              {discoveredBadges.map((badge) => (
+                                {showSecondaryLogin ? (
+                                  <Text
+                                    style={[
+                                      styles.memberHandleText,
+                                      {
+                                        color: theme.colors.foregroundMuted,
+                                        fontFamily: mono,
+                                      },
+                                    ]}
+                                  >
+                                    {acc.loginName}
+                                  </Text>
+                                ) : null}
                                 <StatusTag
-                                  key={badge.key}
-                                  icon={badge.icon}
-                                  label={badge.label}
-                                  tone={badge.tone}
-                                  mono={badge.mono}
+                                  label={getDiscoveredSourceLabel(acc.source)}
                                   platform={layout.platform}
                                   theme={theme}
                                 />
-                              ))}
-                            </View>
-                          </View>
+                              </View>
 
-                          <View style={styles.memberActionsRow}>
-                            {canBindToMember && effectiveBindMemberId ? (
+                              {acc.source === "git-global" ? (
+                                <Text
+                                  style={[
+                                    styles.memberEmailText,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {acc.suggestedEmail}
+                                </Text>
+                              ) : null}
+
+                              <View style={styles.badgeWrapRow}>
+                                {discoveredBadges.map((badge) => (
+                                  <StatusTag
+                                    key={badge.key}
+                                    icon={badge.icon}
+                                    label={badge.label}
+                                    tone={badge.tone}
+                                    mono={badge.mono}
+                                    platform={layout.platform}
+                                    theme={theme}
+                                  />
+                                ))}
+                              </View>
+                            </View>
+
+                            <View style={styles.memberActionsRow}>
+                              {canBindToMember && effectiveBindMemberId ? (
+                                <ActionButton
+                                  label={
+                                    isBusy
+                                      ? t("settings.syncingHostAction")
+                                      : t("settings.bindToMemberAction", {
+                                          id: effectiveBindMemberId,
+                                        })
+                                  }
+                                  icon="KeyRound"
+                                  variant="secondary"
+                                  compactSize
+                                  disabled={syncingHostKey !== null}
+                                  theme={theme}
+                                  compactLayout={layout.compact}
+                                  onPress={() =>
+                                    void handleAttachHostAccountToMember(acc, effectiveBindMemberId)
+                                  }
+                                />
+                              ) : null}
                               <ActionButton
                                 label={
-                                  isBusy
-                                    ? t("settings.syncingHostAction")
-                                    : t("settings.bindToMemberAction", {
-                                        id: effectiveBindMemberId,
-                                      })
+                                  isBusy ? t("settings.syncingHostAction") : newMemberActionLabel
                                 }
-                                icon="KeyRound"
-                                variant="secondary"
+                                icon="UserCheck"
+                                variant={canBindToMember ? "outline" : "secondary"}
                                 compactSize
                                 disabled={syncingHostKey !== null}
                                 theme={theme}
                                 compactLayout={layout.compact}
-                                onPress={() =>
-                                  void handleAttachHostAccountToMember(acc, effectiveBindMemberId)
-                                }
+                                onPress={() => void handleSyncSingleHostAccount(acc, false)}
                               />
-                            ) : null}
-                            <ActionButton
-                              label={
-                                isBusy ? t("settings.syncingHostAction") : newMemberActionLabel
-                              }
-                              icon="UserCheck"
-                              variant={canBindToMember ? "outline" : "secondary"}
-                              compactSize
-                              disabled={syncingHostKey !== null}
-                              theme={theme}
-                              compactLayout={layout.compact}
-                              onPress={() => void handleSyncSingleHostAccount(acc, false)}
-                            />
+                            </View>
                           </View>
-                        </View>
-                      );
-                    })}
-                  </View>,
-                );
+                        );
+                      })}
+                    </View>,
+                  );
+                }
               }
-            }
 
-            if (members.length === 0) {
-              rosterRows.push(<SettingsRow key="empty-roster" label={t("settings.emptyRoster")} />);
-            } else {
-              for (const member of members) {
-                const isDeviceDefault = defaultMemberId === member.id;
-                const platformMetaBadges = buildMemberPlatformMetaBadges(member);
-                const credentialBadges = buildMemberCredentialBadges(
-                  member.credentials,
-                  member.gitProvider,
-                );
+              if (members.length === 0) {
                 rosterRows.push(
-                  <View key={member.id} style={styles.memberCardRow}>
-                    <View style={styles.memberInfoCol}>
-                      <View style={styles.memberTitleLine}>
-                        <Text style={[styles.memberNameText, { color: theme.colors.foreground }]}>
-                          {member.name}
-                        </Text>
+                  <SettingsRow key="empty-roster" label={t("settings.emptyRoster")} />,
+                );
+              } else {
+                // Hermes disables ES6BlockScoping by default; use .forEach so deferred JSX callbacks get per-iteration closure slots.
+                members.forEach((member) => {
+                  const isDeviceDefault = defaultMemberId === member.id;
+                  const platformMetaBadges = buildMemberPlatformMetaBadges(member);
+                  const credentialBadges = buildMemberCredentialBadges(
+                    member.credentials,
+                    member.gitProvider,
+                  );
+                  rosterRows.push(
+                    <View key={member.id} style={styles.memberCardRow}>
+                      <View style={styles.memberInfoCol}>
+                        <View style={styles.memberTitleLine}>
+                          <Text style={[styles.memberNameText, { color: theme.colors.foreground }]}>
+                            {member.name}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.memberHandleText,
+                              {
+                                color: theme.colors.foregroundMuted,
+                                fontFamily: mono,
+                              },
+                            ]}
+                          >
+                            @{member.id}
+                          </Text>
+                          {isDeviceDefault ? (
+                            <StatusTag
+                              icon="Check"
+                              label={t("settings.deviceDefaultBadge")}
+                              tone="accent"
+                              platform={layout.platform}
+                              theme={theme}
+                            />
+                          ) : null}
+                          {member.enabled === false ? (
+                            <StatusTag
+                              label={t("settings.disabledBadge")}
+                              tone="warning"
+                              platform={layout.platform}
+                              theme={theme}
+                            />
+                          ) : null}
+                        </View>
+
                         <Text
-                          style={[
-                            styles.memberHandleText,
-                            {
-                              color: theme.colors.foregroundMuted,
-                              fontFamily: mono,
-                            },
-                          ]}
+                          style={[styles.memberEmailText, { color: theme.colors.foregroundMuted }]}
                         >
-                          @{member.id}
+                          {member.email}
                         </Text>
-                        {isDeviceDefault ? (
-                          <StatusTag
-                            icon="Check"
-                            label={t("settings.deviceDefaultBadge")}
-                            tone="accent"
-                            platform={layout.platform}
-                            theme={theme}
-                          />
-                        ) : null}
-                        {member.enabled === false ? (
-                          <StatusTag
-                            label={t("settings.disabledBadge")}
-                            tone="warning"
-                            platform={layout.platform}
-                            theme={theme}
-                          />
-                        ) : null}
-                      </View>
 
-                      <Text
-                        style={[styles.memberEmailText, { color: theme.colors.foregroundMuted }]}
-                      >
-                        {member.email}
-                      </Text>
-
-                      <View style={styles.badgeWrapRow}>
-                        {(member.teams ?? []).map((teamSlug) => {
-                          const teamColor = resolveIdentityForeground(
-                            hashIdentityColor(`team:${teamSlug}`),
-                            isDark,
-                          );
-                          return (
-                            <View
-                              key={`team-${teamSlug}`}
-                              style={[
-                                styles.memberTeamBadge,
-                                {
-                                  backgroundColor: theme.colors.surface2,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Icon name="Users" size={11} color={teamColor} />
-                              <Text
-                                numberOfLines={1}
+                        <View style={styles.badgeWrapRow}>
+                          {(member.teams ?? []).map((teamSlug) => {
+                            const teamColor = resolveIdentityForeground(
+                              hashIdentityColor(`team:${teamSlug}`),
+                              isDark,
+                            );
+                            return (
+                              <View
+                                key={`team-${teamSlug}`}
                                 style={[
-                                  styles.memberTeamBadgeText,
-                                  { color: teamColor, fontFamily: mono },
+                                  styles.memberTeamBadge,
+                                  {
+                                    backgroundColor: theme.colors.surface2,
+                                    borderColor: theme.colors.border,
+                                  },
                                 ]}
                               >
-                                {formatTeamWorkspaceLabel(teamSlug)}
-                              </Text>
-                            </View>
-                          );
-                        })}
-                        {platformMetaBadges.map((badge) => (
-                          <StatusTag
-                            key={badge.key}
-                            icon={badge.icon}
-                            label={badge.label}
-                            tone={badge.tone}
-                            mono={badge.mono}
-                            platform={layout.platform}
-                            theme={theme}
-                          />
-                        ))}
-                        {credentialBadges.map((badge) => (
-                          <StatusTag
-                            key={badge.key}
-                            icon={badge.icon}
-                            label={badge.label}
-                            tone={badge.tone}
-                            mono={badge.mono}
-                            platform={layout.platform}
-                            theme={theme}
-                          />
-                        ))}
+                                <Icon name="Users" size={11} color={teamColor} />
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.memberTeamBadgeText,
+                                    { color: teamColor, fontFamily: mono },
+                                  ]}
+                                >
+                                  {formatTeamWorkspaceLabel(teamSlug)}
+                                </Text>
+                              </View>
+                            );
+                          })}
+                          {platformMetaBadges.map((badge) => (
+                            <StatusTag
+                              key={badge.key}
+                              icon={badge.icon}
+                              label={badge.label}
+                              tone={badge.tone}
+                              mono={badge.mono}
+                              platform={layout.platform}
+                              theme={theme}
+                            />
+                          ))}
+                          {credentialBadges.map((badge) => (
+                            <StatusTag
+                              key={badge.key}
+                              icon={badge.icon}
+                              label={badge.label}
+                              tone={badge.tone}
+                              mono={badge.mono}
+                              platform={layout.platform}
+                              theme={theme}
+                            />
+                          ))}
+                        </View>
                       </View>
-                    </View>
 
-                    <View style={styles.memberActionsRow}>
-                      {!isDeviceDefault && member.enabled !== false ? (
+                      <View style={styles.memberActionsRow}>
+                        {!isDeviceDefault && member.enabled !== false ? (
+                          <ActionButton
+                            label={t("settings.setDefaultAction")}
+                            variant="outline"
+                            compactSize
+                            theme={theme}
+                            compactLayout={layout.compact}
+                            onPress={() => setDefaultMemberId(member.id)}
+                          />
+                        ) : null}
                         <ActionButton
-                          label={t("settings.setDefaultAction")}
+                          label={t("settings.editAction")}
+                          icon="Pencil"
+                          variant="secondary"
+                          compactSize
+                          theme={theme}
+                          compactLayout={layout.compact}
+                          onPress={() => handleOpenEditModal(member)}
+                        />
+                        <ActionButton
+                          label={t("settings.removeAction")}
+                          icon="Trash2"
                           variant="outline"
                           compactSize
                           theme={theme}
                           compactLayout={layout.compact}
-                          onPress={() => setDefaultMemberId(member.id)}
+                          onPress={() => setConfirmRemoveTarget(member)}
                         />
-                      ) : null}
-                      <ActionButton
-                        label={t("settings.editAction")}
-                        icon="Pencil"
-                        variant="secondary"
-                        compactSize
-                        theme={theme}
-                        compactLayout={layout.compact}
-                        onPress={() => handleOpenEditModal(member)}
-                      />
-                      <ActionButton
-                        label={t("settings.removeAction")}
-                        icon="Trash2"
-                        variant="outline"
-                        compactSize
-                        theme={theme}
-                        compactLayout={layout.compact}
-                        onPress={() => setConfirmRemoveTarget(member)}
-                      />
-                    </View>
-                  </View>,
-                );
-              }
-            }
-
-            return rosterRows;
-          })()}
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* 3. Guardrail Policies Section */}
-      <SettingsSection title={t("settings.policiesSection")} info={t("settings.policiesInfo")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("settings.policyEnforceWorktree")}
-            hint={t("settings.policyEnforceWorktreeHint")}
-            value={effectivePolicies.enforceWorktreeOnCreate}
-            disabled={!policiesEditable}
-            onValueChange={(val) => void updatePolicy({ enforceWorktreeOnCreate: val })}
-          />
-          <SettingsSwitch
-            label={t("settings.policyBlockUnclaimed")}
-            hint={t("settings.policyBlockUnclaimedHint")}
-            value={effectivePolicies.blockUnclaimedGitCommitPush}
-            disabled={!policiesEditable}
-            onValueChange={(val) => void updatePolicy({ blockUnclaimedGitCommitPush: val })}
-          />
-          <SettingsSwitch
-            label={t("settings.policyAllowMain")}
-            hint={t("settings.policyAllowMainHint")}
-            value={effectivePolicies.allowSharedLocalCheckoutCommit}
-            disabled={!policiesEditable}
-            onValueChange={(val) => void updatePolicy({ allowSharedLocalCheckoutCommit: val })}
-          />
-          <SettingsSelect
-            label={t("settings.policyRetention")}
-            hint={t("settings.policyRetentionHint")}
-            value={String(effectivePolicies.retentionDays)}
-            options={retentionOptions}
-            disabled={!policiesEditable}
-            onValueChange={(val) => {
-              const parsed = Number.parseInt(val, 10);
-              if (Number.isFinite(parsed) && parsed >= 7) {
-                void updatePolicy({ retentionDays: parsed });
-              }
-            }}
-          />
-          <SettingsSelect
-            label={t("settings.policyAuditRetention")}
-            hint={t("settings.policyAuditRetentionHint")}
-            value={String(auditRetentionDays)}
-            options={auditRetentionOptions}
-            disabled={!policiesEditable}
-            onValueChange={(val) => {
-              const parsed = Number.parseInt(val, 10);
-              if (Number.isFinite(parsed) && parsed >= 7) {
-                void updatePolicy({
-                  auditRetentionDays: Math.max(parsed, effectivePolicies.retentionDays),
+                      </View>
+                    </View>,
+                  );
                 });
               }
-            }}
-          />
-          <SettingsRow
-            label={t("settings.policyDailyMemberBudget")}
-            hint={t("settings.policyDailyMemberBudgetHint")}
-            error={memberBudgetError}
-          >
-            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
-              <TextInput
-                editable={policiesEditable}
-                value={memberBudgetDraft}
-                onChangeText={(text) => {
-                  setMemberBudgetDraft(text);
-                  if (memberBudgetError) {
-                    setMemberBudgetError(null);
-                  }
-                }}
-                keyboardType="decimal-pad"
-                placeholder={t("settings.policyBudgetPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-                  const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
-                    isComposing?: boolean;
-                  };
-                  if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
-                  if (nativeEvt.key === "Enter") {
-                    handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
-                  }
-                }}
-                onSubmitEditing={() => {
-                  if (!budgetImeComposingRef.current) {
-                    handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
-                  }
-                }}
-                {...(Platform.OS === "web"
-                  ? ({
-                      onCompositionStart: () => {
-                        budgetImeComposingRef.current = true;
-                      },
-                      onCompositionEnd: () => {
-                        budgetImeComposingRef.current = false;
-                      },
-                    } as object)
-                  : {})}
-                style={[
-                  styles.budgetInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: memberBudgetError
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
-                    fontFamily: mono,
-                  },
-                ]}
-              />
-              <ActionButton
-                label={t("settings.saveBudgetAction")}
-                variant="secondary"
-                compactSize
-                disabled={!policiesEditable}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft)}
-              />
-            </View>
-          </SettingsRow>
-          <SettingsRow
-            label={t("settings.policyDailyWorkspaceBudget")}
-            hint={t("settings.policyDailyWorkspaceBudgetHint")}
-            error={workspaceBudgetError}
-          >
-            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
-              <TextInput
-                editable={policiesEditable}
-                value={workspaceBudgetDraft}
-                onChangeText={(text) => {
-                  setWorkspaceBudgetDraft(text);
-                  if (workspaceBudgetError) {
-                    setWorkspaceBudgetError(null);
-                  }
-                }}
-                keyboardType="decimal-pad"
-                placeholder={t("settings.policyBudgetPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-                  const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
-                    isComposing?: boolean;
-                  };
-                  if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
-                  if (nativeEvt.key === "Enter") {
-                    handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
-                  }
-                }}
-                onSubmitEditing={() => {
-                  if (!budgetImeComposingRef.current) {
-                    handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
-                  }
-                }}
-                {...(Platform.OS === "web"
-                  ? ({
-                      onCompositionStart: () => {
-                        budgetImeComposingRef.current = true;
-                      },
-                      onCompositionEnd: () => {
-                        budgetImeComposingRef.current = false;
-                      },
-                    } as object)
-                  : {})}
-                style={[
-                  styles.budgetInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: workspaceBudgetError
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
-                    fontFamily: mono,
-                  },
-                ]}
-              />
-              <ActionButton
-                label={t("settings.saveBudgetAction")}
-                variant="secondary"
-                compactSize
-                disabled={!policiesEditable}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() =>
-                  handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft)
+
+              return rosterRows;
+            })()}
+          </SettingsCard>
+        </SettingsSection>
+
+        {/* 3. Guardrail Policies Section */}
+        <SettingsSection title={t("settings.policiesSection")} info={t("settings.policiesInfo")}>
+          <SettingsCard>
+            <SettingsSwitch
+              label={t("settings.policyEnforceWorktree")}
+              hint={t("settings.policyEnforceWorktreeHint")}
+              value={effectivePolicies.enforceWorktreeOnCreate}
+              disabled={!policiesEditable}
+              onValueChange={(val) => void updatePolicy({ enforceWorktreeOnCreate: val })}
+            />
+            <SettingsSwitch
+              label={t("settings.policyBlockUnclaimed")}
+              hint={t("settings.policyBlockUnclaimedHint")}
+              value={effectivePolicies.blockUnclaimedGitCommitPush}
+              disabled={!policiesEditable}
+              onValueChange={(val) => void updatePolicy({ blockUnclaimedGitCommitPush: val })}
+            />
+            <SettingsSwitch
+              label={t("settings.policyAllowMain")}
+              hint={t("settings.policyAllowMainHint")}
+              value={effectivePolicies.allowSharedLocalCheckoutCommit}
+              disabled={!policiesEditable}
+              onValueChange={(val) => void updatePolicy({ allowSharedLocalCheckoutCommit: val })}
+            />
+            <ResponsiveSettingsSelect
+              label={t("settings.policyRetention")}
+              hint={t("settings.policyRetentionHint")}
+              value={String(effectivePolicies.retentionDays)}
+              options={retentionOptions}
+              disabled={!policiesEditable}
+              compact={layout.compact}
+              theme={theme}
+              onValueChange={(val) => {
+                const parsed = Number.parseInt(val, 10);
+                if (Number.isFinite(parsed) && parsed >= 7) {
+                  void updatePolicy({ retentionDays: parsed });
                 }
-              />
-            </View>
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* Section: Model Pricing (models.dev) */}
-      <SettingsSection title={t("settings.modelsDevSectionTitle")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("settings.modelsDevEnabledLabel")}
-            hint={t("settings.modelsDevEnabledDesc")}
-            value={
-              settings.status === "ready"
-                ? settings.values.modelsDevEnabled
-                : DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEnabled
-            }
-            disabled={!policiesEditable}
-            onValueChange={(next) => void updatePolicy({ modelsDevEnabled: next })}
-          />
-
-          <SettingsRow
-            label={t("settings.modelsDevEndpointLabel")}
-            hint={
-              modelsDevCachedCount !== null && modelsDevCachedCount > 0
-                ? `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheStatus", { count: modelsDevCachedCount })})`
-                : `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheEmpty")})`
-            }
-          >
-            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
-              <TextInput
-                value={modelsDevEndpointDraft}
-                onChangeText={setModelsDevEndpointDraft}
-                editable={policiesEditable}
-                placeholder={DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.endpointInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                    fontFamily: mono,
-                  },
-                ]}
-              />
-              <ActionButton
-                label={t("settings.saveBudgetAction")}
-                variant="secondary"
-                compactSize
-                disabled={!policiesEditable}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => {
-                  const candidate =
-                    modelsDevEndpointDraft.trim() ||
-                    DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl;
-                  let validUrl = false;
-                  try {
-                    const parsed = new URL(candidate);
-                    validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
-                  } catch {
-                    validUrl = false;
-                  }
-                  if (!validUrl) {
-                    toast.error(t("settings.modelsDevEndpointInvalid"));
-                    return;
-                  }
-                  void updatePolicy({ modelsDevEndpointUrl: candidate });
-                }}
-              />
-              <ActionButton
-                label={
-                  modelsDevRefreshing
-                    ? t("settings.modelsDevRefreshingAction")
-                    : t("settings.modelsDevRefreshAction")
+              }}
+            />
+            <ResponsiveSettingsSelect
+              label={t("settings.policyAuditRetention")}
+              hint={t("settings.policyAuditRetentionHint")}
+              value={String(auditRetentionDays)}
+              options={auditRetentionOptions}
+              disabled={!policiesEditable}
+              compact={layout.compact}
+              theme={theme}
+              onValueChange={(val) => {
+                const parsed = Number.parseInt(val, 10);
+                if (Number.isFinite(parsed) && parsed >= 7) {
+                  void updatePolicy({
+                    auditRetentionDays: Math.max(parsed, effectivePolicies.retentionDays),
+                  });
                 }
-                variant="outline"
-                compactSize
-                disabled={modelsDevRefreshing}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => void handleRefreshModelsDev()}
-              />
-            </View>
-          </SettingsRow>
+              }}
+            />
+            <ResponsiveSettingsSelect
+              label={t("settings.policyBotThreadTaskAutoArchive")}
+              hint={t("settings.policyBotThreadTaskAutoArchiveHint")}
+              value={String(effectiveTaskAutoArchiveHours)}
+              options={taskAutoArchiveOptions}
+              disabled={!policiesEditable}
+              compact={layout.compact}
+              theme={theme}
+              onValueChange={(val) => {
+                const parsed = Number.parseInt(val, 10);
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 720) {
+                  void updatePolicy({ botThreadTaskAutoArchiveHours: parsed });
+                }
+              }}
+            />
+            <ResponsiveSettingsRow
+              label={t("settings.policyDailyMemberBudget")}
+              hint={t("settings.policyDailyMemberBudgetHint")}
+              error={memberBudgetError}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
+                <TextInput
+                  editable={policiesEditable}
+                  value={memberBudgetDraft}
+                  onChangeText={(text) => {
+                    setMemberBudgetDraft(text);
+                    if (memberBudgetError) {
+                      setMemberBudgetError(null);
+                    }
+                  }}
+                  keyboardType="decimal-pad"
+                  placeholder={t("settings.policyBudgetPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                    const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+                      isComposing?: boolean;
+                    };
+                    if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
+                    if (nativeEvt.key === "Enter") {
+                      handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
+                    }
+                  }}
+                  onSubmitEditing={() => {
+                    if (!budgetImeComposingRef.current) {
+                      handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
+                    }
+                  }}
+                  {...(Platform.OS === "web"
+                    ? ({
+                        onCompositionStart: () => {
+                          budgetImeComposingRef.current = true;
+                        },
+                        onCompositionEnd: () => {
+                          budgetImeComposingRef.current = false;
+                        },
+                      } as object)
+                    : {})}
+                  style={[
+                    styles.budgetInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: memberBudgetError
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  label={t("settings.saveBudgetAction")}
+                  variant="secondary"
+                  compactSize
+                  disabled={!policiesEditable}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft)}
+                />
+              </View>
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.policyDailyWorkspaceBudget")}
+              hint={t("settings.policyDailyWorkspaceBudgetHint")}
+              error={workspaceBudgetError}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
+                <TextInput
+                  editable={policiesEditable}
+                  value={workspaceBudgetDraft}
+                  onChangeText={(text) => {
+                    setWorkspaceBudgetDraft(text);
+                    if (workspaceBudgetError) {
+                      setWorkspaceBudgetError(null);
+                    }
+                  }}
+                  keyboardType="decimal-pad"
+                  placeholder={t("settings.policyBudgetPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                    const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+                      isComposing?: boolean;
+                    };
+                    if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
+                    if (nativeEvt.key === "Enter") {
+                      handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
+                    }
+                  }}
+                  onSubmitEditing={() => {
+                    if (!budgetImeComposingRef.current) {
+                      handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
+                    }
+                  }}
+                  {...(Platform.OS === "web"
+                    ? ({
+                        onCompositionStart: () => {
+                          budgetImeComposingRef.current = true;
+                        },
+                        onCompositionEnd: () => {
+                          budgetImeComposingRef.current = false;
+                        },
+                      } as object)
+                    : {})}
+                  style={[
+                    styles.budgetInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: workspaceBudgetError
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  label={t("settings.saveBudgetAction")}
+                  variant="secondary"
+                  compactSize
+                  disabled={!policiesEditable}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() =>
+                    handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft)
+                  }
+                />
+              </View>
+            </ResponsiveSettingsRow>
+          </SettingsCard>
+        </SettingsSection>
 
-          <SettingsRow
-            label={t("settings.modelsDevOverridesLabel")}
-            hint={t("settings.modelsDevOverridesDesc")}
-          >
-            <View style={styles.overridesWrap}>
-              <View style={styles.overrideInputRow}>
+        {/* Section: Model Pricing (models.dev) */}
+        <SettingsSection title={t("settings.modelsDevSectionTitle")}>
+          <SettingsCard>
+            <SettingsSwitch
+              label={t("settings.modelsDevEnabledLabel")}
+              hint={t("settings.modelsDevEnabledDesc")}
+              value={
+                settings.status === "ready"
+                  ? settings.values.modelsDevEnabled
+                  : DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEnabled
+              }
+              disabled={!policiesEditable}
+              onValueChange={(next) => void updatePolicy({ modelsDevEnabled: next })}
+            />
+
+            <ResponsiveSettingsRow
+              label={t("settings.modelsDevEndpointLabel")}
+              hint={
+                modelsDevCachedCount !== null && modelsDevCachedCount > 0
+                  ? `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheStatus", { count: modelsDevCachedCount })})`
+                  : `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheEmpty")})`
+              }
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
                 <TextInput
-                  value={overridePatternDraft}
-                  onChangeText={setOverridePatternDraft}
+                  value={modelsDevEndpointDraft}
+                  onChangeText={setModelsDevEndpointDraft}
                   editable={policiesEditable}
-                  placeholder={t("settings.modelsDevPatternPlaceholder")}
+                  placeholder={DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl}
                   placeholderTextColor={theme.colors.foregroundMuted}
                   style={[
-                    styles.overridePatternInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontFamily: mono,
-                    },
-                  ]}
-                />
-                <TextInput
-                  value={overrideInputDraft}
-                  onChangeText={setOverrideInputDraft}
-                  editable={policiesEditable}
-                  keyboardType="decimal-pad"
-                  placeholder={t("settings.modelsDevInputRatePlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.overrideRateInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontFamily: mono,
-                    },
-                  ]}
-                />
-                <TextInput
-                  value={overrideOutputDraft}
-                  onChangeText={setOverrideOutputDraft}
-                  editable={policiesEditable}
-                  keyboardType="decimal-pad"
-                  placeholder={t("settings.modelsDevOutputRatePlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.overrideRateInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontFamily: mono,
-                    },
-                  ]}
-                />
-                <TextInput
-                  value={overrideCacheDraft}
-                  onChangeText={setOverrideCacheDraft}
-                  editable={policiesEditable}
-                  keyboardType="decimal-pad"
-                  placeholder={t("settings.modelsDevCacheRatePlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.overrideRateInput,
+                    styles.endpointInput,
                     {
                       color: theme.colors.foreground,
                       backgroundColor: theme.colors.surface0,
@@ -2999,60 +2995,177 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   ]}
                 />
                 <ActionButton
-                  label={t("settings.modelsDevAddOverrideAction")}
+                  label={t("settings.saveBudgetAction")}
                   variant="secondary"
                   compactSize
                   disabled={!policiesEditable}
                   theme={theme}
                   compactLayout={layout.compact}
-                  onPress={() => void handleAddPriceOverride()}
+                  onPress={() => {
+                    const candidate =
+                      modelsDevEndpointDraft.trim() ||
+                      DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl;
+                    let validUrl = false;
+                    try {
+                      const parsed = new URL(candidate);
+                      validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+                    } catch {
+                      validUrl = false;
+                    }
+                    if (!validUrl) {
+                      toast.error(t("settings.modelsDevEndpointInvalid"));
+                      return;
+                    }
+                    void updatePolicy({ modelsDevEndpointUrl: candidate });
+                  }}
+                />
+                <ActionButton
+                  label={
+                    modelsDevRefreshing
+                      ? t("settings.modelsDevRefreshingAction")
+                      : t("settings.modelsDevRefreshAction")
+                  }
+                  variant="outline"
+                  compactSize
+                  disabled={modelsDevRefreshing}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleRefreshModelsDev()}
                 />
               </View>
+            </ResponsiveSettingsRow>
 
-              {settings.status === "ready" &&
-              (settings.values.modelsDevPriceOverrides?.length ?? 0) > 0 ? (
-                <View style={styles.overridesList}>
-                  {settings.values.modelsDevPriceOverrides.map((ov) => (
-                    <View
-                      key={ov.pattern}
-                      style={[
-                        styles.overrideItemRow,
-                        {
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={1}
+            <ResponsiveSettingsRow
+              label={t("settings.modelsDevOverridesLabel")}
+              hint={t("settings.modelsDevOverridesDesc")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={styles.overridesWrap}>
+                <View style={styles.overrideInputRow}>
+                  <TextInput
+                    value={overridePatternDraft}
+                    onChangeText={setOverridePatternDraft}
+                    editable={policiesEditable}
+                    placeholder={t("settings.modelsDevPatternPlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.overridePatternInput,
+                      {
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={overrideInputDraft}
+                    onChangeText={setOverrideInputDraft}
+                    editable={policiesEditable}
+                    keyboardType="decimal-pad"
+                    placeholder={t("settings.modelsDevInputRatePlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.overrideRateInput,
+                      {
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={overrideOutputDraft}
+                    onChangeText={setOverrideOutputDraft}
+                    editable={policiesEditable}
+                    keyboardType="decimal-pad"
+                    placeholder={t("settings.modelsDevOutputRatePlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.overrideRateInput,
+                      {
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={overrideCacheDraft}
+                    onChangeText={setOverrideCacheDraft}
+                    editable={policiesEditable}
+                    keyboardType="decimal-pad"
+                    placeholder={t("settings.modelsDevCacheRatePlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.overrideRateInput,
+                      {
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  />
+                  <ActionButton
+                    label={t("settings.modelsDevAddOverrideAction")}
+                    variant="secondary"
+                    compactSize
+                    disabled={!policiesEditable}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleAddPriceOverride()}
+                  />
+                </View>
+
+                {settings.status === "ready" &&
+                (settings.values.modelsDevPriceOverrides?.length ?? 0) > 0 ? (
+                  <View style={styles.overridesList}>
+                    {settings.values.modelsDevPriceOverrides.map((ov) => (
+                      <View
+                        key={ov.pattern}
                         style={[
-                          styles.overrideItemText,
-                          { color: theme.colors.foreground, fontFamily: mono },
+                          styles.overrideItemRow,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
                         ]}
                       >
-                        {ov.pattern} · ${ov.inputPerMillionUsd} /{" "}
-                        {ov.cacheReadPerMillionUsd !== undefined
-                          ? `$${ov.cacheReadPerMillionUsd}`
-                          : "—"}{" "}
-                        / ${ov.outputPerMillionUsd}
-                      </Text>
-                      <ActionButton
-                        label={t("settings.modelsDevRemoveOverrideAction")}
-                        variant="outline"
-                        compactSize
-                        disabled={!policiesEditable}
-                        theme={theme}
-                        compactLayout={layout.compact}
-                        onPress={() => handleRemovePriceOverride(ov.pattern)}
-                      />
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-            </View>
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsSection>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.overrideItemText,
+                            { color: theme.colors.foreground, fontFamily: mono },
+                          ]}
+                        >
+                          {ov.pattern} · ${ov.inputPerMillionUsd} /{" "}
+                          {ov.cacheReadPerMillionUsd !== undefined
+                            ? `$${ov.cacheReadPerMillionUsd}`
+                            : "—"}{" "}
+                          / ${ov.outputPerMillionUsd}
+                        </Text>
+                        <ActionButton
+                          label={t("settings.modelsDevRemoveOverrideAction")}
+                          variant="outline"
+                          compactSize
+                          disabled={!policiesEditable}
+                          theme={theme}
+                          compactLayout={layout.compact}
+                          onPress={() => handleRemovePriceOverride(ov.pattern)}
+                        />
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            </ResponsiveSettingsRow>
+          </SettingsCard>
+        </SettingsSection>
+      </View>
 
       {/* Add / Edit Member Modal: Progressive Two-Step Form */}
       <Modal
@@ -3414,7 +3527,14 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 ]}
               >
                 {form.enabled ? (
-                  <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                  <Icon
+                    name="Check"
+                    size={12}
+                    color={pickReadableForeground(
+                      theme.colors.accent,
+                      theme.colors.accentForeground,
+                    )}
+                  />
                 ) : null}
               </View>
             </Pressable>
@@ -4075,6 +4195,15 @@ const SecretFieldBlock = memo(function SecretFieldBlock({
 });
 
 const styles = StyleSheet.create({
+  settingsContainer: {
+    width: "100%",
+    gap: 24,
+    paddingBottom: 24,
+  },
+  settingsContainerDesktop: {
+    maxWidth: 840,
+    alignSelf: "center",
+  },
   loadingWrap: {
     paddingVertical: 24,
     alignItems: "center",

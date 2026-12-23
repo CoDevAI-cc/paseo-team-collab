@@ -238,6 +238,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
           workspaceId: input.workspaceId,
           transferId: input.transferId,
           archived: false,
+          archiveWarnings: [],
           migratedTo: {
             targetHostId: "srv_b",
             targetHostLabel: "Linux NUC",
@@ -442,6 +443,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: true,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: null,
@@ -692,6 +694,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: {
           targetHostId: "srv_b",
           targetHostLabel: "Linux NUC",
@@ -874,6 +877,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
         workspaceId: "ws_1",
         transferId: "xfer_carry_1",
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: null,
@@ -1036,6 +1040,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
         workspaceId: "ws_1",
         transferId: "xfer_off_1",
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: null,
@@ -1341,6 +1346,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
           workspaceId: input.workspaceId,
           transferId: input.transferId,
           archived: false,
+          archiveWarnings: [],
           migratedTo: null,
           event: null,
           errorCode: null,
@@ -1661,6 +1667,7 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
           workspaceId: input.workspaceId,
           transferId: input.transferId,
           archived: false,
+          archiveWarnings: [],
           migratedTo: null,
           event: null,
           errorCode: null,
@@ -1740,6 +1747,215 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
     expect(sentFiles?.length).toBeLessThanOrEqual(100);
 
     regA.dispose();
+    regB.dispose();
+  });
+
+  it("surfaces archiveWarnings on both app_relay commitRes and daemon_direct transferResult", async () => {
+    resetTeamCollabHostRegistry();
+    const relayManifest: CrossHostArchiveManifest = {
+      exportId: "exp_warn",
+      transferId: "xfer_warn_relay",
+      lineageId: "lin_warn",
+      sourceHostId: "srv_a",
+      sourceWorkspaceId: "ws_1",
+      fingerprint: makeProbe("srv_a").fingerprint!,
+      sourceDigest: makeProbe("srv_a").sourceDigest!,
+      fastPath: true,
+      hasBundle: false,
+      hasStagedPatch: false,
+      hasUnstagedPatch: false,
+      hasUntrackedArchive: false,
+      untrackedCount: 0,
+      archiveSizeBytes: 0,
+      archiveSha256: null,
+      chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+      totalChunks: 0,
+      createdAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    const regARelay = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: [] }),
+      startCrossHostExport: async (input) => ({
+        ok: true,
+        jobId: "job_exp_warn",
+        exportId: "exp_warn",
+        transferId: input.transferId ?? "xfer_warn_relay",
+        errorCode: null,
+        message: null,
+        blockedByRunningAgents: [],
+      }),
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "export",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_warn_relay",
+        exportId: "exp_warn",
+        manifest: relayManifest,
+        importResult: null,
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-12-21T00:00:01.000Z",
+      }),
+      commitCrossHostSource: async (input) => ({
+        ok: true,
+        workspaceId: input.workspaceId,
+        transferId: input.transferId,
+        archived: false,
+        archiveWarnings: ["Workspace has uncommitted changes"],
+        migratedTo: null,
+        event: null,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      startCrossHostImport: async (input) => ({
+        ok: true,
+        jobId: "job_imp_warn",
+        transferId: input.transferId,
+        errorCode: null,
+        message: null,
+      }),
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "import",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_warn_relay",
+        exportId: null,
+        manifest: null,
+        importResult: makeImportResult("xfer_warn_relay"),
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-12-21T00:00:02.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const relayRes = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      archiveSource: true,
+      pollIntervalMs: 0,
+    });
+    expect(relayRes.ok).toBe(true);
+    if (relayRes.ok) {
+      expect(relayRes.channel).toBe("app_relay");
+      expect(relayRes.sourceArchived).toBe(false);
+      expect(relayRes.archiveWarnings).toEqual(["Workspace has uncommitted changes"]);
+    }
+
+    regARelay.dispose();
+
+    const regADirect = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: ["srv_b"] }),
+      startCrossHostTransfer: async (input) => ({
+        ok: true,
+        jobId: "job_dir_warn",
+        transferId: input.transferId ?? "xfer_warn_direct",
+        errorCode: null,
+        message: null,
+        blockedByRunningAgents: [],
+      }),
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "transfer",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_warn_direct",
+        exportId: null,
+        manifest: null,
+        importResult: makeImportResult("xfer_warn_direct"),
+        transferResult: {
+          transferId: "xfer_warn_direct",
+          lineageId: "lin_warn",
+          sourceWorkspaceId: "ws_1",
+          targetHostId: "srv_b",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_target_99",
+          targetBranch: "feat/cross-host",
+          targetCommitSha: "2222222222222222222222222222222222222222",
+          branchResolution: "create",
+          sourceCommitted: true,
+          sourceArchived: false,
+          archiveWarnings: ["Unpushed commits on branch"],
+          migratedTo: null,
+          completedAt: "2026-12-21T00:00:03.000Z",
+        },
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-12-21T00:00:03.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const directRes = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      archiveSource: true,
+      pollIntervalMs: 0,
+    });
+    expect(directRes.ok).toBe(true);
+    if (directRes.ok) {
+      expect(directRes.channel).toBe("daemon_direct");
+      expect(directRes.sourceArchived).toBe(false);
+      expect(directRes.archiveWarnings).toEqual(["Unpushed commits on branch"]);
+    }
+
+    regADirect.dispose();
     regB.dispose();
   });
 });

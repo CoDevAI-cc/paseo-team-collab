@@ -1,4 +1,5 @@
 import {
+  canMemberViewBot,
   formatTeamWorkspaceLabel,
   normalizeTeamSlug,
   SYSTEM_BOT_DEFAULT_NAME,
@@ -12,9 +13,12 @@ import {
   type MemberTodayBrief,
   type MigratedToMetadata,
   type PendingTeamMetadata,
+  type SidebarBotCatalogEntry,
   type TeamMemberProfile,
   type TodoProgress,
   type TurnStopKind,
+  type WorkspaceBotSummaryBrief,
+  type WorkspaceDispatchedBotMetadata,
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
@@ -36,8 +40,42 @@ import {
   type GroupsSlice,
 } from "./groups.js";
 
-export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "label" | "none";
+export type SidebarGroupBy =
+  | "owner"
+  | "bot"
+  | "host"
+  | "project"
+  | "pr"
+  | "status"
+  | "label"
+  | "none";
+
+export const SIDEBAR_BOT_SYSTEM_KEY = "__system_bot__" as const;
+export const SIDEBAR_BOT_MANUAL_KEY = "__manual__" as const;
+
+export interface SidebarWorkspaceBotParticipant {
+  botId: string;
+  name: string;
+  shortName?: string | null;
+  color?: IdentityColorName | null;
+  isInitial: boolean;
+  hasActiveAgent: boolean;
+  hasActiveTask: boolean;
+  activeAtMs: number;
+  firstSeenAtMs: number;
+  lastActivityAtMs: number;
+  isDeleted?: boolean;
+}
+
+export interface SidebarWorkspaceBotAttribution {
+  primaryBotId: string | null;
+  primaryBot: SidebarWorkspaceBotParticipant | null;
+  otherBots: readonly SidebarWorkspaceBotParticipant[];
+  allBots: readonly SidebarWorkspaceBotParticipant[];
+  isSystemBotFallback: boolean;
+}
 export type SidebarSortBy = "recent" | "name" | "newest";
+export type SidebarSortDirection = "asc" | "desc";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
 export type SidebarStatusBucket = "needs_input" | "error" | "unread" | "running" | "idle";
@@ -135,6 +173,7 @@ export interface SidebarWorkspaceItem {
   lineageId?: string | null;
   migratedTo?: MigratedToMetadata | null;
   naming?: EntityNamingMetadata | null;
+  botAttribution?: SidebarWorkspaceBotAttribution | null;
 }
 
 export interface SidebarWorkspaceHandoffSignal {
@@ -163,6 +202,8 @@ export type SidebarGroupKind =
   | "unclaimed"
   | "member"
   | "bot"
+  | "dispatched_bot"
+  | "manual_no_bot"
   | "external_host"
   | "host"
   | "project"
@@ -179,6 +220,9 @@ export interface SidebarGroupSection {
   title: string;
   ownerId?: string | null;
   teamId?: string | null;
+  botId?: string | null;
+  botColor?: IdentityColorName | null;
+  botDeleted?: boolean;
   hostId?: string | null;
   prGroup?: SidebarPrGroupBucket;
   labelKey?: string | null;
@@ -196,6 +240,7 @@ export interface GroupSidebarItemsParams {
   items: readonly SidebarWorkspaceItem[];
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
+  sortDirection?: SidebarSortDirection;
   actingMemberId: string | null;
   actingMemberTeams?: readonly string[] | null;
   includeEmptyMineGroup?: boolean;
@@ -306,6 +351,259 @@ function countRunningWorkspaces(items: readonly SidebarWorkspaceItem[]): number 
 function isBotOwner(owner: WorkspaceOwnerMetadata | null | undefined): boolean {
   if (!owner) return false;
   return owner.kind === "bot" || owner.id === SYSTEM_BOT_MEMBER_ID;
+}
+
+function parseIsoTimeMs(iso: string | null | undefined): number {
+  if (typeof iso !== "string" || !iso.trim()) {
+    return 0;
+  }
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+export function isMetaBotVisibleToActor(
+  metaBot: WorkspaceDispatchedBotMetadata,
+  actingMemberId: string | null | undefined,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
+): boolean {
+  if (!metaBot.botScope) {
+    return false;
+  }
+  const actor = typeof actingMemberId === "string" ? actingMemberId.trim().toLowerCase() : "";
+  if (metaBot.botScope === "personal") {
+    const owner =
+      typeof metaBot.ownerMemberId === "string" ? metaBot.ownerMemberId.trim().toLowerCase() : "";
+    return Boolean(actor && owner && owner === actor);
+  }
+  const teamsArray = actingMemberTeams ? Array.from(actingMemberTeams) : [];
+  return canMemberViewBot(
+    {
+      scope: "team",
+      ownerMemberId: metaBot.ownerMemberId ?? "",
+      teamSlug: metaBot.teamSlug ?? null,
+      maintainerMemberIds: [],
+    },
+    actingMemberId ?? null,
+    teamsArray,
+  );
+}
+
+export function resolveWorkspaceBotAttribution(params: {
+  owner: WorkspaceOwnerMetadata | null | undefined;
+  metadataBot?: WorkspaceDispatchedBotMetadata | null;
+  serverBrief?: WorkspaceBotSummaryBrief | null;
+  botCatalogById?: ReadonlyMap<string, SidebarBotCatalogEntry> | null;
+  catalogKnown?: boolean;
+  actingMemberId?: string | null;
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null;
+}): SidebarWorkspaceBotAttribution | null {
+  const {
+    owner,
+    metadataBot,
+    serverBrief,
+    botCatalogById,
+    catalogKnown = false,
+    actingMemberId,
+    actingMemberTeams,
+  } = params;
+
+  const teamsArray = actingMemberTeams ? Array.from(actingMemberTeams) : [];
+  const serverParticipants = (serverBrief?.participants ?? []).filter((p) => {
+    const catalogEntry = botCatalogById?.get(p.botId);
+    if (!catalogEntry) {
+      return true;
+    }
+    return canMemberViewBot(
+      {
+        scope: catalogEntry.scope,
+        ownerMemberId: catalogEntry.ownerMemberId,
+        teamSlug: catalogEntry.teamSlug ?? null,
+        maintainerMemberIds: catalogEntry.maintainerMemberIds ?? [],
+      },
+      actingMemberId ?? null,
+      teamsArray,
+    );
+  });
+  const serverBotIds = new Set(serverParticipants.map((p) => p.botId));
+
+  let visibleMetaBot: WorkspaceDispatchedBotMetadata | null = null;
+  if (metadataBot) {
+    const catalogEntry = botCatalogById?.get(metadataBot.botId) ?? null;
+    if (catalogKnown) {
+      // Server catalog is authoritative: only accept metadataBot if it is currently visible
+      // in botCatalog (live bot, including bot_create_workspace-only) or in serverBrief
+      // (deleted bot already verified against bot_tombstones). Never fall back to stale metadata.
+      if (catalogEntry) {
+        if (
+          canMemberViewBot(
+            {
+              scope: catalogEntry.scope,
+              ownerMemberId: catalogEntry.ownerMemberId,
+              teamSlug: catalogEntry.teamSlug ?? null,
+              maintainerMemberIds: catalogEntry.maintainerMemberIds ?? [],
+            },
+            actingMemberId ?? null,
+            teamsArray,
+          )
+        ) {
+          visibleMetaBot = metadataBot;
+        }
+      } else if (serverBotIds.has(metadataBot.botId)) {
+        visibleMetaBot = metadataBot;
+      }
+    } else if (serverBotIds.has(metadataBot.botId)) {
+      visibleMetaBot = metadataBot;
+    } else if (isMetaBotVisibleToActor(metadataBot, actingMemberId, teamsArray)) {
+      visibleMetaBot = metadataBot;
+    }
+  }
+
+  const mergedById = new Map<string, SidebarWorkspaceBotParticipant>();
+
+  for (const p of serverParticipants) {
+    const catalogEntry = botCatalogById?.get(p.botId) ?? null;
+    const metaMatch = visibleMetaBot && visibleMetaBot.botId === p.botId ? visibleMetaBot : null;
+    const name = catalogEntry?.name || p.botName || metaMatch?.botName || p.botId;
+    const shortName = catalogEntry?.shortName ?? p.botShortName ?? metaMatch?.botShortName ?? null;
+    const color = catalogEntry?.color ?? p.color ?? null;
+    const activeAgentMs = p.hasActiveAgent ? parseIsoTimeMs(p.activeAgentLastActivityAt) : 0;
+    const activeTaskMs = p.hasActiveTask ? parseIsoTimeMs(p.activeTaskUpdatedAt) : 0;
+    let activeAtMs = 0;
+    if (p.hasActiveAgent) {
+      activeAtMs = activeAgentMs;
+    } else if (p.hasActiveTask) {
+      activeAtMs = activeTaskMs;
+    }
+    const firstSeenAtMs = parseIsoTimeMs(p.firstSeenAt);
+    const lastActivityAtMs = Math.max(
+      parseIsoTimeMs(p.lastActivityAt),
+      activeAgentMs,
+      activeTaskMs,
+      firstSeenAtMs,
+    );
+    const isDeleted = Boolean(p.isDeleted || (!catalogEntry && catalogKnown));
+
+    mergedById.set(p.botId, {
+      botId: p.botId,
+      name,
+      shortName,
+      color,
+      isInitial: Boolean(metaMatch),
+      hasActiveAgent: Boolean(p.hasActiveAgent),
+      hasActiveTask: Boolean(p.hasActiveTask),
+      activeAtMs,
+      firstSeenAtMs,
+      lastActivityAtMs,
+      isDeleted,
+    });
+  }
+
+  if (visibleMetaBot && !mergedById.has(visibleMetaBot.botId)) {
+    const catalogEntry = botCatalogById?.get(visibleMetaBot.botId) ?? null;
+    const metaMs = parseIsoTimeMs(visibleMetaBot.dispatchedAt);
+    mergedById.set(visibleMetaBot.botId, {
+      botId: visibleMetaBot.botId,
+      name: catalogEntry?.name || visibleMetaBot.botName || visibleMetaBot.botId,
+      shortName: catalogEntry?.shortName ?? visibleMetaBot.botShortName ?? null,
+      color: catalogEntry?.color ?? null,
+      isInitial: true,
+      hasActiveAgent: false,
+      hasActiveTask: false,
+      activeAtMs: 0,
+      firstSeenAtMs: metaMs,
+      lastActivityAtMs: metaMs,
+      isDeleted: Boolean(!catalogEntry && catalogKnown),
+    });
+  } else if (visibleMetaBot) {
+    const existing = mergedById.get(visibleMetaBot.botId)!;
+    const metaMs = parseIsoTimeMs(visibleMetaBot.dispatchedAt);
+    if (metaMs > 0 && (existing.firstSeenAtMs === 0 || metaMs < existing.firstSeenAtMs)) {
+      existing.firstSeenAtMs = metaMs;
+    }
+    if (metaMs > existing.lastActivityAtMs) {
+      existing.lastActivityAtMs = metaMs;
+    }
+    existing.isInitial = true;
+  }
+
+  const allParticipants = Array.from(mergedById.values());
+  if (allParticipants.length === 0) {
+    if (isBotOwner(owner)) {
+      return {
+        primaryBotId: null,
+        primaryBot: null,
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: true,
+      };
+    }
+    return null;
+  }
+
+  // Legacy workspaces without visible metaBot: infer earliest seen Bot as initial.
+  if (!visibleMetaBot) {
+    const initialSorted = [...allParticipants].sort((a, b) => {
+      const aHas = a.firstSeenAtMs > 0 ? 0 : 1;
+      const bHas = b.firstSeenAtMs > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      if (a.firstSeenAtMs !== b.firstSeenAtMs) return a.firstSeenAtMs - b.firstSeenAtMs;
+      if (b.lastActivityAtMs !== a.lastActivityAtMs) return b.lastActivityAtMs - a.lastActivityAtMs;
+      return a.botId.localeCompare(b.botId);
+    });
+    if (initialSorted[0]) {
+      initialSorted[0].isInitial = true;
+    }
+  }
+
+  const compareActive = (
+    a: SidebarWorkspaceBotParticipant,
+    b: SidebarWorkspaceBotParticipant,
+  ): number => {
+    if (b.activeAtMs !== a.activeAtMs) return b.activeAtMs - a.activeAtMs;
+    if (a.isInitial !== b.isInitial) return a.isInitial ? -1 : 1;
+    const aHas = a.firstSeenAtMs > 0 ? 0 : 1;
+    const bHas = b.firstSeenAtMs > 0 ? 0 : 1;
+    if (aHas !== bHas) return aHas - bHas;
+    if (a.firstSeenAtMs !== b.firstSeenAtMs) return a.firstSeenAtMs - b.firstSeenAtMs;
+    return a.botId.localeCompare(b.botId);
+  };
+
+  const activeAgentBots = allParticipants.filter((p) => p.hasActiveAgent);
+  const activeTaskBots = allParticipants.filter((p) => p.hasActiveTask);
+
+  let primaryBot: SidebarWorkspaceBotParticipant;
+  if (activeAgentBots.length > 0) {
+    primaryBot = [...activeAgentBots].sort(compareActive)[0]!;
+  } else if (activeTaskBots.length > 0) {
+    primaryBot = [...activeTaskBots].sort(compareActive)[0]!;
+  } else {
+    primaryBot = [...allParticipants].sort((a, b) => {
+      if (a.isInitial !== b.isInitial) return a.isInitial ? -1 : 1;
+      const aHas = a.firstSeenAtMs > 0 ? 0 : 1;
+      const bHas = b.firstSeenAtMs > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      if (a.firstSeenAtMs !== b.firstSeenAtMs) return a.firstSeenAtMs - b.firstSeenAtMs;
+      if (b.lastActivityAtMs !== a.lastActivityAtMs) return b.lastActivityAtMs - a.lastActivityAtMs;
+      return a.botId.localeCompare(b.botId);
+    })[0]!;
+  }
+
+  const otherBots = allParticipants
+    .filter((p) => p.botId !== primaryBot.botId)
+    .sort((a, b) => {
+      if (a.hasActiveAgent !== b.hasActiveAgent) return a.hasActiveAgent ? -1 : 1;
+      if (a.hasActiveTask !== b.hasActiveTask) return a.hasActiveTask ? -1 : 1;
+      if (b.lastActivityAtMs !== a.lastActivityAtMs) return b.lastActivityAtMs - a.lastActivityAtMs;
+      return a.name.localeCompare(b.name) || a.botId.localeCompare(b.botId);
+    });
+
+  return {
+    primaryBotId: primaryBot.botId,
+    primaryBot,
+    otherBots,
+    allBots: [primaryBot, ...otherBots],
+    isSystemBotFallback: false,
+  };
 }
 
 export function makeWorkspaceKey(hostId: string, workspaceId: string): string {
@@ -492,6 +790,18 @@ function getSidebarSearchCandidates(item: SidebarWorkspaceItem): readonly string
     candidates.push(item.owner.id.toLowerCase());
     if (item.owner.name) {
       candidates.push(item.owner.name.toLowerCase());
+    }
+  }
+  if (item.botAttribution && item.botAttribution.allBots.length > 0) {
+    for (const bot of item.botAttribution.allBots) {
+      candidates.push(`bot:${bot.botId.toLowerCase()}`);
+      candidates.push(bot.botId.toLowerCase());
+      if (bot.name) {
+        candidates.push(bot.name.toLowerCase());
+      }
+      if (bot.shortName) {
+        candidates.push(bot.shortName.toLowerCase());
+      }
     }
   }
   const pendingTeamId = normalizeTeamSlug(
@@ -691,7 +1001,7 @@ export function matchesQuickFilter(
       );
     }
     case "bot":
-      return isBotOwner(item.owner);
+      return isBotOwner(item.owner) || (item.botAttribution?.allBots.length ?? 0) > 0;
   }
 }
 
@@ -887,30 +1197,38 @@ export function resolveWorkspaceInteractionAtMs(
 export function sortSidebarItems(
   items: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
+  sortDirection: SidebarSortDirection = "asc",
 ): SidebarWorkspaceItem[] {
   return [...items].sort((a, b) => {
     if (a.pinned !== b.pinned) {
       return a.pinned ? -1 : 1;
     }
 
+    let cmp = 0;
     if (sortBy === "recent") {
       const aInteraction = resolveWorkspaceInteractionAtMs(a);
       const bInteraction = resolveWorkspaceInteractionAtMs(b);
       if (bInteraction !== aInteraction) {
-        return bInteraction - aInteraction;
+        cmp = bInteraction - aInteraction;
       }
     } else if (sortBy === "name") {
       const titleCmp = a.title.localeCompare(b.title);
       if (titleCmp !== 0) {
-        return titleCmp;
+        cmp = titleCmp;
       }
     } else if (sortBy === "newest") {
       if (b.createdAtMs !== a.createdAtMs) {
-        return b.createdAtMs - a.createdAtMs;
+        cmp = b.createdAtMs - a.createdAtMs;
       }
     }
 
-    return compareWorkspaceKeys(a.key, b.key);
+    if (cmp === 0) {
+      cmp = compareWorkspaceKeys(a.key, b.key);
+    }
+    if (cmp === 0) {
+      return 0;
+    }
+    return sortDirection === "desc" ? -cmp : cmp;
   });
 }
 
@@ -1227,6 +1545,7 @@ export function buildPinnedSection(
   allItems: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
   pinnedOrder?: readonly string[],
+  sortDirection: SidebarSortDirection = "asc",
 ): {
   pinnedSection: SidebarGroupSection | null;
   unpinnedItems: SidebarWorkspaceItem[];
@@ -1243,7 +1562,7 @@ export function buildPinnedSection(
 
   let pinnedSection: SidebarGroupSection | null = null;
   if (pinnedItems.length > 0) {
-    const sortedPinned = sortSidebarItems(pinnedItems, sortBy);
+    const sortedPinned = sortSidebarItems(pinnedItems, sortBy, sortDirection);
     const orderedPinned = applyStoredOrder(sortedPinned, pinnedOrder ?? [], (i) => i.key);
     const triageStats = sumSectionTriageCounts(orderedPinned);
     pinnedSection = {
@@ -1265,6 +1584,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     items: allItems,
     groupBy,
     sortBy,
+    sortDirection = "asc",
     actingMemberId,
     actingMemberTeams,
     includeEmptyMineGroup = false,
@@ -1277,7 +1597,12 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     memberBudgetByHost,
   } = params;
 
-  const { pinnedSection, unpinnedItems: items } = buildPinnedSection(allItems, sortBy, pinnedOrder);
+  const { pinnedSection, unpinnedItems: items } = buildPinnedSection(
+    allItems,
+    sortBy,
+    pinnedOrder,
+    sortDirection,
+  );
 
   const finalizeSections = (grouped: SidebarGroupSection[]): SidebarGroupSection[] => {
     const storedSectionOrder = groupBy !== "none" ? sectionOrder?.[groupBy] : undefined;
@@ -1304,7 +1629,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     if (items.length === 0) {
       return finalizeSections([]);
     }
-    const sorted = sortSidebarItems(items, sortBy);
+    const sorted = sortSidebarItems(items, sortBy, sortDirection);
     const triageStats = sumSectionTriageCounts(sorted);
     return finalizeSections([
       {
@@ -1319,6 +1644,117 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
         items: sorted,
       },
     ]);
+  }
+
+  if (groupBy === "bot") {
+    const botBuckets = new Map<
+      string,
+      {
+        title: string;
+        color: IdentityColorName | null;
+        isDeleted: boolean;
+        items: SidebarWorkspaceItem[];
+      }
+    >();
+    const systemBotItems: SidebarWorkspaceItem[] = [];
+    const manualItems: SidebarWorkspaceItem[] = [];
+
+    for (const item of items) {
+      const primary = item.botAttribution?.primaryBot ?? null;
+      if (primary) {
+        let bucket = botBuckets.get(primary.botId);
+        if (!bucket) {
+          bucket = {
+            title: primary.name || primary.botId,
+            color: primary.color ?? null,
+            isDeleted: Boolean(primary.isDeleted),
+            items: [],
+          };
+          botBuckets.set(primary.botId, bucket);
+        } else {
+          if (bucket.isDeleted && !primary.isDeleted) {
+            bucket.isDeleted = false;
+            bucket.title = primary.name || primary.botId;
+          } else if (
+            bucket.title === primary.botId &&
+            primary.name &&
+            primary.name !== primary.botId
+          ) {
+            bucket.title = primary.name;
+          }
+          if (!bucket.color && primary.color) {
+            bucket.color = primary.color;
+          }
+        }
+        bucket.items.push(item);
+      } else if (item.botAttribution?.isSystemBotFallback || isBotOwner(item.owner)) {
+        systemBotItems.push(item);
+      } else {
+        manualItems.push(item);
+      }
+    }
+
+    const sortedBots = Array.from(botBuckets.entries()).sort(([idA, a], [idB, b]) => {
+      if (a.isDeleted !== b.isDeleted) {
+        return a.isDeleted ? 1 : -1;
+      }
+      return a.title.localeCompare(b.title) || idA.localeCompare(idB);
+    });
+
+    const sections: SidebarGroupSection[] = sortedBots.map(([botId, bucket]) => {
+      const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
+      const triageStats = sumSectionTriageCounts(sortedItems);
+      return {
+        id: `bot:${botId}`,
+        kind: "dispatched_bot",
+        botId,
+        botColor: bucket.color,
+        botDeleted: bucket.isDeleted,
+        title: bucket.title,
+        runningCount: countRunningWorkspaces(sortedItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedItems,
+      };
+    });
+
+    if (systemBotItems.length > 0) {
+      const sortedSys = sortSidebarItems(systemBotItems, sortBy, sortDirection);
+      const triageStats = sumSectionTriageCounts(sortedSys);
+      sections.push({
+        id: `bot:${SIDEBAR_BOT_SYSTEM_KEY}`,
+        kind: "dispatched_bot",
+        botId: SIDEBAR_BOT_SYSTEM_KEY,
+        title: sortedSys[0]?.owner?.name || SYSTEM_BOT_DEFAULT_NAME,
+        ownerId: SYSTEM_BOT_MEMBER_ID,
+        runningCount: countRunningWorkspaces(sortedSys),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedSys,
+      });
+    }
+
+    if (manualItems.length > 0) {
+      const sortedManual = sortSidebarItems(manualItems, sortBy, sortDirection);
+      const triageStats = sumSectionTriageCounts(sortedManual);
+      sections.push({
+        id: `bot:${SIDEBAR_BOT_MANUAL_KEY}`,
+        kind: "manual_no_bot",
+        title: "Manual / No Bot",
+        runningCount: countRunningWorkspaces(sortedManual),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedManual,
+      });
+    }
+
+    return finalizeSections(sections);
   }
 
   if (groupBy === "host") {
@@ -1343,7 +1779,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
     return finalizeSections(
       sortedHostEntries.map(([hostId, bucket]) => {
-        const sortedItems = sortSidebarItems(bucket.items, sortBy);
+        const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
         const triageStats = sumSectionTriageCounts(sortedItems);
         return {
           id: `host:${hostId}`,
@@ -1377,7 +1813,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     for (const { bucket, title } of PR_GROUP_ORDER) {
       const raw = buckets.get(bucket);
       if (!raw || raw.length === 0) continue;
-      const sortedItems = sortSidebarItems(raw, sortBy);
+      const sortedItems = sortSidebarItems(raw, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       sections.push({
         id: `pr:${bucket}`,
@@ -1418,7 +1854,11 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
     return finalizeSections(
       sortedProjectNames.map((projectTitle) => {
-        const sortedItems = sortSidebarItems(buckets.get(projectTitle) ?? [], sortBy);
+        const sortedItems = sortSidebarItems(
+          buckets.get(projectTitle) ?? [],
+          sortBy,
+          sortDirection,
+        );
         const triageStats = sumSectionTriageCounts(sortedItems);
         return {
           id: `project:${projectTitle}`,
@@ -1451,7 +1891,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     for (const { status, title } of STATUS_GROUP_ORDER) {
       const raw = buckets.get(status);
       if (!raw || raw.length === 0) continue;
-      const sortedItems = sortSidebarItems(raw, sortBy);
+      const sortedItems = sortSidebarItems(raw, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       sections.push({
         id: `status:${status}`,
@@ -1499,7 +1939,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     );
 
     const sections: SidebarGroupSection[] = sortedLabels.map(([normalized, bucket]) => {
-      const sortedItems = sortSidebarItems(bucket.items, sortBy);
+      const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       return {
         id: `label:${normalized}`,
@@ -1516,7 +1956,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
 
     if (unlabelledItems.length > 0) {
-      const sortedUnlabelled = sortSidebarItems(unlabelledItems, sortBy);
+      const sortedUnlabelled = sortSidebarItems(unlabelledItems, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedUnlabelled);
       sections.push({
         id: "label:__unlabelled__",
@@ -1593,7 +2033,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   // 1. mine
   if (mineItems.length > 0 || (includeEmptyMineGroup && normalizedActingId !== null)) {
     const ownerId = normalizedActingId!;
-    const sortedMine = sortSidebarItems(mineItems, sortBy);
+    const sortedMine = sortSidebarItems(mineItems, sortBy, sortDirection);
     const profile = resolveMemberProfileAcrossHosts(
       ownerId,
       membersByHost,
@@ -1630,7 +2070,11 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       return a.localeCompare(b);
     });
     for (const teamId of sortedTeamIds) {
-      const sortedTeamItems = sortSidebarItems(teamBuckets.get(teamId) ?? [], sortBy);
+      const sortedTeamItems = sortSidebarItems(
+        teamBuckets.get(teamId) ?? [],
+        sortBy,
+        sortDirection,
+      );
       const triageStats = sumSectionTriageCounts(sortedTeamItems);
       sections.push({
         id: `owner:team:${teamId}`,
@@ -1651,7 +2095,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 3. unclaimed
   if (unclaimedItems.length > 0) {
-    const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy);
+    const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy, sortDirection);
     const triageStats = sumSectionTriageCounts(sortedUnclaimed);
     sections.push({
       id: "owner:unclaimed",
@@ -1669,7 +2113,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   // 3. other human members (stable order by display name, then ownerId)
   const memberSections: SidebarGroupSection[] = [];
   for (const [ownerId, memberItems] of memberBuckets.entries()) {
-    const sortedMemberItems = sortSidebarItems(memberItems, sortBy);
+    const sortedMemberItems = sortSidebarItems(memberItems, sortBy, sortDirection);
     const profile = resolveMemberProfileAcrossHosts(
       ownerId,
       membersByHost,
@@ -1702,7 +2146,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 4. bot
   if (botItems.length > 0) {
-    const sortedBot = sortSidebarItems(botItems, sortBy);
+    const sortedBot = sortSidebarItems(botItems, sortBy, sortDirection);
     const botOwnerIds = Array.from(
       new Set([
         SYSTEM_BOT_MEMBER_ID,
@@ -1735,7 +2179,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 5. external_host
   if (externalHostItems.length > 0) {
-    const sortedExt = sortSidebarItems(externalHostItems, sortBy);
+    const sortedExt = sortSidebarItems(externalHostItems, sortBy, sortDirection);
     sections.push({
       id: "owner:external_host",
       kind: "external_host",
@@ -1947,6 +2391,7 @@ export function buildProjectGroupTree(params: {
   items: readonly SidebarWorkspaceItem[];
   groupsDoc: GroupsSlice;
   sortBy: SidebarSortBy;
+  sortDirection?: SidebarSortDirection;
   hideEmptyGroups?: boolean;
   manualOrder?: boolean;
   workspaceOrder?: Readonly<Record<string, readonly string[]>>;
@@ -1955,6 +2400,7 @@ export function buildProjectGroupTree(params: {
     items,
     groupsDoc,
     sortBy,
+    sortDirection = "asc",
     hideEmptyGroups = false,
     manualOrder = false,
     workspaceOrder,
@@ -1990,7 +2436,7 @@ export function buildProjectGroupTree(params: {
 
   const allBuckets: SidebarProjectBucket[] = [];
   for (const [projectKey, raw] of bucketMap.entries()) {
-    const sortedItems = sortSidebarItems(raw.items, sortBy);
+    const sortedItems = sortSidebarItems(raw.items, sortBy, sortDirection);
     const orderedItems = manualOrder
       ? applyStoredOrder(
           sortedItems,

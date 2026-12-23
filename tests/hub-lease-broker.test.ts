@@ -1,0 +1,1531 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHookContext, PluginHookPayload } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotStore } from "../server/bot-store.js";
+import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-credentials.js";
+import { HubLeaseBroker } from "../server/hub-lease-broker.js";
+import { SecretStore } from "../server/secret-store.js";
+import {
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  type BotHubBinding,
+} from "../shared/bots.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+
+const HUB_URL = "https://hub.example.test";
+const ENV_CREDENTIAL = "cdah_env_test_secret_credential_123456";
+const DEFAULT_CREDS: HubCredentials = {
+  hubUrl: HUB_URL,
+  envCredential: ENV_CREDENTIAL,
+  envId: 17,
+  envSlug: "dev-mac-01",
+};
+
+function makeBinding(overrides: Partial<BotHubBinding> = {}): BotHubBinding {
+  return {
+    hubUrl: HUB_URL,
+    envId: 17,
+    envSlug: "dev-mac-01",
+    blueprintId: "bp-ops-1",
+    state: "attached",
+    lastSyncedDigest: null,
+    lastSyncedDetailDigest: null,
+    lastSyncedAt: null,
+    lastSeenDigest: null,
+    lastSeenAt: null,
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function snapshotDir(rootDir: string): string[] {
+  if (!fs.existsSync(rootDir)) {
+    return [];
+  }
+  const entries: string[] = [];
+  const walk = (dir: string) => {
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, item.name);
+      const rel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+      if (item.isDirectory()) {
+        entries.push(`D:${rel}`);
+        walk(fullPath);
+      } else {
+        const stat = fs.statSync(fullPath);
+        const content = fs.readFileSync(fullPath, "utf8");
+        entries.push(`F:${rel}:${stat.size}:${stat.mtimeMs}:${content}`);
+      }
+    }
+  };
+  walk(rootDir);
+  return entries.sort();
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 1_500,
+  stepMs = 5,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+function makeOpenRequest(overrides: Record<string, unknown> = {}) {
+  return {
+    request: {
+      agentId: "ag_bot_1",
+      workspaceId: null,
+      provider: "antigravity/gemini-4-hydrogen",
+      cwd: "/tmp/bot-work",
+      reason: "resume",
+      purpose: "interactive",
+      title: "Ops Bot",
+      background: false,
+      labels: {},
+      metadata: {},
+      tools: [],
+      env: {},
+      mcpServers: {},
+      ...overrides,
+    },
+  } as unknown as PluginHookPayload<"agent.open.before">;
+}
+
+function makeHookContext(): PluginHookContext {
+  return {
+    paseo: {} as PluginHookContext["paseo"],
+    signal: new AbortController().signal,
+  };
+}
+
+describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
+  const brokers: HubLeaseBroker[] = [];
+  let tmpDir: string;
+  let fakeHomeDir: string;
+  let prevHome: string | undefined;
+  let prevCredEnv: string | undefined;
+  let prevHubUrlEnv: string | undefined;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-lease-broker-"));
+    fakeHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-lease-home-"));
+    prevHome = process.env.HOME;
+    prevCredEnv = process.env.CDAH_ENV_CREDENTIAL;
+    prevHubUrlEnv = process.env.CDAH_HUB_URL;
+    process.env.HOME = fakeHomeDir;
+    delete process.env.CDAH_ENV_CREDENTIAL;
+    delete process.env.CDAH_HUB_URL;
+  });
+
+  afterEach(async () => {
+    while (brokers.length > 0) {
+      await brokers.pop()!.dispose();
+    }
+    if (prevHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = prevHome;
+    }
+    if (prevCredEnv === undefined) {
+      delete process.env.CDAH_ENV_CREDENTIAL;
+    } else {
+      process.env.CDAH_ENV_CREDENTIAL = prevCredEnv;
+    }
+    if (prevHubUrlEnv === undefined) {
+      delete process.env.CDAH_HUB_URL;
+    } else {
+      process.env.CDAH_HUB_URL = prevHubUrlEnv;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(fakeHomeDir, { recursive: true, force: true });
+  });
+
+  function trackBroker(broker: HubLeaseBroker): HubLeaseBroker {
+    brokers.push(broker);
+    return broker;
+  }
+
+  function createRuntimeWithBroker(broker: HubLeaseBroker) {
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hubLeaseBroker: broker,
+      getHostId: () => "host-m4",
+      getRosterMembers: () => [
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+        { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    return { secretStore, botStore, memoryStore, runtime };
+  }
+
+  it("performs zero disk writes across acquire, 202 polling, refresh, revoke, and dispose", async () => {
+    const source = fs.readFileSync(
+      path.resolve(process.cwd(), "server/hub-lease-broker.ts"),
+      "utf8",
+    );
+    expect(source).not.toContain("node:fs");
+
+    let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let postCount = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (init?.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "appr_zero_disk",
+              lease_id: "lease_pending_1",
+              expires_at: new Date(currentMs + 300_000).toISOString(),
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        return jsonResponse({
+          status: "issued",
+          lease_id: `lease_${postCount}`,
+          ephemeral_token: `eph_tok_${postCount}`,
+          expires_at: new Date(currentMs + 900_000).toISOString(),
+          granted_scopes: ["knowledge"],
+        });
+      }
+      if (init?.method === "GET" && urlStr.includes("appr_zero_disk")) {
+        return jsonResponse({
+          status: "issued",
+          lease_id: "lease_1",
+          approval_id: "appr_zero_disk",
+          ephemeral_token: "eph_tok_1",
+          expires_at: new Date(currentMs + 900_000).toISOString(),
+          granted_scopes: ["knowledge"],
+          token_delivered: true,
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        status: "revoked",
+        lease_id: "x",
+        already_terminated: false,
+      });
+    });
+
+    const beforeData = snapshotDir(tmpDir);
+    const beforeHome = snapshotDir(fakeHomeDir);
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => currentMs,
+        pollWaitSec: 1,
+        pollRetryDelayMs: 1,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-bot",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "agent.open.before",
+    };
+
+    const pendingRes = await broker.resolveLease(req);
+    expect(pendingRes.status).toBe("pending_approval");
+    await waitForCondition(() => broker.getStatusSummary()[0]?.status === "active");
+
+    currentMs += 850_000;
+    const refreshed = await broker.resolveLease(req);
+    expect(refreshed.status).toBe("active");
+
+    const summarySerialized = JSON.stringify(broker.getStatusSummary());
+    expect(summarySerialized).not.toContain("eph_tok_");
+    expect(summarySerialized).not.toContain(ENV_CREDENTIAL);
+
+    const cacheKey = HubLeaseBroker.buildCacheKey(HUB_URL, 17, "ops-bot", "alice", ["knowledge"]);
+    await broker.revokeLease(cacheKey);
+    await broker.dispose();
+
+    expect(snapshotDir(tmpDir)).toEqual(beforeData);
+    expect(snapshotDir(fakeHomeDir)).toEqual(beforeHome);
+  });
+
+  it("skips credential reads and network calls for unbound, detached, empty-scope, and hub_control", async () => {
+    const loadCreds = vi.fn<() => HubCredentialsLoadResult>(() => ({
+      ok: true,
+      hub: DEFAULT_CREDS,
+    }));
+    const fetchMock = vi.fn<typeof fetch>();
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: loadCreds,
+      }),
+    );
+
+    expect(
+      await broker.resolveLease({
+        hubBinding: null,
+        botId: "b1",
+        memberId: "alice",
+        hostId: "h1",
+        scopes: ["knowledge"],
+        purpose: "test",
+      }),
+    ).toEqual({ status: "not_needed" });
+
+    expect(
+      await broker.resolveLease({
+        hubBinding: makeBinding({ state: "detached" }),
+        botId: "b1",
+        memberId: "alice",
+        hostId: "h1",
+        scopes: ["knowledge"],
+        purpose: "test",
+      }),
+    ).toEqual({ status: "not_needed" });
+
+    expect(
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "b1",
+        memberId: "alice",
+        hostId: "h1",
+        scopes: [],
+        purpose: "test",
+      }),
+    ).toEqual({ status: "not_needed" });
+
+    expect(
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "b1",
+        memberId: "alice",
+        hostId: "h1",
+        scopes: ["knowledge", "hub_control"],
+        purpose: "test",
+      }),
+    ).toMatchObject({ status: "error", code: "FORBIDDEN_SCOPE" });
+
+    expect(loadCreds).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks fetch on HUB_URL_MISMATCH and HUB_ENV_MISMATCH", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+
+    const urlMismatchCases = [
+      "https://evil.example.test",
+      "http://hub.example.test",
+      "https://hub.example.test:8443",
+      "https://hub.example.test/subpath",
+    ];
+    for (const badUrl of urlMismatchCases) {
+      const res = await broker.resolveLease({
+        hubBinding: makeBinding({ hubUrl: badUrl }),
+        botId: "b1",
+        memberId: "alice",
+        hostId: "h1",
+        scopes: ["knowledge"],
+        purpose: "test",
+      });
+      expect(res).toMatchObject({ status: "error", code: "HUB_URL_MISMATCH" });
+    }
+
+    const envMismatch = await broker.resolveLease({
+      hubBinding: makeBinding({ envId: 999 }),
+      botId: "b1",
+      memberId: "alice",
+      hostId: "h1",
+      scopes: ["knowledge"],
+      purpose: "test",
+    });
+    expect(envMismatch).toMatchObject({ status: "error", code: "HUB_ENV_MISMATCH" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates concurrent identical resolves with single-flight POST", async () => {
+    let releasePost!: (res: Response) => void;
+    const fetchMock = vi.fn<typeof fetch>((_url, init) => {
+      if (init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            status: "revoked",
+            lease_id: "lease_sf_1",
+            already_terminated: false,
+          }),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        releasePost = resolve;
+      });
+    });
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-1",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      ttlSec: 99_999,
+      maxCostUsd: 5_000,
+      purpose: "agent.open.before",
+      processChain: ["paseo", "bot:ops-1"],
+    };
+
+    const p1 = broker.resolveLease(req);
+    const p2 = broker.resolveLease(req);
+    const p3 = broker.resolveLease(req);
+
+    await waitForCondition(() => fetchMock.mock.calls.length === 1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(`${HUB_URL}/api/agent-hub/env-daemon/team-bots/ephemeral-keys`);
+    expect(init?.redirect).toBe("error");
+    const headers = init?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${ENV_CREDENTIAL}`);
+    expect(headers["Idempotency-Key"].length).toBeLessThanOrEqual(128);
+    const parsedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    expect(parsedBody).toEqual({
+      member_id: "alice",
+      bot_id: "ops-1",
+      host_id: "host-m4",
+      blueprint_id: "bp-ops-1",
+      scopes: ["knowledge"],
+      ttl_sec: 3600,
+      max_cost_usd: 1000,
+      purpose: "agent.open.before",
+      process_chain: ["paseo", "bot:ops-1"],
+    });
+
+    releasePost(
+      jsonResponse({
+        status: "issued",
+        lease_id: "lease_sf_1",
+        ephemeral_token: "eph_sf_1",
+        expires_at: new Date(nowMs + 900_000).toISOString(),
+        granted_scopes: ["knowledge"],
+      }),
+    );
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(r1).toEqual(r2);
+    expect(r2).toEqual(r3);
+    expect(r1).toMatchObject({ status: "active", leaseId: "lease_sf_1", token: "eph_sf_1" });
+  });
+
+  it("proactively refreshes leases within min(60s, 20% of TTL) and revokes superseded lease", async () => {
+    let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let seq = 0;
+    const deletedLeaseIds: string[] = [];
+    const seenIdempotencyKeys: string[] = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "DELETE") {
+        deletedLeaseIds.push(String(url).split("/").pop()!);
+        return jsonResponse({
+          ok: true,
+          status: "revoked",
+          lease_id: deletedLeaseIds.at(-1),
+          already_terminated: false,
+        });
+      }
+      seq += 1;
+      const reqHeaders = (init?.headers ?? {}) as Record<string, string>;
+      seenIdempotencyKeys.push(reqHeaders["Idempotency-Key"] ?? "");
+      const ttlMs = seq <= 2 ? 900_000 : 100_000;
+      return jsonResponse({
+        status: "issued",
+        lease_id: `lease_${seq}`,
+        ephemeral_token: `tok_${seq}`,
+        expires_at: new Date(currentMs + ttlMs).toISOString(),
+        granted_scopes: ["knowledge"],
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => currentMs,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-ttl",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    const first = await broker.resolveLease(req);
+    expect(first).toMatchObject({ status: "active", leaseId: "lease_1", token: "tok_1" });
+
+    // Long TTL (900s): threshold is capped at 60s. 60_001ms left -> cache hit.
+    currentMs += 839_999;
+    const cached = await broker.resolveLease(req);
+    expect(cached).toMatchObject({ status: "active", leaseId: "lease_1", token: "tok_1" });
+    expect(seenIdempotencyKeys).toHaveLength(1);
+
+    // 60_000ms left -> proactive refresh + revoke lease_1.
+    currentMs += 1;
+    const second = await broker.resolveLease(req);
+    expect(second).toMatchObject({ status: "active", leaseId: "lease_2", token: "tok_2" });
+    expect(seenIdempotencyKeys).toHaveLength(2);
+    expect(seenIdempotencyKeys[0]).not.toBe(seenIdempotencyKeys[1]);
+    await waitForCondition(() => deletedLeaseIds.includes("lease_1"));
+
+    // Reset via revoke to test short TTL (100s): threshold is 20% = 20s.
+    await broker.revokeLease(
+      HubLeaseBroker.buildCacheKey(HUB_URL, 17, "ops-ttl", "alice", ["knowledge"]),
+    );
+    const short1 = await broker.resolveLease(req);
+    expect(short1).toMatchObject({ status: "active", leaseId: "lease_3" });
+
+    currentMs += 79_999; // 20_001ms left -> cache hit
+    const shortHit = await broker.resolveLease(req);
+    expect(shortHit).toMatchObject({ status: "active", leaseId: "lease_3" });
+
+    currentMs += 1; // 20_000ms left -> proactive refresh
+    const shortRefresh = await broker.resolveLease(req);
+    expect(shortRefresh).toMatchObject({ status: "active", leaseId: "lease_4" });
+    await waitForCondition(() => deletedLeaseIds.includes("lease_3"));
+  });
+
+  it("handles 202 approval_pending non-blockingly, caches polled token, and aborts on dispose", async () => {
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let pollCalls = 0;
+    let releaseFirstPoll!: (res: Response) => void;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "POST") {
+        return jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "appr_1",
+            lease_id: "lease_pending",
+            expires_at: new Date(nowMs + 120_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        );
+      }
+      if (init?.method === "GET") {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            releaseFirstPoll = resolve;
+          });
+        }
+        expect(String(url)).toContain(
+          `${HUB_URL}/api/agent-hub/env-daemon/team-bots/ephemeral-keys/appr_1?wait=25`,
+        );
+        return jsonResponse({
+          status: "issued",
+          lease_id: "lease_settled_1",
+          approval_id: "appr_1",
+          ephemeral_token: "eph_settled_secret",
+          expires_at: new Date(nowMs + 900_000).toISOString(),
+          granted_scopes: ["knowledge"],
+          token_delivered: true,
+        });
+      }
+      throw new Error("Simulated DELETE network error during teardown");
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+        pollWaitSec: 25,
+        pollRetryDelayMs: 1,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-poll",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    // Must return immediately without waiting for the hanging GET poll.
+    const r1 = await broker.resolveLease(req);
+    expect(r1).toMatchObject({
+      status: "pending_approval",
+      approvalId: "appr_1",
+      leaseId: "lease_pending",
+      provider: "builtin_web",
+    });
+
+    // Second resolve while still pending returns pending_approval without extra POST.
+    const r2 = await broker.resolveLease(req);
+    expect(r2.status).toBe("pending_approval");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+    await waitForCondition(() => pollCalls === 1);
+    releaseFirstPoll(jsonResponse({ status: "approval_pending", approval_id: "appr_1" }));
+
+    await waitForCondition(() => broker.getStatusSummary()[0]?.status === "active");
+    expect(JSON.stringify(broker.getStatusSummary())).not.toContain("eph_settled_secret");
+
+    const nextTurn = await broker.resolveLease(req);
+    expect(nextTurn).toMatchObject({
+      status: "active",
+      leaseId: "lease_settled_1",
+      token: "eph_settled_secret",
+    });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+    // dispose swallows DELETE failures and clears memory.
+    await expect(broker.dispose()).resolves.toBeUndefined();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          init?.method === "DELETE" && String(url).endsWith("/ephemeral-keys/lease_settled_1"),
+      ),
+    ).toBe(true);
+    expect(broker.getStatusSummary()).toEqual([]);
+  });
+
+  it("aborts in-flight background polling signal on dispose", async () => {
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let pollAborted = false;
+    let pollStarted = false;
+
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === "POST") {
+        return jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "appr_abort",
+            expires_at: new Date(nowMs + 120_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        );
+      }
+      pollStarted = true;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          pollAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const res = await broker.resolveLease({
+      hubBinding: makeBinding(),
+      botId: "ops-abort",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    });
+    expect(res.status).toBe("pending_approval");
+    await waitForCondition(() => pollStarted);
+    await broker.dispose();
+    expect(pollAborted).toBe(true);
+    expect(broker.getStatusSummary()).toEqual([]);
+  });
+
+  it("degrades gracefully across missing creds, network errors, timeouts, HTTP errors, and denied/expired polls", async () => {
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-deg",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    // Standalone: file_missing & invalid_json
+    const missingBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn(),
+        loadCredentials: () => ({ ok: false, reason: "file_missing" }),
+      }),
+    );
+    expect(await missingBroker.resolveLease(req)).toEqual({
+      status: "standalone",
+      reason: "file_missing",
+    });
+
+    const invalidBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn(),
+        loadCredentials: () => ({ ok: false, reason: "invalid_json" }),
+      }),
+    );
+    expect(await invalidBroker.resolveLease(req)).toEqual({
+      status: "standalone",
+      reason: "invalid_json",
+    });
+
+    // Offline network error with credential echo redacted
+    const netBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () => {
+          throw new TypeError(`connect failed using ${ENV_CREDENTIAL}`);
+        }),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    const netRes = await netBroker.resolveLease(req);
+    expect(netRes).toMatchObject({ status: "offline", code: "NETWORK_ERROR" });
+    expect(JSON.stringify(netRes)).not.toContain(ENV_CREDENTIAL);
+
+    // POST timeout
+    const timeoutBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(
+          (_url, init) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () =>
+                reject(new DOMException("Timeout", "AbortError")),
+              );
+            }),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        postTimeoutMs: 25,
+      }),
+    );
+    expect(await timeoutBroker.resolveLease(req)).toMatchObject({
+      status: "offline",
+      code: "TIMEOUT",
+    });
+
+    // Structured HTTP errors
+    const httpMatrix: Array<{
+      status: number;
+      body: Record<string, unknown>;
+      expected: Record<string, unknown>;
+    }> = [
+      {
+        status: 409,
+        body: { error: "cluster mode off", code: "CLUSTER_MODE_REQUIRED" },
+        expected: { status: "cluster_mode_required", code: "CLUSTER_MODE_REQUIRED" },
+      },
+      {
+        status: 409,
+        body: { error: "idempotency mismatch", code: "IDEMPOTENCY_KEY_CONFLICT" },
+        expected: { status: "error", code: "IDEMPOTENCY_KEY_CONFLICT" },
+      },
+      {
+        status: 429,
+        body: { error: "too many pending", code: "TOO_MANY_PENDING_APPROVALS" },
+        expected: { status: "error", code: "TOO_MANY_PENDING_APPROVALS" },
+      },
+      {
+        status: 401,
+        body: { error: `bad ${ENV_CREDENTIAL}`, code: "UNAUTHORIZED" },
+        expected: { status: "error", code: "UNAUTHORIZED" },
+      },
+      {
+        status: 403,
+        body: { error: "owner required", code: "ENV_OWNER_REQUIRED" },
+        expected: { status: "error", code: "ENV_OWNER_REQUIRED" },
+      },
+    ];
+    for (const tc of httpMatrix) {
+      const b = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async () => jsonResponse(tc.body, tc.status)),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        }),
+      );
+      const res = await b.resolveLease(req);
+      expect(res).toMatchObject(tc.expected);
+      expect(JSON.stringify(res)).not.toContain(ENV_CREDENTIAL);
+      expect(JSON.stringify(b.getStatusSummary())).not.toContain(ENV_CREDENTIAL);
+    }
+
+    // Background poll settling to denied and expired
+    for (const terminal of ["denied", "expired"] as const) {
+      const b = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "POST") {
+              return jsonResponse(
+                {
+                  status: "approval_pending",
+                  approval_id: `appr_${terminal}`,
+                  expires_at: new Date(nowMs + 60_000).toISOString(),
+                  provider: "builtin_web",
+                },
+                202,
+              );
+            }
+            return jsonResponse(
+              terminal === "denied"
+                ? { status: "denied", decided_at: new Date(nowMs).toISOString(), reason: "policy" }
+                : { status: "expired" },
+            );
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+      expect((await b.resolveLease(req)).status).toBe("pending_approval");
+      await waitForCondition(() => b.getStatusSummary()[0]?.status === terminal);
+    }
+  });
+
+  it("isolates BotRuntime leases by Member and Scope, injects only same-origin HTTP/SSE headers without mutation, and skips fast-paths", async () => {
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    const issuedTokens = new Map<string, string>();
+    const postBodies: Array<Record<string, unknown>> = [];
+    const deletedLeaseIds: string[] = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "DELETE") {
+        deletedLeaseIds.push(String(url).split("/").pop()!);
+        return jsonResponse({
+          ok: true,
+          status: "revoked",
+          lease_id: deletedLeaseIds.at(-1),
+          already_terminated: false,
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      postBodies.push(body);
+      const token = `eph_${String(body.bot_id)}_${String(body.member_id)}_${(body.scopes as string[]).join("_")}`;
+      issuedTokens.set(token, `lease_${postBodies.length}`);
+      return jsonResponse({
+        status: "issued",
+        lease_id: `lease_${postBodies.length}`,
+        ephemeral_token: token,
+        expires_at: new Date(nowMs + 900_000).toISOString(),
+        granted_scopes: body.scopes,
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const { botStore, memoryStore, runtime } = createRuntimeWithBroker(broker);
+
+    const teamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "team-hub-bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        hubBinding: makeBinding(),
+        knowledgePolicy: { mode: "hybrid", externalMcpIds: [], includeHostShared: true },
+        memoryPolicy: {
+          mode: "hybrid",
+          externalMcpIds: ["hub-memory"],
+          autoExtractMemory: false,
+          coreMemoryMaxBytes: 8192,
+        },
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        mcpBindings: [
+          {
+            enabled: true,
+            inlineServer: {
+              id: "hub-knowledge",
+              name: "Hub Knowledge",
+              transport: "http",
+              url: `${HUB_URL}/mcp/knowledge`,
+              env: {},
+              headers: { "X-Custom": "keep-me", authorization: "Bearer stale-token" },
+              secretRefs: {},
+              args: [],
+              role: "knowledge",
+              enabled: true,
+            },
+          },
+          {
+            enabled: true,
+            inlineServer: {
+              id: "hub-memory",
+              name: "Hub Memory",
+              transport: "sse",
+              url: `${HUB_URL}/mcp/memory`,
+              env: {},
+              headers: {},
+              secretRefs: {},
+              args: [],
+              role: "memory",
+              enabled: true,
+            },
+          },
+          {
+            enabled: true,
+            inlineServer: {
+              id: "third-party-spoof",
+              name: "Spoof",
+              transport: "http",
+              url: "https://hub.example.test.evil.com/mcp/knowledge",
+              env: {},
+              headers: { "X-Third": "untouched" },
+              secretRefs: {},
+              args: [],
+              role: "general",
+              enabled: true,
+            },
+          },
+          {
+            enabled: true,
+            inlineServer: {
+              id: "local-stdio",
+              name: "Stdio",
+              transport: "stdio",
+              command: "node",
+              args: ["server.js"],
+              env: { FOO: "bar" },
+              headers: {},
+              secretRefs: {},
+              role: "general",
+              enabled: true,
+            },
+          },
+        ],
+      }),
+    );
+
+    const localOnlyBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "local-only-bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        hubBinding: makeBinding(),
+        knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: true },
+        memoryPolicy: {
+          mode: "local",
+          externalMcpIds: [],
+          autoExtractMemory: false,
+          coreMemoryMaxBytes: 8192,
+        },
+      }),
+    );
+
+    memoryStore.upsertThread({
+      threadId: "thr_alice",
+      botId: teamBot.id,
+      agentId: "ag_alice",
+      title: "Alice thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:00:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_bob",
+      botId: teamBot.id,
+      agentId: "ag_bob",
+      title: "Bob thread",
+      isPrimary: false,
+      createdByMemberId: "bob",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    // Fast-path skips: history, internal, local-only
+    await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        purpose: "history",
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice",
+        },
+      }),
+      makeHookContext(),
+    );
+    await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        internal: true,
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice",
+        },
+      }),
+      makeHookContext(),
+    );
+    await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: localOnlyBot.id },
+      }),
+      makeHookContext(),
+    );
+    expect(postBodies).toHaveLength(0);
+
+    // Original request MCP object must remain unmutated.
+    const sharedReqMcp = {
+      "req-same-origin": {
+        type: "http",
+        url: `${HUB_URL}/mcp/extra`,
+        headers: { "X-Req": "1" },
+      },
+      "req-other-port": {
+        type: "http",
+        url: "https://hub.example.test:9443/mcp/other",
+        headers: { "X-Port": "9443" },
+      },
+    };
+    const origReqSnapshot = JSON.stringify(sharedReqMcp);
+
+    const aliceOpen = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        agentId: "ag_alice",
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice",
+        },
+        mcpServers: sharedReqMcp,
+      }),
+      makeHookContext(),
+    );
+    expect(JSON.stringify(sharedReqMcp)).toBe(origReqSnapshot);
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      member_id: "alice",
+      bot_id: "team-hub-bot",
+      scopes: ["knowledge", "memory"],
+      max_cost_usd: 5,
+    });
+
+    const aliceMcps = aliceOpen!.mcpServers as Record<string, { headers?: Record<string, string> }>;
+    const aliceToken = "eph_team-hub-bot_alice_knowledge_memory";
+    expect(aliceMcps["hub-knowledge"]!.headers).toEqual({
+      "X-Custom": "keep-me",
+      Authorization: `Bearer ${aliceToken}`,
+    });
+    expect(aliceMcps["hub-memory"]!.headers).toEqual({ Authorization: `Bearer ${aliceToken}` });
+    expect(aliceMcps["req-same-origin"]!.headers).toEqual({
+      "X-Req": "1",
+      Authorization: `Bearer ${aliceToken}`,
+    });
+    expect(aliceMcps["req-other-port"]!.headers).toEqual({ "X-Port": "9443" });
+    expect(aliceMcps["third-party-spoof"]!.headers).toEqual({ "X-Third": "untouched" });
+    expect(aliceMcps["local-stdio"]!.headers).toBeUndefined();
+
+    // Never leak token or env credential into prompt, env, or status summary.
+    const alicePrompt = (aliceOpen!.appendSystemPrompt ?? []).join("\n");
+    expect(alicePrompt).not.toContain(aliceToken);
+    expect(alicePrompt).not.toContain(ENV_CREDENTIAL);
+    expect(JSON.stringify(aliceOpen!.env)).not.toContain(aliceToken);
+    expect(JSON.stringify(aliceOpen!.env)).not.toContain(ENV_CREDENTIAL);
+    expect(JSON.stringify(broker.getStatusSummary())).not.toContain(aliceToken);
+
+    // Bob on the same team bot receives a distinct isolated token.
+    const bobOpen = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        agentId: "ag_bob",
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_bob",
+        },
+      }),
+      makeHookContext(),
+    );
+    const bobToken = "eph_team-hub-bot_bob_knowledge_memory";
+    expect(postBodies).toHaveLength(2);
+    expect(postBodies[1]).toMatchObject({ member_id: "bob" });
+    const bobMcps = bobOpen!.mcpServers as Record<string, { headers?: Record<string, string> }>;
+    expect(bobMcps["hub-knowledge"]!.headers!.Authorization).toBe(`Bearer ${bobToken}`);
+    expect(bobToken).not.toBe(aliceToken);
+
+    // Detaching hub binding revokes that bot's leases.
+    runtime.detachHubBinding({ botId: teamBot.id, actorMemberId: "alice", confirmed: true });
+    await waitForCondition(() => deletedLeaseIds.length === 2);
+    expect(broker.getStatusSummary()).toEqual([]);
+  });
+
+  it("appends a concise non-secret status line on degraded leases and omits it when appendSystemPrompt is false", async () => {
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: "cluster mode off", code: "CLUSTER_MODE_REQUIRED" }, 409),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    const { botStore, runtime } = createRuntimeWithBroker(broker);
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "deg-open-bot",
+        ownerMemberId: "alice",
+        hubBinding: makeBinding(),
+        knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+      }),
+    );
+
+    const openWithPrompt = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({ metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id } }),
+      makeHookContext(),
+    );
+    const promptText = (openWithPrompt!.appendSystemPrompt ?? []).join("\n");
+    expect(promptText).toContain("[Hub Lease Status]");
+    expect(promptText).toContain("status=cluster_mode_required");
+    expect(promptText).toContain("CLUSTER_MODE_REQUIRED");
+    expect(promptText).not.toContain(ENV_CREDENTIAL);
+    expect(openWithPrompt!.tools.length).toBeGreaterThan(0);
+
+    const openWithoutPrompt = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id },
+        capabilities: { appendSystemPrompt: false, tools: true, mcpServers: true },
+      }),
+      makeHookContext(),
+    );
+    expect(openWithoutPrompt!.appendSystemPrompt).toBeUndefined();
+  });
+
+  it("revokes leases when BotRuntime.deleteBot removes an attached bot", async () => {
+    const nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+    const deleted: string[] = [];
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async (url, init) => {
+          if (init?.method === "DELETE") {
+            deleted.push(String(url).split("/").pop()!);
+            return jsonResponse({
+              ok: true,
+              status: "revoked",
+              lease_id: deleted.at(-1),
+              already_terminated: false,
+            });
+          }
+          return jsonResponse({
+            status: "issued",
+            lease_id: "lease_del_1",
+            ephemeral_token: "eph_del_1",
+            expires_at: new Date(nowMs + 900_000).toISOString(),
+            granted_scopes: ["knowledge"],
+          });
+        }),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const { botStore, runtime } = createRuntimeWithBroker(broker);
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "delete-me-bot",
+        ownerMemberId: "alice",
+        hubBinding: makeBinding(),
+        knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+      }),
+    );
+
+    await runtime.handleAgentOpenBefore(
+      makeOpenRequest({ metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id } }),
+      makeHookContext(),
+    );
+    expect(broker.getStatusSummary()).toHaveLength(1);
+
+    await runtime.deleteBot({ botId: bot.id, actorMemberId: "alice" }, null);
+    await waitForCondition(() => deleted.includes("lease_del_1"));
+    expect(broker.getStatusSummary()).toEqual([]);
+  });
+
+  it("keeps still-valid near-expiry lease on 202 renewal pending, polls in background, revokes old lease once issued", async () => {
+    let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+    let postCount = 0;
+    const deletedLeaseIds: string[] = [];
+    let releasePoll!: (res: Response) => void;
+    let pollStarted = false;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === "DELETE") {
+        const leaseId = String(url).split("/").pop()!;
+        deletedLeaseIds.push(leaseId);
+        return jsonResponse({
+          ok: true,
+          status: "revoked",
+          lease_id: leaseId,
+          already_terminated: false,
+        });
+      }
+      if (init?.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return jsonResponse({
+            status: "issued",
+            lease_id: "lease_old",
+            ephemeral_token: "tok_old",
+            expires_at: new Date(currentMs + 900_000).toISOString(),
+            granted_scopes: ["knowledge"],
+          });
+        }
+        return jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "appr_renew_1",
+            lease_id: "lease_new_pending",
+            expires_at: new Date(currentMs + 120_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        );
+      }
+      pollStarted = true;
+      return new Promise<Response>((resolve) => {
+        releasePoll = resolve;
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => currentMs,
+        pollWaitSec: 1,
+        pollRetryDelayMs: 1,
+      }),
+    );
+
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-m1-pending",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    const initial = await broker.resolveLease(req);
+    expect(initial).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+
+    // Enter refresh window with 45s remaining.
+    currentMs += 855_000;
+    const renewing = await broker.resolveLease(req);
+    expect(renewing).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+    expect(broker.getStatusSummary()[0]).toMatchObject({ status: "active", leaseId: "lease_old" });
+    expect(postCount).toBe(2);
+
+    // Second immediate call while poll is pending returns still-valid old lease without duplicate POST.
+    const whilePending = await broker.resolveLease(req);
+    expect(whilePending).toMatchObject({
+      status: "active",
+      leaseId: "lease_old",
+      token: "tok_old",
+    });
+    expect(postCount).toBe(2);
+
+    await waitForCondition(() => pollStarted);
+    releasePoll(
+      jsonResponse({
+        status: "issued",
+        lease_id: "lease_new",
+        approval_id: "appr_renew_1",
+        ephemeral_token: "tok_new",
+        expires_at: new Date(currentMs + 900_000).toISOString(),
+        granted_scopes: ["knowledge"],
+      }),
+    );
+
+    await waitForCondition(() => broker.getStatusSummary()[0]?.leaseId === "lease_new");
+    await waitForCondition(() => deletedLeaseIds.includes("lease_old"));
+
+    const afterIssued = await broker.resolveLease(req);
+    expect(afterIssued).toMatchObject({ status: "active", leaseId: "lease_new", token: "tok_new" });
+    expect(postCount).toBe(2);
+  });
+
+  it("keeps still-valid near-expiry lease on transient renewal failure and fails closed on hard denials", async () => {
+    const transientCases: Array<"network" | "timeout" | "503"> = ["network", "timeout", "503"];
+    for (const mode of transientCases) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let postCount = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "DELETE") {
+              return jsonResponse({
+                ok: true,
+                status: "revoked",
+                lease_id: "lease_old",
+                already_terminated: false,
+              });
+            }
+            postCount += 1;
+            if (postCount === 1) {
+              return jsonResponse({
+                status: "issued",
+                lease_id: "lease_old",
+                ephemeral_token: "tok_old",
+                expires_at: new Date(currentMs + 900_000).toISOString(),
+                granted_scopes: ["knowledge"],
+              });
+            }
+            if (mode === "network") {
+              throw new TypeError("connect ECONNREFUSED");
+            }
+            if (mode === "timeout") {
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () =>
+                  reject(new DOMException("Timeout", "AbortError")),
+                );
+              });
+            }
+            return jsonResponse({ error: "service unavailable", code: "UPSTREAM_DOWN" }, 503);
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+          postTimeoutMs: 25,
+          offlineBackoffMs: 0,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-m1-${mode}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "active",
+        leaseId: "lease_old",
+        token: "tok_old",
+      });
+
+      currentMs += 870_000; // 30s remaining -> refresh window
+      const renewed = await broker.resolveLease(req);
+      expect(renewed).toMatchObject({ status: "active", leaseId: "lease_old", token: "tok_old" });
+      expect(broker.getStatusSummary()[0]).toMatchObject({
+        status: "active",
+        leaseId: "lease_old",
+      });
+    }
+
+    // Hard denials (401 and 409 CLUSTER_MODE_REQUIRED) must fail closed even while near-expiry.
+    const hardDenials: Array<{
+      status: number;
+      body: Record<string, unknown>;
+      expected: Record<string, unknown>;
+    }> = [
+      {
+        status: 401,
+        body: { error: "unauthorized", code: "UNAUTHORIZED" },
+        expected: { status: "error", code: "UNAUTHORIZED" },
+      },
+      {
+        status: 409,
+        body: { error: "cluster mode off", code: "CLUSTER_MODE_REQUIRED" },
+        expected: { status: "cluster_mode_required", code: "CLUSTER_MODE_REQUIRED" },
+      },
+    ];
+    for (const tc of hardDenials) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let postCount = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async () => {
+            postCount += 1;
+            if (postCount === 1) {
+              return jsonResponse({
+                status: "issued",
+                lease_id: "lease_old",
+                ephemeral_token: "tok_old",
+                expires_at: new Date(currentMs + 900_000).toISOString(),
+                granted_scopes: ["knowledge"],
+              });
+            }
+            return jsonResponse(tc.body, tc.status);
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+        }),
+      );
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-m1-hard-${tc.status}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+      expect((await broker.resolveLease(req)).status).toBe("active");
+      currentMs += 870_000;
+      expect(await broker.resolveLease(req)).toMatchObject(tc.expected);
+      expect(broker.getStatusSummary()[0]?.status).toBe(tc.expected.status);
+    }
+  });
+
+  it("applies offlineBackoffMs negative cache on POST network error and timeout until elapsed", async () => {
+    for (const mode of ["network", "timeout"] as const) {
+      let currentMs = Date.parse("2026-12-22T00:00:00.000Z");
+      let fetchCalls = 0;
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "DELETE") {
+              return jsonResponse({
+                ok: true,
+                status: "revoked",
+                lease_id: "lease_after_backoff",
+                already_terminated: false,
+              });
+            }
+            fetchCalls += 1;
+            if (fetchCalls === 1) {
+              if (mode === "network") {
+                throw new TypeError("fetch failed");
+              }
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () =>
+                  reject(new DOMException("Timeout", "AbortError")),
+                );
+              });
+            }
+            return jsonResponse({
+              status: "issued",
+              lease_id: "lease_after_backoff",
+              ephemeral_token: "tok_after_backoff",
+              expires_at: new Date(currentMs + 900_000).toISOString(),
+              granted_scopes: ["knowledge"],
+            });
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+          postTimeoutMs: 25,
+          offlineBackoffMs: 30_000,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: `ops-backoff-${mode}`,
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test",
+      };
+
+      const expectedCode = mode === "network" ? "NETWORK_ERROR" : "TIMEOUT";
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "offline",
+        code: expectedCode,
+      });
+      expect(fetchCalls).toBe(1);
+
+      // Within backoff window -> immediate offline with 0 extra fetch calls.
+      currentMs += 10_000;
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "offline",
+        code: expectedCode,
+      });
+      expect(fetchCalls).toBe(1);
+
+      // Backoff elapsed -> retries fetch and clears backoff on 200.
+      currentMs += 20_000;
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "active",
+        leaseId: "lease_after_backoff",
+        token: "tok_after_backoff",
+      });
+      expect(fetchCalls).toBe(2);
+    }
+  });
+
+  it("maps generic HTTP 429 without code to RATE_LIMITED while preserving explicit codes", async () => {
+    const req = {
+      hubBinding: makeBinding(),
+      botId: "ops-429",
+      memberId: "alice",
+      hostId: "host-m4",
+      scopes: ["knowledge"],
+      purpose: "test",
+    };
+
+    const genericBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: "too many requests" }, 429),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    expect(await genericBroker.resolveLease(req)).toMatchObject({
+      status: "error",
+      code: "RATE_LIMITED",
+    });
+
+    const explicitBroker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async () =>
+          jsonResponse({ error: "too many pending", code: "TOO_MANY_PENDING_APPROVALS" }, 429),
+        ),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    expect(await explicitBroker.resolveLease(req)).toMatchObject({
+      status: "error",
+      code: "TOO_MANY_PENDING_APPROVALS",
+    });
+  });
+});

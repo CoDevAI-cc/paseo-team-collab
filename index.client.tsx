@@ -7,14 +7,17 @@ import type {
 } from "@getpaseo/plugin/client";
 import {
   BotTaskTimelineCardDataSchema,
+  computeBotDockAlertSummary,
   CrossHostAgentCarryoverTimelineDataSchema,
   HostSoundAlertSettingsSchema,
+  isBotFrontstageVisible,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   parseWorkspaceMigratedToMetadata,
   parseBotSlashArgs,
   parseWorkspaceOwnerMetadata,
   parseWorkspaceSoundOverrideMetadata,
+  partitionBotsByVisibility,
   serializeWorkspaceSoundOverrideMetadata,
   SOUND_PACK_IDS,
   SYSTEM_BOT_MEMBER_ID,
@@ -36,9 +39,15 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsHubBlueprintApplyRpc,
+  teamCollabBotsHubBlueprintPreviewRpc,
+  teamCollabBotsHubDetachRpc,
+  teamCollabBotsHubPromoteSkillRpc,
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
   teamCollabBotsKnowledgeReadRpc,
@@ -114,6 +123,7 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  type BotRuntimeSummary,
   type ClientNotificationFilter,
   type HostSoundAlertSettings,
   type SoundPackId,
@@ -129,6 +139,7 @@ import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
+import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
 import {
   HandoffFilePanelHost,
@@ -137,19 +148,29 @@ import {
   publishHandoffSlashFeedback,
 } from "./client/handoff-panel.js";
 import {
+  cacheBotName,
   emitNamingCommandFeedback,
+  getCachedBotName,
+  getSharedBotSummaries,
+  getSharedBotSummariesUpdatedAtMs,
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   notifyBotTasksChanged,
   notifyTeamBotsChanged,
   placeTeamCollabSidebar,
+  refreshSharedBotSummaries,
   registerTeamCollabHost,
   requestFocusBotTask,
+  subscribeBotTasksChanged,
+  subscribeSharedBotSummaries,
+  subscribeTeamBotsChanged,
+  subscribeTeamCollabHosts,
   TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
 } from "./client/host-registry.js";
 import {
   messages,
   TEAM_BOT_GRAPH_SCREEN_ID,
+  TEAM_BOT_LEARNING_SCREEN_ID,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
@@ -169,6 +190,11 @@ import {
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
 import {
+  computeTasksHeaderBadgeCount,
+  createTasksHeaderButtonController,
+} from "./client/tasks-header-badge.js";
+import { TasksHeaderButtonIcon, TasksHeaderPopover } from "./client/tasks-header-popover.js";
+import {
   handleIncomingSoundAlertEvent,
   registerHostSoundRuntime,
   setHostNotificationFilterCache,
@@ -178,9 +204,11 @@ import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js
 import {
   getDefaultMemberId,
   getDeviceReaderId,
+  getSidebarPreferences,
   readLocalHostIds,
   setDefaultMemberId,
   setSoundDndMinutes,
+  subscribeSidebarPreferences,
   toggleSoundMuted,
   updateDeviceSoundPreferences,
 } from "./client/web.js";
@@ -236,16 +264,24 @@ export default function contribute(client: PluginClientContext) {
   const openBotWorkbench = (params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: string;
     focusTaskId?: string;
   }) => {
+    const cacheHostId = params.hostId || resolvedHostId || undefined;
+    const resolvedBotName =
+      params.botName?.trim() || getCachedBotName(cacheHostId, params.botId) || undefined;
+    if (resolvedBotName) {
+      cacheBotName(cacheHostId, params.botId, resolvedBotName);
+    }
     client.openScreen?.({
       screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
       params: {
         ...(params.hostId ? { hostId: params.hostId } : {}),
         botId: params.botId,
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
         ...(params.threadId ? { threadId: params.threadId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
@@ -272,6 +308,25 @@ export default function contribute(client: PluginClientContext) {
         ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
       },
+    });
+  };
+
+  const openBotLearning = (params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: string;
+  }) => {
+    client.openScreen?.({
+      screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+      ...(params
+        ? {
+            params: {
+              ...(params.hostId ? { hostId: params.hostId } : {}),
+              ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+              ...(params.target ? { target: params.target } : {}),
+            },
+          }
+        : {}),
     });
   };
 
@@ -383,11 +438,11 @@ export default function contribute(client: PluginClientContext) {
       }
       return res;
     },
-    fetchSnapshot: async (workspaceIds) => {
-      const snap = await client.rpc(
-        teamCollabSidebarSnapshotRpc,
-        workspaceIds ? { workspaceIds } : {},
-      );
+    fetchSnapshot: async (workspaceIds, options) => {
+      const snap = await client.rpc(teamCollabSidebarSnapshotRpc, {
+        ...(workspaceIds ? { workspaceIds } : {}),
+        ...(options?.actorMemberId !== undefined ? { actorMemberId: options.actorMemberId } : {}),
+      });
       if (snap.hostId) {
         publishResolvedHostId(snap.hostId);
       }
@@ -659,6 +714,13 @@ export default function contribute(client: PluginClientContext) {
     updateBotThread: (input) => client.rpc(teamCollabBotsThreadUpdateRpc, input),
     batchArchiveBotThreads: (input) => client.rpc(teamCollabBotsThreadsBatchArchiveRpc, input),
     resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
+    listPendingBotEvolutions: (input) =>
+      client.rpc(teamCollabBotsEvolutionListPendingRpc, input ?? {}),
+    batchAcceptBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchAcceptRpc, input),
+    previewHubBlueprint: (input) => client.rpc(teamCollabBotsHubBlueprintPreviewRpc, input),
+    applyHubBlueprint: (input) => client.rpc(teamCollabBotsHubBlueprintApplyRpc, input),
+    detachHubBinding: (input) => client.rpc(teamCollabBotsHubDetachRpc, input),
+    promoteHubSkill: (input) => client.rpc(teamCollabBotsHubPromoteSkillRpc, input),
     optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
     listBotTasks: (input) => client.rpc(teamCollabBotsTasksListRpc, input ?? {}),
     getBotTask: (input) => client.rpc(teamCollabBotsTaskGetRpc, input),
@@ -669,6 +731,7 @@ export default function contribute(client: PluginClientContext) {
     getBotTopology: (input) => client.rpc(teamCollabBotsTopologyRpc, input ?? {}),
     getBotTaskFlow: (input) => client.rpc(teamCollabBotsTaskFlowRpc, input),
     openBotGraph,
+    openBotLearning,
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
@@ -793,7 +856,10 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(
       client.addScreen({
         id: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        title: messages.message("bots.workbenchTitle"),
+        title: (params) =>
+          params.botName?.trim() ||
+          getCachedBotName(params.hostId || resolvedHostId || undefined, params.botId ?? "") ||
+          messages.message("bots.workbenchTitle"),
         Component: (props) => <BotWorkbenchScreen {...props} />,
       }),
     );
@@ -802,6 +868,13 @@ export default function contribute(client: PluginClientContext) {
         id: TEAM_BOT_GRAPH_SCREEN_ID,
         title: messages.message("botGraph.screenTitle"),
         Component: (props) => <BotGraphScreen {...props} />,
+      }),
+    );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_BOT_LEARNING_SCREEN_ID,
+        title: messages.message("bots.learningTabTitle"),
+        Component: (props) => <BotLearningTab {...props} />,
       }),
     );
   }
@@ -1174,36 +1247,70 @@ export default function contribute(client: PluginClientContext) {
         async onSelect({ openScreen }) {
           const actorMemberId = getDefaultMemberId();
           const hosts = getTeamCollabHosts().filter((h) => h.hostId && h.listBots);
+          let fallbackFirst: BotRuntimeSummary | null = null;
           for (const h of hosts) {
             try {
               const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
-              const first = res.bots?.[0];
-              if (first) {
+              const bots = res.bots ?? [];
+              const { visible } = partitionBotsByVisibility(bots);
+              const firstVisible = visible[0];
+              if (firstVisible) {
+                const firstName = firstVisible.bot.name?.trim() || undefined;
+                if (firstName) {
+                  cacheBotName(firstVisible.hostId, firstVisible.bot.id, firstName);
+                }
                 openScreen({
                   screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                   params: {
-                    hostId: first.hostId,
-                    botId: first.bot.id,
+                    hostId: firstVisible.hostId,
+                    botId: firstVisible.bot.id,
+                    ...(firstName ? { botName: firstName } : {}),
                     ...(actorMemberId ? { actorMemberId } : {}),
                   },
                 });
                 return;
               }
+              if (!fallbackFirst && bots[0]) {
+                fallbackFirst = bots[0];
+              }
             } catch {
               // Try next host
             }
+          }
+          if (fallbackFirst) {
+            const fallbackName = fallbackFirst.bot.name?.trim() || undefined;
+            if (fallbackName) {
+              cacheBotName(fallbackFirst.hostId, fallbackFirst.bot.id, fallbackName);
+            }
+            openScreen({
+              screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+              params: {
+                hostId: fallbackFirst.hostId,
+                botId: fallbackFirst.bot.id,
+                ...(fallbackName ? { botName: fallbackName } : {}),
+                ...(actorMemberId ? { actorMemberId } : {}),
+              },
+            });
+            return;
           }
           try {
             const localRes = await client.rpc(teamCollabBotsListRpc, {
               actorMemberId: actorMemberId ?? undefined,
             });
-            const firstLocal = localRes.bots?.[0];
+            const localBots = localRes.bots ?? [];
+            const { visible: localVisible } = partitionBotsByVisibility(localBots);
+            const firstLocal = localVisible[0] ?? localBots[0];
             if (firstLocal) {
+              const localName = firstLocal.bot.name?.trim() || undefined;
+              if (localName) {
+                cacheBotName(firstLocal.hostId, firstLocal.bot.id, localName);
+              }
               openScreen({
                 screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                 params: {
                   hostId: firstLocal.hostId,
                   botId: firstLocal.bot.id,
+                  ...(localName ? { botName: localName } : {}),
                   ...(actorMemberId ? { actorMemberId } : {}),
                 },
               });
@@ -1233,6 +1340,33 @@ export default function contribute(client: PluginClientContext) {
               tab: "topology",
               ...(actorMemberId ? { actorMemberId } : {}),
             },
+          });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-bot-learning",
+        title: messages.message("command.openBotLearning"),
+        icon: "Sparkles",
+        context: "global",
+        keywords: [
+          "bot",
+          "bots",
+          "learning",
+          "evolution",
+          "proposal",
+          "proposals",
+          "review",
+          "学习",
+          "提案",
+          "进化",
+        ],
+        onSelect({ openScreen }) {
+          const actorMemberId = getDefaultMemberId();
+          openScreen({
+            screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+            ...(actorMemberId ? { params: { actorMemberId } } : {}),
           });
         },
       }),
@@ -1690,7 +1824,7 @@ export default function contribute(client: PluginClientContext) {
           for (const h of capable) {
             try {
               const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
-              for (const item of res.bots ?? []) {
+              for (const item of (res.bots ?? []).filter(isBotFrontstageVisible)) {
                 allSummaries.push({
                   hostId: item.hostId,
                   id: item.bot.id,
@@ -1708,7 +1842,7 @@ export default function contribute(client: PluginClientContext) {
               const res = await context.rpc(teamCollabBotsListRpc, {
                 actorMemberId: actorMemberId ?? undefined,
               });
-              for (const item of res.bots ?? []) {
+              for (const item of (res.bots ?? []).filter(isBotFrontstageVisible)) {
                 allSummaries.push({
                   hostId: item.hostId,
                   id: item.bot.id,
@@ -1728,6 +1862,7 @@ export default function contribute(client: PluginClientContext) {
               openBotWorkbench({
                 hostId: first.hostId,
                 botId: first.id,
+                ...(first.name?.trim() ? { botName: first.name.trim() } : {}),
                 ...(actorMemberId ? { actorMemberId } : {}),
               });
             } else {
@@ -1766,6 +1901,7 @@ export default function contribute(client: PluginClientContext) {
             openBotWorkbench({
               hostId: matchBot.hostId,
               botId: matchBot.id,
+              ...(matchBot.name?.trim() ? { botName: matchBot.name.trim() } : {}),
               ...(actorMemberId ? { actorMemberId } : {}),
             });
             return;
@@ -1791,6 +1927,7 @@ export default function contribute(client: PluginClientContext) {
           openBotWorkbench({
             hostId: matchBot.hostId,
             botId: matchBot.id,
+            ...(matchBot.name?.trim() ? { botName: matchBot.name.trim() } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           });
         },
@@ -1828,11 +1965,16 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
         const actorMemberId = getDefaultMemberId();
+        const botName =
+          (typeof data.botName === "string" && data.botName.trim()) ||
+          getCachedBotName(hostId || resolvedHostId || undefined, botId) ||
+          "";
         openScreen({
           screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
           params: {
             ...(hostId ? { hostId } : {}),
             botId,
+            ...(botName ? { botName } : {}),
             ...(threadId ? { threadId } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           },
@@ -2125,6 +2267,122 @@ export default function contribute(client: PluginClientContext) {
     pendingPills.set(agent.id, { timer, agent });
   };
 
+  const resolveTasksHeaderTitleAndSignature = (): { title: PluginText; signature: string } => {
+    const languageOverride = getSidebarPreferences().languageOverride;
+    const alertSummary = computeBotDockAlertSummary(getSharedBotSummaries());
+    const badgeCount = computeTasksHeaderBadgeCount(alertSummary);
+    const signature = `${badgeCount}:${languageOverride}`;
+
+    let key:
+      | "header.tasksButtonTitle"
+      | "header.tasksButtonTitleWithCountOne"
+      | "header.tasksButtonTitleWithCount" = "header.tasksButtonTitleWithCount";
+    if (badgeCount <= 0) {
+      key = "header.tasksButtonTitle";
+    } else if (badgeCount === 1) {
+      key = "header.tasksButtonTitleWithCountOne";
+    }
+    const params = badgeCount > 0 ? { count: badgeCount } : undefined;
+
+    if (languageOverride === "auto") {
+      let title: PluginText;
+      if (badgeCount <= 0) {
+        title = messages.message("header.tasksButtonTitle");
+      } else if (badgeCount === 1) {
+        title = messages.message("header.tasksButtonTitleWithCountOne", { count: 1 });
+      } else {
+        title = messages.message("header.tasksButtonTitleWithCount", { count: badgeCount });
+      }
+      return {
+        title,
+        signature,
+      };
+    }
+
+    const hostTranslate =
+      typeof client.i18n?.t === "function"
+        ? (k: string, p?: Record<string, string | number>) =>
+            client.i18n.t(messages, k as never, p as never)
+        : null;
+    return {
+      title: translateWithLanguageOverride(hostTranslate, key, params, languageOverride),
+      signature,
+    };
+  };
+
+  const tasksHeaderController = createTasksHeaderButtonController({
+    addHeaderButton:
+      typeof client.addHeaderButton === "function"
+        ? (contribution) => client.addHeaderButton(contribution)
+        : undefined,
+    isEnabled: () => getSidebarPreferences().showTasksHeaderButton === true,
+    getTitleAndSignature: resolveTasksHeaderTitleAndSignature,
+    icon: TasksHeaderButtonIcon,
+    Content: TasksHeaderPopover,
+  });
+
+  const TASKS_HEADER_POLL_MS = 10_000;
+  const TASKS_HEADER_FRESH_MS = 4_500;
+  const TASKS_HEADER_EVENT_DEBOUNCE_MS = 150;
+  let lastTasksHeaderActorMemberId = getDefaultMemberId();
+  let tasksHeaderPollTimer: ReturnType<typeof setInterval> | null = null;
+  let tasksHeaderDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTasksHeaderTimers = () => {
+    if (tasksHeaderPollTimer !== null) {
+      clearInterval(tasksHeaderPollTimer);
+      tasksHeaderPollTimer = null;
+    }
+    if (tasksHeaderDebounceTimer !== null) {
+      clearTimeout(tasksHeaderDebounceTimer);
+      tasksHeaderDebounceTimer = null;
+    }
+  };
+
+  const refreshTasksHeaderSummaries = (force: boolean) => {
+    if (stopped || getSidebarPreferences().showTasksHeaderButton !== true) {
+      return;
+    }
+    if (!force && Date.now() - getSharedBotSummariesUpdatedAtMs() < TASKS_HEADER_FRESH_MS) {
+      return;
+    }
+    void refreshSharedBotSummaries({
+      actorMemberId: getDefaultMemberId(),
+      force,
+      staleAfterMs: TASKS_HEADER_FRESH_MS,
+    });
+  };
+
+  const scheduleTasksHeaderRefresh = () => {
+    if (stopped || getSidebarPreferences().showTasksHeaderButton !== true) {
+      return;
+    }
+    if (tasksHeaderDebounceTimer !== null) {
+      clearTimeout(tasksHeaderDebounceTimer);
+    }
+    tasksHeaderDebounceTimer = setTimeout(() => {
+      tasksHeaderDebounceTimer = null;
+      refreshTasksHeaderSummaries(true);
+    }, TASKS_HEADER_EVENT_DEBOUNCE_MS);
+  };
+
+  const syncTasksHeaderButton = () => {
+    if (stopped) {
+      return;
+    }
+    const enabled = getSidebarPreferences().showTasksHeaderButton === true;
+    tasksHeaderController.syncAll(knownWorkspaceIds);
+    const shouldPoll = enabled && knownWorkspaceIds.size > 0;
+    if (shouldPoll && tasksHeaderPollTimer === null) {
+      refreshTasksHeaderSummaries(false);
+      tasksHeaderPollTimer = setInterval(() => {
+        refreshTasksHeaderSummaries(false);
+      }, TASKS_HEADER_POLL_MS);
+    } else if (!shouldPoll) {
+      clearTasksHeaderTimers();
+    }
+  };
+
   const reconcileAll = () => {
     if (stopped) return;
     for (const wsId of Array.from(headerButtons.keys())) {
@@ -2135,6 +2393,7 @@ export default function contribute(client: PluginClientContext) {
     for (const wsId of knownWorkspaceIds) {
       syncHeaderButton(wsId);
     }
+    syncTasksHeaderButton();
     for (const agentId of Array.from(unclaimedPills.keys())) {
       if (!knownAgents.has(agentId)) {
         removeAgentPill(agentId);
@@ -2147,6 +2406,29 @@ export default function contribute(client: PluginClientContext) {
 
   const unsubLiveStore = subscribeLiveWorkspaces(() => {
     reconcileAll();
+  });
+  const unsubSidebarPrefs = subscribeSidebarPreferences(() => {
+    syncTasksHeaderButton();
+    const nextActor = getDefaultMemberId();
+    if (nextActor !== lastTasksHeaderActorMemberId) {
+      lastTasksHeaderActorMemberId = nextActor;
+      scheduleTasksHeaderRefresh();
+    }
+  });
+  const unsubSharedBotSummaries = subscribeSharedBotSummaries(() => {
+    syncTasksHeaderButton();
+  });
+  const unsubHostsForTasksHeader = subscribeTeamCollabHosts(() => {
+    syncTasksHeaderButton();
+    if (getSidebarPreferences().showTasksHeaderButton === true && knownWorkspaceIds.size > 0) {
+      scheduleTasksHeaderRefresh();
+    }
+  });
+  const unsubBotChangesForTasksHeader = subscribeTeamBotsChanged(() => {
+    scheduleTasksHeaderRefresh();
+  });
+  const unsubTaskChangesForTasksHeader = subscribeBotTasksChanged(() => {
+    scheduleTasksHeaderRefresh();
   });
 
   type SubscriptionHandle = { close?: () => unknown; release?: () => unknown };
@@ -2301,6 +2583,13 @@ export default function contribute(client: PluginClientContext) {
     soundEventsSub?.();
     tasksEventsSub?.();
     unsubLiveStore();
+    unsubSidebarPrefs();
+    unsubSharedBotSummaries();
+    unsubHostsForTasksHeader();
+    unsubBotChangesForTasksHeader();
+    unsubTaskChangesForTasksHeader();
+    clearTasksHeaderTimers();
+    tasksHeaderController.dispose();
     workspaceUnsub?.();
     agentUnsub?.();
     releaseSubscriptionHandle(workspaceSubHandle);

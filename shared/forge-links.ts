@@ -32,6 +32,27 @@ export interface WorkspaceServicePortSummary {
   status: "healthy" | "running" | "error";
 }
 
+export interface CanonicalPrUrl {
+  forgeKind: ForgeKind;
+  host: string;
+  owner: string;
+  repo: string;
+  repoPath: string;
+  number: number;
+  canonicalWebUrl: string;
+  canonicalKey: string;
+}
+
+export interface RemoteRepoIdentity {
+  transport: "http" | "https" | "ssh" | "scp";
+  hostname: string;
+  port: string | null;
+  host: string;
+  owner: string;
+  repo: string;
+  repoPath: string;
+}
+
 export interface ForgeWebHint {
   host?: string | null;
   referenceRepository?: string | null;
@@ -843,4 +864,513 @@ export function buildForgeSearchTokens(
   }
 
   return Array.from(tokenSet);
+}
+
+const LEADING_URL_WRAPPERS_RE = /^[<("'[`（｢「『【]+/;
+const TRAILING_URL_PUNCT_RE = /[.,;:!?)'"`\]>。，；：！？）》】」』]+$/;
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const NUMERIC_ID_RE = /^\d+$/;
+// oxlint-disable-next-line no-control-regex -- reject control characters inside decoded URL segments
+const INVALID_SEGMENT_CHAR_RE = /[/\\\s\x00-\x1f\x7f<>{}$]/;
+
+const PLACEHOLDER_EXACT_HOSTS = new Set([
+  "example.com",
+  "example.org",
+  "example.net",
+  "example",
+  "invalid",
+  "host",
+  "hostname",
+  "your-host",
+  "your-domain",
+  "your-gitea",
+  "your-gitlab",
+  "ghe-host",
+]);
+
+const PLACEHOLDER_HOST_SUFFIXES = [
+  ".example.com",
+  ".example.org",
+  ".example.net",
+  ".example",
+  ".invalid",
+];
+
+const PLACEHOLDER_SEGMENTS = new Set([
+  "your-org",
+  "your_org",
+  "your-owner",
+  "your_owner",
+  "your-user",
+  "your_user",
+  "your-username",
+  "your_username",
+  "your-repo",
+  "your_repo",
+  "your-project",
+  "your_project",
+  "repo-owner",
+  "repo_owner",
+  "repo-name",
+  "repo_name",
+  "placeholder",
+]);
+
+const PLACEHOLDER_OWNER_PAIR_WORDS = new Set([
+  "owner",
+  "user",
+  "username",
+  "organization",
+  "org-name",
+  "org_name",
+  "my-org",
+  "my_org",
+  "example",
+  "example-org",
+]);
+
+const PLACEHOLDER_REPO_PAIR_WORDS = new Set([
+  "repo",
+  "repository",
+  "project",
+  "my-repo",
+  "my_repo",
+  "example",
+  "example-repo",
+]);
+
+function cleanCandidateUrl(rawUrl: string): string {
+  return rawUrl.trim().replace(LEADING_URL_WRAPPERS_RE, "").replace(TRAILING_URL_PUNCT_RE, "");
+}
+
+function hasRawPathTraversal(rawPath: string): boolean {
+  const pathWithoutQueryOrHash = rawPath.split(/[?#]/, 1)[0] ?? "";
+  if (pathWithoutQueryOrHash.includes("\\")) {
+    return true;
+  }
+  const stripped = pathWithoutQueryOrHash.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!stripped) {
+    return true;
+  }
+  const segments = stripped.split("/");
+  return segments.some((seg) => seg === "" || seg === "." || seg === "..");
+}
+
+function hasRawUrlPathTraversal(cleanedUrl: string): boolean {
+  const schemeSepIdx = cleanedUrl.indexOf("://");
+  if (schemeSepIdx < 0) {
+    return true;
+  }
+  const afterScheme = cleanedUrl.slice(schemeSepIdx + 3);
+  const authorityPart = afterScheme.split(/[?#]/, 1)[0] ?? "";
+  const firstSlash = authorityPart.indexOf("/");
+  if (firstSlash < 0) {
+    return true;
+  }
+  return hasRawPathTraversal(authorityPart.slice(firstSlash));
+}
+
+function isPlaceholderHost(hostname: string): boolean {
+  if (!hostname || /[<>{}$]/.test(hostname)) {
+    return true;
+  }
+  if (PLACEHOLDER_EXACT_HOSTS.has(hostname)) {
+    return true;
+  }
+  return PLACEHOLDER_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+}
+
+function decodeValidatedSegment(rawSegment: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSegment);
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded === "." || decoded === ".." || INVALID_SEGMENT_CHAR_RE.test(decoded)) {
+    return null;
+  }
+  return decoded;
+}
+
+function decodeValidatedSegments(rawSegments: readonly string[]): string[] | null {
+  if (rawSegments.length < 2) {
+    return null;
+  }
+  const out: string[] = [];
+  for (const raw of rawSegments) {
+    const decoded = decodeValidatedSegment(raw);
+    if (!decoded) {
+      return null;
+    }
+    out.push(decoded);
+  }
+  return out;
+}
+
+function hasPlaceholderRepoSegments(segments: readonly string[]): boolean {
+  if (segments.length < 2) {
+    return true;
+  }
+  for (const seg of segments) {
+    if (PLACEHOLDER_SEGMENTS.has(seg.toLowerCase())) {
+      return true;
+    }
+  }
+  const ownerLower = segments.slice(0, -1).join("/").toLowerCase();
+  const repoLower = segments[segments.length - 1].toLowerCase();
+  if (ownerLower === "owner") {
+    return true;
+  }
+  return PLACEHOLDER_OWNER_PAIR_WORDS.has(ownerLower) && PLACEHOLDER_REPO_PAIR_WORDS.has(repoLower);
+}
+
+function parseStrictPositiveInt(rawSegment: string | undefined): number | null {
+  if (!rawSegment || !POSITIVE_INT_RE.test(rawSegment)) {
+    return null;
+  }
+  const num = Number.parseInt(rawSegment, 10);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function buildCanonicalPrResult(params: {
+  forgeKind: ForgeKind;
+  scheme: "http:" | "https:";
+  host: string;
+  repoSegments: readonly string[];
+  number: number;
+  webPathKind: "pull" | "pulls" | "-/merge_requests";
+}): CanonicalPrUrl | null {
+  if (hasPlaceholderRepoSegments(params.repoSegments)) {
+    return null;
+  }
+  const owner = params.repoSegments.slice(0, -1).join("/");
+  const repo = params.repoSegments[params.repoSegments.length - 1];
+  const repoPath = `${owner}/${repo}`;
+  return {
+    forgeKind: params.forgeKind,
+    host: params.host,
+    owner,
+    repo,
+    repoPath,
+    number: params.number,
+    canonicalWebUrl: `${params.scheme}//${params.host}/${repoPath}/${params.webPathKind}/${params.number}`,
+    canonicalKey: `${params.host}:${repoPath.toLowerCase()}#${params.number}`,
+  };
+}
+
+export function parseCanonicalPrUrl(rawUrl: string | null | undefined): CanonicalPrUrl | null {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+  const cleaned = cleanCandidateUrl(rawUrl);
+  if (!cleaned || !/^https?:\/\//i.test(cleaned)) {
+    return null;
+  }
+  if (hasRawUrlPathTraversal(cleaned)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const protocol: "http:" | "https:" = parsed.protocol === "http:" ? "http:" : "https:";
+  const rawHostname = parsed.hostname.trim().toLowerCase();
+  const hostname =
+    rawHostname.startsWith("[") && rawHostname.endsWith("]")
+      ? rawHostname
+      : rawHostname.replace(/\.+$/, "");
+  if (isPlaceholderHost(hostname)) {
+    return null;
+  }
+
+  const defaultPort = protocol === "http:" ? "80" : "443";
+  const nonDefaultPort = parsed.port && parsed.port !== defaultPort ? parsed.port : null;
+  const host = nonDefaultPort ? `${hostname}:${nonDefaultPort}` : hostname;
+  const webScheme: "http:" | "https:" = CLOUD_HOSTS.has(hostname) ? "https:" : protocol;
+
+  const rawSegments = parsed.pathname.split("/").filter(Boolean);
+  if (rawSegments.length < 4) {
+    return null;
+  }
+
+  // 1. GitHub Cloud REST API (never fall through to web matchers)
+  if (hostname === "api.github.com") {
+    if (
+      rawSegments.length < 5 ||
+      rawSegments[0].toLowerCase() !== "repos" ||
+      rawSegments[3].toLowerCase() !== "pulls"
+    ) {
+      return null;
+    }
+    const number = parseStrictPositiveInt(rawSegments[4]);
+    const repoSegments = decodeValidatedSegments([rawSegments[1], rawSegments[2]]);
+    if (!number || !repoSegments) {
+      return null;
+    }
+    return buildCanonicalPrResult({
+      forgeKind: "github",
+      scheme: "https:",
+      host: "github.com",
+      repoSegments,
+      number,
+      webPathKind: "pull",
+    });
+  }
+
+  // 2. Host-mounted REST API endpoints (never fall through to web matchers)
+  if (rawSegments[0].toLowerCase() === "api") {
+    const apiVersion = rawSegments[1]?.toLowerCase() ?? "";
+    const resource = rawSegments[2]?.toLowerCase() ?? "";
+
+    // GHE API: /api/v3/repos/<owner>/<repo>/pulls/<N>[/...]
+    if (
+      rawSegments.length >= 7 &&
+      apiVersion === "v3" &&
+      resource === "repos" &&
+      rawSegments[5].toLowerCase() === "pulls"
+    ) {
+      const number = parseStrictPositiveInt(rawSegments[6]);
+      const repoSegments = decodeValidatedSegments([rawSegments[3], rawSegments[4]]);
+      if (!number || !repoSegments) {
+        return null;
+      }
+      return buildCanonicalPrResult({
+        forgeKind: "github",
+        scheme: protocol,
+        host,
+        repoSegments,
+        number,
+        webPathKind: "pull",
+      });
+    }
+
+    // Gitea API: /api/v1/repos/<owner>/<repo>/pulls/<N>[/...]
+    if (
+      rawSegments.length >= 7 &&
+      apiVersion === "v1" &&
+      resource === "repos" &&
+      rawSegments[5].toLowerCase() === "pulls"
+    ) {
+      const number = parseStrictPositiveInt(rawSegments[6]);
+      const repoSegments = decodeValidatedSegments([rawSegments[3], rawSegments[4]]);
+      if (!number || !repoSegments) {
+        return null;
+      }
+      return buildCanonicalPrResult({
+        forgeKind: "gitea",
+        scheme: protocol,
+        host,
+        repoSegments,
+        number,
+        webPathKind: "pulls",
+      });
+    }
+
+    // GitLab API: /api/v4/projects/<url-encoded-path>/merge_requests/<N>[/...]
+    if (
+      rawSegments.length >= 6 &&
+      apiVersion === "v4" &&
+      resource === "projects" &&
+      rawSegments[4].toLowerCase() === "merge_requests"
+    ) {
+      const rawProject = rawSegments[3];
+      if (!rawProject || NUMERIC_ID_RE.test(rawProject)) {
+        return null;
+      }
+      let decodedProject: string;
+      try {
+        decodedProject = decodeURIComponent(rawProject);
+      } catch {
+        return null;
+      }
+      if (
+        !decodedProject ||
+        NUMERIC_ID_RE.test(decodedProject) ||
+        decodedProject.startsWith("/") ||
+        decodedProject.endsWith("/") ||
+        decodedProject.includes("\\")
+      ) {
+        return null;
+      }
+      const projectParts = decodedProject.split("/");
+      if (projectParts.some((p) => !p || p === "." || p === "..")) {
+        return null;
+      }
+      const repoSegments = decodeValidatedSegments(projectParts);
+      const number = parseStrictPositiveInt(rawSegments[5]);
+      if (!number || !repoSegments) {
+        return null;
+      }
+      return buildCanonicalPrResult({
+        forgeKind: "gitlab",
+        scheme: webScheme,
+        host,
+        repoSegments,
+        number,
+        webPathKind: "-/merge_requests",
+      });
+    }
+
+    return null;
+  }
+
+  // 3. GitLab Web URL: /<path>/-/merge_requests/<N> or legacy /<path>/merge_requests/<N>
+  const mrIdx = rawSegments.findIndex((seg) => seg.toLowerCase() === "merge_requests");
+  if (mrIdx >= 2 && mrIdx + 1 < rawSegments.length) {
+    let repoRawSegments: string[] | null = null;
+    if (mrIdx >= 3 && rawSegments[mrIdx - 1] === "-") {
+      repoRawSegments = rawSegments.slice(0, mrIdx - 1);
+    } else if (rawSegments[mrIdx - 1] !== "-") {
+      repoRawSegments = rawSegments.slice(0, mrIdx);
+    }
+    const number = parseStrictPositiveInt(rawSegments[mrIdx + 1]);
+    const repoSegments = repoRawSegments ? decodeValidatedSegments(repoRawSegments) : null;
+    if (!number || !repoSegments) {
+      return null;
+    }
+    return buildCanonicalPrResult({
+      forgeKind: "gitlab",
+      scheme: webScheme,
+      host,
+      repoSegments,
+      number,
+      webPathKind: "-/merge_requests",
+    });
+  }
+
+  // 4. GitHub / GHE / Gitea Web URL: /<owner>/<repo>/(pull|pulls)/<N>[/...]
+  const kindSegment = rawSegments[2].toLowerCase();
+  if (kindSegment !== "pull" && kindSegment !== "pulls") {
+    return null;
+  }
+  const number = parseStrictPositiveInt(rawSegments[3]);
+  const repoSegments = decodeValidatedSegments([rawSegments[0], rawSegments[1]]);
+  if (!number || !repoSegments) {
+    return null;
+  }
+  const hostForge = inferForgeKindFromHost(hostname);
+  let forgeKind: ForgeKind;
+  let webPathKind: "pull" | "pulls";
+  if (hostForge === "github") {
+    forgeKind = "github";
+    webPathKind = "pull";
+  } else if (hostForge === "gitea") {
+    forgeKind = "gitea";
+    webPathKind = "pulls";
+  } else if (kindSegment === "pull") {
+    forgeKind = "github";
+    webPathKind = "pull";
+  } else {
+    forgeKind = "gitea";
+    webPathKind = "pulls";
+  }
+  return buildCanonicalPrResult({
+    forgeKind,
+    scheme: webScheme,
+    host,
+    repoSegments,
+    number,
+    webPathKind,
+  });
+}
+
+function splitAuthorityHostAndPort(host: string): { hostname: string; port: string | null } {
+  try {
+    const parsed = new URL(`https://${host}`);
+    const rawHostname = parsed.hostname.trim().toLowerCase();
+    const hostname =
+      rawHostname.startsWith("[") && rawHostname.endsWith("]")
+        ? rawHostname
+        : rawHostname.replace(/\.+$/, "");
+    return {
+      hostname,
+      port: parsed.port || null,
+    };
+  } catch {
+    return {
+      hostname: host.toLowerCase(),
+      port: null,
+    };
+  }
+}
+
+export function extractRemoteRepoIdentity(
+  remoteUrl: string | null | undefined,
+): RemoteRepoIdentity | null {
+  if (typeof remoteUrl !== "string") {
+    return null;
+  }
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (!trimmed.includes("://")) {
+    const scpMatch = /^[^@]+@([^:/]+):(.+)$/.exec(trimmed);
+    if (!scpMatch || hasRawPathTraversal(scpMatch[2])) {
+      return null;
+    }
+  } else if (hasRawUrlPathTraversal(trimmed)) {
+    return null;
+  }
+
+  const parsed = parseRemoteUrl(trimmed);
+  if (!parsed || !parsed.repoPath) {
+    return null;
+  }
+  const hostname = CLOUD_SSH_TO_WEB_HOST[parsed.hostname] ?? parsed.hostname;
+  const repoPath = parsed.repoPath.toLowerCase();
+  const segments = repoPath.split("/").filter(Boolean);
+  if (segments.length < 2) {
+    return null;
+  }
+  const isHttp = parsed.transport === "http" || parsed.transport === "https";
+  const host = isHttp && parsed.port ? `${hostname}:${parsed.port}` : hostname;
+  return {
+    transport: parsed.transport,
+    hostname,
+    port: parsed.port,
+    host,
+    owner: segments.slice(0, -1).join("/"),
+    repo: segments[segments.length - 1],
+    repoPath,
+  };
+}
+
+export function matchesWorkspaceGitRemote(
+  prRef: CanonicalPrUrl | string,
+  remoteUrls: readonly string[] | null | undefined,
+): boolean {
+  if (!Array.isArray(remoteUrls) || remoteUrls.length === 0) {
+    return false;
+  }
+  const parsedPr = typeof prRef === "string" ? parseCanonicalPrUrl(prRef) : prRef;
+  if (!parsedPr) {
+    return false;
+  }
+  const { hostname: prHostname, port: prPort } = splitAuthorityHostAndPort(parsedPr.host);
+  const prRepoLower = parsedPr.repoPath.toLowerCase();
+  for (const remoteUrl of remoteUrls) {
+    const remote = extractRemoteRepoIdentity(remoteUrl);
+    if (!remote || remote.repoPath !== prRepoLower) {
+      continue;
+    }
+    if (remote.transport === "ssh" || remote.transport === "scp") {
+      if (remote.hostname === prHostname) {
+        return true;
+      }
+      continue;
+    }
+    if (remote.hostname === prHostname && (remote.port ?? null) === (prPort ?? null)) {
+      return true;
+    }
+  }
+  return false;
 }

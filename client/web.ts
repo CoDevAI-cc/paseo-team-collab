@@ -45,6 +45,7 @@ import {
   moveKey,
   type SidebarGroupBy,
   type SidebarSortBy,
+  type SidebarSortDirection,
 } from "../shared/sidebar-model.js";
 
 export const DEFAULT_MEMBER_STORAGE_KEY = "team-collab.default-member-id" as const;
@@ -57,6 +58,7 @@ export interface SidebarPreferences {
   defaultMemberId: string | null;
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
+  sortDirection: SidebarSortDirection;
   pinnedKeys: string[];
   pinnedOrder: string[];
   manualOrder: boolean;
@@ -93,6 +95,8 @@ export interface SidebarPreferences {
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
   botGraphShowHistory30d: boolean;
+  botGraphLastRootTaskIdsByHost: Record<string, string[]>;
+  showTasksHeaderButton: boolean;
   languageOverride: LanguageOverride;
 }
 
@@ -110,6 +114,7 @@ export type SidebarPreferencesPatch = Partial<
     | "soundPrefs"
     | "offlineMemberPrefsStash"
     | "botWorkbenchUi"
+    | "botGraphLastRootTaskIdsByHost"
   >
 > & {
   customFields?: Partial<SidebarCustomFields>;
@@ -119,6 +124,7 @@ export type SidebarPreferencesPatch = Partial<
   soundPrefs?: SoundPreferencesPatch;
   offlineMemberPrefsStash?: Record<string, OfflineMemberPrefsStashEntry>;
   botWorkbenchUi?: Partial<BotWorkbenchUiPreferences>;
+  botGraphLastRootTaskIdsByHost?: Record<string, string[]>;
 };
 
 export type SidebarPreferencesUpdater =
@@ -167,6 +173,8 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
   offlineMemberPrefsStash: {},
   botGraphShowHistory30d: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botGraphShowHistory30d,
+  botGraphLastRootTaskIdsByHost: {},
+  showTasksHeaderButton: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.showTasksHeaderButton,
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -454,6 +462,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     defaultMemberId: prefs.defaultMemberId,
     groupBy: prefs.groupBy,
     sortBy: prefs.sortBy,
+    sortDirection: prefs.sortDirection,
     pinnedKeys: [...prefs.pinnedKeys],
     pinnedOrder: [...prefs.pinnedOrder],
     manualOrder: prefs.manualOrder,
@@ -490,6 +499,8 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
     botGraphShowHistory30d: prefs.botGraphShowHistory30d,
+    botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(prefs.botGraphLastRootTaskIdsByHost),
+    showTasksHeaderButton: prefs.showTasksHeaderButton,
     languageOverride: prefs.languageOverride,
   };
 }
@@ -500,6 +511,7 @@ function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPrefe
     draftByThread: { ...ui.draftByThread },
     inspectorTabByBot: { ...ui.inspectorTabByBot },
     splitWidth: ui.splitWidth,
+    showHiddenBots: Boolean(ui.showHiddenBots),
   };
 }
 
@@ -581,12 +593,15 @@ function normalizeBotWorkbenchUi(raw: unknown): BotWorkbenchUiPreferences {
     draftByThread,
     inspectorTabByBot,
     splitWidth: normalizeBotWorkbenchSplitWidth(obj.splitWidth),
+    showHiddenBots:
+      typeof obj.showHiddenBots === "boolean" ? obj.showHiddenBots : defaults.showHiddenBots,
   };
 }
 
 function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
   return (
     val === "owner" ||
+    val === "bot" ||
     val === "host" ||
     val === "project" ||
     val === "pr" ||
@@ -598,6 +613,10 @@ function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
 
 function isSidebarSortBy(val: unknown): val is SidebarSortBy {
   return val === "recent" || val === "name" || val === "newest";
+}
+
+function isSidebarSortDirection(val: unknown): val is SidebarSortDirection {
+  return val === "asc" || val === "desc";
 }
 
 function isTitleLines(val: unknown): val is 1 | 2 | 3 {
@@ -759,6 +778,9 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     defaultMemberId: normalizeMemberId(obj.defaultMemberId),
     groupBy: isSidebarGroupBy(obj.groupBy) ? obj.groupBy : DEFAULT_SIDEBAR_PREFERENCES.groupBy,
     sortBy: isSidebarSortBy(obj.sortBy) ? obj.sortBy : DEFAULT_SIDEBAR_PREFERENCES.sortBy,
+    sortDirection: isSidebarSortDirection(obj.sortDirection)
+      ? obj.sortDirection
+      : DEFAULT_SIDEBAR_PREFERENCES.sortDirection,
     pinnedKeys: sanitizeStringArray(obj.pinnedKeys),
     pinnedOrder: sanitizeStringArray(obj.pinnedOrder),
     manualOrder:
@@ -834,10 +856,44 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.botGraphShowHistory30d === "boolean"
         ? obj.botGraphShowHistory30d
         : DEFAULT_SIDEBAR_PREFERENCES.botGraphShowHistory30d,
+    botGraphLastRootTaskIdsByHost: normalizeBotGraphLastRootTaskIdsByHost(
+      obj.botGraphLastRootTaskIdsByHost,
+    ),
+    showTasksHeaderButton:
+      typeof obj.showTasksHeaderButton === "boolean"
+        ? obj.showTasksHeaderButton
+        : DEFAULT_SIDEBAR_PREFERENCES.showTasksHeaderButton,
     languageOverride: isLanguageOverride(obj.languageOverride)
       ? obj.languageOverride
       : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
   };
+}
+
+function normalizeBotGraphLastRootTaskIdsByHost(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string[]> = {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  for (let i = 0; i < entries.length; i += 1) {
+    const [rawHostKey, rawList] = entries[i]!;
+    const hostKey = rawHostKey.trim();
+    if (!hostKey || !Array.isArray(rawList)) continue;
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let j = 0; j < rawList.length && ids.length < 6; j += 1) {
+      const item = rawList[j];
+      if (typeof item !== "string") continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      ids.push(clean);
+    }
+    if (ids.length > 0) {
+      out[hostKey] = ids;
+    }
+  }
+  return out;
 }
 
 function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -906,6 +962,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.defaultMemberId === b.defaultMemberId &&
     a.groupBy === b.groupBy &&
     a.sortBy === b.sortBy &&
+    a.sortDirection === b.sortDirection &&
     a.manualOrder === b.manualOrder &&
     a.titleLines === b.titleLines &&
     a.stickyHeaders === b.stickyHeaders &&
@@ -942,6 +999,8 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
     deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
     a.botGraphShowHistory30d === b.botGraphShowHistory30d &&
+    workspaceOrderEqual(a.botGraphLastRootTaskIdsByHost, b.botGraphLastRootTaskIdsByHost) &&
+    a.showTasksHeaderButton === b.showTasksHeaderButton &&
     a.languageOverride === b.languageOverride
   );
 }
@@ -983,12 +1042,16 @@ function mergeSidebarPreferencesPatch(
           : base.soundPrefs.customScope,
       }
     : base.soundPrefs;
+  const mergedBotWorkbenchUi = patch.botWorkbenchUi
+    ? { ...base.botWorkbenchUi, ...patch.botWorkbenchUi }
+    : base.botWorkbenchUi;
   return normalizeSidebarPreferences({
     ...base,
     ...patch,
     customFields: mergedCustomFields,
     fieldPlacements: mergedFieldPlacements,
     soundPrefs: mergedSoundPrefs,
+    botWorkbenchUi: mergedBotWorkbenchUi,
   });
 }
 
@@ -1000,6 +1063,7 @@ function diffSidebarPreferences(
   if (prev.defaultMemberId !== next.defaultMemberId) diff.defaultMemberId = next.defaultMemberId;
   if (prev.groupBy !== next.groupBy) diff.groupBy = next.groupBy;
   if (prev.sortBy !== next.sortBy) diff.sortBy = next.sortBy;
+  if (prev.sortDirection !== next.sortDirection) diff.sortDirection = next.sortDirection;
   if (prev.manualOrder !== next.manualOrder) diff.manualOrder = next.manualOrder;
   if (prev.titleLines !== next.titleLines) diff.titleLines = next.titleLines;
   if (prev.stickyHeaders !== next.stickyHeaders) diff.stickyHeaders = next.stickyHeaders;
@@ -1052,7 +1116,27 @@ function diffSidebarPreferences(
     diff.botWorkbenchInspectorOpen = next.botWorkbenchInspectorOpen;
   }
   if (!deepJsonEqual(prev.botWorkbenchUi, next.botWorkbenchUi)) {
-    diff.botWorkbenchUi = cloneBotWorkbenchUi(next.botWorkbenchUi);
+    const bwDiff: Partial<BotWorkbenchUiPreferences> = {};
+    if (!deepJsonEqual(prev.botWorkbenchUi.lastThreadByBot, next.botWorkbenchUi.lastThreadByBot)) {
+      bwDiff.lastThreadByBot = { ...next.botWorkbenchUi.lastThreadByBot };
+    }
+    if (!deepJsonEqual(prev.botWorkbenchUi.draftByThread, next.botWorkbenchUi.draftByThread)) {
+      bwDiff.draftByThread = { ...next.botWorkbenchUi.draftByThread };
+    }
+    if (
+      !deepJsonEqual(prev.botWorkbenchUi.inspectorTabByBot, next.botWorkbenchUi.inspectorTabByBot)
+    ) {
+      bwDiff.inspectorTabByBot = { ...next.botWorkbenchUi.inspectorTabByBot };
+    }
+    if (prev.botWorkbenchUi.splitWidth !== next.botWorkbenchUi.splitWidth) {
+      bwDiff.splitWidth = next.botWorkbenchUi.splitWidth;
+    }
+    if (prev.botWorkbenchUi.showHiddenBots !== next.botWorkbenchUi.showHiddenBots) {
+      bwDiff.showHiddenBots = next.botWorkbenchUi.showHiddenBots;
+    }
+    if (Object.keys(bwDiff).length > 0) {
+      diff.botWorkbenchUi = bwDiff;
+    }
   }
   if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
     diff.pinnedBotKeys = [...next.pinnedBotKeys];
@@ -1080,6 +1164,14 @@ function diffSidebarPreferences(
   }
   if (prev.botGraphShowHistory30d !== next.botGraphShowHistory30d) {
     diff.botGraphShowHistory30d = next.botGraphShowHistory30d;
+  }
+  if (
+    !workspaceOrderEqual(prev.botGraphLastRootTaskIdsByHost, next.botGraphLastRootTaskIdsByHost)
+  ) {
+    diff.botGraphLastRootTaskIdsByHost = cloneWorkspaceOrder(next.botGraphLastRootTaskIdsByHost);
+  }
+  if (prev.showTasksHeaderButton !== next.showTasksHeaderButton) {
+    diff.showTasksHeaderButton = next.showTasksHeaderButton;
   }
   if (prev.languageOverride !== next.languageOverride) {
     diff.languageOverride = next.languageOverride;
@@ -1143,6 +1235,28 @@ function diffSidebarPreferences(
   return diff;
 }
 
+function clonePartialBotWorkbenchUi(
+  ui: Partial<BotWorkbenchUiPreferences>,
+): Partial<BotWorkbenchUiPreferences> {
+  const cloned: Partial<BotWorkbenchUiPreferences> = {};
+  if (ui.lastThreadByBot !== undefined) {
+    cloned.lastThreadByBot = { ...ui.lastThreadByBot };
+  }
+  if (ui.draftByThread !== undefined) {
+    cloned.draftByThread = { ...ui.draftByThread };
+  }
+  if (ui.inspectorTabByBot !== undefined) {
+    cloned.inspectorTabByBot = { ...ui.inspectorTabByBot };
+  }
+  if (ui.splitWidth !== undefined) {
+    cloned.splitWidth = ui.splitWidth;
+  }
+  if (ui.showHiddenBots !== undefined) {
+    cloned.showHiddenBots = Boolean(ui.showHiddenBots);
+  }
+  return cloned;
+}
+
 function mergePendingLocalPatch(
   existing: SidebarPreferencesPatch | null,
   incoming: SidebarPreferencesPatch,
@@ -1158,6 +1272,13 @@ function mergePendingLocalPatch(
       ...(incoming.sectionOrder
         ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
         : {}),
+      ...(incoming.botGraphLastRootTaskIdsByHost
+        ? {
+            botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(
+              incoming.botGraphLastRootTaskIdsByHost,
+            ),
+          }
+        : {}),
       ...(incoming.offlineMemberPrefsStash
         ? {
             offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(incoming.offlineMemberPrefsStash),
@@ -1172,6 +1293,9 @@ function mergePendingLocalPatch(
                 : {}),
             },
           }
+        : {}),
+      ...(incoming.botWorkbenchUi
+        ? { botWorkbenchUi: clonePartialBotWorkbenchUi(incoming.botWorkbenchUi) }
         : {}),
     };
   }
@@ -1200,21 +1324,16 @@ function mergePendingLocalPatch(
       : undefined;
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
+  const nextBotGraphLastRootTaskIdsByHost =
+    incoming.botGraphLastRootTaskIdsByHost ?? existing.botGraphLastRootTaskIdsByHost;
   const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
-  const mergedBotWorkbenchUi: BotWorkbenchUiPreferences | undefined = incoming.botWorkbenchUi
-    ? normalizeBotWorkbenchUi({
-        lastThreadByBot:
-          incoming.botWorkbenchUi.lastThreadByBot ?? existing.botWorkbenchUi?.lastThreadByBot ?? {},
-        draftByThread:
-          incoming.botWorkbenchUi.draftByThread ?? existing.botWorkbenchUi?.draftByThread ?? {},
-        inspectorTabByBot:
-          incoming.botWorkbenchUi.inspectorTabByBot ??
-          existing.botWorkbenchUi?.inspectorTabByBot ??
-          {},
-        splitWidth:
-          incoming.botWorkbenchUi.splitWidth ?? existing.botWorkbenchUi?.splitWidth ?? 1200,
-      })
-    : undefined;
+  const mergedBotWorkbenchUi: Partial<BotWorkbenchUiPreferences> | undefined =
+    existing.botWorkbenchUi || incoming.botWorkbenchUi
+      ? {
+          ...(existing.botWorkbenchUi ? clonePartialBotWorkbenchUi(existing.botWorkbenchUi) : {}),
+          ...(incoming.botWorkbenchUi ? clonePartialBotWorkbenchUi(incoming.botWorkbenchUi) : {}),
+        }
+      : undefined;
   return {
     ...existing,
     ...incoming,
@@ -1222,11 +1341,16 @@ function mergePendingLocalPatch(
     ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
     ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
     ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
+    ...(nextBotGraphLastRootTaskIdsByHost
+      ? {
+          botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(nextBotGraphLastRootTaskIdsByHost),
+        }
+      : {}),
     ...(nextOfflineStash
       ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
       : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
-    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: cloneBotWorkbenchUi(mergedBotWorkbenchUi) } : {}),
+    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: mergedBotWorkbenchUi } : {}),
   };
 }
 
@@ -4809,6 +4933,24 @@ export function updateBotWorkbenchSplitWidth(width: number): void {
   );
 }
 
+export function updateBotWorkbenchShowHiddenBots(showHiddenBots: boolean): void {
+  const normalized = Boolean(showHiddenBots);
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.showHiddenBots === normalized) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          showHiddenBots: normalized,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
 export async function pickImageFileAsDataUri(
   maxBytes: number = 256 * 1024,
 ): Promise<string | null> {
@@ -4921,4 +5063,22 @@ export function GraphEdgeSvgOverlay({
       return elements;
     }),
   );
+}
+
+export function setWebElementTitle(node: unknown, title?: string): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") {
+    return;
+  }
+  const el = node as {
+    setAttribute?: (name: string, value: string) => void;
+    removeAttribute?: (name: string) => void;
+  };
+  if (typeof el.setAttribute !== "function") {
+    return;
+  }
+  if (title) {
+    el.setAttribute("title", title);
+  } else if (typeof el.removeAttribute === "function") {
+    el.removeAttribute("title");
+  }
 }

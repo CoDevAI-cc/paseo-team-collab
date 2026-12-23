@@ -504,6 +504,36 @@ export function buildWorkspaceDetailModel(
     });
   }
 
+  // 3c-ii. Dispatched Bots (independent from team-collab.owner)
+  if (item.botAttribution && item.botAttribution.allBots.length > 0) {
+    const primaryBot = item.botAttribution.primaryBot ?? item.botAttribution.allBots[0]!;
+    const formatBotEntry = (b: (typeof item.botAttribution.allBots)[number]): string => {
+      const baseName = b.isDeleted
+        ? t("sidebarView.groupBotDeletedSuffix", { name: b.name })
+        : b.name;
+      const tags: string[] = [];
+      if (b.hasActiveAgent || b.hasActiveTask) {
+        tags.push(t("sidebarRow.detailBotActiveTag"));
+      }
+      if (b.isInitial) {
+        tags.push(t("sidebarRow.detailBotInitialTag"));
+      }
+      return tags.length > 0 ? `${baseName} (${tags.join(" · ")})` : baseName;
+    };
+    const primaryText = formatBotEntry(primaryBot);
+    const otherText =
+      item.botAttribution.otherBots.length > 0
+        ? item.botAttribution.otherBots.map(formatBotEntry).join(", ")
+        : undefined;
+    rows.push({
+      id: "dispatched-bot",
+      label: t("sidebarRow.detailDispatchedByLabel"),
+      value: primaryText,
+      ...(otherText ? { subvalue: otherText } : {}),
+      valueColor: primaryBot.isDeleted ? colors.foregroundMuted : colors.accent,
+    });
+  }
+
   // 3d. Combined usage & duration (omit empty usage placeholder)
   const hasUsage = Boolean(item.usage && (item.usage.turns > 0 || item.usage.totalCostUsd > 0));
   const workspaceAgeMs = item.createdAtMs > 0 ? Math.max(0, nowMs - item.createdAtMs) : null;
@@ -583,7 +613,8 @@ export function buildWorkspaceDetailModel(
     const detailIssues = inlineShowsIssues
       ? item.linkedIssues.slice(MAX_INLINE_ISSUE_CHIPS)
       : item.linkedIssues;
-    for (const issue of detailIssues) {
+    // Hermes disables ES6BlockScoping by default; use .forEach so deferred onPress callbacks get per-iteration closure slots.
+    detailIssues.forEach((issue) => {
       if (issue.url && onOpenUrl) {
         const issueUrl = issue.url;
         linkItems.push({
@@ -595,7 +626,7 @@ export function buildWorkspaceDetailModel(
       } else {
         plainIssueLabels.push(issue.label);
       }
-    }
+    });
   }
 
   if (linkItems.length > 0 || plainIssueLabels.length > 0) {
@@ -611,7 +642,8 @@ export function buildWorkspaceDetailModel(
   if (item.servicePorts && item.servicePorts.length > 0) {
     const portLinks: WorkspaceDetailInlineLink[] = [];
     const plainPortTexts: string[] = [];
-    for (const svc of item.servicePorts) {
+    // Hermes disables ES6BlockScoping by default; use .forEach so deferred onPress callbacks get per-iteration closure slots.
+    item.servicePorts.forEach((svc) => {
       let stText = t("sidebarRow.detailPortRunning");
       let portColor = colors.foreground;
       if (svc.status === "healthy") {
@@ -634,7 +666,7 @@ export function buildWorkspaceDetailModel(
       } else {
         plainPortTexts.push(label);
       }
-    }
+    });
 
     rows.push({
       id: "ports",

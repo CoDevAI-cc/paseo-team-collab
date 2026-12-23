@@ -62,6 +62,7 @@ import {
   isDarkSurface,
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
+import { withColorAlpha } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import {
   executeCrossHostHandoff,
@@ -2115,14 +2116,15 @@ export const HandoffPanel = memo(function HandoffPanel({
           return (
             <View
               key={ann.annotationId}
+              testID={`handoff-annotation-card-${ann.annotationId}`}
               style={[
                 styles.annotationCard,
                 {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor:
+                  backgroundColor:
                     isOpen && ann.kind === "action_required"
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
+                      ? withColorAlpha(theme.colors.statusDanger, 0.08)
+                      : theme.colors.surface0,
+                  borderColor: theme.colors.border,
                   opacity: isOpen ? 1 : 0.72,
                 },
               ]}
@@ -2419,813 +2421,931 @@ export const HandoffPanel = memo(function HandoffPanel({
         style={styles.scrollFlex}
         contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 12 : 16 }]}
       >
-        {/* Header Bar */}
-        <View style={styles.headerRow}>
-          <View style={styles.headerTitleCol}>
-            <Text style={[styles.pageTitle, { color: theme.colors.foreground }]}>
-              {t("handoffPanel.title")}
-            </Text>
-            {rawFilePath ? (
+        <View
+          testID="handoff-panel-inner"
+          style={[styles.contentInner, !layout.compact && styles.contentInnerDesktop]}
+        >
+          {/* Header Bar */}
+          <View style={styles.headerRow}>
+            <View style={styles.headerTitleCol}>
+              <Text style={[styles.pageTitle, { color: theme.colors.foreground }]}>
+                {t("handoffPanel.title")}
+              </Text>
+              {rawFilePath ? (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.fileSubtitle,
+                    { color: theme.colors.foregroundMuted, fontFamily: mono },
+                  ]}
+                >
+                  {t("handoffPanel.filePanelSubtitle", { path: rawFilePath })}
+                </Text>
+              ) : null}
+            </View>
+            <ActionButton
+              accessibilityLabel={t("handoffPanel.refreshAction")}
+              icon="RefreshCw"
+              variant="outline"
+              compactSize
+              disabled={loading}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => void loadDetail()}
+            />
+          </View>
+
+          {/* Migrated-Out Read-Only Banner */}
+          {effectiveMigratedTo ? (
+            <View
+              style={[
+                styles.sectionCard,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.statusWarning,
+                },
+              ]}
+            >
+              <View style={styles.runningGuardHeader}>
+                <Icon name="ArrowUpRight" size={14} color={theme.colors.statusWarning} />
+                <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
+                  {t("handoffPanel.migratedBannerTitle", {
+                    host: effectiveMigratedTo.targetHostLabel,
+                  })}
+                </Text>
+              </View>
+
               <Text
-                numberOfLines={1}
+                numberOfLines={2}
                 style={[
-                  styles.fileSubtitle,
+                  styles.migratedMetaText,
                   { color: theme.colors.foregroundMuted, fontFamily: mono },
                 ]}
               >
-                {t("handoffPanel.filePanelSubtitle", { path: rawFilePath })}
-              </Text>
-            ) : null}
-          </View>
-          <ActionButton
-            accessibilityLabel={t("handoffPanel.refreshAction")}
-            icon="RefreshCw"
-            variant="outline"
-            compactSize
-            disabled={loading}
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={() => void loadDetail()}
-          />
-        </View>
-
-        {/* Migrated-Out Read-Only Banner */}
-        {effectiveMigratedTo ? (
-          <View
-            style={[
-              styles.sectionCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.statusWarning,
-              },
-            ]}
-          >
-            <View style={styles.runningGuardHeader}>
-              <Icon name="ArrowUpRight" size={14} color={theme.colors.statusWarning} />
-              <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
-                {t("handoffPanel.migratedBannerTitle", {
-                  host: effectiveMigratedTo.targetHostLabel,
+                {t("handoffPanel.migratedBannerMeta", {
+                  branch: effectiveMigratedTo.targetBranch,
+                  workspaceId: effectiveMigratedTo.targetWorkspaceId,
+                  commit: effectiveMigratedTo.targetCommitSha.slice(0, 7),
                 })}
               </Text>
-            </View>
 
-            <Text
-              numberOfLines={2}
-              style={[
-                styles.migratedMetaText,
-                { color: theme.colors.foregroundMuted, fontFamily: mono },
-              ]}
-            >
-              {t("handoffPanel.migratedBannerMeta", {
-                branch: effectiveMigratedTo.targetBranch,
-                workspaceId: effectiveMigratedTo.targetWorkspaceId,
-                commit: effectiveMigratedTo.targetCommitSha.slice(0, 7),
-              })}
-            </Text>
+              <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                {t("handoffPanel.migratedBannerDesc")}
+              </Text>
 
-            <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-              {t("handoffPanel.migratedBannerDesc")}
-            </Text>
-
-            {unlockConfirmOpen ? (
-              <View
-                style={[
-                  styles.runningGuardCard,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.statusDanger,
-                  },
-                ]}
-              >
-                <Text style={[styles.runningGuardDesc, { color: theme.colors.foreground }]}>
-                  {t("handoffPanel.migratedUnlockConfirmPrompt")}
-                </Text>
-                <View style={styles.rowActions}>
-                  <ActionButton
-                    label={t("handoffPanel.cancelAction")}
-                    variant="ghost"
-                    compactSize
-                    disabled={unlockingBusy}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setUnlockConfirmOpen(false)}
-                  />
-                  <ActionButton
-                    label={
-                      unlockingBusy
-                        ? t("handoffPanel.migratedUnlockingAction")
-                        : t("handoffPanel.migratedUnlockConfirmAction")
-                    }
-                    icon="Unlock"
-                    variant="danger"
-                    compactSize
-                    disabled={unlockingBusy}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => void handleForceUnlock()}
-                  />
-                </View>
-              </View>
-            ) : (
-              <View style={styles.rowActions}>
-                <ActionButton
-                  label={t("handoffPanel.migratedOpenTargetAction")}
-                  icon="ExternalLink"
-                  variant="primary"
-                  compactSize
-                  disabled={unlockingBusy}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() =>
-                    handleOpenTargetWorkspace(
-                      effectiveMigratedTo.targetHostId,
-                      effectiveMigratedTo.targetWorkspaceId,
-                    )
-                  }
-                />
-                <ActionButton
-                  label={t("handoffPanel.migratedForceUnlockAction")}
-                  icon="Unlock"
-                  variant="outline"
-                  compactSize
-                  disabled={unlockingBusy}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => setUnlockConfirmOpen(true)}
-                />
-              </View>
-            )}
-          </View>
-        ) : null}
-
-        {/* Legacy Read-Only Banner */}
-        {readOnlyLegacy ? (
-          <View
-            style={[
-              styles.noticeCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.statusWarning,
-              },
-            ]}
-          >
-            <Icon name="Info" size={14} color={theme.colors.statusWarning} />
-            <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-              {t("handoffPanel.readOnlyLegacyNotice")}
-            </Text>
-          </View>
-        ) : null}
-
-        {/* Loading / Error State */}
-        {loading && !detail ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-              {t("handoffPanel.loading")}
-            </Text>
-          </View>
-        ) : null}
-
-        {loadError && !detail ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusDanger },
-            ]}
-          >
-            <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-              {t("handoffPanel.loadFailed", { error: loadError })}
-            </Text>
-            <View style={styles.rowActions}>
-              <ActionButton
-                label={t("handoffPanel.retryAction")}
-                icon="RefreshCw"
-                variant="secondary"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => void loadDetail()}
-              />
-            </View>
-          </View>
-        ) : null}
-
-        {/* Top Status Strip */}
-        {detail || effectiveBrief ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.statusTagRow}>
-              {effectivePendingTeam && pendingTeamColor ? (
+              {unlockConfirmOpen ? (
                 <View
                   style={[
-                    styles.teamBadgePill,
+                    styles.runningGuardCard,
                     {
                       backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.border,
+                      borderColor: theme.colors.statusDanger,
                     },
                   ]}
                 >
-                  <Icon name="Users" size={12} color={pendingTeamColor} />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.teamBadgeText, { color: pendingTeamColor, fontFamily: mono }]}
-                  >
-                    {t("handoffPanel.pendingPoolBadge", { team: effectivePendingTeam.teamId })}
+                  <Text style={[styles.runningGuardDesc, { color: theme.colors.foreground }]}>
+                    {t("handoffPanel.migratedUnlockConfirmPrompt")}
                   </Text>
+                  <View style={styles.rowActions}>
+                    <ActionButton
+                      label={t("handoffPanel.cancelAction")}
+                      variant="ghost"
+                      compactSize
+                      disabled={unlockingBusy}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setUnlockConfirmOpen(false)}
+                    />
+                    <ActionButton
+                      label={
+                        unlockingBusy
+                          ? t("handoffPanel.migratedUnlockingAction")
+                          : t("handoffPanel.migratedUnlockConfirmAction")
+                      }
+                      icon="Unlock"
+                      variant="danger"
+                      compactSize
+                      disabled={unlockingBusy}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => void handleForceUnlock()}
+                    />
+                  </View>
                 </View>
-              ) : null}
-              {!(effectivePendingTeam && pendingTeamColor) && effectiveOwner ? (
-                <StatusTag
-                  icon={effectiveOwner.kind === "bot" ? "Bot" : "UserCheck"}
-                  label={t("handoffPanel.claimedByBadge", {
-                    name: effectiveOwner.name,
-                    id: effectiveOwner.id,
-                  })}
-                  tone="success"
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              ) : null}
-              {!(effectivePendingTeam && pendingTeamColor) && !effectiveOwner ? (
-                <StatusTag
-                  icon="AlertTriangle"
-                  label={t("handoffPanel.unclaimedLabel")}
-                  tone="warning"
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              ) : null}
-
-              {statusTagLabel ? (
-                <StatusTag
-                  label={statusTagLabel}
-                  tone={statusTagTone}
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              ) : null}
-
-              {openActionRequiredCount > 0 ? (
-                <StatusTag
-                  icon="CircleAlert"
-                  label={t("handoff.actionRequiredTag", { count: openActionRequiredCount })}
-                  tone="danger"
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              ) : null}
-
-              {openAnnotationCount > 0 ? (
-                <StatusTag
-                  icon="MessageSquare"
-                  label={t("handoff.openAnnotationsTag", { count: openAnnotationCount })}
-                  tone={openActionRequiredCount > 0 ? "warning" : "neutral"}
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              ) : null}
-            </View>
-
-            {/* Primary Top Actions: Claim OR Dual-Mode Agent Dispatch */}
-            <View style={styles.rowActions}>
-              {canShowClaimBtn ? (
-                <ActionButton
-                  label={
-                    claimingBusy ? t("handoffPanel.claimingAction") : t("handoffPanel.claimAction")
-                  }
-                  icon="UserCheck"
-                  variant="primary"
-                  compactSize
-                  disabled={claimingBusy}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => void handleClaim()}
-                />
-              ) : null}
-
-              {canShowDispatchBtns ? (
-                <>
+              ) : (
+                <View style={styles.rowActions}>
                   <ActionButton
-                    label={
-                      dispatchingMode === "current"
-                        ? t("handoffPanel.dispatchingAction")
-                        : t("handoffPanel.dispatchCurrentAction")
-                    }
-                    icon="Send"
+                    label={t("handoffPanel.migratedOpenTargetAction")}
+                    icon="ExternalLink"
                     variant="primary"
                     compactSize
-                    disabled={dispatchingMode !== null}
+                    disabled={unlockingBusy}
                     theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleDispatchToAgent("current")}
+                    onPress={() =>
+                      handleOpenTargetWorkspace(
+                        effectiveMigratedTo.targetHostId,
+                        effectiveMigratedTo.targetWorkspaceId,
+                      )
+                    }
                   />
                   <ActionButton
-                    label={
-                      dispatchingMode === "new"
-                        ? t("handoffPanel.dispatchingAction")
-                        : t("handoffPanel.dispatchNewAction")
-                    }
-                    icon="Plus"
+                    label={t("handoffPanel.migratedForceUnlockAction")}
+                    icon="Unlock"
                     variant="outline"
                     compactSize
-                    disabled={dispatchingMode !== null}
+                    disabled={unlockingBusy}
                     theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleDispatchToAgent("new")}
+                    onPress={() => setUnlockConfirmOpen(true)}
                   />
-                </>
-              ) : null}
+                </View>
+              )}
             </View>
+          ) : null}
 
-            {/* Collapsible Multi-Hop Timeline */}
-            {detail ? (
-              <View style={[styles.timelineBox, { borderTopColor: theme.colors.border }]}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: timelineExpanded }}
-                  onPress={() => setTimelineExpanded((prev) => !prev)}
-                  style={({ pressed }) => [styles.timelineToggleBtn, pressed && styles.pressedDim]}
-                >
-                  <Icon
-                    name={timelineExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={14}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    style={[styles.timelineToggleText, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("handoffPanel.timelineToggle", { count: detail.events.length })}
-                  </Text>
-                </Pressable>
-
-                {timelineExpanded ? (
-                  <View style={styles.timelineList}>
-                    {detail.events.length === 0 ? (
-                      <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                        {t("handoffPanel.timelineEmpty")}
-                      </Text>
-                    ) : (
-                      detail.events.map((ev) => {
-                        const fromLabel = formatEventParticipant(
-                          ev.fromOwnerId,
-                          ev.fromOwnerName,
-                          ev.fromTeamId,
-                          t("handoffPanel.unclaimedLabel"),
-                        );
-                        const toLabel = formatEventParticipant(
-                          ev.toMemberId,
-                          ev.toMemberName,
-                          ev.toTeamId,
-                          t("handoffPanel.unclaimedLabel"),
-                        );
-                        let actionLabel = t("handoffPanel.timelineActionHandoff");
-                        let actionTone: StatusTone = "neutral";
-                        if (ev.actionKind === "return_changes") {
-                          actionLabel = t("handoffPanel.timelineActionReturn");
-                          actionTone = "danger";
-                        } else if (ev.actionKind === "claim") {
-                          actionLabel = t("handoffPanel.timelineActionClaim");
-                          actionTone = "success";
-                        }
-                        return (
-                          <View
-                            key={ev.handoffId}
-                            style={[styles.timelineItem, { borderLeftColor: theme.colors.border }]}
-                          >
-                            <View style={styles.timelineItemTop}>
-                              <StatusTag
-                                label={actionLabel}
-                                tone={actionTone}
-                                platform={layout.platform}
-                                theme={theme}
-                              />
-                              <Text
-                                style={[
-                                  styles.timelineHopText,
-                                  { color: theme.colors.foreground, fontFamily: mono },
-                                ]}
-                              >
-                                {t("handoffPanel.timelineHopSummary", {
-                                  seq: ev.seq,
-                                  from: fromLabel,
-                                  to: toLabel,
-                                })}
-                              </Text>
-                              <Text
-                                style={[
-                                  styles.timelineTimeText,
-                                  { color: theme.colors.foregroundMuted, fontFamily: mono },
-                                ]}
-                              >
-                                {formatShortTimestamp(ev.createdAt)}
-                              </Text>
-                            </View>
-                            {ev.note ? (
-                              <Text
-                                style={[
-                                  styles.timelineNote,
-                                  { color: theme.colors.foregroundMuted },
-                                ]}
-                              >
-                                {ev.note}
-                              </Text>
-                            ) : null}
-                          </View>
-                        );
-                      })
-                    )}
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* Structured Section 1: Handoff Note & Checklist */}
-        {detail || effectiveBrief ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.sectionHeaderRow}>
-              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                {t("handoffPanel.sectionNoteTitle")}
+          {/* Legacy Read-Only Banner */}
+          {readOnlyLegacy ? (
+            <View
+              style={[
+                styles.noticeCard,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.statusWarning,
+                },
+              ]}
+            >
+              <Icon name="Info" size={14} color={theme.colors.statusWarning} />
+              <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                {t("handoffPanel.readOnlyLegacyNotice")}
               </Text>
-              {!readOnlyLegacy ? (
+            </View>
+          ) : null}
+
+          {/* Loading / Error State */}
+          {loading && !detail ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                {t("handoffPanel.loading")}
+              </Text>
+            </View>
+          ) : null}
+
+          {loadError && !detail ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusDanger },
+              ]}
+            >
+              <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+                {t("handoffPanel.loadFailed", { error: loadError })}
+              </Text>
+              <View style={styles.rowActions}>
                 <ActionButton
-                  label={t("handoffPanel.addAnnotationAction")}
-                  variant="ghost"
+                  label={t("handoffPanel.retryAction")}
+                  icon="RefreshCw"
+                  variant="secondary"
                   compactSize
                   theme={theme}
                   compactLayout={layout.compact}
-                  onPress={() => handleOpenAnnotationForm("section", "note")}
+                  onPress={() => void loadDetail()}
                 />
-              ) : null}
+              </View>
             </View>
+          ) : null}
 
-            {latestNoteText ? (
-              <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
-                {latestNoteText}
-              </Text>
-            ) : (
-              <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                {t("handoffPanel.emptyNote")}
-              </Text>
-            )}
-
-            {latestChecklist.length > 0 ? (
-              <View style={styles.checklistWrap}>
-                <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                  {t("handoffPanel.checklistHeading")}
-                </Text>
-                {latestChecklist.map((item) => (
-                  <View key={item.id} style={styles.checklistRow}>
-                    <Icon
-                      name={item.done ? "CheckSquare" : "Square"}
-                      size={14}
-                      color={item.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
-                    />
-                    <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
-                      {item.text}
+          {/* Top Status Strip */}
+          {detail || effectiveBrief ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.statusTagRow}>
+                {effectivePendingTeam && pendingTeamColor ? (
+                  <View
+                    style={[
+                      styles.teamBadgePill,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="Users" size={12} color={pendingTeamColor} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.teamBadgeText, { color: pendingTeamColor, fontFamily: mono }]}
+                    >
+                      {t("handoffPanel.pendingPoolBadge", { team: effectivePendingTeam.teamId })}
                     </Text>
                   </View>
-                ))}
-              </View>
-            ) : null}
-
-            {renderAnnotationList(noteAnnotations, "section", "note")}
-          </View>
-        ) : null}
-
-        {/* Structured Section 2: Automated Outcome & Blocker Summary */}
-        {detail || effectiveBrief ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.sectionHeaderRow}>
-              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                {t("handoffPanel.sectionSummaryTitle")}
-              </Text>
-              {!readOnlyLegacy ? (
-                <ActionButton
-                  label={t("handoffPanel.addAnnotationAction")}
-                  variant="ghost"
-                  compactSize
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => handleOpenAnnotationForm("section", "summary")}
-                />
-              ) : null}
-            </View>
-
-            {effectiveBrief?.branch ? (
-              <View style={styles.statusTagRow}>
-                <StatusTag
-                  icon="GitBranch"
-                  label={effectiveBrief.branch}
-                  mono
-                  platform={layout.platform}
-                  theme={theme}
-                />
-                {effectiveBrief.isDirty === true ? (
-                  <StatusTag
-                    label={
-                      effectiveBrief.dirtyFileCount
-                        ? t("handoff.dirtyFilesCount", { count: effectiveBrief.dirtyFileCount })
-                        : t("handoff.dirtyTag")
-                    }
-                    tone="warning"
-                    platform={layout.platform}
-                    theme={theme}
-                  />
                 ) : null}
-                {effectiveBrief.isDirty === false ? (
+                {!(effectivePendingTeam && pendingTeamColor) && effectiveOwner ? (
                   <StatusTag
-                    label={t("handoff.cleanTag")}
+                    icon={effectiveOwner.kind === "bot" ? "Bot" : "UserCheck"}
+                    label={t("handoffPanel.claimedByBadge", {
+                      name: effectiveOwner.name,
+                      id: effectiveOwner.id,
+                    })}
                     tone="success"
                     platform={layout.platform}
                     theme={theme}
                   />
                 ) : null}
-              </View>
-            ) : null}
+                {!(effectivePendingTeam && pendingTeamColor) && !effectiveOwner ? (
+                  <StatusTag
+                    icon="AlertTriangle"
+                    label={t("handoffPanel.unclaimedLabel")}
+                    tone="warning"
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                ) : null}
 
-            {effectiveBrief?.blockingSummary ? (
-              <View
-                style={[
-                  styles.blockerCard,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.statusWarning,
-                  },
-                ]}
-              >
-                <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-                <Text style={[styles.bodyText, { color: theme.colors.foreground, flex: 1 }]}>
-                  {effectiveBrief.blockingSummary}
+                {statusTagLabel ? (
+                  <StatusTag
+                    label={statusTagLabel}
+                    tone={statusTagTone}
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                ) : null}
+
+                {openActionRequiredCount > 0 ? (
+                  <StatusTag
+                    icon="CircleAlert"
+                    label={t("handoff.actionRequiredTag", { count: openActionRequiredCount })}
+                    tone="danger"
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                ) : null}
+
+                {openAnnotationCount > 0 ? (
+                  <StatusTag
+                    icon="MessageSquare"
+                    label={t("handoff.openAnnotationsTag", { count: openAnnotationCount })}
+                    tone={openActionRequiredCount > 0 ? "warning" : "neutral"}
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                ) : null}
+              </View>
+
+              {/* Primary Top Actions: Claim OR Dual-Mode Agent Dispatch */}
+              <View style={styles.rowActions}>
+                {canShowClaimBtn ? (
+                  <ActionButton
+                    label={
+                      claimingBusy
+                        ? t("handoffPanel.claimingAction")
+                        : t("handoffPanel.claimAction")
+                    }
+                    icon="UserCheck"
+                    variant="primary"
+                    compactSize
+                    disabled={claimingBusy}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleClaim()}
+                  />
+                ) : null}
+
+                {canShowDispatchBtns ? (
+                  <>
+                    <ActionButton
+                      label={
+                        dispatchingMode === "current"
+                          ? t("handoffPanel.dispatchingAction")
+                          : t("handoffPanel.dispatchCurrentAction")
+                      }
+                      icon="Send"
+                      variant="primary"
+                      compactSize
+                      disabled={dispatchingMode !== null}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => void handleDispatchToAgent("current")}
+                    />
+                    <ActionButton
+                      label={
+                        dispatchingMode === "new"
+                          ? t("handoffPanel.dispatchingAction")
+                          : t("handoffPanel.dispatchNewAction")
+                      }
+                      icon="Plus"
+                      variant="outline"
+                      compactSize
+                      disabled={dispatchingMode !== null}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => void handleDispatchToAgent("new")}
+                    />
+                  </>
+                ) : null}
+              </View>
+
+              {/* Collapsible Multi-Hop Timeline */}
+              {detail ? (
+                <View style={[styles.timelineBox, { borderTopColor: theme.colors.border }]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: timelineExpanded }}
+                    onPress={() => setTimelineExpanded((prev) => !prev)}
+                    style={({ pressed }) => [
+                      styles.timelineToggleBtn,
+                      pressed && styles.pressedDim,
+                    ]}
+                  >
+                    <Icon
+                      name={timelineExpanded ? "ChevronDown" : "ChevronRight"}
+                      size={14}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      style={[styles.timelineToggleText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("handoffPanel.timelineToggle", { count: detail.events.length })}
+                    </Text>
+                  </Pressable>
+
+                  {timelineExpanded ? (
+                    <View style={styles.timelineList}>
+                      {detail.events.length === 0 ? (
+                        <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                          {t("handoffPanel.timelineEmpty")}
+                        </Text>
+                      ) : (
+                        detail.events.map((ev) => {
+                          const fromLabel = formatEventParticipant(
+                            ev.fromOwnerId,
+                            ev.fromOwnerName,
+                            ev.fromTeamId,
+                            t("handoffPanel.unclaimedLabel"),
+                          );
+                          const toLabel = formatEventParticipant(
+                            ev.toMemberId,
+                            ev.toMemberName,
+                            ev.toTeamId,
+                            t("handoffPanel.unclaimedLabel"),
+                          );
+                          let actionLabel = t("handoffPanel.timelineActionHandoff");
+                          let actionTone: StatusTone = "neutral";
+                          if (ev.actionKind === "return_changes") {
+                            actionLabel = t("handoffPanel.timelineActionReturn");
+                            actionTone = "danger";
+                          } else if (ev.actionKind === "claim") {
+                            actionLabel = t("handoffPanel.timelineActionClaim");
+                            actionTone = "success";
+                          }
+                          return (
+                            <View
+                              key={ev.handoffId}
+                              style={[
+                                styles.timelineItem,
+                                { borderLeftColor: theme.colors.border },
+                              ]}
+                            >
+                              <View style={styles.timelineItemTop}>
+                                <StatusTag
+                                  label={actionLabel}
+                                  tone={actionTone}
+                                  platform={layout.platform}
+                                  theme={theme}
+                                />
+                                <Text
+                                  style={[
+                                    styles.timelineHopText,
+                                    { color: theme.colors.foreground, fontFamily: mono },
+                                  ]}
+                                >
+                                  {t("handoffPanel.timelineHopSummary", {
+                                    seq: ev.seq,
+                                    from: fromLabel,
+                                    to: toLabel,
+                                  })}
+                                </Text>
+                                <Text
+                                  style={[
+                                    styles.timelineTimeText,
+                                    { color: theme.colors.foregroundMuted, fontFamily: mono },
+                                  ]}
+                                >
+                                  {formatShortTimestamp(ev.createdAt)}
+                                </Text>
+                              </View>
+                              {ev.note ? (
+                                <Text
+                                  style={[
+                                    styles.timelineNote,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {ev.note}
+                                </Text>
+                              ) : null}
+                            </View>
+                          );
+                        })
+                      )}
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {/* Structured Section 1: Handoff Note & Checklist */}
+          {detail || effectiveBrief ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("handoffPanel.sectionNoteTitle")}
+                </Text>
+                {!readOnlyLegacy ? (
+                  <ActionButton
+                    label={t("handoffPanel.addAnnotationAction")}
+                    variant="ghost"
+                    compactSize
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => handleOpenAnnotationForm("section", "note")}
+                  />
+                ) : null}
+              </View>
+
+              {latestNoteText ? (
+                <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
+                  {latestNoteText}
+                </Text>
+              ) : (
+                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.emptyNote")}
+                </Text>
+              )}
+
+              {latestChecklist.length > 0 ? (
+                <View style={styles.checklistWrap}>
+                  <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.checklistHeading")}
+                  </Text>
+                  {latestChecklist.map((item) => (
+                    <View key={item.id} style={styles.checklistRow}>
+                      <Icon
+                        name={item.done ? "CheckSquare" : "Square"}
+                        size={14}
+                        color={
+                          item.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted
+                        }
+                      />
+                      <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
+                        {item.text}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+
+              {renderAnnotationList(noteAnnotations, "section", "note")}
+            </View>
+          ) : null}
+
+          {/* Structured Section 2: Automated Outcome & Blocker Summary */}
+          {detail || effectiveBrief ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("handoffPanel.sectionSummaryTitle")}
+                </Text>
+                {!readOnlyLegacy ? (
+                  <ActionButton
+                    label={t("handoffPanel.addAnnotationAction")}
+                    variant="ghost"
+                    compactSize
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => handleOpenAnnotationForm("section", "summary")}
+                  />
+                ) : null}
+              </View>
+
+              {effectiveBrief?.branch ? (
+                <View style={styles.statusTagRow}>
+                  <StatusTag
+                    icon="GitBranch"
+                    label={effectiveBrief.branch}
+                    mono
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                  {effectiveBrief.isDirty === true ? (
+                    <StatusTag
+                      label={
+                        effectiveBrief.dirtyFileCount
+                          ? t("handoff.dirtyFilesCount", { count: effectiveBrief.dirtyFileCount })
+                          : t("handoff.dirtyTag")
+                      }
+                      tone="warning"
+                      platform={layout.platform}
+                      theme={theme}
+                    />
+                  ) : null}
+                  {effectiveBrief.isDirty === false ? (
+                    <StatusTag
+                      label={t("handoff.cleanTag")}
+                      tone="success"
+                      platform={layout.platform}
+                      theme={theme}
+                    />
+                  ) : null}
+                </View>
+              ) : null}
+
+              {effectiveBrief?.blockingSummary ? (
+                <View
+                  style={[
+                    styles.blockerCard,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.statusWarning,
+                    },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                  <Text style={[styles.bodyText, { color: theme.colors.foreground, flex: 1 }]}>
+                    {effectiveBrief.blockingSummary}
+                  </Text>
+                </View>
+              ) : null}
+
+              {effectiveBrief?.resultSummary ? (
+                <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
+                  {effectiveBrief.resultSummary}
+                </Text>
+              ) : (
+                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.emptySummary")}
+                </Text>
+              )}
+
+              {renderAnnotationList(summaryAnnotations, "section", "summary")}
+            </View>
+          ) : null}
+
+          {/* Structured Section 3: Changed Files with Per-File Anchored Annotations */}
+          {detail || effectiveBrief ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("handoffPanel.sectionFilesTitle", { count: changedFiles.length })}
                 </Text>
               </View>
-            ) : null}
 
-            {effectiveBrief?.resultSummary ? (
-              <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
-                {effectiveBrief.resultSummary}
-              </Text>
-            ) : (
-              <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                {t("handoffPanel.emptySummary")}
-              </Text>
-            )}
+              {changedFiles.length === 0 ? (
+                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.emptyFiles")}
+                </Text>
+              ) : (
+                <View style={styles.fileListStack}>
+                  {changedFiles.map((filePath) => {
+                    const fileAnns = fileAnnotationsByPath.get(filePath) ?? [];
+                    return (
+                      <View
+                        key={filePath}
+                        style={[
+                          styles.fileBlock,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <View style={styles.fileHeaderRow}>
+                          <View style={styles.fileNameWrap}>
+                            <Icon name="FileCode" size={13} color={theme.colors.foregroundMuted} />
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.filePathText,
+                                { color: theme.colors.foreground, fontFamily: mono },
+                              ]}
+                            >
+                              {filePath}
+                            </Text>
+                          </View>
+                          {!readOnlyLegacy ? (
+                            <ActionButton
+                              label={t("handoffPanel.addAnnotationAction")}
+                              variant="ghost"
+                              compactSize
+                              theme={theme}
+                              compactLayout={layout.compact}
+                              onPress={() => handleOpenAnnotationForm("file", filePath)}
+                            />
+                          ) : null}
+                        </View>
+                        {renderAnnotationList(fileAnns, "file", filePath)}
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          ) : null}
 
-            {renderAnnotationList(summaryAnnotations, "section", "summary")}
-          </View>
-        ) : null}
-
-        {/* Structured Section 3: Changed Files with Per-File Anchored Annotations */}
-        {detail || effectiveBrief ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.sectionHeaderRow}>
+          {/* General Annotations (if any) */}
+          {generalAnnotations.length > 0 ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
               <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                {t("handoffPanel.sectionFilesTitle", { count: changedFiles.length })}
+                {t("handoffPanel.sectionGeneralAnnotationsTitle")}
+              </Text>
+              {renderAnnotationList(generalAnnotations, "general", "general")}
+            </View>
+          ) : null}
+
+          {/* Bottom Routing Action Bar: Return to Previous & Forward to Team / Member */}
+          {!readOnlyLegacy && detail && effectiveMigratedTo ? (
+            <View
+              style={[
+                styles.noticeCard,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="Lock" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                {t("handoffPanel.migratedDisabledNotice")}
               </Text>
             </View>
+          ) : null}
 
-            {changedFiles.length === 0 ? (
-              <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                {t("handoffPanel.emptyFiles")}
+          {!readOnlyLegacy && detail && !effectiveMigratedTo ? (
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                {t("handoffPanel.actionBarTitle")}
               </Text>
-            ) : (
-              <View style={styles.fileListStack}>
-                {changedFiles.map((filePath) => {
-                  const fileAnns = fileAnnotationsByPath.get(filePath) ?? [];
-                  return (
-                    <View
-                      key={filePath}
+
+              {/* Step 1: Target Kind Picker (Member / Team first) */}
+              <View style={styles.targetSection}>
+                <SegmentedTabs<HandoffTargetKind>
+                  options={targetKindOptions}
+                  value={targetKind}
+                  onChange={(next) => {
+                    setTargetKind(next);
+                    setHandoffFormError(null);
+                  }}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  disabled={submittingHandoff}
+                />
+
+                {targetKind === "team" ? (
+                  <View style={styles.targetPickerStack}>
+                    <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                      {t("handoffPanel.selectTeamLabel")}
+                    </Text>
+                    <View style={styles.chipsWrap}>
+                      {availableTeams.map((slug) => {
+                        const selected = !customTeamInput.trim() && selectedTeamSlug === slug;
+                        const teamColor = resolveTeamColor(slug, isDark);
+                        return (
+                          <Pressable
+                            key={slug}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            disabled={submittingHandoff}
+                            onPress={() => {
+                              setSelectedTeamSlug(slug);
+                              setCustomTeamInput("");
+                              setHandoffFormError(null);
+                            }}
+                            style={({ pressed }) => [
+                              styles.selectorChip,
+                              {
+                                minHeight: layout.compact ? 36 : 28,
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                              },
+                              pressed && styles.pressedDim,
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.selectorChipText,
+                                {
+                                  color: selected ? teamColor : theme.colors.foregroundMuted,
+                                  fontFamily: mono,
+                                  fontWeight: selected ? "500" : "400",
+                                },
+                              ]}
+                            >
+                              {formatTeamWorkspaceLabel(slug)}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <TextInput
+                      value={customTeamInput}
+                      onChangeText={(text) => {
+                        setCustomTeamInput(text);
+                        if (handoffFormError) setHandoffFormError(null);
+                      }}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder={t("handoffPanel.customTeamPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      editable={!submittingHandoff}
                       style={[
-                        styles.fileBlock,
+                        styles.singleLineInput,
                         {
+                          color: theme.colors.foreground,
                           backgroundColor: theme.colors.surface0,
                           borderColor: theme.colors.border,
+                          fontFamily: mono,
                         },
                       ]}
-                    >
-                      <View style={styles.fileHeaderRow}>
-                        <View style={styles.fileNameWrap}>
-                          <Icon name="FileCode" size={13} color={theme.colors.foregroundMuted} />
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              styles.filePathText,
-                              { color: theme.colors.foreground, fontFamily: mono },
-                            ]}
-                          >
-                            {filePath}
-                          </Text>
-                        </View>
-                        {!readOnlyLegacy ? (
-                          <ActionButton
-                            label={t("handoffPanel.addAnnotationAction")}
-                            variant="ghost"
-                            compactSize
-                            theme={theme}
-                            compactLayout={layout.compact}
-                            onPress={() => handleOpenAnnotationForm("file", filePath)}
-                          />
-                        ) : null}
-                      </View>
-                      {renderAnnotationList(fileAnns, "file", filePath)}
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </View>
-        ) : null}
-
-        {/* General Annotations (if any) */}
-        {generalAnnotations.length > 0 ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              {t("handoffPanel.sectionGeneralAnnotationsTitle")}
-            </Text>
-            {renderAnnotationList(generalAnnotations, "general", "general")}
-          </View>
-        ) : null}
-
-        {/* Bottom Routing Action Bar: Return to Previous & Forward to Team / Member */}
-        {!readOnlyLegacy && detail && effectiveMigratedTo ? (
-          <View
-            style={[
-              styles.noticeCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Icon name="Lock" size={14} color={theme.colors.foregroundMuted} />
-            <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-              {t("handoffPanel.migratedDisabledNotice")}
-            </Text>
-          </View>
-        ) : null}
-
-        {!readOnlyLegacy && detail && !effectiveMigratedTo ? (
-          <View
-            style={[
-              styles.sectionCard,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              {t("handoffPanel.actionBarTitle")}
-            </Text>
-
-            {/* Step 1: Target Kind Picker (Member / Team first) */}
-            <View style={styles.targetSection}>
-              <SegmentedTabs<HandoffTargetKind>
-                options={targetKindOptions}
-                value={targetKind}
-                onChange={(next) => {
-                  setTargetKind(next);
-                  setHandoffFormError(null);
-                }}
-                theme={theme}
-                compactLayout={layout.compact}
-                disabled={submittingHandoff}
-              />
-
-              {targetKind === "team" ? (
-                <View style={styles.targetPickerStack}>
-                  <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                    {t("handoffPanel.selectTeamLabel")}
-                  </Text>
-                  <View style={styles.chipsWrap}>
-                    {availableTeams.map((slug) => {
-                      const selected = !customTeamInput.trim() && selectedTeamSlug === slug;
-                      const teamColor = resolveTeamColor(slug, isDark);
-                      return (
-                        <Pressable
-                          key={slug}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected }}
-                          disabled={submittingHandoff}
-                          onPress={() => {
-                            setSelectedTeamSlug(slug);
-                            setCustomTeamInput("");
-                            setHandoffFormError(null);
-                          }}
-                          style={({ pressed }) => [
-                            styles.selectorChip,
-                            {
-                              minHeight: layout.compact ? 36 : 28,
-                              backgroundColor: selected
-                                ? theme.colors.surface2
-                                : theme.colors.surface0,
-                              borderColor: selected ? theme.colors.accent : theme.colors.border,
-                            },
-                            pressed && styles.pressedDim,
-                          ]}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              styles.selectorChipText,
-                              {
-                                color: selected ? teamColor : theme.colors.foregroundMuted,
-                                fontFamily: mono,
-                                fontWeight: selected ? "500" : "400",
-                              },
-                            ]}
-                          >
-                            {formatTeamWorkspaceLabel(slug)}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
+                    />
                   </View>
-                  <TextInput
-                    value={customTeamInput}
-                    onChangeText={(text) => {
-                      setCustomTeamInput(text);
-                      if (handoffFormError) setHandoffFormError(null);
-                    }}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    placeholder={t("handoffPanel.customTeamPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    editable={!submittingHandoff}
-                    style={[
-                      styles.singleLineInput,
-                      {
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        fontFamily: mono,
-                      },
-                    ]}
-                  />
-                </View>
-              ) : (
+                ) : (
+                  <View style={styles.targetPickerStack}>
+                    <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                      {t("handoffPanel.selectMemberLabel")}
+                    </Text>
+                    {(isCrossHostMode && enabledMembers.length === 0) ||
+                    targetHostHasNoEnabledMembers ? (
+                      <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                        {t("handoffPanel.crossHostNoTargetMembers")}
+                      </Text>
+                    ) : null}
+                    <View style={styles.chipsWrap}>
+                      {enabledMembers.map((member) => {
+                        const selected = selectedMemberId === member.id;
+                        return (
+                          <Pressable
+                            key={member.id}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            disabled={submittingHandoff}
+                            onPress={() => {
+                              returnPrefillActiveRef.current = false;
+                              setSelectedMemberId(member.id);
+                              setHandoffFormError(null);
+                              if (
+                                canShowCrossHostSelector &&
+                                selectedTargetHostId === localHostChoiceId &&
+                                !localMemberIds.has(member.id)
+                              ) {
+                                const knownHosts = memberHostIdsMap.get(member.id);
+                                const matchingRemote = knownHosts
+                                  ? compatibleTargetHosts.filter((h) => knownHosts.has(h.hostId))
+                                  : [];
+                                if (matchingRemote.length === 1) {
+                                  selectTargetHost(matchingRemote[0]!.hostId);
+                                }
+                              }
+                            }}
+                            style={({ pressed }) => [
+                              styles.selectorChip,
+                              {
+                                minHeight: layout.compact ? 36 : 28,
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                              },
+                              pressed && styles.pressedDim,
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.selectorChipText,
+                                {
+                                  color: selected
+                                    ? theme.colors.foreground
+                                    : theme.colors.foregroundMuted,
+                                  fontWeight: selected ? "500" : "400",
+                                },
+                              ]}
+                            >
+                              {member.name} · @{member.id}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    {selectedMemberMissingOnTargetHost ? (
+                      <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
+                        {t("handoffPanel.crossHostSelectedMemberMissingOnHost", {
+                          member: selectedMemberId.trim(),
+                          host: isCrossHostMode
+                            ? (selectedTargetHostInfo?.hostLabel ?? selectedTargetHostId)
+                            : currentHostDisplayLabel,
+                        })}
+                      </Text>
+                    ) : null}
+                  </View>
+                )}
+              </View>
+
+              {/* Step 2: Progressive-Enhancement Cross-Host Target Host Selector */}
+              {canShowCrossHostSelector ? (
                 <View style={styles.targetPickerStack}>
                   <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                    {t("handoffPanel.selectMemberLabel")}
+                    {t("handoffPanel.targetHostLabel")}
                   </Text>
-                  {(isCrossHostMode && enabledMembers.length === 0) ||
-                  targetHostHasNoEnabledMembers ? (
-                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                      {t("handoffPanel.crossHostNoTargetMembers")}
-                    </Text>
-                  ) : null}
                   <View style={styles.chipsWrap}>
-                    {enabledMembers.map((member) => {
-                      const selected = selectedMemberId === member.id;
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: selectedTargetHostId === localHostChoiceId }}
+                      disabled={submittingHandoff}
+                      onPress={() => {
+                        returnPrefillActiveRef.current = false;
+                        selectTargetHost(localHostChoiceId);
+                      }}
+                      style={({ pressed }) => [
+                        styles.selectorChip,
+                        {
+                          minHeight: layout.compact ? 36 : 28,
+                          backgroundColor:
+                            selectedTargetHostId === localHostChoiceId
+                              ? theme.colors.surface2
+                              : theme.colors.surface0,
+                          borderColor:
+                            selectedTargetHostId === localHostChoiceId
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                        },
+                        pressed && styles.pressedDim,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.selectorChipText,
+                          {
+                            color:
+                              selectedTargetHostId === localHostChoiceId
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            fontWeight: selectedTargetHostId === localHostChoiceId ? "500" : "400",
+                          },
+                        ]}
+                      >
+                        {t("handoffPanel.targetHostCurrent", { host: currentHostDisplayLabel })}
+                      </Text>
+                    </Pressable>
+
+                    {compatibleTargetHosts.map((hostOpt) => {
+                      const selected = selectedTargetHostId === hostOpt.hostId;
                       return (
                         <Pressable
-                          key={member.id}
+                          key={hostOpt.hostId}
                           accessibilityRole="button"
                           accessibilityState={{ selected }}
                           disabled={submittingHandoff}
                           onPress={() => {
                             returnPrefillActiveRef.current = false;
-                            setSelectedMemberId(member.id);
-                            setHandoffFormError(null);
-                            if (
-                              canShowCrossHostSelector &&
-                              selectedTargetHostId === localHostChoiceId &&
-                              !localMemberIds.has(member.id)
-                            ) {
-                              const knownHosts = memberHostIdsMap.get(member.id);
-                              const matchingRemote = knownHosts
-                                ? compatibleTargetHosts.filter((h) => knownHosts.has(h.hostId))
-                                : [];
-                              if (matchingRemote.length === 1) {
-                                selectTargetHost(matchingRemote[0]!.hostId);
-                              }
-                            }
+                            selectTargetHost(hostOpt.hostId);
                           }}
                           style={({ pressed }) => [
                             styles.selectorChip,
@@ -3251,668 +3371,575 @@ export const HandoffPanel = memo(function HandoffPanel({
                               },
                             ]}
                           >
-                            {member.name} · @{member.id}
+                            {hostOpt.hostLabel}
                           </Text>
                         </Pressable>
                       );
                     })}
                   </View>
-                  {selectedMemberMissingOnTargetHost ? (
-                    <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
-                      {t("handoffPanel.crossHostSelectedMemberMissingOnHost", {
-                        member: selectedMemberId.trim(),
-                        host: isCrossHostMode
-                          ? (selectedTargetHostInfo?.hostLabel ?? selectedTargetHostId)
-                          : currentHostDisplayLabel,
-                      })}
+                </View>
+              ) : null}
+
+              {/* Cross-Host Main Checkout Hint */}
+              {isCrossHostMode && sourceProbe?.isMainCheckout ? (
+                <View
+                  style={[
+                    styles.crossHostInfoBox,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+                  <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.crossHostMainCheckoutHint")}
+                  </Text>
+                </View>
+              ) : null}
+
+              {/* Cross-Host Target Project, Clone Path & Branch Plan */}
+              {isCrossHostMode ? (
+                <View style={styles.crossHostConfigStack}>
+                  {preflightLoading && !preflightData ? (
+                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                      {t("handoffPanel.crossHostPreflightLoading")}
                     </Text>
                   ) : null}
-                </View>
-              )}
-            </View>
 
-            {/* Step 2: Progressive-Enhancement Cross-Host Target Host Selector */}
-            {canShowCrossHostSelector ? (
-              <View style={styles.targetPickerStack}>
-                <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                  {t("handoffPanel.targetHostLabel")}
-                </Text>
-                <View style={styles.chipsWrap}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: selectedTargetHostId === localHostChoiceId }}
-                    disabled={submittingHandoff}
-                    onPress={() => {
-                      returnPrefillActiveRef.current = false;
-                      selectTargetHost(localHostChoiceId);
-                    }}
-                    style={({ pressed }) => [
-                      styles.selectorChip,
-                      {
-                        minHeight: layout.compact ? 36 : 28,
-                        backgroundColor:
-                          selectedTargetHostId === localHostChoiceId
-                            ? theme.colors.surface2
-                            : theme.colors.surface0,
-                        borderColor:
-                          selectedTargetHostId === localHostChoiceId
-                            ? theme.colors.accent
-                            : theme.colors.border,
-                      },
-                      pressed && styles.pressedDim,
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.selectorChipText,
-                        {
-                          color:
-                            selectedTargetHostId === localHostChoiceId
-                              ? theme.colors.foreground
-                              : theme.colors.foregroundMuted,
-                          fontWeight: selectedTargetHostId === localHostChoiceId ? "500" : "400",
-                        },
-                      ]}
-                    >
-                      {t("handoffPanel.targetHostCurrent", { host: currentHostDisplayLabel })}
+                  {preflightError ? (
+                    <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+                      {t("handoffPanel.crossHostPreflightFailed", { error: preflightError })}
                     </Text>
-                  </Pressable>
+                  ) : null}
 
-                  {compatibleTargetHosts.map((hostOpt) => {
-                    const selected = selectedTargetHostId === hostOpt.hostId;
-                    return (
-                      <Pressable
-                        key={hostOpt.hostId}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        disabled={submittingHandoff}
-                        onPress={() => {
-                          returnPrefillActiveRef.current = false;
-                          selectTargetHost(hostOpt.hostId);
-                        }}
-                        style={({ pressed }) => [
-                          styles.selectorChip,
-                          {
-                            minHeight: layout.compact ? 36 : 28,
-                            backgroundColor: selected
-                              ? theme.colors.surface2
-                              : theme.colors.surface0,
-                            borderColor: selected ? theme.colors.accent : theme.colors.border,
-                          },
-                          pressed && styles.pressedDim,
-                        ]}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.selectorChipText,
-                            {
-                              color: selected
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                              fontWeight: selected ? "500" : "400",
-                            },
-                          ]}
-                        >
-                          {hostOpt.hostLabel}
+                  {preflightData && preflightData.ok ? (
+                    <>
+                      <View style={styles.targetPickerStack}>
+                        <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                          {t("handoffPanel.targetProjectLabel")}
                         </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Cross-Host Main Checkout Hint */}
-            {isCrossHostMode && sourceProbe?.isMainCheckout ? (
-              <View
-                style={[
-                  styles.crossHostInfoBox,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
-                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
-                  {t("handoffPanel.crossHostMainCheckoutHint")}
-                </Text>
-              </View>
-            ) : null}
-
-            {/* Cross-Host Target Project, Clone Path & Branch Plan */}
-            {isCrossHostMode ? (
-              <View style={styles.crossHostConfigStack}>
-                {preflightLoading && !preflightData ? (
-                  <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                    {t("handoffPanel.crossHostPreflightLoading")}
-                  </Text>
-                ) : null}
-
-                {preflightError ? (
-                  <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-                    {t("handoffPanel.crossHostPreflightFailed", { error: preflightError })}
-                  </Text>
-                ) : null}
-
-                {preflightData && preflightData.ok ? (
-                  <>
-                    <View style={styles.targetPickerStack}>
-                      <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                        {t("handoffPanel.targetProjectLabel")}
-                      </Text>
-                      <View style={styles.chipsWrap}>
-                        {preflightData.matchedProjects.map((proj) => {
-                          const selected =
-                            targetMode === "existing_project" &&
-                            selectedTargetProjectId === proj.projectId;
-                          const matchTag =
-                            proj.matchKind === "exact"
-                              ? t("handoffPanel.targetProjectMatchExact")
-                              : t("handoffPanel.targetProjectMatchMatched");
-                          return (
-                            <Pressable
-                              key={proj.projectId}
-                              accessibilityRole="button"
-                              accessibilityState={{ selected }}
-                              disabled={submittingHandoff}
-                              onPress={() => {
-                                setTargetMode("existing_project");
-                                setSelectedTargetProjectId(proj.projectId);
-                                setHandoffFormError(null);
-                              }}
-                              style={({ pressed }) => [
-                                styles.selectorChip,
-                                {
-                                  minHeight: layout.compact ? 36 : 28,
-                                  backgroundColor: selected
-                                    ? theme.colors.surface2
-                                    : theme.colors.surface0,
-                                  borderColor: selected ? theme.colors.accent : theme.colors.border,
-                                },
-                                pressed && styles.pressedDim,
-                              ]}
-                            >
-                              <Text
-                                numberOfLines={1}
-                                style={[
-                                  styles.selectorChipText,
+                        <View style={styles.chipsWrap}>
+                          {preflightData.matchedProjects.map((proj) => {
+                            const selected =
+                              targetMode === "existing_project" &&
+                              selectedTargetProjectId === proj.projectId;
+                            const matchTag =
+                              proj.matchKind === "exact"
+                                ? t("handoffPanel.targetProjectMatchExact")
+                                : t("handoffPanel.targetProjectMatchMatched");
+                            return (
+                              <Pressable
+                                key={proj.projectId}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected }}
+                                disabled={submittingHandoff}
+                                onPress={() => {
+                                  setTargetMode("existing_project");
+                                  setSelectedTargetProjectId(proj.projectId);
+                                  setHandoffFormError(null);
+                                }}
+                                style={({ pressed }) => [
+                                  styles.selectorChip,
                                   {
-                                    color: selected
-                                      ? theme.colors.foreground
-                                      : theme.colors.foregroundMuted,
-                                    fontWeight: selected ? "500" : "400",
+                                    minHeight: layout.compact ? 36 : 28,
+                                    backgroundColor: selected
+                                      ? theme.colors.surface2
+                                      : theme.colors.surface0,
+                                    borderColor: selected
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
                                   },
+                                  pressed && styles.pressedDim,
                                 ]}
                               >
-                                {proj.projectName} · {matchTag}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.selectorChipText,
+                                    {
+                                      color: selected
+                                        ? theme.colors.foreground
+                                        : theme.colors.foregroundMuted,
+                                      fontWeight: selected ? "500" : "400",
+                                    },
+                                  ]}
+                                >
+                                  {proj.projectName} · {matchTag}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
 
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: targetMode === "new_project" }}
-                          disabled={submittingHandoff}
-                          onPress={() => {
-                            setTargetMode("new_project");
-                            setHandoffFormError(null);
-                          }}
-                          style={({ pressed }) => [
-                            styles.selectorChip,
-                            {
-                              minHeight: layout.compact ? 36 : 28,
-                              backgroundColor:
-                                targetMode === "new_project"
-                                  ? theme.colors.surface2
-                                  : theme.colors.surface0,
-                              borderColor:
-                                targetMode === "new_project"
-                                  ? theme.colors.accent
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: targetMode === "new_project" }}
+                            disabled={submittingHandoff}
+                            onPress={() => {
+                              setTargetMode("new_project");
+                              setHandoffFormError(null);
+                            }}
+                            style={({ pressed }) => [
+                              styles.selectorChip,
+                              {
+                                minHeight: layout.compact ? 36 : 28,
+                                backgroundColor:
+                                  targetMode === "new_project"
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                borderColor:
+                                  targetMode === "new_project"
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                              },
+                              pressed && styles.pressedDim,
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.selectorChipText,
+                                {
+                                  color:
+                                    targetMode === "new_project"
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  fontWeight: targetMode === "new_project" ? "500" : "400",
+                                },
+                              ]}
+                            >
+                              {t("handoffPanel.targetProjectNewOption")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+
+                      {targetMode === "new_project" ? (
+                        <View style={styles.targetPickerStack}>
+                          <Text
+                            style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}
+                          >
+                            {t("handoffPanel.newProjectPathLabel")}
+                          </Text>
+                          <TextInput
+                            value={newProjectPathDraft}
+                            onChangeText={(text) => {
+                              setNewProjectPathDraft(text);
+                              if (handoffFormError) setHandoffFormError(null);
+                            }}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            placeholder={t("handoffPanel.newProjectPathPlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            editable={!submittingHandoff}
+                            style={[
+                              styles.singleLineInput,
+                              {
+                                color: theme.colors.foreground,
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: preflightData.newProjectPathConflict
+                                  ? theme.colors.statusWarning
                                   : theme.colors.border,
+                                fontFamily: mono,
+                              },
+                            ]}
+                          />
+                          {preflightData.newProjectPathConflict ? (
+                            <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
+                              {t("handoffPanel.crossHostPathConflictWarn")}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+
+                      {branchPlanText ? (
+                        <View
+                          style={[
+                            styles.branchPlanCard,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
                             },
-                            pressed && styles.pressedDim,
                           ]}
                         >
                           <Text
-                            numberOfLines={1}
+                            style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}
+                          >
+                            {t("handoffPanel.branchPlanLabel")}
+                          </Text>
+                          <Text
                             style={[
-                              styles.selectorChipText,
-                              {
-                                color:
-                                  targetMode === "new_project"
-                                    ? theme.colors.foreground
-                                    : theme.colors.foregroundMuted,
-                                fontWeight: targetMode === "new_project" ? "500" : "400",
-                              },
+                              styles.branchPlanText,
+                              { color: theme.colors.foreground, fontFamily: mono },
                             ]}
                           >
-                            {t("handoffPanel.targetProjectNewOption")}
+                            {branchPlanText}
                           </Text>
-                        </Pressable>
-                      </View>
-                    </View>
+                        </View>
+                      ) : null}
+                    </>
+                  ) : null}
+                </View>
+              ) : null}
 
-                    {targetMode === "new_project" ? (
-                      <View style={styles.targetPickerStack}>
-                        <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                          {t("handoffPanel.newProjectPathLabel")}
-                        </Text>
-                        <TextInput
-                          value={newProjectPathDraft}
-                          onChangeText={(text) => {
-                            setNewProjectPathDraft(text);
-                            if (handoffFormError) setHandoffFormError(null);
-                          }}
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          placeholder={t("handoffPanel.newProjectPathPlaceholder")}
-                          placeholderTextColor={theme.colors.foregroundMuted}
-                          editable={!submittingHandoff}
-                          style={[
-                            styles.singleLineInput,
-                            {
-                              color: theme.colors.foreground,
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: preflightData.newProjectPathConflict
-                                ? theme.colors.statusWarning
-                                : theme.colors.border,
-                              fontFamily: mono,
-                            },
-                          ]}
-                        />
-                        {preflightData.newProjectPathConflict ? (
-                          <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
-                            {t("handoffPanel.crossHostPathConflictWarn")}
-                          </Text>
-                        ) : null}
-                      </View>
-                    ) : null}
-
-                    {branchPlanText ? (
-                      <View
-                        style={[
-                          styles.branchPlanCard,
-                          {
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                          {t("handoffPanel.branchPlanLabel")}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.branchPlanText,
-                            { color: theme.colors.foreground, fontFamily: mono },
-                          ]}
-                        >
-                          {branchPlanText}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.noteSectionLabel")}
+                </Text>
+                {autoNoteDraft ? (
+                  <ActionButton
+                    label={t("handoffPanel.fillDraftAction")}
+                    variant="ghost"
+                    compactSize
+                    disabled={submittingHandoff}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => {
+                      noteTouchedRef.current = true;
+                      setHandoffNote(autoNoteDraft);
+                      if (handoffFormError) setHandoffFormError(null);
+                    }}
+                  />
                 ) : null}
               </View>
-            ) : null}
-
-            <View style={styles.sectionHeaderRow}>
-              <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
-                {t("handoffPanel.noteSectionLabel")}
-              </Text>
-              {autoNoteDraft ? (
-                <ActionButton
-                  label={t("handoffPanel.fillDraftAction")}
-                  variant="ghost"
-                  compactSize
-                  disabled={submittingHandoff}
-                  theme={theme}
-                  compactLayout={layout.compact}
-                  onPress={() => {
-                    noteTouchedRef.current = true;
-                    setHandoffNote(autoNoteDraft);
-                    if (handoffFormError) setHandoffFormError(null);
-                  }}
-                />
-              ) : null}
-            </View>
-            <AgentTextAssist
-              theme={theme}
-              fieldKind="handoff_note"
-              value={handoffNote}
-              onApply={(nextText) => {
-                noteTouchedRef.current = true;
-                setHandoffNote(nextText);
-                if (handoffFormError) setHandoffFormError(null);
-              }}
-              onOptimize={optimizeTextFn}
-              actorMemberId={actingMemberId}
-              resetKey={`${workspaceId}:${noteResetNonce}`}
-              contextHints={{
-                workspaceId,
-                targetKind,
-                ...(effectiveBrief?.branch ? { branch: effectiveBrief.branch } : {}),
-              }}
-              disabled={submittingHandoff}
-            />
-            <TextInput
-              value={handoffNote}
-              onChangeText={(text) => {
-                noteTouchedRef.current = true;
-                setHandoffNote(text);
-                if (handoffFormError) setHandoffFormError(null);
-              }}
-              placeholder={t("handoffPanel.noteInputPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              multiline
-              maxLength={2000}
-              editable={!submittingHandoff}
-              onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-                const evt = e.nativeEvent as TextInputKeyPressEventData & {
-                  isComposing?: boolean;
-                };
-                if (evt.isComposing || handoffNoteImeRef.current) return;
-              }}
-              {...(Platform.OS === "web"
-                ? ({
-                    onCompositionStart: () => {
-                      handoffNoteImeRef.current = true;
-                    },
-                    onCompositionEnd: () => {
-                      handoffNoteImeRef.current = false;
-                    },
-                  } as object)
-                : {})}
-              style={[
-                styles.multilineInput,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            />
-
-            {/* Running Agents Inline Guard Confirmation */}
-            {pendingRunningOverride ? (
-              <View
+              <AgentTextAssist
+                theme={theme}
+                fieldKind="handoff_note"
+                value={handoffNote}
+                onApply={(nextText) => {
+                  noteTouchedRef.current = true;
+                  setHandoffNote(nextText);
+                  if (handoffFormError) setHandoffFormError(null);
+                }}
+                onOptimize={optimizeTextFn}
+                actorMemberId={actingMemberId}
+                resetKey={`${workspaceId}:${noteResetNonce}`}
+                contextHints={{
+                  workspaceId,
+                  targetKind,
+                  ...(effectiveBrief?.branch ? { branch: effectiveBrief.branch } : {}),
+                }}
+                disabled={submittingHandoff}
+              />
+              <TextInput
+                value={handoffNote}
+                onChangeText={(text) => {
+                  noteTouchedRef.current = true;
+                  setHandoffNote(text);
+                  if (handoffFormError) setHandoffFormError(null);
+                }}
+                placeholder={t("handoffPanel.noteInputPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                multiline
+                maxLength={2000}
+                editable={!submittingHandoff}
+                onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                  const evt = e.nativeEvent as TextInputKeyPressEventData & {
+                    isComposing?: boolean;
+                  };
+                  if (evt.isComposing || handoffNoteImeRef.current) return;
+                }}
+                {...(Platform.OS === "web"
+                  ? ({
+                      onCompositionStart: () => {
+                        handoffNoteImeRef.current = true;
+                      },
+                      onCompositionEnd: () => {
+                        handoffNoteImeRef.current = false;
+                      },
+                    } as object)
+                  : {})}
                 style={[
-                  styles.runningGuardCard,
+                  styles.multilineInput,
                   {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.statusWarning,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
                   },
                 ]}
-              >
-                <View style={styles.runningGuardHeader}>
-                  <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-                  <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
-                    {t("handoffPanel.runningGuardTitle")}
-                  </Text>
-                </View>
-                <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
-                  {t("handoffPanel.runningGuardDesc", {
-                    agents: pendingRunningOverride.blockedAgents
-                      .map((a) => a.title || a.agentId)
-                      .join(", "),
-                  })}
-                </Text>
-                <View style={styles.rowActions}>
-                  <ActionButton
-                    label={t("handoffPanel.waitRunningAction")}
-                    variant="outline"
-                    compactSize
-                    disabled={submittingHandoff}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setPendingRunningOverride(null)}
-                  />
-                  <ActionButton
-                    label={t("handoffPanel.interruptAndHandoffAction")}
-                    icon="AlertTriangle"
-                    variant="danger"
-                    compactSize
-                    disabled={submittingHandoff}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={handleConfirmInterruptHandoff}
-                  />
-                </View>
-              </View>
-            ) : null}
+              />
 
-            {/* Cross-Host Options & Progress */}
-            {isCrossHostMode ? (
-              <View style={styles.crossHostOptionsStack}>
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: archiveSource, disabled: submittingHandoff }}
-                  disabled={submittingHandoff}
-                  onPress={() => setArchiveSource((prev) => !prev)}
-                  style={({ pressed }) => [
-                    styles.toggleRow,
-                    { minHeight: layout.compact ? 40 : 32 },
-                    pressed && styles.pressedDim,
+              {/* Running Agents Inline Guard Confirmation */}
+              {pendingRunningOverride ? (
+                <View
+                  style={[
+                    styles.runningGuardCard,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.statusWarning,
+                    },
                   ]}
                 >
-                  <Icon
-                    name={archiveSource ? "CheckSquare" : "Square"}
-                    size={16}
-                    color={archiveSource ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
-                    {t("handoffPanel.optionArchiveSource")}
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: carryoverAgents, disabled: submittingHandoff }}
-                  disabled={submittingHandoff}
-                  onPress={() => setCarryoverAgents((prev) => !prev)}
-                  style={({ pressed }) => [
-                    styles.toggleRow,
-                    { minHeight: layout.compact ? 40 : 32 },
-                    pressed && styles.pressedDim,
-                  ]}
-                >
-                  <Icon
-                    name={carryoverAgents ? "CheckSquare" : "Square"}
-                    size={16}
-                    color={carryoverAgents ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
-                    {t("handoffPanel.optionCarryoverAgents")}
-                  </Text>
-                </Pressable>
-
-                {carryoverAgents && (sourceProbe?.workspaceAgents?.length ?? 0) > 0 ? (
-                  <Text style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}>
-                    {t("handoffPanel.carryoverAgentsSummary", {
-                      count: sourceProbe!.workspaceAgents!.length,
-                      primary: sourceProbe!.workspaceAgents![0]!.model
-                        ? `${sourceProbe!.workspaceAgents![0]!.provider}/${sourceProbe!.workspaceAgents![0]!.model}`
-                        : sourceProbe!.workspaceAgents![0]!.provider,
+                  <View style={styles.runningGuardHeader}>
+                    <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                    <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
+                      {t("handoffPanel.runningGuardTitle")}
+                    </Text>
+                  </View>
+                  <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.runningGuardDesc", {
+                      agents: pendingRunningOverride.blockedAgents
+                        .map((a) => a.title || a.agentId)
+                        .join(", "),
                     })}
                   </Text>
-                ) : null}
+                  <View style={styles.rowActions}>
+                    <ActionButton
+                      label={t("handoffPanel.waitRunningAction")}
+                      variant="outline"
+                      compactSize
+                      disabled={submittingHandoff}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setPendingRunningOverride(null)}
+                    />
+                    <ActionButton
+                      label={t("handoffPanel.interruptAndHandoffAction")}
+                      icon="AlertTriangle"
+                      variant="danger"
+                      compactSize
+                      disabled={submittingHandoff}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={handleConfirmInterruptHandoff}
+                    />
+                  </View>
+                </View>
+              ) : null}
 
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: autoLaunchAgent, disabled: submittingHandoff }}
-                  disabled={submittingHandoff}
-                  onPress={() => setAutoLaunchAgent((prev) => !prev)}
-                  style={({ pressed }) => [
-                    styles.toggleRow,
-                    { minHeight: layout.compact ? 40 : 32 },
-                    pressed && styles.pressedDim,
-                  ]}
-                >
-                  <Icon
-                    name={autoLaunchAgent ? "CheckSquare" : "Square"}
-                    size={16}
-                    color={autoLaunchAgent ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
-                    {t("handoffPanel.optionAutoLaunchAgent")}
-                  </Text>
-                </Pressable>
-
-                {progressLabelText ? (
-                  <View
-                    style={[
-                      styles.progressBox,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                      },
+              {/* Cross-Host Options & Progress */}
+              {isCrossHostMode ? (
+                <View style={styles.crossHostOptionsStack}>
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: archiveSource, disabled: submittingHandoff }}
+                    disabled={submittingHandoff}
+                    onPress={() => setArchiveSource((prev) => !prev)}
+                    style={({ pressed }) => [
+                      styles.toggleRow,
+                      { minHeight: layout.compact ? 40 : 32 },
+                      pressed && styles.pressedDim,
                     ]}
                   >
-                    <View style={styles.progressHeaderRow}>
-                      <Text style={[styles.progressLabel, { color: theme.colors.foreground }]}>
-                        {progressLabelText}
-                      </Text>
-                      <Text
-                        style={[
-                          styles.progressPctText,
-                          { color: theme.colors.foregroundMuted, fontFamily: mono },
-                        ]}
-                      >
-                        {progressPct}%
-                      </Text>
-                    </View>
-                    <View
-                      style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}
-                    >
-                      <View
-                        style={[
-                          styles.progressFill,
-                          {
-                            backgroundColor: theme.colors.accent,
-                            width: `${progressPct}%`,
-                          },
-                        ]}
-                      />
-                    </View>
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
+                    <Icon
+                      name={archiveSource ? "CheckSquare" : "Square"}
+                      size={16}
+                      color={archiveSource ? theme.colors.accent : theme.colors.foregroundMuted}
+                    />
+                    <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                      {t("handoffPanel.optionArchiveSource")}
+                    </Text>
+                  </Pressable>
 
-            {crossHostSuccessResult ? (
-              <View
-                style={[
-                  styles.runningGuardCard,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.statusSuccess,
-                  },
-                ]}
-              >
-                <View style={styles.runningGuardHeader}>
-                  <Icon name="Check" size={14} color={theme.colors.statusSuccess} />
-                  <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
-                    {t("handoffPanel.crossHostSuccessTitle", {
-                      host: crossHostSuccessResult.targetHostLabel,
-                      branch: crossHostSuccessResult.targetBranch,
-                    })}
-                  </Text>
-                </View>
-                <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
-                  {t("handoffPanel.crossHostSuccessHint")}
-                </Text>
-                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) > 0 && (
-                  <Text style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}>
-                    {t("handoffPanel.crossHostAgentsCreated", {
-                      count: crossHostSuccessResult.launchedAgentIds!.length,
-                      provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
-                    })}
-                  </Text>
-                )}
-                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
-                  (crossHostSuccessResult.reusedAgentIds?.length ?? 0) > 0 && (
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: carryoverAgents, disabled: submittingHandoff }}
+                    disabled={submittingHandoff}
+                    onPress={() => setCarryoverAgents((prev) => !prev)}
+                    style={({ pressed }) => [
+                      styles.toggleRow,
+                      { minHeight: layout.compact ? 40 : 32 },
+                      pressed && styles.pressedDim,
+                    ]}
+                  >
+                    <Icon
+                      name={carryoverAgents ? "CheckSquare" : "Square"}
+                      size={16}
+                      color={carryoverAgents ? theme.colors.accent : theme.colors.foregroundMuted}
+                    />
+                    <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                      {t("handoffPanel.optionCarryoverAgents")}
+                    </Text>
+                  </Pressable>
+
+                  {carryoverAgents && (sourceProbe?.workspaceAgents?.length ?? 0) > 0 ? (
                     <Text
                       style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
                     >
-                      {t("handoffPanel.crossHostAgentsReused", {
-                        count: crossHostSuccessResult.reusedAgentIds!.length,
-                        provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                      {t("handoffPanel.carryoverAgentsSummary", {
+                        count: sourceProbe!.workspaceAgents!.length,
+                        primary: sourceProbe!.workspaceAgents![0]!.model
+                          ? `${sourceProbe!.workspaceAgents![0]!.provider}/${sourceProbe!.workspaceAgents![0]!.model}`
+                          : sourceProbe!.workspaceAgents![0]!.provider,
                       })}
                     </Text>
-                  )}
-                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
-                  (crossHostSuccessResult.reusedAgentIds?.length ?? 0) === 0 &&
-                  Boolean(crossHostSuccessResult.launchedAgentId) && (
+                  ) : null}
+
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: autoLaunchAgent, disabled: submittingHandoff }}
+                    disabled={submittingHandoff}
+                    onPress={() => setAutoLaunchAgent((prev) => !prev)}
+                    style={({ pressed }) => [
+                      styles.toggleRow,
+                      { minHeight: layout.compact ? 40 : 32 },
+                      pressed && styles.pressedDim,
+                    ]}
+                  >
+                    <Icon
+                      name={autoLaunchAgent ? "CheckSquare" : "Square"}
+                      size={16}
+                      color={autoLaunchAgent ? theme.colors.accent : theme.colors.foregroundMuted}
+                    />
+                    <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                      {t("handoffPanel.optionAutoLaunchAgent")}
+                    </Text>
+                  </Pressable>
+
+                  {progressLabelText ? (
+                    <View
+                      style={[
+                        styles.progressBox,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <View style={styles.progressHeaderRow}>
+                        <Text style={[styles.progressLabel, { color: theme.colors.foreground }]}>
+                          {progressLabelText}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.progressPctText,
+                            { color: theme.colors.foregroundMuted, fontFamily: mono },
+                          ]}
+                        >
+                          {progressPct}%
+                        </Text>
+                      </View>
+                      <View
+                        style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}
+                      >
+                        <View
+                          style={[
+                            styles.progressFill,
+                            {
+                              backgroundColor: theme.colors.accent,
+                              width: `${progressPct}%`,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {crossHostSuccessResult ? (
+                <View
+                  style={[
+                    styles.runningGuardCard,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.statusSuccess,
+                    },
+                  ]}
+                >
+                  <View style={styles.runningGuardHeader}>
+                    <Icon name="Check" size={14} color={theme.colors.statusSuccess} />
+                    <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
+                      {t("handoffPanel.crossHostSuccessTitle", {
+                        host: crossHostSuccessResult.targetHostLabel,
+                        branch: crossHostSuccessResult.targetBranch,
+                      })}
+                    </Text>
+                  </View>
+                  <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.crossHostSuccessHint")}
+                  </Text>
+                  {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) > 0 && (
                     <Text
                       style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
                     >
                       {t("handoffPanel.crossHostAgentsCreated", {
-                        count: 1,
+                        count: crossHostSuccessResult.launchedAgentIds!.length,
                         provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
                       })}
                     </Text>
                   )}
-                {crossHostSuccessResult.launchAgentWarning ? (
-                  <Text style={[styles.migratedMetaText, { color: theme.colors.statusWarning }]}>
-                    {crossHostSuccessResult.launchAgentWarning}
-                  </Text>
-                ) : null}
-                <View style={styles.rowActions}>
+                  {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
+                    (crossHostSuccessResult.reusedAgentIds?.length ?? 0) > 0 && (
+                      <Text
+                        style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {t("handoffPanel.crossHostAgentsReused", {
+                          count: crossHostSuccessResult.reusedAgentIds!.length,
+                          provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                        })}
+                      </Text>
+                    )}
+                  {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
+                    (crossHostSuccessResult.reusedAgentIds?.length ?? 0) === 0 &&
+                    Boolean(crossHostSuccessResult.launchedAgentId) && (
+                      <Text
+                        style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {t("handoffPanel.crossHostAgentsCreated", {
+                          count: 1,
+                          provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                        })}
+                      </Text>
+                    )}
+                  {crossHostSuccessResult.launchAgentWarning ? (
+                    <Text style={[styles.migratedMetaText, { color: theme.colors.statusWarning }]}>
+                      {crossHostSuccessResult.launchAgentWarning}
+                    </Text>
+                  ) : null}
+                  <View style={styles.rowActions}>
+                    <ActionButton
+                      label={t("handoffPanel.migratedOpenTargetAction")}
+                      icon="ExternalLink"
+                      variant="primary"
+                      compactSize
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() =>
+                        handleOpenTargetWorkspace(
+                          crossHostSuccessResult.targetHostId,
+                          crossHostSuccessResult.targetWorkspaceId,
+                        )
+                      }
+                    />
+                  </View>
+                </View>
+              ) : null}
+
+              {handoffFormError ? (
+                <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+                  {handoffFormError}
+                </Text>
+              ) : null}
+
+              {/* Dual Routing Actions: Return to Previous vs Forward / Cross-Host Transfer */}
+              <View style={styles.rowActions}>
+                {suggestedReturn ? (
                   <ActionButton
-                    label={t("handoffPanel.migratedOpenTargetAction")}
-                    icon="ExternalLink"
-                    variant="primary"
+                    label={returnButtonLabel}
+                    icon="CornerUpLeft"
+                    variant={openActionRequiredCount > 0 ? "danger" : "outline"}
                     compactSize
+                    disabled={submittingHandoff}
                     theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() =>
-                      handleOpenTargetWorkspace(
-                        crossHostSuccessResult.targetHostId,
-                        crossHostSuccessResult.targetWorkspaceId,
-                      )
-                    }
+                    onPress={handleReturnToPrevious}
                   />
-                </View>
-              </View>
-            ) : null}
-
-            {handoffFormError ? (
-              <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-                {handoffFormError}
-              </Text>
-            ) : null}
-
-            {/* Dual Routing Actions: Return to Previous vs Forward / Cross-Host Transfer */}
-            <View style={styles.rowActions}>
-              {suggestedReturn ? (
+                ) : null}
                 <ActionButton
-                  label={returnButtonLabel}
-                  icon="CornerUpLeft"
-                  variant={openActionRequiredCount > 0 ? "danger" : "outline"}
+                  label={submitButtonLabel}
+                  icon="ArrowRightLeft"
+                  variant="primary"
                   compactSize
-                  disabled={submittingHandoff}
+                  disabled={submittingHandoff || (isCrossHostMode && preflightLoading)}
                   theme={theme}
                   compactLayout={layout.compact}
-                  onPress={handleReturnToPrevious}
+                  onPress={handleForwardHandoff}
                 />
-              ) : null}
-              <ActionButton
-                label={submitButtonLabel}
-                icon="ArrowRightLeft"
-                variant="primary"
-                compactSize
-                disabled={submittingHandoff || (isCrossHostMode && preflightLoading)}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={handleForwardHandoff}
-              />
+              </View>
             </View>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
       </ScrollView>
     </View>
   );
@@ -3970,8 +3997,15 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    gap: 12,
     paddingBottom: 24,
+  },
+  contentInner: {
+    width: "100%",
+    gap: 12,
+  },
+  contentInnerDesktop: {
+    maxWidth: 880,
+    alignSelf: "center",
   },
   headerRow: {
     flexDirection: "row",

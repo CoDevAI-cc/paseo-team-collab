@@ -14,6 +14,9 @@
   "icon": "assets/logo.png",
   "media": [
     "assets/screenshots/bots-workbench.png",
+    "assets/screenshots/bot-create-one-line.png",
+    "assets/screenshots/bot-learning-tab.png",
+    "assets/screenshots/bots-schedule-triggers.png",
     "assets/screenshots/bot-graph-topology.png",
     "assets/screenshots/bot-graph-flow.png",
     "assets/screenshots/sidebar.png",

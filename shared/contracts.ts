@@ -1,5 +1,6 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { definePermittedRpc, definePermittedSubscription } from "./rpc-permissions.js";
 import { z } from "zod";
+import { BotIdentityColorSchema, BotScopeSchema } from "./bots.js";
 import { escapeCsvCell } from "./csv.js";
 import { MemberSyncedPreferencesSchema, type MemberSyncedPreferences } from "./member-prefs.js";
 import {
@@ -111,6 +112,7 @@ import {
   parseStructuredSemanticSlots,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
@@ -152,12 +154,14 @@ import {
   SidebarRowHeightSchema,
   SidebarSectionAgeLimitDaysSchema,
   SidebarSortBySchema,
+  SidebarSortDirectionSchema,
   SidebarTextSizeSchema,
   SidebarTitleLinesSchema,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
@@ -181,6 +185,8 @@ import {
   WORKSPACE_ICON_NAMES,
   WORKSPACE_TITLE_HARD_CHARS,
   WORKSPACE_TITLE_SOFT_WIDTH,
+  WorkspaceDispatchedBotMetadataSchema,
+  WorkspaceDispatchedBotSourceSchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type Appearance,
@@ -242,6 +248,8 @@ import {
   type TeamMemberProfile,
   type TeamMemberProfileInput,
   type TeamSlug,
+  type WorkspaceDispatchedBotMetadata,
+  type WorkspaceDispatchedBotSource,
   type WorkspaceIconName,
   type WorkspaceOwnerKind,
   type WorkspaceOwnerMetadata,
@@ -404,6 +412,7 @@ export {
   parseStructuredSemanticSlots,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
@@ -448,6 +457,7 @@ export {
   SidebarRowHeightSchema,
   SidebarSectionAgeLimitDaysSchema,
   SidebarSortBySchema,
+  SidebarSortDirectionSchema,
   SidebarTextSizeSchema,
   SidebarTitleLinesSchema,
   SOUND_ALERT_EVENT_KINDS,
@@ -473,6 +483,7 @@ export {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
@@ -496,6 +507,8 @@ export {
   WORKSPACE_ICON_NAMES,
   WORKSPACE_TITLE_HARD_CHARS,
   WORKSPACE_TITLE_SOFT_WIDTH,
+  WorkspaceDispatchedBotMetadataSchema,
+  WorkspaceDispatchedBotSourceSchema,
   WorkspaceLabelColorEntrySchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
@@ -584,6 +597,8 @@ export {
   type TeamMemberProfile,
   type TeamMemberProfileInput,
   type TeamSlug,
+  type WorkspaceDispatchedBotMetadata,
+  type WorkspaceDispatchedBotSource,
   type WorkspaceIconName,
   type WorkspaceLabelColorEntry,
   type WorkspaceOwnerKind,
@@ -638,7 +653,7 @@ export type RosterMemberStatus = Omit<z.infer<typeof RosterMemberStatusSchema>, 
 };
 
 export const DiscoveredHostAccountSchema = z.object({
-  source: z.enum(["tea", "gh", "glab", "git-global"]),
+  source: z.enum(["gt", "tea", "gh", "glab", "git-global"]),
   gitProvider: GitProviderKindSchema.default("gitea"),
   loginName: z.string(),
   suggestedId: TeamMemberIdSchema,
@@ -737,8 +752,9 @@ export const DetectedServerHintSchema = z.object({
 });
 export type DetectedServerHint = z.infer<typeof DetectedServerHintSchema>;
 
-export const teamCollabRosterStatusRpc = defineRpc({
+export const teamCollabRosterStatusRpc = definePermittedRpc({
   name: "team_collab.roster.status.request",
+  permissions: ["daemon.read", "workspace.read"],
   input: z.object({}).optional().default({}),
   output: z.object({
     members: z.array(RosterMemberStatusSchema),
@@ -749,8 +765,9 @@ export const teamCollabRosterStatusRpc = defineRpc({
   }),
 });
 
-export const teamCollabSyncHostAccountsRpc = defineRpc({
+export const teamCollabSyncHostAccountsRpc = definePermittedRpc({
   name: "team_collab.roster.sync_host.request",
+  permissions: ["daemon.manage"],
   input: z
     .object({
       loginNames: z.array(z.string()).optional(),
@@ -775,8 +792,9 @@ export const teamCollabSyncHostAccountsRpc = defineRpc({
   }),
 });
 
-export const teamCollabMemberUpsertRpc = defineRpc({
+export const teamCollabMemberUpsertRpc = definePermittedRpc({
   name: "team_collab.member.upsert.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     member: TeamMemberProfileSchema,
     credentials: MemberCredentialsInputSchema.optional(),
@@ -789,8 +807,9 @@ export const teamCollabMemberUpsertRpc = defineRpc({
   }),
 });
 
-export const teamCollabMemberRemoveRpc = defineRpc({
+export const teamCollabMemberRemoveRpc = definePermittedRpc({
   name: "team_collab.member.remove.request",
+  permissions: ["daemon.manage"],
   input: z.object({
     memberId: TeamMemberIdSchema,
     actorMemberId: z.string().trim().min(1).nullable().optional(),
@@ -802,8 +821,9 @@ export const teamCollabMemberRemoveRpc = defineRpc({
   }),
 });
 
-export const teamCollabWorkspaceAssignRpc = defineRpc({
+export const teamCollabWorkspaceAssignRpc = definePermittedRpc({
   name: "team_collab.workspace.assign.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().min(1),
     memberId: z.string().min(1).nullable(),
@@ -1267,8 +1287,9 @@ export type UsageEfficiencySummary = z.infer<typeof UsageEfficiencySummarySchema
 export const UsageExportScopeSchema = z.enum(["rollups", "turns"]);
 export type UsageExportScope = z.infer<typeof UsageExportScopeSchema>;
 
-export const teamCollabUsageQueryRpc = defineRpc({
+export const teamCollabUsageQueryRpc = definePermittedRpc({
   name: "team_collab.usage.query.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       fromDate: DateStringSchema.optional(),
@@ -1304,8 +1325,9 @@ export const teamCollabUsageQueryRpc = defineRpc({
 export const UsageExportFormatSchema = z.enum(["csv", "json"]);
 export type UsageExportFormat = z.infer<typeof UsageExportFormatSchema>;
 
-export const teamCollabUsageExportRpc = defineRpc({
+export const teamCollabUsageExportRpc = definePermittedRpc({
   name: "team_collab.usage.export.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       fromDate: DateStringSchema.optional(),
@@ -1341,6 +1363,7 @@ export const AuditCategorySchema = z.enum([
   "workspace_lifecycle",
   "handoff",
   "budget_alert",
+  "decision_proxy",
 ]);
 export type AuditCategory = z.infer<typeof AuditCategorySchema>;
 
@@ -1387,8 +1410,9 @@ export const AuditRiskCountsSchema = z.object({
 });
 export type AuditRiskCounts = z.infer<typeof AuditRiskCountsSchema>;
 
-export const teamCollabAuditRecordPermissionRpc = defineRpc({
+export const teamCollabAuditRecordPermissionRpc = definePermittedRpc({
   name: "team_collab.audit.record_permission.request",
+  permissions: ["workspace.write"],
   input: z.object({
     requestId: z.string().trim().min(1),
     agentId: z.string().trim().min(1),
@@ -1411,8 +1435,9 @@ export const teamCollabAuditRecordPermissionRpc = defineRpc({
   }),
 });
 
-export const teamCollabAuditQueryRpc = defineRpc({
+export const teamCollabAuditQueryRpc = definePermittedRpc({
   name: "team_collab.audit.query.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       fromDate: DateStringSchema.optional(),
@@ -1436,8 +1461,9 @@ export const teamCollabAuditQueryRpc = defineRpc({
   }),
 });
 
-export const teamCollabAuditExportRpc = defineRpc({
+export const teamCollabAuditExportRpc = definePermittedRpc({
   name: "team_collab.audit.export.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       fromDate: DateStringSchema.optional(),
@@ -1539,8 +1565,42 @@ export const SidebarFacetFiltersSchema = z.object({
   projectKeys: z.array(z.string()).default([]),
   labels: z.array(z.string()).default([]),
   prStates: z.array(SidebarPrStateFacetSchema).default([]),
+  botIds: z.array(z.string()).default([]),
 });
 export type SidebarFacetFilters = z.infer<typeof SidebarFacetFiltersSchema>;
+
+export const SidebarBotCatalogEntrySchema = z.object({
+  botId: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(80),
+  shortName: z.string().trim().min(1).max(24).optional(),
+  color: BotIdentityColorSchema.optional(),
+  scope: BotScopeSchema,
+  ownerMemberId: z.string().trim().min(1).max(64),
+  teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
+  maintainerMemberIds: z.array(z.string().trim().min(1).max(64)).optional(),
+});
+export type SidebarBotCatalogEntry = z.infer<typeof SidebarBotCatalogEntrySchema>;
+
+export const WorkspaceBotParticipantBriefSchema = z.object({
+  botId: z.string().trim().min(1).max(64),
+  botName: z.string().trim().min(1).max(80).optional(),
+  botShortName: z.string().trim().min(1).max(24).optional(),
+  color: BotIdentityColorSchema.optional(),
+  hasActiveAgent: z.boolean().default(false),
+  activeAgentLastActivityAt: z.string().nullable().default(null),
+  hasActiveTask: z.boolean().default(false),
+  activeTaskUpdatedAt: z.string().nullable().default(null),
+  firstSeenAt: z.string().min(1),
+  lastActivityAt: z.string().min(1),
+  isDeleted: z.boolean().default(false),
+});
+export type WorkspaceBotParticipantBrief = z.infer<typeof WorkspaceBotParticipantBriefSchema>;
+
+export const WorkspaceBotSummaryBriefSchema = z.object({
+  workspaceId: z.string().min(1),
+  participants: z.array(WorkspaceBotParticipantBriefSchema).max(32).default([]),
+});
+export type WorkspaceBotSummaryBrief = z.infer<typeof WorkspaceBotSummaryBriefSchema>;
 
 export const SavedSidebarViewSchema = z.object({
   id: z.string().trim().min(1).max(120),
@@ -1553,6 +1613,7 @@ export const SavedSidebarViewSchema = z.object({
     projectKeys: [],
     labels: [],
     prStates: [],
+    botIds: [],
   }),
   groupBy: SidebarGroupBySchema.optional(),
   updatedAt: z.string().min(1),
@@ -1560,11 +1621,13 @@ export const SavedSidebarViewSchema = z.object({
 });
 export type SavedSidebarView = z.infer<typeof SavedSidebarViewSchema>;
 
-export const teamCollabSidebarSnapshotRpc = defineRpc({
+export const teamCollabSidebarSnapshotRpc = definePermittedRpc({
   name: "team_collab.sidebar.snapshot.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       workspaceIds: z.array(z.string()).max(500).optional(),
+      actorMemberId: z.string().trim().min(1).max(64).nullable().optional(),
     })
     .optional()
     .default({}),
@@ -1578,14 +1641,17 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     workspaceGuards: z.array(WorkspaceGuardStateSchema),
     budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
     handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
+    workspaceBots: z.array(WorkspaceBotSummaryBriefSchema).optional(),
+    botCatalog: z.array(SidebarBotCatalogEntrySchema).optional(),
     labelColors: z.array(WorkspaceLabelColorEntrySchema).default([]),
     savedViews: z.array(SavedSidebarViewSchema).default([]),
     memberPrefs: z.array(MemberSyncedPreferencesSchema).default([]),
   }),
 });
 
-export const teamCollabSidebarSavedViewsSetRpc = defineRpc({
+export const teamCollabSidebarSavedViewsSetRpc = definePermittedRpc({
   name: "team_collab.sidebar.saved_views.set.request",
+  permissions: ["workspace.write"],
   input: z.object({
     views: z.array(SavedSidebarViewSchema).max(50),
   }),
@@ -1594,8 +1660,9 @@ export const teamCollabSidebarSavedViewsSetRpc = defineRpc({
   }),
 });
 
-export const teamCollabSidebarMemberPrefsSetRpc = defineRpc({
+export const teamCollabSidebarMemberPrefsSetRpc = definePermittedRpc({
   name: "team_collab.sidebar.member_prefs.set.request",
+  permissions: ["workspace.write"],
   input: z.object({
     prefs: MemberSyncedPreferencesSchema,
   }),
@@ -1607,8 +1674,9 @@ export const teamCollabSidebarMemberPrefsSetRpc = defineRpc({
 export const TriageMarkReadActionSchema = z.enum(["read", "ack", "snooze_1h", "clear_snooze"]);
 export type TriageMarkReadAction = z.infer<typeof TriageMarkReadActionSchema>;
 
-export const teamCollabTriageSnapshotRpc = defineRpc({
+export const teamCollabTriageSnapshotRpc = definePermittedRpc({
   name: "team_collab.triage.snapshot.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       readerKey: z.string().trim().min(1).max(160).optional(),
@@ -1632,6 +1700,8 @@ export const teamCollabTriageSnapshotRpc = defineRpc({
     workspaceInteractions: z.array(WorkspaceInteractionBriefSchema).optional(),
     cacheWarmth: z.array(CacheWarmthEntrySchema).default([]),
     budgetStatuses: z.array(BudgetStatusEntrySchema).default([]),
+    workspaceBots: z.array(WorkspaceBotSummaryBriefSchema).optional(),
+    botCatalog: z.array(SidebarBotCatalogEntrySchema).optional(),
     counts: TriageCountsSchema.default({
       permission: 0,
       question: 0,
@@ -1646,8 +1716,9 @@ export const teamCollabTriageSnapshotRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCreateRpc = defineRpc({
+export const teamCollabHandoffCreateRpc = definePermittedRpc({
   name: "team_collab.handoff.create.request",
+  permissions: ["workspace.write"],
   input: z
     .object({
       workspaceId: z.string().trim().min(1),
@@ -1688,8 +1759,9 @@ export const teamCollabHandoffCreateRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffClaimRpc = defineRpc({
+export const teamCollabHandoffClaimRpc = definePermittedRpc({
   name: "team_collab.handoff.claim.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     memberId: TeamMemberIdSchema,
@@ -1711,8 +1783,9 @@ export const teamCollabHandoffClaimRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffDetailRpc = defineRpc({
+export const teamCollabHandoffDetailRpc = definePermittedRpc({
   name: "team_collab.handoff.detail.request",
+  permissions: ["workspace.read"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     actorMemberId: z.string().trim().min(1).nullable().optional(),
@@ -1733,8 +1806,9 @@ export const teamCollabHandoffDetailRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffAnnotateRpc = defineRpc({
+export const teamCollabHandoffAnnotateRpc = definePermittedRpc({
   name: "team_collab.handoff.annotate.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     handoffId: z.string().trim().min(1).nullable().optional(),
@@ -1755,8 +1829,9 @@ export const teamCollabHandoffAnnotateRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffResolveAnnotationRpc = defineRpc({
+export const teamCollabHandoffResolveAnnotationRpc = definePermittedRpc({
   name: "team_collab.handoff.resolve_annotation.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     annotationId: z.string().trim().min(1),
@@ -1774,8 +1849,9 @@ export const teamCollabHandoffResolveAnnotationRpc = defineRpc({
   }),
 });
 
-export const teamCollabTriageMarkReadRpc = defineRpc({
+export const teamCollabTriageMarkReadRpc = definePermittedRpc({
   name: "team_collab.triage.mark_read.request",
+  permissions: ["workspace.write"],
   input: z.object({
     readerKey: z.string().trim().min(1).max(160).optional(),
     memberId: z.string().trim().min(1).max(80).nullable().optional(),
@@ -1877,14 +1953,16 @@ export type ClientNotificationFilterResponse = z.infer<
   typeof ClientNotificationFilterResponseSchema
 >;
 
-export const teamCollabNotificationFilterGetRpc = defineRpc({
+export const teamCollabNotificationFilterGetRpc = definePermittedRpc({
   name: CLIENT_NOTIFICATION_FILTER_GET_RPC,
+  permissions: ["workspace.read"],
   input: z.object({}).optional().default({}),
   output: ClientNotificationFilterResponseSchema,
 });
 
-export const teamCollabNotificationFilterSetRpc = defineRpc({
+export const teamCollabNotificationFilterSetRpc = definePermittedRpc({
   name: CLIENT_NOTIFICATION_FILTER_SET_RPC,
+  permissions: ["workspace.write"],
   input: ClientNotificationFilterSchema,
   output: ClientNotificationFilterResponseSchema,
 });
@@ -2264,6 +2342,7 @@ export const CrossHostCollaborationPayloadSchema = z.object({
   note: z.string().nullable().optional(),
   icon: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
+  dispatchedBot: WorkspaceDispatchedBotMetadataSchema.nullable().optional(),
   handoffNote: z.string().max(2000).nullable().optional(),
   checklist: z.array(HandoffChecklistItemSchema).default([]),
   actorMemberId: z.string().nullable().optional(),
@@ -2400,6 +2479,7 @@ export const CrossHostTransferResultSchema = z.object({
   branchResolution: CrossHostBranchResolutionSchema,
   sourceCommitted: z.boolean(),
   sourceArchived: z.boolean().default(false),
+  archiveWarnings: z.array(z.string()).optional(),
   migratedTo: MigratedToMetadataSchema.nullable().default(null),
   launchedAgentIds: z.array(z.string()).optional(),
   reusedAgentIds: z.array(z.string()).optional(),
@@ -2431,8 +2511,9 @@ function hasValidHandoffRecipient(val: {
   return Boolean(val.targetTeamId && val.targetTeamId.trim().length > 0);
 }
 
-export const teamCollabHandoffCrossHostProbeRpc = defineRpc({
+export const teamCollabHandoffCrossHostProbeRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_probe.request",
+  permissions: ["workspace.read"],
   input: z
     .object({
       workspaceId: z.string().trim().min(1).optional(),
@@ -2475,8 +2556,9 @@ export const teamCollabHandoffCrossHostProbeRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostPreflightRpc = defineRpc({
+export const teamCollabHandoffCrossHostPreflightRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_preflight.request",
+  permissions: ["workspace.read"],
   input: z.object({
     sourceFingerprint: CrossHostGitFingerprintSchema,
     lineageId: LineageIdSchema.nullable().optional(),
@@ -2503,8 +2585,9 @@ export const teamCollabHandoffCrossHostPreflightRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostExportStartRpc = defineRpc({
+export const teamCollabHandoffCrossHostExportStartRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_export_start.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     transferId: z.string().trim().min(1).optional(),
@@ -2535,8 +2618,9 @@ export const teamCollabHandoffCrossHostExportStartRpc = defineRpc({
 export const CrossHostChunkPullEncodingSchema = z.enum(["binary", "base64"]);
 export type CrossHostChunkPullEncoding = z.infer<typeof CrossHostChunkPullEncodingSchema>;
 
-export const teamCollabHandoffCrossHostArchiveChunkPullRpc = defineRpc({
+export const teamCollabHandoffCrossHostArchiveChunkPullRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_archive_chunk_pull.request",
+  permissions: ["workspace.write"],
   input: z.object({
     exportId: z.string().trim().min(1),
     chunkIndex: z.number().int().nonnegative(),
@@ -2555,8 +2639,9 @@ export const teamCollabHandoffCrossHostArchiveChunkPullRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostArchiveChunkPullBinRpc = defineRpc({
+export const teamCollabHandoffCrossHostArchiveChunkPullBinRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_archive_chunk_pull_bin.request",
+  permissions: ["workspace.write"],
   input: z.object({
     exportId: z.string().trim().min(1),
     transferId: z.string().trim().min(1).optional(),
@@ -2576,8 +2661,9 @@ const CrossHostArchiveChunkStageOutputSchema = z.object({
   message: z.string().nullable().default(null),
 });
 
-export const teamCollabHandoffCrossHostArchiveChunkStageRpc = defineRpc({
+export const teamCollabHandoffCrossHostArchiveChunkStageRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_archive_chunk_stage.request",
+  permissions: ["workspace.write"],
   input: z.object({
     transferId: z.string().trim().min(1),
     chunkIndex: z.number().int().nonnegative(),
@@ -2590,14 +2676,16 @@ export const teamCollabHandoffCrossHostArchiveChunkStageRpc = defineRpc({
   output: CrossHostArchiveChunkStageOutputSchema,
 });
 
-export const teamCollabHandoffCrossHostArchiveChunkStageBinRpc = defineRpc({
+export const teamCollabHandoffCrossHostArchiveChunkStageBinRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_archive_chunk_stage_bin.request",
+  permissions: ["workspace.write"],
   input: z.instanceof(Uint8Array),
   output: CrossHostArchiveChunkStageOutputSchema,
 });
 
-export const teamCollabHandoffCrossHostImportStartRpc = defineRpc({
+export const teamCollabHandoffCrossHostImportStartRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_import_start.request",
+  permissions: ["workspace.write"],
   input: z
     .object({
       transferId: z.string().trim().min(1),
@@ -2624,8 +2712,9 @@ export const teamCollabHandoffCrossHostImportStartRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostJobStatusRpc = defineRpc({
+export const teamCollabHandoffCrossHostJobStatusRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_job_status.request",
+  permissions: ["workspace.read"],
   input: z.object({
     jobId: z.string().trim().min(1),
   }),
@@ -2649,8 +2738,9 @@ export const teamCollabHandoffCrossHostJobStatusRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostStatusRpc = defineRpc({
+export const teamCollabHandoffCrossHostStatusRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_status.request",
+  permissions: ["workspace.read"],
   input: z.object({
     transferId: z.string().trim().min(1),
   }),
@@ -2666,8 +2756,9 @@ export const teamCollabHandoffCrossHostStatusRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostCommitSourceRpc = defineRpc({
+export const teamCollabHandoffCrossHostCommitSourceRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_commit_source.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     transferId: z.string().trim().min(1),
@@ -2692,6 +2783,7 @@ export const teamCollabHandoffCrossHostCommitSourceRpc = defineRpc({
     workspaceId: z.string(),
     transferId: z.string(),
     archived: z.boolean().default(false),
+    archiveWarnings: z.array(z.string()).default([]),
     migratedTo: MigratedToMetadataSchema.nullable().default(null),
     event: HandoffEventSchema.nullable().default(null),
     errorCode: CrossHostErrorCodeSchema.nullable().default(null),
@@ -2699,8 +2791,9 @@ export const teamCollabHandoffCrossHostCommitSourceRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostUnlockRpc = defineRpc({
+export const teamCollabHandoffCrossHostUnlockRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_unlock.request",
+  permissions: ["workspace.manage"],
   input: z.object({
     workspaceId: z.string().trim().min(1),
     actorMemberId: z.string().trim().min(1).nullable().optional(),
@@ -2717,8 +2810,9 @@ export const teamCollabHandoffCrossHostUnlockRpc = defineRpc({
   }),
 });
 
-export const teamCollabHandoffCrossHostTransferStartRpc = defineRpc({
+export const teamCollabHandoffCrossHostTransferStartRpc = definePermittedRpc({
   name: "team_collab.handoff.cross_host_transfer_start.request",
+  permissions: ["workspace.write"],
   input: z
     .object({
       workspaceId: z.string().trim().min(1),
@@ -2831,8 +2925,9 @@ export type TeamCollabHandoffCrossHostTransferStartOutput = z.infer<
   typeof teamCollabHandoffCrossHostTransferStartRpc.output
 >;
 
-export const teamCollabSoundEventsSubscription = defineSubscription({
+export const teamCollabSoundEventsSubscription = definePermittedSubscription({
   name: "team_collab.sound.events.subscribe",
+  permissions: ["workspace.read"],
   input: z.object({}),
   event: SoundAlertEventSchema,
 });
@@ -2862,8 +2957,9 @@ export const NamingProjectEntrySchema = z.object({
 });
 export type NamingProjectEntry = z.infer<typeof NamingProjectEntrySchema>;
 
-export const teamCollabNamingStatusRpc = defineRpc({
+export const teamCollabNamingStatusRpc = definePermittedRpc({
   name: "team_collab.naming.status.request",
+  permissions: ["workspace.read"],
   input: z.object({}).optional().default({}),
   output: z.object({
     agentRenameChannel: NamingDeliveryChannelSchema,
@@ -2877,8 +2973,9 @@ export const teamCollabNamingStatusRpc = defineRpc({
 });
 export type TeamCollabNamingStatusOutput = z.infer<typeof teamCollabNamingStatusRpc.output>;
 
-export const teamCollabNamingPreviewRpc = defineRpc({
+export const teamCollabNamingPreviewRpc = definePermittedRpc({
   name: "team_collab.naming.preview.request",
+  permissions: ["workspace.read"],
   input: z.object({
     target: NamingTargetKindSchema,
     prompt: z.string().max(4000).default(""),
@@ -2906,8 +3003,9 @@ export const teamCollabNamingPreviewRpc = defineRpc({
 export type TeamCollabNamingPreviewInput = z.infer<typeof teamCollabNamingPreviewRpc.input>;
 export type TeamCollabNamingPreviewOutput = z.infer<typeof teamCollabNamingPreviewRpc.output>;
 
-export const teamCollabNamingApplyWorkspaceRpc = defineRpc({
+export const teamCollabNamingApplyWorkspaceRpc = definePermittedRpc({
   name: "team_collab.naming.apply_workspace.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().min(1),
     prompt: z.string().max(4000).nullable().optional(),
@@ -2930,8 +3028,9 @@ export type TeamCollabNamingApplyWorkspaceOutput = z.infer<
   typeof teamCollabNamingApplyWorkspaceRpc.output
 >;
 
-export const teamCollabNamingApplyAgentRpc = defineRpc({
+export const teamCollabNamingApplyAgentRpc = definePermittedRpc({
   name: "team_collab.naming.apply_agent.request",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
     prompt: z.string().max(4000).nullable().optional(),
@@ -2951,8 +3050,9 @@ export const teamCollabNamingApplyAgentRpc = defineRpc({
 export type TeamCollabNamingApplyAgentInput = z.infer<typeof teamCollabNamingApplyAgentRpc.input>;
 export type TeamCollabNamingApplyAgentOutput = z.infer<typeof teamCollabNamingApplyAgentRpc.output>;
 
-export const teamCollabNamingLockWorkspaceRpc = defineRpc({
+export const teamCollabNamingLockWorkspaceRpc = definePermittedRpc({
   name: "team_collab.naming.lock_workspace.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceId: z.string().min(1),
     locked: z.boolean(),
@@ -2981,8 +3081,9 @@ export const BatchNamingWorkspaceStatusSchema = z.enum([
 ]);
 export type BatchNamingWorkspaceStatus = z.infer<typeof BatchNamingWorkspaceStatusSchema>;
 
-export const teamCollabNamingBatchWorkspacesRpc = defineRpc({
+export const teamCollabNamingBatchWorkspacesRpc = definePermittedRpc({
   name: "team_collab.naming.batch_workspaces.request",
+  permissions: ["workspace.write"],
   input: z.object({
     workspaceIds: z.array(z.string().min(1)).min(1).max(200),
     forceOverwriteLocked: z.boolean().default(false),
@@ -3012,8 +3113,9 @@ export type TeamCollabNamingBatchWorkspacesOutput = z.infer<
   typeof teamCollabNamingBatchWorkspacesRpc.output
 >;
 
-export const teamCollabModelPricingLookupRpc = defineRpc({
+export const teamCollabModelPricingLookupRpc = definePermittedRpc({
   name: "team_collab.model_pricing.lookup.request",
+  permissions: ["daemon.read", "workspace.read"],
   input: z
     .object({
       query: z.string().max(128).optional().default(""),
@@ -3048,8 +3150,9 @@ export type TeamCollabModelPricingLookupOutput = z.infer<
   typeof teamCollabModelPricingLookupRpc.output
 >;
 
-export const teamCollabModelPricingRefreshRpc = defineRpc({
+export const teamCollabModelPricingRefreshRpc = definePermittedRpc({
   name: "team_collab.model_pricing.refresh.request",
+  permissions: ["daemon.manage"],
   input: z.object({}).optional().default({}),
   output: z.object({
     ok: z.boolean(),
@@ -3062,8 +3165,9 @@ export type TeamCollabModelPricingRefreshOutput = z.infer<
   typeof teamCollabModelPricingRefreshRpc.output
 >;
 
-export const teamCollabUsageBackfillCostRpc = defineRpc({
+export const teamCollabUsageBackfillCostRpc = definePermittedRpc({
   name: "team_collab.usage.backfill_cost.request",
+  permissions: ["daemon.manage"],
   input: z
     .object({
       dryRun: z.boolean().optional().default(false),
@@ -3081,8 +3185,10 @@ export type TeamCollabUsageBackfillCostOutput = z.infer<
   typeof teamCollabUsageBackfillCostRpc.output
 >;
 
+export * from "./model-routing.js";
 export * from "./bots.js";
 export * from "./bot-tasks.js";
+export * from "./decision-proxy.js";
 export * from "./bot-graph-model.js";
 export * from "./bot-contracts.js";
 export * from "./member-prefs.js";

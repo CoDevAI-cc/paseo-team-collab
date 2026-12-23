@@ -12,6 +12,7 @@ import {
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
@@ -21,6 +22,7 @@ import {
   decodeCrossHostChunkFrame,
   encodeCrossHostChunkFrame,
   normalizeTeamSlug,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
   sanitizeCrossHostCollaborationSummaryFields,
@@ -74,6 +76,10 @@ import {
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import {
+  archiveWorkspaceWithOptions,
+  verifyWorkspaceArchiveResult,
+} from "../shared/batch-archive.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
   extractMessageText,
@@ -2035,6 +2041,11 @@ export class CrossHostHandoffCoordinator {
           const sanitizedNote = sanitizeWorkspaceNoteInput(input.collaboration.note);
           const sanitizedIcon = sanitizeWorkspaceIconInput(input.collaboration.icon);
           const sanitizedColor = sanitizeWorkspaceColorInput(input.collaboration.color);
+          const sanitizedDispatchedBot = parseWorkspaceDispatchedBotMetadata(
+            input.collaboration.dispatchedBot
+              ? { [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: input.collaboration.dispatchedBot }
+              : null,
+          );
 
           let branchPlan: CrossHostBranchPlan;
           if (createdNewProject) {
@@ -2152,6 +2163,8 @@ export class CrossHostHandoffCoordinator {
                         [TEAM_COLLAB_NOTE_META_KEY]: prevMeta[TEAM_COLLAB_NOTE_META_KEY] ?? null,
                         [TEAM_COLLAB_ICON_META_KEY]: prevMeta[TEAM_COLLAB_ICON_META_KEY] ?? null,
                         [TEAM_COLLAB_COLOR_META_KEY]: prevMeta[TEAM_COLLAB_COLOR_META_KEY] ?? null,
+                        [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]:
+                          prevMeta[TEAM_COLLAB_DISPATCHED_BOT_META_KEY] ?? null,
                       } as Parameters<typeof handle.setMetadata>[0])
                       .catch(() => {});
                   }
@@ -2179,6 +2192,7 @@ export class CrossHostHandoffCoordinator {
                     note: sanitizedNote,
                     icon: sanitizedIcon,
                     color: sanitizedColor,
+                    ...(sanitizedDispatchedBot ? { dispatchedBot: sanitizedDispatchedBot } : {}),
                   },
                   paseo,
                 );
@@ -2241,6 +2255,10 @@ export class CrossHostHandoffCoordinator {
           if (sanitizedNote) metadata[TEAM_COLLAB_NOTE_META_KEY] = sanitizedNote;
           if (sanitizedIcon) metadata[TEAM_COLLAB_ICON_META_KEY] = sanitizedIcon;
           if (sanitizedColor) metadata[TEAM_COLLAB_COLOR_META_KEY] = sanitizedColor;
+          if (sanitizedDispatchedBot) {
+            metadata[TEAM_COLLAB_DISPATCHED_BOT_META_KEY] =
+              sanitizedDispatchedBot as WorkspaceCreateMeta[string];
+          }
 
           const createdHandle = await paseo.workspaces.create({
             source: {
@@ -2371,8 +2389,10 @@ export class CrossHostHandoffCoordinator {
       createdCloneDir: string | null;
     },
   ): Promise<void> {
-    if (params.createdWorkspaceId && paseo?.workspaces?.archive) {
-      await paseo.workspaces.archive(params.createdWorkspaceId).catch(() => {});
+    if (params.createdWorkspaceId) {
+      await archiveWorkspaceWithOptions(paseo?.workspaces, params.createdWorkspaceId, {
+        force: true,
+      }).catch(() => {});
     }
     await rollbackGitLanding({
       repoRoot: params.repoRoot,
@@ -3369,6 +3389,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: existingCommit.workspaceId,
         transferId: existingCommit.transferId,
         archived: existingCommit.archived,
+        archiveWarnings: [],
         migratedTo: existingCommit.migratedTo,
         event: existingCommit.event,
         errorCode: null,
@@ -3383,6 +3404,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: "not_git_repository",
@@ -3397,6 +3419,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: existingMigratedTo,
         event: null,
         errorCode: "already_migrated",
@@ -3412,6 +3435,7 @@ export class CrossHostHandoffCoordinator {
         workspaceId: input.workspaceId,
         transferId: input.transferId,
         archived: false,
+        archiveWarnings: [],
         migratedTo: null,
         event: null,
         errorCode: eligibility.errorCode,
@@ -3433,6 +3457,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: lockedExistingCommit.workspaceId,
             transferId: lockedExistingCommit.transferId,
             archived: lockedExistingCommit.archived,
+            archiveWarnings: [],
             migratedTo: lockedExistingCommit.migratedTo,
             event: lockedExistingCommit.event,
             errorCode: null,
@@ -3448,6 +3473,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: latestMigratedTo,
             event: null,
             errorCode: "already_migrated",
@@ -3462,6 +3488,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: null,
             event: null,
             errorCode: currentDigest.errorCode,
@@ -3478,6 +3505,7 @@ export class CrossHostHandoffCoordinator {
             workspaceId: input.workspaceId,
             transferId: input.transferId,
             archived: false,
+            archiveWarnings: [],
             migratedTo: null,
             event: null,
             errorCode: "source_modified_during_transfer",
@@ -3598,9 +3626,18 @@ export class CrossHostHandoffCoordinator {
         }
 
         let archived = false;
-        if (input.archiveSource && paseo?.workspaces?.archive) {
-          await paseo.workspaces.archive(input.workspaceId);
-          archived = true;
+        let archiveWarnings: string[] = [];
+        if (input.archiveSource && typeof paseo?.workspaces?.archive === "function") {
+          const archiveRes = await archiveWorkspaceWithOptions(paseo.workspaces, input.workspaceId);
+          const verification = verifyWorkspaceArchiveResult(archiveRes);
+          if (verification.ok) {
+            archived = true;
+          } else {
+            archived = false;
+            archiveWarnings = verification.warnings?.length
+              ? verification.warnings
+              : [verification.error];
+          }
         }
 
         this.usageLedger.saveCrossHostSourceCommit({
@@ -3618,6 +3655,7 @@ export class CrossHostHandoffCoordinator {
           workspaceId: input.workspaceId,
           transferId: input.transferId,
           archived,
+          archiveWarnings,
           migratedTo,
           event,
           errorCode: null,
@@ -4041,6 +4079,7 @@ export class CrossHostHandoffCoordinator {
               | string
               | undefined,
           ),
+          dispatchedBot: parseWorkspaceDispatchedBotMetadata(params.snap.metadata),
           handoffNote: input.note ?? null,
           checklist: input.checklist !== undefined ? input.checklist : (events[0]?.checklist ?? []),
           actorMemberId: actorMember?.id ?? input.actorMemberId ?? null,
@@ -4244,6 +4283,9 @@ export class CrossHostHandoffCoordinator {
         branchResolution: importResult.branchResolution,
         sourceCommitted: true,
         sourceArchived: commitRes.archived,
+        ...(commitRes.archiveWarnings.length > 0
+          ? { archiveWarnings: commitRes.archiveWarnings }
+          : {}),
         migratedTo: commitRes.migratedTo,
         ...(importResult.launchedAgentIds
           ? { launchedAgentIds: importResult.launchedAgentIds }

@@ -2,8 +2,16 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   BotEventKindSchema,
+  BotGraphTopologyBotNodeSchema,
+  BotGuardrailsSchema,
+  DEFAULT_BOT_GUARDRAILS,
+  computeThreadAutoArchiveAt,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
+  DEFAULT_DECISION_PROXY_POLICY,
+  isBotWithinQuietHours,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
@@ -12,6 +20,10 @@ import {
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
+  deriveBotTaskThreadLifecycleState,
+  isThreadTaskCooldownElapsed,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  resolveEffectiveTaskAutoArchiveHours,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
   SidebarFieldPlacementsSchema,
@@ -63,6 +75,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: "alice",
       groupBy: "owner",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       densityMode: "standard",
       labelLimit: "2",
@@ -98,7 +111,9 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
@@ -115,6 +130,12 @@ describe("persisted settings schemas & evolution guards", () => {
     });
     expect(parsedLabelGroup.groupBy).toBe("label");
     expect(parsedLabelGroup.sectionAgeLimitDays).toBe(30);
+
+    const parsedBotGroup = SidebarDevicePreferencesSchema.parse({
+      groupBy: "bot",
+    });
+    expect(parsedBotGroup.groupBy).toBe("bot");
+    expect(sidebarDevicePreferencesSettings.version).toBe(1);
 
     const parsedInvalidAge = SidebarDevicePreferencesSchema.parse({
       sectionAgeLimitDays: 999,
@@ -161,6 +182,7 @@ describe("persisted settings schemas & evolution guards", () => {
       draftByThread: { "m4:bot-1:thr_1": "hello" },
       inspectorTabByBot: {},
       splitWidth: 1200,
+      showHiddenBots: false,
     });
 
     const parsedValidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
@@ -176,6 +198,7 @@ describe("persisted settings schemas & evolution guards", () => {
       draftByThread: { "m4:bot-1:thr_1": "hello" },
       inspectorTabByBot: { "m4:bot-1": "tasks", "m4:bot-2": "memory" },
       splitWidth: 960,
+      showHiddenBots: false,
     });
   });
 
@@ -214,11 +237,14 @@ describe("persisted settings schemas & evolution guards", () => {
       auditRetentionDays: 180,
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,
+      decisionProxy: DEFAULT_DECISION_PROXY_POLICY,
+      botThreadTaskAutoArchiveHours: 24,
       soundAlerts: DEFAULT_HOST_SOUND_ALERT_SETTINGS,
       naming: DEFAULT_HOST_NAMING_SETTINGS,
       modelsDevEnabled: true,
       modelsDevEndpointUrl: "https://models.dev/api.json",
       modelsDevPriceOverrides: [],
+      modelRouting: DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({
@@ -273,6 +299,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: null,
       groupBy: "project",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       pinnedKeys: [],
       pinnedOrder: [],
@@ -312,18 +339,50 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
     const parsedFallbackGraph = SidebarDevicePreferencesSchema.parse({
       botGraphShowHistory30d: "invalid",
     });
-    expect(parsedFallbackGraph.botGraphShowHistory30d).toBe(true);
+    expect(parsedFallbackGraph.botGraphShowHistory30d).toBe(false);
+    const parsedEnabledGraph = SidebarDevicePreferencesSchema.parse({
+      botGraphShowHistory30d: true,
+    });
+    expect(parsedEnabledGraph.botGraphShowHistory30d).toBe(true);
     const parsedDisabledGraph = SidebarDevicePreferencesSchema.parse({
       botGraphShowHistory30d: false,
     });
     expect(parsedDisabledGraph.botGraphShowHistory30d).toBe(false);
+
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: { "host-1": ["r1", "r2", "r3"] },
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({ "host-1": ["r1", "r2", "r3"] });
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: {
+          "host-1": ["r1", "r2", "r3", "r4", "r5", "r6", "r7"],
+        },
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({});
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: "invalid",
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({});
+
+    expect(SidebarDevicePreferencesSchema.parse({}).showTasksHeaderButton).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ showTasksHeaderButton: "yes" }).showTasksHeaderButton,
+    ).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ showTasksHeaderButton: true }).showTasksHeaderButton,
+    ).toBe(true);
 
     // Completely non-object customFields falls back cleanly to defaults
     const parsedNonObjectCustomFields = SidebarDevicePreferencesSchema.parse({
@@ -375,6 +434,8 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphLastRootTaskIdsByHost: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
@@ -715,5 +776,224 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedBots.bots[0]?.planGateEnabled).toBe(true);
     expect(BotEventKindSchema.safeParse("handoff.claim").success).toBe(true);
     expect(BotEventKindSchema.safeParse("permission.waiting").success).toBe(true);
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        groupBy: "status",
+        sortBy: "name",
+      }).sortDirection,
+    ).toBe("asc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "desc",
+      }).sortDirection,
+    ).toBe("desc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "random",
+      }).sortDirection,
+    ).toBe("asc");
+  });
+
+  it("parses BotGuardrailsSchema reconcile and quietHours fields with safe fallbacks", () => {
+    expect(BotGuardrailsSchema.parse({})).toEqual(DEFAULT_BOT_GUARDRAILS);
+    expect(DEFAULT_BOT_GUARDRAILS.taskReconcileGraceMinutes).toBe(10);
+
+    const disabled = BotGuardrailsSchema.parse({ taskReconcileGraceMinutes: 0 });
+    expect(disabled.taskReconcileGraceMinutes).toBe(0);
+
+    const bad = BotGuardrailsSchema.parse({
+      taskReconcileGraceMinutes: -5,
+      quietHoursStart: "25:99",
+      quietHoursEnd: "08:00",
+    });
+    expect(bad.taskReconcileGraceMinutes).toBe(10);
+    expect(bad.quietHoursStart).toBeUndefined();
+    expect(bad.quietHoursEnd).toBe("08:00");
+
+    const utcLate = new Date("2026-12-14T23:15:00.000Z");
+    const utcNoon = new Date("2026-12-14T12:15:00.000Z");
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: {
+            ...DEFAULT_BOT_GUARDRAILS,
+            quietHoursStart: "22:00",
+            quietHoursEnd: "08:00",
+            quietHoursTimezone: "UTC",
+          },
+          schedules: [],
+        },
+        utcLate,
+      ),
+    ).toBe(true);
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: {
+            ...DEFAULT_BOT_GUARDRAILS,
+            quietHoursStart: "22:00",
+            quietHoursEnd: "08:00",
+            quietHoursTimezone: "UTC",
+          },
+          schedules: [],
+        },
+        utcNoon,
+      ),
+    ).toBe(false);
+    // Falls back to enabled schedule quietHours when bot-level quietHours are unset
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: DEFAULT_BOT_GUARDRAILS,
+          schedules: [
+            {
+              id: "sch-q",
+              name: "Quiet Sched",
+              kind: "interval",
+              intervalMinutes: 60,
+              prompt: "Sweep",
+              threadMode: "dedicated",
+              enabled: true,
+              quietHoursStart: "22:00",
+              quietHoursEnd: "08:00",
+              timezone: "UTC",
+            },
+          ],
+        },
+        utcLate,
+      ),
+    ).toBe(true);
+  });
+
+  it("supports botThreadTaskAutoArchiveHours at v1 and Bot-level taskAutoArchiveHours override helpers", () => {
+    expect(teamCollabSettings.version).toBe(1);
+    expect(DEFAULT_TEAM_COLLAB_SETTINGS.botThreadTaskAutoArchiveHours).toBe(24);
+    expect(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS).toBe(24);
+    expect(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS).toBe(720);
+
+    expect(TeamCollabSettingsSchema.parse({}).botThreadTaskAutoArchiveHours).toBe(24);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 0 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(0);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 720 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(720);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: -5 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(24);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 999 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(24);
+
+    expect(BotGuardrailsSchema.parse({}).taskAutoArchiveHours).toBeUndefined();
+    expect(
+      BotGuardrailsSchema.parse({ taskAutoArchiveHours: null }).taskAutoArchiveHours,
+    ).toBeNull();
+    expect(BotGuardrailsSchema.parse({ taskAutoArchiveHours: 0 }).taskAutoArchiveHours).toBe(0);
+    expect(BotGuardrailsSchema.parse({ taskAutoArchiveHours: 48 }).taskAutoArchiveHours).toBe(48);
+
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: undefined }, 12)).toBe(12);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: null }, 12)).toBe(12);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: 0 }, 12)).toBe(0);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: 48 }, 0)).toBe(48);
+
+    const baseIso = "2026-12-18T10:00:00.000Z";
+    expect(computeThreadAutoArchiveAt(baseIso, 0)).toBeNull();
+    expect(computeThreadAutoArchiveAt(baseIso, 24)).toBe("2026-12-19T10:00:00.000Z");
+    expect(isThreadTaskCooldownElapsed(baseIso, 24, Date.parse("2026-12-19T09:59:59.000Z"))).toBe(
+      false,
+    );
+    expect(isThreadTaskCooldownElapsed(baseIso, 24, Date.parse("2026-12-19T10:00:00.000Z"))).toBe(
+      true,
+    );
+    expect(isThreadTaskCooldownElapsed(baseIso, 0, Date.parse("2026-12-25T10:00:00.000Z"))).toBe(
+      false,
+    );
+
+    const baseThread = {
+      threadId: "thr_1",
+      title: "Feature A",
+      kind: "human" as const,
+      isPrimary: false,
+      pinnedAt: null,
+      archivedAt: null,
+    };
+    expect(deriveBotTaskThreadLifecycleState({ thread: baseThread, allTasksTerminal: true })).toBe(
+      "ready_to_archive",
+    );
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, isPrimary: true },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, pinnedAt: baseIso },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, kind: "delegation" },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, archivedAt: baseIso },
+        allTasksTerminal: true,
+      }),
+    ).toBe("archived");
+  });
+
+  it("defaults legacy bot, device UI, and topology node payloads without hidden/showHiddenBots to false at v1", () => {
+    expect(teamBotsSettings.version).toBe(1);
+    const parsedLegacyBots = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "legacy-bg-bot",
+          name: "Legacy Bot",
+          ownerMemberId: "jerry",
+          scope: "team",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(parsedLegacyBots.bots[0]?.hidden).toBe(false);
+
+    expect(sidebarDevicePreferencesSettings.version).toBe(1);
+    const parsedLegacyDevice = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: {},
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 980,
+      },
+    });
+    expect(parsedLegacyDevice.botWorkbenchUi.showHiddenBots).toBe(false);
+    expect(parsedLegacyDevice.botWorkbenchUi.splitWidth).toBe(980);
+
+    const parsedShowHidden = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: { showHiddenBots: true },
+    });
+    expect(parsedShowHidden.botWorkbenchUi.showHiddenBots).toBe(true);
+
+    const parsedInvalidShowHidden = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: { showHiddenBots: "yes" },
+    });
+    expect(parsedInvalidShowHidden.botWorkbenchUi.showHiddenBots).toBe(false);
+
+    const parsedLegacyNode = BotGraphTopologyBotNodeSchema.parse({
+      nodeKey: "bot:legacy-bg-bot",
+      botId: "legacy-bg-bot",
+      name: "Legacy Bot",
+    });
+    expect(parsedLegacyNode.hidden).toBe(false);
   });
 });

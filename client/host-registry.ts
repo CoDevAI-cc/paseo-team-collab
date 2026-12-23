@@ -28,8 +28,21 @@ import type {
   TeamCollabBotsDeleteOutput,
   TeamCollabBotsEnsurePrimaryInput,
   TeamCollabBotsEnsurePrimaryOutput,
+  TeamCollabBotsEvolutionBatchAcceptInput,
+  TeamCollabBotsEvolutionBatchAcceptOutput,
+  TeamCollabBotsEvolutionListPendingInput,
+  TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabBotsEvolutionResolveInput,
   TeamCollabBotsEvolutionResolveOutput,
+  TeamCollabBotsHubBlueprintApplyInput,
+  TeamCollabBotsHubBlueprintApplyOutput,
+  TeamCollabBotsHubBlueprintPreviewInput,
+  TeamCollabBotsHubBlueprintPreviewOutput,
+  TeamCollabBotsHubDetachInput,
+  TeamCollabBotsHubDetachOutput,
+  TeamCollabBotsHubPromoteSkillInput,
+  TeamCollabBotsHubPromoteSkillOutput,
+  BotEvolutionTarget,
   TeamCollabBotsGetInput,
   TeamCollabBotsGetOutput,
   TeamCollabBotsGuardrailResetInput,
@@ -37,6 +50,7 @@ import type {
   TeamCollabBotsInboxInput,
   TeamCollabBotsInboxOutput,
   BotGraphViewMode,
+  BotTaskListDirection,
   BotWorkbenchInspectorTab,
   TeamCollabBotsKnowledgeDeleteInput,
   TeamCollabBotsKnowledgeDeleteOutput,
@@ -198,7 +212,10 @@ export interface TeamCollabHostEntry {
     workspaceId: string,
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
-  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchSnapshot(
+    workspaceIds?: string[],
+    options?: { actorMemberId?: string | null },
+  ): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
@@ -367,6 +384,22 @@ export interface TeamCollabHostEntry {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  previewHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintPreviewInput,
+  ): Promise<TeamCollabBotsHubBlueprintPreviewOutput>;
+  applyHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintApplyInput,
+  ): Promise<TeamCollabBotsHubBlueprintApplyOutput>;
+  detachHubBinding?(input: TeamCollabBotsHubDetachInput): Promise<TeamCollabBotsHubDetachOutput>;
+  promoteHubSkill?(
+    input: TeamCollabBotsHubPromoteSkillInput,
+  ): Promise<TeamCollabBotsHubPromoteSkillOutput>;
+  listPendingBotEvolutions?(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  batchAcceptBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -374,18 +407,26 @@ export interface TeamCollabHostEntry {
   openBotWorkbench?(params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }): void;
   openBotGraph?(params: {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    rootTaskIds?: string[];
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
+  }): void;
+  openBotLearning?(params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: BotEvolutionTarget;
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
@@ -402,6 +443,7 @@ export interface TeamCollabHostEntry {
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
+  latestSnapshotActorKey?: string | null;
 }
 
 export interface RegisterTeamCollabHostInput {
@@ -410,7 +452,10 @@ export interface RegisterTeamCollabHostInput {
     workspaceId: string,
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
-  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchSnapshot(
+    workspaceIds?: string[],
+    options?: { actorMemberId?: string | null },
+  ): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
@@ -579,6 +624,22 @@ export interface RegisterTeamCollabHostInput {
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
+  previewHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintPreviewInput,
+  ): Promise<TeamCollabBotsHubBlueprintPreviewOutput>;
+  applyHubBlueprint?(
+    input: TeamCollabBotsHubBlueprintApplyInput,
+  ): Promise<TeamCollabBotsHubBlueprintApplyOutput>;
+  detachHubBinding?(input: TeamCollabBotsHubDetachInput): Promise<TeamCollabBotsHubDetachOutput>;
+  promoteHubSkill?(
+    input: TeamCollabBotsHubPromoteSkillInput,
+  ): Promise<TeamCollabBotsHubPromoteSkillOutput>;
+  listPendingBotEvolutions?(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  batchAcceptBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -586,18 +647,26 @@ export interface RegisterTeamCollabHostInput {
   openBotWorkbench?(params: {
     hostId?: string;
     botId: string;
+    botName?: string;
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }): void;
   openBotGraph?(params: {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    rootTaskIds?: string[];
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
+  }): void;
+  openBotLearning?(params?: {
+    hostId?: string | null;
+    actorMemberId?: string | null;
+    target?: BotEvolutionTarget;
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
@@ -614,13 +683,17 @@ export interface RegisterTeamCollabHostInput {
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
+  latestSnapshotActorKey?: string | null;
 }
 
 export interface TeamCollabHostRegistration {
   readonly instanceId: string;
   readonly entry: TeamCollabHostEntry;
   setHostId(hostId: string | null): void;
-  setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null): void;
+  setLatestSnapshot(
+    snapshot: TeamCollabSidebarSnapshotOutput | null,
+    options?: { actorMemberId?: string | null },
+  ): void;
   dispose(): void;
 }
 
@@ -678,8 +751,15 @@ export interface FocusBotTaskRequest {
   readonly hostId: string;
   readonly botId: string;
   readonly taskId: string;
+  readonly direction?: BotTaskListDirection;
   readonly seq: number;
 }
+
+export interface OpenBotInboxRequest {
+  readonly focusInterventionKey?: string | null;
+}
+
+const EMPTY_BOT_SUMMARIES: readonly BotRuntimeSummary[] = Object.freeze([]);
 
 interface GlobalRegistryV1State {
   version: 1;
@@ -701,6 +781,15 @@ interface GlobalRegistryV1State {
   botTaskChangeListeners?: Set<() => void>;
   focusBotTaskListeners?: Set<(req: FocusBotTaskRequest) => void>;
   pendingFocusBotTask?: FocusBotTaskRequest | null;
+  openBotInboxListeners?: Set<(req: OpenBotInboxRequest) => void>;
+  sharedBotSummaries?: readonly BotRuntimeSummary[];
+  sharedBotSummariesUpdatedAtMs?: number;
+  sharedBotSummariesListeners?: Set<() => void>;
+  sharedBotSummariesRefreshSeq?: number;
+  sharedBotSummariesInFlight?: Promise<readonly BotRuntimeSummary[]> | null;
+  preferredSnapshotActorMemberId?: string | null;
+  botNameCache?: Map<string, string>;
+  botNameFallbackCache?: Map<string, string>;
 }
 
 interface GlobalRegistryContainer {
@@ -752,8 +841,17 @@ function getRegistryState(): GlobalRegistryV1State {
       activeBot: null,
       activeBotListeners: new Set(),
       botChangeListeners: new Set(),
+      preferredSnapshotActorMemberId: null,
+      botNameCache: new Map(),
+      botNameFallbackCache: new Map(),
     };
   } else {
+    if (!(container.v1.botNameCache instanceof Map)) {
+      container.v1.botNameCache = new Map();
+    }
+    if (!(container.v1.botNameFallbackCache instanceof Map)) {
+      container.v1.botNameFallbackCache = new Map();
+    }
     if (!(container.v1.crossHostCapabilities instanceof Map)) {
       container.v1.crossHostCapabilities = new Map();
     }
@@ -783,6 +881,21 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (!(container.v1.focusBotTaskListeners instanceof Set)) {
       container.v1.focusBotTaskListeners = new Set();
+    }
+    if (!(container.v1.openBotInboxListeners instanceof Set)) {
+      container.v1.openBotInboxListeners = new Set();
+    }
+    if (!Array.isArray(container.v1.sharedBotSummaries)) {
+      container.v1.sharedBotSummaries = EMPTY_BOT_SUMMARIES;
+    }
+    if (typeof container.v1.sharedBotSummariesUpdatedAtMs !== "number") {
+      container.v1.sharedBotSummariesUpdatedAtMs = 0;
+    }
+    if (!(container.v1.sharedBotSummariesListeners instanceof Set)) {
+      container.v1.sharedBotSummariesListeners = new Set();
+    }
+    if (typeof container.v1.sharedBotSummariesRefreshSeq !== "number") {
+      container.v1.sharedBotSummariesRefreshSeq = 0;
     }
   }
   return container.v1;
@@ -932,12 +1045,23 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
       ? { batchArchiveBotThreads: entry.batchArchiveBotThreads }
       : {}),
     ...(entry.resolveBotEvolution ? { resolveBotEvolution: entry.resolveBotEvolution } : {}),
+    ...(entry.previewHubBlueprint ? { previewHubBlueprint: entry.previewHubBlueprint } : {}),
+    ...(entry.applyHubBlueprint ? { applyHubBlueprint: entry.applyHubBlueprint } : {}),
+    ...(entry.detachHubBinding ? { detachHubBinding: entry.detachHubBinding } : {}),
+    ...(entry.promoteHubSkill ? { promoteHubSkill: entry.promoteHubSkill } : {}),
+    ...(entry.listPendingBotEvolutions
+      ? { listPendingBotEvolutions: entry.listPendingBotEvolutions }
+      : {}),
+    ...(entry.batchAcceptBotEvolutions
+      ? { batchAcceptBotEvolutions: entry.batchAcceptBotEvolutions }
+      : {}),
     ...(entry.optimizeText ? { optimizeText: entry.optimizeText } : {}),
     ...(entry.listProviders ? { listProviders: entry.listProviders } : {}),
     ...(entry.listProviderModels ? { listProviderModels: entry.listProviderModels } : {}),
     ...(entry.refreshProviders ? { refreshProviders: entry.refreshProviders } : {}),
     ...(entry.openBotWorkbench ? { openBotWorkbench: entry.openBotWorkbench } : {}),
     ...(entry.openBotGraph ? { openBotGraph: entry.openBotGraph } : {}),
+    ...(entry.openBotLearning ? { openBotLearning: entry.openBotLearning } : {}),
     ...(entry.getBotTopology ? { getBotTopology: entry.getBotTopology } : {}),
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
@@ -949,7 +1073,63 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.getAgentBots ? { getAgentBots: entry.getAgentBots } : {}),
     ...(entry.setAgentBots ? { setAgentBots: entry.setAgentBots } : {}),
     latestSnapshot: entry.latestSnapshot,
+    ...(entry.latestSnapshotActorKey !== undefined
+      ? { latestSnapshotActorKey: entry.latestSnapshotActorKey }
+      : {}),
   });
+}
+
+function makeBotNameCacheKey(hostId: string, botId: string): string {
+  return `${hostId}\u0000${botId}`;
+}
+
+export function cacheBotName(
+  hostId: string | undefined | null,
+  botId: string,
+  name: string | undefined | null,
+): void {
+  const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+  const cleanName = typeof name === "string" ? name.trim() : "";
+  if (!cleanBotId || !cleanName) {
+    return;
+  }
+  const state = getRegistryState();
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (cleanHostId) {
+    state.botNameCache!.set(makeBotNameCacheKey(cleanHostId, cleanBotId), cleanName);
+  }
+  state.botNameFallbackCache!.set(cleanBotId, cleanName);
+}
+
+export function getCachedBotName(hostId: string | undefined | null, botId: string): string | null {
+  const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+  if (!cleanBotId) {
+    return null;
+  }
+  const state = getRegistryState();
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (cleanHostId) {
+    const exact = state.botNameCache!.get(makeBotNameCacheKey(cleanHostId, cleanBotId));
+    if (exact) {
+      return exact;
+    }
+  }
+  return state.botNameFallbackCache!.get(cleanBotId) ?? null;
+}
+
+export function clearCachedBotNames(): void {
+  const state = getRegistryState();
+  state.botNameCache?.clear();
+  state.botNameFallbackCache?.clear();
+}
+
+export function setPreferredSnapshotActorMemberId(actorMemberId: string | null): void {
+  const state = getRegistryState();
+  state.preferredSnapshotActorMemberId = actorMemberId;
+}
+
+export function getPreferredSnapshotActorMemberId(): string | null {
+  return getRegistryState().preferredSnapshotActorMemberId ?? null;
 }
 
 function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
@@ -959,7 +1139,8 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
     if (
       prevFrozen &&
       prevFrozen.hostId === record.entry.hostId &&
-      prevFrozen.latestSnapshot === record.entry.latestSnapshot
+      prevFrozen.latestSnapshot === record.entry.latestSnapshot &&
+      prevFrozen.latestSnapshotActorKey === record.entry.latestSnapshotActorKey
     ) {
       nextList.push(prevFrozen);
     } else {
@@ -997,12 +1178,14 @@ function mergePartialSnapshot(
   );
   const guardMap = new Map(previous.workspaceGuards.map((g) => [g.workspaceId, g]));
   const handoffMap = new Map((previous.handoffs ?? []).map((h) => [h.workspaceId, h]));
+  const botMap = new Map((previous.workspaceBots ?? []).map((b) => [b.workspaceId, b]));
 
   for (const id of updatedIds) {
     usageMap.delete(id);
     interactionMap.delete(id);
     guardMap.delete(id);
     handoffMap.delete(id);
+    botMap.delete(id);
   }
   for (const u of incoming.workspaceUsage) {
     usageMap.set(u.workspaceId, u);
@@ -1016,6 +1199,9 @@ function mergePartialSnapshot(
   for (const h of incoming.handoffs ?? []) {
     handoffMap.set(h.workspaceId, h);
   }
+  for (const b of incoming.workspaceBots ?? []) {
+    botMap.set(b.workspaceId, b);
+  }
 
   const mergedBudgetStatuses = incoming.budgetStatuses ?? previous.budgetStatuses;
   const mergedHandoffs =
@@ -1026,6 +1212,11 @@ function mergePartialSnapshot(
     incoming.workspaceInteractions !== undefined || previous.workspaceInteractions !== undefined
       ? Array.from(interactionMap.values())
       : undefined;
+  const mergedWorkspaceBots =
+    incoming.workspaceBots !== undefined || previous.workspaceBots !== undefined
+      ? Array.from(botMap.values())
+      : undefined;
+  const mergedBotCatalog = incoming.botCatalog ?? previous.botCatalog;
   const mergedLabelColors = incoming.labelColors ?? previous.labelColors;
   const mergedSavedViews = incoming.savedViews ?? previous.savedViews;
   const mergedMemberPrefs = incoming.memberPrefs ?? previous.memberPrefs;
@@ -1040,6 +1231,8 @@ function mergePartialSnapshot(
     workspaceGuards: Array.from(guardMap.values()),
     ...(mergedBudgetStatuses !== undefined ? { budgetStatuses: mergedBudgetStatuses } : {}),
     ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),
+    ...(mergedWorkspaceBots !== undefined ? { workspaceBots: mergedWorkspaceBots } : {}),
+    ...(mergedBotCatalog !== undefined ? { botCatalog: mergedBotCatalog } : {}),
     ...(mergedLabelColors !== undefined ? { labelColors: mergedLabelColors } : {}),
     ...(mergedSavedViews !== undefined ? { savedViews: mergedSavedViews } : {}),
     ...(mergedMemberPrefs !== undefined ? { memberPrefs: mergedMemberPrefs } : {}),
@@ -1053,18 +1246,40 @@ export function registerTeamCollabHost(
   const order = ++state.nextSeq;
   const instanceId = `host_inst_${order}`;
   let disposed = false;
-  let inFlightFullSnapshot: Promise<TeamCollabSidebarSnapshotOutput> | null = null;
+  let snapshotRequestSeq = 0;
+  let lastAppliedSeq = 0;
+  const inFlightFullSnapshots = new Map<string, Promise<TeamCollabSidebarSnapshotOutput>>();
   const inFlightPartialSnapshots = new Map<string, Promise<TeamCollabSidebarSnapshotOutput>>();
 
   const runFetchSnapshot = async (
-    workspaceIds?: string[],
+    workspaceIds: string[] | undefined,
+    actorMemberId: string | null,
+    actorKey: string,
+    passOptions: boolean,
   ): Promise<TeamCollabSidebarSnapshotOutput> => {
-    const snap = await input.fetchSnapshot(workspaceIds);
+    const reqSeq = ++snapshotRequestSeq;
+    const snap = passOptions
+      ? await input.fetchSnapshot(workspaceIds, { actorMemberId })
+      : await input.fetchSnapshot(workspaceIds);
+    if (snap?.botCatalog) {
+      const snapHostId = snap.hostId || entry.hostId;
+      snap.botCatalog.forEach((item) => {
+        cacheBotName(snapHostId, item.botId, item.name);
+      });
+    }
     if (!disposed) {
+      if (reqSeq < lastAppliedSeq) {
+        return snap;
+      }
+      lastAppliedSeq = reqSeq;
       let changed = false;
       if (entry.hostId === null && snap.hostId) {
         entry.hostId = snap.hostId;
         clearHostCrossHostCapability(state, snap.hostId);
+        changed = true;
+      }
+      if (entry.latestSnapshotActorKey !== actorKey) {
+        entry.latestSnapshotActorKey = actorKey;
         changed = true;
       }
       const nextSnapshot = mergePartialSnapshot(entry.latestSnapshot, snap, workspaceIds);
@@ -1079,33 +1294,51 @@ export function registerTeamCollabHost(
     return snap;
   };
 
+  let initialActorKey: string | null = null;
+  if (input.latestSnapshotActorKey !== undefined) {
+    initialActorKey = input.latestSnapshotActorKey;
+  } else if (input.latestSnapshot) {
+    initialActorKey = "";
+  }
   const entry: TeamCollabHostEntry = {
     hostId: input.hostId,
     latestSnapshot: input.latestSnapshot ?? null,
+    latestSnapshotActorKey: initialActorKey,
     assignWorkspace: (workspaceId, memberId) => input.assignWorkspace(workspaceId, memberId),
-    fetchSnapshot: (workspaceIds) => {
+    fetchSnapshot: (workspaceIds, options) => {
+      const preferredActor = state.preferredSnapshotActorMemberId ?? null;
+      const effectiveActor =
+        options?.actorMemberId !== undefined ? options.actorMemberId : preferredActor;
+      const actorKey = (effectiveActor ?? "").trim().toLowerCase();
+      const passOptions = options !== undefined || preferredActor !== null;
+
       if (workspaceIds === undefined) {
-        if (inFlightFullSnapshot) {
-          return inFlightFullSnapshot;
+        const existingFull = inFlightFullSnapshots.get(actorKey);
+        if (existingFull) {
+          return existingFull;
         }
-        const promise = runFetchSnapshot(undefined).finally(() => {
-          if (inFlightFullSnapshot === promise) {
-            inFlightFullSnapshot = null;
-          }
-        });
-        inFlightFullSnapshot = promise;
+        const promise = runFetchSnapshot(undefined, effectiveActor, actorKey, passOptions).finally(
+          () => {
+            if (inFlightFullSnapshots.get(actorKey) === promise) {
+              inFlightFullSnapshots.delete(actorKey);
+            }
+          },
+        );
+        inFlightFullSnapshots.set(actorKey, promise);
         return promise;
       }
-      const key = [...workspaceIds].sort().join("\u0000");
+      const key = `${actorKey}\u0001${[...workspaceIds].sort().join("\u0000")}`;
       const existing = inFlightPartialSnapshots.get(key);
       if (existing) {
         return existing;
       }
-      const promise = runFetchSnapshot(workspaceIds).finally(() => {
-        if (inFlightPartialSnapshots.get(key) === promise) {
-          inFlightPartialSnapshots.delete(key);
-        }
-      });
+      const promise = runFetchSnapshot(workspaceIds, effectiveActor, actorKey, passOptions).finally(
+        () => {
+          if (inFlightPartialSnapshots.get(key) === promise) {
+            inFlightPartialSnapshots.delete(key);
+          }
+        },
+      );
       inFlightPartialSnapshots.set(key, promise);
       return promise;
     },
@@ -1291,9 +1524,33 @@ export function registerTeamCollabHost(
       : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
-    ...(input.listBots ? { listBots: (i) => input.listBots!(i) } : {}),
+    ...(input.listBots
+      ? {
+          listBots: async (i) => {
+            const res = await input.listBots!(i);
+            (res?.bots ?? []).forEach((item) => {
+              cacheBotName(item.hostId || res?.hostId || entry.hostId, item.bot.id, item.bot.name);
+            });
+            return res;
+          },
+        }
+      : {}),
     ...(input.getBotInbox ? { getBotInbox: (i) => input.getBotInbox!(i) } : {}),
-    ...(input.getBot ? { getBot: (i) => input.getBot!(i) } : {}),
+    ...(input.getBot
+      ? {
+          getBot: async (i) => {
+            const res = await input.getBot!(i);
+            if (res?.found && res.summary) {
+              cacheBotName(
+                res.summary.hostId || entry.hostId,
+                res.summary.bot.id,
+                res.summary.bot.name,
+              );
+            }
+            return res;
+          },
+        }
+      : {}),
     ...(input.createBot ? { createBot: (i) => input.createBot!(i) } : {}),
     ...(input.updateBot ? { updateBot: (i) => input.updateBot!(i) } : {}),
     ...(input.deleteBot ? { deleteBot: (i) => input.deleteBot!(i) } : {}),
@@ -1335,6 +1592,18 @@ export function registerTeamCollabHost(
     ...(input.resolveBotEvolution
       ? { resolveBotEvolution: (i) => input.resolveBotEvolution!(i) }
       : {}),
+    ...(input.previewHubBlueprint
+      ? { previewHubBlueprint: (i) => input.previewHubBlueprint!(i) }
+      : {}),
+    ...(input.applyHubBlueprint ? { applyHubBlueprint: (i) => input.applyHubBlueprint!(i) } : {}),
+    ...(input.detachHubBinding ? { detachHubBinding: (i) => input.detachHubBinding!(i) } : {}),
+    ...(input.promoteHubSkill ? { promoteHubSkill: (i) => input.promoteHubSkill!(i) } : {}),
+    ...(input.listPendingBotEvolutions
+      ? { listPendingBotEvolutions: (i) => input.listPendingBotEvolutions!(i) }
+      : {}),
+    ...(input.batchAcceptBotEvolutions
+      ? { batchAcceptBotEvolutions: (i) => input.batchAcceptBotEvolutions!(i) }
+      : {}),
     ...(input.optimizeText ? { optimizeText: (i) => input.optimizeText!(i) } : {}),
     ...(input.listProviders ? { listProviders: () => input.listProviders!() } : {}),
     ...(input.listProviderModels
@@ -1343,6 +1612,7 @@ export function registerTeamCollabHost(
     ...(input.refreshProviders ? { refreshProviders: () => input.refreshProviders!() } : {}),
     ...(input.openBotWorkbench ? { openBotWorkbench: (p) => input.openBotWorkbench!(p) } : {}),
     ...(input.openBotGraph ? { openBotGraph: (p) => input.openBotGraph!(p) } : {}),
+    ...(input.openBotLearning ? { openBotLearning: (p) => input.openBotLearning!(p) } : {}),
     ...(input.getBotTopology ? { getBotTopology: (i) => input.getBotTopology!(i) } : {}),
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
@@ -1380,7 +1650,16 @@ export function registerTeamCollabHost(
       clearHostCrossHostCapability(state, nextHostId);
       rebuildAndEmitHostSnapshot(state);
     },
-    setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null) {
+    setLatestSnapshot(
+      snapshot: TeamCollabSidebarSnapshotOutput | null,
+      options?: { actorMemberId?: string | null },
+    ) {
+      if (snapshot?.botCatalog) {
+        const snapHostId = snapshot.hostId || entry.hostId;
+        snapshot.botCatalog.forEach((item) => {
+          cacheBotName(snapHostId, item.botId, item.name);
+        });
+      }
       if (disposed) {
         return;
       }
@@ -1389,6 +1668,18 @@ export function registerTeamCollabHost(
         entry.hostId = snapshot.hostId;
         clearHostCrossHostCapability(state, snapshot.hostId);
         changed = true;
+      }
+      if (snapshot === null) {
+        if (entry.latestSnapshotActorKey !== null) {
+          entry.latestSnapshotActorKey = null;
+          changed = true;
+        }
+      } else if (options?.actorMemberId !== undefined) {
+        const nextActorKey = (options.actorMemberId ?? "").trim().toLowerCase();
+        if (entry.latestSnapshotActorKey !== nextActorKey) {
+          entry.latestSnapshotActorKey = nextActorKey;
+          changed = true;
+        }
       }
       if (!snapshotsEqual(entry.latestSnapshot, snapshot)) {
         entry.latestSnapshot = snapshot;
@@ -1403,7 +1694,7 @@ export function registerTeamCollabHost(
         return;
       }
       disposed = true;
-      inFlightFullSnapshot = null;
+      inFlightFullSnapshots.clear();
       inFlightPartialSnapshots.clear();
       const prevHostId = entry.hostId;
       if (state.instances.delete(instanceId)) {
@@ -1447,12 +1738,15 @@ export function getTeamCollabHostEntry(hostId: string): TeamCollabHostEntry | nu
 export async function refreshHostSnapshot(
   hostId: string,
   workspaceIds?: string[],
+  options?: { actorMemberId?: string | null },
 ): Promise<TeamCollabSidebarSnapshotOutput | null> {
   const entry = getTeamCollabHostEntry(hostId);
   if (!entry) {
     return null;
   }
-  return entry.fetchSnapshot(workspaceIds);
+  return options !== undefined
+    ? entry.fetchSnapshot(workspaceIds, options)
+    : entry.fetchSnapshot(workspaceIds);
 }
 
 const CROSS_HOST_PRIMARY_DEMOTE_TIMEOUT_MS = 5_000;
@@ -1965,6 +2259,7 @@ export function requestFocusBotTask(target: {
   hostId: string;
   botId: string;
   taskId: string;
+  direction?: BotTaskListDirection;
 }): void {
   const hostId = target.hostId.trim();
   const botId = target.botId.trim();
@@ -1976,6 +2271,7 @@ export function requestFocusBotTask(target: {
     hostId,
     botId,
     taskId,
+    ...(target.direction ? { direction: target.direction } : {}),
     seq: state.nextSeq,
   });
   state.pendingFocusBotTask = req;
@@ -1991,15 +2287,23 @@ export function requestFocusBotTask(target: {
   }
 }
 
-export function consumePendingFocusBotTask(hostId: string, botId: string): string | null {
+export function consumePendingFocusBotTaskRequest(
+  hostId: string,
+  botId: string,
+): FocusBotTaskRequest | null {
   const state = getRegistryState();
   const pending = state.pendingFocusBotTask;
   if (!pending) return null;
   if (pending.hostId === hostId && pending.botId === botId) {
     state.pendingFocusBotTask = null;
-    return pending.taskId;
+    state.preferredSnapshotActorMemberId = null;
+    return pending;
   }
   return null;
+}
+
+export function consumePendingFocusBotTask(hostId: string, botId: string): string | null {
+  return consumePendingFocusBotTaskRequest(hostId, botId)?.taskId ?? null;
 }
 
 export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => void): () => void {
@@ -2013,16 +2317,179 @@ export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => vo
   };
 }
 
+export function requestOpenBotInbox(req: OpenBotInboxRequest = {}): boolean {
+  const listeners = getRegistryState().openBotInboxListeners;
+  if (!listeners || listeners.size === 0) {
+    return false;
+  }
+  const normalized: OpenBotInboxRequest = Object.freeze({
+    focusInterventionKey:
+      typeof req.focusInterventionKey === "string" && req.focusInterventionKey.trim()
+        ? req.focusInterventionKey.trim()
+        : null,
+  });
+  let handled = false;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(normalized);
+      handled = true;
+    } catch {
+      // Ignore inbox listener errors
+    }
+  }
+  return handled;
+}
+
+export function subscribeOpenBotInbox(listener: (req: OpenBotInboxRequest) => void): () => void {
+  const state = getRegistryState();
+  if (!(state.openBotInboxListeners instanceof Set)) {
+    state.openBotInboxListeners = new Set();
+  }
+  state.openBotInboxListeners.add(listener);
+  return () => {
+    state.openBotInboxListeners?.delete(listener);
+  };
+}
+
+export function getSharedBotSummaries(): readonly BotRuntimeSummary[] {
+  return getRegistryState().sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+}
+
+export function getSharedBotSummariesUpdatedAtMs(): number {
+  return getRegistryState().sharedBotSummariesUpdatedAtMs ?? 0;
+}
+
+export function subscribeSharedBotSummaries(listener: () => void): () => void {
+  const state = getRegistryState();
+  if (!(state.sharedBotSummariesListeners instanceof Set)) {
+    state.sharedBotSummariesListeners = new Set();
+  }
+  state.sharedBotSummariesListeners.add(listener);
+  return () => {
+    state.sharedBotSummariesListeners?.delete(listener);
+  };
+}
+
+export function useSharedBotSummaries(): readonly BotRuntimeSummary[] {
+  return useSyncExternalStore(
+    subscribeSharedBotSummaries,
+    getSharedBotSummaries,
+    getSharedBotSummaries,
+  );
+}
+
+export function publishSharedBotSummaries(summaries: readonly BotRuntimeSummary[]): void {
+  summaries.forEach((item) => {
+    cacheBotName(item.hostId, item.bot.id, item.bot.name);
+  });
+  const state = getRegistryState();
+  state.sharedBotSummariesUpdatedAtMs = Date.now();
+  const prev = state.sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+  if (deepJsonEqual(prev, summaries)) {
+    return;
+  }
+  const next = summaries.length === 0 ? EMPTY_BOT_SUMMARIES : Object.freeze([...summaries]);
+  state.sharedBotSummaries = next;
+  const listeners = state.sharedBotSummariesListeners;
+  if (listeners && listeners.size > 0) {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener();
+      } catch {
+        // Ignore shared bot summary listener errors
+      }
+    }
+  }
+}
+
+export function refreshSharedBotSummaries(options?: {
+  actorMemberId?: string | null;
+  force?: boolean;
+  staleAfterMs?: number;
+}): Promise<readonly BotRuntimeSummary[]> {
+  const state = getRegistryState();
+  const staleAfterMs = options?.staleAfterMs ?? 4_500;
+  const current = state.sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+  if (
+    !options?.force &&
+    state.sharedBotSummariesInFlight &&
+    state.sharedBotSummariesInFlight !== null
+  ) {
+    return state.sharedBotSummariesInFlight;
+  }
+  if (
+    !options?.force &&
+    (state.sharedBotSummariesUpdatedAtMs ?? 0) > 0 &&
+    Date.now() - (state.sharedBotSummariesUpdatedAtMs ?? 0) < staleAfterMs
+  ) {
+    return Promise.resolve(current);
+  }
+
+  const capableHosts = getTeamCollabHosts().filter(
+    (h) => h.hostId && typeof h.listBots === "function",
+  );
+  if (capableHosts.length === 0) {
+    publishSharedBotSummaries(EMPTY_BOT_SUMMARIES);
+    return Promise.resolve(EMPTY_BOT_SUMMARIES);
+  }
+
+  const seq = (state.sharedBotSummariesRefreshSeq ?? 0) + 1;
+  state.sharedBotSummariesRefreshSeq = seq;
+  const actorMemberId = options?.actorMemberId ?? undefined;
+
+  const task = Promise.all(
+    capableHosts.map(async (host) => {
+      try {
+        const res = await host.listBots!({ actorMemberId });
+        return res.bots ?? [];
+      } catch {
+        return [] as BotRuntimeSummary[];
+      }
+    }),
+  )
+    .then((chunks) => {
+      const merged = chunks.flat();
+      if (state.sharedBotSummariesRefreshSeq === seq) {
+        publishSharedBotSummaries(merged);
+      }
+      return getSharedBotSummaries();
+    })
+    .finally(() => {
+      if (state.sharedBotSummariesRefreshSeq === seq) {
+        state.sharedBotSummariesInFlight = null;
+      }
+    });
+
+  state.sharedBotSummariesInFlight = task;
+  return task;
+}
+
 export function openHostBotWorkbench(params: {
   hostId: string;
   botId: string;
+  botName?: string;
   threadId?: string;
   actorMemberId?: string;
   inspectorTab?: BotWorkbenchInspectorTab;
+  tasksDirection?: BotTaskListDirection;
   focusTaskId?: string;
 }): boolean {
+  if (params.botName?.trim()) {
+    cacheBotName(params.hostId, params.botId, params.botName);
+  }
   const entry = getTeamCollabHostEntry(params.hostId);
+  const bridgeFocusTask = () => {
+    const cleanTaskId = params.focusTaskId?.trim();
+    if (!cleanTaskId) return;
+    requestFocusBotTask({
+      hostId: params.hostId,
+      botId: params.botId,
+      taskId: cleanTaskId,
+      ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
+    });
+  };
   if (entry?.openBotWorkbench) {
+    bridgeFocusTask();
     entry.openBotWorkbench(params);
     return true;
   }
@@ -2030,6 +2497,7 @@ export function openHostBotWorkbench(params: {
   if (!fallback?.openBotWorkbench) {
     return false;
   }
+  bridgeFocusTask();
   fallback.openBotWorkbench(params);
   return true;
 }
@@ -2038,6 +2506,7 @@ export function openHostBotGraph(params: {
   hostId?: string | null;
   tab?: BotGraphViewMode;
   rootTaskId?: string;
+  rootTaskIds?: string[];
   taskId?: string;
   focusBotId?: string;
   actorMemberId?: string;
@@ -2054,6 +2523,26 @@ export function openHostBotGraph(params: {
     return false;
   }
   fallback.openBotGraph(params);
+  return true;
+}
+
+export function openHostBotLearning(params?: {
+  hostId?: string | null;
+  actorMemberId?: string | null;
+  target?: BotEvolutionTarget;
+}): boolean {
+  const entry = params?.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
+  if (entry?.openBotLearning) {
+    entry.openBotLearning(params);
+    return true;
+  }
+  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function");
+  if (!fallback?.openBotLearning) {
+    return false;
+  }
+  fallback.openBotLearning(params);
   return true;
 }
 
@@ -2448,6 +2937,14 @@ export function resetTeamCollabHostRegistry(): void {
     state.botTaskChangeListeners?.clear();
     state.focusBotTaskListeners?.clear();
     state.pendingFocusBotTask = null;
+    state.openBotInboxListeners?.clear();
+    state.sharedBotSummaries = EMPTY_BOT_SUMMARIES;
+    state.sharedBotSummariesUpdatedAtMs = 0;
+    state.sharedBotSummariesRefreshSeq = (state.sharedBotSummariesRefreshSeq ?? 0) + 1;
+    state.sharedBotSummariesInFlight = null;
+    state.sharedBotSummariesListeners?.clear();
+    state.preferredSnapshotActorMemberId = null;
+    clearCachedBotNames();
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();
       emitCrossHostCapabilityChange(state);

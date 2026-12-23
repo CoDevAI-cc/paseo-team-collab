@@ -2,12 +2,14 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import {
   BotIdSchema,
+  BotTaskAcceptanceCriterionInputSchema,
   BotTaskDeliverableInputSchema,
   BotTaskIdSchema,
   BotTaskLinkKindSchema,
   BotTaskLinkRelationSchema,
   BotTaskPrioritySchema,
   BotTaskStatusSchema,
+  countBotTaskPendingPermissions,
   type BotDefinition,
   type BotTaskStatus,
 } from "../shared/contracts.js";
@@ -38,11 +40,12 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     name: "bot_task_list",
     title: "List Bot Tasks",
     description:
-      "List structured tasks for this bot ('mine') or related cross-bot task trees ('related'), including factual runtime status and drift alerts.",
+      'List structured tasks including factual runtime status and drift alerts. Defaults to the current thread\'s task tree ("thread") when running in a thread context (falls back to "mine" when no thread context exists). Pass scope="mine" for all tasks owned by this bot across threads, or scope="related" for related cross-bot task trees. Optional threadId is only supported when scope is "thread" or omitted.',
     input: z.object({
       statuses: z.union([BotTaskStatusSchema, z.array(BotTaskStatusSchema).max(6)]).optional(),
       includeClosed: z.boolean().optional().default(false),
-      scope: z.enum(["mine", "related"]).optional().default("mine"),
+      scope: z.enum(["thread", "mine", "related"]).optional(),
+      threadId: z.string().trim().min(1).max(128).optional(),
       limit: z.number().int().min(1).max(50).optional().default(20),
     }),
     execute: async (input, context) => {
@@ -51,35 +54,51 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
         if (input.statuses) {
           statuses = Array.isArray(input.statuses) ? input.statuses : [input.statuses];
         }
-        const tasks = await botTaskService.listTasksForBotTool({
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
+        const res = await botTaskService.listTasksForBotToolWithMeta({
           bot: getLiveBot(),
           statuses,
           includeClosed: input.includeClosed,
           scope: input.scope,
+          threadId: input.threadId,
+          callerThreadId: sourceThreadId ?? null,
+          callerAgentId,
           limit: input.limit,
           paseo: context.paseo as never,
         });
+        const tasks = res.tasks;
         if (tasks.length === 0) {
           return {
             text: "No matching tasks found.",
-            structuredContent: { tasks: [] },
+            structuredContent: { tasks: [], scope: res.scope, threadId: res.threadId },
           };
         }
         const summary = tasks
           .map((t) => {
-            const driftTag = t.driftState === "needs_review" ? " [NEEDS_REVIEW]" : "";
+            let driftTag = "";
+            if (t.driftState === "needs_review") {
+              driftTag = " [NEEDS_REVIEW]";
+            } else if (t.driftState === "pending_confirm") {
+              driftTag = " [PENDING_CONFIRM]";
+            }
             let execTag = "";
             if (t.executionSummary.activeCount > 0) {
               execTag = ` active=${t.executionSummary.activeCount}`;
             } else if (t.executionSummary.terminalCount > 0) {
               execTag = ` terminal=${t.executionSummary.terminalCount}`;
             }
-            return `- ${t.taskId} [${t.status}${driftTag}, ${t.priority}] ${t.title} (owner=${t.ownerBotId}${execTag})`;
+            const permCount = countBotTaskPendingPermissions(t);
+            const permTag = permCount > 0 ? ` pending_permissions=${permCount}` : "";
+            return `- ${t.taskId} [${t.status}${driftTag}, ${t.priority}] ${t.title} (owner=${t.ownerBotId}${execTag}${permTag})`;
           })
           .join("\n");
         return {
           text: summary,
-          structuredContent: { tasks },
+          structuredContent: { tasks, scope: res.scope, threadId: res.threadId },
         };
       } catch (err) {
         return toErrResult(err);
@@ -127,10 +146,15 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
-      acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
     }),
     execute: async (input, context) => {
       try {
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
         const task = await botTaskService.createTaskForBotTool({
           callerBot: getLiveBot(),
           title: input.title,
@@ -144,7 +168,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           blockedReason: input.blockedReason ?? null,
           acceptanceCriteria: input.acceptanceCriteria,
           sourceThreadId: sourceThreadId ?? null,
-          sourceAgentId: sourceAgentId ?? context.agent?.id ?? null,
+          sourceAgentId: callerAgentId,
           paseo: context.paseo as never,
         });
         return {
@@ -161,7 +185,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     name: "bot_task_update",
     title: "Update Bot Task",
     description:
-      "Update a task's status, details, dependencies, parent, owner, or deliverables. Pass explicit null to clear nullable fields like blockedReason, openspecRef, or parentTaskId.",
+      "Update a task's status, details, dependencies, parent, owner, bound thread, or deliverables. Pass explicit null to clear nullable fields like blockedReason, openspecRef, parentTaskId, or sourceThreadId.",
     input: z.object({
       taskId: BotTaskIdSchema,
       title: z.string().trim().min(1).max(160).optional(),
@@ -170,15 +194,23 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       priority: BotTaskPrioritySchema.optional(),
       ownerBotId: BotIdSchema.optional(),
       parentTaskId: BotTaskIdSchema.nullable().optional(),
+      sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
-      acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
+      progressNote: z.string().trim().min(1).max(2000).optional(),
       deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
+      archiveLingeringAgents: z.boolean().optional().default(false),
     }),
     execute: async (input, context) => {
       try {
-        const task = await botTaskService.updateTaskForBotTool({
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
+        const res = await botTaskService.updateTaskForBotTool({
           callerBot: getLiveBot(),
           taskId: input.taskId,
           title: input.title,
@@ -187,16 +219,43 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           priority: input.priority,
           ownerBotId: input.ownerBotId,
           parentTaskId: input.parentTaskId,
+          sourceThreadId: input.sourceThreadId,
           dependsOn: input.dependsOn,
           blockedReason: input.blockedReason,
           openspecRef: input.openspecRef,
           acceptanceCriteria: input.acceptanceCriteria,
+          progressNote: input.progressNote,
           deliverablesAdd: input.deliverablesAdd,
+          archiveLingeringAgents: input.archiveLingeringAgents,
+          callerAgentId,
           paseo: context.paseo as never,
         });
+        const { task, lingeringAgents } = res;
+        let text = `Updated task ${task.taskId}: status=${task.status}, owner=${task.ownerBotId}.`;
+        if (lingeringAgents && lingeringAgents.length > 0) {
+          const archivedCount = lingeringAgents.filter((a) => a.archived).length;
+          const details = lingeringAgents
+            .map((a) => {
+              let suffix = "active";
+              if (a.archived) {
+                suffix = "archived";
+              } else if (a.protectedReason) {
+                suffix = `protected:${a.protectedReason}`;
+              } else if (a.error) {
+                suffix = `error:${a.error}`;
+              }
+              return `${a.agentId}(${a.runtimeStatus},${suffix})`;
+            })
+            .join(", ");
+          text += ` Lingering sub-agents (${lingeringAgents.length}, archived=${archivedCount}): ${details}.`;
+        }
         return {
-          text: `Updated task ${task.taskId}: status=${task.status}, owner=${task.ownerBotId}.`,
-          structuredContent: { taskId: task.taskId, task },
+          text,
+          structuredContent: {
+            taskId: task.taskId,
+            task,
+            ...(lingeringAgents && lingeringAgents.length > 0 ? { lingeringAgents } : {}),
+          },
         };
       } catch (err) {
         return toErrResult(err);

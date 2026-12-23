@@ -14,6 +14,7 @@ import {
   resolveIdentityForeground,
   resolveIdentityTint,
 } from "../shared/identity-palette.js";
+import { pickReadableForeground } from "./appearance.js";
 import { useReduceMotion, useSharedLoop } from "./motion.js";
 
 export const BOT_PRESET_SVGS: Readonly<Record<BotAvatarPresetId, string>> = Object.freeze({
@@ -67,18 +68,8 @@ export const BotAvatar = memo(function BotAvatar({
   const borderRadius = Math.round(size * 0.34);
   const iconSize = Math.round(size * 0.56);
 
-  let ringColor = theme.colors.border;
-  let borderWidth = 1;
-  if (status === "running") {
-    ringColor = theme.colors.accent;
-    borderWidth = 2;
-  } else if (status === "waiting_permission" || status === "needs_input") {
-    ringColor = theme.colors.statusWarning;
-    borderWidth = 2;
-  } else if (status === "error") {
-    ringColor = theme.colors.statusDanger;
-    borderWidth = 2;
-  }
+  const ringColor = theme.colors.border;
+  const borderWidth = StyleSheet.hairlineWidth;
 
   const hostDotColor = showHostDot && hostId ? resolveHostIdentityColor(hostId, isDark) : null;
   const animatedOpacity =
@@ -132,26 +123,31 @@ export const BotAvatar = memo(function BotAvatar({
   let statusPillText: string | null = null;
   let statusPillBg: string | null = null;
   let statusPillBorder: string = theme.colors.surface0;
-  let statusPillTextColor = "#ffffff";
+  let statusPillTextColor: string = theme.colors.foreground;
   if (status === "waiting_permission") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusWarning;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (status === "needs_input") {
     statusPillText = "?";
     statusPillBg = theme.colors.statusWarning;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (status === "error") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusDanger;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (effectiveUnreadMessages > 0 || (status === "unread" && effectiveEvolution === 0)) {
     const effectiveUnread = Math.max(1, effectiveUnreadMessages);
     statusPillText = effectiveUnread > 9 ? "9+" : String(effectiveUnread);
     statusPillBg = theme.colors.statusDanger;
+    statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (effectiveEvolution > 0) {
     statusPillText = "✦";
     statusPillBg = theme.colors.surface1;
     statusPillBorder = theme.colors.accent;
     statusPillTextColor = theme.colors.accent;
   }
+  const showRunningDot = status === "running" && !statusPillText;
 
   return (
     <View style={[styles.root, { width: size, height: size }]}>
@@ -186,7 +182,7 @@ export const BotAvatar = memo(function BotAvatar({
         />
       ) : null}
 
-      {showBadges && pinned && !statusPillText ? (
+      {showBadges && pinned && !statusPillText && !showRunningDot ? (
         <View
           style={[
             styles.topRightBadge,
@@ -198,6 +194,19 @@ export const BotAvatar = memo(function BotAvatar({
         >
           <Icon name="Pin" size={9} color={theme.colors.foregroundMuted} />
         </View>
+      ) : null}
+
+      {showBadges && showRunningDot ? (
+        <View
+          testID="bot-avatar-running-dot"
+          style={[
+            styles.runningDot,
+            {
+              backgroundColor: theme.colors.accent,
+              borderColor: theme.colors.surface0,
+            },
+          ]}
+        />
       ) : null}
 
       {showBadges && statusPillText && statusPillBg ? (
@@ -234,6 +243,15 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: -2,
     left: -2,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
+  },
+  runningDot: {
+    position: "absolute",
+    top: -2,
+    right: -2,
     width: 8,
     height: 8,
     borderRadius: 4,

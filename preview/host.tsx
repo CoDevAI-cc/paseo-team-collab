@@ -27,23 +27,36 @@ import {
 import {
   CLIENT_NOTIFICATION_FILTER_GET_RPC,
   CLIENT_NOTIFICATION_FILTER_SET_RPC,
+  computeThreadAutoArchiveAt,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   mergeMemberSyncedPreferences,
+  normalizeAcceptanceCriteria,
   normalizeMemberPrefsKey,
   parsePrimaryBotDockKey,
+  pickLaterIsoTimestamp,
   renderNamingTemplate,
   resolveBotThreadKind,
+  resolveEffectiveTaskAutoArchiveHours,
   sanitizeAllowedDelegateBotIds,
   type BotGraphViewMode,
   type BotRuntimeSummary,
+  type BotTaskEvent,
   type BotTaskListCounts,
+  type BotTaskListDirection,
   type BotTaskRecord,
+  type BotTaskThreadBrief,
   type BotThreadSummary,
+  type BotThreadTaskSummary,
   type MemberSyncedPreferences,
 } from "../shared/contracts";
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskDetail,
+  buildShowcaseHubBlueprintPreview,
+  buildShowcaseHubPromoteResult,
+  buildShowcasePendingEvolutions,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
@@ -58,6 +71,8 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
+  SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
+  SHOWCASE_ONE_LINE_BOT_CREATE,
   SHOWCASE_PROJECTS,
   SHOWCASE_ROSTER_MEMBERS,
   SHOWCASE_WORKSPACES,
@@ -124,8 +139,10 @@ let previewBotNavigationHandler:
   | ((target: {
       hostId: string;
       botId: string;
+      botName?: string;
       threadId?: string;
       inspectorTab?: string;
+      tasksDirection?: BotTaskListDirection;
       focusTaskId?: string;
     }) => void)
   | null = null;
@@ -135,8 +152,10 @@ export function setPreviewBotNavigationHandler(
     | ((target: {
         hostId: string;
         botId: string;
+        botName?: string;
         threadId?: string;
         inspectorTab?: string;
+        tasksDirection?: BotTaskListDirection;
         focusTaskId?: string;
       }) => void)
     | null,
@@ -149,6 +168,8 @@ let previewBotGraphNavigationHandler:
       hostId: string;
       tab?: BotGraphViewMode;
       rootTaskId?: string;
+      rootTaskIds?: string[];
+      taskId?: string;
       focusBotId?: string;
     }) => void)
   | null = null;
@@ -159,6 +180,8 @@ export function setPreviewBotGraphNavigationHandler(
         hostId: string;
         tab?: BotGraphViewMode;
         rootTaskId?: string;
+        rootTaskIds?: string[];
+        taskId?: string;
         focusBotId?: string;
       }) => void)
     | null,
@@ -443,11 +466,27 @@ export function initShowcaseHostRegistry(): void {
       ]),
     );
     const hostBotIds = new Set(previewBots.map((b) => b.bot.id));
+    let previewPendingEvolutions = buildShowcasePendingEvolutions(hostId).items.map((item) => ({
+      ...item,
+    }));
     let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
       hostBotIds.has(t.ownerBotId),
     ).map((t) => ({ ...t }));
+    const previewExtraEventsByTask = new Map<string, BotTaskEvent[]>();
     const computePreviewTaskCounts = (botId?: string): BotTaskListCounts => {
       const scoped = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
+      const outboundActive = previewTasks.filter((task) => {
+        if (task.status === "done" || task.status === "cancelled") return false;
+        if (botId) {
+          return (
+            (task.ownerBotId === botId && (task.executorKind ?? "self") !== "self") ||
+            (task.requesterId === `bot:${botId}` && task.outboundGroupKind === "unattached_legacy")
+          );
+        }
+        return (
+          (task.executorKind ?? "self") !== "self" || task.outboundGroupKind === "unattached_legacy"
+        );
+      }).length;
       let active = 0;
       let pending = 0;
       let inProgress = 0;
@@ -456,6 +495,8 @@ export function initShowcaseHostRegistry(): void {
       let done = 0;
       let cancelled = 0;
       let driftAlert = 0;
+      let pendingConfirm = 0;
+      let waitingPermission = 0;
       for (const task of scoped) {
         if (task.status === "pending") {
           pending += 1;
@@ -475,6 +516,14 @@ export function initShowcaseHostRegistry(): void {
           cancelled += 1;
         }
         if (task.driftState === "needs_review") driftAlert += 1;
+        else if (task.driftState === "pending_confirm") pendingConfirm += 1;
+        if (
+          task.status !== "done" &&
+          task.status !== "cancelled" &&
+          task.executionSummary.links.some((l) => l.pendingPermissions > 0)
+        ) {
+          waitingPermission += 1;
+        }
       }
       return {
         total: scoped.length,
@@ -486,8 +535,250 @@ export function initShowcaseHostRegistry(): void {
         done,
         cancelled,
         driftAlert,
+        pendingConfirm,
+        waitingPermission,
+        receivedActive: active,
+        outboundActive,
       };
     };
+    const isPreviewTerminalTaskStatus = (status: BotTaskRecord["status"]): boolean =>
+      status === "done" || status === "cancelled";
+
+    const buildPreviewThreadBriefFromSummary = (
+      thr: BotThreadSummary,
+      relation: "source" | "link" = "source",
+    ): BotTaskThreadBrief => {
+      let lifecycleState: BotTaskThreadBrief["lifecycleState"] = "active";
+      if (thr.archivedAt) {
+        lifecycleState = "archived";
+      } else if (thr.taskSummary?.readyToArchive) {
+        lifecycleState = "ready_to_archive";
+      }
+      return {
+        threadId: thr.threadId,
+        botId: thr.botId,
+        title: thr.title,
+        kind: resolveBotThreadKind(thr),
+        isPrimary: Boolean(thr.isPrimary),
+        pinned: Boolean(thr.pinnedAt),
+        lifecycleState,
+        archivedAt: thr.archivedAt ?? null,
+        archivedReason: thr.archivedReason ?? null,
+        autoArchiveAt: thr.taskSummary?.autoArchiveAt ?? null,
+        relation,
+      };
+    };
+
+    const resolvePreviewThreadBrief = (
+      botId: string,
+      threadId: string | null | undefined,
+      relation: "source" | "link" = "source",
+    ): BotTaskThreadBrief | null => {
+      if (!threadId) return null;
+      const bot = previewBots.find((b) => b.bot.id === botId);
+      const activeHit = bot?.threads.find((t) => t.threadId === threadId);
+      if (activeHit) return buildPreviewThreadBriefFromSummary(activeHit, relation);
+      const archivedHit = (previewArchivedByBot.get(botId) ?? []).find(
+        (t) => t.threadId === threadId,
+      );
+      if (archivedHit) return buildPreviewThreadBriefFromSummary(archivedHit, relation);
+      for (const candidateBot of previewBots) {
+        const hit = candidateBot.threads.find((t) => t.threadId === threadId);
+        if (hit) return buildPreviewThreadBriefFromSummary(hit, relation);
+      }
+      for (const archivedList of previewArchivedByBot.values()) {
+        const hit = archivedList.find((t) => t.threadId === threadId);
+        if (hit) return buildPreviewThreadBriefFromSummary(hit, relation);
+      }
+      return null;
+    };
+
+    const computePreviewLinkedThreads = (task: BotTaskRecord): BotTaskThreadBrief[] => {
+      const briefs: BotTaskThreadBrief[] = [];
+      const seen = new Set<string>();
+      if (task.sourceThreadId) {
+        const source = resolvePreviewThreadBrief(task.ownerBotId, task.sourceThreadId, "source");
+        if (source) {
+          briefs.push(source);
+          seen.add(source.threadId);
+        }
+      }
+      for (const link of task.links) {
+        if (link.kind !== "thread" || seen.has(link.targetId)) continue;
+        const linked = resolvePreviewThreadBrief(
+          link.targetBotId ?? task.ownerBotId,
+          link.targetId,
+          "link",
+        );
+        if (linked) {
+          briefs.push(linked);
+          seen.add(linked.threadId);
+        }
+      }
+      return briefs;
+    };
+
+    const refreshPreviewThreadSummariesForBot = (botId: string) => {
+      const bot = previewBots.find((b) => b.bot.id === botId);
+      if (!bot) return;
+      const cooldownHours = resolveEffectiveTaskAutoArchiveHours(
+        bot.bot.guardrails,
+        DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+      );
+      const childrenByParent = new Map<string, BotTaskRecord[]>();
+      for (const task of previewTasks) {
+        if (!task.parentTaskId) continue;
+        const list = childrenByParent.get(task.parentTaskId) ?? [];
+        list.push(task);
+        childrenByParent.set(task.parentTaskId, list);
+      }
+
+      const computeSummary = (thr: BotThreadSummary): BotThreadTaskSummary | null => {
+        const directTasks: BotTaskRecord[] = [];
+        const directIds = new Set<string>();
+        for (const task of previewTasks) {
+          const isDirect =
+            task.sourceThreadId === thr.threadId ||
+            task.links.some((l) => l.kind === "thread" && l.targetId === thr.threadId);
+          if (isDirect && !directIds.has(task.taskId)) {
+            directIds.add(task.taskId);
+            directTasks.push(task);
+          }
+        }
+        if (directTasks.length === 0) return null;
+
+        const closure = new Map<string, BotTaskRecord>();
+        const queue: Array<{ task: BotTaskRecord; depth: number }> = directTasks.map((task) => ({
+          task,
+          depth: 0,
+        }));
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          if (closure.has(next.task.taskId)) continue;
+          closure.set(next.task.taskId, next.task);
+          if (next.depth >= 6) continue;
+          for (const child of childrenByParent.get(next.task.taskId) ?? []) {
+            if (!closure.has(child.taskId)) {
+              queue.push({ task: child, depth: next.depth + 1 });
+            }
+          }
+        }
+
+        let activeCount = 0;
+        let terminalCount = 0;
+        let lastTaskActivityAt: string | null = null;
+        for (const task of closure.values()) {
+          if (isPreviewTerminalTaskStatus(task.status)) {
+            terminalCount += 1;
+          } else {
+            activeCount += 1;
+          }
+          lastTaskActivityAt = pickLaterIsoTimestamp(
+            lastTaskActivityAt,
+            pickLaterIsoTimestamp(task.completedAt, task.updatedAt),
+          );
+        }
+        const totalCount = closure.size;
+        const allTasksTerminal = totalCount > 0 && activeCount === 0;
+        const isEligibleHuman =
+          !thr.archivedAt &&
+          resolveBotThreadKind(thr) === "human" &&
+          !thr.isPrimary &&
+          !thr.pinnedAt;
+        const readyToArchive = isEligibleHuman && allTasksTerminal;
+        const cooldownBaseAt = allTasksTerminal
+          ? pickLaterIsoTimestamp(lastTaskActivityAt, thr.lastActivityAt)
+          : null;
+        const autoArchiveAt =
+          readyToArchive && cooldownHours > 0
+            ? computeThreadAutoArchiveAt(cooldownBaseAt, cooldownHours)
+            : null;
+        return {
+          totalCount,
+          activeCount,
+          terminalCount,
+          allTasksTerminal,
+          readyToArchive,
+          cooldownBaseAt,
+          cooldownHours,
+          autoArchiveAt,
+          autoArchivePausedReason: null,
+          directTasks: directTasks.slice(0, 8).map((task) => ({
+            taskId: task.taskId,
+            title: task.title,
+            status: task.status,
+            ownerBotId: task.ownerBotId,
+            isDirect: task.sourceThreadId === thr.threadId,
+          })),
+        };
+      };
+
+      const nextActiveThreads = bot.threads.map((thr) => ({
+        ...thr,
+        taskSummary: computeSummary(thr),
+      }));
+      const nextArchivedThreads = (previewArchivedByBot.get(botId) ?? []).map((thr) => ({
+        ...thr,
+        taskSummary: computeSummary(thr),
+      }));
+      upsertPreviewBot({
+        ...bot,
+        threads: nextActiveThreads,
+        activeThreadCount: nextActiveThreads.length,
+      });
+      previewArchivedByBot.set(botId, nextArchivedThreads);
+
+      const touchedThreadIds = new Set<string>([
+        ...nextActiveThreads.map((t) => t.threadId),
+        ...nextArchivedThreads.map((t) => t.threadId),
+      ]);
+      previewTasks = previewTasks.map((task) => {
+        const referencesBot =
+          task.ownerBotId === botId ||
+          Boolean(task.sourceThreadId && touchedThreadIds.has(task.sourceThreadId)) ||
+          task.links.some((l) => l.kind === "thread" && touchedThreadIds.has(l.targetId));
+        if (!referencesBot) return task;
+        const linkedThreads = computePreviewLinkedThreads(task);
+        const sourceThread = task.sourceThreadId
+          ? resolvePreviewThreadBrief(task.ownerBotId, task.sourceThreadId, "source")
+          : null;
+        return {
+          ...task,
+          sourceThread,
+          linkedThreads,
+        };
+      });
+    };
+
+    const reopenPreviewSoftArchivedThreadIfNeeded = (
+      botId: string,
+      threadId: string | null | undefined,
+    ) => {
+      if (!threadId) return;
+      const archivedList = previewArchivedByBot.get(botId) ?? [];
+      const target = archivedList.find((t) => t.threadId === threadId);
+      if (!target || target.archivedReason === "paseo_archived") return;
+      const bot = previewBots.find((b) => b.bot.id === botId);
+      if (!bot) return;
+      const nowIso = new Date().toISOString();
+      const reopened: BotThreadSummary = {
+        ...target,
+        archivedAt: null,
+        archivedReason: null,
+        lastActivityAt: nowIso,
+      };
+      const nextActive = [reopened, ...bot.threads.filter((t) => t.threadId !== threadId)];
+      previewArchivedByBot.set(
+        botId,
+        archivedList.filter((t) => t.threadId !== threadId),
+      );
+      upsertPreviewBot({
+        ...bot,
+        threads: nextActive,
+        activeThreadCount: nextActive.length,
+      });
+    };
+
     const upsertPreviewBot = (summary: BotRuntimeSummary): BotRuntimeSummary => {
       const normalizedBot = {
         ...summary.bot,
@@ -561,6 +852,7 @@ export function initShowcaseHostRegistry(): void {
     const entry: TeamCollabHostEntry = {
       hostId,
       latestSnapshot: snapshot,
+      latestSnapshotActorKey: "alice",
       assignWorkspace: async (workspaceId, memberId) => ({
         workspaceId,
         owner: memberId
@@ -575,7 +867,8 @@ export function initShowcaseHostRegistry(): void {
         gitConfigured: true,
         isWorktree: true,
       }),
-      fetchSnapshot: async () => snapshot,
+      fetchSnapshot: async (_workspaceIds, options) =>
+        buildShowcaseSidebarSnapshot(hostId, options?.actorMemberId ?? "alice"),
       saveSavedViews: async (views) => ({ savedViews: [...views] }),
       saveMemberPrefs: async (prefs) => {
         const merged = savePreviewMemberPrefs(hostId, prefs);
@@ -841,6 +1134,12 @@ export function initShowcaseHostRegistry(): void {
           kind: (idx % 2 === 0 ? "delegation" : "schedule") as "delegation" | "schedule",
           status: "completed",
           summary: `${summary.bot.name} checked active Acme Corp workspaces`,
+          ...(idx % 2 === 1
+            ? {
+                delivery: "primary_fallback" as const,
+                fallbackReason: "Provider quota exceeded",
+              }
+            : {}),
           at: new Date(Date.now() - (idx + 1) * 18 * 60_000).toISOString(),
           threadId: summary.threads[0]?.threadId ?? null,
           triggerRunId: null,
@@ -876,6 +1175,10 @@ export function initShowcaseHostRegistry(): void {
             scope,
             ownerMemberId: input.actorMemberId,
             teamSlug: scope === "team" ? (input.teamSlug ?? null) : null,
+            hidden:
+              scope === "personal" && Boolean(input.isPrimaryPersonalBot)
+                ? false
+                : Boolean(input.hidden ?? false),
             isPrimaryPersonalBot:
               scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
             allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
@@ -898,6 +1201,11 @@ export function initShowcaseHostRegistry(): void {
               ? Boolean(input.isPrimaryPersonalBot)
               : Boolean(base.bot.isPrimaryPersonalBot);
         }
+        let nextHidden = false;
+        if (!nextPrimary) {
+          nextHidden =
+            input.hidden !== undefined ? Boolean(input.hidden) : Boolean(base.bot.hidden);
+        }
         const nextAllowed =
           input.allowedDelegateBotIds !== undefined
             ? sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, base.bot.id)
@@ -906,6 +1214,10 @@ export function initShowcaseHostRegistry(): void {
         if (nextScope === "team") {
           nextTeamSlug = input.teamSlug !== undefined ? input.teamSlug : base.bot.teamSlug;
         }
+        const prevAutoArchiveHours = base.bot.guardrails.taskAutoArchiveHours ?? null;
+        const nextGuardrails = input.guardrails
+          ? { ...base.bot.guardrails, ...input.guardrails }
+          : base.bot.guardrails;
         const saved = upsertPreviewBot({
           ...base,
           bot: {
@@ -913,12 +1225,20 @@ export function initShowcaseHostRegistry(): void {
             name: input.name ?? base.bot.name,
             scope: nextScope,
             teamSlug: nextTeamSlug,
+            guardrails: nextGuardrails,
+            hidden: nextHidden,
             isPrimaryPersonalBot: nextPrimary,
             allowedDelegateBotIds: nextAllowed,
             updatedAt: new Date().toISOString(),
           },
         });
-        return { ok: true, summary: saved };
+        if ((nextGuardrails.taskAutoArchiveHours ?? null) !== prevAutoArchiveHours) {
+          refreshPreviewThreadSummariesForBot(base.bot.id);
+        }
+        return {
+          ok: true,
+          summary: previewBots.find((b) => b.bot.id === saved.bot.id) ?? saved,
+        };
       },
       deleteBot: async (input) => {
         previewBots = previewBots.filter((b) => b.bot.id !== input.botId);
@@ -939,6 +1259,7 @@ export function initShowcaseHostRegistry(): void {
             bot: {
               ...target.bot,
               isPrimaryPersonalBot: true,
+              hidden: false,
               updatedAt: new Date().toISOString(),
             },
           });
@@ -976,6 +1297,7 @@ export function initShowcaseHostRegistry(): void {
             ownerMemberId: input.actorMemberId,
             teamSlug: null,
             isPrimaryPersonalBot: true,
+            hidden: false,
             allowedDelegateBotIds: [],
             createdAt: now,
             updatedAt: now,
@@ -1308,13 +1630,22 @@ export function initShowcaseHostRegistry(): void {
             activeThreadCount: activeList.length,
           });
           previewArchivedByBot.set(input.botId, archivedList);
+          refreshPreviewThreadSummariesForBot(input.botId);
         }
+
+        const refreshedBot = previewBots.find((b) => b.bot.id === input.botId);
+        const refreshedActive = refreshedBot?.threads ?? activeList;
+        const refreshedArchived = previewArchivedByBot.get(input.botId) ?? archivedList;
+        const refreshedThread =
+          refreshedActive.find((t) => t.threadId === updated.threadId) ??
+          refreshedArchived.find((t) => t.threadId === updated.threadId) ??
+          updated;
 
         return {
           ok: true,
-          thread: updated,
-          activeThreads: activeList,
-          archivedThreads: archivedList,
+          thread: refreshedThread,
+          activeThreads: refreshedActive,
+          archivedThreads: refreshedArchived,
         };
       },
       batchArchiveBotThreads: async (input) => {
@@ -1366,9 +1697,51 @@ export function initShowcaseHostRegistry(): void {
       },
       listBotTasks: async (input) => {
         const botId = input?.botId;
-        let items = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : [...previewTasks];
-        if (input?.onlyDriftAlert) {
-          items = items.filter((t) => t.driftState === "needs_review");
+        const direction: BotTaskListDirection = input?.direction ?? "received";
+        const received = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
+        const outbound = previewTasks.filter((t) =>
+          botId
+            ? (t.ownerBotId === botId && (t.executorKind ?? "self") !== "self") ||
+              (t.requesterId === `bot:${botId}` && t.outboundGroupKind === "unattached_legacy")
+            : (t.executorKind ?? "self") !== "self" || t.outboundGroupKind === "unattached_legacy",
+        );
+        let items: BotTaskRecord[];
+        if (direction === "outbound") {
+          items = [...outbound];
+        } else if (direction === "all") {
+          const seen = new Set<string>();
+          items = [];
+          for (const task of [...received, ...outbound]) {
+            if (seen.has(task.taskId)) continue;
+            seen.add(task.taskId);
+            items.push(task);
+          }
+        } else {
+          items = [...received];
+        }
+        if (input?.rootTaskId) {
+          items = items.filter((t) => t.rootTaskId === input.rootTaskId);
+        }
+        if (input?.sourceThreadId) {
+          items = items.filter((t) => t.sourceThreadId === input.sourceThreadId);
+        }
+        if (
+          input?.onlyDriftAlert ||
+          (input?.driftStates?.length ?? 0) > 0 ||
+          input?.includeWaitingPermission
+        ) {
+          const allowed = new Set<string>(
+            input?.onlyDriftAlert ? ["needs_review"] : (input?.driftStates ?? []),
+          );
+          items = items.filter((t) => {
+            const matchDrift = allowed.has(t.driftState);
+            const matchPerm =
+              input?.includeWaitingPermission === true &&
+              t.status !== "done" &&
+              t.status !== "cancelled" &&
+              t.executionSummary.links.some((l) => l.pendingPermissions > 0);
+            return matchDrift || matchPerm;
+          });
         } else if (input?.statuses && input.statuses.length > 0) {
           const allowed = new Set(input.statuses);
           items = items.filter((t) => allowed.has(t.status));
@@ -1385,10 +1758,18 @@ export function initShowcaseHostRegistry(): void {
           );
         }
         const limit = input?.limit ?? 50;
+        const legacyUnlinkedDelegations =
+          direction === "outbound" || direction === "all"
+            ? SHOWCASE_LEGACY_UNLINKED_DELEGATIONS.filter(
+                (run) =>
+                  hostBotIds.has(run.callerBotId ?? "") && (!botId || run.callerBotId === botId),
+              )
+            : [];
         return {
           hostId,
           tasks: items.slice(0, limit),
           counts: computePreviewTaskCounts(botId),
+          ...(direction === "outbound" || direction === "all" ? { legacyUnlinkedDelegations } : {}),
           nextCursor: null,
         };
       },
@@ -1397,12 +1778,11 @@ export function initShowcaseHostRegistry(): void {
         return {
           found: Boolean(found),
           detail: found
-            ? {
-                task: found,
-                events: [],
-                parentTask: null,
-                childTasks: [],
-              }
+            ? buildShowcaseBotTaskDetail(
+                found,
+                previewTasks,
+                previewExtraEventsByTask.get(found.taskId) ?? [],
+              )
             : null,
           canEdit: Boolean(found && input.actorMemberId),
         };
@@ -1411,25 +1791,30 @@ export function initShowcaseHostRegistry(): void {
         const now = new Date().toISOString();
         const taskId = `tsk_preview_${Date.now().toString(36)}`;
         const owner = previewBots.find((b) => b.bot.id === input.ownerBotId);
+        const nextStatus = input.status ?? "pending";
+        const sourceThreadId = input.sourceThreadId ?? null;
+        if (sourceThreadId && !isPreviewTerminalTaskStatus(nextStatus)) {
+          reopenPreviewSoftArchivedThreadIfNeeded(input.ownerBotId, sourceThreadId);
+        }
         const created: BotTaskRecord = {
           taskId,
           rootTaskId: input.parentTaskId ?? taskId,
           parentTaskId: input.parentTaskId ?? null,
           title: input.title,
           summary: input.summary ?? "",
-          status: input.status ?? "pending",
+          status: nextStatus,
           priority: input.priority ?? "normal",
           ownerBotId: input.ownerBotId,
           ownerBotName: owner?.bot.name ?? input.ownerBotId,
           requesterKind: "member",
           requesterId: input.actorMemberId,
-          sourceThreadId: input.sourceThreadId ?? null,
+          sourceThreadId,
           sourceAgentId: input.sourceAgentId ?? null,
           sourceScheduleId: null,
           sourceTriggerRunId: null,
           openspecRef: input.openspecRef ?? null,
           blockedReason: input.blockedReason ?? null,
-          acceptanceCriteria: input.acceptanceCriteria ?? [],
+          acceptanceCriteria: normalizeAcceptanceCriteria(input.acceptanceCriteria),
           autoCreated: false,
           autoCreateSource: null,
           startedAt: null,
@@ -1451,8 +1836,10 @@ export function initShowcaseHostRegistry(): void {
           driftReason: null,
         };
         previewTasks = [created, ...previewTasks];
+        refreshPreviewThreadSummariesForBot(input.ownerBotId);
+        const refreshedCreated = previewTasks.find((t) => t.taskId === taskId) ?? created;
         notifyBotTasksChanged();
-        return { ok: true, task: created };
+        return { ok: true, task: refreshedCreated };
       },
       updateBotTask: async (input) => {
         const existing = previewTasks.find((t) => t.taskId === input.taskId);
@@ -1469,31 +1856,122 @@ export function initShowcaseHostRegistry(): void {
           createdBy: input.actorMemberId,
           createdAt: now,
         }));
+        const nextOwnerBotId = input.ownerBotId ?? existing.ownerBotId;
+        const nextSourceThreadId =
+          input.sourceThreadId !== undefined ? input.sourceThreadId : existing.sourceThreadId;
+        const isNextActive = !isPreviewTerminalTaskStatus(nextStatus);
+        const becameActive = isPreviewTerminalTaskStatus(existing.status) && isNextActive;
+        const threadChanged =
+          input.sourceThreadId !== undefined && input.sourceThreadId !== existing.sourceThreadId;
+        if (nextSourceThreadId && isNextActive && (threadChanged || becameActive)) {
+          reopenPreviewSoftArchivedThreadIfNeeded(nextOwnerBotId, nextSourceThreadId);
+        }
+        const nextLinks =
+          threadChanged && existing.sourceThreadId
+            ? existing.links.filter(
+                (l) =>
+                  !(
+                    l.kind === "thread" &&
+                    l.relation === "origin" &&
+                    l.targetId === existing.sourceThreadId
+                  ),
+              )
+            : existing.links;
+        const nextParentTaskId =
+          input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId;
+        const attachedParent = nextParentTaskId
+          ? (previewTasks.find((t) => t.taskId === nextParentTaskId) ?? null)
+          : null;
+        let nextRootTaskId = existing.rootTaskId;
+        let nextRootTaskTitle = existing.rootTaskTitle;
+        if (attachedParent) {
+          nextRootTaskId = attachedParent.rootTaskId;
+          nextRootTaskTitle = attachedParent.rootTaskTitle ?? attachedParent.title;
+        } else if (input.parentTaskId === null) {
+          nextRootTaskId = existing.taskId;
+          nextRootTaskTitle = input.title ?? existing.title;
+        }
+        const nextOutboundGroupKind =
+          existing.outboundGroupKind === "unattached_legacy" && attachedParent
+            ? "root"
+            : existing.outboundGroupKind;
+        const nextAcceptanceCriteria =
+          input.acceptanceCriteria !== undefined
+            ? normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+                existing: existing.acceptanceCriteria,
+              })
+            : existing.acceptanceCriteria;
+        const noteText = input.progressNote?.trim() || "";
+        if (noteText) {
+          const prevEvents = previewExtraEventsByTask.get(existing.taskId) ?? [];
+          previewExtraEventsByTask.set(existing.taskId, [
+            {
+              eventId: `ev_prev_note_${Date.now().toString(36)}`,
+              taskId: existing.taskId,
+              eventKind: "progress_note",
+              actorKind: "member",
+              actorId: input.actorMemberId,
+              fromStatus: null,
+              toStatus: null,
+              fromBotId: null,
+              toBotId: null,
+              summary: noteText,
+              detailJson: null,
+              createdAt: now,
+            },
+            ...prevEvents,
+          ]);
+        }
+        const nextProgress = existing.progress
+          ? {
+              ...existing.progress,
+              self: {
+                acceptanceTotal: nextAcceptanceCriteria.length,
+                acceptanceDone: nextAcceptanceCriteria.filter((c) => c.done).length,
+                lastNote: noteText
+                  ? { at: now, by: input.actorMemberId, text: noteText }
+                  : existing.progress.self.lastNote,
+              },
+            }
+          : existing.progress;
         const nextTask: BotTaskRecord = {
           ...existing,
           title: input.title ?? existing.title,
           summary: input.summary ?? existing.summary,
           status: nextStatus,
           priority: input.priority ?? existing.priority,
-          ownerBotId: input.ownerBotId ?? existing.ownerBotId,
-          parentTaskId:
-            input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,
+          ownerBotId: nextOwnerBotId,
+          sourceThreadId: nextSourceThreadId,
+          parentTaskId: nextParentTaskId,
+          rootTaskId: nextRootTaskId,
+          rootTaskTitle: nextRootTaskTitle,
+          outboundGroupKind: nextOutboundGroupKind,
           dependsOn: input.dependsOn ?? existing.dependsOn,
           blockedReason:
             input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason,
           openspecRef: input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
-          acceptanceCriteria: input.acceptanceCriteria ?? existing.acceptanceCriteria,
+          acceptanceCriteria: nextAcceptanceCriteria,
+          ...(nextProgress ? { progress: nextProgress } : {}),
+          links: nextLinks,
           deliverables: [
             ...existing.deliverables.filter((d) => !removeIds.has(d.deliverableId)),
             ...added,
           ],
+          completedAt: isPreviewTerminalTaskStatus(nextStatus)
+            ? (existing.completedAt ?? now)
+            : null,
           driftState: nextStatus === "in_progress" ? existing.driftState : "none",
           driftReason: nextStatus === "in_progress" ? existing.driftReason : null,
           updatedAt: now,
         };
         previewTasks = previewTasks.map((t) => (t.taskId === nextTask.taskId ? nextTask : t));
+        refreshPreviewThreadSummariesForBot(nextOwnerBotId);
+        if (existing.ownerBotId !== nextOwnerBotId) {
+          refreshPreviewThreadSummariesForBot(existing.ownerBotId);
+        }
+        const refreshedTask = previewTasks.find((t) => t.taskId === nextTask.taskId) ?? nextTask;
         notifyBotTasksChanged();
-        return { ok: true, task: nextTask };
+        return { ok: true, task: refreshedTask };
       },
       linkBotTask: async (input) => {
         const existing = previewTasks.find((t) => t.taskId === input.taskId);
@@ -1526,37 +2004,239 @@ export function initShowcaseHostRegistry(): void {
         const existing = previewTasks.find((t) => t.taskId === input.taskId);
         if (!existing) throw new Error(`Task ${input.taskId} not found`);
         const owner = previewBots.find((b) => b.bot.id === existing.ownerBotId);
+        const archivedOwnerThreads = previewArchivedByBot.get(existing.ownerBotId) ?? [];
         const thread =
           owner?.threads.find((t) => t.threadId === input.threadId) ??
+          archivedOwnerThreads.find((t) => t.threadId === input.threadId) ??
           owner?.threads.find((t) => t.threadId === existing.sourceThreadId) ??
+          archivedOwnerThreads.find((t) => t.threadId === existing.sourceThreadId) ??
           owner?.threads[0];
+        if (thread?.archivedAt) {
+          reopenPreviewSoftArchivedThreadIfNeeded(existing.ownerBotId, thread.threadId);
+        }
         const nextTask: BotTaskRecord = {
           ...existing,
           status: "in_progress",
+          completedAt: null,
           sourceThreadId: thread?.threadId ?? existing.sourceThreadId,
           updatedAt: new Date().toISOString(),
         };
         previewTasks = previewTasks.map((t) => (t.taskId === nextTask.taskId ? nextTask : t));
+        refreshPreviewThreadSummariesForBot(existing.ownerBotId);
+        const refreshedTask = previewTasks.find((t) => t.taskId === nextTask.taskId) ?? nextTask;
         notifyBotTasksChanged();
         return {
           ok: true,
-          task: nextTask,
+          task: refreshedTask,
           threadId: thread?.threadId ?? "thr-conductor-main",
           agentId: thread?.agentId ?? "ag-bot-conductor",
         };
       },
       getBotTopology: async (input) =>
-        buildShowcaseBotTopology(hostId, { includeHistory30d: input?.includeHistory30d }),
-      getBotTaskFlow: async (input) => buildShowcaseBotTaskFlow(hostId, input.rootTaskId),
+        buildShowcaseBotTopology(hostId, {
+          includeHistory30d: input?.includeHistory30d,
+          focusRootTaskId: input?.focusRootTaskId,
+          focusRootTaskIds: input?.focusRootTaskIds,
+        }),
+      getBotTaskFlow: async (input) => {
+        let rootIds: string[];
+        if (input.rootTaskIds && input.rootTaskIds.length > 0) {
+          rootIds = input.rootTaskIds;
+        } else if (input.rootTaskId) {
+          rootIds = [input.rootTaskId];
+        } else {
+          rootIds = ["tsk_checkout_cutover"];
+        }
+        return buildShowcaseBotTaskFlow(hostId, rootIds);
+      },
+      optimizeText: async (input) => {
+        if (input.fieldKind === "bot_soul") {
+          return {
+            ok: true,
+            optimizedText: SHOWCASE_ONE_LINE_BOT_CREATE.soulMarkdown,
+            summary: "Drafted SOUL.md from one-line brief",
+            providerUsed: "anthropic",
+            error: null,
+          };
+        }
+        if (input.fieldKind === "bot_agents") {
+          return {
+            ok: true,
+            optimizedText: SHOWCASE_ONE_LINE_BOT_CREATE.agentsMarkdown,
+            summary: "Drafted AGENTS.md from one-line brief",
+            providerUsed: "anthropic",
+            error: null,
+          };
+        }
+        return {
+          ok: true,
+          optimizedText: input.currentText || "# Draft\n- Concise Acme Corp note.",
+          summary: "Polished via Acme preview optimizer",
+          providerUsed: "anthropic",
+          error: null,
+        };
+      },
       openBotGraph: (params) => {
         const targetHost = params.hostId || hostId;
         previewBotGraphNavigationHandler?.({
           hostId: targetHost,
           tab: params.tab,
           rootTaskId: params.rootTaskId,
+          rootTaskIds: params.rootTaskIds,
+          taskId: params.taskId,
           focusBotId: params.focusBotId,
         });
       },
+      listPendingBotEvolutions: async (input) => ({
+        hostId,
+        items: input?.target
+          ? previewPendingEvolutions.filter((item) => item.target === input.target)
+          : previewPendingEvolutions.map((item) => ({ ...item })),
+      }),
+      batchAcceptBotEvolutions: async (input) => {
+        const targets = input.proposalIds
+          .map((id) => previewPendingEvolutions.find((item) => item.proposalId === id))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const invalid = targets.find((item) => item.target !== "knowledge");
+        if (invalid) {
+          throw new Error(
+            `Batch accept only supports 'knowledge' proposals; rejected '${invalid.proposalId}' with target '${invalid.target}'.`,
+          );
+        }
+        const nowIso = new Date().toISOString();
+        const acceptedSet = new Set(targets.map((item) => item.proposalId));
+        previewPendingEvolutions = previewPendingEvolutions.filter(
+          (item) => !acceptedSet.has(item.proposalId),
+        );
+        return {
+          ok: true,
+          accepted: targets.map((item) => ({
+            proposalId: item.proposalId,
+            botId: item.botId,
+            target: item.target,
+            skillId: item.skillId,
+            targetPath: item.targetPath,
+            title: item.title,
+            rationale: item.rationale,
+            proposedMarkdown: item.proposedMarkdown,
+            status: "accepted" as const,
+            decisionNote: input.decisionNote ?? null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: item.createdAt,
+            decidedAt: nowIso,
+          })),
+          proposals: [],
+        };
+      },
+      resolveBotEvolution: async (input) => {
+        const matched = previewPendingEvolutions.find(
+          (item) => item.proposalId === input.proposalId,
+        );
+        previewPendingEvolutions = previewPendingEvolutions.filter(
+          (item) => item.proposalId !== input.proposalId,
+        );
+        const nowIso = new Date().toISOString();
+        return {
+          ok: true,
+          proposal: {
+            proposalId: input.proposalId,
+            botId: input.botId,
+            target: matched?.target ?? "soul",
+            skillId: matched?.skillId ?? null,
+            targetPath: matched?.targetPath ?? null,
+            title: matched?.title ?? "Preview evolution proposal",
+            rationale: matched?.rationale ?? "",
+            proposedMarkdown: matched?.proposedMarkdown ?? "",
+            status: input.decision === "accept" ? "accepted" : "rejected",
+            decisionNote: input.decisionNote ?? null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: matched?.createdAt ?? nowIso,
+            decidedAt: nowIso,
+          },
+          proposals: [],
+        };
+      },
+      previewHubBlueprint: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        return buildShowcaseHubBlueprintPreview(
+          live ? { id: live.bot.id, hubBinding: live.bot.hubBinding } : { id: input.botId },
+          Boolean(input.forceRefresh),
+        );
+      },
+      applyHubBlueprint: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        if (!live?.bot.hubBinding) {
+          return { status: "standalone", reason: "no_binding" };
+        }
+        if (live.bot.hubBinding.state === "detached") {
+          return { status: "standalone", reason: "detached" };
+        }
+        const nowIso = new Date().toISOString();
+        const nextDigest = input.expectedDetailDigest;
+        upsertPreviewBot({
+          ...live,
+          bot: {
+            ...live.bot,
+            hubBinding: {
+              ...live.bot.hubBinding,
+              lastSyncedDigest: nextDigest,
+              lastSyncedDetailDigest: nextDigest,
+              lastSyncedAt: nowIso,
+              lastSeenDigest: nextDigest,
+              lastSeenAt: nowIso,
+            },
+            updatedAt: nowIso,
+          },
+        });
+        return {
+          status: "ok",
+          applied: true,
+          notModified: false,
+          httpStatus: 200,
+          blueprintId: live.bot.hubBinding.blueprintId,
+          resolvedBlueprintId: 108,
+          blueprintSlug: "release-conductor",
+          blueprintName: "Acme Release Conductor",
+          blueprintContentSha256: nextDigest,
+          detailContentSha256: nextDigest,
+          styleContentSha256: "f0e1d2c3b4a59687",
+          syncedAt: nowIso,
+          soulUpdated: input.soulStrategy !== "keep_local",
+          agentsUpdated: input.agentsStrategy !== "keep_local",
+          soulStrategy:
+            input.resolvedSoulMarkdown !== undefined ? "resolved" : (input.soulStrategy ?? "merge"),
+          agentsStrategy:
+            input.resolvedAgentsMarkdown !== undefined
+              ? "resolved"
+              : (input.agentsStrategy ?? "merge"),
+        };
+      },
+      detachHubBinding: async (input) => {
+        const live = previewBots.find((b) => b.bot.id === input.botId);
+        if (!live?.bot.hubBinding) {
+          return { ok: true, detached: false, alreadyDetached: false, binding: null };
+        }
+        if (live.bot.hubBinding.state === "detached") {
+          return {
+            ok: true,
+            detached: true,
+            alreadyDetached: true,
+            binding: live.bot.hubBinding,
+          };
+        }
+        const nextBinding = { ...live.bot.hubBinding, state: "detached" as const };
+        upsertPreviewBot({
+          ...live,
+          bot: {
+            ...live.bot,
+            hubBinding: nextBinding,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        return { ok: true, detached: true, alreadyDetached: false, binding: nextBinding };
+      },
+      promoteHubSkill: async (input) => buildShowcaseHubPromoteResult(input),
+      openBotLearning: () => {},
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;
         if (params.focusTaskId) {
@@ -1564,13 +2244,16 @@ export function initShowcaseHostRegistry(): void {
             hostId: targetHost,
             botId: params.botId,
             taskId: params.focusTaskId,
+            ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
           });
         }
         previewBotNavigationHandler?.({
           hostId: targetHost,
           botId: params.botId,
+          ...(params.botName ? { botName: params.botName } : {}),
           threadId: params.threadId,
           inspectorTab: params.inspectorTab,
+          tasksDirection: params.tasksDirection,
           focusTaskId: params.focusTaskId,
         });
       },
@@ -1725,7 +2408,18 @@ export function useProject<T>(
 }
 
 function createInitialDevicePrefsValues(): Record<string, unknown> {
+  const search = new URLSearchParams(getBrowserWindow()?.location?.search ?? "");
+  const groupByParam = search.get("groupBy")?.trim();
+  const showHiddenBotsParam = search.get("showHiddenBots") === "1";
   return {
+    ...(groupByParam === "bot" || showHiddenBotsParam
+      ? {
+          "sidebar-device-prefs": {
+            ...(groupByParam === "bot" ? { groupBy: "bot", defaultMemberId: "alice" } : {}),
+            ...(showHiddenBotsParam ? { botWorkbenchUi: { showHiddenBots: true } } : {}),
+          },
+        }
+      : {}),
     "team-collab": {
       soundAlerts: {
         shortTaskMaxMs: 30_000,

@@ -10,7 +10,7 @@ import {
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginHostNavigationActions, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTeamWorkspaceLabel,
   normalizeTeamSlug,
@@ -96,6 +96,24 @@ export function resolveCardReturnTarget(card: FlowBoardCardViewItem): FlowBoardR
     };
   }
   return null;
+}
+
+export function canFlowBoardCardQuickReturn(
+  card: FlowBoardCardViewItem,
+  returnTarget: FlowBoardReturnTarget | null,
+): boolean {
+  if (card.migratedTo || !returnTarget) {
+    return false;
+  }
+  const stage: FlowBoardStageId = card.stage ?? "active";
+  if (card.prState === "merged" || stage === "pool" || stage === "pr_ready") {
+    return false;
+  }
+  return (
+    stage === "in_review" ||
+    stage === "changes_requested" ||
+    (card.openActionRequiredCount ?? 0) > 0
+  );
 }
 
 export function buildFlowBoardCardsFromSidebarData(params: {
@@ -572,6 +590,13 @@ const FlowBoardContent = memo(function FlowBoardContent({
     [columns, compactColumnId],
   );
 
+  const emptyColCount = useMemo(
+    () => columns.filter((col) => col.cards.length === 0).length,
+    [columns],
+  );
+  const shouldStretchColumns =
+    columns.length <= 4 || (mode === "stage" && columns.length === 5 && emptyColCount >= 1);
+
   const renderCard = (rawCard: FlowBoardCard) => {
     const card = rawCard as FlowBoardCardViewItem;
     const isBusy = busyCardKey === card.key;
@@ -579,14 +604,7 @@ const FlowBoardContent = memo(function FlowBoardContent({
     const isMigrated = Boolean(card.migratedTo);
     const returnTarget = resolveCardReturnTarget(card);
     const canClaim = !isMigrated && (card.owner === null || card.pendingTeam !== null);
-    const canShowQuickReturn =
-      !isMigrated &&
-      Boolean(
-        returnTarget &&
-        (card.stage === "in_review" ||
-          card.stage === "pool" ||
-          (card.openActionRequiredCount ?? 0) > 0),
-      );
+    const canShowQuickReturn = canFlowBoardCardQuickReturn(card, returnTarget);
     const migratedTarget = card.migratedTo ?? null;
 
     return (
@@ -773,11 +791,15 @@ const FlowBoardContent = memo(function FlowBoardContent({
       ) : null}
 
       {cards.length > 0 && !layout.compact ? (
-        /* Desktop Wide Layout: Horizontal Multi-Column Board with Independent Vertical Scroll */
+        /* Desktop Wide Layout: Responsive Multi-Column Board with Independent Vertical Scroll */
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator
-          contentContainerStyle={styles.desktopBoardTrack}
+          style={styles.desktopBoardScroll}
+          contentContainerStyle={[
+            styles.desktopBoardTrack,
+            shouldStretchColumns && styles.desktopBoardTrackFit,
+          ]}
         >
           {columns.map((col) => {
             const colTitle = resolveColumnTitle(col);
@@ -785,11 +807,14 @@ const FlowBoardContent = memo(function FlowBoardContent({
               col.mode === "team" && col.teamId
                 ? resolveIdentityForeground(hashIdentityColor(`team:${col.teamId}`), isDark)
                 : null;
+            const isEmptyColumn = col.cards.length === 0;
             return (
               <View
                 key={col.id}
+                testID={`flow-board-col-${col.id}`}
                 style={[
-                  styles.desktopColumn,
+                  styles.desktopColumnBase,
+                  isEmptyColumn ? styles.desktopColumnEmpty : styles.desktopColumnNonEmpty,
                   {
                     backgroundColor: theme.colors.surface1,
                     borderColor: theme.colors.border,
@@ -1049,6 +1074,7 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
   onOpenWorkspace?: () => void;
 }) {
   const { t } = useTeamCollabTranslation();
+  const [overflowOpen, setOverflowOpen] = useState(false);
 
   const stage: FlowBoardStageId = card.stage ?? "active";
   let railColor = theme.colors.border;
@@ -1077,8 +1103,48 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
     prTone = card.prCiFailing || card.prHasConflicts ? "danger" : "success";
   }
 
+  const showMigratedPrimary = Boolean(card.migratedTo && onOpenMigratedTarget);
+  const hasDedicatedPrimary = showMigratedPrimary || canClaim;
+  const showInlineReturn = canReturn && !hasDedicatedPrimary;
+
+  interface OverflowActionItem {
+    key: string;
+    label: string;
+    icon: string;
+    disabled?: boolean;
+    onPress(): void;
+  }
+
+  const overflowItems: OverflowActionItem[] = [];
+  if (canReturn && hasDedicatedPrimary) {
+    overflowItems.push({
+      key: "return",
+      label: t("flowBoard.actionReturn"),
+      icon: "CornerUpLeft",
+      disabled: isBusy,
+      onPress: onToggleQuickReturn,
+    });
+  }
+  if (onOpenAgent) {
+    overflowItems.push({
+      key: "open_agent",
+      label: t("flowBoard.actionOpenAgent"),
+      icon: "ExternalLink",
+      onPress: onOpenAgent,
+    });
+  }
+  if (onOpenWorkspace) {
+    overflowItems.push({
+      key: "open_workspace",
+      label: t("flowBoard.actionOpenWorkspace"),
+      icon: "GitBranch",
+      onPress: onOpenWorkspace,
+    });
+  }
+
   return (
     <View
+      testID={`flow-card-${card.workspaceId}`}
       style={[
         styles.cardShell,
         {
@@ -1087,14 +1153,18 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
         },
       ]}
     >
-      <View pointerEvents="none" style={[styles.cardRail, { backgroundColor: railColor }]} />
-
       <View style={styles.cardBody}>
         {/* Title & Branch */}
         <View style={styles.cardTitleBlock}>
-          <Text numberOfLines={2} style={[styles.cardTitle, { color: theme.colors.foreground }]}>
-            {card.title}
-          </Text>
+          <View style={styles.cardTitleRow}>
+            <View
+              testID={`flow-card-status-dot-${card.workspaceId}`}
+              style={[styles.cardStatusDot, { backgroundColor: railColor }]}
+            />
+            <Text numberOfLines={2} style={[styles.cardTitle, { color: theme.colors.foreground }]}>
+              {card.title}
+            </Text>
+          </View>
           {showHostBadge || card.branch ? (
             <View style={styles.cardSubMetaRow}>
               {showHostBadge && card.hostName ? (
@@ -1285,78 +1355,114 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
           </View>
         ) : null}
 
-        {/* In-Place Actions Row */}
+        {/* In-Place Actions Row: 1 Primary + 1 Secondary + Overflow Menu */}
         <View style={[styles.cardActionRow, { borderTopColor: theme.colors.border }]}>
-          {card.migratedTo && onOpenMigratedTarget ? (
+          <View style={styles.cardPrimaryActions}>
+            {showMigratedPrimary && card.migratedTo && onOpenMigratedTarget ? (
+              <ActionButton
+                label={t("flowBoard.actionOpenTargetWorkspace", {
+                  host: card.migratedTo.targetHostLabel,
+                })}
+                icon="ExternalLink"
+                variant="primary"
+                compactSize
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={onOpenMigratedTarget}
+              />
+            ) : null}
+            {!showMigratedPrimary && canClaim ? (
+              <ActionButton
+                label={isBusy ? t("flowBoard.actionClaiming") : t("flowBoard.actionClaim")}
+                icon="UserCheck"
+                variant="primary"
+                compactSize
+                disabled={isBusy}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={onClaim}
+              />
+            ) : null}
             <ActionButton
-              label={t("flowBoard.actionOpenTargetWorkspace", {
-                host: card.migratedTo.targetHostLabel,
-              })}
-              icon="ExternalLink"
-              variant="primary"
+              label={t("flowBoard.actionHandoff")}
+              icon="ArrowRightLeft"
+              variant="outline"
               compactSize
               theme={theme}
               compactLayout={layout.compact}
-              onPress={onOpenMigratedTarget}
+              onPress={onOpenHandoff}
             />
-          ) : null}
-          {canClaim ? (
-            <ActionButton
-              label={isBusy ? t("flowBoard.actionClaiming") : t("flowBoard.actionClaim")}
-              icon="UserCheck"
-              variant="primary"
-              compactSize
-              disabled={isBusy}
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={onClaim}
-            />
-          ) : null}
-          <ActionButton
-            label={t("flowBoard.actionHandoff")}
-            icon="ArrowRightLeft"
-            variant="outline"
-            compactSize
-            theme={theme}
-            compactLayout={layout.compact}
-            onPress={onOpenHandoff}
-          />
-          {canReturn ? (
-            <ActionButton
-              label={t("flowBoard.actionReturn")}
-              icon="CornerUpLeft"
-              variant="ghost"
-              compactSize
-              disabled={isBusy}
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={onToggleQuickReturn}
-            />
-          ) : null}
-          {onOpenAgent ? (
-            <ActionButton
-              label={t("flowBoard.actionOpenAgent")}
-              icon="ExternalLink"
-              variant="ghost"
-              compactSize
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={onOpenAgent}
-            />
-          ) : null}
-          {!onOpenAgent && onOpenWorkspace ? (
-            <ActionButton
-              label={t("flowBoard.actionOpenWorkspace")}
-              icon="GitBranch"
-              variant="ghost"
-              compactSize
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={onOpenWorkspace}
-            />
+            {showInlineReturn ? (
+              <ActionButton
+                label={t("flowBoard.actionReturn")}
+                icon="CornerUpLeft"
+                variant="ghost"
+                compactSize
+                disabled={isBusy}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={onToggleQuickReturn}
+              />
+            ) : null}
+          </View>
+
+          {overflowItems.length > 0 ? (
+            <Pressable
+              testID={`flow-card-overflow-${card.workspaceId}`}
+              accessibilityRole="button"
+              accessibilityLabel={t("flowBoard.moreActionsA11y")}
+              onPress={() => setOverflowOpen(true)}
+              style={({ pressed }) => [
+                styles.overflowIconBtn,
+                {
+                  minWidth: layout.compact ? 34 : 28,
+                  minHeight: layout.compact ? 34 : 28,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Icon name="MoreHorizontal" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
           ) : null}
         </View>
       </View>
+
+      <Modal
+        open={overflowOpen}
+        onOpenChange={setOverflowOpen}
+        title={card.title || t("flowBoard.moreActionsTitle")}
+      >
+        <Modal.Content contentContainerStyle={styles.overflowModalList}>
+          {overflowItems.map((item) => (
+            <Pressable
+              key={item.key}
+              testID={`flow-card-overflow-item-${card.workspaceId}-${item.key}`}
+              accessibilityRole="button"
+              accessibilityLabel={item.label}
+              disabled={item.disabled}
+              onPress={() => {
+                setOverflowOpen(false);
+                item.onPress();
+              }}
+              style={({ pressed }) => [
+                styles.overflowMenuRow,
+                {
+                  borderColor: theme.colors.border,
+                  opacity: item.disabled ? 0.5 : 1,
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Icon name={item.icon} size={14} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.overflowMenuLabel, { color: theme.colors.foreground }]}>
+                {item.label}
+              </Text>
+            </Pressable>
+          ))}
+        </Modal.Content>
+      </Modal>
     </View>
   );
 });
@@ -1417,18 +1523,34 @@ const styles = StyleSheet.create({
   cardsStack: {
     gap: 12,
   },
+  desktopBoardScroll: {
+    width: "100%",
+  },
   desktopBoardTrack: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 12,
+    gap: 8,
     paddingBottom: 8,
+    flexGrow: 1,
   },
-  desktopColumn: {
-    width: 312,
+  desktopBoardTrackFit: {
+    width: "100%",
+  },
+  desktopColumnBase: {
     maxHeight: 680,
     borderRadius: 12,
     borderWidth: 1,
     overflow: "hidden",
+  },
+  desktopColumnNonEmpty: {
+    flex: 1,
+    minWidth: 260,
+    maxWidth: 340,
+  },
+  desktopColumnEmpty: {
+    flex: 0.65,
+    minWidth: 156,
+    maxWidth: 220,
   },
   columnHeader: {
     flexDirection: "row",
@@ -1480,29 +1602,33 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     overflow: "hidden",
-    position: "relative",
-  },
-  cardRail: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3,
   },
   cardBody: {
-    paddingLeft: 14,
-    paddingRight: 12,
-    paddingTop: 12,
+    paddingHorizontal: 12,
+    paddingTop: 10,
     paddingBottom: 8,
     gap: 8,
   },
   cardTitleBlock: {
     gap: 4,
   },
+  cardTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  cardStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
   cardTitle: {
     fontSize: 13,
     fontWeight: "500",
     lineHeight: 18,
+    flex: 1,
+    minWidth: 0,
   },
   cardSubMetaRow: {
     flexDirection: "row",
@@ -1618,11 +1744,42 @@ const styles = StyleSheet.create({
   },
   cardActionRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 6,
     paddingTop: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  cardPrimaryActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  overflowIconBtn: {
+    borderWidth: 1,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  overflowModalList: {
+    gap: 6,
+  },
+  overflowMenuRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  overflowMenuLabel: {
+    fontSize: 13,
+    fontWeight: "500",
   },
   pressedDim: {
     opacity: 0.78,

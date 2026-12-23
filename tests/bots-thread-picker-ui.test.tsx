@@ -28,6 +28,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
 });
 
+import { ThreadPickerBody } from "../client/thread-picker.js";
 import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
 import {
   notifyTeamBotsChanged,
@@ -60,7 +61,7 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders ThreadPicker groups/search/batch-archive/pin and persisted collapsible + <1100px overlay Inspector safely on iOS native", async () => {
+  it("renders ThreadPicker groups/search/batch-archive/pin and persisted collapsible + <820px overlay Inspector safely on iOS native", async () => {
     const collectLocalText = (node: ReactTestInstance): string =>
       node.children
         .map((child) => (typeof child === "string" ? child : collectLocalText(child)))
@@ -304,11 +305,15 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       expect(topBarBotButtons.length).toBe(MAX_TOPBAR_BOT_ACTIONS);
       expect(topBarBotButtons.length).toBeLessThanOrEqual(MAX_TOPBAR_BOT_ACTIONS);
 
-      // 2. Toggle Inspector persists preference, < 1100px width switches to overlay drawer with backdrop close
-      const inspectorBtn = wbRenderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => collectLocalText(n).includes("bots.inspectorToggle"));
+      // 2. Toggle Inspector persists preference, >= 820px stays split and < 820px switches to overlay drawer with backdrop close
+      const inspectorBtn = wbRenderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
+      )[0];
       expect(inspectorBtn).toBeDefined();
+      expect(collectLocalText(inspectorBtn!)).toContain("bots.inspectorToggle");
+      expect(
+        inspectorBtn!.findAll((n) => n.props?.accessibilityLabel === "icon:PanelRight").length,
+      ).toBeGreaterThan(0);
       await act(async () => {
         inspectorBtn!.props.onPress();
       });
@@ -321,14 +326,20 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
             n.props?.accessibilityLabel === "bots.inspectorCloseA11y" &&
             n.parent?.props?.accessibilityLabel !== "bots.inspectorCloseA11y",
         );
-      expect(countCloseBtns().length).toBe(1); // Only close button; backdrop not mounted when >= 1100px
+      expect(countCloseBtns().length).toBe(1); // Only close button; backdrop not mounted when >= 820px
 
       const splitContainer = wbRenderer!.root.findAll(
         (n) => typeof n.props?.onLayout === "function",
       )[0];
       expect(splitContainer).toBeDefined();
       await act(async () => {
-        splitContainer!.props.onLayout({ nativeEvent: { layout: { width: 960, height: 600 } } });
+        splitContainer!.props.onLayout({ nativeEvent: { layout: { width: 900, height: 600 } } });
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      expect(countCloseBtns().length).toBe(1); // 900px remains side-by-side split
+
+      await act(async () => {
+        splitContainer!.props.onLayout({ nativeEvent: { layout: { width: 760, height: 600 } } });
       });
       expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
       const overlayControls = countCloseBtns();
@@ -830,5 +841,116 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       resetSidebarPreferencesForTests();
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }
+  });
+
+  it("renders task progress badges (readyToArchive, activeCount, and primary/pinned allTasksTerminal) cleanly on native", async () => {
+    Platform.OS = "ios";
+    const ts = "2026-12-18T10:00:00.000Z";
+    const threads: BotThreadSummary[] = [
+      {
+        threadId: "thr_pri_done",
+        botId: "bot-1",
+        agentId: "ag_1",
+        title: "Primary Done",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+        taskSummary: {
+          totalCount: 2,
+          activeCount: 0,
+          terminalCount: 2,
+          allTasksTerminal: true,
+          readyToArchive: false,
+          cooldownBaseAt: ts,
+          cooldownHours: 24,
+          autoArchiveAt: null,
+          autoArchivePausedReason: null,
+          directTasks: [],
+        },
+      },
+      {
+        threadId: "thr_ready",
+        botId: "bot-1",
+        agentId: "ag_2",
+        title: "Ready Thread",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+        taskSummary: {
+          totalCount: 1,
+          activeCount: 0,
+          terminalCount: 1,
+          allTasksTerminal: true,
+          readyToArchive: true,
+          cooldownBaseAt: ts,
+          cooldownHours: 24,
+          autoArchiveAt: "2026-12-19T10:00:00.000Z",
+          autoArchivePausedReason: null,
+          directTasks: [],
+        },
+      },
+      {
+        threadId: "thr_active",
+        botId: "bot-1",
+        agentId: "ag_3",
+        title: "Active Work",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+        taskSummary: {
+          totalCount: 3,
+          activeCount: 2,
+          terminalCount: 1,
+          allTasksTerminal: false,
+          readyToArchive: false,
+          cooldownBaseAt: null,
+          cooldownHours: 24,
+          autoArchiveAt: null,
+          autoArchivePausedReason: null,
+          directTasks: [],
+        },
+      },
+    ];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <ThreadPickerBody
+          theme={TEST_THEME}
+          threads={threads}
+          archivedCount={0}
+          activeThreadId="thr_pri_done"
+          viewingArchivedThread={null}
+          isTeamBot={false}
+          busy={false}
+          hasBatchArchive={false}
+          onSelectThread={() => {}}
+          onCreateThread={() => {}}
+          onTogglePin={() => {}}
+          onRenameThread={() => {}}
+          onArchiveThread={() => {}}
+          onBatchArchiveIds={() => {}}
+          onBatchArchiveSettled={() => {}}
+          onOpenArchived={() => {}}
+        />,
+      );
+    });
+    expect(
+      renderer.root.findAll((n) => n.props?.testID === "thread-task-done-thr_pri_done"),
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findAll((n) => n.props?.testID === "thread-task-ready-thr_ready"),
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findAll((n) => n.props?.testID === "thread-task-active-thr_active"),
+    ).toHaveLength(1);
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    await act(async () => renderer.unmount());
   });
 });

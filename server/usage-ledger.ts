@@ -3502,7 +3502,8 @@ export class UsageLedger {
       row.category === "policy_change" ||
       row.category === "workspace_lifecycle" ||
       row.category === "handoff" ||
-      row.category === "budget_alert"
+      row.category === "budget_alert" ||
+      row.category === "decision_proxy"
         ? row.category
         : "workspace_lifecycle";
     const riskLevel: AuditRiskLevel =

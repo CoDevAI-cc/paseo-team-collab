@@ -38,5 +38,6 @@ export default {
   },
   test: {
     include: ["tests/**/*.test.{ts,tsx}"],
+    setupFiles: ["tests/setup/host-env-isolation.ts"],
   },
 };
