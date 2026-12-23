@@ -39,6 +39,12 @@ import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { ModelRouter } from "./server/model-router.js";
+import {
+  classifyFailoverError,
+  inspectTurnSideEffects,
+  ProviderCircuitBreaker,
+  RoutingFailoverManager,
+} from "./server/routing-failover.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
@@ -64,6 +70,7 @@ import {
   normalizeMemberPrefsKey,
   normalizeTeamSlug,
   parseManagedBotMetadata,
+  parseAgentRoutingMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
@@ -982,8 +989,16 @@ export default function contribute(
     listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
   });
   const hubLeaseBroker = new HubLeaseBroker();
+  const circuitBreaker = new ProviderCircuitBreaker({
+    getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
+  });
+  const routingFailover = new RoutingFailoverManager({
+    circuitBreaker,
+    getCircuitBreakerSettings: () => cachedSettings.modelRouting?.circuitBreaker,
+  });
   const modelRouter = new ModelRouter({
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    circuitBreaker,
   });
   const botRuntime = new BotRuntime({
     botStore,
@@ -991,6 +1006,7 @@ export default function contribute(
     secretStore,
     hubLeaseBroker,
     modelRouter,
+    routingFailover,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
@@ -1085,6 +1101,7 @@ export default function contribute(
     botTaskService,
     usageLedger,
     botNotifier,
+    routingFailover,
     getHostId: () => cachedHostId ?? "local",
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
@@ -3389,6 +3406,9 @@ export default function contribute(
     "agent.permission.before",
     async (payload, ctx) => {
       capturePaseo(ctx?.paseo);
+      if (payload.agent?.id) {
+        routingFailover.markProgress(payload.agent.id);
+      }
       if (
         payload.agent?.id &&
         (isManagedBotMetadata(payload.agent.metadata) || isManagedBotDirectory(payload.agent.cwd))
@@ -3887,6 +3907,7 @@ export default function contribute(
     ) {
       return;
     }
+    routingFailover.markProgress(agent.id);
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
     if (!isManagedBot && agent.background) {
       if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
@@ -3924,6 +3945,7 @@ export default function contribute(
       let snapLabels: Readonly<Record<string, string>> | null = null;
       let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
       let snapTitle: string | null = agent.title;
+      let snapSystemPrompt: string | null = null;
 
       if (context.paseo?.agents?.ref) {
         try {
@@ -3947,6 +3969,11 @@ export default function contribute(
           }
           if (snap?.title) {
             snapTitle = snap.title;
+          }
+          const rawSysPrompt = (snap as { config?: { systemPrompt?: unknown } } | null)?.config
+            ?.systemPrompt;
+          if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
+            snapSystemPrompt = rawSysPrompt.trim();
           }
           timelinePage = fetchedTimeline;
         } catch {
@@ -4045,6 +4072,102 @@ export default function contribute(
         userInterrupted,
       });
 
+      const effectiveRoutingProvider =
+        parseAgentRoutingMetadata(snapMetadata ?? agent.metadata)?.actualProvider ??
+        modelRouter.getActiveRouting(agent.id)?.actualProvider ??
+        snapProvider ??
+        (typeof agent.provider === "string" && agent.provider.trim().length > 0
+          ? agent.provider.trim()
+          : null);
+
+      let relayedAfterTurn = false;
+      if (
+        outcomeKind === "completed" &&
+        classification.stopKind !== "quota" &&
+        classification.stopKind !== "failed"
+      ) {
+        circuitBreaker.recordSuccess(effectiveRoutingProvider);
+      } else if (
+        classification.stopKind === "quota" ||
+        (outcomeKind === "failed" && classification.stopKind !== "canceled" && !userInterrupted)
+      ) {
+        const failoverErr = classifyFailoverError(outcomeErrorMessage, artifacts.assistantText);
+        let failureKind: "quota" | "availability" | "timeout" | null = null;
+        if (classification.stopKind === "quota") {
+          failureKind = "quota";
+        } else if (failoverErr.retryable && failoverErr.kind !== "non_retryable") {
+          failureKind = failoverErr.kind;
+        }
+        if (failureKind && effectiveRoutingProvider) {
+          circuitBreaker.recordFailure(effectiveRoutingProvider, {
+            kind: failureKind,
+            errorMessage: outcomeErrorMessage || artifacts.assistantText,
+            quotaResetAt: classification.quotaResetAt ?? failoverErr.quotaResetAt,
+          });
+          if (cachedSettings.modelRouting?.enabled !== false) {
+            const sideEffects = inspectTurnSideEffects(timelinePage, turnId, artifacts, {
+              turnMatched: artifacts.turnMatched,
+              timelineMissing,
+            });
+            if (!sideEffects.safeToRetry) {
+              console.info(
+                `[TeamCollab] Skipped automatic failover for agent '${agent.id}' (${failureKind}): side effects guard blocked (${sideEffects.reason ?? "unsafe"}).`,
+              );
+            } else {
+              const afterLabelsRelay =
+                snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
+              const isChildRelay = Boolean(
+                agent.parentAgentId?.trim() || afterLabelsRelay?.["paseo.parent-agent-id"]?.trim(),
+              );
+              if (managedBot && !isChildRelay) {
+                const relayRes = await botRuntime
+                  .rolloverThreadForProviderRelay({
+                    botId: managedBot.id,
+                    sourceThreadId:
+                      threadByAgentAfter?.threadId ?? managedBotMeta?.threadId ?? null,
+                    sourceAgentId: agent.id,
+                    failedProvider: effectiveRoutingProvider,
+                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
+                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
+                    rawTimeline: timelinePage,
+                    sourceMetadata: snapMetadata ?? agent.metadata,
+                    paseo: servicePaseo,
+                  })
+                  .catch((err) => {
+                    console.warn(`[TeamCollab] Thread relay failed for agent '${agent.id}':`, err);
+                    return { relayed: false as const };
+                  });
+                relayedAfterTurn = relayRes.relayed;
+              } else if (!isManagedBotAfter) {
+                const relayRes = await botRuntime
+                  .relayDispatchedChildAgent({
+                    agentId: agent.id,
+                    workspaceId: effectiveWorkspaceId ?? null,
+                    failedProvider: effectiveRoutingProvider,
+                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
+                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
+                    rawTimeline: timelinePage,
+                    metadata: snapMetadata ?? agent.metadata,
+                    labels: afterLabelsRelay ?? null,
+                    title: snapTitle,
+                    systemPrompt: snapSystemPrompt,
+                    turnId: turnId ?? null,
+                    paseo: servicePaseo,
+                  })
+                  .catch((err) => {
+                    console.warn(
+                      `[TeamCollab] Dispatched child relay failed for agent '${agent.id}':`,
+                      err,
+                    );
+                    return { relayed: false as const };
+                  });
+                relayedAfterTurn = relayRes.relayed;
+              }
+            }
+          }
+        }
+      }
+
       try {
         usageLedger.recordTurnEnd({
           agentId: agent.id,
@@ -4142,31 +4265,33 @@ export default function contribute(
           } catch {
             // Ignore provider sync / auto-extract failure
           }
-          await botDelegation.handleBotTurnAfter({
-            botAgentId: agent.id,
-            outcomeKind,
-            stopKind: classification.stopKind,
-            asksUser: classification.asksUser,
-            resultText: artifacts.assistantText || artifacts.resultSummary,
-            errorMessage: outcomeErrorMessage,
-            turnId: turnId ?? null,
-            turnStartedAtMs: recordedStartMs ?? null,
-            paseo: servicePaseo,
-          });
-          try {
-            await botRuntime.handleScheduledRunTurnAfter({
-              botId: managedBot.id,
+          if (!relayedAfterTurn) {
+            await botDelegation.handleBotTurnAfter({
               botAgentId: agent.id,
-              threadId: activeThreadId,
               outcomeKind,
               stopKind: classification.stopKind,
               asksUser: classification.asksUser,
-              promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
-              resultSummary: artifacts.assistantText || artifacts.resultSummary,
+              resultText: artifacts.assistantText || artifacts.resultSummary,
               errorMessage: outcomeErrorMessage,
+              turnId: turnId ?? null,
+              turnStartedAtMs: recordedStartMs ?? null,
+              paseo: servicePaseo,
             });
-          } catch (error) {
-            console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
+            try {
+              await botRuntime.handleScheduledRunTurnAfter({
+                botId: managedBot.id,
+                botAgentId: agent.id,
+                threadId: activeThreadId,
+                outcomeKind,
+                stopKind: classification.stopKind,
+                asksUser: classification.asksUser,
+                promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
+                resultSummary: artifacts.assistantText || artifacts.resultSummary,
+                errorMessage: outcomeErrorMessage,
+              });
+            } catch (error) {
+              console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
+            }
           }
         }
         void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
@@ -4254,7 +4379,7 @@ export default function contribute(
           effectiveCwd ??
           null;
 
-        if (outcomeKind === "failed") {
+        if (outcomeKind === "failed" && !relayedAfterTurn) {
           void botScheduler
             .handlePluginEvent(
               {
@@ -4311,20 +4436,22 @@ export default function contribute(
           }
         }
 
-        await botRuntime.handleDispatchedAgentTurnAfter({
-          agentId: agent.id,
-          workspaceId: effectiveWorkspaceId ?? null,
-          outcomeKind,
-          stopKind: classification.stopKind,
-          asksUser: classification.asksUser,
-          resultSummary: artifacts.resultSummary || artifacts.assistantText,
-          errorMessage: outcomeErrorMessage,
-          prUrl: artifacts.prUrl,
-          changedFiles: artifacts.changedFiles?.files ?? [],
-          turnId: turnId ?? null,
-          turnStartedAtMs: recordedStartMs ?? null,
-          paseo: servicePaseo,
-        });
+        if (!relayedAfterTurn) {
+          await botRuntime.handleDispatchedAgentTurnAfter({
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId ?? null,
+            outcomeKind,
+            stopKind: classification.stopKind,
+            asksUser: classification.asksUser,
+            resultSummary: artifacts.resultSummary || artifacts.assistantText,
+            errorMessage: outcomeErrorMessage,
+            prUrl: artifacts.prUrl,
+            changedFiles: artifacts.changedFiles?.files ?? [],
+            turnId: turnId ?? null,
+            turnStartedAtMs: recordedStartMs ?? null,
+            paseo: servicePaseo,
+          });
+        }
         invalidateSnapshotCache();
         triageMonitor.bumpRevision();
 
@@ -4347,7 +4474,7 @@ export default function contribute(
         });
       }
 
-      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+      if (!relayedAfterTurn && botTaskService.hasLinkedTaskForAgent(agent.id)) {
         await botTaskService.handleLinkedAgentTurnAfter({
           agentId: agent.id,
           workspaceId: effectiveWorkspaceId ?? null,
@@ -4381,6 +4508,7 @@ export default function contribute(
     attributionGuard.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
+    routingFailover.forgetAgent(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
     void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
@@ -4400,6 +4528,7 @@ export default function contribute(
       attributionGuard.markAgentGone(agent.id);
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
+      routingFailover.forgetAgent(agent.id);
       modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
@@ -4434,6 +4563,7 @@ export default function contribute(
     workspaceSoundMetaCache.clear();
     managedBotChildAgentToBotId.clear();
     providerModeCapsReader.clear();
+    routingFailover.dispose();
     modelRouter.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();

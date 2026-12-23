@@ -716,7 +716,7 @@ export function isStrictlyReadonlyShellCommand(rawCommand: string): boolean {
   return segments.every((seg) => isAllowedReadonlySegment(seg));
 }
 
-function isWriteToolName(name: string | undefined): boolean {
+export function isWriteToolName(name: string | undefined): boolean {
   if (!name) return false;
   const lower = name.trim().toLowerCase();
   if (WRITE_TOOL_NAME_TOKENS.has(lower)) {
@@ -730,7 +730,7 @@ function isWriteToolName(name: string | undefined): boolean {
   return last.split(/[_-]+/).some((tok) => WRITE_ACTION_WORD_TOKENS.has(tok));
 }
 
-function isShellToolName(name: string | undefined): boolean {
+export function isShellToolName(name: string | undefined): boolean {
   if (!name) return false;
   const lower = name.trim().toLowerCase();
   if (SHELL_TOOL_NAMES.has(lower)) {

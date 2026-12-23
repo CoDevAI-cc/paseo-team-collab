@@ -36,6 +36,7 @@ import {
   type RoutingTriggerSource,
   type UnattendedChildModeGuardResult,
 } from "../shared/contracts.js";
+import { normalizeCircuitProviderKey, ProviderCircuitBreaker } from "./routing-failover.js";
 
 const DEFAULT_SNAPSHOT_TTL_MS = 30_000;
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 2_000;
@@ -539,6 +540,7 @@ export interface ModelRouterOptions {
   readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   readonly budgetAdvisor?: BudgetRoutingAdvisor;
   readonly repoConfigLoader?: RepoTeamCollabConfigLoader;
+  readonly circuitBreaker?: ProviderCircuitBreaker;
   readonly snapshotTtlMs?: number;
   readonly snapshotTimeoutMs?: number;
 }
@@ -570,6 +572,8 @@ export interface ModelRouteResolveInput {
   readonly requiredCaps?: readonly RoutingCapabilityRequirement[];
   readonly dailySpentUsd?: number;
   readonly fallbackDefaultProvider?: string | null;
+  readonly excludeProviders?: readonly string[];
+  readonly plannedProviderOverride?: string | null;
 }
 
 export type ModelRouteResolveResult =
@@ -579,6 +583,7 @@ export type ModelRouteResolveResult =
       readonly adapted: ProviderParamAdaptResult;
       readonly repoConfig: RepoTeamCollabConfig | null;
       readonly summary: string;
+      readonly firstByteTimeoutSec: number;
     }
   | {
       readonly ok: false;
@@ -586,6 +591,7 @@ export type ModelRouteResolveResult =
         | "heterogeneous_unavailable"
         | "invalid_lazy_tool_config"
         | "capability_unavailable"
+        | "circuit_open"
         | "mode_blocked";
       readonly message: string;
       readonly modeGuard?: UnattendedChildModeGuardResult;
@@ -701,6 +707,7 @@ export class ModelRouter {
   private readonly getHostSettings: () => HostModelRoutingSettings;
   private readonly budgetAdvisor: BudgetRoutingAdvisor;
   private readonly repoConfigLoader: RepoTeamCollabConfigLoader;
+  private readonly circuitBreaker: ProviderCircuitBreaker;
   private readonly snapshotTtlMs: number;
   private readonly snapshotTimeoutMs: number;
   private snapshotCache: ProviderSnapshotCacheEntry | null = null;
@@ -711,8 +718,17 @@ export class ModelRouter {
       options?.getHostModelRoutingSettings?.() ?? cloneDefaultHostModelRoutingSettings();
     this.budgetAdvisor = options?.budgetAdvisor ?? NOOP_BUDGET_ROUTING_ADVISOR;
     this.repoConfigLoader = options?.repoConfigLoader ?? new RepoTeamCollabConfigLoader();
+    this.circuitBreaker =
+      options?.circuitBreaker ??
+      new ProviderCircuitBreaker({
+        getSettings: () => this.getHostSettings().circuitBreaker,
+      });
     this.snapshotTtlMs = options?.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
     this.snapshotTimeoutMs = options?.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS;
+  }
+
+  getCircuitBreaker(): ProviderCircuitBreaker {
+    return this.circuitBreaker;
   }
 
   loadRepoConfig(cwd: string | null | undefined): RepoTeamCollabConfig | null {
@@ -747,6 +763,7 @@ export class ModelRouter {
     this.snapshotCache = null;
     this.activeRoutingByAgentId.clear();
     this.repoConfigLoader.clear();
+    this.circuitBreaker.clear();
   }
 
   private async readSnapshotCache(paseo: ModelRouteResolveInput["paseo"]): Promise<{
@@ -816,7 +833,16 @@ export class ModelRouter {
       presetId = hostSettings.presets.scheduled ? "scheduled" : "impl";
       triggerTierOverride = hostSettings.triggerRules.scheduledTier;
     } else if (triggerSource === "background") {
-      presetId = hostSettings.presets.background ? "background" : "impl";
+      if (hostSettings.presets.background) {
+        presetId = "background";
+      } else if (
+        hostSettings.presets.scheduled &&
+        hostSettings.presets.scheduled.tier === hostSettings.triggerRules.backgroundTier
+      ) {
+        presetId = "scheduled";
+      } else {
+        presetId = "impl";
+      }
       triggerTierOverride = hostSettings.triggerRules.backgroundTier;
     } else if (input.bot.routingPolicy?.defaultPresetId?.trim()) {
       presetId = input.bot.routingPolicy.defaultPresetId.trim();
@@ -845,6 +871,9 @@ export class ModelRouter {
     const mergedPreset = mergePresetWithOverride(rawBasePreset, botOverride);
     if (triggerTierOverride && !botOverride?.tier && !explicitProfile) {
       mergedPreset.tier = triggerTierOverride;
+      if (!botOverride?.primary && rawBasePreset.tier !== triggerTierOverride) {
+        delete mergedPreset.primary;
+      }
     }
 
     const readonlyFlag = input.readonly ?? mergedPreset.readonly;
@@ -998,7 +1027,7 @@ export class ModelRouter {
       pushCandidate({ provider: "claude", source: "default" });
     }
 
-    const plannedProvider = candidates[0]!.provider;
+    const plannedProvider = input.plannedProviderOverride?.trim() || candidates[0]!.provider;
 
     // 1. Capability hard filter
     const capFiltered = candidates.filter((cand) =>
@@ -1025,12 +1054,38 @@ export class ModelRouter {
             return liveAvail !== false;
           })
         : capFiltered;
-    const pool = availableCandidates.length > 0 ? availableCandidates : [];
-    if (pool.length === 0) {
+    if (availableCandidates.length === 0) {
       return {
         ok: false,
         reason: "capability_unavailable",
         message: `No available provider candidate for preset '${presetId}'.`,
+      };
+    }
+
+    // 2b. Exclude tried providers and skip open circuit breakers
+    const excludedKeys = new Set<string>();
+    for (const rawExcluded of input.excludeProviders ?? []) {
+      const key = normalizeCircuitProviderKey(rawExcluded);
+      if (key) {
+        excludedKeys.add(key);
+      }
+    }
+    const plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
+    const pool = availableCandidates.filter((cand) => {
+      const key = normalizeCircuitProviderKey(cand.provider);
+      if (key && excludedKeys.has(key)) {
+        return false;
+      }
+      if (this.circuitBreaker.isOpen(cand.provider)) {
+        return false;
+      }
+      return true;
+    });
+    if (pool.length === 0) {
+      return {
+        ok: false,
+        reason: "circuit_open",
+        message: `All candidate providers for preset '${presetId}' are circuit-open or excluded.`,
       };
     }
 
@@ -1083,8 +1138,12 @@ export class ModelRouter {
       }
     }
 
-    const fallbackUsed = heterogeneousDegraded || selected.provider !== plannedProvider;
-    if (selected.provider !== plannedProvider && !heterogeneousDegraded) {
+    if (plannedCircuitOpen) {
+      reasonParts.push(`circuit_open:${plannedProvider}`);
+    }
+    const fallbackUsed =
+      plannedCircuitOpen || heterogeneousDegraded || selected.provider !== plannedProvider;
+    if (selected.provider !== plannedProvider && !heterogeneousDegraded && !plannedCircuitOpen) {
       reasonParts.push("fallback");
     }
 
@@ -1136,6 +1195,7 @@ export class ModelRouter {
       risk,
       ...(producerProvider ? { producerProvider } : {}),
       ...(producerFamily ? { producerFamily } : {}),
+      firstByteTimeoutSec: mergedPreset.firstByteTimeoutSec,
       decidedAt: new Date().toISOString(),
     };
 
@@ -1145,6 +1205,7 @@ export class ModelRouter {
       adapted,
       repoConfig,
       summary: formatRoutingDecisionSummary(decision),
+      firstByteTimeoutSec: mergedPreset.firstByteTimeoutSec,
     };
   }
 }

@@ -46,7 +46,15 @@ import {
 } from "./hub-blueprint-sync.js";
 import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
-import type { ModelRouter } from "./model-router.js";
+import type { ModelRouter, ProviderParamAdaptResult } from "./model-router.js";
+import {
+  buildChildRelayKey,
+  buildCrossProviderRelayPrompt,
+  classifyFailoverError,
+  normalizeCircuitProviderKey,
+  type RelayPromptTaskInput,
+  type RoutingFailoverManager,
+} from "./routing-failover.js";
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
@@ -54,7 +62,13 @@ import type { UsageLedger } from "./usage-ledger.js";
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { normalizeHubBaseUrl } from "../shared/bots.js";
-import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
+import {
+  extractMessageText,
+  readTimelineEntries,
+  redactSecrets,
+  truncateCodePoints,
+  unwrapTimelineItem,
+} from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
   BOT_LEARNING_PROMPT_VERSION,
@@ -75,6 +89,7 @@ import {
   formatAutoThreadTitleFromMessage,
   formatBotTeamAttributedMessage,
   formatDelegationThreadTitle,
+  formatRoutingRelayHeadline,
   getBotStarterTemplate,
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
@@ -83,6 +98,7 @@ import {
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  parseAgentRoutingMetadata,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
   pickLaterIsoTimestamp,
@@ -99,9 +115,16 @@ import {
   shouldSyncBotThreadMode,
   sortPendingEvolutionItems,
   splitBotProviderSpec,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
+  TEAM_COLLAB_TASK_ID_META_KEY,
+  type AgentRoutingMetadata,
   type BotAvatar,
   type BotDefinition,
   type BotEventSubscription,
@@ -126,6 +149,7 @@ import {
   type BotTriggerRunDelivery,
   type BotTriggerSource,
   type HostModelRoutingSettings,
+  type RoutingTriggerSource,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
   type TeamCollabBotsBrainSaveInput,
@@ -340,6 +364,7 @@ export interface BotRuntimeOptions {
   secretStore: SecretStore;
   hubLeaseBroker?: HubLeaseBroker;
   modelRouter?: ModelRouter;
+  routingFailover?: RoutingFailoverManager;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
@@ -805,6 +830,7 @@ export class BotRuntime {
   private readonly secretStore: SecretStore;
   private readonly hubLeaseBroker?: HubLeaseBroker;
   private readonly modelRouter?: ModelRouter;
+  private readonly routingFailover?: RoutingFailoverManager;
   private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
@@ -836,6 +862,7 @@ export class BotRuntime {
   private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
   private readonly activeRunThreadIds = new Set<string>();
   private readonly activeRunAgentIds = new Set<string>();
+  private readonly rolloverArchivingAgentIds = new Set<string>();
   private activeRunTargetsHydrated = false;
   private readonly daemonStartedAtMs: number;
   private orphanDispatchSweepInFlight = false;
@@ -890,6 +917,7 @@ export class BotRuntime {
     this.secretStore = options.secretStore;
     this.hubLeaseBroker = options.hubLeaseBroker;
     this.modelRouter = options.modelRouter;
+    this.routingFailover = options.routingFailover;
     this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
@@ -1107,32 +1135,264 @@ export class BotRuntime {
     threadId: string;
     title: string;
     paseo: PaseoApi | null | undefined;
+    triggerSource?: RoutingTriggerSource;
+    routingOverride?: { decision: AgentRoutingMetadata; adapted: ProviderParamAdaptResult };
+    excludeProviders?: readonly string[];
+    plannedProviderOverride?: string | null;
   }): Promise<string | null> {
     const { bot, threadId, title, paseo } = params;
     if (!paseo?.agents?.create) {
       return null;
     }
     const botDir = this.botStore.ensureBotDir(bot.id);
+    const baseLabels: Record<string, string> = {
+      "team-collab.bot": bot.id,
+      "team-collab.bot-scope": bot.scope,
+    };
+    const baseMetadata: Record<string, string> = {
+      [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id,
+      [TEAM_COLLAB_BOT_SCOPE_META_KEY]: bot.scope,
+      [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: threadId,
+    };
+    const baseRequest = {
+      cwd: botDir,
+      title,
+      background: true,
+      labels: baseLabels,
+      metadata: baseMetadata,
+    };
+
+    const circuitBreaker =
+      this.routingFailover?.getCircuitBreaker() ?? this.modelRouter?.getCircuitBreaker();
+
+    const finishWithHandle = async (
+      handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null,
+      routingDecision: AgentRoutingMetadata | null,
+      appliedMode?: string,
+    ): Promise<string | null> => {
+      const createdId = handle?.id ?? null;
+      if (createdId && routingDecision && this.modelRouter) {
+        const finalDecision: AgentRoutingMetadata = { ...routingDecision };
+        if (appliedMode) {
+          finalDecision.modeId = appliedMode;
+        } else {
+          delete finalDecision.modeId;
+        }
+        this.modelRouter.registerActiveRouting(createdId, finalDecision);
+        if (typeof finalDecision.relayDepth === "number") {
+          this.routingFailover?.recordRelayDepth({
+            agentId: createdId,
+            threadId,
+            depth: finalDecision.relayDepth,
+          });
+        }
+      }
+      const createdWsId = (handle as { workspaceId?: string } | null)?.workspaceId;
+      if (createdWsId && paseo.workspaces?.ref) {
+        await paseo.workspaces
+          .ref(createdWsId)
+          .setMetadata({
+            [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id,
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: bot.scope,
+          })
+          .catch(() => {});
+      }
+      return createdId;
+    };
+
+    if (params.routingOverride) {
+      const { decision, adapted } = params.routingOverride;
+      const modeCandidates =
+        adapted.modeCandidates.length > 0 ? adapted.modeCandidates : [undefined];
+      let handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null = null;
+      let appliedMode: string | undefined;
+      let lastModeErr: unknown;
+      for (let i = 0; i < modeCandidates.length; i += 1) {
+        const candidateMode = modeCandidates[i];
+        const attemptDecision: AgentRoutingMetadata = { ...decision };
+        if (candidateMode) {
+          attemptDecision.modeId = candidateMode;
+        } else {
+          delete attemptDecision.modeId;
+        }
+        try {
+          handle = await paseo.agents.create({
+            ...baseRequest,
+            metadata: {
+              ...baseMetadata,
+              [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
+            },
+            config: {
+              provider: decision.actualProvider,
+              ...(candidateMode ? { modeId: candidateMode } : {}),
+              ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
+            },
+          });
+          appliedMode = candidateMode;
+          break;
+        } catch (err) {
+          if (!candidateMode || !isUnsupportedModeError(err) || i === modeCandidates.length - 1) {
+            throw err;
+          }
+          lastModeErr = err;
+        }
+      }
+      if (!handle) {
+        throw lastModeErr instanceof Error
+          ? lastModeErr
+          : new Error("Failed to create relayed managed thread agent");
+      }
+      return finishWithHandle(handle, decision, appliedMode);
+    }
+
+    const hostRoutingEnabled = this.getHostModelRoutingSettings?.()?.enabled !== false;
+    const shouldUseRouter =
+      Boolean(this.modelRouter) &&
+      (params.triggerSource === "scheduled" ||
+        params.triggerSource === "background" ||
+        hostRoutingEnabled);
+
+    if (shouldUseRouter && this.modelRouter) {
+      let normalizedBotSpec: string | undefined;
+      if (bot.provider) {
+        const split = splitBotProviderSpec(bot.provider, bot.model);
+        if (split.provider && split.model) {
+          normalizedBotSpec = `${split.provider}/${split.model}`;
+        } else {
+          normalizedBotSpec = split.provider ?? bot.provider;
+        }
+      } else if (bot.model) {
+        normalizedBotSpec = `claude/${bot.model}`;
+      }
+      const triedProviders: string[] = [...(params.excludeProviders ?? [])];
+      let plannedProvider: string | null = params.plannedProviderOverride?.trim() || null;
+      let lastCreateErr: unknown = null;
+      let fallthroughToLegacy = false;
+
+      for (let hop = 0; hop <= 2; hop += 1) {
+        const routeRes = await this.modelRouter.resolve({
+          bot,
+          paseo: paseo as never,
+          triggerSource: params.triggerSource ?? "manual",
+          fallbackDefaultProvider: normalizedBotSpec,
+          ...(triedProviders.length > 0 ? { excludeProviders: triedProviders } : {}),
+          ...(plannedProvider ? { plannedProviderOverride: plannedProvider } : {}),
+        });
+        if (!routeRes.ok) {
+          if (hop === 0 && routeRes.reason !== "circuit_open") {
+            fallthroughToLegacy = true;
+            break;
+          }
+          throw new Error(
+            lastCreateErr instanceof Error
+              ? `${routeRes.message} (last error: ${lastCreateErr.message})`
+              : routeRes.message,
+          );
+        }
+
+        if (!plannedProvider) {
+          plannedProvider = routeRes.decision.plannedProvider;
+        }
+        const providerSpec = routeRes.decision.actualProvider;
+        const availableModeIds = await this.resolveProviderAvailableModeIds(providerSpec, paseo);
+        const modeCandidates: Array<string | undefined> =
+          routeRes.adapted.modeStripped ||
+          (Array.isArray(availableModeIds) && availableModeIds.length === 0)
+            ? [undefined]
+            : [
+                ...resolveBotAgentModeCandidates(bot.guardrails.writePolicy, availableModeIds),
+                undefined,
+              ];
+        const thinkingOptionId =
+          routeRes.adapted.thinkingOptionId ??
+          (providerSpec === normalizedBotSpec && !routeRes.adapted.thinkingStripped
+            ? bot.thinkingOptionId
+            : undefined);
+
+        let handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null = null;
+        let appliedMode: string | undefined;
+        let modeErr: unknown = null;
+        for (let i = 0; i < modeCandidates.length; i += 1) {
+          const candidateMode = modeCandidates[i];
+          const attemptDecision: AgentRoutingMetadata = {
+            ...routeRes.decision,
+            plannedProvider,
+            fallbackUsed: hop > 0 ? true : routeRes.decision.fallbackUsed,
+            failoverHops: hop,
+            relayDepth: routeRes.decision.relayDepth ?? 0,
+            firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+          };
+          if (candidateMode) {
+            attemptDecision.modeId = candidateMode;
+          } else {
+            delete attemptDecision.modeId;
+          }
+          try {
+            handle = await paseo.agents.create({
+              ...baseRequest,
+              metadata: {
+                ...baseMetadata,
+                [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
+              },
+              config: {
+                provider: providerSpec,
+                ...(candidateMode ? { modeId: candidateMode } : {}),
+                ...(thinkingOptionId ? { thinkingOptionId } : {}),
+              },
+            });
+            appliedMode = candidateMode;
+            break;
+          } catch (err) {
+            if (!candidateMode || !isUnsupportedModeError(err) || i === modeCandidates.length - 1) {
+              modeErr = err;
+              break;
+            }
+            modeErr = err;
+          }
+        }
+
+        if (handle) {
+          const finalDecision: AgentRoutingMetadata = {
+            ...routeRes.decision,
+            plannedProvider,
+            fallbackUsed: hop > 0 ? true : routeRes.decision.fallbackUsed,
+            failoverHops: hop,
+            relayDepth: routeRes.decision.relayDepth ?? 0,
+            firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+          };
+          return finishWithHandle(handle, finalDecision, appliedMode);
+        }
+
+        lastCreateErr = modeErr;
+        const errClass = classifyFailoverError(modeErr);
+        if (errClass.retryable) {
+          circuitBreaker?.recordFailure(providerSpec, {
+            kind: errClass.kind === "non_retryable" ? "availability" : errClass.kind,
+            errorMessage: errClass.errorMessage,
+            quotaResetAt: errClass.quotaResetAt,
+          });
+        }
+        if (!errClass.retryable || hop === 2) {
+          throw modeErr instanceof Error
+            ? modeErr
+            : new Error("Failed to create managed thread agent");
+        }
+        triedProviders.push(providerSpec);
+      }
+
+      if (!fallthroughToLegacy) {
+        throw lastCreateErr instanceof Error
+          ? lastCreateErr
+          : new Error("Failed to create managed thread agent");
+      }
+    }
+
     const providerSpec = await this.resolveProviderSpec(bot, paseo);
     const availableModeIds = await this.resolveProviderAvailableModeIds(providerSpec, paseo);
     const modeCandidates = resolveBotAgentModeCandidates(
       bot.guardrails.writePolicy,
       availableModeIds,
     );
-    const baseRequest = {
-      cwd: botDir,
-      title,
-      background: true,
-      labels: {
-        "team-collab.bot": bot.id,
-        "team-collab.bot-scope": bot.scope,
-      },
-      metadata: {
-        [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id,
-        [TEAM_COLLAB_BOT_SCOPE_META_KEY]: bot.scope,
-        [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: threadId,
-      },
-    };
     let handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null = null;
     for (const modeId of modeCandidates) {
       try {
@@ -1160,17 +1420,7 @@ export class BotRuntime {
         },
       });
     }
-    const createdWsId = (handle as { workspaceId?: string } | null)?.workspaceId;
-    if (createdWsId && paseo.workspaces?.ref) {
-      await paseo.workspaces
-        .ref(createdWsId)
-        .setMetadata({
-          [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id,
-          [TEAM_COLLAB_BOT_SCOPE_META_KEY]: bot.scope,
-        })
-        .catch(() => {});
-    }
-    return handle?.id ?? null;
+    return finishWithHandle(handle, null);
   }
 
   private syncBotPrimaryAgentId(
@@ -1496,6 +1746,7 @@ export class BotRuntime {
     title?: string;
     paseo: PaseoApi | null | undefined;
     reasonContext: string;
+    triggerSource?: RoutingTriggerSource;
   }): Promise<BotThreadSummary> {
     const activeThreads = this.memoryStore.listThreads(params.bot.id);
     const allThreads = this.memoryStore.listThreads(params.bot.id, { includeArchived: true });
@@ -1520,6 +1771,7 @@ export class BotRuntime {
       threadId,
       title,
       paseo: params.paseo,
+      triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
       throw new Error(
@@ -1552,6 +1804,7 @@ export class BotRuntime {
     allowArchivedFallback?: boolean;
     fallbackThreadTitle?: string;
     strictThreadId?: boolean;
+    triggerSource?: RoutingTriggerSource;
   }): Promise<BotThreadSummary> {
     const { bot, requestedThreadId, actorMemberId, paseo } = params;
     const threads = this.memoryStore.listThreads(bot.id);
@@ -1590,6 +1843,7 @@ export class BotRuntime {
           title: params.fallbackThreadTitle?.trim() || archived?.title?.trim(),
           paseo,
           reasonContext,
+          triggerSource: params.triggerSource,
         });
       }
       if (archived && archived.botId === bot.id && archived.archivedAt) {
@@ -1635,6 +1889,7 @@ export class BotRuntime {
       threadId,
       title,
       paseo,
+      triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
       throw new Error("Paseo agents.create is unavailable on this host");
@@ -2882,6 +3137,9 @@ export class BotRuntime {
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
+    if (this.rolloverArchivingAgentIds.has(agentId.trim())) {
+      return;
+    }
     const existing = this.memoryStore.getThreadByAgentId(agentId);
     if (!existing) return;
     const bot = this.botStore.getBot(existing.botId);
@@ -3807,6 +4065,7 @@ export class BotRuntime {
     matchedThread?: BotThreadSummary;
     paseo: PaseoApi | null | undefined;
     onBeforeCreateThreadAgent?: (threadId: string) => void;
+    triggerSource?: RoutingTriggerSource;
   }): Promise<BotThreadSummary> {
     if (params.matchedThread) {
       return params.matchedThread;
@@ -3821,6 +4080,7 @@ export class BotRuntime {
       threadId,
       title: params.title,
       paseo: params.paseo,
+      triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
       throw new Error(
@@ -3849,6 +4109,7 @@ export class BotRuntime {
     bot: BotDefinition,
     schedule: Pick<BotSchedule, "id" | "name"> & Partial<BotSchedule>,
     paseo: PaseoApi | null | undefined,
+    options?: { triggerSource?: RoutingTriggerSource },
   ): Promise<BotThreadSummary> {
     const dedicatedTitle = `Auto · ${schedule.name}`.slice(0, 120);
     const deterministicId = computeDedicatedScheduleThreadId(bot.id, schedule.id);
@@ -3866,6 +4127,7 @@ export class BotRuntime {
       createdByMemberId: bot.ownerMemberId,
       matchedThread,
       paseo,
+      triggerSource: options?.triggerSource ?? "scheduled",
     });
   }
 
@@ -3873,6 +4135,7 @@ export class BotRuntime {
     bot: BotDefinition,
     sub: BotEventSubscription,
     paseo: PaseoApi | null | undefined,
+    options?: { triggerSource?: RoutingTriggerSource },
   ): Promise<BotThreadSummary> {
     const dedicatedTitle = `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120);
     const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
@@ -3892,6 +4155,7 @@ export class BotRuntime {
       createdByMemberId: bot.ownerMemberId,
       matchedThread,
       paseo,
+      triggerSource: options?.triggerSource ?? "background",
     });
   }
 
@@ -4941,11 +5205,930 @@ export class BotRuntime {
       messageText: input.text,
       paseo,
     }).catch(() => {});
+    this.maybeWatchThreadFirstByte({
+      bot,
+      thread,
+      promptText: input.text,
+      triggerSource: "manual",
+      paseo,
+    });
     return {
       ok: true,
       threadId: thread.threadId,
       agentId: thread.agentId,
     };
+  }
+
+  private hasAlternateFallbackCandidate(
+    bot: BotDefinition,
+    currentProvider: string,
+    triggerSource: RoutingTriggerSource,
+  ): boolean {
+    const hostSettings = this.getHostModelRoutingSettings?.();
+    if (!hostSettings || hostSettings.enabled === false) {
+      return false;
+    }
+    let presetId = bot.routingPolicy?.defaultPresetId?.trim() || "impl";
+    if (triggerSource === "scheduled" && hostSettings.presets.scheduled) {
+      presetId = "scheduled";
+    } else if (triggerSource === "background" && hostSettings.presets.background) {
+      presetId = "background";
+    }
+    const basePreset = hostSettings.presets[presetId] ?? hostSettings.presets.impl;
+    const override = bot.routingPolicy?.presetOverrides?.[presetId];
+    const chain = override?.fallbackChain ?? basePreset?.fallbackChain ?? [];
+    const currentKey = normalizeCircuitProviderKey(currentProvider);
+    const breaker =
+      this.routingFailover?.getCircuitBreaker() ?? this.modelRouter?.getCircuitBreaker();
+    for (const fb of chain) {
+      const fbKey = normalizeCircuitProviderKey(fb.provider);
+      if (fbKey && fbKey !== currentKey && !breaker?.isOpen(fb.provider)) {
+        return true;
+      }
+    }
+    for (const catalogKey of Object.keys(hostSettings.catalog ?? {})) {
+      const catKey = normalizeCircuitProviderKey(catalogKey);
+      if (catKey && catKey !== currentKey && !breaker?.isOpen(catalogKey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private maybeWatchThreadFirstByte(params: {
+    bot: BotDefinition;
+    thread: BotThreadSummary;
+    promptText: string;
+    triggerSource: RoutingTriggerSource;
+    paseo: PaseoApi;
+  }): void {
+    if (!this.routingFailover || !this.modelRouter) {
+      return;
+    }
+    const hostSettings = this.getHostModelRoutingSettings?.();
+    if (hostSettings?.enabled === false) {
+      return;
+    }
+    if (params.bot.routingPolicy?.allowCrossProviderRelay === false) {
+      return;
+    }
+    const isPrimary =
+      params.thread.isPrimary || params.bot.primaryAgentId === params.thread.agentId;
+    const allowPrimaryRollover =
+      params.bot.routingPolicy?.autoRolloverPrimaryThreads ??
+      hostSettings?.autoRolloverPrimaryThreads ??
+      true;
+    if (isPrimary && allowPrimaryRollover === false) {
+      return;
+    }
+    const activeRouting = this.modelRouter.getActiveRouting(params.thread.agentId);
+    const relayDepth = this.routingFailover.getRelayDepth({
+      agentId: params.thread.agentId,
+      threadId: params.thread.threadId,
+      modelRouter: this.modelRouter,
+    });
+    if (relayDepth >= 1) {
+      return;
+    }
+    let currentProvider = activeRouting?.actualProvider || "";
+    if (!currentProvider && params.bot.provider) {
+      if (params.bot.model && !params.bot.provider.includes("/")) {
+        currentProvider = `${params.bot.provider}/${params.bot.model}`;
+      } else {
+        currentProvider = params.bot.provider;
+      }
+    }
+    if (
+      !currentProvider ||
+      !this.hasAlternateFallbackCandidate(params.bot, currentProvider, params.triggerSource)
+    ) {
+      return;
+    }
+    const timeoutSec = activeRouting?.firstByteTimeoutSec ?? 60;
+    this.routingFailover.watchFirstByte({
+      agentId: params.thread.agentId,
+      timeoutSec,
+      paseo: params.paseo as never,
+      onTimeout: async () => {
+        this.routingFailover?.getCircuitBreaker().recordFailure(currentProvider, {
+          kind: "timeout",
+          errorMessage: `first_byte_timeout:${timeoutSec}s`,
+        });
+        await this.rolloverThreadForProviderRelay({
+          botId: params.bot.id,
+          sourceThreadId: params.thread.threadId,
+          sourceAgentId: params.thread.agentId,
+          failedProvider: currentProvider,
+          reason: `first_byte_timeout:${timeoutSec}s`,
+          interruptedPrompt: params.promptText,
+          triggerSource: params.triggerSource,
+          paseo: params.paseo,
+        });
+      },
+    });
+  }
+
+  private collectTaskContextForRelay(params: {
+    threadIds?: readonly (string | null | undefined)[];
+    agentIds?: readonly (string | null | undefined)[];
+    explicitTaskIds?: readonly (string | null | undefined)[];
+  }): { taskIds: string[]; promptTasks: RelayPromptTaskInput[] } {
+    const taskIdSet = new Set<string>();
+    for (const raw of params.explicitTaskIds ?? []) {
+      const clean = raw?.trim();
+      if (clean) taskIdSet.add(clean);
+    }
+    for (const rawThreadId of params.threadIds ?? []) {
+      const tid = rawThreadId?.trim();
+      if (!tid) continue;
+      for (const taskId of this.memoryStore.findTaskIdsByLink("thread", tid)) {
+        taskIdSet.add(taskId);
+      }
+      for (const row of this.memoryStore.listThreadScopedTasks(tid)) {
+        taskIdSet.add(row.taskId);
+      }
+    }
+    for (const rawAgentId of params.agentIds ?? []) {
+      const aid = rawAgentId?.trim();
+      if (!aid) continue;
+      for (const taskId of this.memoryStore.findTaskIdsByLink("agent", aid)) {
+        taskIdSet.add(taskId);
+      }
+    }
+    const taskIds = Array.from(taskIdSet);
+    const promptTasks: RelayPromptTaskInput[] = [];
+    for (const taskId of taskIds.slice(0, 3)) {
+      const row = this.memoryStore.getTask(taskId);
+      if (!row) continue;
+      const deliverables = this.memoryStore.listTaskDeliverables(taskId);
+      promptTasks.push({
+        taskId: row.taskId,
+        title: row.title,
+        status: row.status,
+        summary: row.summary,
+        acceptanceCriteria: row.acceptanceCriteria,
+        deliverables: deliverables.map((d) => ({ kind: d.kind, label: d.label, ref: d.ref })),
+      });
+    }
+    return { taskIds, promptTasks };
+  }
+
+  async rolloverThreadForProviderRelay(input: {
+    botId: string;
+    sourceThreadId?: string | null;
+    sourceAgentId: string;
+    failedProvider: string;
+    reason: string;
+    interruptedPrompt?: string | null;
+    rawTimeline?: unknown;
+    sourceMetadata?: unknown;
+    triggerSource?: RoutingTriggerSource;
+    excludeProviders?: readonly string[];
+    paseo: PaseoApi | null | undefined;
+    nowMs?: number;
+  }): Promise<{
+    relayed: boolean;
+    reason?: string;
+    newThreadId?: string;
+    newAgentId?: string;
+    plannedProvider?: string;
+    actualProvider?: string;
+    relayDepth?: number;
+    headline?: string;
+  }> {
+    if (!this.modelRouter) {
+      return { relayed: false, reason: "router_unavailable" };
+    }
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      return { relayed: false, reason: "bot_not_found" };
+    }
+    if (!input.paseo?.agents?.create || !input.paseo?.agents?.ref) {
+      return { relayed: false, reason: "paseo_unavailable" };
+    }
+    const sourceThread =
+      (input.sourceThreadId ? this.memoryStore.getThread(input.sourceThreadId) : null) ??
+      this.memoryStore.getThreadByAgentId(input.sourceAgentId);
+    if (!sourceThread || sourceThread.botId !== bot.id) {
+      return { relayed: false, reason: "thread_not_found" };
+    }
+    if (bot.routingPolicy?.allowCrossProviderRelay === false) {
+      return { relayed: false, reason: "relay_disabled" };
+    }
+    const isPrimary = sourceThread.isPrimary || bot.primaryAgentId === sourceThread.agentId;
+    const hostSettings = this.getHostModelRoutingSettings?.();
+    const allowPrimaryRollover =
+      bot.routingPolicy?.autoRolloverPrimaryThreads ??
+      hostSettings?.autoRolloverPrimaryThreads ??
+      true;
+    if (isPrimary && allowPrimaryRollover === false) {
+      return { relayed: false, reason: "primary_rollover_disabled" };
+    }
+    const currentRelayDepth =
+      this.routingFailover?.getRelayDepth({
+        agentId: input.sourceAgentId,
+        threadId: sourceThread.threadId,
+        metadata: input.sourceMetadata,
+        modelRouter: this.modelRouter,
+      }) ??
+      Math.max(
+        parseAgentRoutingMetadata(input.sourceMetadata)?.relayDepth ?? 0,
+        this.modelRouter.getActiveRouting(input.sourceAgentId)?.relayDepth ?? 0,
+      );
+    if (currentRelayDepth >= 1) {
+      return { relayed: false, reason: "relay_depth_exceeded" };
+    }
+
+    const relayKey = `thread:${sourceThread.threadId}:${input.sourceAgentId}`;
+    if (this.routingFailover && !this.routingFailover.tryBeginRelay(relayKey)) {
+      return { relayed: false, reason: "relay_in_flight" };
+    }
+    this.routingFailover?.markProgress(input.sourceAgentId);
+
+    const sourceAgentKey = input.sourceAgentId.trim();
+    let archivedOldAgent = false;
+    let rolloverCommitted = false;
+    try {
+      const existingMeta =
+        parseAgentRoutingMetadata(input.sourceMetadata) ??
+        this.modelRouter.getActiveRouting(input.sourceAgentId);
+      const plannedProvider =
+        existingMeta?.plannedProvider?.trim() || input.failedProvider.trim() || "unknown";
+      const normalizedBotSpec = bot.provider
+        ? (() => {
+            const split = splitBotProviderSpec(bot.provider, bot.model);
+            return split.provider && split.model
+              ? `${split.provider}/${split.model}`
+              : (split.provider ?? bot.provider);
+          })()
+        : undefined;
+      const effectiveTrigger =
+        input.triggerSource ??
+        existingMeta?.triggerSource ??
+        (resolveBotThreadKind(sourceThread) === "schedule" ? "scheduled" : "manual");
+      const excludeList = Array.from(
+        new Set([input.failedProvider, ...(input.excludeProviders ?? [])].filter(Boolean)),
+      );
+      const routeRes = await this.modelRouter.resolve({
+        bot,
+        paseo: input.paseo as never,
+        profile: existingMeta?.presetId ?? (effectiveTrigger === "scheduled" ? "scheduled" : null),
+        triggerSource: effectiveTrigger === "relay" ? "manual" : effectiveTrigger,
+        fallbackDefaultProvider: normalizedBotSpec,
+        excludeProviders: excludeList,
+        plannedProviderOverride: plannedProvider,
+      });
+      if (!routeRes.ok) {
+        return { relayed: false, reason: routeRes.reason };
+      }
+
+      // Stop the old managed agent before spawning the continuation agent to avoid dual runs.
+      this.rolloverArchivingAgentIds.add(sourceAgentKey);
+      const oldRef = input.paseo.agents.ref(input.sourceAgentId) as
+        | { archive?: () => Promise<unknown> }
+        | undefined;
+      if (typeof oldRef?.archive === "function") {
+        archivedOldAgent = true;
+        await oldRef.archive().catch(() => {});
+      }
+      this.modelRouter.forgetActiveRouting(input.sourceAgentId);
+
+      const nextRelayDepth = currentRelayDepth + 1;
+      const nextDecision: AgentRoutingMetadata = {
+        ...routeRes.decision,
+        plannedProvider,
+        fallbackUsed: true,
+        relayDepth: nextRelayDepth,
+        relayFromAgentId: input.sourceAgentId,
+        relayFromThreadId: sourceThread.threadId,
+        firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+      };
+      const newThreadId = this.generateUniqueThreadId("thr_relay");
+      const newTitle = sourceThread.title.slice(0, 120);
+      const newAgentId = await this.createManagedThreadAgent({
+        bot,
+        threadId: newThreadId,
+        title: newTitle,
+        paseo: input.paseo,
+        triggerSource: "relay",
+        routingOverride: { decision: nextDecision, adapted: routeRes.adapted },
+      });
+      if (!newAgentId) {
+        return { relayed: false, reason: "create_failed" };
+      }
+      this.routingFailover?.recordRelayDepth({
+        agentId: newAgentId,
+        threadId: newThreadId,
+        depth: nextRelayDepth,
+      });
+
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const headline = redactSecrets(
+        formatRoutingRelayHeadline(plannedProvider, nextDecision.actualProvider, input.reason),
+      );
+
+      // Keep original thread history read-only and archived without deleting or mutating it.
+      this.memoryStore.setThreadArchived(sourceThread.threadId, true, "user", nowIso);
+      const newThread: BotThreadSummary = {
+        threadId: newThreadId,
+        botId: bot.id,
+        agentId: newAgentId,
+        title: newTitle,
+        isPrimary,
+        kind: resolveBotThreadKind(sourceThread),
+        sourceAgentRef: sourceThread.sourceAgentRef ?? null,
+        titleSource: sourceThread.titleSource ?? "user",
+        createdByMemberId: sourceThread.createdByMemberId,
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      };
+      this.memoryStore.upsertThread(newThread);
+      if (isPrimary) {
+        this.syncBotPrimaryAgentId(bot.id, newAgentId, nowIso);
+      }
+
+      // Sync active scheduled runs so completion settles on the continuation thread/agent.
+      const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+      const activeRunsMap = new Map<string, BotTrackedTriggerRunRow>();
+      for (const row of this.memoryStore.listActiveScheduleRunsByThreadId(
+        sourceThread.threadId,
+        sinceIso,
+      )) {
+        activeRunsMap.set(row.runId, row);
+      }
+      for (const row of this.memoryStore.listActiveScheduleRunsByAgentId(
+        input.sourceAgentId,
+        sinceIso,
+      )) {
+        activeRunsMap.set(row.runId, row);
+      }
+      for (const run of activeRunsMap.values()) {
+        this.memoryStore.patchTriggerRunDispatch(run.runId, {
+          threadId: newThreadId,
+          threadTitle: newTitle,
+          agentId: newAgentId,
+          fallbackReason: headline,
+        });
+      }
+      if (activeRunsMap.size > 0) {
+        this.registerActiveRunTarget(newThreadId, newAgentId);
+        this.refreshActiveRunTarget(sourceThread.threadId, input.sourceAgentId, nowMs);
+      }
+      rolloverCommitted = true;
+
+      // Propagate task links and append bot_task_events.
+      const taskCtx = this.collectTaskContextForRelay({
+        threadIds: [sourceThread.threadId],
+        agentIds: [input.sourceAgentId],
+      });
+      const detailJson = redactSecrets(
+        JSON.stringify({
+          plannedProvider,
+          actualProvider: nextDecision.actualProvider,
+          fromThreadId: sourceThread.threadId,
+          toThreadId: newThreadId,
+          fromAgentId: input.sourceAgentId,
+          toAgentId: newAgentId,
+          relayDepth: nextRelayDepth,
+          isPrimary,
+          reason: input.reason,
+        }),
+      );
+      for (const taskId of taskCtx.taskIds) {
+        try {
+          this.memoryStore.addTaskLink({
+            taskId,
+            kind: "thread",
+            targetId: newThreadId,
+            hostId: this.getHostId(),
+            workspaceId: `bot:${bot.id}`,
+            targetBotId: bot.id,
+            relation: "origin",
+            actorKind: "system",
+            actorId: `bot:${bot.id}`,
+            nowIso,
+          });
+          this.memoryStore.addTaskLink({
+            taskId,
+            kind: "agent",
+            targetId: newAgentId,
+            hostId: this.getHostId(),
+            workspaceId: `bot:${bot.id}`,
+            targetBotId: bot.id,
+            relation: "executes",
+            actorKind: "system",
+            actorId: `bot:${bot.id}`,
+            nowIso,
+          });
+          this.memoryStore.appendTaskEvent({
+            taskId,
+            eventKind: "updated",
+            actorKind: "system",
+            actorId: `bot:${bot.id}`,
+            summary: headline.slice(0, 400),
+            detailJson,
+            createdAt: nowIso,
+          });
+        } catch {
+          // Best-effort task link/event update during relay
+        }
+      }
+
+      const recentTurns = this.usageLedger
+        ?.listRecentTurnsByAgentIds([input.sourceAgentId], 5)
+        .get(input.sourceAgentId);
+      const relayPrompt = buildCrossProviderRelayPrompt({
+        plannedProvider,
+        actualProvider: nextDecision.actualProvider,
+        reason: input.reason,
+        interruptedPrompt: input.interruptedPrompt,
+        tasks: taskCtx.promptTasks,
+        rawTimeline: input.rawTimeline,
+        recentTurns,
+      });
+      await this.sendMarkedTextWithQueueFallback(newAgentId, relayPrompt, input.paseo);
+
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_guard",
+          action: "bot.routing.fallback",
+          riskLevel: "medium",
+          actorSource: "system",
+          actorId: `bot:${bot.id}`,
+          actorName: bot.name,
+          workspaceId: `bot:${bot.id}`,
+          agentId: newAgentId,
+          summary: headline,
+          detail: detailJson,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+
+      return {
+        relayed: true,
+        newThreadId,
+        newAgentId,
+        plannedProvider,
+        actualProvider: nextDecision.actualProvider,
+        relayDepth: nextRelayDepth,
+        headline,
+      };
+    } finally {
+      this.rolloverArchivingAgentIds.delete(sourceAgentKey);
+      if (archivedOldAgent && !rolloverCommitted) {
+        this.handleManagedAgentArchived(input.sourceAgentId);
+      }
+      this.routingFailover?.endRelay(relayKey);
+    }
+  }
+
+  async relayDispatchedChildAgent(input: {
+    agentId: string;
+    workspaceId?: string | null;
+    failedProvider: string;
+    reason: string;
+    interruptedPrompt?: string | null;
+    rawTimeline?: unknown;
+    metadata?: unknown;
+    labels?: Readonly<Record<string, string | undefined>> | null;
+    title?: string | null;
+    systemPrompt?: string | null;
+    turnId?: string | null;
+    excludeProviders?: readonly string[];
+    paseo: PaseoApi | null | undefined;
+    nowMs?: number;
+  }): Promise<{
+    relayed: boolean;
+    reason?: string;
+    newAgentId?: string;
+    newDispatchId?: string;
+    plannedProvider?: string;
+    actualProvider?: string;
+    relayDepth?: number;
+    failoverHops?: number;
+    headline?: string;
+  }> {
+    if (!this.modelRouter) {
+      return { relayed: false, reason: "router_unavailable" };
+    }
+    if (!input.paseo?.workspaces?.ref) {
+      return { relayed: false, reason: "paseo_unavailable" };
+    }
+    const activeDispatches = this.memoryStore.listActiveDispatchesByTargetAgentId(input.agentId);
+    const primaryDispatch = activeDispatches[0] ?? null;
+    const rawMeta =
+      input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
+        ? (input.metadata as Record<string, unknown>)
+        : null;
+    const metaBotId =
+      typeof rawMeta?.[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY] === "string"
+        ? (rawMeta[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY] as string).trim()
+        : "";
+    const botId = primaryDispatch?.sourceBotId ?? metaBotId;
+    const workspaceId = input.workspaceId?.trim() || primaryDispatch?.workspaceId?.trim() || "";
+    if (!botId || !workspaceId) {
+      return { relayed: false, reason: "not_dispatched_child" };
+    }
+    const bot = this.botStore.getBot(botId);
+    if (!bot) {
+      return { relayed: false, reason: "bot_not_found" };
+    }
+    if (bot.routingPolicy?.allowCrossProviderRelay === false) {
+      return { relayed: false, reason: "relay_disabled" };
+    }
+
+    const existingRouting =
+      parseAgentRoutingMetadata(input.metadata) ?? this.modelRouter.getActiveRouting(input.agentId);
+    const currentRelayDepth =
+      this.routingFailover?.getRelayDepth({
+        agentId: input.agentId,
+        metadata: input.metadata,
+        modelRouter: this.modelRouter,
+      }) ??
+      existingRouting?.relayDepth ??
+      0;
+    if (currentRelayDepth >= 1) {
+      return { relayed: false, reason: "relay_depth_exceeded" };
+    }
+    const currentHop = existingRouting?.failoverHops ?? 0;
+    if (currentHop >= 2) {
+      return { relayed: false, reason: "max_failover_hops_exceeded" };
+    }
+
+    const relayKey = buildChildRelayKey(input.agentId);
+    if (this.routingFailover && !this.routingFailover.tryBeginRelay(relayKey)) {
+      return { relayed: false, reason: "relay_in_flight" };
+    }
+    this.routingFailover?.clearWatch(input.agentId);
+
+    try {
+      const wsRef = input.paseo.workspaces.ref(workspaceId) as {
+        agents?: {
+          create?: (req: {
+            config: {
+              provider: string;
+              modeId?: string;
+              thinkingOptionId?: string;
+              systemPrompt?: string;
+            };
+            prompt: string;
+            background: boolean;
+            labels?: Record<string, string>;
+            metadata?: Record<string, string>;
+            title?: string;
+          }) => Promise<{ id: string }>;
+        };
+      };
+      if (typeof wsRef?.agents?.create !== "function") {
+        return { relayed: false, reason: "paseo_unavailable" };
+      }
+
+      const plannedProvider =
+        existingRouting?.plannedProvider?.trim() || input.failedProvider.trim() || "unknown";
+      const normalizedBotSpec = bot.provider
+        ? (() => {
+            const split = splitBotProviderSpec(bot.provider, bot.model);
+            return split.provider && split.model
+              ? `${split.provider}/${split.model}`
+              : (split.provider ?? bot.provider);
+          })()
+        : undefined;
+      const metaTaskId =
+        typeof rawMeta?.[TEAM_COLLAB_TASK_ID_META_KEY] === "string"
+          ? (rawMeta[TEAM_COLLAB_TASK_ID_META_KEY] as string).trim()
+          : "";
+      const taskCtx = this.collectTaskContextForRelay({
+        agentIds: [input.agentId],
+        explicitTaskIds: [...activeDispatches.map((d) => d.taskId), metaTaskId || null],
+      });
+      const primaryTaskId = primaryDispatch?.taskId ?? taskCtx.taskIds[0] ?? null;
+      const recentTurns = this.usageLedger
+        ?.listRecentTurnsByAgentIds([input.agentId], 5)
+        .get(input.agentId);
+      const triedProviders = Array.from(
+        new Set([input.failedProvider, ...(input.excludeProviders ?? [])].filter(Boolean)),
+      );
+      const nextRelayDepth = currentRelayDepth + 1;
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      let archivedOld = false;
+      const circuitBreaker =
+        this.routingFailover?.getCircuitBreaker() ?? this.modelRouter.getCircuitBreaker();
+
+      const allowInteractiveOverride =
+        rawMeta?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === "true" ||
+        rawMeta?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === true ||
+        input.labels?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === "true";
+      const cleanTitle = input.title?.trim()
+        ? truncateCodePoints(redactSecrets(input.title.trim()), 120)
+        : undefined;
+      const cleanSystemPrompt = input.systemPrompt?.trim()
+        ? truncateCodePoints(redactSecrets(input.systemPrompt.trim()), 4000)
+        : undefined;
+
+      // Prefer full user instruction from rawTimeline (matching turnId first, then first user_message).
+      const timelineEntries = readTimelineEntries(input.rawTimeline);
+      let fullInstructionFromTimeline: string | null = null;
+      const cleanTurnId = input.turnId?.trim() || "";
+      if (cleanTurnId) {
+        for (const entry of timelineEntries) {
+          if (entry.turnId !== cleanTurnId) continue;
+          const item = unwrapTimelineItem(entry);
+          if (item.type === "user_message") {
+            const text = extractMessageText(item);
+            if (text && text.trim()) {
+              fullInstructionFromTimeline = text.trim();
+              break;
+            }
+          }
+        }
+      }
+      if (!fullInstructionFromTimeline) {
+        for (const entry of timelineEntries) {
+          const item = unwrapTimelineItem(entry);
+          if (item.type === "user_message") {
+            const text = extractMessageText(item);
+            if (text && text.trim()) {
+              fullInstructionFromTimeline = text.trim();
+              break;
+            }
+          }
+        }
+      }
+      const effectiveInterruptedPrompt =
+        fullInstructionFromTimeline ??
+        input.interruptedPrompt ??
+        primaryDispatch?.promptPreview ??
+        null;
+
+      const supersedeOldChild = async () => {
+        if (archivedOld) return;
+        archivedOld = true;
+        for (const dsp of activeDispatches) {
+          this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+            status: "aborted",
+            resultSummary: redactSecrets(`Superseded by routing relay (${input.reason})`).slice(
+              0,
+              2000,
+            ),
+            completedAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+        const oldRef = input.paseo?.agents?.ref?.(input.agentId) as
+          | { archive?: () => Promise<unknown> }
+          | undefined;
+        if (typeof oldRef?.archive === "function") {
+          await oldRef.archive().catch(() => {});
+        }
+        this.modelRouter?.forgetActiveRouting(input.agentId);
+      };
+
+      const baseLabels: Record<string, string> = {};
+      for (const [k, v] of Object.entries(input.labels ?? {})) {
+        if (typeof v === "string") {
+          baseLabels[k] = v;
+        }
+      }
+
+      for (let nextHop = currentHop + 1; nextHop <= 2; nextHop += 1) {
+        const routeRes = await this.modelRouter.resolve({
+          bot,
+          paseo: input.paseo as never,
+          profile: existingRouting?.presetId ?? null,
+          triggerSource: "relay",
+          risk: existingRouting?.risk,
+          producerProvider: existingRouting?.producerProvider ?? null,
+          producerFamily: existingRouting?.producerFamily ?? null,
+          readonly: existingRouting?.readonly,
+          leaf: existingRouting?.leaf,
+          lazyToolConfig: existingRouting?.lazyToolConfig ?? null,
+          allowInteractiveOverride,
+          fallbackDefaultProvider: normalizedBotSpec,
+          excludeProviders: triedProviders,
+          plannedProviderOverride: plannedProvider,
+        });
+        if (!routeRes.ok) {
+          return { relayed: false, reason: routeRes.reason };
+        }
+
+        const nextProvider = routeRes.decision.actualProvider;
+        const headline = redactSecrets(
+          formatRoutingRelayHeadline(plannedProvider, nextProvider, input.reason),
+        );
+        const relayPrompt = buildCrossProviderRelayPrompt({
+          plannedProvider,
+          actualProvider: nextProvider,
+          reason: input.reason,
+          interruptedPrompt: effectiveInterruptedPrompt,
+          tasks: taskCtx.promptTasks,
+          rawTimeline: input.rawTimeline,
+          recentTurns,
+        });
+
+        let created: { id: string } | null = null;
+        let appliedMode: string | undefined;
+        let lastErr: unknown = null;
+        const nextLabels: Record<string, string> = {
+          ...baseLabels,
+          ...(routeRes.decision.leaf ? { [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true" } : {}),
+          ...(routeRes.decision.readonly
+            ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" }
+            : {}),
+        };
+        this.botTaskService?.beginPluginDispatchCreate(workspaceId);
+        try {
+          for (let i = 0; i < routeRes.adapted.modeCandidates.length; i += 1) {
+            const candidateMode = routeRes.adapted.modeCandidates[i];
+            const attemptMeta: AgentRoutingMetadata = {
+              ...routeRes.decision,
+              plannedProvider,
+              fallbackUsed: true,
+              failoverHops: nextHop,
+              relayDepth: nextRelayDepth,
+              relayFromAgentId: input.agentId,
+              firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+            };
+            if (candidateMode) {
+              attemptMeta.modeId = candidateMode;
+            } else {
+              delete attemptMeta.modeId;
+            }
+            try {
+              created = await wsRef.agents.create({
+                config: {
+                  provider: nextProvider,
+                  ...(candidateMode ? { modeId: candidateMode } : {}),
+                  ...(routeRes.adapted.thinkingOptionId
+                    ? { thinkingOptionId: routeRes.adapted.thinkingOptionId }
+                    : {}),
+                  ...(cleanSystemPrompt ? { systemPrompt: cleanSystemPrompt } : {}),
+                },
+                prompt: relayPrompt,
+                background: false,
+                ...(Object.keys(nextLabels).length > 0 ? { labels: nextLabels } : {}),
+                metadata: {
+                  [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: bot.id,
+                  ...(primaryTaskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: primaryTaskId } : {}),
+                  ...(allowInteractiveOverride
+                    ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+                    : {}),
+                  [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptMeta),
+                },
+                ...(cleanTitle ? { title: cleanTitle } : {}),
+              });
+              appliedMode = candidateMode;
+              break;
+            } catch (err) {
+              if (
+                !candidateMode ||
+                !isUnsupportedModeError(err) ||
+                i === routeRes.adapted.modeCandidates.length - 1
+              ) {
+                lastErr = err;
+                break;
+              }
+              lastErr = err;
+            }
+          }
+        } finally {
+          this.botTaskService?.endPluginDispatchCreate(workspaceId);
+        }
+
+        if (!created) {
+          const errClass = classifyFailoverError(lastErr);
+          if (errClass.retryable && errClass.kind !== "non_retryable") {
+            circuitBreaker.recordFailure(nextProvider, {
+              kind: errClass.kind,
+              errorMessage: errClass.errorMessage,
+              quotaResetAt: errClass.quotaResetAt,
+            });
+          }
+          triedProviders.push(nextProvider);
+          if (!errClass.retryable || nextHop === 2) {
+            return { relayed: false, reason: "create_failed" };
+          }
+          continue;
+        }
+
+        // Supersede the failed child only AFTER successor creation succeeds.
+        await supersedeOldChild();
+
+        const finalDecision: AgentRoutingMetadata = {
+          ...routeRes.decision,
+          plannedProvider,
+          fallbackUsed: true,
+          failoverHops: nextHop,
+          relayDepth: nextRelayDepth,
+          relayFromAgentId: input.agentId,
+          firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+        };
+        if (appliedMode) {
+          finalDecision.modeId = appliedMode;
+        } else {
+          delete finalDecision.modeId;
+        }
+        this.modelRouter.registerActiveRouting(created.id, finalDecision);
+        this.routingFailover?.recordRelayDepth({ agentId: created.id, depth: nextRelayDepth });
+
+        const newDispatch = this.memoryStore.createBotDispatch({
+          sourceBotId: bot.id,
+          sourceThreadId: primaryDispatch?.sourceThreadId ?? null,
+          targetAgentId: created.id,
+          workspaceId,
+          action: "create",
+          notifyOnComplete: primaryDispatch?.notifyOnComplete ?? true,
+          promptPreview: input.interruptedPrompt ?? primaryDispatch?.promptPreview ?? "",
+          taskId: primaryTaskId,
+        });
+        const detailJson = redactSecrets(
+          JSON.stringify({
+            plannedProvider,
+            actualProvider: nextProvider,
+            fromAgentId: input.agentId,
+            toAgentId: created.id,
+            workspaceId,
+            relayDepth: nextRelayDepth,
+            failoverHops: nextHop,
+            reason: input.reason,
+          }),
+        );
+        for (const taskId of taskCtx.taskIds) {
+          try {
+            this.memoryStore.addTaskLink({
+              taskId,
+              kind: "agent",
+              targetId: created.id,
+              hostId: this.getHostId(),
+              workspaceId,
+              targetBotId: bot.id,
+              relation: "executes",
+              actorKind: "system",
+              actorId: `bot:${bot.id}`,
+              nowIso,
+            });
+            this.memoryStore.addTaskLink({
+              taskId,
+              kind: "dispatch",
+              targetId: newDispatch.dispatchId,
+              hostId: this.getHostId(),
+              workspaceId,
+              targetBotId: bot.id,
+              relation: "executes",
+              actorKind: "system",
+              actorId: `bot:${bot.id}`,
+              nowIso,
+            });
+            this.memoryStore.appendTaskEvent({
+              taskId,
+              eventKind: "updated",
+              actorKind: "system",
+              actorId: `bot:${bot.id}`,
+              summary: headline.slice(0, 400),
+              detailJson,
+              createdAt: nowIso,
+            });
+          } catch {
+            // Best-effort task link/event update
+          }
+        }
+        try {
+          this.usageLedger?.recordAuditEvent({
+            timestamp: nowIso,
+            category: "policy_guard",
+            action: "bot.routing.fallback",
+            riskLevel: "medium",
+            actorSource: "system",
+            actorId: `bot:${bot.id}`,
+            actorName: bot.name,
+            workspaceId,
+            agentId: created.id,
+            summary: headline,
+            detail: detailJson,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+
+        return {
+          relayed: true,
+          newAgentId: created.id,
+          newDispatchId: newDispatch.dispatchId,
+          plannedProvider,
+          actualProvider: nextProvider,
+          relayDepth: nextRelayDepth,
+          failoverHops: nextHop,
+          headline,
+        };
+      }
+
+      return { relayed: false, reason: "max_failover_hops_exceeded" };
+    } finally {
+      this.routingFailover?.endRelay(relayKey);
+    }
   }
 
   async maybeAutoNameThreadFromMessage(params: {
@@ -5035,14 +6218,18 @@ export class BotRuntime {
     bot: BotDefinition,
     schedule: BotSchedule,
     paseo: PaseoApi,
+    options?: { triggerSource?: RoutingTriggerSource },
   ): Promise<{
     thread: BotThreadSummary;
     delivery: BotTriggerRunDelivery;
     fallbackReason?: string;
   }> {
+    const triggerSource = options?.triggerSource ?? "scheduled";
     const useDedicated = (schedule.threadMode ?? "dedicated") === "dedicated";
     if (useDedicated) {
-      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo, {
+        triggerSource,
+      });
       if (thread.isPrimary) {
         throw new Error(
           `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
@@ -5054,6 +6241,7 @@ export class BotRuntime {
       bot,
       actorMemberId: bot.ownerMemberId,
       paseo,
+      triggerSource,
     });
     return { thread, delivery: "primary" };
   }
@@ -5062,13 +6250,17 @@ export class BotRuntime {
     bot: BotDefinition,
     sub: BotEventSubscription,
     paseo: PaseoApi,
+    options?: { triggerSource?: RoutingTriggerSource },
   ): Promise<{
     thread: BotThreadSummary;
     delivery: "dedicated" | "primary";
   }> {
+    const triggerSource = options?.triggerSource ?? "background";
     const useDedicated = (sub.threadMode ?? "dedicated") === "dedicated";
     if (useDedicated) {
-      const thread = await this.ensureDedicatedEventThread(bot, sub, paseo);
+      const thread = await this.ensureDedicatedEventThread(bot, sub, paseo, {
+        triggerSource,
+      });
       if (thread.isPrimary) {
         throw new Error(
           `Dedicated event thread creation for bot '${bot.id}' subscription '${sub.id}' (${sub.eventKind}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
@@ -5080,6 +6272,7 @@ export class BotRuntime {
       bot,
       actorMemberId: bot.ownerMemberId,
       paseo,
+      triggerSource,
     });
     return { thread, delivery: "primary" };
   }
@@ -5140,6 +6333,7 @@ export class BotRuntime {
       threadId?: string | null;
       strictThreadId?: boolean;
       alreadyPersisted?: boolean;
+      triggerSource?: RoutingTriggerSource;
     },
   ): Promise<{
     ok: boolean;
@@ -5156,6 +6350,8 @@ export class BotRuntime {
       throw new Error("Paseo agents API is unavailable on this host");
     }
 
+    const effectiveTriggerSource: RoutingTriggerSource =
+      options?.triggerSource ?? (options?.schedule ? "scheduled" : "background");
     const useDedicated =
       options?.schedule !== undefined &&
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
@@ -5178,7 +6374,9 @@ export class BotRuntime {
           ? options.threadId
           : undefined;
       if (useDedicated) {
-        thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo);
+        thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo, {
+          triggerSource: effectiveTriggerSource,
+        });
         if (thread.isPrimary) {
           throw new Error(
             `Dedicated schedule thread creation for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
@@ -5191,6 +6389,7 @@ export class BotRuntime {
           ...(requestedThreadId ? { requestedThreadId } : {}),
           actorMemberId: bot.ownerMemberId,
           paseo,
+          triggerSource: effectiveTriggerSource,
         });
       }
     }
@@ -5198,6 +6397,13 @@ export class BotRuntime {
 
     const now = new Date().toISOString();
     this.memoryStore.clearThreadTurnStop(thread.threadId, now);
+    this.maybeWatchThreadFirstByte({
+      bot,
+      thread,
+      promptText: text,
+      triggerSource: effectiveTriggerSource,
+      paseo,
+    });
     return {
       ok: true,
       threadId: thread.threadId,
@@ -6118,72 +7324,105 @@ export class BotRuntime {
           ?.name?.trim() || null;
     } else {
       const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
-      if (!tag) {
+      if (!tag && !trimmedPrompt.startsWith("[Routing]")) {
         return { settledRunId: null, notified: false };
       }
       if (!this.hasActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs)) {
         return { settledRunId: null, notified: false };
       }
-      const expectedSource: "schedule" | "manual" =
-        tag.kind === "scheduled" ? "schedule" : "manual";
-      const candidates: BotTrackedTriggerRunRow[] = [];
-      const seenRunIds = new Set<string>();
-      const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
-        for (const row of rows) {
-          if (!seenRunIds.has(row.runId)) {
-            seenRunIds.add(row.runId);
-            candidates.push(row);
+      if (!tag) {
+        const candidates: BotTrackedTriggerRunRow[] = [];
+        const seenRunIds = new Set<string>();
+        const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+          for (const row of rows) {
+            if (!seenRunIds.has(row.runId)) {
+              seenRunIds.add(row.runId);
+              candidates.push(row);
+            }
           }
+        };
+        if (trimmedThreadId) {
+          addCandidates(
+            this.memoryStore.listActiveScheduleRunsByThreadId(trimmedThreadId, sinceIso),
+          );
         }
-      };
-      if (trimmedThreadId) {
         addCandidates(
-          this.memoryStore.listActiveScheduleRunsByThreadId(
-            trimmedThreadId,
+          this.memoryStore.listActiveScheduleRunsByAgentId(params.botAgentId, sinceIso),
+        );
+        const relayedCandidate =
+          candidates.find((row) => row.triggerId && row.fallbackReason?.startsWith("[Routing]")) ??
+          null;
+        if (!relayedCandidate || !relayedCandidate.triggerId) {
+          return { settledRunId: null, notified: false };
+        }
+        matched = relayedCandidate;
+        matchedScheduleName =
+          this.botStore
+            .getBot(relayedCandidate.botId)
+            ?.schedules.find((s) => s.id === relayedCandidate.triggerId)
+            ?.name?.trim() || null;
+      } else {
+        const expectedSource: "schedule" | "manual" =
+          tag.kind === "scheduled" ? "schedule" : "manual";
+        const candidates: BotTrackedTriggerRunRow[] = [];
+        const seenRunIds = new Set<string>();
+        const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+          for (const row of rows) {
+            if (!seenRunIds.has(row.runId)) {
+              seenRunIds.add(row.runId);
+              candidates.push(row);
+            }
+          }
+        };
+        if (trimmedThreadId) {
+          addCandidates(
+            this.memoryStore.listActiveScheduleRunsByThreadId(
+              trimmedThreadId,
+              sinceIso,
+              expectedSource,
+            ),
+          );
+        }
+        addCandidates(
+          this.memoryStore.listActiveScheduleRunsByAgentId(
+            params.botAgentId,
             sinceIso,
             expectedSource,
           ),
         );
-      }
-      addCandidates(
-        this.memoryStore.listActiveScheduleRunsByAgentId(
-          params.botAgentId,
-          sinceIso,
-          expectedSource,
-        ),
-      );
-      if (candidates.length === 0) {
-        this.refreshActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs);
-        return { settledRunId: null, notified: false };
-      }
-
-      for (const candidate of candidates) {
-        if (candidate.source !== expectedSource || !candidate.triggerId) {
-          continue;
+        if (candidates.length === 0) {
+          this.refreshActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs);
+          return { settledRunId: null, notified: false };
         }
-        if (tag.kind === "manual" && tag.name === null) {
-          if (candidate.triggerId === "manual") {
+
+        for (const candidate of candidates) {
+          if (candidate.source !== expectedSource || !candidate.triggerId) {
+            continue;
+          }
+          if (tag.kind === "manual" && tag.name === null) {
+            if (candidate.triggerId === "manual") {
+              matched = candidate;
+              matchedScheduleName = "manual";
+              break;
+            }
+            continue;
+          }
+          const schedule = this.botStore
+            .getBot(candidate.botId)
+            ?.schedules.find((s) => s.id === candidate.triggerId);
+          let name = schedule?.name?.trim() ?? "";
+          if (
+            !name &&
+            candidate.source === "manual" &&
+            candidate.threadTitle?.startsWith("Auto · ")
+          ) {
+            name = candidate.threadTitle.slice("Auto · ".length).trim();
+          }
+          if (name && name === tag.name) {
             matched = candidate;
-            matchedScheduleName = "manual";
+            matchedScheduleName = name;
             break;
           }
-          continue;
-        }
-        const schedule = this.botStore
-          .getBot(candidate.botId)
-          ?.schedules.find((s) => s.id === candidate.triggerId);
-        let name = schedule?.name?.trim() ?? "";
-        if (
-          !name &&
-          candidate.source === "manual" &&
-          candidate.threadTitle?.startsWith("Auto · ")
-        ) {
-          name = candidate.threadTitle.slice("Auto · ".length).trim();
-        }
-        if (name && name === tag.name) {
-          matched = candidate;
-          matchedScheduleName = name;
-          break;
         }
       }
     }
@@ -6255,7 +7494,7 @@ export class BotRuntime {
     nowMs: number = Date.now(),
   ): Promise<void> {
     const trimmedAgentId = botAgentId.trim();
-    if (!trimmedAgentId) {
+    if (!trimmedAgentId || this.rolloverArchivingAgentIds.has(trimmedAgentId)) {
       return;
     }
     this.ensureActiveRunTargetsHydrated(nowMs);
@@ -7019,6 +8258,7 @@ export class BotRuntime {
           addWorkspaceHandoffAnnotation: this.addWorkspaceHandoffAnnotation,
           disabledTools,
           modelRouter: this.modelRouter,
+          routingFailover: this.routingFailover,
           getHostModelRoutingSettings: this.getHostModelRoutingSettings,
         })
       : [];
