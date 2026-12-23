@@ -9,6 +9,7 @@ import {
   BotTaskDetailSchema,
   BotTaskRecordSchema,
   CacheWarmthEntrySchema,
+  HostModelRoutingSettingsSchema,
   RosterMemberStatusSchema,
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
@@ -37,6 +38,7 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_CACHE_WARMTH,
   SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
   SHOWCASE_HOSTS,
   SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_MEMBERS,
@@ -295,6 +297,27 @@ describe("manifest, assets, version, and overview compliance", () => {
       expect(() =>
         teamCollabBotsBrainReadRpc.output.parse(buildShowcaseBotBrain(botSummary.bot.id)),
       ).not.toThrow();
+    }
+
+    expect(() =>
+      HostModelRoutingSettingsSchema.parse(SHOWCASE_HOST_MODEL_ROUTING_SETTINGS),
+    ).not.toThrow();
+    const routedShowcaseBots = SHOWCASE_BOTS.filter((b) => Boolean(b.bot.routingPolicy));
+    expect(routedShowcaseBots.length).toBeGreaterThanOrEqual(2);
+    const macAuditActions = new Set(
+      buildShowcaseAuditOutput("mac-studio-01").events.map((ev) => ev.action),
+    );
+    for (const expectedAction of [
+      "bot.routing.selected",
+      "bot.routing.fallback",
+      "bot.routing.step_down",
+      "bot.routing.escalated",
+      "bot.dispatch.readonly_blocked",
+      "bot.dispatch.leaf_blocked",
+    ]) {
+      expect(macAuditActions.has(expectedAction), `missing audit action ${expectedAction}`).toBe(
+        true,
+      );
     }
   });
 });
