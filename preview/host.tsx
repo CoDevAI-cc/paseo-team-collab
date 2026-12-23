@@ -1510,6 +1510,7 @@ export function initShowcaseHostRegistry(): void {
         return {
           found: Boolean(hit),
           scope: input.scope,
+          scopeId: input.scopeId ?? null,
           relPath: input.relPath,
           title: hit?.title ?? input.relPath,
           whenToUse: hit?.whenToUse ?? "",

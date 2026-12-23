@@ -843,12 +843,14 @@ export const teamCollabBotsKnowledgeReadRpc = definePermittedRpc({
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
+    scopeId: z.string().trim().min(1).max(64).optional(),
     relPath: z.string().trim().min(1).max(200),
     actorMemberId: ActorMemberIdInput,
   }),
   output: z.object({
     found: z.boolean(),
     scope: BotKnowledgeScopeSchema,
+    scopeId: z.string().nullable().default(null),
     relPath: z.string(),
     title: z.string(),
     whenToUse: z.string(),
@@ -867,6 +869,7 @@ export const teamCollabBotsKnowledgeSaveRpc = definePermittedRpc({
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
+    scopeId: z.string().trim().min(1).max(64).optional(),
     relPath: z.string().trim().min(1).max(200),
     content: z.string().max(131072),
     actorMemberId: z.string().trim().min(1).max(64),
@@ -888,6 +891,7 @@ export const teamCollabBotsKnowledgeDeleteRpc = definePermittedRpc({
   input: z.object({
     botId: BotIdSchema.optional(),
     scope: BotKnowledgeScopeSchema,
+    scopeId: z.string().trim().min(1).max(64).optional(),
     relPath: z.string().trim().min(1).max(200),
     actorMemberId: z.string().trim().min(1).max(64),
   }),

@@ -113,6 +113,7 @@ export function BotKnowledgePanel({
         botId: bot.id,
         actorMemberId,
         knowledgePolicy: {
+          ...(bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY),
           mode: nextMode,
           externalMcpIds: bot.knowledgePolicy?.externalMcpIds ?? [],
           includeHostShared: nextIncludeShared,
@@ -369,7 +370,7 @@ export function BotKnowledgePanel({
                     {doc.title}
                   </Text>
                   <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                    {doc.scope === "shared"
+                    {doc.scope === "host"
                       ? t("bots.knowledgeScopeShared")
                       : t("bots.knowledgeScopeBot")}
                   </Text>
@@ -408,7 +409,7 @@ export function BotKnowledgePanel({
             {t("bots.knowledgeFormAddTitle")}
           </Text>
           <View style={styles.chipRow}>
-            {(["bot", "shared"] as const).map((sc) => {
+            {(["bot", "host"] as const).map((sc) => {
               const active = docScope === sc;
               return (
                 <Pressable
@@ -424,7 +425,7 @@ export function BotKnowledgePanel({
                   ]}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                    {sc === "shared" ? t("bots.knowledgeScopeShared") : t("bots.knowledgeScopeBot")}
+                    {sc === "host" ? t("bots.knowledgeScopeShared") : t("bots.knowledgeScopeBot")}
                   </Text>
                 </Pressable>
               );
