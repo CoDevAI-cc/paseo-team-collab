@@ -73,6 +73,8 @@ import type {
   TeamCollabBotsProfileGetOutput,
   TeamCollabBotsProfileSaveInput,
   TeamCollabBotsProfileSaveOutput,
+  TeamCollabBotsProgressReportReadInput,
+  TeamCollabBotsProgressReportReadOutput,
   TeamCollabBotsSendInput,
   TeamCollabBotsSendOutput,
   TeamCollabBotsSkillDeleteInput,
@@ -369,6 +371,9 @@ export interface TeamCollabHostEntry {
   readBotKnowledge?(
     input: TeamCollabBotsKnowledgeReadInput,
   ): Promise<TeamCollabBotsKnowledgeReadOutput>;
+  readBotProgressReport?(
+    input: TeamCollabBotsProgressReportReadInput,
+  ): Promise<TeamCollabBotsProgressReportReadOutput>;
   saveBotKnowledge?(
     input: TeamCollabBotsKnowledgeSaveInput,
   ): Promise<TeamCollabBotsKnowledgeSaveOutput>;
@@ -618,6 +623,9 @@ export interface RegisterTeamCollabHostInput {
   readBotKnowledge?(
     input: TeamCollabBotsKnowledgeReadInput,
   ): Promise<TeamCollabBotsKnowledgeReadOutput>;
+  readBotProgressReport?(
+    input: TeamCollabBotsProgressReportReadInput,
+  ): Promise<TeamCollabBotsProgressReportReadOutput>;
   saveBotKnowledge?(
     input: TeamCollabBotsKnowledgeSaveInput,
   ): Promise<TeamCollabBotsKnowledgeSaveOutput>;
@@ -1058,6 +1066,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.getBotProfile ? { getBotProfile: entry.getBotProfile } : {}),
     ...(entry.saveBotProfile ? { saveBotProfile: entry.saveBotProfile } : {}),
     ...(entry.readBotKnowledge ? { readBotKnowledge: entry.readBotKnowledge } : {}),
+    ...(entry.readBotProgressReport ? { readBotProgressReport: entry.readBotProgressReport } : {}),
     ...(entry.saveBotKnowledge ? { saveBotKnowledge: entry.saveBotKnowledge } : {}),
     ...(entry.deleteBotKnowledge ? { deleteBotKnowledge: entry.deleteBotKnowledge } : {}),
     ...(entry.foldBotMemory ? { foldBotMemory: entry.foldBotMemory } : {}),
@@ -1604,6 +1613,9 @@ export function registerTeamCollabHost(
     ...(input.getBotProfile ? { getBotProfile: (i) => input.getBotProfile!(i) } : {}),
     ...(input.saveBotProfile ? { saveBotProfile: (i) => input.saveBotProfile!(i) } : {}),
     ...(input.readBotKnowledge ? { readBotKnowledge: (i) => input.readBotKnowledge!(i) } : {}),
+    ...(input.readBotProgressReport
+      ? { readBotProgressReport: (i) => input.readBotProgressReport!(i) }
+      : {}),
     ...(input.saveBotKnowledge ? { saveBotKnowledge: (i) => input.saveBotKnowledge!(i) } : {}),
     ...(input.deleteBotKnowledge
       ? { deleteBotKnowledge: (i) => input.deleteBotKnowledge!(i) }

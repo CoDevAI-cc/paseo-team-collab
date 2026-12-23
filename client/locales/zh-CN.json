@@ -2960,5 +2960,31 @@
     "zoomFitA11y": "缩放拓扑图适应视口",
     "flowPendingApprovalBadge": "待审批",
     "flowNeedsReviewBadge": "需复核"
+  },
+  "progressReport": {
+    "mobileHeaderWithTime": "进展 {{time}}",
+    "mobileHeaderFallback": "进展",
+    "pendingBadge": "{{count}} 项待拍板",
+    "pendingBadgeWithSummary": "{{count}} 项待拍板 · {{summary}}",
+    "pendingNone": "无待拍板",
+    "viewMarkdownAction": "查看 .md 详情",
+    "openTasksAction": "任务板",
+    "colWorkstream": "主线",
+    "colStatus": "状态",
+    "colDone": "已落地",
+    "colCurrent": "当前节点",
+    "colNext": "下一步",
+    "prFallbackLabel": "PR",
+    "modalFallbackTitle": "进展报告详情",
+    "loading": "正在读取进展报告…",
+    "notFoundTitle": "未找到报告",
+    "notFoundHint": "无法读取 {{fileName}}，文件可能不存在或无权限查看。",
+    "loadErrorTitle": "读取报告失败",
+    "loadErrorHint": "{{error}}",
+    "rpcUnavailable": "当前宿主机暂不支持读取进展报告。",
+    "retry": "重试",
+    "copyLocalPath": "复制本机路径",
+    "copiedLocalPath": "已复制本机路径",
+    "copyLocalPathError": "复制路径失败"
   }
 }

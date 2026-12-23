@@ -2960,5 +2960,31 @@
     "zoomFitA11y": "Fit topology to viewport",
     "flowPendingApprovalBadge": "Pending approval",
     "flowNeedsReviewBadge": "Needs review"
+  },
+  "progressReport": {
+    "mobileHeaderWithTime": "Progress {{time}}",
+    "mobileHeaderFallback": "Progress",
+    "pendingBadge": "{{count}} pending",
+    "pendingBadgeWithSummary": "{{count}} pending · {{summary}}",
+    "pendingNone": "No blockers",
+    "viewMarkdownAction": "View .md",
+    "openTasksAction": "Tasks",
+    "colWorkstream": "Workstream",
+    "colStatus": "Status",
+    "colDone": "Landed",
+    "colCurrent": "Current",
+    "colNext": "Next",
+    "prFallbackLabel": "PR",
+    "modalFallbackTitle": "Progress Report",
+    "loading": "Loading progress report...",
+    "notFoundTitle": "Report not found",
+    "notFoundHint": "Could not read {{fileName}} on this host or you do not have access.",
+    "loadErrorTitle": "Failed to load report",
+    "loadErrorHint": "{{error}}",
+    "rpcUnavailable": "This host does not support progress report reading yet.",
+    "retry": "Retry",
+    "copyLocalPath": "Copy path",
+    "copiedLocalPath": "Copied local report path",
+    "copyLocalPathError": "Failed to copy path"
   }
 }
