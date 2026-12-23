@@ -8075,6 +8075,7 @@ export class BotTaskService {
         skippedTaskIds.push(candidate.task.taskId);
       }
     }
+    // Rolling cursor may move back to head rows so early entries are revisited periodically.
     if (!abortedDueToLiveMap) {
       if (coveredFullTable) {
         this.orphanDelegationReconcileCursor = null;

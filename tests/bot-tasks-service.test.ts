@@ -8014,9 +8014,9 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       };
 
       // 3 ineligible (active child), 1 owner_mismatch (filtered in SQL), and 1 later eligible orphan
-      seed("blk1", 1, { withActiveChild: true });
-      seed("blk2", 2, { withActiveChild: true });
-      seed("blk3", 3, { withActiveChild: true });
+      const blk1 = seed("blk1", 1, { withActiveChild: true });
+      const blk2 = seed("blk2", 2, { withActiveChild: true });
+      const blk3 = seed("blk3", 3, { withActiveChild: true });
       seed("mismatch", 4, { ownerBotId: personalAliceBot.id });
       const eligible = seed("elig", 5, { withThread: true });
 
@@ -8053,6 +8053,26 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       expect(listCallCount).toBe(1);
       expect(memoryStore.getTask(eligible.taskId)?.status).toBe("done");
 
+      // H1 wrap-around: cursor sits at elig; seed blk4 after elig and run limit=10 so tail=[blk4] wraps to head=[blk1,blk2,blk3,blk4] (deduped)
+      const blk4 = seed("blk4", 6, { withActiveChild: true });
+      const wrapRes = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 10,
+      });
+      expect(wrapRes.completedTaskIds).toEqual([]);
+      expect(wrapRes.skippedTaskIds).toEqual([blk4.taskId, blk1.taskId, blk2.taskId, blk3.taskId]);
+      expect(new Set(wrapRes.skippedTaskIds).size).toBe(wrapRes.skippedTaskIds.length);
+
+      // Full-table wrap resets cursor to null so next limit=2 starts again from [blk1, blk2]
+      const afterReset = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 2,
+      });
+      expect(afterReset.completedTaskIds).toEqual([]);
+      expect(afterReset.skippedTaskIds).toEqual([blk1.taskId, blk2.taskId]);
+
       // M3: 5 skipped candidates only call agents.list once
       const isolatedSvc = new BotTaskService({
         botStore,
@@ -8060,7 +8080,6 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
         getHostId: () => "mac-studio-01",
         getRosterMembers: () => roster,
       });
-      seed("blk4", 6, { withActiveChild: true });
       seed("blk5", 7, { withActiveChild: true });
       listCallCount = 0;
       const skipRes = await isolatedSvc.reconcileOrphanDelegationTasks({
@@ -8112,6 +8131,16 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       expect(abortRes.completedTaskIds).toEqual([abort1.taskId]);
       expect(abortRes.skippedTaskIds).toContain(abort2.taskId);
       expect(memoryStore.getTask(abort2.taskId)?.status).toBe("in_progress");
+
+      // M1 post-abort cursor retention: resumes strictly after abort1 (completing abort2, wrapping once to blk1) instead of restarting at [blk1, blk2]
+      const postAbortRes = await isolatedSvc.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 2,
+      });
+      expect(postAbortRes.completedTaskIds).toEqual([abort2.taskId]);
+      expect(memoryStore.getTask(abort2.taskId)?.status).toBe("done");
+      expect(postAbortRes.skippedTaskIds).toEqual([blk1.taskId]);
       isolatedSvc.dispose();
     } finally {
       advanceOnAppendMs = 0;
