@@ -6713,5 +6713,90 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       paseo: mockPaseo,
     });
     expect(fallbackThr.title).toBe("Delegate · Lead Caller");
+
+    // 6. ReDoS guard: unclosed Markdown link/image and repeated parens complete in linear time
+    const t0 = Date.now();
+    const unclosedLink = `[点击查看](${"a".repeat(250)}`;
+    const unclosedImg = `![预览图](${"b".repeat(250)}`;
+    const unclosedParens = `[nested](${"(x)".repeat(80)}`;
+    expect(deriveConciseDelegationTitle(unclosedLink, 30)).toBeTruthy();
+    expect(deriveConciseDelegationTitle(unclosedImg, 30)).toBeTruthy();
+    expect(deriveConciseDelegationTitle(unclosedParens, 30)).toBeTruthy();
+    expect(Date.now() - t0).toBeLessThan(200);
+
+    // 7. Fenced code blocks: prefer task description outside fences; fall back inside only when no outside line exists
+    expect(deriveConciseDelegationTitle("```ts\nconst x = 1;\n```\n修复登录态过期问题", 30)).toBe(
+      "修复登录态过期问题",
+    );
+    expect(deriveConciseDelegationTitle("~~~bash\nnpm run check\n~~~\n排查 CI 失败原因", 30)).toBe(
+      "排查 CI 失败原因",
+    );
+    expect(deriveConciseDelegationTitle("```\nconst y = 2;\n```\n检查单测覆盖率", 30)).toBe(
+      "检查单测覆盖率",
+    );
+    expect(deriveConciseDelegationTitle("```ts\nconst onlyCode = true;\n```", 30)).toBe(
+      "const onlyCode = true",
+    );
+    expect(deriveConciseDelegationTitle("```inline code```", 30)).toBe("inline code");
+
+    // 8. Pure punctuation / non-semantic lines return null and fall back to Delegate · <caller>
+    for (const punct of ["...", "。。。", "!!!", "???", ":::", "**...**"]) {
+      expect(deriveConciseDelegationTitle(punct, 30)).toBeNull();
+      expect(formatDelegationThreadTitle("Lead Caller", punct, null)).toBe(
+        "Delegate · Lead Caller",
+      );
+    }
+    expect(deriveConciseDelegationTitle("...\n**...**\n修复登录", 30)).toBe("修复登录");
+
+    // 9. Active reuse_caller and per_task threads preserve existing titles on follow-up
+    const reuseInitial = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_reuse_keep",
+      callerTitle: "Lead",
+      title: "Initial Reuse Title",
+      taskSummary: "Initial task",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(reuseInitial.title).toBe("Initial Reuse Title");
+    const reuseFollowup = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_reuse_keep",
+      callerTitle: "Lead",
+      title: "Should Not Overwrite Active Reuse",
+      taskSummary: "Follow-up task",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(reuseFollowup.threadId).toBe(reuseInitial.threadId);
+    expect(reuseFollowup.title).toBe("Initial Reuse Title");
+
+    const perTaskInitial = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_task_keep",
+      callerTitle: "Lead",
+      title: "Initial Task Title",
+      taskSummary: "Task body",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_keep_title_1",
+      paseo: mockPaseo,
+    });
+    expect(perTaskInitial.title).toBe("Initial Task Title");
+    const perTaskFollowup = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_task_keep",
+      callerTitle: "Lead",
+      title: "Should Not Overwrite Active PerTask",
+      taskSummary: "Follow-up",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_keep_title_1",
+      paseo: mockPaseo,
+    });
+    expect(perTaskFollowup.threadId).toBe(perTaskInitial.threadId);
+    expect(perTaskFollowup.title).toBe("Initial Task Title");
   });
 });

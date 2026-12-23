@@ -8708,7 +8708,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       );
       expect(del2.taskSummary).toContain("第二行很长很长的详细背景说明");
 
-      // 3. Pure Markdown decorative noise task falls back to `Delegate · <cleanCaller>`
+      // 3. Pure Markdown decorative noise & pure punctuation task fall back to `Delegate · <cleanCaller>`
       const r3 = (await delegateTool.execute(
         {
           botId: workerRes.summary.bot.id,
@@ -8721,6 +8721,53 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       )) as { structuredContent: { delegationId: string } };
       const del3 = memoryStore.getDelegation(r3.structuredContent.delegationId)!;
       expect(memoryStore.getThread(del3.botThreadId)?.title).toBe("Delegate · Bot Caller Lead");
+
+      const r4 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "**...**\n。。。",
+          mode: "async",
+          threadMode: "new_thread",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string } };
+      const del4 = memoryStore.getDelegation(r4.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del4.botThreadId)?.title).toBe("Delegate · Bot Caller Lead");
+
+      // 4. Fenced code block outside-preference & active per_task title preservation
+      const r5 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "```ts\nconst leak = 1;\n```\n修复鉴权中间件",
+          mode: "async",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string; taskId: string } };
+      const del5 = memoryStore.getDelegation(r5.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del5.botThreadId)?.title).toBe("修复鉴权中间件");
+
+      // Settle del5, then verify active thread preserves existing title on follow-up per_task
+      await localCoord.handleBotTurnAfter({
+        botAgentId: del5.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: harness.paseo,
+      });
+      const r5Followup = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          taskId: r5.structuredContent.taskId,
+          title: "New Followup Title Ignored",
+          task: "Follow up on auth middleware",
+          mode: "async",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string } };
+      const del5Followup = memoryStore.getDelegation(r5Followup.structuredContent.delegationId)!;
+      expect(del5Followup.botThreadId).toBe(del5.botThreadId);
+      expect(memoryStore.getThread(del5Followup.botThreadId)?.title).toBe("修复鉴权中间件");
     } finally {
       localCoord.dispose();
     }

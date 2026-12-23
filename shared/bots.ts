@@ -2802,10 +2802,56 @@ export function normalizeDelegationTitle(rawTitle?: string | null, maxChars = 60
   return head ? `${head}…` : `${chars[0]}…`;
 }
 
+const DELEGATION_TITLE_SEMANTIC_CHAR_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
+
+function cleanDelegationTitleCandidateLine(rawLine: string): string | null {
+  let line = rawLine.trim();
+  if (!line) {
+    return null;
+  }
+  let prev = "";
+  while (line !== prev) {
+    prev = line;
+    line = line
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/^#{1,6}(?:\s+|$)/, "")
+      .replace(/^(?:[-*+•]|\d+[.)])(?:\s+|$)/, "")
+      .replace(/^\[[ xX]\](?:\s+|$)/, "")
+      .trim();
+  }
+  if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line)) {
+    return null;
+  }
+  line = line
+    .replace(/!\[([^\]]*)\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)/g, "$1")
+    .replace(/\[([^\]]*)\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)/g, "$1")
+    .replace(/`+/g, "")
+    .replace(/\*\*/g, "")
+    .replace(/(^|[^\p{L}\p{N}_])__([^\s_](?:[^\n]*?[^\s_])?)__(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g, "$1")
+    .replace(/(^|[^\p{L}\p{N}_])_([^\s_](?:[^\n]*?[^\s_])?)_(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/[[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line) || !DELEGATION_TITLE_SEMANTIC_CHAR_RE.test(line)) {
+    return null;
+  }
+
+  const sentenceEnd = /[。！？；]|[.!?;](?=\s|$)/.exec(line);
+  if (sentenceEnd && sentenceEnd.index > 0) {
+    const head = line.slice(0, sentenceEnd.index).trim();
+    if (head && DELEGATION_TITLE_SEMANTIC_CHAR_RE.test(head)) {
+      line = head;
+    }
+  }
+
+  return DELEGATION_TITLE_SEMANTIC_CHAR_RE.test(line) ? line : null;
+}
+
 /**
  * Derive a concise single-line title from raw delegation text by taking the first
- * substantive line, stripping Markdown noise, stopping at the first sentence end,
- * and truncating by Unicode code points.
+ * substantive line (preferring lines outside fenced code blocks), stripping Markdown
+ * noise, stopping at the first sentence end, and truncating by Unicode code points.
  */
 export function deriveConciseDelegationTitle(
   rawText?: string | null,
@@ -2815,56 +2861,53 @@ export function deriveConciseDelegationTitle(
     return null;
   }
   const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
-  let chosenLine: string | null = null;
+  let firstOutsideFenceLine: string | null = null;
+  let firstInsideFenceLine: string | null = null;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i += 1) {
-    let line = lines[i]!.trim();
-    if (!line) {
-      continue;
-    }
-    let prev = "";
-    while (line !== prev) {
-      prev = line;
-      line = line
-        .replace(/^(?:>\s*)+/, "")
-        .replace(/^#{1,6}(?:\s+|$)/, "")
-        .replace(/^(?:[-*+•]|\d+[.)])(?:\s+|$)/, "")
-        .replace(/^\[[ xX]\](?:\s+|$)/, "")
-        .trim();
-    }
-    if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line)) {
-      continue;
-    }
-    line = line
-      .replace(/!\[([^\]]*)\]\((?:[^()\n]+|\([^()\n]*\))*\)/g, "$1")
-      .replace(/\[([^\]]*)\]\((?:[^()\n]+|\([^()\n]*\))*\)/g, "$1")
-      .replace(/`+/g, "")
-      .replace(/\*\*/g, "")
-      .replace(/(^|[^\p{L}\p{N}_])__([^\s_](?:[^\n]*?[^\s_])?)__(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
-      .replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g, "$1")
-      .replace(/(^|[^\p{L}\p{N}_])_([^\s_](?:[^\n]*?[^\s_])?)_(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
-      .replace(/[[\]]/g, "")
-      .replace(/\s+/g, " ")
+    const rawLine = lines[i]!;
+    const fenceCandidate = rawLine
+      .trim()
+      .replace(/^(?:>\s*)+/, "")
       .trim();
-    if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line)) {
+
+    if (fenceChar !== null) {
+      const closeMatch = /^(`{3,}|~{3,})\s*$/.exec(fenceCandidate);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+      if (firstInsideFenceLine === null) {
+        firstInsideFenceLine = cleanDelegationTitleCandidateLine(rawLine);
+      }
       continue;
     }
-    chosenLine = line;
-    break;
+
+    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(fenceCandidate);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2]!;
+      if (!(marker[0] === "`" && info.includes("`"))) {
+        fenceChar = marker[0] as "`" | "~";
+        fenceLen = marker.length;
+        continue;
+      }
+    }
+
+    const cleaned = cleanDelegationTitleCandidateLine(rawLine);
+    if (cleaned) {
+      firstOutsideFenceLine = cleaned;
+      break;
+    }
   }
 
+  const chosenLine = firstOutsideFenceLine ?? firstInsideFenceLine;
   if (!chosenLine) {
     return null;
   }
-
-  const sentenceEnd = /[。！？；]|[.!?;](?=\s|$)/.exec(chosenLine);
-  if (sentenceEnd && sentenceEnd.index > 0) {
-    const head = chosenLine.slice(0, sentenceEnd.index).trim();
-    if (head) {
-      chosenLine = head;
-    }
-  }
-
   return normalizeDelegationTitle(chosenLine, maxChars);
 }
 
