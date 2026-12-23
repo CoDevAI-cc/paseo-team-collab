@@ -18,9 +18,9 @@
 
 ## PR-3：显式切换、Plan 降档与卡死自动升级
 
-- [ ] 支持显式 `profile`/`provider` 切换与 `stepDownOnPlanApprove`（`plan`/`architect` 审批通过后自动切换至 `impl`）。
-- [ ] 实现 `loop:* -> advisor`（只读诊断）与外层连续失败 `-> takeover`（先停旧会话再接管），受 `maxAutoStepsPerTask` 与 `failureStreakThreshold` 限制。
-- [ ] 补充切换、降档与自动升级集成测试。
+- [x] 支持显式 `profile`/`provider` 切换与 `stepDownOnPlanApprove`（`plan`/`architect` 审批通过后自动切换至 `impl`）。
+- [x] 实现 `loop:* -> advisor`（只读诊断）与外层连续失败 `-> takeover`（先停旧会话再接管），受 `maxAutoStepsPerTask` 与 `failureStreakThreshold` 限制。
+- [x] 补充切换、降档与自动升级集成测试。
 
 ## PR-4：UI 配置面板、文档与归档
 

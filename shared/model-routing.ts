@@ -308,6 +308,9 @@ export const AgentRoutingMetadataSchema = z.object({
   relayFromThreadId: z.string().trim().min(1).max(160).optional(),
   failoverHops: z.number().int().min(0).max(4).optional(),
   firstByteTimeoutSec: z.number().int().min(5).max(600).optional(),
+  escalationMode: RoutingEscalationModeSchema.optional(),
+  escalationSource: z.string().trim().min(1).max(64).optional(),
+  switchedFromProvider: z.string().trim().min(1).max(160).optional(),
   decidedAt: z.string().trim().min(1).max(64),
 });
 export type AgentRoutingMetadata = z.infer<typeof AgentRoutingMetadataSchema>;
@@ -437,6 +440,32 @@ export function formatRoutingRelayHeadline(
   const actual = actualProvider.trim() || "unknown";
   const cleanReason = reason.trim() || "fallback";
   return `[Routing] 原计划 ${planned} -> 实际 ${actual}（${cleanReason}）`;
+}
+
+export function formatRoutingSwitchHeadline(
+  fromProvider: string,
+  toProvider: string,
+  reason?: string | null,
+): string {
+  const from = fromProvider.trim() || "unknown";
+  const to = toProvider.trim() || "unknown";
+  const cleanReason = reason?.trim() || "manual_switch";
+  return `[Routing] 切换 ${from} -> ${to}（${cleanReason}）`;
+}
+
+export function formatRoutingEscalationHeadline(
+  mode: RoutingEscalationMode,
+  fromProvider: string,
+  toProvider: string,
+  trigger: string,
+  stepNumber?: number,
+): string {
+  const from = fromProvider.trim() || "unknown";
+  const to = toProvider.trim() || "unknown";
+  const cleanTrigger = trigger.trim() || "escalation";
+  const stepSuffix =
+    typeof stepNumber === "number" && stepNumber > 0 ? `#${Math.trunc(stepNumber)}` : "";
+  return `[Routing] 自动升档(${mode}${stepSuffix}) ${from} -> ${to}（${cleanTrigger}）`;
 }
 
 export function formatRoutingDecisionSummary(

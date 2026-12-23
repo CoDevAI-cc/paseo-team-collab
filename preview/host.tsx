@@ -75,6 +75,8 @@ import {
   SHOWCASE_HOSTS,
   SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_ONE_LINE_BOT_CREATE,
+  SHOWCASE_PROGRESS_REPORT_CARD_DATA,
+  SHOWCASE_PROGRESS_REPORT_MARKDOWN,
   SHOWCASE_PROJECTS,
   SHOWCASE_ROSTER_MEMBERS,
   SHOWCASE_WORKSPACES,
@@ -1524,6 +1526,13 @@ export function initShowcaseHostRegistry(): void {
           updatedAt: hit?.updatedAt ?? null,
         };
       },
+      readBotProgressReport: async (input) => ({
+        found: true,
+        markdown: SHOWCASE_PROGRESS_REPORT_MARKDOWN,
+        updatedAt: SHOWCASE_PROGRESS_REPORT_CARD_DATA.generatedAt,
+        fileName: input.fileName || SHOWCASE_PROGRESS_REPORT_CARD_DATA.fileName,
+        localPath: `/Users/dev/.paseo/plugin-data/team-collab/bots/${input.botId}/reports/${input.fileName || SHOWCASE_PROGRESS_REPORT_CARD_DATA.fileName}`,
+      }),
       saveBotKnowledge: async (input) => ({
         ok: true,
         doc: {
@@ -2717,6 +2726,17 @@ export function useRpc(contract: { name: string }): (input?: unknown) => Promise
         return buildShowcaseAuditOutput(hostId);
       case "team_collab.handoff.detail.request":
         return SHOWCASE_HANDOFF_DETAIL;
+      case "team_collab.bots.progress_report_read.request": {
+        const req = (input ?? {}) as { botId?: string; fileName?: string };
+        const fileName = req.fileName || SHOWCASE_PROGRESS_REPORT_CARD_DATA.fileName;
+        return {
+          found: true,
+          markdown: SHOWCASE_PROGRESS_REPORT_MARKDOWN,
+          updatedAt: SHOWCASE_PROGRESS_REPORT_CARD_DATA.generatedAt,
+          fileName,
+          localPath: `/Users/dev/.paseo/plugin-data/team-collab/bots/${req.botId || "release-conductor"}/reports/${fileName}`,
+        };
+      }
       case "team_collab.naming.status.request":
         return {
           agentRenameChannel: "cli",

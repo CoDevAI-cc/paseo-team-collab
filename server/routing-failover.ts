@@ -84,6 +84,8 @@ export const MUTATING_BOT_OR_MCP_TOOLS: ReadonlySet<string> = new Set([
   "bot_hub_promote_skill",
   "bot_manage_schedule",
   "bot_notify_teammates",
+  "bot_switch_model_tier",
+  "bot_escalate_task",
 ]);
 
 export const DEFAULT_WATCH_PROBE_TIMEOUT_MS = 5_000;
@@ -665,6 +667,7 @@ export interface CrossProviderRelayPromptInput {
   readonly rawTimeline?: unknown;
   readonly recentTurns?: readonly LatestTurnSummaryRecord[];
   readonly maxChars?: number;
+  readonly headlineOverride?: string | null;
 }
 
 interface ExtractedRoundSummary {
@@ -837,7 +840,8 @@ export function buildCrossProviderRelayPrompt(input: CrossProviderRelayPromptInp
     Math.max(120, Math.trunc(input.maxChars ?? MAX_RELAY_PROMPT_CHARS)),
   );
   const headline = redactSecrets(
-    formatRoutingRelayHeadline(input.plannedProvider, input.actualProvider, input.reason),
+    input.headlineOverride?.trim() ||
+      formatRoutingRelayHeadline(input.plannedProvider, input.actualProvider, input.reason),
   );
 
   const taskBlocks: string[] = [];

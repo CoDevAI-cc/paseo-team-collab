@@ -14,6 +14,7 @@ import { BotLearningTab } from "../client/bot-learning-tab";
 import { BotTasksScreen } from "../client/bot-tasks-screen";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
+import { ProgressReportCard } from "../client/progress-report-card";
 import { getCachedBotName, setActiveTeamCollabBot } from "../client/host-registry";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
@@ -26,12 +27,18 @@ import {
   setPreviewBotNavigationHandler,
   setPreviewBotTasksNavigationHandler,
 } from "./host";
-import type { BotGraphViewMode, BotTaskListDirection } from "../shared/contracts";
+import {
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+  type BotGraphViewMode,
+  type BotTaskListDirection,
+} from "../shared/contracts";
 import {
   buildShowcaseCrossHostProbe,
   SHOWCASE_BOTS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_MEMBERS,
+  SHOWCASE_PROGRESS_REPORT_CARD_DATA,
 } from "./showcase";
 import { Icon } from "./ui";
 
@@ -46,6 +53,7 @@ const ALLOWED_VIEWS = new Set([
   "bot-learning",
   "bot-graph",
   "bot-tasks",
+  "progress-report",
   "handoff",
   "board",
   "triage",
@@ -224,6 +232,35 @@ function SingleView({
           actorMemberId="alice"
           defaultHostId="mac-studio-01"
           initialTemplateId="custom"
+        />
+      </View>
+    );
+  }
+
+  if (activeView === "progress-report") {
+    return (
+      <View
+        style={{
+          flex: 1,
+          padding: 16,
+          maxWidth: compactParam ? 390 : 960,
+          backgroundColor: activeTheme.colors.surface0,
+        }}
+      >
+        <ProgressReportCard
+          theme={activeTheme}
+          layout={desktopLayout}
+          host={macHost}
+          agentId="ag-bot-conductor"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date(SHOWCASE_PROGRESS_REPORT_CARD_DATA.generatedAt)}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+            version: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+            data: SHOWCASE_PROGRESS_REPORT_CARD_DATA,
+          }}
         />
       </View>
     );

@@ -1,6 +1,7 @@
 import React, { act } from "react";
 import {
   AccessibilityInfo,
+  Dimensions,
   Platform,
   Pressable,
   ScrollView as RNScrollView,
@@ -27,6 +28,7 @@ import {
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
   SHOWCASE_MEMBERS,
+  SHOWCASE_PROGRESS_REPORT_CARD_DATA,
   SHOWCASE_ROSTER_MEMBERS,
 } from "../preview/showcase.js";
 
@@ -283,9 +285,13 @@ import {
   cloneDefaultHostNamingSettings,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
 } from "../shared/contracts.js";
 import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
+import { ProgressReportCard } from "../client/progress-report-card.js";
+import { ProgressReportModal } from "../client/progress-report-modal.js";
 import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
 import { GroupMenuModal } from "../client/group-menu.js";
 import { useGroups } from "../client/groups.js";
@@ -2671,6 +2677,82 @@ describe("native-safe styles across all client UI surfaces", () => {
         await Promise.resolve();
       });
       assertNativeSafeTree(compactTree.root, `BotTasksScreen[drilldown-detail](${platform})`);
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders ProgressReportCard and ProgressReportModal on %s without native-unsafe style properties",
+    async (platform) => {
+      setPlatformOs(platform);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const layout = makeLayout(platform);
+      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+      const originalDims = Dimensions.get("window");
+      try {
+        await act(async () => {
+          Dimensions.set({ window: { width: 390, height: 844, scale: 2, fontScale: 1 } });
+        });
+        const progressNarrowTree = await renderAndFlush(
+          <ProgressReportCard
+            theme={previewHost.theme}
+            layout={{ ...layout, compact: true }}
+            host={host}
+            hostId="mac-studio-01"
+            actorMemberId="alice"
+            agentId="ag-bot-conductor"
+            timestamp={new Date(SHOWCASE_PROGRESS_REPORT_CARD_DATA.generatedAt)}
+            item={{
+              type: "plugin",
+              kind: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+              version: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+              data: SHOWCASE_PROGRESS_REPORT_CARD_DATA,
+            }}
+          />,
+        );
+        assertNativeSafeTree(progressNarrowTree.root, `ProgressReportCard[narrow](${platform})`);
+
+        await act(async () => {
+          Dimensions.set({ window: { width: 1280, height: 820, scale: 2, fontScale: 1 } });
+        });
+        const progressWideTree = await renderAndFlush(
+          <ProgressReportCard
+            theme={previewHost.theme}
+            layout={{ ...layout, compact: false }}
+            host={host}
+            hostId="mac-studio-01"
+            actorMemberId="alice"
+            agentId="ag-bot-conductor"
+            timestamp={new Date(SHOWCASE_PROGRESS_REPORT_CARD_DATA.generatedAt)}
+            item={{
+              type: "plugin",
+              kind: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+              version: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+              data: SHOWCASE_PROGRESS_REPORT_CARD_DATA,
+            }}
+          />,
+        );
+        assertNativeSafeTree(progressWideTree.root, `ProgressReportCard[wide](${platform})`);
+
+        const progressModalTree = await renderAndFlush(
+          <ProgressReportModal
+            open
+            onClose={() => {}}
+            botId={SHOWCASE_PROGRESS_REPORT_CARD_DATA.botId}
+            fileName={SHOWCASE_PROGRESS_REPORT_CARD_DATA.fileName}
+            title={SHOWCASE_PROGRESS_REPORT_CARD_DATA.title}
+            hostId="mac-studio-01"
+            actorMemberId="alice"
+            theme={previewHost.theme}
+            layout={{ width: 1280 }}
+          />,
+        );
+        assertNativeSafeTree(progressModalTree.root, `ProgressReportModal(${platform})`);
+      } finally {
+        await act(async () => {
+          Dimensions.set({ window: originalDims });
+        });
+      }
     },
   );
 });

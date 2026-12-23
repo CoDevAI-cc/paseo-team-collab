@@ -26,6 +26,8 @@ export const DISPATCH_LEAF_STRIPPED_TOOLS: ReadonlySet<string> = new Set([
   "bot_create_workspace",
   "bot_handoff_workspace",
   "bot_assign_workspace",
+  "bot_switch_model_tier",
+  "bot_escalate_task",
   "create_agent",
 ]);
 

@@ -174,6 +174,7 @@
   - **Hub 蓝图同步与推回 Hub PR**：在工作台「设定」Tab 顶部，已绑定 Bot 展示 Hub 蓝图卡片（`独立模式` / `已脱离` / `已绑定`、短摘要、不显示凭据），支持只读「预览差异」（`304` 强制刷新、`SOUL.md` / `AGENTS.md` 三方合并、冲突横幅与标记校验、两步确认「应用合并」、「重新预览」）以及保留本地文件的「脱离 Hub」确认弹窗。在「能力」与「知识」Tab 中，已采纳的 `private_skill` 与合法 `.md` `knowledge` 提案提供「推回 Hub PR」（仅建 PR），含 `scripts/` 勾选确认及 PR 链接、`staged_hub_local`、脱敏 `422` / `409` / 本地预检诊断展示。
   - **内存态 Hub 短期 Lease（`HubLeaseBroker`）**：在 `agent.open.before` 阶段，已绑定且需要 Hub `knowledge` / `memory` 作用域的 Bot 仅在内存申请短期令牌（绝不落盘、不写 SQLite、不进日志、`env` 或 `appendSystemPrompt`，且禁止申请 `hub_control`）。活跃令牌仅克隆注入到与绑定 `hubUrl` 同源的 Hub HTTP/SSE MCP `Authorization: Bearer <token>` 头（不触碰第三方或 `stdio` MCP）；绑定 URL 或 `envId` 不匹配时立即中止且不外发宿主机凭据。处于 `standalone`（无凭据）、`cluster_mode_required`、`pending_approval`（后台非阻塞轮询供下回合自动生效）、`denied`、`expired`、`offline` 或 `error` 等降级态时，本地工具与提示词保持可用，仅在允许提示词时追加一行脱敏 `[Hub Lease Status]` 说明。
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
+  - **双端响应式进展卡片与 App 内 Markdown 查看器（`bot_report_progress`）**：Bot 调用 `bot_report_progress` 后，服务端经 `redactSecrets` 脱敏并将不超过 `128KB` 的报告以 `0700`/`0600` 权限原子写入 `<botDir>/reports/progress-<key>.md` 及 `progress-latest.md`，同时向当前时间线发射 `team-collab-progress-report` v1 卡片。窄屏（`< 600px`）渲染单行截断紧凑卡片与琥珀色待拍板徽章（零宽表、零横滚）；宽屏（`>= 600px`）渲染 5 列卡片表（PR 链接仅放行 `http(s)`，支持直达任务板）。点击 **查看 .md 详情** 经 `team_collab.bots.progress_report_read.request`（`workspace.read`、`canMemberViewBot` fail-closed 鉴权、文件名白名单及符号链接/`realpath` 校验）在 App 内直接阅读脱敏 Markdown，PC 端支持一键复制本机路径。
 
 ## 9. 数据归属与存储位置
 

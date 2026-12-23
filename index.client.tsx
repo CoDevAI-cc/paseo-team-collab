@@ -11,6 +11,7 @@ import {
   CrossHostAgentCarryoverTimelineDataSchema,
   DECISION_PROXY_LIMITS,
   HostSoundAlertSettingsSchema,
+  ProgressReportTimelineCardDataSchema,
   isBotFrontstageVisible,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
@@ -27,6 +28,8 @@ import {
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
   TEAM_COLLAB_SOUND_META_KEY,
   TeamCollabSettingsSchema,
   teamCollabAgentBotsGetRpc,
@@ -60,6 +63,7 @@ import {
   teamCollabBotsMemorySearchRpc,
   teamCollabBotsProfileGetRpc,
   teamCollabBotsProfileSaveRpc,
+  teamCollabBotsProgressReportReadRpc,
   teamCollabBotsSendRpc,
   teamCollabBotsSkillDeleteRpc,
   teamCollabBotsSkillFileDeleteRpc,
@@ -142,6 +146,7 @@ import { AgentBotComposerItem } from "./client/agent-bot-composer.js";
 import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
+import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotTasksScreen } from "./client/bot-tasks-screen.js";
@@ -738,6 +743,7 @@ export default function contribute(client: PluginClientContext) {
     getBotProfile: (input) => client.rpc(teamCollabBotsProfileGetRpc, input),
     saveBotProfile: (input) => client.rpc(teamCollabBotsProfileSaveRpc, input),
     readBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeReadRpc, input),
+    readBotProgressReport: (input) => client.rpc(teamCollabBotsProgressReportReadRpc, input),
     saveBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeSaveRpc, input),
     deleteBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeDeleteRpc, input),
     foldBotMemory: (input) => client.rpc(teamCollabBotsMemoryFoldRpc, input),
@@ -979,6 +985,35 @@ export default function contribute(client: PluginClientContext) {
                 botId: targetBotId,
                 inspectorTab: "tasks",
                 focusTaskId: targetTaskId,
+              });
+            }}
+          />
+        ),
+      }),
+    );
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+        version: TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+        schema: ProgressReportTimelineCardDataSchema,
+        Component: (props) => (
+          <ProgressReportCard
+            {...props}
+            hostId={resolvedHostId}
+            onOpenTasksBoard={(targetBotId, targetTaskId) => {
+              const targetHost = resolvedHostId || getTeamCollabHosts()[0]?.hostId || "local";
+              if (targetTaskId) {
+                requestFocusBotTask({
+                  hostId: targetHost,
+                  botId: targetBotId,
+                  taskId: targetTaskId,
+                });
+              }
+              openBotWorkbench({
+                hostId: resolvedHostId ?? undefined,
+                botId: targetBotId,
+                inspectorTab: "tasks",
+                ...(targetTaskId ? { focusTaskId: targetTaskId } : {}),
               });
             }}
           />

@@ -84,6 +84,8 @@ import {
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
+  TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
   teamCollabBotsListRpc,
   teamCollabSidebarSnapshotRpc,
 } from "../shared/contracts.js";
@@ -760,6 +762,7 @@ describe("index.client.tsx entry wiring", () => {
       expect([...harness.registered.timelineRenderers.keys()]).toEqual([
         `${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND}/${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION}`,
         `${TEAM_COLLAB_BOT_TASK_TIMELINE_KIND}/${TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION}`,
+        `${TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND}/${TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION}`,
       ]);
       expect([...harness.registered.composerItems.keys()]).toEqual([
         "team-collab-agent-bots-composer",
