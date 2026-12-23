@@ -1402,3 +1402,62 @@ export function formatActiveBotTasksPromptBlock(
   }
   return block;
 }
+
+function isDirectTaskThreadMatch(task: BotTaskRecord, targetThreadId: string): boolean {
+  if (task.sourceThreadId === targetThreadId || task.sourceThread?.threadId === targetThreadId) {
+    return true;
+  }
+  if ((task.linkedThreads ?? []).some((thr) => thr.threadId === targetThreadId)) {
+    return true;
+  }
+  return (task.links ?? []).some(
+    (link) => link.kind === "thread" && link.targetId === targetThreadId,
+  );
+}
+
+/**
+ * Filter a BotTaskRecord list to tasks belonging to `threadId` or sharing a
+ * `rootTaskId` / parent-child tree with any directly linked task (mirroring `scope="thread"`).
+ */
+export function filterBotTasksForThread(
+  tasks: readonly BotTaskRecord[],
+  threadId: string | null | undefined,
+): BotTaskRecord[] {
+  const target = threadId?.trim();
+  if (!target) {
+    return [...tasks];
+  }
+  const directTaskIds = new Set<string>();
+  const matchedRootIds = new Set<string>();
+  tasks.forEach((task) => {
+    if (isDirectTaskThreadMatch(task, target)) {
+      directTaskIds.add(task.taskId);
+      if (task.rootTaskId) {
+        matchedRootIds.add(task.rootTaskId);
+      }
+    }
+  });
+  if (directTaskIds.size === 0) {
+    return [];
+  }
+  return tasks.filter(
+    (task) =>
+      directTaskIds.has(task.taskId) ||
+      (Boolean(task.rootTaskId) && matchedRootIds.has(task.rootTaskId)) ||
+      (task.parentTaskId !== null && directTaskIds.has(task.parentTaskId)),
+  );
+}
+
+/**
+ * Filter legacy unlinked delegations to runs originating from or targeting `threadId`.
+ */
+export function filterLegacyDelegationsForThread(
+  runs: readonly BotTaskDelegationRun[],
+  threadId: string | null | undefined,
+): BotTaskDelegationRun[] {
+  const target = threadId?.trim();
+  if (!target) {
+    return [...runs];
+  }
+  return runs.filter((run) => run.callerThreadId === target || run.botThreadId === target);
+}

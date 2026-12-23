@@ -148,7 +148,7 @@ sequenceDiagram
 ## 五、Bot 工作台持久化、手动 Primary 与原生聊天控制（批次一 / Phase 1 修订）
 
 - **设备偏好 `botWorkbenchUi` 命名空间**：扩展 `SidebarDevicePreferencesSchema`（保持 `version: 1`，每字段 `.catch().default()`），持久化 4 项工作台交互状态：
-  - `lastThreadByBot`：进入 Bot 默认按 **D1 强 Primary 优先级**解析——`prev（仅工作台已挂载同 targetKey 刷新时保留当前线程）→ 显式 requestedThreadId → Primary 线程 → 有效 lastThreadByBot → 紧急 → 首个活跃`；在工作台切换/新建话题及手动设为 Primary 成功后同步写入，失效或已归档 ID 自动回退兜底。紧急提醒角标与 `InboxSheet` 待处理项仍通过显式 `threadId` 直达紧急话题。
+  - `lastThreadByBot`：进入 Bot 默认按 **上次活跃线程优先** 解析——`prev（仅工作台已挂载同 targetKey 刷新时保留当前线程）→ 显式 requestedThreadId → 有效 lastThreadByBot → Primary 线程 → 紧急 → 首个活跃`；在工作台切换/新建话题及手动设为 Primary 成功后同步写入，失效或已归档 ID 自动回退兜底。紧急提醒角标与 `InboxSheet` 待处理项仍通过显式 `threadId` 直达紧急话题。
   - `draftByThread`：按 `hostId:botId:threadId` 键持久化未发送草稿，发送成功后立即清除，LRU 上限 50 条。
   - `inspectorTabByBot`：按 Bot 记忆右侧 Inspector Tab（默认为 `setup`）。
   - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 820` 时 Inspector 自动切换浮层抽屉）。

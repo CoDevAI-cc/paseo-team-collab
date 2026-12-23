@@ -1838,7 +1838,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     }
   });
 
-  it("prioritizes Primary under D1, falls back to persisted lastThreadByBot over unread, and falls back to urgent when neither exists", async () => {
+  it("prioritizes persisted lastThreadByBot over Primary, falls back to Primary then urgent when missing/archived, and honors explicit threadId", async () => {
     setPlatformOs("ios");
     const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
     const baseThreads: BotRuntimeSummary["threads"] = [
@@ -1966,16 +1966,24 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     };
 
     try {
-      // 1. Strict D1: Primary wins over saved lastThreadByBot and urgent/unread
+      // 1. Valid saved lastThreadByBot wins over Primary and urgent/unread
       await clickTile();
-      expect(openedTargets[0]?.threadId).toBe("thr_primary");
+      expect(openedTargets[0]?.threadId).toBe("thr_saved");
 
-      // 2. No active Primary -> falls back to persisted lastThreadByBot over unread/urgent
+      // 2. Deleted/archived lastThreadByBot -> falls back to Primary over unread/urgent
+      updateSidebarPreferences({
+        botWorkbenchUi: {
+          lastThreadByBot: { "m4:conductor-1": "thr_deleted_missing" },
+          draftByThread: {},
+          inspectorTabByBot: {},
+          splitWidth: 1200,
+        },
+      });
+      await clickTile();
+      expect(openedTargets[1]?.threadId).toBe("thr_primary");
+
+      // 3. No active Primary and no saved thread -> falls back to urgent (needs_input)
       currentThreads = baseThreads.map((t) => ({ ...t, isPrimary: false }));
-      await clickTile();
-      expect(openedTargets[1]?.threadId).toBe("thr_saved");
-
-      // 3. No Primary and no saved thread -> falls back to urgent (needs_input)
       updateSidebarPreferences({
         botWorkbenchUi: {
           lastThreadByBot: {},

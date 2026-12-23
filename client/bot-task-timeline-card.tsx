@@ -190,8 +190,7 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
       StyleSheet.create({
         card: {
           backgroundColor: theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
+          borderWidth: 0,
           borderLeftWidth: 3,
           borderLeftColor: statusTone,
           borderRadius: 8,
