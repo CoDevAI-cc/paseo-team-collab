@@ -61,6 +61,12 @@ export interface MemberShimPaths {
 // oxlint-disable-next-line no-control-regex -- intentional shell/control char guard for git credentials
 const SHELL_INJECTION_CHARS = /[\x00-\x1f\x7f`$;&|><\n\r]/;
 
+function isGitHubHostname(hostname?: string | null): boolean {
+  if (!hostname) return false;
+  const bare = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+  return bare === "github.com" || bare.endsWith(".github.com");
+}
+
 function shellQuoteSingle(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -137,7 +143,12 @@ for (const line of stdinText.split(/\\r?\\n/)) {
 
 const targetHost = (attrs.host || "").toLowerCase();
 const targetProto = (attrs.protocol || "").toLowerCase();
-if (!targetHost || !secretsPath || !memberId) {
+const isGitHubHost = (host) => {
+  const bare = (host || "").trim().toLowerCase().replace(/:\\d+$/, "");
+  return bare === "github.com" || bare.endsWith(".github.com");
+};
+// GitHub uses native SSH or \`gh auth git-credential\`; never serve GitHub tokens via cred-<memberId>.sh
+if (!targetHost || isGitHubHost(targetHost) || !secretsPath || !memberId) {
   process.exit(0);
 }
 
@@ -173,11 +184,12 @@ if (Array.isArray(record.platformCredentials) && record.platformCredentials.leng
       continue;
     }
     const provider = typeof entry.provider === "string" ? entry.provider.toLowerCase() : "gitea";
+    if (provider === "github") {
+      continue;
+    }
     let effectiveUrl = typeof entry.serverUrl === "string" ? entry.serverUrl.trim() : "";
     if (!effectiveUrl) {
-      if (provider === "github") {
-        effectiveUrl = "https://github.com";
-      } else if (provider === "gitlab") {
+      if (provider === "gitlab") {
         effectiveUrl = "https://gitlab.com";
       } else if (provider === "gitea") {
         effectiveUrl = (fallbackGiteaUrl || "").trim();
@@ -197,10 +209,10 @@ if (Array.isArray(record.platformCredentials) && record.platformCredentials.leng
     } catch {
       continue;
     }
-    const hostMatches =
-      Boolean(entryHost) &&
-      (targetHost === entryHost ||
-        (provider === "github" && entryHost === "github.com" && targetHost.endsWith(".github.com")));
+    if (!entryHost || isGitHubHost(entryHost)) {
+      continue;
+    }
+    const hostMatches = targetHost === entryHost;
     const protoMatches = !targetProto || !entryProto || targetProto === entryProto;
     if (hostMatches && protoMatches) {
       const username = resolveHttpUsername(provider, entry.username, entryHost);
@@ -208,15 +220,6 @@ if (Array.isArray(record.platformCredentials) && record.platformCredentials.leng
       process.exit(0);
     }
   }
-  process.exit(0);
-}
-
-if (
-  (targetHost === "github.com" || targetHost.endsWith(".github.com")) &&
-  (!targetProto || targetProto === "https") &&
-  isSafeToken(record.githubToken)
-) {
-  process.stdout.write(\`username=token\\npassword=\${record.githubToken}\\n\`);
   process.exit(0);
 }
 
@@ -236,8 +239,11 @@ if (isSafeToken(record.giteaToken)) {
   } catch {
     process.exit(0);
   }
+  if (!giteaHost || isGitHubHost(giteaHost)) {
+    process.exit(0);
+  }
   const protoMatches = !targetProto || !giteaProto || targetProto === giteaProto;
-  if (giteaHost && targetHost === giteaHost && protoMatches) {
+  if (targetHost === giteaHost && protoMatches) {
     const provider = typeof record.gitProvider === "string" ? record.gitProvider.toLowerCase() : "gitea";
     const username = resolveHttpUsername(provider, record.httpUsername, giteaHost);
     process.stdout.write(\`username=\${username}\\npassword=\${record.giteaToken}\\n\`);
@@ -621,6 +627,14 @@ export class GitConfigurator {
     return parseGiteaEndpoint(effective);
   }
 
+  private isGitHubEntry(entry: PlatformCredentialRecord): boolean {
+    if (entry.provider === "github") {
+      return true;
+    }
+    const parsed = this.resolveEntryEndpoint(entry);
+    return isGitHubHostname(parsed?.hostname);
+  }
+
   resolveSshKeyForHost(
     member: TeamMemberProfile,
     secrets: MemberSecretRecord | null,
@@ -769,9 +783,18 @@ export class GitConfigurator {
     const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "tea"));
 
     const platforms = resolveEffectivePlatformCredentials(secrets, member);
-    const hasAnyToken =
-      platforms.some((entry) => Boolean(entry.token)) ||
-      Boolean(secrets?.giteaToken || secrets?.githubToken);
+    const hasNonGitHubToken =
+      platforms.some((entry) => Boolean(entry.token) && !this.isGitHubEntry(entry)) ||
+      (!Array.isArray(secrets?.platformCredentials) &&
+        Boolean(secrets?.giteaToken) &&
+        !isGitHubHostname(
+          parseGiteaEndpoint(
+            this.resolveEffectiveGiteaUrl(
+              secrets?.giteaUrl,
+              secrets?.gitProvider ?? member.gitProvider ?? "gitea",
+            ),
+          )?.hostname,
+        ));
 
     const giteaTokenEntries: Array<{
       entry: PlatformCredentialRecord;
@@ -800,7 +823,7 @@ export class GitConfigurator {
     let activeGtConfigDir: string | null = null;
     let activeTeaConfigPath: string | null = null;
 
-    if (hasAnyToken) {
+    if (hasNonGitHubToken) {
       ensurePrivateDir(binDir);
       const helperMjsPath = assertSubpathInsideDataDir(
         dataRoot,
@@ -1165,19 +1188,19 @@ export class GitConfigurator {
       return failResult();
     }
 
-    // Configure host-scoped HTTPS credential helpers ONLY for origins configured on this member.
-    // Never write a wildcard `credential.helper=""`, which would wipe global/gh/osxkeychain helpers for other hosts.
+    // Configure host-scoped HTTPS credential helpers ONLY for non-GitHub origins configured on this member.
+    // Never write a wildcard `credential.helper=""` or override GitHub (`gh auth git-credential`).
     if (shims.credentialScriptPath) {
       const helperValue = /\s/.test(shims.credentialScriptPath)
         ? `!${shellQuoteSingle(shims.credentialScriptPath)}`
         : shims.credentialScriptPath;
       const helperKeys = new Set<string>();
       for (const entry of platforms) {
-        if (!entry.token) {
+        if (!entry.token || this.isGitHubEntry(entry)) {
           continue;
         }
         const parsed = this.resolveEntryEndpoint(entry);
-        if (!parsed) {
+        if (!parsed || isGitHubHostname(parsed.hostname)) {
           continue;
         }
         helperKeys.add(`credential.${parsed.origin}.helper`);
@@ -1194,20 +1217,20 @@ export class GitConfigurator {
       }
     }
 
-    // Reset previous pushInsteadOf rules, then apply ONLY when explicit Forge host matches an HTTPS-only credential
+    // Reset previous pushInsteadOf rules (including legacy github.com rules), then apply ONLY when explicit non-GitHub Forge host matches an HTTPS-only credential
     if (!(await this.clearWorktreePushInsteadOf(cwd))) {
       return failResult();
     }
 
     const sshRemote = originUrl ? parseSshOriginRemote(originUrl) : null;
-    if (sshRemote && !matchedSshKeyPath) {
+    if (sshRemote && !matchedSshKeyPath && !isGitHubHostname(sshRemote.host)) {
       let httpsBase: string | null = null;
       for (const entry of platforms) {
-        if (!entry.token || entry.sshKeyPath) {
+        if (!entry.token || entry.sshKeyPath || this.isGitHubEntry(entry)) {
           continue;
         }
         const parsed = this.resolveEntryEndpoint(entry);
-        if (!parsed) {
+        if (!parsed || isGitHubHostname(parsed.hostname)) {
           continue;
         }
         if (parsed.hostname === sshRemote.host) {
