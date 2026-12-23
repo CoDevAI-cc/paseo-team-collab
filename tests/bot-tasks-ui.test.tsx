@@ -1341,29 +1341,34 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     await flushUi();
 
-    const unselectedTasksTab = capRenderer!.root.find(
-      (n) => n.props?.testID === "bot-workbench-inspector-tab-tasks",
+    const settingsView = capRenderer!.root.findAll(
+      (n) => n.props?.testID === "bot-workbench-settings-view",
     );
-    const unselectedTasksStyle = StyleSheet.flatten(unselectedTasksTab.props.style) as Record<
+    expect(settingsView).toHaveLength(1);
+    const selectedCapNav = capRenderer!.root.find(
+      (n) => n.props?.testID === "bot-workbench-settings-nav-capabilities",
+    );
+    const selectedCapStyle = StyleSheet.flatten(selectedCapNav.props.style) as Record<
       string,
       unknown
     >;
-    expect(unselectedTasksTab.props.accessibilityState).toEqual({ selected: false });
-    expect(unselectedTasksStyle.borderColor).toBe("transparent");
+    expect(selectedCapNav.props.accessibilityState).toEqual({ selected: true });
+    expect(selectedCapStyle.borderColor).toBe(TEST_THEME.colors.border);
+    expect(selectedCapStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
+
+    // Returning to Chat restores topbar Tasks toggle with drift dot
+    await act(async () => {
+      capRenderer!.root
+        .find((n) => n.props?.testID === "bot-workbench-settings-back-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      capRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-inspector-drift-dot"),
+    ).toHaveLength(1);
     expect(
       capRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-tasks-drift-dot"),
     ).toHaveLength(1);
-
-    const selectedCapTab = capRenderer!.root.find(
-      (n) => n.props?.testID === "bot-workbench-inspector-tab-capabilities",
-    );
-    const selectedCapStyle = StyleSheet.flatten(selectedCapTab.props.style) as Record<
-      string,
-      unknown
-    >;
-    expect(selectedCapTab.props.accessibilityState).toEqual({ selected: true });
-    expect(selectedCapStyle.borderColor).toBe(TEST_THEME.colors.border);
-    expect(selectedCapStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
 
     void reg;
   });

@@ -67,18 +67,18 @@ dataDir/
 - **路由判定顺序**：① owner/team 事实 -> `shared profile`（人写，禁提案） ② 本 Bot 对 owner 的私有补充 -> `user_override` ③ 易变上下文/日志/偏好 -> `MEMORY.md` / `memory/` ④ 「我是谁 / 怎么说话 / 什么不能做」 -> `soul` ⑤ 「每回合怎么干 / 用什么工具 / 什么门禁」 -> `agents` ⑥ 「某类任务多步操作手册」 -> `private_skill` ⑦ 「查得到、少变的参考事实」 -> `knowledge`。
 - **隔离红线**：`memory/private/<memberId>/` 禁止注入共享主会话；`skills/<id>/scripts/` 与共享 `profiles/` 严禁 Bot 直接写入或发起提案。
 
-### 2.3 工作台右侧 Tab 结构（默认 `Tasks` + 5 大正交 Tab）
+### 2.3 工作台 `Tasks` 侧栏与页内 6 分区 Bot 设置
 
-在早期 5 大认知/运行 Tab（`Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime`）基础上，工作台右侧栏首位新增默认 Tab **`Tasks`**（旧路由参数 `soul`/`mcp`/`skills`/`triggers` 仍自动映射兼容；已有 `inspectorTabByBot` 记忆值保留不覆盖）：
+右侧抽屉收敛为纯 **`Tasks`** 侧栏（顶条仅保留 `Tasks (N)`、`↗ 单开`、`×`）。点击顶栏 `[⚙]` 进入页内全宽 6 分区设置视图（桌面端左侧 `180px` 导航栏 + 右侧编辑区，移动端自动折行；非 `<Modal>`）。`BotEditorModal` 仅承担「新建 Bot 向导」，编辑态常规字段（不含重复的 Memory Mode / MCP 模板）迁至 `BotGeneralSettingsPanel`：
 
-| Tab       | 承载内容                                                                                              | 映射来源（兼容旧链接）     |
-| :-------- | :---------------------------------------------------------------------------------------------------- | :------------------------- |
-| **Tasks** | 当前 Bot 结构化任务清单（含筛选/搜索、红色漂移告警、人工新建/指派/状态维护与一键派发）                | Phase 2 新增（默认首 Tab） |
-| **设定**  | `SOUL.md`、`AGENTS.md`、继承画像预览与 `USER.md` 补充、Hub `Blueprint`/`Style` 基线                   | 原 `soul`                  |
-| **知识**  | `hub-knowledge`（CodeGraph + LLM-Wiki 绑定）+ 本地只读 `knowledge/` 索引管理                          | 新增                       |
-| **记忆**  | `MEMORY.md` / `daily` / `topics` / `private` 策略、定期折叠、本地 FTS 搜索、`hub-memory`              | 原 `memory`                |
-| **能力**  | 宿主机 Skills + 私有 Skill 目录包（含一键推回 Hub PR）、MCP 服务器（含 `knowledge` 角色）、内置工具组 | 原 `skills`、`mcp`         |
-| **运行**  | 定时与事件触发、Webhook、预算/写策略护栏、Hub JIT Lease 授权状态                                      | 原 `triggers`              |
+| 分区     | 承载内容                                                                                                   | 映射来源（兼容旧链接）                                                      |
+| :------- | :--------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
+| **常规** | 头像/颜色、名称/简称、Scope/Team、Auto-attach、默认角色、Plan Gate、Primary/Hidden、委派白名单、模型与路由 | `general`、`edit`、`settings`                                               |
+| **设定** | `SOUL.md`、`AGENTS.md`、继承画像预览与 `USER.md` 补充、Hub `Blueprint`/`Style` 基线                        | `setup`、`soul`、`agents`、`profile`、`blueprint`、`evolution`、`proposals` |
+| **知识** | `hub-knowledge`（CodeGraph + LLM-Wiki 绑定）+ 本地只读 `knowledge/` 索引管理                               | `knowledge`                                                                 |
+| **记忆** | `MEMORY.md` / `daily` / `topics` / `private` 策略、定期折叠、本地 FTS 搜索、`hub-memory`                   | `memory`                                                                    |
+| **能力** | 宿主机 Skills + 私有 Skill 目录包（含一键推回 Hub PR）、MCP 服务器（含 `knowledge` 角色）、内置工具组      | `capabilities`、`mcp`、`skills`                                             |
+| **运行** | 定时与事件触发、Webhook、预算/写策略护栏、Hub JIT Lease 授权状态                                           | `runtime`、`triggers`                                                       |
 
 ---
 
@@ -162,7 +162,7 @@ sequenceDiagram
 - **移动端紧凑工作台（`layout.compact`）**：
   - **动态宿主标题**：`index.client.tsx` 为 `team-collab-bot-workbench` 注册函数式 `title`，按 `params.botName → getCachedBotName(hostId, botId) → bots.workbenchTitle` 回退；`client/host-registry.ts` 在 `listBots`、`getBot`、`fetchSnapshot`、`openHostBotWorkbench` 与工作台加载后自动写入名称缓存，各跳转入口同步透传 `botName`。
   - **单行 44pt 控制栏 + 弹窗**：取消重复身份大头与常驻模型/预算胶囊，改为左侧 `24pt` 迷你头像（带 `7×7` 状态点，点击打开 Bot 概览/预算/设置弹窗并承接团队归属提示）、中间 `flex: 1` 话题选择器、右侧常显 `36×36` 的 `[+]` 与 `[⋯]`；`[⋯]` 菜单固定分为「当前话题操作」与「Bot 设置与运行」两段。
-  - **3 项主分段 + 自动居中二级栏**：原 7 项横向 Tab 收敛为 `36pt` 均分三项（`对话 / 任务 (N) / 配置 (待审数)`）；进入 `setup | knowledge | memory | capabilities | runtime` 时高亮「配置」并在下方渲染 `34pt` 二级滚动栏，切换与布局后通过 `scrollTo` 自动居中当前项并记住 `lastMoreSubTab`。
+  - **双Tab + 齿轮入口**：原 3 项分段收敛为 `对话 / 任务 (N)` 两项加右侧 `[⚙]`（有待审演化提案时亮提示点），进入页内响应式 6 分区设置视图；`[⋯]` 菜单仅保留纯线程操作。
   - **单条互斥 Context Ribbon（≤34pt）**：仅在 compact 聊天页按优先级最多渲染一条：阻断告警（已归档 / 熔断 / 隐藏） > 可收尾 `readyToArchive`（不再叠渲染关联任务条） > 进行中关联任务（`32pt`，列表图标替代文字前缀） > 次级描边 Model Drift（`Switch` / `切新话题` + `[×]` 按 `threadId::configuredSummary` 本会话记住关闭）。被高优条占位的 Model Drift 或更严格的 Mode Drift 统一收拢为 `[⋯]` 右上角红点及菜单操作。
   - **软键盘收拢**：非 Web 端且处于 `chat` Tab 时防御性监听 `Keyboard.addListener`（缺失时安全降级），键盘弹起时隐藏主/二级 Tab 栏与 Context Ribbon（顶部仅留 44pt 控制栏），收起后恢复；桌面端（`!layout.compact`）布局不变。
 

@@ -29,6 +29,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotDock } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
 import {
   getTeamCollabHostEntry,
   registerTeamCollabHost,
@@ -1176,13 +1177,11 @@ describe("Team Bots Phase 2 UI: Primary Bot Dock & Delegation Editor", () => {
       });
       await act(async () => {
         editRenderer = TestRenderer.create(
-          React.createElement(BotEditorModal, {
-            open: true,
-            onOpenChange: () => {},
+          React.createElement(BotGeneralSettingsPanel, {
             theme: TEST_THEME,
             actorMemberId: "jerry",
-            defaultHostId: "m4",
-            editingSummary: existingBot,
+            summary: existingBot,
+            canEdit: true,
           }),
         );
       });

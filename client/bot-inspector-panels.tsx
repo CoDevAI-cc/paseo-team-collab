@@ -159,7 +159,8 @@ export function BotInspectorPanels({
   const { t, locale } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
-  const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "tasks";
+  const normalizedTab = normalizeBotInspectorTab(activeTab);
+  const resolvedTab = normalizedTab && normalizedTab !== "general" ? normalizedTab : "tasks";
 
   const [setupSubTab, setSetupSubTab] = useState<"soul" | "agents" | "profile">("soul");
   const draftBotKey = botDraftKey ?? `${hostEntry.hostId}:${bot.id}`;

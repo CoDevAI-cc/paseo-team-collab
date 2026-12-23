@@ -314,11 +314,17 @@ const VERIFY_SHOTS = [
     beforeCapture: prepareModelRoutingSettingsShot,
   },
   {
-    query: "view=bot-editor&editBotId=qa-triage",
+    query: "view=bots&botId=qa-triage&inspectorTab=general",
     file: "bot-editor-routing-dark.png",
-    width: 720,
+    width: 1280,
     height: 860,
     beforeCapture: prepareBotEditorRoutingShot,
+  },
+  {
+    query: "view=bots&inspectorTab=general&compact=1",
+    file: "bots-settings-compact.png",
+    width: 390,
+    height: 844,
   },
   {
     query: "view=audit",

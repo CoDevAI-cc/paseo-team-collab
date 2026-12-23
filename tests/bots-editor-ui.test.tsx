@@ -30,6 +30,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotDock } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
@@ -251,7 +252,7 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
     expect(readBrainCallCount).toBe(2);
     await act(async () => renderer.unmount());
 
-    // 4. BotEditorModal edit mode combines split provider/model, localizes memory MCP label, and clears model on update
+    // 4. BotGeneralSettingsPanel combines split provider/model, omits Memory/MCP fields, and clears model on update
     const editingSummary: BotRuntimeSummary = {
       ...SAMPLE_BOT_SUMMARY,
       bot: {
@@ -262,23 +263,21 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
     };
     await act(async () => {
       renderer = TestRenderer.create(
-        React.createElement(BotEditorModal, {
-          open: true,
-          onOpenChange: () => {},
+        React.createElement(BotGeneralSettingsPanel, {
           theme: TEST_THEME,
           actorMemberId: "jerry",
-          defaultHostId: "m4",
-          editingSummary,
+          summary: editingSummary,
+          canEdit: true,
         }),
       );
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 15));
     });
-    const editModalText = collectText(renderer.root);
-    expect(editModalText).toContain("Mem0 (bots.mcpRoleMemory)");
-    expect(editModalText).not.toContain(" (Memory)");
-    expect(editModalText).toContain("gemini-4-hydrogen");
+    const editPanelText = collectText(renderer.root);
+    expect(editPanelText).not.toContain("Mem0 (bots.mcpRoleMemory)");
+    expect(editPanelText).not.toContain("bots.memorySection");
+    expect(editPanelText).toContain("gemini-4-hydrogen");
 
     const autoModeBtn = renderer.root
       .findAll((n) => typeof n.props?.onPress === "function")
@@ -305,6 +304,8 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         thinkingOptionId: null,
       }),
     );
+    expect(updateBotCalls[0]).not.toHaveProperty("memoryPolicy");
+    expect(updateBotCalls[0]).not.toHaveProperty("mcpBindings");
     await act(async () => renderer.unmount());
 
     reg.dispose();
@@ -1072,13 +1073,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       };
       await act(async () => {
         editor = TestRenderer.create(
-          React.createElement(BotEditorModal, {
-            open: true,
-            onOpenChange: () => {},
+          React.createElement(BotGeneralSettingsPanel, {
             theme: TEST_THEME,
             actorMemberId: "jerry",
-            defaultHostId: "m4",
-            editingSummary: unavailableEditing,
+            summary: unavailableEditing,
+            canEdit: true,
           }),
         );
       });
@@ -1118,13 +1117,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       };
       await act(async () => {
         editor = TestRenderer.create(
-          React.createElement(BotEditorModal, {
-            open: true,
-            onOpenChange: () => {},
+          React.createElement(BotGeneralSettingsPanel, {
             theme: TEST_THEME,
             actorMemberId: "jerry",
-            defaultHostId: "m4",
-            editingSummary: legacyEditing,
+            summary: legacyEditing,
+            canEdit: true,
           }),
         );
       });
@@ -1289,7 +1286,7 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       regM4.dispose();
       regEzDev1.dispose();
     }
-  });
+  }, 15_000);
 
   it("renders differentiated create-mode tool groups, unchecked recommended events, planGateEnabled toggle, and updated System Bot Chinese labels", async () => {
     Platform.OS = "ios";
@@ -1830,13 +1827,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       };
       await act(async () => {
         renderer = TestRenderer.create(
-          <BotEditorModal
-            open
-            onOpenChange={() => {}}
+          <BotGeneralSettingsPanel
             theme={TEST_THEME}
             actorMemberId="jerry"
-            defaultHostId="m4"
-            editingSummary={primarySummary}
+            summary={primarySummary}
+            canEdit
           />,
         );
         await new Promise((r) => setTimeout(r, 25));
@@ -2089,18 +2084,16 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       });
       expect(toastMocks.error).not.toHaveBeenCalled();
 
-      // 4. Edit mode hides one-line create input
+      // 4. General Settings edit panel does not render create-only one-line create input
       await act(async () => renderer!.unmount());
       renderer = null;
       await act(async () => {
         renderer = TestRenderer.create(
-          <BotEditorModal
-            open
-            onOpenChange={() => {}}
+          <BotGeneralSettingsPanel
             theme={TEST_THEME}
             actorMemberId="jerry"
-            defaultHostId="m4"
-            editingSummary={SAMPLE_BOT_SUMMARY}
+            summary={SAMPLE_BOT_SUMMARY}
+            canEdit
           />,
         );
         await new Promise((r) => setTimeout(r, 20));
@@ -2349,13 +2342,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
 
       await act(async () => {
         renderer = TestRenderer.create(
-          <BotEditorModal
-            open
-            onOpenChange={() => {}}
+          <BotGeneralSettingsPanel
             theme={TEST_THEME}
             actorMemberId="jerry"
-            defaultHostId="m4"
-            editingSummary={SAMPLE_BOT_SUMMARY}
+            summary={SAMPLE_BOT_SUMMARY}
+            canEdit
           />,
         );
         await new Promise((r) => setTimeout(r, 20));
@@ -2400,13 +2391,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       setPlatformOs("web");
       await act(async () => {
         renderer = TestRenderer.create(
-          <BotEditorModal
-            open
-            onOpenChange={() => {}}
+          <BotGeneralSettingsPanel
             theme={TEST_THEME}
             actorMemberId="jerry"
-            defaultHostId="m4"
-            editingSummary={SAMPLE_BOT_SUMMARY}
+            summary={SAMPLE_BOT_SUMMARY}
+            canEdit
           />,
         );
         await new Promise((r) => setTimeout(r, 20));
@@ -2425,13 +2414,11 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       setPlatformOs("ios");
       await act(async () => {
         renderer = TestRenderer.create(
-          <BotEditorModal
-            open
-            onOpenChange={() => {}}
+          <BotGeneralSettingsPanel
             theme={TEST_THEME}
             actorMemberId="jerry"
-            defaultHostId="m4"
-            editingSummary={SAMPLE_BOT_SUMMARY}
+            summary={SAMPLE_BOT_SUMMARY}
+            canEdit
           />,
         );
         await new Promise((r) => setTimeout(r, 20));
