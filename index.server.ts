@@ -17,6 +17,10 @@ import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
 import { DecisionProxyService } from "./server/decision-proxy.js";
+import {
+  applyDispatchOpenBeforeGuard,
+  evaluateReadonlyDispatchPermissionGuard,
+} from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
   addWorkspaceHandoffAnnotation,
@@ -31,6 +35,7 @@ import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-di
 import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
+import { ModelRouter } from "./server/model-router.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
@@ -970,11 +975,16 @@ export default function contribute(
     listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
   });
   const hubLeaseBroker = new HubLeaseBroker();
+  const modelRouter = new ModelRouter({
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+  });
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
     secretStore,
     hubLeaseBroker,
+    modelRouter,
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     usageLedger,
@@ -3312,7 +3322,23 @@ export default function contribute(
       { request: mergedOpenRequest },
       serviceCtx,
     );
-    return delegationResult ?? guardResult;
+    const postDelegationRequest = delegationResult
+      ? {
+          ...mergedOpenRequest,
+          ...delegationResult,
+          env: delegationResult.env ?? mergedOpenRequest.env,
+          tools: delegationResult.tools ?? mergedOpenRequest.tools,
+          appendSystemPrompt:
+            delegationResult.appendSystemPrompt ?? mergedOpenRequest.appendSystemPrompt,
+          metadata: delegationResult.metadata ?? mergedOpenRequest.metadata,
+        }
+      : mergedOpenRequest;
+    const dispatchGuardResult = applyDispatchOpenBeforeGuard({
+      request: postDelegationRequest,
+      modelRouter,
+      usageLedger,
+    });
+    return (dispatchGuardResult as typeof delegationResult) ?? delegationResult ?? guardResult;
   });
   const removeAgentPermissionBefore = server.addHook(
     "agent.permission.before",
@@ -3390,7 +3416,55 @@ export default function contribute(
       const deletedFromBlocked = payload.request?.id
         ? blockedPermissionRequestIds.delete(payload.request.id)
         : false;
-      const blockedByGuard = deletedFromBlocked || Boolean(guardDecision);
+      let blockedByGuard = deletedFromBlocked || Boolean(guardDecision);
+      let finalGuardDecision = guardDecision;
+      if (!blockedByGuard && payload.request && payload.agent?.id) {
+        let agentMeta: unknown = payload.agent.metadata;
+        let agentLabels: Readonly<Record<string, string | undefined>> | null =
+          (payload.agent as { labels?: Readonly<Record<string, string | undefined>> }).labels ??
+          null;
+        if (effectivePaseo?.agents?.ref) {
+          try {
+            const snap = effectivePaseo.agents.ref(payload.agent.id).current?.() ?? null;
+            if (snap?.metadata && (!agentMeta || Object.keys(agentMeta as object).length === 0)) {
+              agentMeta = snap.metadata;
+            }
+            if (!agentLabels && snap?.labels) {
+              agentLabels = snap.labels;
+            }
+          } catch {
+            // Ignore optional cached snapshot read
+          }
+        }
+        const readonlyDecision = evaluateReadonlyDispatchPermissionGuard({
+          payload,
+          modelRouter,
+          usageLedger,
+          agentMetadata: agentMeta,
+          agentLabels,
+        });
+        if (readonlyDecision) {
+          blockedByGuard = true;
+          finalGuardDecision = readonlyDecision;
+          if (
+            !supportsBlockingPermissionHook &&
+            payload.request.id &&
+            effectivePaseo?.agents?.ref
+          ) {
+            try {
+              await effectivePaseo.agents.ref(payload.agent.id).respondToPermission({
+                requestId: payload.request.id,
+                response: {
+                  behavior: "deny",
+                  message: readonlyDecision.message,
+                },
+              });
+            } catch {
+              // Ignore permission race if already resolved
+            }
+          }
+        }
+      }
       if (blockedByGuard && payload.request?.id) {
         pendingPermissionMetaByRequestId.delete(payload.request.id);
       }
@@ -3523,9 +3597,9 @@ export default function contribute(
         })();
       }
 
-      if (supportsBlockingPermissionHook && guardDecision) {
+      if (supportsBlockingPermissionHook && finalGuardDecision) {
         // Paseo 0.22.2+ accepts a blocking decision return from `agent.permission.before`; @getpaseo/plugin@0.18.x declares Promise<void>.
-        return guardDecision as unknown as void;
+        return finalGuardDecision as unknown as void;
       }
     },
   );
@@ -4281,6 +4355,7 @@ export default function contribute(
       attributionGuard.markAgentGone(agent.id);
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
+      modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
       botDelegation.handleAgentArchived(agent.id, servicePaseo);
@@ -4314,6 +4389,7 @@ export default function contribute(
     workspaceSoundMetaCache.clear();
     managedBotChildAgentToBotId.clear();
     providerModeCapsReader.clear();
+    modelRouter.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();
     botDelegation.dispose();

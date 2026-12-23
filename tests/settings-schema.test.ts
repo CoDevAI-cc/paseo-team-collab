@@ -11,6 +11,7 @@ import {
   DEFAULT_DECISION_PROXY_POLICY,
   isBotWithinQuietHours,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
@@ -243,6 +244,7 @@ describe("persisted settings schemas & evolution guards", () => {
       modelsDevEnabled: true,
       modelsDevEndpointUrl: "https://models.dev/api.json",
       modelsDevPriceOverrides: [],
+      modelRouting: DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({

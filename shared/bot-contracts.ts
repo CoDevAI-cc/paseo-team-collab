@@ -1,3 +1,4 @@
+import { BotRoutingPolicySchema } from "./model-routing.js";
 import { definePermittedRpc, definePermittedSubscription } from "./rpc-permissions.js";
 import { z } from "zod";
 import {
@@ -157,6 +158,7 @@ export const TeamCollabBotsCreateInputSchema = z.object({
   hidden: z.boolean().optional(),
   isPrimaryPersonalBot: z.boolean().optional(),
   allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
+  routingPolicy: BotRoutingPolicySchema.optional(),
   inlineSecretValues: SecretValuesMapInput,
 });
 
@@ -203,6 +205,7 @@ export const teamCollabBotsUpdateRpc = definePermittedRpc({
     hidden: z.boolean().optional(),
     isPrimaryPersonalBot: z.boolean().optional(),
     allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
+    routingPolicy: BotRoutingPolicySchema.nullable().optional(),
     inlineSecretValues: SecretValuesMapInput,
   }),
   output: z.object({

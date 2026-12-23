@@ -1,0 +1,1150 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  extractProviderModeCapabilities,
+  extractProviderSnapshotEntries,
+  findProviderModelOption,
+  mapProviderSnapshotToCatalog,
+  normalizeProviderModelOptions,
+  type BotProviderCatalogEntry,
+  type ProviderModeCapabilities,
+  type RawHostProviderSnapshot,
+} from "../shared/bot-model-picker.js";
+import {
+  bumpRoutingTier,
+  cloneDefaultHostModelRoutingSettings,
+  evaluateUnattendedChildModeGuard,
+  formatRoutingDecisionSummary,
+  inferProviderFamily,
+  NOOP_BUDGET_ROUTING_ADVISOR,
+  RepoTeamCollabConfigSchema,
+  splitBotProviderSpec,
+  type AgentRoutingMetadata,
+  type BotDefinition,
+  type BotRoutingPresetOverride,
+  type BotUnattendedModeGuard,
+  type BotWritePolicy,
+  type BudgetRoutingAdvisor,
+  type BudgetRoutingAdvisorDecision,
+  type HostModelRoutingSettings,
+  type RepoTeamCollabConfig,
+  type RoutingCapabilityRequirement,
+  type RoutingFallbackCandidate,
+  type RoutingPreset,
+  type RoutingRiskLevel,
+  type RoutingTier,
+  type RoutingTriggerSource,
+  type UnattendedChildModeGuardResult,
+} from "../shared/contracts.js";
+
+const DEFAULT_SNAPSHOT_TTL_MS = 30_000;
+const DEFAULT_SNAPSHOT_TIMEOUT_MS = 2_000;
+const MAX_REPO_CONFIG_CACHE_ENTRIES = 200;
+const MAX_REPO_WALK_DEPTH = 32;
+const MAX_ACTIVE_ROUTING_ENTRIES = 500;
+const MAX_LAZY_TOOL_CONFIG_CHARS = 128;
+const MAX_GLOB_PATTERN_CHARS = 512;
+const MAX_GLOB_TARGET_CHARS = 512;
+
+const ROUTING_TIER_RANK: Readonly<Record<RoutingTier, number>> = {
+  fast: 0,
+  standard: 1,
+  plan: 2,
+  review: 2,
+  max: 3,
+};
+
+const LAZY_TOOL_CONFIG_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+export interface LazyToolConfigValidationResult {
+  readonly ok: boolean;
+  readonly value?: string;
+  readonly error?: string;
+}
+
+/** Validates relative `LAZY_TOOL_CONFIG` identifiers/paths and rejects traversal or shell characters. */
+export function sanitizeLazyToolConfig(
+  raw: string | null | undefined,
+): LazyToolConfigValidationResult {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, error: "lazyToolConfig must be a string." };
+  }
+  // Reject control chars and null bytes before trimming.
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return { ok: false, error: "lazyToolConfig contains invalid control characters." };
+    }
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "lazyToolConfig must not be empty." };
+  }
+  if (trimmed.length > MAX_LAZY_TOOL_CONFIG_CHARS) {
+    return {
+      ok: false,
+      error: `lazyToolConfig exceeds ${MAX_LAZY_TOOL_CONFIG_CHARS} characters.`,
+    };
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.includes("\\")) {
+    return { ok: false, error: "lazyToolConfig must be a relative POSIX path or name." };
+  }
+  if (trimmed.includes("..")) {
+    return { ok: false, error: "lazyToolConfig must not contain '..'." };
+  }
+  if (!LAZY_TOOL_CONFIG_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      error: "lazyToolConfig contains disallowed characters or shell metacharacters.",
+    };
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    return { ok: false, error: "lazyToolConfig contains invalid path segments." };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function normalizeRelativeMatchPath(raw: string): string | null {
+  if (typeof raw !== "string" || raw.includes("\0")) {
+    return null;
+  }
+  const cleaned = raw.replaceAll("\\", "/").trim().replace(/^\.\//, "").replace(/^\/+/, "");
+  if (!cleaned) {
+    return null;
+  }
+  const segments = cleaned.split("/");
+  if (segments.some((seg) => seg === "..")) {
+    return null;
+  }
+  return segments.filter((seg) => seg.length > 0 && seg !== ".").join("/");
+}
+
+type GlobToken =
+  | { readonly kind: "globstar_dir" }
+  | { readonly kind: "globstar" }
+  | { readonly kind: "star" }
+  | { readonly kind: "qmark" }
+  | { readonly kind: "char"; readonly ch: string };
+
+function tokenizeGlobPattern(pattern: string): GlobToken[] {
+  const tokens: GlobToken[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      let runLen = 1;
+      while (i + runLen < pattern.length && pattern[i + runLen] === "*") {
+        runLen += 1;
+      }
+      if (runLen >= 2) {
+        if (pattern[i + runLen] === "/") {
+          tokens.push({ kind: "globstar_dir" });
+          i += runLen + 1;
+        } else {
+          tokens.push({ kind: "globstar" });
+          i += runLen;
+        }
+      } else {
+        tokens.push({ kind: "star" });
+        i += 1;
+      }
+    } else if (ch === "?") {
+      tokens.push({ kind: "qmark" });
+      i += 1;
+    } else {
+      tokens.push({ kind: "char", ch });
+      i += 1;
+    }
+  }
+  return tokens;
+}
+
+function matchGlobTokens(tokens: readonly GlobToken[], target: string): boolean {
+  const n = target.length;
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t]!;
+    const next = new Uint8Array(n + 1);
+    if (tok.kind === "char") {
+      for (let j = 0; j < n; j += 1) {
+        if (prev[j] && target[j] === tok.ch) {
+          next[j + 1] = 1;
+        }
+      }
+    } else if (tok.kind === "qmark") {
+      for (let j = 0; j < n; j += 1) {
+        if (prev[j] && target[j] !== "/") {
+          next[j + 1] = 1;
+        }
+      }
+    } else if (tok.kind === "star") {
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          next[j] = 1;
+        }
+        if (j > 0 && next[j - 1] && target[j - 1] !== "/") {
+          next[j] = 1;
+        }
+      }
+    } else if (tok.kind === "globstar") {
+      let seen = 0;
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          seen = 1;
+        }
+        next[j] = seen;
+      }
+    } else {
+      // globstar_dir matches zero or more directory prefixes ending in "/"
+      let seen = 0;
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) {
+          next[j] = 1;
+          seen = 1;
+        }
+        if (j > 0 && seen && target[j - 1] === "/") {
+          next[j] = 1;
+        }
+      }
+    }
+    prev = next;
+  }
+
+  return prev[n] === 1;
+}
+
+/** Matches target paths against repository `highRiskPaths` in linear/DP time, rejecting `..`, null bytes, and oversized inputs. */
+export function matchesHighRiskPaths(
+  targetPaths: readonly string[] | undefined,
+  highRiskPaths: readonly string[] | undefined,
+): string[] {
+  if (!targetPaths?.length || !highRiskPaths?.length) {
+    return [];
+  }
+  const normalizedPatterns: Array<{ norm: string; tokens: GlobToken[] | null }> = [];
+  for (const rawPattern of highRiskPaths) {
+    const norm = normalizeRelativeMatchPath(rawPattern);
+    if (!norm || norm.length > MAX_GLOB_PATTERN_CHARS) continue;
+    const isGlob = norm.includes("*") || norm.includes("?");
+    normalizedPatterns.push({
+      norm: norm.replace(/\/+$/, ""),
+      tokens: isGlob ? tokenizeGlobPattern(norm) : null,
+    });
+  }
+  if (normalizedPatterns.length === 0) {
+    return [];
+  }
+
+  const matched: string[] = [];
+  for (const rawTarget of targetPaths) {
+    const normTarget = normalizeRelativeMatchPath(rawTarget);
+    if (!normTarget || normTarget.length > MAX_GLOB_TARGET_CHARS) continue;
+    const isHit = normalizedPatterns.some((pat) => {
+      if (pat.tokens) {
+        return matchGlobTokens(pat.tokens, normTarget);
+      }
+      return normTarget === pat.norm || normTarget.startsWith(`${pat.norm}/`);
+    });
+    if (isHit) {
+      matched.push(rawTarget);
+    }
+  }
+  return matched;
+}
+
+interface RepoConfigCacheEntry {
+  repoRoot: string | null;
+  configPath: string | null;
+  mtimeMs: number | null;
+  config: RepoTeamCollabConfig | null;
+}
+
+/** Loads `<repo>/.paseo/team-collab.json` walking up to `.git`, cached by `cwd + mtimeMs` (<= 200 entries). */
+export class RepoTeamCollabConfigLoader {
+  private readonly cache = new Map<string, RepoConfigCacheEntry>();
+  private readCountForTest = 0;
+
+  get fileReadCount(): number {
+    return this.readCountForTest;
+  }
+
+  private findRepoRoot(startDir: string): string | null {
+    let current = path.resolve(startDir);
+    for (let depth = 0; depth < MAX_REPO_WALK_DEPTH; depth += 1) {
+      const gitMarker = path.join(current, ".git");
+      try {
+        fs.lstatSync(gitMarker);
+        return current;
+      } catch {
+        // Continue walking upward
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      current = parent;
+    }
+    return null;
+  }
+
+  private setCacheEntry(key: string, entry: RepoConfigCacheEntry): void {
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    } else if (this.cache.size >= MAX_REPO_CONFIG_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(key, entry);
+  }
+
+  load(cwd: string | null | undefined): RepoTeamCollabConfig | null {
+    if (!cwd || typeof cwd !== "string" || cwd.includes("\0")) {
+      return null;
+    }
+    const normalizedCwd = path.resolve(cwd);
+    const cached = this.cache.get(normalizedCwd);
+    const repoRoot = cached?.repoRoot ?? this.findRepoRoot(normalizedCwd);
+    if (!repoRoot) {
+      this.setCacheEntry(normalizedCwd, {
+        repoRoot: null,
+        configPath: null,
+        mtimeMs: null,
+        config: null,
+      });
+      return null;
+    }
+
+    const configPath = path.join(repoRoot, ".paseo", "team-collab.json");
+    let stat: fs.Stats | null = null;
+    try {
+      const lstat = fs.lstatSync(configPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        this.setCacheEntry(normalizedCwd, { repoRoot, configPath, mtimeMs: null, config: null });
+        return null;
+      }
+      stat = lstat;
+    } catch {
+      this.setCacheEntry(normalizedCwd, { repoRoot, configPath, mtimeMs: null, config: null });
+      return null;
+    }
+
+    if (cached && cached.configPath === configPath && cached.mtimeMs === stat.mtimeMs) {
+      // Refresh LRU/FIFO insertion order
+      this.setCacheEntry(normalizedCwd, cached);
+      return cached.config;
+    }
+
+    try {
+      this.readCountForTest += 1;
+      const rawText = fs.readFileSync(configPath, "utf8");
+      const rawJson = JSON.parse(rawText) as unknown;
+      if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+        this.setCacheEntry(normalizedCwd, {
+          repoRoot,
+          configPath,
+          mtimeMs: stat.mtimeMs,
+          config: null,
+        });
+        return null;
+      }
+      const parsed = RepoTeamCollabConfigSchema.safeParse(rawJson);
+      const config = parsed.success ? parsed.data : null;
+      this.setCacheEntry(normalizedCwd, { repoRoot, configPath, mtimeMs: stat.mtimeMs, config });
+      return config;
+    } catch {
+      this.setCacheEntry(normalizedCwd, {
+        repoRoot,
+        configPath,
+        mtimeMs: stat.mtimeMs,
+        config: null,
+      });
+      return null;
+    }
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+}
+
+export interface ProviderParamAdaptInput {
+  readonly providerSpec: string;
+  readonly requestedModeId?: string | null;
+  readonly requestedThinkingOptionId?: string | null;
+  readonly writePolicy: BotWritePolicy;
+  readonly unattendedGuardAction: BotUnattendedModeGuard;
+  readonly allowInteractiveOverride?: boolean;
+  readonly catalog: readonly BotProviderCatalogEntry[];
+  readonly modeCapabilities: ProviderModeCapabilities | null;
+}
+
+export interface ProviderParamAdaptResult {
+  readonly providerSpec: string;
+  readonly providerId: string;
+  readonly modelId?: string;
+  readonly modeId?: string;
+  readonly modeCandidates: Array<string | undefined>;
+  readonly modeStripped: boolean;
+  readonly modeGuard: UnattendedChildModeGuardResult;
+  readonly thinkingOptionId?: string;
+  readonly thinkingStripped: boolean;
+  readonly thinkingMappedFrom?: string;
+}
+
+/** Normalizes provider/model, strips unsupported `modeId` (e.g. `pi`), adapts `thinkingOptionId`, and enforces unattended mode guards. */
+export function adaptProviderParams(input: ProviderParamAdaptInput): ProviderParamAdaptResult {
+  const split = splitBotProviderSpec(input.providerSpec);
+  const providerId = split.provider ?? input.providerSpec.trim();
+  const modelId = split.model;
+  const requestedModeId = input.requestedModeId?.trim() || null;
+  const requestedThinking = input.requestedThinkingOptionId?.trim() || null;
+
+  const hasEmptyModes =
+    Array.isArray(input.modeCapabilities?.modes) && input.modeCapabilities.modes.length === 0;
+
+  let modeGuard: UnattendedChildModeGuardResult;
+  let modeCandidates: Array<string | undefined>;
+  let modeStripped = false;
+
+  if (hasEmptyModes) {
+    modeStripped = Boolean(requestedModeId);
+    modeGuard = evaluateUnattendedChildModeGuard({
+      writePolicy: input.writePolicy,
+      guardAction: input.unattendedGuardAction,
+      requestedModeId: null,
+      capabilities: input.modeCapabilities,
+      allowInteractiveOverride: input.allowInteractiveOverride,
+    });
+    modeCandidates = [undefined];
+  } else {
+    modeGuard = evaluateUnattendedChildModeGuard({
+      writePolicy: input.writePolicy,
+      guardAction: input.unattendedGuardAction,
+      requestedModeId,
+      capabilities: input.modeCapabilities,
+      allowInteractiveOverride: input.allowInteractiveOverride,
+    });
+    if (modeGuard.outcome === "coerce" && modeGuard.effectiveModeId) {
+      modeCandidates = [
+        modeGuard.effectiveModeId,
+        ...modeGuard.candidates.filter((id) => id !== modeGuard.effectiveModeId),
+        undefined,
+      ];
+    } else {
+      modeCandidates = [requestedModeId ?? undefined];
+    }
+  }
+
+  let effectiveThinking: string | undefined = requestedThinking ?? undefined;
+  let thinkingStripped = false;
+  let thinkingMappedFrom: string | undefined;
+
+  if (requestedThinking && input.catalog.length > 0) {
+    const provEntry = input.catalog.find((entry) => entry.provider === providerId);
+    let modelOption = modelId ? findProviderModelOption(input.catalog, providerId, modelId) : null;
+    if (!modelOption && !modelId && provEntry) {
+      const options = normalizeProviderModelOptions(provEntry);
+      modelOption =
+        options.find((item) => item.isDefault && !item.legacy) ??
+        options.find((item) => !item.legacy) ??
+        options[0] ??
+        null;
+    }
+
+    if (modelOption) {
+      const thinkingOptions = modelOption.thinkingOptions ?? [];
+      if (thinkingOptions.length === 0) {
+        effectiveThinking = undefined;
+        thinkingStripped = true;
+      } else if (!thinkingOptions.some((opt) => opt.id === requestedThinking)) {
+        const defaultId =
+          (modelOption.defaultThinkingOptionId &&
+          thinkingOptions.some((opt) => opt.id === modelOption.defaultThinkingOptionId)
+            ? modelOption.defaultThinkingOptionId
+            : null) ??
+          thinkingOptions.find((opt) => opt.isDefault)?.id ??
+          null;
+        if (defaultId) {
+          thinkingMappedFrom = requestedThinking;
+          effectiveThinking = defaultId;
+        } else {
+          effectiveThinking = undefined;
+          thinkingStripped = true;
+        }
+      }
+    }
+  }
+
+  return {
+    providerSpec: input.providerSpec.trim(),
+    providerId,
+    ...(modelId ? { modelId } : {}),
+    ...(modeCandidates[0] ? { modeId: modeCandidates[0] } : {}),
+    modeCandidates,
+    modeStripped,
+    modeGuard,
+    ...(effectiveThinking ? { thinkingOptionId: effectiveThinking } : {}),
+    thinkingStripped,
+    ...(thinkingMappedFrom ? { thinkingMappedFrom } : {}),
+  };
+}
+
+interface ProviderSnapshotCacheEntry {
+  paseo: unknown;
+  fetchedAtMs: number;
+  catalog: BotProviderCatalogEntry[];
+  modesByProvider: Map<string, ProviderModeCapabilities>;
+}
+
+async function withTimeoutResult<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ readonly timedOut: boolean; readonly value: T | null }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise).then(
+        (value) => ({ timedOut: false, value }),
+        () => ({ timedOut: false, value: null }),
+      ),
+      new Promise<{ readonly timedOut: boolean; readonly value: T | null }>((resolve) => {
+        timer = setTimeout(
+          () => {
+            resolve({ timedOut: true, value: null });
+          },
+          Math.max(1, timeoutMs),
+        );
+        const maybeTimer = timer as unknown as { unref?: () => void };
+        if (typeof maybeTimer?.unref === "function") {
+          maybeTimer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export interface ModelRouterOptions {
+  readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  readonly budgetAdvisor?: BudgetRoutingAdvisor;
+  readonly repoConfigLoader?: RepoTeamCollabConfigLoader;
+  readonly snapshotTtlMs?: number;
+  readonly snapshotTimeoutMs?: number;
+}
+
+export interface ModelRouteResolveInput {
+  readonly bot: BotDefinition;
+  readonly paseo?:
+    | {
+        readonly providers?: {
+          readonly snapshot?: () => Promise<unknown>;
+        };
+      }
+    | null
+    | undefined;
+  readonly cwd?: string | null;
+  readonly explicitProvider?: string | null;
+  readonly explicitModeId?: string | null;
+  readonly explicitThinkingOptionId?: string | null;
+  readonly allowInteractiveOverride?: boolean;
+  readonly profile?: string | null;
+  readonly triggerSource?: RoutingTriggerSource;
+  readonly risk?: RoutingRiskLevel;
+  readonly targetPaths?: readonly string[];
+  readonly producerProvider?: string | null;
+  readonly producerFamily?: string | null;
+  readonly readonly?: boolean;
+  readonly leaf?: boolean;
+  readonly lazyToolConfig?: string | null;
+  readonly requiredCaps?: readonly RoutingCapabilityRequirement[];
+  readonly dailySpentUsd?: number;
+  readonly fallbackDefaultProvider?: string | null;
+}
+
+export type ModelRouteResolveResult =
+  | {
+      readonly ok: true;
+      readonly decision: AgentRoutingMetadata;
+      readonly adapted: ProviderParamAdaptResult;
+      readonly repoConfig: RepoTeamCollabConfig | null;
+      readonly summary: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "heterogeneous_unavailable"
+        | "invalid_lazy_tool_config"
+        | "capability_unavailable"
+        | "mode_blocked";
+      readonly message: string;
+      readonly modeGuard?: UnattendedChildModeGuardResult;
+    };
+
+interface CandidateSpec {
+  provider: string;
+  thinkingOptionId?: string;
+  source: "explicit" | "tier_match" | "preset_primary" | "fallback" | "default";
+}
+
+function mergePresetWithOverride(
+  base: RoutingPreset,
+  override: BotRoutingPresetOverride | undefined,
+): RoutingPreset {
+  if (!override) {
+    return {
+      ...base,
+      fallbackChain: [...base.fallbackChain],
+      requiredCaps: [...base.requiredCaps],
+    };
+  }
+  const primary = override.primary !== undefined ? override.primary : base.primary;
+  const thinkingOptionId =
+    override.thinkingOptionId !== undefined ? override.thinkingOptionId : base.thinkingOptionId;
+  const escalationTarget =
+    override.escalationTarget !== undefined ? override.escalationTarget : base.escalationTarget;
+  const lazyToolConfig =
+    override.lazyToolConfig !== undefined ? override.lazyToolConfig : base.lazyToolConfig;
+  const stepDownOnPlanApprove =
+    override.stepDownOnPlanApprove !== undefined
+      ? override.stepDownOnPlanApprove
+      : base.stepDownOnPlanApprove;
+  return {
+    id: base.id,
+    tier: override.tier ?? base.tier,
+    ...(primary !== undefined ? { primary } : {}),
+    ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+    fallbackChain:
+      override.fallbackChain !== undefined ? [...override.fallbackChain] : [...base.fallbackChain],
+    ...(escalationTarget !== undefined ? { escalationTarget } : {}),
+    readonly: override.readonly ?? base.readonly,
+    leaf: override.leaf ?? base.leaf,
+    ...(lazyToolConfig !== undefined ? { lazyToolConfig } : {}),
+    requiredCaps:
+      override.requiredCaps !== undefined ? [...override.requiredCaps] : [...base.requiredCaps],
+    heterogeneous: override.heterogeneous ?? base.heterogeneous,
+    firstByteTimeoutSec: override.firstByteTimeoutSec ?? base.firstByteTimeoutSec,
+    ...(stepDownOnPlanApprove !== undefined ? { stepDownOnPlanApprove } : {}),
+  };
+}
+
+function lookupCatalogCaps(
+  providerSpec: string,
+  catalog: HostModelRoutingSettings["catalog"],
+): { found: boolean; caps: Record<string, boolean | undefined> } {
+  const trimmed = providerSpec.trim();
+  const providerId = splitBotProviderSpec(trimmed).provider ?? trimmed;
+  const entry = catalog[trimmed] ?? catalog[providerId];
+  if (!entry) {
+    return { found: false, caps: {} };
+  }
+  return { found: true, caps: entry.caps as Record<string, boolean | undefined> };
+}
+
+function matchesRequiredCaps(
+  providerSpec: string,
+  requiredCaps: readonly RoutingCapabilityRequirement[],
+  catalog: HostModelRoutingSettings["catalog"],
+): boolean {
+  if (requiredCaps.length === 0) {
+    return true;
+  }
+  const hasCatalogEntries = Object.keys(catalog).length > 0;
+  const lookup = lookupCatalogCaps(providerSpec, catalog);
+  if (!lookup.found) {
+    return !hasCatalogEntries;
+  }
+  for (const cap of requiredCaps) {
+    if (lookup.caps[cap] !== true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sortFallbackChain(chain: readonly RoutingFallbackCandidate[]): RoutingFallbackCandidate[] {
+  const peerFirst: RoutingFallbackCandidate[] = [];
+  const tierDown: RoutingFallbackCandidate[] = [];
+  for (const item of chain) {
+    if (item.strategy === "tier_down") {
+      tierDown.push(item);
+    } else {
+      peerFirst.push(item);
+    }
+  }
+  return [...peerFirst, ...tierDown];
+}
+
+function buildBotProviderSpec(bot: BotDefinition): string | null {
+  const prov = bot.provider?.trim();
+  if (!prov) {
+    return null;
+  }
+  const model = bot.model?.trim();
+  if (model && !prov.includes("/")) {
+    return `${prov}/${model}`;
+  }
+  return prov;
+}
+
+export class ModelRouter {
+  private readonly getHostSettings: () => HostModelRoutingSettings;
+  private readonly budgetAdvisor: BudgetRoutingAdvisor;
+  private readonly repoConfigLoader: RepoTeamCollabConfigLoader;
+  private readonly snapshotTtlMs: number;
+  private readonly snapshotTimeoutMs: number;
+  private snapshotCache: ProviderSnapshotCacheEntry | null = null;
+  private readonly activeRoutingByAgentId = new Map<string, AgentRoutingMetadata>();
+
+  constructor(options?: ModelRouterOptions) {
+    this.getHostSettings = () =>
+      options?.getHostModelRoutingSettings?.() ?? cloneDefaultHostModelRoutingSettings();
+    this.budgetAdvisor = options?.budgetAdvisor ?? NOOP_BUDGET_ROUTING_ADVISOR;
+    this.repoConfigLoader = options?.repoConfigLoader ?? new RepoTeamCollabConfigLoader();
+    this.snapshotTtlMs = options?.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
+    this.snapshotTimeoutMs = options?.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS;
+  }
+
+  loadRepoConfig(cwd: string | null | undefined): RepoTeamCollabConfig | null {
+    return this.repoConfigLoader.load(cwd);
+  }
+
+  registerActiveRouting(agentId: string, metadata: AgentRoutingMetadata): void {
+    const cleanId = agentId.trim();
+    if (!cleanId) return;
+    if (this.activeRoutingByAgentId.has(cleanId)) {
+      this.activeRoutingByAgentId.delete(cleanId);
+    } else if (this.activeRoutingByAgentId.size >= MAX_ACTIVE_ROUTING_ENTRIES) {
+      const oldestKey = this.activeRoutingByAgentId.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.activeRoutingByAgentId.delete(oldestKey);
+      }
+    }
+    this.activeRoutingByAgentId.set(cleanId, metadata);
+  }
+
+  getActiveRouting(agentId: string | null | undefined): AgentRoutingMetadata | null {
+    if (!agentId) return null;
+    return this.activeRoutingByAgentId.get(agentId.trim()) ?? null;
+  }
+
+  forgetActiveRouting(agentId: string | null | undefined): void {
+    if (!agentId) return;
+    this.activeRoutingByAgentId.delete(agentId.trim());
+  }
+
+  clear(): void {
+    this.snapshotCache = null;
+    this.activeRoutingByAgentId.clear();
+    this.repoConfigLoader.clear();
+  }
+
+  private async readSnapshotCache(paseo: ModelRouteResolveInput["paseo"]): Promise<{
+    catalog: BotProviderCatalogEntry[];
+    modesByProvider: Map<string, ProviderModeCapabilities>;
+  }> {
+    const providersObj = paseo?.providers;
+    const snapshotFn = providersObj?.snapshot;
+    if (!paseo || !providersObj || typeof snapshotFn !== "function") {
+      return { catalog: [], modesByProvider: new Map() };
+    }
+    const nowMs = Date.now();
+    if (
+      this.snapshotCache &&
+      this.snapshotCache.paseo === paseo &&
+      nowMs - this.snapshotCache.fetchedAtMs < this.snapshotTtlMs
+    ) {
+      return {
+        catalog: this.snapshotCache.catalog,
+        modesByProvider: this.snapshotCache.modesByProvider,
+      };
+    }
+
+    const snapRes = await withTimeoutResult(
+      Promise.resolve().then(() => snapshotFn.call(providersObj)),
+      this.snapshotTimeoutMs,
+    );
+    if (snapRes.timedOut || !snapRes.value) {
+      return { catalog: [], modesByProvider: new Map() };
+    }
+
+    const rawSnapshot = snapRes.value as RawHostProviderSnapshot;
+    const entries = extractProviderSnapshotEntries(rawSnapshot);
+    const catalog = mapProviderSnapshotToCatalog(rawSnapshot);
+    const modesByProvider = new Map<string, ProviderModeCapabilities>();
+    for (const entry of entries) {
+      const providerId = entry.provider?.trim() || entry.id?.trim() || "";
+      if (!providerId) continue;
+      modesByProvider.set(providerId, extractProviderModeCapabilities(entry));
+    }
+
+    if (catalog.length > 0 || modesByProvider.size > 0) {
+      this.snapshotCache = {
+        paseo,
+        fetchedAtMs: Date.now(),
+        catalog,
+        modesByProvider,
+      };
+    }
+
+    return { catalog, modesByProvider };
+  }
+
+  async resolve(input: ModelRouteResolveInput): Promise<ModelRouteResolveResult> {
+    const hostSettings = this.getHostSettings();
+    const repoConfig = this.repoConfigLoader.load(input.cwd);
+    const triggerSource: RoutingTriggerSource = input.triggerSource ?? "dispatch";
+    const risk: RoutingRiskLevel = input.risk ?? "normal";
+
+    const explicitProfile = input.profile?.trim() || "";
+    let presetId: string;
+    let triggerTierOverride: RoutingTier | undefined;
+
+    if (explicitProfile) {
+      presetId = explicitProfile;
+    } else if (triggerSource === "scheduled") {
+      presetId = hostSettings.presets.scheduled ? "scheduled" : "impl";
+      triggerTierOverride = hostSettings.triggerRules.scheduledTier;
+    } else if (triggerSource === "background") {
+      presetId = hostSettings.presets.background ? "background" : "impl";
+      triggerTierOverride = hostSettings.triggerRules.backgroundTier;
+    } else if (input.bot.routingPolicy?.defaultPresetId?.trim()) {
+      presetId = input.bot.routingPolicy.defaultPresetId.trim();
+    } else {
+      presetId = "impl";
+    }
+
+    const fallbackBasePreset: RoutingPreset = hostSettings.presets.impl ?? {
+      id: presetId,
+      tier: "standard",
+      fallbackChain: [],
+      readonly: false,
+      leaf: true,
+      requiredCaps: [],
+      heterogeneous: false,
+      firstByteTimeoutSec: 60,
+    };
+    const hasPreset = Object.prototype.hasOwnProperty.call(hostSettings.presets, presetId);
+    const rawBasePreset = hasPreset
+      ? hostSettings.presets[presetId]!
+      : {
+          ...fallbackBasePreset,
+          id: presetId,
+        };
+    const botOverride = input.bot.routingPolicy?.presetOverrides?.[presetId];
+    const mergedPreset = mergePresetWithOverride(rawBasePreset, botOverride);
+    if (triggerTierOverride && !botOverride?.tier && !explicitProfile) {
+      mergedPreset.tier = triggerTierOverride;
+    }
+
+    const readonlyFlag = input.readonly ?? mergedPreset.readonly;
+    const leafFlag = input.leaf ?? mergedPreset.leaf;
+    const rawLazyToolConfig =
+      input.lazyToolConfig !== undefined ? input.lazyToolConfig : mergedPreset.lazyToolConfig;
+    const lazyConfigCheck = sanitizeLazyToolConfig(rawLazyToolConfig);
+    if (!lazyConfigCheck.ok) {
+      return {
+        ok: false,
+        reason: "invalid_lazy_tool_config",
+        message: lazyConfigCheck.error ?? "Invalid lazyToolConfig.",
+      };
+    }
+
+    const requiredCaps = Array.from(
+      new Set<RoutingCapabilityRequirement>([
+        ...mergedPreset.requiredCaps,
+        ...(input.requiredCaps ?? []),
+      ]),
+    );
+
+    const reasonParts: string[] = [`preset:${presetId}`];
+    if (
+      explicitProfile &&
+      !Object.prototype.hasOwnProperty.call(hostSettings.presets, explicitProfile)
+    ) {
+      reasonParts.push(`unknown_profile:${explicitProfile}`);
+    }
+    let effectiveTier: RoutingTier = mergedPreset.tier;
+
+    const matchedHighRiskPaths = matchesHighRiskPaths(input.targetPaths, repoConfig?.highRiskPaths);
+    if (
+      hostSettings.triggerRules.highRiskBumpOneTier &&
+      (risk === "high" || matchedHighRiskPaths.length > 0)
+    ) {
+      const bumped = bumpRoutingTier(effectiveTier, 1);
+      if (bumped !== effectiveTier) {
+        effectiveTier = bumped;
+        reasonParts.push(
+          matchedHighRiskPaths.length > 0
+            ? `high_risk_path_bump:${effectiveTier}`
+            : `high_risk_bump:${effectiveTier}`,
+        );
+      }
+    }
+
+    let budgetDecision: BudgetRoutingAdvisorDecision = { forbidEscalation: false };
+    try {
+      budgetDecision = this.budgetAdvisor.evaluate({
+        botId: input.bot.id,
+        triggerSource,
+        dailySpentUsd: input.dailySpentUsd ?? 0,
+        dailyBudgetUsd: input.bot.guardrails.dailyBudgetUsd,
+        requestedTier: effectiveTier,
+        isEscalation: triggerSource === "escalation",
+      });
+    } catch {
+      budgetDecision = { forbidEscalation: false };
+    }
+    if (
+      budgetDecision.downgradeToTier &&
+      ROUTING_TIER_RANK[budgetDecision.downgradeToTier] < ROUTING_TIER_RANK[effectiveTier]
+    ) {
+      effectiveTier = budgetDecision.downgradeToTier;
+      reasonParts.push(
+        budgetDecision.reason?.trim()
+          ? `budget_downgrade:${effectiveTier}(${budgetDecision.reason.trim()})`
+          : `budget_downgrade:${effectiveTier}`,
+      );
+    }
+
+    const snapshotState = await this.readSnapshotCache(input.paseo);
+
+    const candidates: CandidateSpec[] = [];
+    const seenProviders = new Set<string>();
+    const pushCandidate = (spec: CandidateSpec) => {
+      const cleaned = spec.provider.trim();
+      if (!cleaned || seenProviders.has(cleaned)) return;
+      seenProviders.add(cleaned);
+      candidates.push({ ...spec, provider: cleaned });
+    };
+
+    const explicitProvider = input.explicitProvider?.trim() || "";
+    if (explicitProvider) {
+      pushCandidate({ provider: explicitProvider, source: "explicit" });
+    }
+
+    const addTierMatchedCandidates = () => {
+      for (const preset of Object.values(hostSettings.presets)) {
+        if (preset.tier === effectiveTier && preset.primary?.trim()) {
+          pushCandidate({
+            provider: preset.primary.trim(),
+            thinkingOptionId: preset.thinkingOptionId,
+            source: "tier_match",
+          });
+        }
+      }
+      for (const [catalogKey, entry] of Object.entries(hostSettings.catalog)) {
+        if (entry.tier === effectiveTier) {
+          pushCandidate({ provider: catalogKey, source: "tier_match" });
+        }
+      }
+    };
+
+    if (effectiveTier !== mergedPreset.tier && !explicitProvider) {
+      addTierMatchedCandidates();
+    }
+
+    if (mergedPreset.primary?.trim()) {
+      pushCandidate({
+        provider: mergedPreset.primary.trim(),
+        thinkingOptionId: mergedPreset.thinkingOptionId,
+        source: "preset_primary",
+      });
+    } else if (effectiveTier === mergedPreset.tier && !explicitProvider) {
+      addTierMatchedCandidates();
+    }
+
+    for (const fb of sortFallbackChain(mergedPreset.fallbackChain)) {
+      pushCandidate({
+        provider: fb.provider,
+        thinkingOptionId: fb.thinkingOptionId,
+        source: "fallback",
+      });
+    }
+
+    const botProviderSpec = buildBotProviderSpec(input.bot);
+    if (input.fallbackDefaultProvider?.trim()) {
+      pushCandidate({ provider: input.fallbackDefaultProvider.trim(), source: "default" });
+    }
+    if (botProviderSpec) {
+      pushCandidate({
+        provider: botProviderSpec,
+        thinkingOptionId: input.bot.thinkingOptionId,
+        source: "default",
+      });
+    }
+    const firstAvailableSnap = snapshotState.catalog.find((entry) => entry.available);
+    if (firstAvailableSnap) {
+      const firstModel = firstAvailableSnap.models[0];
+      pushCandidate({
+        provider:
+          firstModel && !firstAvailableSnap.provider.includes("/")
+            ? `${firstAvailableSnap.provider}/${firstModel}`
+            : firstAvailableSnap.provider,
+        source: "default",
+      });
+    }
+    if (candidates.length === 0) {
+      pushCandidate({ provider: "claude", source: "default" });
+    }
+
+    const plannedProvider = candidates[0]!.provider;
+
+    // 1. Capability hard filter
+    const capFiltered = candidates.filter((cand) =>
+      matchesRequiredCaps(cand.provider, requiredCaps, hostSettings.catalog),
+    );
+    if (requiredCaps.length > 0 && capFiltered.length === 0) {
+      return {
+        ok: false,
+        reason: "capability_unavailable",
+        message: `No candidate satisfies required capabilities: ${requiredCaps.join(", ")}.`,
+      };
+    }
+
+    // 2. Live availability preflight against 30s-TTL snapshot (when snapshot is non-empty)
+    const availabilityMap = new Map<string, boolean>();
+    for (const entry of snapshotState.catalog) {
+      availabilityMap.set(entry.provider, entry.available);
+    }
+    const availableCandidates =
+      availabilityMap.size > 0
+        ? capFiltered.filter((cand) => {
+            const provId = splitBotProviderSpec(cand.provider).provider ?? cand.provider;
+            const liveAvail = availabilityMap.get(provId);
+            return liveAvail !== false;
+          })
+        : capFiltered;
+    const pool = availableCandidates.length > 0 ? availableCandidates : [];
+    if (pool.length === 0) {
+      return {
+        ok: false,
+        reason: "capability_unavailable",
+        message: `No available provider candidate for preset '${presetId}'.`,
+      };
+    }
+
+    // 3. Heterogeneous review exclusion
+    const producerProvider = input.producerProvider?.trim() || undefined;
+    const producerFamily =
+      input.producerFamily?.trim().toLowerCase() ||
+      (producerProvider ? inferProviderFamily(producerProvider, hostSettings.catalog) : undefined);
+
+    let selected: CandidateSpec;
+    let heterogeneousDegraded = false;
+    const needsHeterogeneousCheck =
+      mergedPreset.heterogeneous && Boolean(producerProvider || producerFamily);
+
+    if (needsHeterogeneousCheck) {
+      const producerProviderId = producerProvider
+        ? (splitBotProviderSpec(producerProvider).provider ?? producerProvider).toLowerCase()
+        : "";
+      const producerLower = producerProvider?.toLowerCase() ?? "";
+      const heteroPool = pool.filter((cand) => {
+        const candProviderId = (
+          splitBotProviderSpec(cand.provider).provider ?? cand.provider
+        ).toLowerCase();
+        const candLower = cand.provider.toLowerCase();
+        const candFamily = inferProviderFamily(cand.provider, hostSettings.catalog);
+        const diffProvider = !producerProvider
+          ? true
+          : candProviderId !== producerProviderId && candLower !== producerLower;
+        const diffFamily = !producerFamily ? true : candFamily !== producerFamily;
+        return diffProvider && diffFamily;
+      });
+      if (heteroPool.length > 0) {
+        selected = heteroPool[0]!;
+        reasonParts.push("heterogeneous_selected");
+      } else if (hostSettings.allowHeterogeneousDegradation !== false) {
+        selected = pool[0]!;
+        heterogeneousDegraded = true;
+        reasonParts.push("heterogeneous_degraded");
+      } else {
+        return {
+          ok: false,
+          reason: "heterogeneous_unavailable",
+          message: `No heterogeneous review candidate available outside producer '${producerProvider ?? producerFamily ?? "unknown"}'.`,
+        };
+      }
+    } else {
+      selected = pool[0]!;
+      if (mergedPreset.heterogeneous) {
+        reasonParts.push("heterogeneous_skipped:no_producer");
+      }
+    }
+
+    const fallbackUsed = heterogeneousDegraded || selected.provider !== plannedProvider;
+    if (selected.provider !== plannedProvider && !heterogeneousDegraded) {
+      reasonParts.push("fallback");
+    }
+
+    const selectedProviderId =
+      splitBotProviderSpec(selected.provider).provider ?? selected.provider;
+    const selectedModeCaps = snapshotState.modesByProvider.get(selectedProviderId) ?? null;
+    const requestedThinking =
+      input.explicitThinkingOptionId?.trim() ||
+      selected.thinkingOptionId ||
+      mergedPreset.thinkingOptionId ||
+      undefined;
+
+    const adapted = adaptProviderParams({
+      providerSpec: selected.provider,
+      requestedModeId: input.explicitModeId ?? null,
+      requestedThinkingOptionId: requestedThinking ?? null,
+      writePolicy: input.bot.guardrails.writePolicy,
+      unattendedGuardAction: input.bot.guardrails.unattendedChildModeGuard ?? "coerce",
+      allowInteractiveOverride: input.allowInteractiveOverride === true,
+      catalog: snapshotState.catalog,
+      modeCapabilities: selectedModeCaps,
+    });
+
+    if (adapted.modeGuard.outcome === "block") {
+      return {
+        ok: false,
+        reason: "mode_blocked",
+        message: `Blocked interactive mode '${adapted.modeGuard.requestedModeId ?? "default"}' on unattended child agent (${adapted.modeGuard.reason}). Supported unattended candidates: ${adapted.modeGuard.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
+        modeGuard: adapted.modeGuard,
+      };
+    }
+
+    const decision: AgentRoutingMetadata = {
+      presetId,
+      tier: effectiveTier,
+      plannedProvider,
+      actualProvider: selected.provider,
+      providerFamily: inferProviderFamily(selected.provider, hostSettings.catalog),
+      ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
+      ...(adapted.modeId ? { modeId: adapted.modeId } : {}),
+      readonly: readonlyFlag,
+      leaf: leafFlag,
+      ...(lazyConfigCheck.value ? { lazyToolConfig: lazyConfigCheck.value } : {}),
+      heterogeneous: mergedPreset.heterogeneous,
+      heterogeneousDegraded,
+      fallbackUsed,
+      reason: reasonParts.join(", ").slice(0, 400),
+      triggerSource,
+      risk,
+      ...(producerProvider ? { producerProvider } : {}),
+      ...(producerFamily ? { producerFamily } : {}),
+      decidedAt: new Date().toISOString(),
+    };
+
+    return {
+      ok: true,
+      decision,
+      adapted,
+      repoConfig,
+      summary: formatRoutingDecisionSummary(decision),
+    };
+  }
+}
