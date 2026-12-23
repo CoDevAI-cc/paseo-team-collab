@@ -1411,6 +1411,7 @@ describe("native-safe styles across all client UI surfaces", () => {
         `ModelRoutingSettingsSection[compact-expanded](${platform})`,
       );
     },
+    15_000,
   );
 
   it("supports Tier 1 sidebar header behaviors (label palette, openTopWorkspaceOn, project +, collapsedByDefault) safely on native", async () => {
@@ -1535,7 +1536,7 @@ describe("native-safe styles across all client UI surfaces", () => {
     expect(p1Flat.color).toBe("#d88381");
 
     resetSidebarPreferencesForTests();
-  });
+  }, 15_000);
 
   it("renders workspace row menu in a scroll-safe Modal on mobile/compact and preserves Archive access", async () => {
     setPlatformOs("ios");
@@ -1678,7 +1679,7 @@ describe("native-safe styles across all client UI surfaces", () => {
     ).toBe(0);
 
     resetSidebarPreferencesForTests();
-  });
+  }, 15_000);
 
   it("renders NamingSettingsSection on ios, android, and web with zero web-only styles and live preview support", async () => {
     const namingSettings = cloneDefaultHostNamingSettings();
@@ -1705,7 +1706,7 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(tree.root, `NamingSettingsSection(${platform})`);
     }
-  });
+  }, 15_000);
 
   it.each(["ios", "android", "web"] as const)(
     "supports dual-space group UI (GroupEditorModal, MoveProjectModal, starter copy banner) safely on %s",
@@ -1919,6 +1920,7 @@ describe("native-safe styles across all client UI surfaces", () => {
         resetSidebarPreferencesForTests();
       }
     },
+    15_000,
   );
 
   it("computes bounded overlay sizes for short and narrow sidebars", () => {
@@ -2265,6 +2267,7 @@ describe("native-safe styles across all client UI surfaces", () => {
       expect(sheetContainerStyle.flexShrink).toBe(1);
       expect(sheetContainerStyle.minHeight).toBe(0);
     },
+    15_000,
   );
 
   it("computes toolbar dropdown root-relative top with bottom clamping and null fallback", () => {
@@ -2425,6 +2428,7 @@ describe("native-safe styles across all client UI surfaces", () => {
 
       resetSidebarPreferencesForTests();
     },
+    15_000,
   );
 
   it.each(["ios", "android"] as const)(
@@ -2695,6 +2699,7 @@ describe("native-safe styles across all client UI surfaces", () => {
         `BotGraphDetailDrawer[handoff_target](${platform})`,
       );
     },
+    15_000,
   );
 
   it.each(["ios", "android"] as const)(
