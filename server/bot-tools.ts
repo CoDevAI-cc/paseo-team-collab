@@ -32,6 +32,7 @@ import {
   isProjectAllowedByGuardrails,
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
+  normalizeBotKnowledgeScope,
   parseManagedBotMetadata,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
@@ -49,6 +50,7 @@ import {
   TEAM_COLLAB_TASK_ID_META_KEY,
   type AgentRoutingMetadata,
   type BotDefinition,
+  type BotKnowledgeScopeInput,
   type BotSchedule,
   type HostModelRoutingSettings,
   type ModelUsageDetail,
@@ -4594,7 +4596,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       description:
         "Read a read-only reference document from shared host knowledge or this bot's knowledge/ directory.",
       input: z.object({
-        scope: z.enum(["shared", "bot"]).default("bot"),
+        scope: z
+          .preprocess((v) => (v === "shared" ? "host" : v), z.enum(["host", "bot"]))
+          .default("bot"),
         relPath: z
           .string()
           .trim()
@@ -4610,7 +4614,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             text: "Local knowledge is disabled when knowledgePolicy.mode is 'hub'.",
           };
         }
-        if (scope === "shared" && liveBot.knowledgePolicy?.includeHostShared === false) {
+        const normalizedScope = normalizeBotKnowledgeScope(scope as BotKnowledgeScopeInput);
+        if (normalizedScope !== "host" && normalizedScope !== "bot") {
+          return {
+            isError: true,
+            text: `Unsupported knowledge scope: ${String(scope)}`,
+          };
+        }
+        if (normalizedScope === "host" && liveBot.knowledgePolicy?.includeHostShared === false) {
           return {
             isError: true,
             text: "Shared host knowledge is disabled for this bot.",
@@ -4618,14 +4629,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const normalized = normalizeKnowledgeRelPath(relPath);
         const doc = botStore.readKnowledgeDoc(
-          scope,
+          normalizedScope,
           normalized,
-          scope === "bot" ? liveBot.id : undefined,
+          normalizedScope === "bot" ? liveBot.id : undefined,
         );
         if (!doc) {
           return {
             isError: true,
-            text: `Knowledge document not found: [${scope}] ${normalized}`,
+            text: `Knowledge document not found: [${normalizedScope}] ${normalized}`,
           };
         }
         return {

@@ -6,12 +6,17 @@ import {
   BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
   BotDefinitionSchema,
   BotIdSchema,
+  BotKnowledgeScopeEnumSchema,
   BotMcpServerEntrySchema,
   classifyMemoryRelPath,
+  normalizeBotKnowledgeScope,
   normalizeHubBaseUrl,
+  TeamMemberIdSchema,
+  TeamSlugSchema,
   type BotDefinition,
   type BotKnowledgeDocSummary,
   type BotKnowledgeScope,
+  type BotKnowledgeScopeInput,
   type BotMcpServerEntry,
   type BotMemoryDocSummary,
   type BotRoutingPolicy,
@@ -107,6 +112,117 @@ function assertSubpathInside(rootDir: string, candidatePath: string): string {
   return resolvedCandidate;
 }
 
+export function assertRealpathInside(rootDir: string, candidatePath: string): string {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedCandidate = assertSubpathInside(resolvedRoot, candidatePath);
+
+  let realRoot: string;
+  let rootExists = false;
+  try {
+    const rootStat = fs.lstatSync(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory root: ${rootDir}`);
+    }
+    realRoot = fs.realpathSync(resolvedRoot);
+    rootExists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+    let ancestor = path.dirname(resolvedRoot);
+    while (!fs.existsSync(ancestor)) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        break;
+      }
+      ancestor = parent;
+    }
+    realRoot = path.join(fs.realpathSync(ancestor), path.relative(ancestor, resolvedRoot));
+  }
+
+  const rel = path.relative(resolvedRoot, resolvedCandidate);
+  let current = resolvedRoot;
+  let lastExisting: string | null = rootExists ? resolvedRoot : null;
+  if (rel) {
+    const segments = rel.split(path.sep).filter((seg) => seg.length > 0);
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      try {
+        const segStat = fs.lstatSync(current);
+        if (segStat.isSymbolicLink()) {
+          throw new Error(`Refusing symlink in path: ${candidatePath}`);
+        }
+        lastExisting = current;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          break;
+        }
+        throw err;
+      }
+    }
+  }
+
+  if (lastExisting !== null) {
+    const realExisting = fs.realpathSync(lastExisting);
+    const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (realExisting !== realRoot && !realExisting.startsWith(realRootPrefix)) {
+      throw new Error(`Refusing realpath outside root directory: ${candidatePath}`);
+    }
+  }
+
+  return resolvedCandidate;
+}
+
+function ensurePrivateDirTreeNoSymlink(baseRoot: string, leafDir: string): void {
+  const resolvedBase = path.resolve(baseRoot);
+  const resolvedLeaf = assertRealpathInside(resolvedBase, leafDir);
+  const rel = path.relative(resolvedBase, resolvedLeaf);
+  if (rel) {
+    let cur = resolvedBase;
+    const segments = rel.split(path.sep).filter((seg) => seg.length > 0);
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Refusing symlink or non-directory path: ${cur}`);
+        }
+        try {
+          fs.chmodSync(cur, 0o700);
+        } catch {
+          // Ignore chmod error on platforms without POSIX permission bits
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+        fs.mkdirSync(cur, { mode: 0o700 });
+        try {
+          fs.chmodSync(cur, 0o700);
+        } catch {
+          // Ignore chmod error on platforms without POSIX permission bits
+        }
+      }
+    }
+  }
+  assertRealpathInside(resolvedBase, resolvedLeaf);
+}
+
+function isRegularFileOrMissing(filePath: string): "file" | "missing" | "other" {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in path: ${filePath}`);
+    }
+    return st.isFile() ? "file" : "other";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return "missing";
+    }
+    throw err;
+  }
+}
+
 function detectImageFormatFromBytes(
   buf: Buffer,
 ): { ext: ".png" | ".jpg" | ".webp" | ".gif"; mime: string } | null {
@@ -161,13 +277,45 @@ export function normalizeProfileId(rawId: string): string {
 }
 
 export function normalizeKnowledgeRelPath(rawRelPath: string): string {
-  const cleaned = rawRelPath.replace(/\\/g, "/").trim().replace(/^\/+/, "").replace(/^\.\//, "");
-  if (!cleaned || cleaned.includes("..") || cleaned.includes("\0")) {
+  if (typeof rawRelPath !== "string") {
+    throw new Error(`Invalid knowledge path: ${String(rawRelPath)}`);
+  }
+  if (rawRelPath.includes("\0")) {
     throw new Error(`Invalid knowledge path: ${rawRelPath}`);
   }
-  const withPrefix = cleaned.startsWith("knowledge/") ? cleaned : `knowledge/${cleaned}`;
+  const trimmed = rawRelPath.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid knowledge path: ${rawRelPath}`);
+  }
+  const mapped = trimmed.replace(/\\/g, "/");
+  if (
+    mapped.startsWith("/") ||
+    mapped.endsWith("/") ||
+    mapped.includes("//") ||
+    mapped.includes("..")
+  ) {
+    throw new Error(`Invalid knowledge path: ${rawRelPath}`);
+  }
+  const segments = mapped.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new Error(`Invalid knowledge path: ${rawRelPath}`);
+    }
+  }
+  if (mapped === "knowledge" || mapped === ".md" || mapped === "knowledge/.md") {
+    throw new Error(`Invalid knowledge filename: ${rawRelPath}`);
+  }
+  const withPrefix = mapped.startsWith("knowledge/") ? mapped : `knowledge/${mapped}`;
   const withExt = withPrefix.endsWith(".md") ? withPrefix : `${withPrefix}.md`;
-  if (!/^knowledge\/[a-zA-Z0-9._/-]+\.md$/.test(withExt)) {
+  if (!/^knowledge\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.md$/.test(withExt)) {
+    throw new Error(`Invalid knowledge filename: ${rawRelPath}`);
+  }
+  for (const seg of withExt.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg === ".md") {
+      throw new Error(`Invalid knowledge filename: ${rawRelPath}`);
+    }
+  }
+  if (path.posix.normalize(withExt) !== withExt || !withExt.startsWith("knowledge/")) {
     throw new Error(`Invalid knowledge filename: ${rawRelPath}`);
   }
   return withExt;
@@ -247,7 +395,11 @@ export class BotStore {
   readonly dataDir: string;
   readonly botsRootDir: string;
   readonly profilesRootDir: string;
+  readonly knowledgeRootDir: string;
+  readonly hostKnowledgeDir: string;
   readonly sharedKnowledgeDir: string;
+  readonly teamKnowledgeRootDir: string;
+  readonly memberKnowledgeRootDir: string;
   readonly registryPath: string;
   private registryCache: CachedRegistry | null = null;
 
@@ -255,13 +407,40 @@ export class BotStore {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
     this.botsRootDir = path.join(this.dataDir, "bots");
     this.profilesRootDir = path.join(this.dataDir, "profiles");
-    this.sharedKnowledgeDir = path.join(this.dataDir, "knowledge", "shared");
+    this.knowledgeRootDir = path.join(this.dataDir, "knowledge");
+    this.hostKnowledgeDir = path.join(this.knowledgeRootDir, "host");
+    this.sharedKnowledgeDir = path.join(this.knowledgeRootDir, "shared");
+    this.teamKnowledgeRootDir = path.join(this.knowledgeRootDir, "teams");
+    this.memberKnowledgeRootDir = path.join(this.knowledgeRootDir, "members");
     this.registryPath = path.join(this.botsRootDir, "bots-registry.json");
     ensurePrivateDir(this.botsRootDir);
     ensurePrivateDir(this.profilesRootDir);
     ensurePrivateDir(path.join(this.profilesRootDir, "members"));
     ensurePrivateDir(path.join(this.profilesRootDir, "teams"));
-    ensurePrivateDir(this.sharedKnowledgeDir);
+    ensurePrivateDir(this.knowledgeRootDir);
+    ensurePrivateDir(this.hostKnowledgeDir);
+    ensurePrivateDir(this.teamKnowledgeRootDir);
+    ensurePrivateDir(this.memberKnowledgeRootDir);
+  }
+
+  resolveHostKnowledgeDir(): string {
+    return assertSubpathInside(this.knowledgeRootDir, this.hostKnowledgeDir);
+  }
+
+  resolveTeamKnowledgeDir(teamSlug: string): string {
+    const validTeamSlug = TeamSlugSchema.parse(teamSlug);
+    return assertSubpathInside(
+      this.teamKnowledgeRootDir,
+      path.join(this.teamKnowledgeRootDir, validTeamSlug),
+    );
+  }
+
+  resolveMemberKnowledgeDir(memberId: string): string {
+    const validMemberId = TeamMemberIdSchema.parse(memberId);
+    return assertSubpathInside(
+      this.memberKnowledgeRootDir,
+      path.join(this.memberKnowledgeRootDir, validMemberId),
+    );
   }
 
   resolveBotDir(botId: string): string {
@@ -825,62 +1004,113 @@ export class BotStore {
     return entries.slice(0, boundedDays);
   }
 
-  private resolveKnowledgeTarget(
-    scope: BotKnowledgeScope,
-    relPath: string,
-    botId?: string,
-  ): { rootDir: string; normalized: string; targetPath: string } {
-    const normalized = normalizeKnowledgeRelPath(relPath);
-    const subRel = normalized.slice("knowledge/".length);
-    if (scope === "shared") {
-      ensurePrivateDir(this.sharedKnowledgeDir);
+  private resolveKnowledgeScope(
+    scopeInput: BotKnowledgeScopeInput,
+    scopeId?: string,
+  ): { scope: BotKnowledgeScope; scopeId: string | null; rootDir: string } {
+    const scope = BotKnowledgeScopeEnumSchema.parse(normalizeBotKnowledgeScope(scopeInput));
+    if (scope === "host") {
+      if (scopeId !== undefined && scopeId.trim().length > 0) {
+        throw new Error("scopeId is not allowed for host-scoped knowledge");
+      }
+      return { scope: "host", scopeId: null, rootDir: this.resolveHostKnowledgeDir() };
+    }
+    if (typeof scopeId !== "string" || !scopeId.trim()) {
+      throw new Error(`scopeId is required for ${scope}-scoped knowledge`);
+    }
+    if (scope === "team") {
+      const validId = TeamSlugSchema.parse(scopeId);
+      return { scope: "team", scopeId: validId, rootDir: this.resolveTeamKnowledgeDir(validId) };
+    }
+    if (scope === "member") {
+      const validId = TeamMemberIdSchema.parse(scopeId);
       return {
-        rootDir: this.sharedKnowledgeDir,
-        normalized,
-        targetPath: assertSubpathInside(
-          this.sharedKnowledgeDir,
-          path.join(this.sharedKnowledgeDir, subRel),
-        ),
+        scope: "member",
+        scopeId: validId,
+        rootDir: this.resolveMemberKnowledgeDir(validId),
       };
     }
-    if (!botId) {
-      throw new Error("botId is required for bot-scoped knowledge");
-    }
-    const knowledgeDir = this.resolveBotKnowledgeDir(botId);
-    ensurePrivateDir(knowledgeDir);
-    return {
-      rootDir: knowledgeDir,
-      normalized,
-      targetPath: assertSubpathInside(knowledgeDir, path.join(knowledgeDir, subRel)),
-    };
+    const validBotId = BotIdSchema.parse(scopeId);
+    return { scope: "bot", scopeId: validBotId, rootDir: this.resolveBotKnowledgeDir(validBotId) };
   }
 
-  private listKnowledgeInDir(scope: BotKnowledgeScope, rootDir: string): BotKnowledgeDocSummary[] {
+  private readKnowledgeFileInRoot(
+    rootDir: string,
+    subRel: string,
+  ): { content: string; updatedAt: string } | null {
+    assertRealpathInside(this.dataDir, rootDir);
+    const targetPath = assertRealpathInside(rootDir, path.join(rootDir, subRel));
+    const kind = isRegularFileOrMissing(targetPath);
+    if (kind !== "file") {
+      return null;
+    }
+    const stat = fs.statSync(targetPath);
+    const content = fs.readFileSync(targetPath, "utf8");
+    return { content, updatedAt: stat.mtime.toISOString() };
+  }
+
+  private unlinkKnowledgeFileInRoot(rootDir: string, subRel: string): boolean {
+    assertRealpathInside(this.dataDir, rootDir);
+    const targetPath = assertRealpathInside(rootDir, path.join(rootDir, subRel));
+    const kind = isRegularFileOrMissing(targetPath);
+    if (kind !== "file") {
+      return false;
+    }
+    try {
+      fs.unlinkSync(targetPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private listKnowledgeInDir(
+    scope: BotKnowledgeScope,
+    rootDir: string,
+    scopeId?: string,
+  ): BotKnowledgeDocSummary[] {
+    assertRealpathInside(this.dataDir, rootDir);
     if (!fs.existsSync(rootDir)) {
       return [];
     }
+    assertRealpathInside(rootDir, rootDir);
     const out: BotKnowledgeDocSummary[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const fullPath = assertSubpathInside(rootDir, path.join(dir, entry.name));
         if (entry.isSymbolicLink()) {
           continue;
         }
-        if (entry.isDirectory()) {
+        const fullPath = assertRealpathInside(rootDir, path.join(dir, entry.name));
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(fullPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            continue;
+          }
+          throw err;
+        }
+        if (st.isSymbolicLink()) {
+          continue;
+        }
+        if (st.isDirectory()) {
           walk(fullPath);
-        } else if (entry.isFile() && entry.name.endsWith(".md")) {
-          const stat = fs.statSync(fullPath);
+        } else if (st.isFile() && entry.name.endsWith(".md")) {
           const subRel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
           const relPath = `knowledge/${subRel}`;
           const raw = fs.readFileSync(fullPath, "utf8");
           const meta = parseKnowledgeFrontmatter(raw, relPath);
           out.push({
             scope,
+            ...(scopeId !== undefined ? { scopeId } : {}),
             relPath,
             title: meta.title,
             whenToUse: meta.whenToUse,
             bytes: Buffer.byteLength(raw, "utf8"),
-            updatedAt: stat.mtime.toISOString(),
+            updatedAt: st.mtime.toISOString(),
             ...(meta.snippet ? { snippet: meta.snippet } : {}),
           });
         }
@@ -891,64 +1121,157 @@ export class BotStore {
     return out;
   }
 
+  listHostKnowledge(): BotKnowledgeDocSummary[] {
+    const hostDocs = this.listKnowledgeInDir("host", this.resolveHostKnowledgeDir());
+    const seen = new Set(hostDocs.map((doc) => doc.relPath));
+    assertRealpathInside(this.dataDir, this.sharedKnowledgeDir);
+    if (!fs.existsSync(this.sharedKnowledgeDir)) {
+      return hostDocs;
+    }
+    const legacyDocs = this.listKnowledgeInDir("host", this.sharedKnowledgeDir);
+    const merged = [...hostDocs];
+    for (const doc of legacyDocs) {
+      if (!seen.has(doc.relPath)) {
+        seen.add(doc.relPath);
+        merged.push(doc);
+      }
+    }
+    merged.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    return merged;
+  }
+
   listSharedKnowledge(): BotKnowledgeDocSummary[] {
-    return this.listKnowledgeInDir("shared", this.sharedKnowledgeDir);
+    return this.listHostKnowledge();
+  }
+
+  listTeamKnowledge(teamSlug: string): BotKnowledgeDocSummary[] {
+    const validTeamSlug = TeamSlugSchema.parse(teamSlug);
+    return this.listKnowledgeInDir(
+      "team",
+      this.resolveTeamKnowledgeDir(validTeamSlug),
+      validTeamSlug,
+    );
+  }
+
+  listMemberKnowledge(memberId: string): BotKnowledgeDocSummary[] {
+    const validMemberId = TeamMemberIdSchema.parse(memberId);
+    return this.listKnowledgeInDir(
+      "member",
+      this.resolveMemberKnowledgeDir(validMemberId),
+      validMemberId,
+    );
   }
 
   listBotKnowledge(botId: string): BotKnowledgeDocSummary[] {
-    return this.listKnowledgeInDir("bot", this.resolveBotKnowledgeDir(botId));
+    const validBotId = BotIdSchema.parse(botId);
+    return this.listKnowledgeInDir("bot", this.resolveBotKnowledgeDir(validBotId), validBotId);
+  }
+
+  listKnowledgeByScope(
+    scopeInput: BotKnowledgeScopeInput,
+    scopeId?: string,
+  ): BotKnowledgeDocSummary[] {
+    const resolved = this.resolveKnowledgeScope(scopeInput, scopeId);
+    if (resolved.scope === "host") {
+      return this.listHostKnowledge();
+    }
+    return this.listKnowledgeInDir(resolved.scope, resolved.rootDir, resolved.scopeId ?? undefined);
   }
 
   readKnowledgeDoc(
-    scope: BotKnowledgeScope,
+    scopeInput: BotKnowledgeScopeInput,
     relPath: string,
-    botId?: string,
+    scopeId?: string,
   ): {
     scope: BotKnowledgeScope;
+    scopeId: string | null;
     relPath: string;
     title: string;
     whenToUse: string;
     content: string;
     updatedAt: string;
   } | null {
-    const { normalized, targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
-    try {
-      const lstat = fs.lstatSync(targetPath);
-      if (lstat.isSymbolicLink() || !lstat.isFile()) {
-        return null;
-      }
-      const stat = fs.statSync(targetPath);
-      const content = fs.readFileSync(targetPath, "utf8");
-      const meta = parseKnowledgeFrontmatter(content, normalized);
-      return {
-        scope,
-        relPath: normalized,
-        title: meta.title,
-        whenToUse: meta.whenToUse,
-        content,
-        updatedAt: stat.mtime.toISOString(),
-      };
-    } catch {
+    const resolved = this.resolveKnowledgeScope(scopeInput, scopeId);
+    const normalized = normalizeKnowledgeRelPath(relPath);
+    const subRel = normalized.slice("knowledge/".length);
+
+    let loaded = this.readKnowledgeFileInRoot(resolved.rootDir, subRel);
+    if (loaded === null && resolved.scope === "host") {
+      loaded = this.readKnowledgeFileInRoot(this.sharedKnowledgeDir, subRel);
+    }
+    if (loaded === null) {
       return null;
     }
+    const meta = parseKnowledgeFrontmatter(loaded.content, normalized);
+    return {
+      scope: resolved.scope,
+      scopeId: resolved.scopeId,
+      relPath: normalized,
+      title: meta.title,
+      whenToUse: meta.whenToUse,
+      content: loaded.content,
+      updatedAt: loaded.updatedAt,
+    };
   }
 
   writeKnowledgeDoc(
-    scope: BotKnowledgeScope,
+    scopeInput: BotKnowledgeScopeInput,
     relPath: string,
     markdown: string,
-    botId?: string,
+    scopeId?: string,
   ): BotKnowledgeDocSummary {
-    if (scope === "bot" && botId) {
-      this.ensureBotDir(botId);
+    const resolved = this.resolveKnowledgeScope(scopeInput, scopeId);
+    const normalized = normalizeKnowledgeRelPath(relPath);
+    const subRel = normalized.slice("knowledge/".length);
+
+    if (resolved.scope === "bot") {
+      assertRealpathInside(this.dataDir, this.resolveBotDir(resolved.scopeId!));
+      assertRealpathInside(this.dataDir, resolved.rootDir);
+      this.ensureBotDir(resolved.scopeId!);
     }
-    const { normalized, targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
-    ensurePrivateDir(path.dirname(targetPath));
+
+    ensurePrivateDirTreeNoSymlink(this.dataDir, resolved.rootDir);
+    const targetPath = assertRealpathInside(resolved.rootDir, path.join(resolved.rootDir, subRel));
+    ensurePrivateDirTreeNoSymlink(resolved.rootDir, path.dirname(targetPath));
+
+    try {
+      const existingStat = fs.lstatSync(targetPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new Error(`Refusing non-regular or symlink knowledge target: ${targetPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    assertRealpathInside(resolved.rootDir, targetPath);
     writeFileAtomicSecure(targetPath, markdown, 0o600);
     const stat = fs.statSync(targetPath);
+
+    if (resolved.scope === "host") {
+      try {
+        const sharedRootStat = fs.lstatSync(this.sharedKnowledgeDir);
+        if (!sharedRootStat.isSymbolicLink() && sharedRootStat.isDirectory()) {
+          assertRealpathInside(this.dataDir, this.sharedKnowledgeDir);
+          const sharedTarget = assertRealpathInside(
+            this.sharedKnowledgeDir,
+            path.join(this.sharedKnowledgeDir, subRel),
+          );
+          const sharedFileStat = fs.lstatSync(sharedTarget);
+          if (sharedFileStat.isFile() && !sharedFileStat.isSymbolicLink()) {
+            fs.unlinkSync(sharedTarget);
+          }
+        }
+      } catch {
+        // Ignore ENOENT, legacy symlinks, dirs, or cleanup errors after host/ write succeeded
+      }
+    }
+
     const meta = parseKnowledgeFrontmatter(markdown, normalized);
     return {
-      scope,
+      scope: resolved.scope,
+      ...(resolved.scopeId !== null ? { scopeId: resolved.scopeId } : {}),
       relPath: normalized,
       title: meta.title,
       whenToUse: meta.whenToUse,
@@ -958,13 +1281,28 @@ export class BotStore {
     };
   }
 
-  deleteKnowledgeDoc(scope: BotKnowledgeScope, relPath: string, botId?: string): boolean {
-    const { targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
-    if (!fs.existsSync(targetPath)) {
-      return false;
+  deleteKnowledgeDoc(
+    scopeInput: BotKnowledgeScopeInput,
+    relPath: string,
+    scopeId?: string,
+  ): boolean {
+    const resolved = this.resolveKnowledgeScope(scopeInput, scopeId);
+    const normalized = normalizeKnowledgeRelPath(relPath);
+    const subRel = normalized.slice("knowledge/".length);
+
+    if (resolved.scope === "host") {
+      assertRealpathInside(this.dataDir, resolved.rootDir);
+      assertRealpathInside(resolved.rootDir, path.join(resolved.rootDir, subRel));
+      assertRealpathInside(this.dataDir, this.sharedKnowledgeDir);
+      if (fs.existsSync(this.sharedKnowledgeDir)) {
+        assertRealpathInside(this.sharedKnowledgeDir, path.join(this.sharedKnowledgeDir, subRel));
+      }
+      const deletedHost = this.unlinkKnowledgeFileInRoot(resolved.rootDir, subRel);
+      const deletedShared = this.unlinkKnowledgeFileInRoot(this.sharedKnowledgeDir, subRel);
+      return deletedHost || deletedShared;
     }
-    fs.rmSync(targetPath, { force: true });
-    return true;
+
+    return this.unlinkKnowledgeFileInRoot(resolved.rootDir, subRel);
   }
 
   readArchiveMemory(

@@ -24,6 +24,8 @@ export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
 export const BOT_LEARNING_PROMPT_VERSION = 4 as const;
 
 export const BOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const TEAM_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
 export const BOT_CORE_MEMORY_MIN_BYTES = 1024 as const;
 export const BOT_CORE_MEMORY_MAX_BYTES = 65536 as const;
@@ -35,6 +37,17 @@ export const BotIdSchema = z
   .string()
   .trim()
   .regex(BOT_ID_PATTERN, "Bot ID must match /^[a-z0-9][a-z0-9._-]{0,63}$/");
+
+export const TeamMemberIdSchema = z
+  .string()
+  .trim()
+  .regex(MEMBER_ID_PATTERN, "Member ID must match /^[a-z0-9][a-z0-9._-]{0,63}$/");
+
+export const TeamSlugSchema = z
+  .string()
+  .trim()
+  .regex(TEAM_SLUG_PATTERN, "Team slug must match /^[a-z0-9][a-z0-9._-]{0,31}$/");
+export type TeamSlug = z.infer<typeof TeamSlugSchema>;
 
 export const BotScopeSchema = z.enum(["personal", "team"]);
 export type BotScope = z.infer<typeof BotScopeSchema>;
@@ -117,8 +130,20 @@ export const DEFAULT_BOT_MEMORY_POLICY: BotMemoryPolicy = {
 export const BotKnowledgeModeSchema = z.enum(["local", "hub", "hybrid"]);
 export type BotKnowledgeMode = z.infer<typeof BotKnowledgeModeSchema>;
 
-export const BotKnowledgeScopeSchema = z.enum(["shared", "bot"]);
+export const BOT_KNOWLEDGE_SCOPES = ["host", "team", "member", "bot"] as const;
+export const BotKnowledgeScopeEnumSchema = z.enum(BOT_KNOWLEDGE_SCOPES);
+export const BotKnowledgeScopeSchema = z.preprocess(
+  (val) => (val === "shared" ? "host" : val),
+  BotKnowledgeScopeEnumSchema,
+);
 export type BotKnowledgeScope = z.infer<typeof BotKnowledgeScopeSchema>;
+export type BotKnowledgeScopeInput = BotKnowledgeScope | "shared";
+
+export function normalizeBotKnowledgeScope(scope: BotKnowledgeScopeInput): BotKnowledgeScope {
+  return scope === "shared" ? "host" : scope;
+}
+
+export const BOT_KNOWLEDGE_MAX_TEAM_SLUGS = 16 as const;
 
 export const BotKnowledgePolicySchema = z.object({
   mode: BotKnowledgeModeSchema.catch("local").default("local"),
@@ -127,23 +152,61 @@ export const BotKnowledgePolicySchema = z.object({
     .catch(() => [])
     .default(() => []),
   includeHostShared: z.boolean().catch(true).default(true),
+  includeTeamKnowledge: z.boolean().catch(true).default(true),
+  includeMemberKnowledge: z.boolean().catch(true).default(true),
+  teamSlugs: z
+    .array(TeamSlugSchema)
+    .max(BOT_KNOWLEDGE_MAX_TEAM_SLUGS)
+    .catch(() => [])
+    .default(() => []),
 });
 export type BotKnowledgePolicy = z.infer<typeof BotKnowledgePolicySchema>;
 
-export const DEFAULT_BOT_KNOWLEDGE_POLICY: BotKnowledgePolicy = {
-  mode: "local",
-  externalMcpIds: [],
-  includeHostShared: true,
-};
+export function cloneDefaultBotKnowledgePolicy(): BotKnowledgePolicy {
+  return {
+    mode: "local",
+    externalMcpIds: [],
+    includeHostShared: true,
+    includeTeamKnowledge: true,
+    includeMemberKnowledge: true,
+    teamSlugs: [],
+  };
+}
+
+export const DEFAULT_BOT_KNOWLEDGE_POLICY: BotKnowledgePolicy = cloneDefaultBotKnowledgePolicy();
+
+export function normalizeBotKnowledgeTeamSlugs(rawSlugs: readonly string[]): TeamSlug[] {
+  const out: TeamSlug[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rawSlugs.length; i += 1) {
+    if (out.length >= BOT_KNOWLEDGE_MAX_TEAM_SLUGS) {
+      break;
+    }
+    const raw = rawSlugs[i];
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const normalized = raw.trim().toLowerCase();
+    const parsed = TeamSlugSchema.safeParse(normalized);
+    if (!parsed.success || seen.has(parsed.data)) {
+      continue;
+    }
+    seen.add(parsed.data);
+    out.push(parsed.data);
+  }
+  return out;
+}
 
 export const BotKnowledgeDocSummarySchema = z.object({
   scope: BotKnowledgeScopeSchema,
+  scopeId: z.string().trim().min(1).max(64).optional(),
   relPath: z.string(),
   title: z.string(),
   whenToUse: z.string().default(""),
   bytes: z.number().int().nonnegative(),
   updatedAt: z.string(),
   snippet: z.string().optional(),
+  canEdit: z.boolean().optional(),
 });
 export type BotKnowledgeDocSummary = z.infer<typeof BotKnowledgeDocSummarySchema>;
 
@@ -524,9 +587,9 @@ export const BotDefinitionSchema = z.object({
   memoryPolicy: BotMemoryPolicySchema.catch(() => ({ ...DEFAULT_BOT_MEMORY_POLICY })).default(
     () => ({ ...DEFAULT_BOT_MEMORY_POLICY }),
   ),
-  knowledgePolicy: BotKnowledgePolicySchema.catch(() => ({
-    ...DEFAULT_BOT_KNOWLEDGE_POLICY,
-  })).optional(),
+  knowledgePolicy: BotKnowledgePolicySchema.catch(() =>
+    cloneDefaultBotKnowledgePolicy(),
+  ).optional(),
   mcpBindings: z
     .array(BotMcpBindingSchema)
     .catch(() => [])

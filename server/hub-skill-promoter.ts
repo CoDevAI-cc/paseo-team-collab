@@ -443,9 +443,24 @@ function buildKnowledgeSkillBundle(params: {
   slug: string;
   title: string;
   summary: string;
+  proposalScope?: unknown;
 }):
   | { ok: true; files: SkillPreflightFileInput[] }
   | { ok: false; blocked: Extract<PromoteSkillForBotResult, { status: "blocked_local" }> } {
+  if (params.proposalScope !== undefined && params.proposalScope !== null) {
+    const normalizedScope =
+      typeof params.proposalScope === "string" ? params.proposalScope.trim().toLowerCase() : "";
+    if (normalizedScope !== "bot") {
+      return {
+        ok: false,
+        blocked: blockedLocal(
+          "FORBIDDEN_TARGET",
+          "Only bot-scoped knowledge proposals can be promoted as skills.",
+          "forbidden_target",
+        ),
+      };
+    }
+  }
   const rawRel = params.targetPath
     .replace(/\\/g, "/")
     .trim()
@@ -475,7 +490,27 @@ function buildKnowledgeSkillBundle(params: {
   }
 
   const withPrefix = rawRel.startsWith("knowledge/") ? rawRel : `knowledge/${rawRel}`;
-  if (!withPrefix.toLowerCase().endsWith(".md")) {
+  const lowerWithPrefix = withPrefix.toLowerCase();
+  if (
+    lowerWithPrefix === "knowledge/members" ||
+    lowerWithPrefix.startsWith("knowledge/members/") ||
+    lowerWithPrefix === "knowledge/teams" ||
+    lowerWithPrefix.startsWith("knowledge/teams/") ||
+    lowerWithPrefix === "knowledge/host" ||
+    lowerWithPrefix.startsWith("knowledge/host/") ||
+    lowerWithPrefix === "knowledge/shared" ||
+    lowerWithPrefix.startsWith("knowledge/shared/")
+  ) {
+    return {
+      ok: false,
+      blocked: blockedLocal(
+        "FORBIDDEN_TARGET",
+        "Scoped knowledge directories (members/teams/host/shared) cannot be promoted directly to Hub.",
+        "forbidden_target",
+      ),
+    };
+  }
+  if (!lowerWithPrefix.endsWith(".md")) {
     return {
       ok: false,
       blocked: blockedLocal(
@@ -738,6 +773,7 @@ export async function promoteSkillForBot(
         slug: resolvedSlug,
         title: resolvedTitle,
         summary: resolvedSummary,
+        proposalScope: Reflect.get(proposal, "scope") ?? Reflect.get(proposal, "knowledgeScope"),
       });
       if (!collected.ok) {
         recordPromoteAudit(usageLedger, {
@@ -860,6 +896,25 @@ export async function promoteSkillForBot(
   if (typeof sourceId === "number" && Number.isSafeInteger(sourceId) && sourceId > 0) {
     requestBody.source_id = sourceId;
     requestBody.publish_mode = "pull_request";
+  }
+
+  if ("scope" in requestBody || "scopeId" in requestBody) {
+    return blockedLocal(
+      "FORBIDDEN_TARGET",
+      "Hub promote payload must not include scope or scopeId.",
+      "forbidden_target",
+    );
+  }
+  for (const file of preflight.files) {
+    const normalizedPath = file.path.replace(/\\/g, "/").trim().replace(/^\/+/, "").toLowerCase();
+    if (normalizedPath === "knowledge" || normalizedPath.startsWith("knowledge/")) {
+      return blockedLocal(
+        "FORBIDDEN_TARGET",
+        "Raw knowledge/*.md paths cannot be sent to Hub skill promote endpoint.",
+        "forbidden_target",
+        file.path,
+      );
+    }
   }
 
   const bodyText = JSON.stringify(requestBody);
