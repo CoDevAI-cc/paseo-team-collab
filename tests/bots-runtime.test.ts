@@ -1160,6 +1160,93 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     );
     expect(schedThrRespawned.threadId).not.toBe(schedThr1.threadId);
     expect(schedThrRespawned.agentId).not.toBe(schedThr1.agentId);
+
+    // 5. threadRotation: "per_run" creates a fresh kind="schedule" thread on every call
+    const perRunSchedule = {
+      ...schedule,
+      id: "per-run-patrol",
+      name: "Per Run Patrol",
+      threadRotation: "per_run" as const,
+    };
+    const pr1 = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      perRunSchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T08:00:00.000Z") },
+    );
+    const pr2 = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      perRunSchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T08:00:30.000Z") },
+    );
+    expect(pr1.threadId).not.toBe(pr2.threadId);
+    expect(pr1.agentId).not.toBe(pr2.agentId);
+    expect(pr1.kind).toBe("schedule");
+    expect(pr2.kind).toBe("schedule");
+    expect(pr1.isPrimary).toBe(false);
+    expect(pr1.title).toContain("Auto · Per Run Patrol");
+
+    // 6. threadRotation: "daily" reuses same-day thread in schedule.timezone and rolls over across midnight
+    const dailySchedule = {
+      ...schedule,
+      id: "daily-shanghai-patrol",
+      name: "Daily Shanghai",
+      timezone: "Asia/Shanghai",
+      threadRotation: "daily" as const,
+    };
+    // 2026-12-23T15:30:00Z = 2026-12-23 23:30 Asia/Shanghai
+    const day1Run1 = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      dailySchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T15:30:00.000Z") },
+    );
+    const day1Run2 = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      dailySchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T15:55:00.000Z") },
+    );
+    expect(day1Run1.title).toBe("Auto · Daily Shanghai (2026-12-23)");
+    expect(day1Run2.threadId).toBe(day1Run1.threadId);
+
+    // 2026-12-23T16:05:00Z = 2026-12-24 00:05 Asia/Shanghai (cross-day rollover)
+    const day2Run1 = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      dailySchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T16:05:00.000Z") },
+    );
+    expect(day2Run1.title).toBe("Auto · Daily Shanghai (2026-12-24)");
+    expect(day2Run1.threadId).not.toBe(day1Run1.threadId);
+
+    // Archiving today's thread still allows respawning a fresh replacement thread for today
+    await runtime.updateThread(
+      { botId: bot.id, threadId: day2Run1.threadId, archived: true, actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    const day2Respawn = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(bot.id)!,
+      dailySchedule,
+      mockPaseo,
+      { nowMs: Date.parse("2026-12-23T17:00:00.000Z") },
+    );
+    expect(day2Respawn.threadId).not.toBe(day2Run1.threadId);
+    expect(day2Respawn.title).toBe("Auto · Daily Shanghai (2026-12-24)");
+
+    // 7. threadMode: "primary" ignores threadRotation
+    const primaryTarget = await runtime.resolveScheduleTargetThread(
+      botStore.getBot(bot.id)!,
+      {
+        ...dailySchedule,
+        threadMode: "primary",
+        threadRotation: "per_run",
+      },
+      mockPaseo,
+    );
+    expect(primaryTarget.delivery).toBe("primary");
+    expect(primaryTarget.thread.isPrimary).toBe(true);
   });
 
   it("splits composite provider/model specs, normalizes Bearer MCP headers, and injects [Attached MCP Servers] safely", async () => {

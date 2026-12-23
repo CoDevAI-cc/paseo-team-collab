@@ -258,6 +258,30 @@ async function fetchTimelineForTurn(
 
 const execFileAsync = promisify(execFile);
 
+function parseOptionalTurnTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+  }
+  return undefined;
+}
+
+function parseOptionalTurnDurationMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.round(value);
+  }
+  return null;
+}
+
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
 const WORKSPACE_LIST_PAGE_LIMIT = 200;
 const MAX_WORKSPACE_LIST_PAGES = 20;
@@ -3982,14 +4006,28 @@ export default function contribute(
       return;
     }
     try {
+      const nowMs = Date.now();
+      const rawTurnAfterPayload = payload as { startedAt?: unknown; durationMs?: unknown };
+      const parsedStartedAtMs = parseOptionalTurnTimestampMs(rawTurnAfterPayload.startedAt);
+      const payloadDurationMs = parseOptionalTurnDurationMs(rawTurnAfterPayload.durationMs);
       const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
       const activeStartKey = `${agent.id}:__active__`;
       const recordedStartMs =
         turnStartedAtMsByKey.get(exactStartKey) ?? turnStartedAtMsByKey.get(activeStartKey);
       turnStartedAtMsByKey.delete(exactStartKey);
       turnStartedAtMsByKey.delete(activeStartKey);
-      const turnDurationMs =
-        recordedStartMs !== undefined ? Math.max(0, Date.now() - recordedStartMs) : null;
+      let turnDurationMs: number | null = null;
+      let explicitTurnDurationMs: number | null = null;
+      if (payloadDurationMs !== null) {
+        turnDurationMs = payloadDurationMs;
+        explicitTurnDurationMs = payloadDurationMs;
+      } else if (parsedStartedAtMs !== undefined) {
+        turnDurationMs = Math.max(0, Math.round(nowMs - parsedStartedAtMs));
+        explicitTurnDurationMs = turnDurationMs;
+      } else if (recordedStartMs !== undefined) {
+        turnDurationMs = Math.max(0, Math.round(nowMs - recordedStartMs));
+      }
+      const explicitTurnStartMs = parsedStartedAtMs;
 
       if (!isManagedBot) {
         triageMonitor.markAgentLive(agent.id);
@@ -4233,6 +4271,8 @@ export default function contribute(
         usageLedger.recordTurnEnd({
           agentId: agent.id,
           turnId,
+          ...(explicitTurnStartMs !== undefined ? { startedAtMs: explicitTurnStartMs } : {}),
+          ...(explicitTurnDurationMs !== null ? { durationMs: explicitTurnDurationMs } : {}),
           owner: effectiveOwner,
           workspaceId: effectiveWorkspaceId,
           branch,

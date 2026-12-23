@@ -509,6 +509,9 @@ export function BotSkillsTriggersPanels({
       ...(newSchedQuietStart.trim() ? { quietHoursStart: newSchedQuietStart.trim() } : {}),
       ...(newSchedQuietEnd.trim() ? { quietHoursEnd: newSchedQuietEnd.trim() } : {}),
       threadMode: newSchedThreadMode,
+      ...(existingSchedule?.threadRotation
+        ? { threadRotation: existingSchedule.threadRotation }
+        : {}),
       ...(normalizedNotifyMemberIds.length > 0
         ? {
             notifyMemberIds: normalizedNotifyMemberIds,

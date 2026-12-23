@@ -97,6 +97,8 @@ import {
   formatDelegationThreadTitle,
   formatRoutingRelayHeadline,
   formatRoutingSwitchHeadline,
+  formatScheduleDateKeyInTimeZone,
+  formatScheduleDateTimeTagInTimeZone,
   getBotStarterTemplate,
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
@@ -150,6 +152,7 @@ import {
   type BotRuntimeSummary,
   type BotSchedule,
   type BotScheduleThreadMode,
+  type BotScheduleThreadRotation,
   type BotThreadArchivedReason,
   type BotThreadAutoArchivePauseReason,
   type BotThreadSummary,
@@ -535,6 +538,24 @@ function computeDedicatedScheduleThreadId(botId: string, scheduleId: string): st
     .update(`${botId}:${scheduleId}`)
     .digest("hex")
     .slice(0, 12)}`;
+}
+
+function computeDailyScheduleThreadId(botId: string, scheduleId: string, dateKey: string): string {
+  return `thr_sched_${crypto
+    .createHash("sha256")
+    .update(`${botId}:${scheduleId}:daily:${dateKey}`)
+    .digest("hex")
+    .slice(0, 12)}`;
+}
+
+function buildScheduleThreadTitle(name: string, suffix?: string): string {
+  const prefix = "Auto · ";
+  if (!suffix) {
+    return `${prefix}${name}`.slice(0, 120);
+  }
+  const tail = ` (${suffix})`;
+  const maxNameLen = Math.max(1, 120 - prefix.length - tail.length);
+  return `${prefix}${name.slice(0, maxNameLen)}${tail}`.slice(0, 120);
 }
 
 function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
@@ -2539,13 +2560,30 @@ export class BotRuntime {
       } else if (kind === "schedule" && run.triggerId) {
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
-        if (usesDedicated) {
+        const rotation = sched?.threadRotation ?? "none";
+        if (usesDedicated && rotation === "none") {
           const deterministicId = computeDedicatedScheduleThreadId(run.botId, run.triggerId);
-          const dedicatedTitle = sched ? `Auto · ${sched.name}`.slice(0, 120) : null;
+          const dedicatedTitle = sched ? buildScheduleThreadTitle(sched.name) : null;
           const matched = botThreads.find(
             (thr) =>
               thr.threadId === deterministicId ||
               (dedicatedTitle !== null && thr.title === dedicatedTitle),
+          );
+          if (matched) {
+            resolvedThreadId = matched.threadId;
+          }
+        } else if (usesDedicated && rotation === "daily" && sched) {
+          const runMs = Date.parse(run.createdAt);
+          const dateKey = formatScheduleDateKeyInTimeZone(
+            Number.isFinite(runMs) ? runMs : Date.now(),
+            sched.timezone,
+          );
+          const dailyId = computeDailyScheduleThreadId(run.botId, run.triggerId, dateKey);
+          const dailyTitle = buildScheduleThreadTitle(sched.name, dateKey);
+          const matched = botThreads.find(
+            (thr) =>
+              thr.threadId === dailyId ||
+              (resolveBotThreadKind(thr) === "schedule" && thr.title === dailyTitle),
           );
           if (matched) {
             resolvedThreadId = matched.threadId;
@@ -4160,9 +4198,55 @@ export class BotRuntime {
     bot: BotDefinition,
     schedule: Pick<BotSchedule, "id" | "name"> & Partial<BotSchedule>,
     paseo: PaseoApi | null | undefined,
-    options?: { triggerSource?: RoutingTriggerSource },
+    options?: {
+      triggerSource?: RoutingTriggerSource;
+      nowMs?: number;
+      threadRotation?: BotScheduleThreadRotation;
+    },
   ): Promise<BotThreadSummary> {
-    const dedicatedTitle = `Auto · ${schedule.name}`.slice(0, 120);
+    const rotation = options?.threadRotation ?? schedule.threadRotation ?? "none";
+    const nowMs = options?.nowMs ?? Date.now();
+    if (rotation === "per_run") {
+      const uniqueId = this.generateUniqueThreadId("thr_sched");
+      const dateTimeTag = formatScheduleDateTimeTagInTimeZone(nowMs, schedule.timezone);
+      const perRunTitle = buildScheduleThreadTitle(schedule.name, dateTimeTag);
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId: uniqueId,
+        title: perRunTitle,
+        randomPrefix: "thr_sched",
+        kind: "schedule",
+        titleSource: "auto",
+        createdByMemberId: bot.ownerMemberId,
+        matchedThread: undefined,
+        paseo,
+        triggerSource: options?.triggerSource ?? "scheduled",
+      });
+    }
+    if (rotation === "daily") {
+      const dateKey = formatScheduleDateKeyInTimeZone(nowMs, schedule.timezone);
+      const dailyId = computeDailyScheduleThreadId(bot.id, schedule.id, dateKey);
+      const dailyTitle = buildScheduleThreadTitle(schedule.name, dateKey);
+      const activeThreads = this.memoryStore.listThreads(bot.id);
+      const matchedThread = activeThreads.find(
+        (t) =>
+          t.threadId === dailyId ||
+          (resolveBotThreadKind(t) === "schedule" && t.title === dailyTitle),
+      );
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId: dailyId,
+        title: dailyTitle,
+        randomPrefix: "thr_sched",
+        kind: "schedule",
+        titleSource: "auto",
+        createdByMemberId: bot.ownerMemberId,
+        matchedThread,
+        paseo,
+        triggerSource: options?.triggerSource ?? "scheduled",
+      });
+    }
+    const dedicatedTitle = buildScheduleThreadTitle(schedule.name);
     const deterministicId = computeDedicatedScheduleThreadId(bot.id, schedule.id);
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const matchedThread = activeThreads.find(
@@ -6822,7 +6906,7 @@ export class BotRuntime {
     bot: BotDefinition,
     schedule: BotSchedule,
     paseo: PaseoApi,
-    options?: { triggerSource?: RoutingTriggerSource },
+    options?: { triggerSource?: RoutingTriggerSource; nowMs?: number },
   ): Promise<{
     thread: BotThreadSummary;
     delivery: BotTriggerRunDelivery;
@@ -6833,6 +6917,7 @@ export class BotRuntime {
     if (useDedicated) {
       const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo, {
         triggerSource,
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
       });
       if (thread.isPrimary) {
         throw new Error(
@@ -6888,8 +6973,10 @@ export class BotRuntime {
     paseo: PaseoApi,
     options?: {
       threadMode?: BotScheduleThreadMode;
+      threadRotation?: BotScheduleThreadRotation;
       dedicatedTriggerId?: string | null;
       dedicatedTitle?: string | null;
+      nowMs?: number;
     },
   ): Promise<{
     thread: BotThreadSummary;
@@ -6899,7 +6986,10 @@ export class BotRuntime {
     if (schedule) {
       const effectiveMode = options?.threadMode ?? schedule.threadMode ?? "dedicated";
       if (effectiveMode === "dedicated") {
-        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo, {
+          ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+          ...(options?.threadRotation ? { threadRotation: options.threadRotation } : {}),
+        });
         if (thread.isPrimary) {
           throw new Error(
             `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
@@ -6912,7 +7002,10 @@ export class BotRuntime {
       const name =
         options.dedicatedTitle?.trim() ||
         (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
-      const thread = await this.ensureDedicatedScheduleThread(bot, { id: triggerId, name }, paseo);
+      const thread = await this.ensureDedicatedScheduleThread(bot, { id: triggerId, name }, paseo, {
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        ...(options?.threadRotation ? { threadRotation: options.threadRotation } : {}),
+      });
       if (thread.isPrimary) {
         throw new Error(
           `Dedicated manual run thread creation for bot '${bot.id}' trigger '${name}' (${triggerId}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
@@ -7710,8 +7803,15 @@ export class BotRuntime {
     const scheduleName = schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
     let resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
     if (!resolvedThreadId && (schedule?.threadMode ?? "dedicated") === "dedicated") {
-      const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
-      resolvedThreadId = this.memoryStore.getThread(deterministicId)?.threadId ?? null;
+      const rotation = schedule?.threadRotation ?? "none";
+      if (rotation === "none") {
+        const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
+        resolvedThreadId = this.memoryStore.getThread(deterministicId)?.threadId ?? null;
+      } else if (rotation === "daily") {
+        const dateKey = formatScheduleDateKeyInTimeZone(nowMs, schedule?.timezone);
+        const dailyId = computeDailyScheduleThreadId(params.botId, params.scheduleId, dateKey);
+        resolvedThreadId = this.memoryStore.getThread(dailyId)?.threadId ?? null;
+      }
     }
     const thread = resolvedThreadId ? this.memoryStore.getThread(resolvedThreadId) : null;
     const resolvedThreadTitle =
