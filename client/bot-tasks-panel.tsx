@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Loading, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   countBotTaskPendingPermissions,
   deriveBotTaskThreadLifecycleState,
@@ -10,6 +10,7 @@ import {
   resolveBotThreadKind,
   type BotDefinition,
   type BotRuntimeStatus,
+  type BotRuntimeSummary,
   type BotTaskAcceptanceCriterion,
   type BotTaskCompletedItem,
   type BotTaskDelegationRun,
@@ -45,13 +46,17 @@ import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
 export type BotTasksFilterKind = "active" | "drift" | "closed";
 export type BotTasksDirection = "received" | "outbound";
+export type BotTasksLayoutMode = "drawer" | "split" | "drilldown";
 
 export interface BotTasksPanelProps {
   theme: PluginTheme;
   hostEntry: TeamCollabHostEntry;
-  bot: BotDefinition;
+  bot?: BotDefinition | null;
+  availableBots?: readonly BotRuntimeSummary[];
   actorMemberId: string | null;
   canEdit: boolean;
+  layoutMode?: BotTasksLayoutMode;
+  onPopOutFullScreen?: () => void;
   threads?: readonly BotThreadSummary[];
   archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
@@ -450,15 +455,20 @@ const EMPTY_COUNTS: BotTaskListCounts = {
 
 const POLL_INTERVAL_MS = 10_000;
 const UNLINKED_THREAD_GROUP_KEY = "__unlinked__";
+const EMPTY_AVAILABLE_BOTS: readonly BotRuntimeSummary[] = [];
+const EMPTY_THREADS: readonly BotThreadSummary[] = [];
 
 export function BotTasksPanel({
   theme,
   hostEntry,
-  bot,
+  bot = null,
+  availableBots = EMPTY_AVAILABLE_BOTS,
   actorMemberId,
   canEdit,
-  threads = [],
-  archivedThreads = [],
+  layoutMode = "drawer",
+  onPopOutFullScreen,
+  threads = EMPTY_THREADS,
+  archivedThreads = EMPTY_THREADS,
   sourceThreadId = null,
   focusedTaskId = null,
   focusedTasksDirection = null,
@@ -469,6 +479,10 @@ export function BotTasksPanel({
   onActiveTaskCountChange,
 }: BotTasksPanelProps) {
   const { t } = useTeamCollabTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const isAllBotsMode = !bot;
+  const activeBotId = bot?.id ?? null;
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const successFg = pickReadableForeground(theme.colors.statusSuccess);
@@ -478,6 +492,32 @@ export function BotTasksPanel({
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
   const onActiveTaskCountChangeRef = useRef(onActiveTaskCountChange);
   onActiveTaskCountChangeRef.current = onActiveTaskCountChange;
+
+  const botSummaryById = useMemo(() => {
+    const map = new Map<string, BotRuntimeSummary>();
+    availableBots.forEach((summary) => {
+      map.set(summary.bot.id, summary);
+    });
+    return map;
+  }, [availableBots]);
+
+  const firstEditableBotSummary = useMemo(
+    () => availableBots.find((summary) => summary.canEdit) ?? null,
+    [availableBots],
+  );
+
+  const effectiveThreads = useMemo<readonly BotThreadSummary[]>(() => {
+    if (bot || threads.length > 0) {
+      return threads;
+    }
+    const merged: BotThreadSummary[] = [];
+    availableBots.forEach((summary) => {
+      summary.threads.forEach((thr) => {
+        merged.push(thr);
+      });
+    });
+    return merged;
+  }, [availableBots, bot, threads]);
 
   const [direction, setDirection] = useState<BotTasksDirection>(
     () => focusedTasksDirection ?? "received",
@@ -500,6 +540,7 @@ export function BotTasksPanel({
   const [collapsedGroupIds, setCollapsedGroupIds] = useState<Record<string, boolean>>({});
   const [legacyGroupExpanded, setLegacyGroupExpanded] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetailById, setTaskDetailById] = useState<Record<string, BotTaskDetail>>({});
   const [taskCanEditById, setTaskCanEditById] = useState<Record<string, boolean>>({});
   const [detailLoadingTaskId, setDetailLoadingTaskId] = useState<string | null>(null);
@@ -523,6 +564,7 @@ export function BotTasksPanel({
   const [lingeringNotice, setLingeringNotice] = useState<{
     taskId: string;
     taskTitle: string;
+    canEdit: boolean;
     agents: BotTaskLingeringAgent[];
   } | null>(null);
   const [archivingLingering, setArchivingLingering] = useState(false);
@@ -532,12 +574,14 @@ export function BotTasksPanel({
   const detailSeqRef = useRef(0);
   const detailEpochRef = useRef(0);
   const detailLatestSeqByTaskRef = useRef<Map<string, number>>(new Map());
+  const taskDetailByIdRef = useRef(taskDetailById);
+  taskDetailByIdRef.current = taskDetailById;
   const attachCandidatesSeqRef = useRef(0);
   const lingeringSeqRef = useRef(0);
   const mutationEpochRef = useRef(0);
   const selfNotifyRef = useRef(false);
-  const prevBotIdRef = useRef(bot.id);
-  const activeTargetKey = `${hostEntry.hostId}:${bot.id}`;
+  const activeTargetKey = `${hostEntry.hostId}:${bot?.id ?? "__all__"}`;
+  const prevTargetKeyRef = useRef(activeTargetKey);
   const activeTargetRef = useRef(activeTargetKey);
   activeTargetRef.current = activeTargetKey;
 
@@ -549,8 +593,8 @@ export function BotTasksPanel({
   }, []);
 
   useEffect(() => {
-    if (prevBotIdRef.current !== bot.id) {
-      prevBotIdRef.current = bot.id;
+    if (prevTargetKeyRef.current !== activeTargetKey) {
+      prevTargetKeyRef.current = activeTargetKey;
       loadSeqRef.current += 1;
       detailSeqRef.current += 1;
       detailEpochRef.current += 1;
@@ -562,12 +606,16 @@ export function BotTasksPanel({
       setFilter("active");
       setSearchDraft("");
       setSearchQuery("");
+      setTasks([]);
+      setLegacyUnlinkedDelegations([]);
+      setCounts(EMPTY_COUNTS);
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
       setOpenMenuTaskId(null);
       setCollapsedGroupIds({});
       setLegacyGroupExpanded(false);
       setExpandedTaskId(null);
+      setSelectedTaskId(null);
       setTaskDetailById({});
       setTaskCanEditById({});
       setDetailLoadingTaskId(null);
@@ -584,14 +632,61 @@ export function BotTasksPanel({
       setArchivingLingering(false);
       setMutatingTaskId(null);
       setLoadError(null);
+      setEditorOpen(false);
+      setEditingTask(null);
     }
-  }, [bot.id, focusedTasksDirection]);
+  }, [activeTargetKey, focusedTasksDirection]);
+
+  const resolveOwnerBotName = useCallback(
+    (task: BotTaskRecord): string =>
+      task.ownerBotName?.trim() ||
+      botSummaryById.get(task.ownerBotId)?.bot.name?.trim() ||
+      getCachedBotName(hostEntry.hostId, task.ownerBotId) ||
+      task.ownerBotId,
+    [botSummaryById, hostEntry.hostId],
+  );
+
+  const resolveTaskCanEdit = useCallback(
+    (task: BotTaskRecord): boolean => {
+      if (!canEdit) return false;
+      const detailCanEdit = taskCanEditById[task.taskId];
+      if (bot) {
+        return detailCanEdit === undefined ? true : detailCanEdit;
+      }
+      const ownerSummary = botSummaryById.get(task.ownerBotId);
+      if (ownerSummary) {
+        if (!ownerSummary.canEdit) return false;
+        return detailCanEdit === undefined ? true : detailCanEdit;
+      }
+      return detailCanEdit === true;
+    },
+    [bot, botSummaryById, canEdit, taskCanEditById],
+  );
+
+  const createTargetBot: BotDefinition | null = bot ?? firstEditableBotSummary?.bot ?? null;
+  const canCreateNewTask = Boolean(
+    canEdit &&
+    hostEntry.createBotTask &&
+    createTargetBot &&
+    (bot ? true : firstEditableBotSummary?.canEdit),
+  );
+  const editorTargetBot: BotDefinition | null = useMemo(() => {
+    if (!editingTask) return createTargetBot;
+    return (
+      botSummaryById.get(editingTask.ownerBotId)?.bot ??
+      (bot && bot.id === editingTask.ownerBotId ? bot : null) ??
+      bot ??
+      firstEditableBotSummary?.bot ??
+      null
+    );
+  }, [bot, botSummaryById, createTargetBot, editingTask, firstEditableBotSummary]);
 
   useEffect(() => {
     if (!focusedTasksDirection) return;
     setDirection(focusedTasksDirection);
     setOpenMenuTaskId(null);
     setExpandedTaskId(null);
+    setSelectedTaskId(null);
     onFocusTasksDirectionConsumed?.();
   }, [focusedTasksDirection, onFocusTasksDirectionConsumed]);
 
@@ -605,7 +700,7 @@ export function BotTasksPanel({
 
   const threadSummaryById = useMemo(() => {
     const map = new Map<string, BotThreadSummary>();
-    threads.forEach((thr) => {
+    effectiveThreads.forEach((thr) => {
       map.set(thr.threadId, thr);
     });
     archivedThreads.forEach((thr) => {
@@ -614,12 +709,12 @@ export function BotTasksPanel({
       }
     });
     return map;
-  }, [archivedThreads, threads]);
+  }, [archivedThreads, effectiveThreads]);
 
   const loadTasks = useCallback(
     async (options?: { silent?: boolean }) => {
       const seq = ++loadSeqRef.current;
-      const capturedTargetKey = `${hostEntry.hostId}:${bot.id}`;
+      const capturedTargetKey = activeTargetKey;
       if (!hostEntry.listBotTasks) {
         if (
           mountedRef.current &&
@@ -652,7 +747,7 @@ export function BotTasksPanel({
         }
         const res = await hostEntry.listBotTasks({
           actorMemberId: actorMemberId ?? undefined,
-          botId: bot.id,
+          ...(activeBotId ? { botId: activeBotId } : {}),
           direction,
           ...filterParams,
           ...(searchQuery ? { search: searchQuery } : {}),
@@ -682,7 +777,7 @@ export function BotTasksPanel({
         setLoadError(
           err instanceof Error && err.message.trim()
             ? err.message
-            : t("bots.tasksLoadErrorFallback"),
+            : tRef.current("bots.tasksLoadErrorFallback"),
         );
       } finally {
         if (
@@ -694,7 +789,7 @@ export function BotTasksPanel({
         }
       }
     },
-    [actorMemberId, bot.id, direction, filter, hostEntry, searchQuery],
+    [activeBotId, activeTargetKey, actorMemberId, direction, filter, hostEntry, searchQuery],
   );
 
   useEffect(() => {
@@ -720,8 +815,8 @@ export function BotTasksPanel({
   const loadTaskDetail = useCallback(
     async (taskId: string, options?: { force?: boolean }) => {
       if (!hostEntry.getBotTask) return;
-      if (!options?.force && taskDetailById[taskId]) return;
-      const capturedBotId = prevBotIdRef.current;
+      if (!options?.force && taskDetailByIdRef.current[taskId]) return;
+      const capturedTargetKey = activeTargetKey;
       const capturedEpoch = detailEpochRef.current;
       const seq = ++detailSeqRef.current;
       detailLatestSeqByTaskRef.current.set(taskId, seq);
@@ -739,28 +834,35 @@ export function BotTasksPanel({
         });
         if (
           !mountedRef.current ||
-          capturedBotId !== prevBotIdRef.current ||
+          activeTargetRef.current !== capturedTargetKey ||
           capturedEpoch !== detailEpochRef.current ||
           detailLatestSeqByTaskRef.current.get(taskId) !== seq
         ) {
           return;
         }
         if (res.found && res.detail) {
+          const ownerSummary = botSummaryById.get(res.detail.task.ownerBotId);
+          let fallbackCanEdit = false;
+          if (bot) {
+            fallbackCanEdit = canEdit;
+          } else if (ownerSummary) {
+            fallbackCanEdit = Boolean(canEdit && ownerSummary.canEdit);
+          }
           setTaskDetailById((prev) => ({ ...prev, [taskId]: res.detail! }));
           setTaskCanEditById((prev) => ({
             ...prev,
-            [taskId]: typeof res.canEdit === "boolean" ? res.canEdit : canEdit,
+            [taskId]: typeof res.canEdit === "boolean" ? res.canEdit : fallbackCanEdit,
           }));
         } else {
           setDetailErrorByTaskId((prev) => ({
             ...prev,
-            [taskId]: t("bots.tasksDetailLoadFailed"),
+            [taskId]: tRef.current("bots.tasksDetailLoadFailed"),
           }));
         }
       } catch (error) {
         if (
           !mountedRef.current ||
-          capturedBotId !== prevBotIdRef.current ||
+          activeTargetRef.current !== capturedTargetKey ||
           capturedEpoch !== detailEpochRef.current ||
           detailLatestSeqByTaskRef.current.get(taskId) !== seq
         ) {
@@ -768,12 +870,13 @@ export function BotTasksPanel({
         }
         setDetailErrorByTaskId((prev) => ({
           ...prev,
-          [taskId]: error instanceof Error ? error.message : t("bots.tasksDetailLoadFailed"),
+          [taskId]:
+            error instanceof Error ? error.message : tRef.current("bots.tasksDetailLoadFailed"),
         }));
       } finally {
         if (
           mountedRef.current &&
-          capturedBotId === prevBotIdRef.current &&
+          activeTargetRef.current === capturedTargetKey &&
           capturedEpoch === detailEpochRef.current &&
           detailLatestSeqByTaskRef.current.get(taskId) === seq
         ) {
@@ -781,13 +884,13 @@ export function BotTasksPanel({
         }
       }
     },
-    [actorMemberId, canEdit, hostEntry, t, taskDetailById],
+    [activeTargetKey, actorMemberId, bot, botSummaryById, canEdit, hostEntry],
   );
 
   const receivedGroups = useMemo<ThreadTaskGroup[]>(() => {
     const grouped = new Map<string, ThreadTaskGroup>();
     tasks.forEach((task) => {
-      const resolvedThreads = resolveTaskLinkedThreads(task, threads, archivedThreads);
+      const resolvedThreads = resolveTaskLinkedThreads(task, effectiveThreads, archivedThreads);
       const primaryThr =
         resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
       const groupKey = primaryThr?.threadId ?? task.sourceThreadId ?? UNLINKED_THREAD_GROUP_KEY;
@@ -798,7 +901,7 @@ export function BotTasksPanel({
         existing = {
           key: groupKey,
           threadId: groupKey !== UNLINKED_THREAD_GROUP_KEY ? groupKey : null,
-          threadBotId: primaryThr?.botId ?? liveThr?.botId ?? null,
+          threadBotId: primaryThr?.botId ?? liveThr?.botId ?? task.ownerBotId,
           title: primaryThr?.title ?? liveThr?.title ?? t("bots.tasksUngroupedThreadTitle"),
           primaryThread: primaryThr,
           liveStatus: liveThr?.liveStatus ?? null,
@@ -814,7 +917,7 @@ export function BotTasksPanel({
       group.triggerSource = deriveTriggerSource(group.primaryThread, group.tasks);
     });
     return out;
-  }, [archivedThreads, t, tasks, threadSummaryById, threads]);
+  }, [archivedThreads, effectiveThreads, t, tasks, threadSummaryById]);
 
   const outboundPartitions = useMemo<{
     rootGroups: RootTaskGroup[];
@@ -861,7 +964,7 @@ export function BotTasksPanel({
       if (hit.outboundGroupKind === "unattached_legacy") {
         setLegacyGroupExpanded(true);
       }
-      const resolvedThreads = resolveTaskLinkedThreads(hit, threads, archivedThreads);
+      const resolvedThreads = resolveTaskLinkedThreads(hit, effectiveThreads, archivedThreads);
       const primaryThr =
         resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
       const threadGroupKey =
@@ -874,8 +977,41 @@ export function BotTasksPanel({
         return next;
       });
     }
+    if (layoutMode !== "drawer") {
+      setSelectedTaskId(focusedTaskId);
+      void loadTaskDetail(focusedTaskId, { force: true });
+    }
     onFocusTaskConsumed?.();
-  }, [archivedThreads, focusedTaskId, onFocusTaskConsumed, tasks, threads]);
+  }, [
+    archivedThreads,
+    effectiveThreads,
+    focusedTaskId,
+    layoutMode,
+    loadTaskDetail,
+    onFocusTaskConsumed,
+    tasks,
+  ]);
+
+  useEffect(() => {
+    if (layoutMode !== "split" || (loading && tasks.length === 0)) {
+      return;
+    }
+    if (tasks.length === 0) {
+      if (selectedTaskId !== null) {
+        setSelectedTaskId(null);
+      }
+      return;
+    }
+    if (selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId)) {
+      return;
+    }
+    const nextId =
+      highlightedTaskId && tasks.some((item) => item.taskId === highlightedTaskId)
+        ? highlightedTaskId
+        : tasks[0]!.taskId;
+    setSelectedTaskId(nextId);
+    void loadTaskDetail(nextId);
+  }, [highlightedTaskId, layoutMode, loadTaskDetail, loading, selectedTaskId, tasks]);
 
   const emitChanged = useCallback(() => {
     selfNotifyRef.current = true;
@@ -891,13 +1027,15 @@ export function BotTasksPanel({
     task: BotTaskRecord,
     nextStatus: "done" | "blocked" | "cancelled" | "pending",
   ) => {
-    if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || mutatingTaskId) return;
+    if (!resolveTaskCanEdit(task) || !actorMemberId || !hostEntry.updateBotTask || mutatingTaskId) {
+      return;
+    }
     const seq = ++lingeringSeqRef.current;
-    const capturedBotId = bot.id;
+    const capturedTargetKey = activeTargetKey;
     const isCurrent = () =>
       mountedRef.current &&
       seq === lingeringSeqRef.current &&
-      prevBotIdRef.current === capturedBotId;
+      activeTargetRef.current === capturedTargetKey;
     setMutatingTaskId(task.taskId);
     try {
       const res = await hostEntry.updateBotTask({
@@ -912,6 +1050,7 @@ export function BotTasksPanel({
         setLingeringNotice({
           taskId: res.task.taskId,
           taskTitle: res.task.title,
+          canEdit: resolveTaskCanEdit(task),
           agents: res.lingeringAgents,
         });
         toast.show(t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }), {
@@ -922,7 +1061,7 @@ export function BotTasksPanel({
       }
       emitChanged();
       await loadTasks({ silent: true });
-      if (expandedTaskId === task.taskId) {
+      if (expandedTaskId === task.taskId || selectedTaskId === task.taskId) {
         void loadTaskDetail(task.taskId, { force: true });
       }
     } catch (error) {
@@ -932,43 +1071,52 @@ export function BotTasksPanel({
         );
       }
     } finally {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         setMutatingTaskId(null);
       }
     }
   };
 
   const runDispatchNow = async (task: BotTaskRecord, ignoreDependencies: boolean) => {
-    if (!canEdit || !actorMemberId || !hostEntry.dispatchBotTask || mutatingTaskId) return;
+    if (
+      !resolveTaskCanEdit(task) ||
+      !actorMemberId ||
+      !hostEntry.dispatchBotTask ||
+      mutatingTaskId
+    ) {
+      return;
+    }
     if (!ignoreDependencies && task.unmetDependencies.length > 0) {
       setConfirmForceDispatchId(task.taskId);
       return;
     }
     setConfirmForceDispatchId(null);
-    const capturedBotId = bot.id;
+    const capturedTargetKey = activeTargetKey;
     setMutatingTaskId(task.taskId);
     try {
       const res = await hostEntry.dispatchBotTask({
         actorMemberId,
         taskId: task.taskId,
-        ...(sourceThreadId ? { threadId: sourceThreadId } : {}),
+        ...(sourceThreadId && bot && task.ownerBotId === bot.id
+          ? { threadId: sourceThreadId }
+          : {}),
         ignoreDependencies,
       });
-      if (!mountedRef.current || prevBotIdRef.current !== capturedBotId) return;
+      if (!mountedRef.current || activeTargetRef.current !== capturedTargetKey) return;
       toast.show(t("bots.tasksToastDispatched"), { variant: "success" });
       emitChanged();
       await loadTasks({ silent: true });
-      if (res.threadId && onSwitchToThread) {
+      if (res.threadId && onSwitchToThread && bot && task.ownerBotId === bot.id) {
         onSwitchToThread(res.threadId);
       }
     } catch (error) {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         toast.error(
           t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
         );
       }
     } finally {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         setMutatingTaskId(null);
       }
     }
@@ -980,9 +1128,16 @@ export function BotTasksPanel({
     criterionId: string,
     nextDone: boolean,
   ) => {
-    if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || togglingCriterionKey) return;
+    if (
+      !resolveTaskCanEdit(task) ||
+      !actorMemberId ||
+      !hostEntry.updateBotTask ||
+      togglingCriterionKey
+    ) {
+      return;
+    }
     const key = `${task.taskId}:${criterionId}`;
-    const capturedBotId = bot.id;
+    const capturedTargetKey = activeTargetKey;
     const capturedEpoch = mutationEpochRef.current;
     setTogglingCriterionKey(key);
     try {
@@ -994,7 +1149,7 @@ export function BotTasksPanel({
       });
       if (
         !mountedRef.current ||
-        prevBotIdRef.current !== capturedBotId ||
+        activeTargetRef.current !== capturedTargetKey ||
         mutationEpochRef.current !== capturedEpoch
       ) {
         return;
@@ -1005,23 +1160,30 @@ export function BotTasksPanel({
         loadTaskDetail(task.taskId, { force: true }),
       ]);
     } catch (error) {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         toast.error(
           t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
         );
       }
     } finally {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         setTogglingCriterionKey((prev) => (prev === key ? null : prev));
       }
     }
   };
 
   const handleSubmitProgressNote = async (task: BotTaskRecord) => {
-    if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || submittingNoteTaskId) return;
+    if (
+      !resolveTaskCanEdit(task) ||
+      !actorMemberId ||
+      !hostEntry.updateBotTask ||
+      submittingNoteTaskId
+    ) {
+      return;
+    }
     const draft = (progressNoteDraftByTaskId[task.taskId] ?? "").trim();
     if (!draft) return;
-    const capturedBotId = bot.id;
+    const capturedTargetKey = activeTargetKey;
     const capturedEpoch = mutationEpochRef.current;
     setSubmittingNoteTaskId(task.taskId);
     try {
@@ -1032,7 +1194,7 @@ export function BotTasksPanel({
       });
       if (
         !mountedRef.current ||
-        prevBotIdRef.current !== capturedBotId ||
+        activeTargetRef.current !== capturedTargetKey ||
         mutationEpochRef.current !== capturedEpoch
       ) {
         return;
@@ -1045,13 +1207,13 @@ export function BotTasksPanel({
         loadTaskDetail(task.taskId, { force: true }),
       ]);
     } catch (error) {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         toast.error(
           t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
         );
       }
     } finally {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         setSubmittingNoteTaskId((prev) => (prev === task.taskId ? null : prev));
       }
     }
@@ -1059,7 +1221,7 @@ export function BotTasksPanel({
 
   const openAttachRootModal = useCallback(
     (task: BotTaskRecord) => {
-      if (!canEdit || !actorMemberId || !hostEntry.updateBotTask) return;
+      if (!resolveTaskCanEdit(task) || !actorMemberId || !hostEntry.updateBotTask) return;
       setAttachModalTask(task);
       setAttachRootTargetId("");
       const localCandidates = tasks.filter(
@@ -1071,11 +1233,12 @@ export function BotTasksPanel({
       setRootCandidates(localCandidates);
       if (!hostEntry.listBotTasks) return;
       const seq = ++attachCandidatesSeqRef.current;
-      const capturedBotId = bot.id;
+      const capturedTargetKey = activeTargetKey;
+      const targetBotId = activeBotId ?? task.ownerBotId;
       void hostEntry
         .listBotTasks({
           actorMemberId,
-          botId: bot.id,
+          botId: targetBotId,
           direction: "received",
           includeClosed: false,
           limit: 50,
@@ -1083,7 +1246,7 @@ export function BotTasksPanel({
         .then((res) => {
           if (
             !mountedRef.current ||
-            prevBotIdRef.current !== capturedBotId ||
+            activeTargetRef.current !== capturedTargetKey ||
             seq !== attachCandidatesSeqRef.current
           ) {
             return;
@@ -1103,15 +1266,15 @@ export function BotTasksPanel({
           // Keep local candidate fallback
         });
     },
-    [actorMemberId, bot.id, canEdit, hostEntry, tasks],
+    [activeBotId, activeTargetKey, actorMemberId, hostEntry, resolveTaskCanEdit, tasks],
   );
 
   const handleConfirmAttachRoot = async () => {
     if (
-      !canEdit ||
+      !attachModalTask ||
+      !resolveTaskCanEdit(attachModalTask) ||
       !actorMemberId ||
       !hostEntry.updateBotTask ||
-      !attachModalTask ||
       attachingTaskId
     ) {
       return;
@@ -1119,7 +1282,7 @@ export function BotTasksPanel({
     const targetParentId = attachRootTargetId.trim();
     if (!targetParentId) return;
     const targetTaskId = attachModalTask.taskId;
-    const capturedBotId = bot.id;
+    const capturedTargetKey = activeTargetKey;
     setAttachingTaskId(targetTaskId);
     try {
       await hostEntry.updateBotTask({
@@ -1127,20 +1290,20 @@ export function BotTasksPanel({
         taskId: targetTaskId,
         parentTaskId: targetParentId,
       });
-      if (!mountedRef.current || prevBotIdRef.current !== capturedBotId) return;
+      if (!mountedRef.current || activeTargetRef.current !== capturedTargetKey) return;
       toast.show(t("bots.tasksAttachRootSuccessToast"), { variant: "success" });
       setAttachModalTask(null);
       setAttachRootTargetId("");
       emitChanged();
       await loadTasks({ silent: true });
     } catch (error) {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         toast.error(
           t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
         );
       }
     } finally {
-      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
+      if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
         setAttachingTaskId(null);
       }
     }
@@ -1150,36 +1313,69 @@ export function BotTasksPanel({
     if (hostEntry.openBotGraph) {
       hostEntry.openBotGraph({
         tab: "topology",
-        focusBotId: bot.id,
+        ...(activeBotId ? { focusBotId: activeBotId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
       });
     } else {
       openHostBotGraph({
         hostId: hostEntry.hostId,
         tab: "topology",
-        focusBotId: bot.id,
+        ...(activeBotId ? { focusBotId: activeBotId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
       });
     }
-  }, [actorMemberId, bot.id, hostEntry]);
+  }, [activeBotId, actorMemberId, hostEntry]);
+
+  const canNavigateToThread = useCallback(
+    (threadId: string | null | undefined, targetBotId?: string | null): boolean => {
+      if (!threadId) return false;
+      const resolvedBotId = targetBotId?.trim() || activeBotId || "";
+      if (activeBotId && resolvedBotId === activeBotId && onSwitchToThread) {
+        return true;
+      }
+      return Boolean(resolvedBotId && hostEntry.hostId);
+    },
+    [activeBotId, hostEntry.hostId, onSwitchToThread],
+  );
 
   const openTaskThread = useCallback(
     (threadId: string, threadBotId?: string | null, threadBotName?: string | null) => {
-      if (threadBotId && threadBotId !== bot.id && hostEntry.hostId) {
+      const resolvedBotId = threadBotId?.trim() || activeBotId || "";
+      if (activeBotId && resolvedBotId === activeBotId && onSwitchToThread) {
+        onSwitchToThread(threadId);
+        return;
+      }
+      if (resolvedBotId && hostEntry.hostId) {
         const resolvedBotName =
-          threadBotName?.trim() || getCachedBotName(hostEntry.hostId, threadBotId) || undefined;
+          threadBotName?.trim() ||
+          botSummaryById.get(resolvedBotId)?.bot.name?.trim() ||
+          getCachedBotName(hostEntry.hostId, resolvedBotId) ||
+          undefined;
         openHostBotWorkbench({
           hostId: hostEntry.hostId,
-          botId: threadBotId,
+          botId: resolvedBotId,
           ...(resolvedBotName ? { botName: resolvedBotName } : {}),
           threadId,
           actorMemberId: actorMemberId ?? undefined,
         });
-        return;
       }
-      onSwitchToThread?.(threadId);
     },
-    [actorMemberId, bot.id, hostEntry.hostId, onSwitchToThread],
+    [activeBotId, actorMemberId, botSummaryById, hostEntry.hostId, onSwitchToThread],
+  );
+
+  const openOwnerBotWorkbench = useCallback(
+    (task: BotTaskRecord) => {
+      const resolvedHostId = hostEntry.hostId?.trim();
+      if (!resolvedHostId || !task.ownerBotId.trim()) return;
+      const resolvedBotName = resolveOwnerBotName(task);
+      openHostBotWorkbench({
+        hostId: resolvedHostId,
+        botId: task.ownerBotId.trim(),
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
+        ...(actorMemberId ? { actorMemberId } : {}),
+      });
+    },
+    [actorMemberId, hostEntry.hostId, resolveOwnerBotName],
   );
 
   const handleJumpToBotTask = useCallback(
@@ -1193,7 +1389,10 @@ export function BotTasksPanel({
       if (!resolvedHostId || !targetBotId.trim() || !targetTaskId.trim()) return;
       const cleanBotId = targetBotId.trim();
       const resolvedBotName =
-        targetBotName?.trim() || getCachedBotName(resolvedHostId, cleanBotId) || undefined;
+        targetBotName?.trim() ||
+        botSummaryById.get(cleanBotId)?.bot.name?.trim() ||
+        getCachedBotName(resolvedHostId, cleanBotId) ||
+        undefined;
       openHostBotWorkbench({
         hostId: resolvedHostId,
         botId: cleanBotId,
@@ -1204,7 +1403,7 @@ export function BotTasksPanel({
         actorMemberId: actorMemberId ?? undefined,
       });
     },
-    [actorMemberId, hostEntry.hostId],
+    [actorMemberId, botSummaryById, hostEntry.hostId],
   );
 
   const handleOpenTaskFlow = useCallback(
@@ -1256,16 +1455,22 @@ export function BotTasksPanel({
     }));
   }, []);
 
-  const toggleTaskDetail = useCallback(
+  const handleSelectOrToggleTask = useCallback(
     (taskId: string) => {
-      if (expandedTaskId === taskId) {
-        setExpandedTaskId(null);
+      if (layoutMode === "drawer") {
+        if (expandedTaskId === taskId) {
+          setExpandedTaskId(null);
+          return;
+        }
+        setExpandedTaskId(taskId);
+        void loadTaskDetail(taskId, { force: true });
         return;
       }
-      setExpandedTaskId(taskId);
+      setSelectedTaskId(taskId);
+      setHighlightedTaskId(taskId);
       void loadTaskDetail(taskId, { force: true });
     },
-    [expandedTaskId, loadTaskDetail],
+    [expandedTaskId, layoutMode, loadTaskDetail],
   );
 
   const urgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
@@ -1350,7 +1555,7 @@ export function BotTasksPanel({
       const statusKey = getAnyBotOrTaskStatusLabelKey(run.status);
       const durText = formatDurationMs(run.durationMs);
       const isFailed = run.status === "failed" || run.status === "canceled";
-      const canJumpBot = Boolean(hostEntry.hostId && run.botId && run.botId !== bot.id);
+      const canJumpBot = Boolean(hostEntry.hostId && run.botId && run.botId !== activeBotId);
       return (
         <View
           key={`${labelKey}:${run.delegationId}`}
@@ -1445,34 +1650,831 @@ export function BotTasksPanel({
       );
     });
 
-  const renderTaskCard = (
-    task: BotTaskRecord,
-    options?: { isLegacyO2?: boolean; groupThreadId?: string | null },
-  ) => {
+  const renderTaskDetailSections = (task: BotTaskRecord) => {
+    const taskCanEdit = resolveTaskCanEdit(task);
+    const detail = taskDetailById[task.taskId];
+    const detailTask = detail?.task ?? task;
+    const detailLoading = detailLoadingTaskId === task.taskId;
+    const detailError = detailErrorByTaskId[task.taskId];
+    const progress = task.progress;
+    const subtree = progress?.subtree;
+    const execTotals = computeExecutionTotals(progress?.execution);
+    const resolvedThreads = resolveTaskLinkedThreads(task, effectiveThreads, archivedThreads);
+    const criteriaItems = normalizeAcceptanceCriteria(detailTask.acceptanceCriteria);
+    const progressNoteEvents = (detail?.events ?? []).filter(
+      (ev) => ev.eventKind === "progress_note",
+    );
+    const reopenEvents = (detail?.events ?? []).filter(isReopenEvent);
+    const inboundRuns = detail?.delegations ?? [];
+    const outboundRuns = detail?.outboundDelegations ?? [];
+    const completedItems = detail?.completedItems ?? [];
+    const noteDraft = progressNoteDraftByTaskId[task.taskId] ?? "";
+
+    return (
+      <>
+        {detailLoading && !detail ? <Loading /> : null}
+        {detailError && !detail ? (
+          <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>{detailError}</Text>
+        ) : null}
+
+        {task.autoCreateSource === "delegation_caller_backfill" ? (
+          <View style={styles.chipLineRow}>
+            <View
+              testID={`bot-task-auto-backfill-${task.taskId}`}
+              style={[
+                styles.metaChip,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("bots.tasksAutoBackfillBadge")}
+              </Text>
+            </View>
+          </View>
+        ) : null}
+
+        {resolvedThreads.length > 1 ? (
+          <View style={styles.chipLineRow}>
+            {resolvedThreads.map((thr) => (
+              <Pressable
+                key={`${task.taskId}:thr:${thr.threadId}`}
+                accessibilityRole="button"
+                onPress={() => openTaskThread(thr.threadId, thr.botId)}
+                style={[
+                  styles.metaChip,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="MessageSquare" size={10} color={theme.colors.accent} />
+                <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
+                  {thr.title}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+
+        <BotTaskDecisionsSection
+          taskId={task.taskId}
+          decisions={detail?.decisions ?? []}
+          canEdit={taskCanEdit}
+          actorMemberId={actorMemberId}
+          hostEntry={hostEntry}
+          theme={theme}
+          onDecisionMutated={(id) => {
+            void Promise.all([loadTaskDetail(id, { force: true }), loadTasks({ silent: true })]);
+          }}
+        />
+
+        {/* Section 1: Self Progress */}
+        <View
+          testID={`bot-task-detail-self-${task.taskId}`}
+          style={[
+            styles.detailSection,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.detailSectionHeader}>
+            <Icon name="ListChecks" size={11} color={theme.colors.accent} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+              {t("bots.tasksSectionSelfProgress")}
+            </Text>
+            {criteriaItems.length > 0 ? (
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("bots.tasksChecklistProgress", {
+                  done: criteriaItems.filter((c) => c.done).length,
+                  total: criteriaItems.length,
+                })}
+              </Text>
+            ) : null}
+          </View>
+
+          {criteriaItems.length > 0 ? (
+            <View style={styles.detailListGap}>
+              {criteriaItems.map((criterion) => {
+                const toggleKey = `${task.taskId}:${criterion.id}`;
+                const toggling = togglingCriterionKey === toggleKey;
+                const rowContent = (
+                  <>
+                    <Icon
+                      name={criterion.done ? "CheckSquare" : "Square"}
+                      size={12}
+                      color={
+                        criterion.done ? theme.colors.statusSuccess : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 11,
+                        color: criterion.done
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.foreground,
+                        textDecorationLine: criterion.done ? "line-through" : "none",
+                      }}
+                    >
+                      {criterion.text}
+                    </Text>
+                  </>
+                );
+                if (taskCanEdit && actorMemberId && hostEntry.updateBotTask) {
+                  return (
+                    <Pressable
+                      key={criterion.id}
+                      testID={`bot-task-criterion-toggle-${task.taskId}-${criterion.id}`}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: criterion.done }}
+                      disabled={Boolean(togglingCriterionKey)}
+                      onPress={() =>
+                        void handleToggleCriterion(
+                          detailTask,
+                          criteriaItems,
+                          criterion.id,
+                          !criterion.done,
+                        )
+                      }
+                      style={[styles.criterionRow, { opacity: toggling ? 0.5 : 1 }]}
+                    >
+                      {rowContent}
+                    </Pressable>
+                  );
+                }
+                return (
+                  <View key={criterion.id} style={styles.criterionRow}>
+                    {rowContent}
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {progressNoteEvents.length > 0 ? (
+            <View style={styles.detailListGap}>
+              {progressNoteEvents.map((ev) => (
+                <View
+                  key={ev.eventId}
+                  style={[
+                    styles.noteRow,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+                    {ev.summary}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {formatShortTime(ev.createdAt)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {progressNoteEvents.length === 0 && progress?.self.lastNote ? (
+            <View
+              style={[
+                styles.noteRow,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+                {progress.self.lastNote.text}
+              </Text>
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {formatShortTime(progress.self.lastNote.at)}
+              </Text>
+            </View>
+          ) : null}
+
+          {criteriaItems.length === 0 &&
+          progressNoteEvents.length === 0 &&
+          !progress?.self.lastNote ? (
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptySelf")}
+            </Text>
+          ) : null}
+
+          {taskCanEdit && actorMemberId && hostEntry.updateBotTask ? (
+            <View style={styles.noteInputRow}>
+              <TextInput
+                testID={`bot-task-progress-note-input-${task.taskId}`}
+                value={noteDraft}
+                onChangeText={(next) =>
+                  setProgressNoteDraftByTaskId((prev) => ({ ...prev, [task.taskId]: next }))
+                }
+                placeholder={t("bots.tasksProgressNotePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.noteInput,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+                {...(Platform.OS === "web"
+                  ? ({
+                      onCompositionStart: () => setNoteComposingTaskId(task.taskId),
+                      onCompositionEnd: () =>
+                        setNoteComposingTaskId((prev) => (prev === task.taskId ? null : prev)),
+                    } as Record<string, unknown>)
+                  : {})}
+              />
+              <Pressable
+                testID={`bot-task-progress-note-submit-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={
+                  !noteDraft.trim() ||
+                  submittingNoteTaskId === task.taskId ||
+                  noteComposingTaskId === task.taskId
+                }
+                onPress={() => void handleSubmitProgressNote(task)}
+                style={[
+                  styles.actionBtn,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                    opacity: !noteDraft.trim() || submittingNoteTaskId === task.taskId ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Send" size={10} color={accentFg} />
+                <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
+                  {t("bots.tasksProgressNoteAction")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+
+        {/* Section 2: Subtree Progress */}
+        <View
+          testID={`bot-task-detail-subtree-${task.taskId}`}
+          style={[
+            styles.detailSection,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.detailSectionHeader}>
+            <Icon name="Layers" size={11} color={theme.colors.accent} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+              {t("bots.tasksSectionSubtreeProgress")}
+            </Text>
+            {subtree && subtree.total > 0 ? (
+              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {t("bots.tasksProgressSummary", {
+                  done: subtree.done,
+                  total: subtree.effectiveTotal,
+                  execDone: execTotals.done,
+                  execTotal: execTotals.total,
+                })}
+              </Text>
+            ) : null}
+          </View>
+
+          {subtree && subtree.blockedReasons.length > 0 ? (
+            <View style={styles.detailListGap}>
+              {subtree.blockedReasons.map((blocker) => (
+                <View
+                  key={blocker.taskId}
+                  style={[
+                    styles.noteRow,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.statusDanger,
+                    },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+                  <Text
+                    numberOfLines={2}
+                    style={{ flex: 1, fontSize: 10, color: theme.colors.statusDanger }}
+                  >
+                    {`${blocker.ownerBotName} · ${blocker.title}: ${blocker.reason}`}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {subtree && subtree.blockedReasons.length === 0 && subtree.blocked > 0 ? (
+            <Text style={{ fontSize: 10, color: theme.colors.statusDanger }}>
+              {t("bots.tasksSubtreeBlockedCount", { count: subtree.blocked })}
+            </Text>
+          ) : null}
+
+          {detail && detail.childTasks.length > 0 ? (
+            <View style={styles.detailListGap}>
+              {detail.childTasks.map((child) => {
+                const childTone = getBotTaskStatusTone(child.status, theme);
+                const canJumpChild = Boolean(
+                  hostEntry.hostId && child.ownerBotId !== (activeBotId ?? task.ownerBotId),
+                );
+                return (
+                  <View
+                    key={child.taskId}
+                    style={[
+                      styles.childRow,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={[styles.statusDot, { backgroundColor: childTone }]} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ flex: 1, fontSize: 11, color: theme.colors.foreground }}
+                    >
+                      {child.title}
+                    </Text>
+                    <Text style={{ fontSize: 10, color: childTone }}>
+                      {t(getBotTaskStatusLabelKey(child.status))}
+                    </Text>
+                    {canJumpChild ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() =>
+                          handleJumpToBotTask(child.ownerBotId, child.taskId, "received")
+                        }
+                        style={[
+                          styles.jumpBtn,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon name="ArrowUpRight" size={10} color={theme.colors.accent} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ) : (
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptySubtree")}
+            </Text>
+          )}
+        </View>
+
+        {/* Section 3: Completed Items */}
+        <View
+          testID={`bot-task-detail-completed-${task.taskId}`}
+          style={[
+            styles.detailSection,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.detailSectionHeader}>
+            <Icon name="CheckSquare" size={11} color={theme.colors.statusSuccess} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+              {t("bots.tasksSectionCompletedItems")}
+            </Text>
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {`(${completedItems.length})`}
+            </Text>
+          </View>
+          {completedItems.length > 0 ? (
+            <View style={styles.detailListGap}>{completedItems.map(renderCompletedItemRow)}</View>
+          ) : (
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksDetailEmptyCompleted")}
+            </Text>
+          )}
+        </View>
+
+        {/* Delegation Runs */}
+        {inboundRuns.length > 0 || outboundRuns.length > 0 ? (
+          <View
+            testID={`bot-task-detail-delegations-${task.taskId}`}
+            style={[
+              styles.detailSection,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <View style={styles.detailSectionHeader}>
+              <Icon name="ArrowRightLeft" size={11} color={theme.colors.accent} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                {t("bots.tasksDelegationRunsSection")}
+              </Text>
+            </View>
+            <View style={styles.detailListGap}>
+              {renderDelegationRunList(inboundRuns, "bots.tasksDelegationInboundLabel")}
+              {renderDelegationRunList(outboundRuns, "bots.tasksDelegationOutboundLabel")}
+            </View>
+          </View>
+        ) : null}
+
+        {/* Reopen History */}
+        {reopenEvents.length > 0 ? (
+          <View
+            testID={`bot-task-detail-reopens-${task.taskId}`}
+            style={[
+              styles.detailSection,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <View style={styles.detailSectionHeader}>
+              <Icon name="RotateCcw" size={11} color={theme.colors.statusWarning} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                {t("bots.tasksSectionReopenHistory")}
+              </Text>
+            </View>
+            <View style={styles.detailListGap}>
+              {reopenEvents.map((ev) => (
+                <View
+                  key={ev.eventId}
+                  style={[
+                    styles.noteRow,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foreground }}>
+                    {ev.summary}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {formatShortTime(ev.createdAt)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        ) : null}
+      </>
+    );
+  };
+
+  const renderStandaloneDetailPane = (task: BotTaskRecord) => {
+    const taskCanEdit = resolveTaskCanEdit(task);
     const isClosed = task.status === "done" || task.status === "cancelled";
-    const isDriftAlert = !isClosed && task.driftState === "needs_review";
-    const isPendingConfirm = !isClosed && task.driftState === "pending_confirm";
-    const totalPendingPerms = !isClosed ? countBotTaskPendingPermissions(task) : 0;
-    const hasPendingPermission = totalPendingPerms > 0;
-    const isFocused = highlightedTaskId === task.taskId;
     const isBusy = mutatingTaskId === task.taskId;
     const isConfirmingForce = confirmForceDispatchId === task.taskId;
-    const isMenuOpen = openMenuTaskId === task.taskId;
-    const isExpanded = expandedTaskId === task.taskId;
     const statusTone = getBotTaskStatusTone(task.status, theme);
     const runtimeChip = resolveRuntimeChip(task, theme);
     const primaryRuntimeChip =
       !isClosed && runtimeChip && runtimeChip.labelKey !== "bots.tasksRuntimeBadgeSettled"
         ? runtimeChip
         : null;
-    const resolvedThreads = resolveTaskLinkedThreads(task, threads, archivedThreads);
+    const ownerBotName = resolveOwnerBotName(task);
+    const threadTargetBotId = task.sourceThread?.botId ?? task.ownerBotId;
+    const canOpenThread = canNavigateToThread(task.sourceThreadId, threadTargetBotId);
+    const warningTintBg = withColorAlpha(theme.colors.statusWarning, 0.13);
+    const warningTintBorder = withColorAlpha(theme.colors.statusWarning, 0.28);
+
+    return (
+      <View testID={`bot-tasks-detail-pane-${task.taskId}`} style={styles.detailPaneRoot}>
+        <View
+          style={[
+            styles.detailHeaderCard,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.taskTopRow}>
+            <Text style={[styles.detailHeaderTitle, { color: theme.colors.foreground }]}>
+              {task.title}
+            </Text>
+            <View style={styles.badgeGroup}>
+              {primaryRuntimeChip ? (
+                <View
+                  style={[
+                    styles.runtimeBadge,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: primaryRuntimeChip.color,
+                    },
+                  ]}
+                >
+                  <View style={[styles.statusDot, { backgroundColor: primaryRuntimeChip.color }]} />
+                  <Text
+                    style={{ fontSize: 10, fontWeight: "500", color: primaryRuntimeChip.color }}
+                  >
+                    {t(primaryRuntimeChip.labelKey, { count: primaryRuntimeChip.count })}
+                  </Text>
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.miniBadge,
+                    { backgroundColor: theme.colors.surface0, borderColor: statusTone },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: statusTone }}>
+                    {t(getBotTaskStatusLabelKey(task.status))}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </View>
+
+          <View style={styles.chipLineRow}>
+            {hostEntry.hostId ? (
+              <Pressable
+                testID={`bot-tasks-detail-open-workbench-${task.taskId}`}
+                accessibilityRole="button"
+                accessibilityLabel={t("bots.tasksOpenBotWorkbenchA11y", { name: ownerBotName })}
+                onPress={() => openOwnerBotWorkbench(task)}
+                style={[
+                  styles.metaChip,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Bot" size={10} color={theme.colors.accent} />
+                <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
+                  {ownerBotName}
+                </Text>
+                <Icon name="ArrowUpRight" size={10} color={theme.colors.accent} />
+              </Pressable>
+            ) : (
+              <View
+                style={[
+                  styles.metaChip,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Bot" size={10} color={theme.colors.foregroundMuted} />
+                <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
+                  {ownerBotName}
+                </Text>
+              </View>
+            )}
+            <BotTaskDecisionChip
+              taskId={task.taskId}
+              summary={task.autoDecisionSummary}
+              theme={theme}
+            />
+          </View>
+
+          {task.summary ? (
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 18 }}>
+              {task.summary}
+            </Text>
+          ) : null}
+
+          {(task.status === "blocked" || task.status === "waiting") && task.blockedReason ? (
+            <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>
+              {t("bots.tasksBlockedLabel", { reason: task.blockedReason })}
+            </Text>
+          ) : null}
+
+          <View style={styles.actionRow}>
+            {taskCanEdit && task.status === "pending" && hostEntry.dispatchBotTask ? (
+              <Pressable
+                testID={`bot-tasks-detail-dispatch-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void runDispatchNow(task, false)}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                    opacity: isBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Play" size={11} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                  {t("bots.tasksDispatchNowAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {canOpenThread && task.sourceThreadId ? (
+              <Pressable
+                testID={`bot-tasks-detail-open-thread-${task.taskId}`}
+                accessibilityRole="button"
+                onPress={() => openTaskThread(task.sourceThreadId!, threadTargetBotId)}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("bots.tasksOpenThreadAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              testID={`bot-tasks-detail-open-flow-${task.taskId}`}
+              accessibilityRole="button"
+              onPress={() => handleOpenTaskFlow(task)}
+              style={[
+                styles.actionBtn,
+                webNoOutlineStyle,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+              <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                {t("bots.tasksOpenFlowAction")}
+              </Text>
+            </Pressable>
+
+            {taskCanEdit && hostEntry.updateBotTask ? (
+              <Pressable
+                testID={`bot-tasks-detail-edit-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => {
+                  setEditingTask(task);
+                  setEditorOpen(true);
+                }}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Pencil" size={11} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("bots.tasksEditAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed ? (
+              <Pressable
+                testID={`bot-tasks-detail-done-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void runTaskStatusUpdate(task, "done")}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  {
+                    backgroundColor: theme.colors.statusSuccess,
+                    borderColor: theme.colors.statusSuccess,
+                    opacity: isBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Check" size={11} color={successFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: successFg }}>
+                  {t("bots.tasksMarkDoneAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed && task.status !== "blocked" ? (
+              <Pressable
+                testID={`bot-tasks-detail-blocked-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void runTaskStatusUpdate(task, "blocked")}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Ban" size={11} color={theme.colors.statusDanger} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("bots.tasksMarkBlockedAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {taskCanEdit && hostEntry.updateBotTask && isClosed ? (
+              <Pressable
+                testID={`bot-tasks-detail-reopen-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void runTaskStatusUpdate(task, "pending")}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="RotateCcw" size={11} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("bots.tasksReopenAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed ? (
+              <Pressable
+                testID={`bot-tasks-detail-cancel-btn-${task.taskId}`}
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void runTaskStatusUpdate(task, "cancelled")}
+                style={[
+                  styles.actionBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {t("bots.tasksCancelAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {taskCanEdit && isConfirmingForce ? (
+            <View
+              testID={`bot-task-force-confirm-${task.taskId}`}
+              style={[
+                styles.driftBox,
+                {
+                  backgroundColor: warningTintBg,
+                  borderColor: warningTintBorder,
+                },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                {translateCount(
+                  t,
+                  task.unmetDependencies.length,
+                  "bots.tasksConfirmForceDispatchTitleOne",
+                  "bots.tasksConfirmForceDispatchTitle",
+                )}
+              </Text>
+              <View style={styles.actionRow}>
+                <Pressable
+                  testID={`bot-task-force-confirm-yes-${task.taskId}`}
+                  accessibilityRole="button"
+                  disabled={isBusy}
+                  onPress={() => void runDispatchNow(task, true)}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.statusWarning,
+                      borderColor: theme.colors.statusWarning,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: warningFg }}>
+                    {t("bots.tasksConfirmForceDispatchAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setConfirmForceDispatchId(null)}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("bots.cancelAction")}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+
+        {renderTaskDetailSections(task)}
+      </View>
+    );
+  };
+
+  const renderTaskCard = (
+    task: BotTaskRecord,
+    options?: { isLegacyO2?: boolean; groupThreadId?: string | null },
+  ) => {
+    const taskCanEdit = resolveTaskCanEdit(task);
+    const isClosed = task.status === "done" || task.status === "cancelled";
+    const isDriftAlert = !isClosed && task.driftState === "needs_review";
+    const isPendingConfirm = !isClosed && task.driftState === "pending_confirm";
+    const totalPendingPerms = !isClosed ? countBotTaskPendingPermissions(task) : 0;
+    const hasPendingPermission = totalPendingPerms > 0;
+    const isSelected = layoutMode !== "drawer" && selectedTaskId === task.taskId;
+    const isFocused = highlightedTaskId === task.taskId || isSelected;
+    const isBusy = mutatingTaskId === task.taskId;
+    const isConfirmingForce = confirmForceDispatchId === task.taskId;
+    const isMenuOpen = openMenuTaskId === task.taskId;
+    const isExpanded = layoutMode === "drawer" && expandedTaskId === task.taskId;
+    const statusTone = getBotTaskStatusTone(task.status, theme);
+    const runtimeChip = resolveRuntimeChip(task, theme);
+    const primaryRuntimeChip =
+      !isClosed && runtimeChip && runtimeChip.labelKey !== "bots.tasksRuntimeBadgeSettled"
+        ? runtimeChip
+        : null;
+    const resolvedThreads = resolveTaskLinkedThreads(task, effectiveThreads, archivedThreads);
     const showBlocker =
       (task.status === "blocked" || task.status === "waiting") && Boolean(task.blockedReason);
 
     const detail = taskDetailById[task.taskId];
-    const detailTask = detail?.task ?? task;
-    const detailLoading = detailLoadingTaskId === task.taskId;
-    const detailError = detailErrorByTaskId[task.taskId];
+    const ownerBotName = resolveOwnerBotName(task);
 
     const primaryExecutorKind: BotTaskExecutorKind = task.executorKind ?? "self";
     const executorMeta = getExecutorMeta(primaryExecutorKind);
@@ -1503,23 +2505,14 @@ export function BotTasksPanel({
           !subtree?.stuck &&
           subtree.done > 0),
       );
-    const callerBotId = resolveCallerBotId(task, bot.id);
-    const outboundTarget = resolveOutboundTarget(task, bot.id, detail);
+    const selfBotId = activeBotId ?? task.ownerBotId;
+    const callerBotId = resolveCallerBotId(task, selfBotId);
+    const outboundTarget = resolveOutboundTarget(task, selfBotId, detail);
     const showAttachRootBtn =
       Boolean(options?.isLegacyO2) &&
-      canEdit &&
+      taskCanEdit &&
       Boolean(actorMemberId) &&
       Boolean(hostEntry.updateBotTask);
-
-    const criteriaItems = normalizeAcceptanceCriteria(detailTask.acceptanceCriteria);
-    const progressNoteEvents = (detail?.events ?? []).filter(
-      (ev) => ev.eventKind === "progress_note",
-    );
-    const reopenEvents = (detail?.events ?? []).filter(isReopenEvent);
-    const inboundRuns = detail?.delegations ?? [];
-    const outboundRuns = detail?.outboundDelegations ?? [];
-    const completedItems = detail?.completedItems ?? [];
-    const noteDraft = progressNoteDraftByTaskId[task.taskId] ?? "";
 
     const cardBorderColor = isFocused ? theme.colors.accent : theme.colors.border;
     let cardLeftAccentColor = statusTone;
@@ -1538,13 +2531,8 @@ export function BotTasksPanel({
     const warningTintBg = withColorAlpha(theme.colors.statusWarning, 0.13);
     const warningTintBorder = withColorAlpha(theme.colors.statusWarning, 0.28);
 
-    const canOpenSourceThread = Boolean(
-      task.sourceThreadId &&
-      (onSwitchToThread ||
-        (task.sourceThread?.botId &&
-          task.sourceThread.botId !== bot.id &&
-          Boolean(hostEntry.hostId))),
-    );
+    const sourceThreadBotId = task.sourceThread?.botId ?? task.ownerBotId;
+    const canOpenSourceThread = canNavigateToThread(task.sourceThreadId, sourceThreadBotId);
     const showInlineOpenThreadBtn =
       !isDriftAlert &&
       !isPendingConfirm &&
@@ -1558,7 +2546,7 @@ export function BotTasksPanel({
       if (isDriftAlert || isPendingConfirm || hasPendingPermission || isClosed) return null;
 
       if (task.status === "pending") {
-        if (!canEdit || !hostEntry.dispatchBotTask) return null;
+        if (!taskCanEdit || !hostEntry.dispatchBotTask) return null;
         return (
           <View style={styles.actionRow}>
             <Pressable
@@ -1606,15 +2594,25 @@ export function BotTasksPanel({
             testID={`bot-task-expand-btn-${task.taskId}`}
             accessibilityRole="button"
             accessibilityLabel={t("bots.tasksDetailExpandA11y", { title: task.title })}
-            accessibilityState={{ expanded: isExpanded }}
-            onPress={() => toggleTaskDetail(task.taskId)}
+            accessibilityState={
+              layoutMode === "drawer" ? { expanded: isExpanded } : { selected: isSelected }
+            }
+            onPress={() => handleSelectOrToggleTask(task.taskId)}
             style={styles.expandTitleBtn}
           >
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={12}
-              color={theme.colors.foregroundMuted}
-            />
+            {layoutMode === "drawer" ? (
+              <Icon
+                name={isExpanded ? "ChevronDown" : "ChevronRight"}
+                size={12}
+                color={theme.colors.foregroundMuted}
+              />
+            ) : (
+              <Icon
+                name="ChevronRight"
+                size={12}
+                color={isSelected ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+            )}
             <Text numberOfLines={2} style={[styles.taskTitle, { color: theme.colors.foreground }]}>
               {task.title}
             </Text>
@@ -1675,6 +2673,21 @@ export function BotTasksPanel({
         </View>
 
         <View style={styles.chipLineRow}>
+          {isAllBotsMode ? (
+            <View
+              testID={`bot-task-owner-bot-badge-${task.taskId}`}
+              style={[
+                styles.metaChip,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Bot" size={10} color={theme.colors.accent} />
+              <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
+                {ownerBotName}
+              </Text>
+            </View>
+          ) : null}
+
           <View
             testID={`bot-task-executor-badge-${task.taskId}`}
             style={[
@@ -1786,7 +2799,7 @@ export function BotTasksPanel({
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
             ]}
           >
-            {canEdit && hostEntry.updateBotTask ? (
+            {taskCanEdit && hostEntry.updateBotTask ? (
               <Pressable
                 testID={`bot-task-edit-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -1808,7 +2821,7 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {canEdit && hostEntry.updateBotTask ? (
+            {taskCanEdit && hostEntry.updateBotTask ? (
               <Pressable
                 testID={`bot-task-bind-thread-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -1848,7 +2861,7 @@ export function BotTasksPanel({
               </Text>
             </Pressable>
 
-            {canEdit && hostEntry.updateBotTask && !isClosed ? (
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed ? (
               <Pressable
                 testID={`bot-task-menu-done-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -1869,7 +2882,7 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {canEdit && hostEntry.updateBotTask && !isClosed && task.status !== "blocked" ? (
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed && task.status !== "blocked" ? (
               <Pressable
                 testID={`bot-task-menu-blocked-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -1890,7 +2903,7 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {canEdit && hostEntry.updateBotTask && isClosed ? (
+            {taskCanEdit && hostEntry.updateBotTask && isClosed ? (
               <Pressable
                 testID={`bot-task-reopen-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -1911,7 +2924,7 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {canEdit && hostEntry.updateBotTask && !isClosed ? (
+            {taskCanEdit && hostEntry.updateBotTask && !isClosed ? (
               <Pressable
                 testID={`bot-task-cancel-btn-${task.taskId}`}
                 accessibilityRole="button"
@@ -2073,7 +3086,7 @@ export function BotTasksPanel({
               <Pressable
                 testID={`bot-task-child-subtree-chip-${task.taskId}`}
                 accessibilityRole="button"
-                onPress={() => toggleTaskDetail(task.taskId)}
+                onPress={() => handleSelectOrToggleTask(task.taskId)}
                 style={[
                   styles.metaChip,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.accent },
@@ -2170,13 +3183,17 @@ export function BotTasksPanel({
                   ) : null}
                 </>
               );
-              const isCrossBotThread = Boolean(primaryThr.botId !== bot.id && hostEntry.hostId);
-              return isCrossBotThread || onSwitchToThread ? (
+              const threadTargetBotId = primaryThr.botId || task.ownerBotId;
+              const canOpenLinkedThread = canNavigateToThread(
+                primaryThr.threadId,
+                threadTargetBotId,
+              );
+              return canOpenLinkedThread ? (
                 <Pressable
                   testID={`bot-task-linked-thread-${task.taskId}`}
                   accessibilityRole="button"
                   hitSlop={4}
-                  onPress={() => openTaskThread(primaryThr.threadId, primaryThr.botId)}
+                  onPress={() => openTaskThread(primaryThr.threadId, threadTargetBotId)}
                   style={[
                     styles.linkedThreadBar,
                     {
@@ -2268,7 +3285,7 @@ export function BotTasksPanel({
               <Pressable
                 testID={`bot-task-open-thread-${task.taskId}`}
                 accessibilityRole="button"
-                onPress={() => openTaskThread(task.sourceThreadId!, task.sourceThread?.botId)}
+                onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
                 style={[
                   styles.jumpBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2313,11 +3330,11 @@ export function BotTasksPanel({
               </Text>
             </View>
             <View style={styles.actionRow}>
-              {task.sourceThreadId && onSwitchToThread ? (
+              {canOpenSourceThread && task.sourceThreadId ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -2380,7 +3397,7 @@ export function BotTasksPanel({
               </Text>
             </View>
             <View style={styles.actionRow}>
-              {canEdit && hostEntry.updateBotTask ? (
+              {taskCanEdit && hostEntry.updateBotTask ? (
                 <Pressable
                   testID={`bot-task-drift-done-${task.taskId}`}
                   accessibilityRole="button"
@@ -2401,15 +3418,11 @@ export function BotTasksPanel({
                   </Text>
                 </Pressable>
               ) : null}
-              {task.sourceThreadId &&
-              (onSwitchToThread ||
-                (task.sourceThread?.botId &&
-                  task.sourceThread.botId !== bot.id &&
-                  Boolean(hostEntry.hostId))) ? (
+              {canOpenSourceThread && task.sourceThreadId ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => openTaskThread(task.sourceThreadId!, task.sourceThread?.botId)}
+                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -2455,7 +3468,7 @@ export function BotTasksPanel({
               </Text>
             </View>
             <View style={styles.actionRow}>
-              {canEdit && hostEntry.updateBotTask ? (
+              {taskCanEdit && hostEntry.updateBotTask ? (
                 <Pressable
                   testID={`bot-task-confirm-done-${task.taskId}`}
                   accessibilityRole="button"
@@ -2476,11 +3489,11 @@ export function BotTasksPanel({
                   </Text>
                 </Pressable>
               ) : null}
-              {task.sourceThreadId && onSwitchToThread ? (
+              {canOpenSourceThread && task.sourceThreadId ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -2499,7 +3512,7 @@ export function BotTasksPanel({
           </View>
         ) : null}
 
-        {canEdit && isConfirmingForce ? (
+        {taskCanEdit && isConfirmingForce ? (
           <View
             testID={`bot-task-force-confirm-${task.taskId}`}
             style={[
@@ -2562,459 +3575,25 @@ export function BotTasksPanel({
             testID={`bot-task-detail-${task.taskId}`}
             style={[styles.detailContainer, { borderTopColor: theme.colors.border }]}
           >
-            {detailLoading && !detail ? <Loading /> : null}
-            {detailError && !detail ? (
-              <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>{detailError}</Text>
-            ) : null}
-
-            {task.autoCreateSource === "delegation_caller_backfill" ? (
-              <View style={styles.chipLineRow}>
-                <View
-                  testID={`bot-task-auto-backfill-${task.taskId}`}
-                  style={[
-                    styles.metaChip,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {t("bots.tasksAutoBackfillBadge")}
-                  </Text>
-                </View>
-              </View>
-            ) : null}
-
-            {resolvedThreads.length > 1 ? (
-              <View style={styles.chipLineRow}>
-                {resolvedThreads.map((thr) => (
-                  <Pressable
-                    key={`${task.taskId}:thr:${thr.threadId}`}
-                    accessibilityRole="button"
-                    onPress={() => openTaskThread(thr.threadId, thr.botId)}
-                    style={[
-                      styles.metaChip,
-                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Icon name="MessageSquare" size={10} color={theme.colors.accent} />
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 10, color: theme.colors.foreground }}
-                    >
-                      {thr.title}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
-
-            <BotTaskDecisionsSection
-              taskId={task.taskId}
-              decisions={detail?.decisions ?? []}
-              canEdit={canEdit && (taskCanEditById[task.taskId] ?? true)}
-              actorMemberId={actorMemberId}
-              hostEntry={hostEntry}
-              theme={theme}
-              onDecisionMutated={(id) => {
-                void Promise.all([
-                  loadTaskDetail(id, { force: true }),
-                  loadTasks({ silent: true }),
-                ]);
-              }}
-            />
-
-            {/* Section 1: Self Progress */}
-            <View
-              testID={`bot-task-detail-self-${task.taskId}`}
-              style={[
-                styles.detailSection,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.detailSectionHeader}>
-                <Icon name="ListChecks" size={11} color={theme.colors.accent} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                  {t("bots.tasksSectionSelfProgress")}
-                </Text>
-                {criteriaItems.length > 0 ? (
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {t("bots.tasksChecklistProgress", {
-                      done: criteriaItems.filter((c) => c.done).length,
-                      total: criteriaItems.length,
-                    })}
-                  </Text>
-                ) : null}
-              </View>
-
-              {criteriaItems.length > 0 ? (
-                <View style={styles.detailListGap}>
-                  {criteriaItems.map((criterion) => {
-                    const toggleKey = `${task.taskId}:${criterion.id}`;
-                    const toggling = togglingCriterionKey === toggleKey;
-                    const rowContent = (
-                      <>
-                        <Icon
-                          name={criterion.done ? "CheckSquare" : "Square"}
-                          size={12}
-                          color={
-                            criterion.done
-                              ? theme.colors.statusSuccess
-                              : theme.colors.foregroundMuted
-                          }
-                        />
-                        <Text
-                          style={{
-                            flex: 1,
-                            fontSize: 11,
-                            color: criterion.done
-                              ? theme.colors.foregroundMuted
-                              : theme.colors.foreground,
-                            textDecorationLine: criterion.done ? "line-through" : "none",
-                          }}
-                        >
-                          {criterion.text}
-                        </Text>
-                      </>
-                    );
-                    if (canEdit && actorMemberId && hostEntry.updateBotTask) {
-                      return (
-                        <Pressable
-                          key={criterion.id}
-                          testID={`bot-task-criterion-toggle-${task.taskId}-${criterion.id}`}
-                          accessibilityRole="checkbox"
-                          accessibilityState={{ checked: criterion.done }}
-                          disabled={Boolean(togglingCriterionKey)}
-                          onPress={() =>
-                            void handleToggleCriterion(
-                              detailTask,
-                              criteriaItems,
-                              criterion.id,
-                              !criterion.done,
-                            )
-                          }
-                          style={[styles.criterionRow, { opacity: toggling ? 0.5 : 1 }]}
-                        >
-                          {rowContent}
-                        </Pressable>
-                      );
-                    }
-                    return (
-                      <View key={criterion.id} style={styles.criterionRow}>
-                        {rowContent}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {progressNoteEvents.length > 0 ? (
-                <View style={styles.detailListGap}>
-                  {progressNoteEvents.map((ev) => (
-                    <View
-                      key={ev.eventId}
-                      style={[
-                        styles.noteRow,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
-                        {ev.summary}
-                      </Text>
-                      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                        {formatShortTime(ev.createdAt)}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-
-              {progressNoteEvents.length === 0 && progress?.self.lastNote ? (
-                <View
-                  style={[
-                    styles.noteRow,
-                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
-                    {progress.self.lastNote.text}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {formatShortTime(progress.self.lastNote.at)}
-                  </Text>
-                </View>
-              ) : null}
-
-              {criteriaItems.length === 0 &&
-              progressNoteEvents.length === 0 &&
-              !progress?.self.lastNote ? (
-                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.tasksDetailEmptySelf")}
-                </Text>
-              ) : null}
-
-              {canEdit && actorMemberId && hostEntry.updateBotTask ? (
-                <View style={styles.noteInputRow}>
-                  <TextInput
-                    testID={`bot-task-progress-note-input-${task.taskId}`}
-                    value={noteDraft}
-                    onChangeText={(next) =>
-                      setProgressNoteDraftByTaskId((prev) => ({ ...prev, [task.taskId]: next }))
-                    }
-                    placeholder={t("bots.tasksProgressNotePlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.noteInput,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                    {...(Platform.OS === "web"
-                      ? ({
-                          onCompositionStart: () => setNoteComposingTaskId(task.taskId),
-                          onCompositionEnd: () =>
-                            setNoteComposingTaskId((prev) => (prev === task.taskId ? null : prev)),
-                        } as Record<string, unknown>)
-                      : {})}
-                  />
-                  <Pressable
-                    testID={`bot-task-progress-note-submit-${task.taskId}`}
-                    accessibilityRole="button"
-                    disabled={
-                      !noteDraft.trim() ||
-                      submittingNoteTaskId === task.taskId ||
-                      noteComposingTaskId === task.taskId
-                    }
-                    onPress={() => void handleSubmitProgressNote(task)}
-                    style={[
-                      styles.actionBtn,
-                      {
-                        backgroundColor: theme.colors.accent,
-                        borderColor: theme.colors.accent,
-                        opacity:
-                          !noteDraft.trim() || submittingNoteTaskId === task.taskId ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Icon name="Send" size={10} color={accentFg} />
-                    <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
-                      {t("bots.tasksProgressNoteAction")}
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : null}
-            </View>
-
-            {/* Section 2: Subtree Progress */}
-            <View
-              testID={`bot-task-detail-subtree-${task.taskId}`}
-              style={[
-                styles.detailSection,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.detailSectionHeader}>
-                <Icon name="Layers" size={11} color={theme.colors.accent} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                  {t("bots.tasksSectionSubtreeProgress")}
-                </Text>
-                {subtree && subtree.total > 0 ? (
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {t("bots.tasksProgressSummary", {
-                      done: subtree.done,
-                      total: subtree.effectiveTotal,
-                      execDone: execTotals.done,
-                      execTotal: execTotals.total,
-                    })}
-                  </Text>
-                ) : null}
-              </View>
-
-              {subtree && subtree.blockedReasons.length > 0 ? (
-                <View style={styles.detailListGap}>
-                  {subtree.blockedReasons.map((blocker) => (
-                    <View
-                      key={blocker.taskId}
-                      style={[
-                        styles.noteRow,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.statusDanger,
-                        },
-                      ]}
-                    >
-                      <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
-                      <Text
-                        numberOfLines={2}
-                        style={{ flex: 1, fontSize: 10, color: theme.colors.statusDanger }}
-                      >
-                        {`${blocker.ownerBotName} · ${blocker.title}: ${blocker.reason}`}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-
-              {subtree && subtree.blockedReasons.length === 0 && subtree.blocked > 0 ? (
-                <Text style={{ fontSize: 10, color: theme.colors.statusDanger }}>
-                  {t("bots.tasksSubtreeBlockedCount", { count: subtree.blocked })}
-                </Text>
-              ) : null}
-
-              {detail && detail.childTasks.length > 0 ? (
-                <View style={styles.detailListGap}>
-                  {detail.childTasks.map((child) => {
-                    const childTone = getBotTaskStatusTone(child.status, theme);
-                    const canJumpChild = Boolean(hostEntry.hostId && child.ownerBotId !== bot.id);
-                    return (
-                      <View
-                        key={child.taskId}
-                        style={[
-                          styles.childRow,
-                          {
-                            backgroundColor: theme.colors.surface1,
-                            borderColor: theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <View style={[styles.statusDot, { backgroundColor: childTone }]} />
-                        <Text
-                          numberOfLines={1}
-                          style={{ flex: 1, fontSize: 11, color: theme.colors.foreground }}
-                        >
-                          {child.title}
-                        </Text>
-                        <Text style={{ fontSize: 10, color: childTone }}>
-                          {t(getBotTaskStatusLabelKey(child.status))}
-                        </Text>
-                        {canJumpChild ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() =>
-                              handleJumpToBotTask(child.ownerBotId, child.taskId, "received")
-                            }
-                            style={[
-                              styles.jumpBtn,
-                              {
-                                backgroundColor: theme.colors.surface0,
-                                borderColor: theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Icon name="ArrowUpRight" size={10} color={theme.colors.accent} />
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : (
-                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.tasksDetailEmptySubtree")}
-                </Text>
-              )}
-            </View>
-
-            {/* Section 3: Completed Items */}
-            <View
-              testID={`bot-task-detail-completed-${task.taskId}`}
-              style={[
-                styles.detailSection,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.detailSectionHeader}>
-                <Icon name="CheckSquare" size={11} color={theme.colors.statusSuccess} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                  {t("bots.tasksSectionCompletedItems")}
-                </Text>
-                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {`(${completedItems.length})`}
-                </Text>
-              </View>
-              {completedItems.length > 0 ? (
-                <View style={styles.detailListGap}>
-                  {completedItems.map(renderCompletedItemRow)}
-                </View>
-              ) : (
-                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                  {t("bots.tasksDetailEmptyCompleted")}
-                </Text>
-              )}
-            </View>
-
-            {/* Delegation Runs */}
-            {inboundRuns.length > 0 || outboundRuns.length > 0 ? (
-              <View
-                testID={`bot-task-detail-delegations-${task.taskId}`}
-                style={[
-                  styles.detailSection,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <View style={styles.detailSectionHeader}>
-                  <Icon name="ArrowRightLeft" size={11} color={theme.colors.accent} />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                    {t("bots.tasksDelegationRunsSection")}
-                  </Text>
-                </View>
-                <View style={styles.detailListGap}>
-                  {renderDelegationRunList(inboundRuns, "bots.tasksDelegationInboundLabel")}
-                  {renderDelegationRunList(outboundRuns, "bots.tasksDelegationOutboundLabel")}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Reopen History */}
-            {reopenEvents.length > 0 ? (
-              <View
-                testID={`bot-task-detail-reopens-${task.taskId}`}
-                style={[
-                  styles.detailSection,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <View style={styles.detailSectionHeader}>
-                  <Icon name="RotateCcw" size={11} color={theme.colors.statusWarning} />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                    {t("bots.tasksSectionReopenHistory")}
-                  </Text>
-                </View>
-                <View style={styles.detailListGap}>
-                  {reopenEvents.map((ev) => (
-                    <View
-                      key={ev.eventId}
-                      style={[
-                        styles.noteRow,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foreground }}>
-                        {ev.summary}
-                      </Text>
-                      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                        {formatShortTime(ev.createdAt)}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              </View>
-            ) : null}
+            {renderTaskDetailSections(task)}
           </View>
         ) : null}
       </View>
     );
   };
 
-  return (
-    <View testID="bot-tasks-panel" style={styles.root}>
-      {/* Row 1: Received / Outbound + Graph + New */}
+  const selectedTaskRecord = useMemo<BotTaskRecord | null>(() => {
+    if (!selectedTaskId) return null;
+    return (
+      tasks.find((item) => item.taskId === selectedTaskId) ??
+      taskDetailById[selectedTaskId]?.task ??
+      null
+    );
+  }, [selectedTaskId, taskDetailById, tasks]);
+
+  const renderControlsBar = () => (
+    <View style={styles.controlsBarWrap}>
+      {/* Row 1: Received / Outbound + Graph + Pop-out + New */}
       <View style={styles.directionHeaderRow}>
         <View
           style={[
@@ -3045,6 +3624,7 @@ export function BotTasksPanel({
                   if (direction === item.id) return;
                   setOpenMenuTaskId(null);
                   setExpandedTaskId(null);
+                  setSelectedTaskId(null);
                   setDirection(item.id);
                 }}
                 style={[
@@ -3072,6 +3652,25 @@ export function BotTasksPanel({
         </View>
 
         <View style={styles.headerActions}>
+          {onPopOutFullScreen ? (
+            <Pressable
+              testID="bot-tasks-popout-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.tasksPopOutA11y")}
+              hitSlop={4}
+              onPress={onPopOutFullScreen}
+              style={[
+                styles.popOutBtn,
+                webNoOutlineStyle,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+              <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
+                {t("bots.tasksPopOutAction")}
+              </Text>
+            </Pressable>
+          ) : null}
           <Pressable
             testID="bot-tasks-open-graph-btn"
             accessibilityRole="button"
@@ -3086,7 +3685,7 @@ export function BotTasksPanel({
           >
             <Icon name="GitMerge" size={13} color={theme.colors.accent} />
           </Pressable>
-          {canEdit && hostEntry.createBotTask ? (
+          {canCreateNewTask ? (
             <Pressable
               testID="bot-tasks-new-btn"
               accessibilityRole="button"
@@ -3199,7 +3798,11 @@ export function BotTasksPanel({
           ) : null}
         </View>
       ) : null}
+    </View>
+  );
 
+  const renderListFeed = () => (
+    <View style={styles.listFeedGap}>
       {lingeringNotice && lingeringNotice.agents.length > 0 ? (
         <View
           testID="bot-tasks-lingering-banner"
@@ -3279,7 +3882,12 @@ export function BotTasksPanel({
             const eligibleCount = lingeringNotice.agents.filter(
               (a) => a.protectedReason === null && !a.archived,
             ).length;
-            if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || eligibleCount === 0) {
+            if (
+              !lingeringNotice.canEdit ||
+              !actorMemberId ||
+              !hostEntry.updateBotTask ||
+              eligibleCount === 0
+            ) {
               return null;
             }
             return (
@@ -3291,13 +3899,14 @@ export function BotTasksPanel({
                   onPress={() => {
                     if (!hostEntry.updateBotTask || !actorMemberId || archivingLingering) return;
                     const seq = ++lingeringSeqRef.current;
-                    const capturedBotId = bot.id;
+                    const capturedTargetKey = activeTargetKey;
                     const targetTaskId = lingeringNotice.taskId;
                     const targetTaskTitle = lingeringNotice.taskTitle;
+                    const targetCanEdit = lingeringNotice.canEdit;
                     const isCurrent = () =>
                       mountedRef.current &&
                       seq === lingeringSeqRef.current &&
-                      prevBotIdRef.current === capturedBotId;
+                      activeTargetRef.current === capturedTargetKey;
                     setArchivingLingering(true);
                     void hostEntry
                       .updateBotTask({
@@ -3333,6 +3942,7 @@ export function BotTasksPanel({
                           setLingeringNotice({
                             taskId: targetTaskId,
                             taskTitle: targetTaskTitle,
+                            canEdit: targetCanEdit,
                             agents: remaining,
                           });
                         } else {
@@ -3485,10 +4095,10 @@ export function BotTasksPanel({
           ]}
         >
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 17 }}>
-            {t("bots.tasksEmptyActive")}
+            {t(isAllBotsMode ? "bots.tasksEmptyActiveAllBots" : "bots.tasksEmptyActive")}
           </Text>
           <View style={styles.emptyActions}>
-            {canEdit && hostEntry.createBotTask ? (
+            {canCreateNewTask ? (
               <Pressable
                 testID="bot-tasks-empty-new-btn"
                 accessibilityRole="button"
@@ -3540,7 +4150,7 @@ export function BotTasksPanel({
           ]}
         >
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 17 }}>
-            {t("bots.tasksOutboundEmpty")}
+            {t(isAllBotsMode ? "bots.tasksOutboundEmptyAllBots" : "bots.tasksOutboundEmpty")}
           </Text>
           <View style={styles.emptyActions}>
             <Pressable
@@ -3583,11 +4193,7 @@ export function BotTasksPanel({
         ? receivedGroups.map((group) => {
             const collapsed = Boolean(collapsedGroupIds[group.key]);
             const triggerMeta = getTriggerSourceMeta(group.triggerSource);
-            const canOpenThread = Boolean(
-              group.threadId &&
-              (onSwitchToThread ||
-                (group.threadBotId && group.threadBotId !== bot.id && Boolean(hostEntry.hostId))),
-            );
+            const canOpenThread = canNavigateToThread(group.threadId, group.threadBotId);
             const runtimeTone = group.liveStatus
               ? getBotRuntimeTone(group.liveStatus, theme)
               : null;
@@ -3816,7 +4422,7 @@ export function BotTasksPanel({
                     const statusKey = getAnyBotOrTaskStatusLabelKey(run.status);
                     const durText = formatDurationMs(run.durationMs);
                     const canJumpTarget = Boolean(
-                      hostEntry.hostId && run.botId && run.botId !== bot.id,
+                      hostEntry.hostId && run.botId && run.botId !== activeBotId,
                     );
                     return (
                       <View
@@ -3946,8 +4552,12 @@ export function BotTasksPanel({
           ) : null}
         </>
       ) : null}
+    </View>
+  );
 
-      {canEdit && attachModalTask ? (
+  const renderModals = () => (
+    <>
+      {canEdit && attachModalTask && resolveTaskCanEdit(attachModalTask) ? (
         <Modal
           open={Boolean(attachModalTask)}
           onOpenChange={(nextOpen) => {
@@ -4064,43 +4674,150 @@ export function BotTasksPanel({
         </Modal>
       ) : null}
 
-      {canEdit ? (
+      {canEdit && editorTargetBot ? (
         <BotTaskEditorModal
           open={editorOpen}
           onOpenChange={setEditorOpen}
           theme={theme}
           hostEntry={hostEntry}
-          bot={bot}
+          bot={editorTargetBot}
           actorMemberId={actorMemberId}
           editingTask={editingTask}
-          threads={threads}
-          archivedThreads={archivedThreads}
-          sourceThreadId={sourceThreadId}
+          threads={
+            bot && editorTargetBot.id === bot.id
+              ? threads
+              : (botSummaryById.get(editorTargetBot.id)?.threads ?? [])
+          }
+          archivedThreads={bot && editorTargetBot.id === bot.id ? archivedThreads : []}
+          sourceThreadId={bot && editorTargetBot.id === bot.id ? sourceThreadId : null}
           onSaved={(savedTask, meta) => {
-            if (
-              savedTask.ownerBotId === bot.id &&
-              prevBotIdRef.current === bot.id &&
-              meta?.lingeringAgents &&
-              meta.lingeringAgents.length > 0
-            ) {
+            const matchesCurrentSingleBot = Boolean(bot && savedTask.ownerBotId === bot.id);
+            const stillSameTarget =
+              activeTargetRef.current === activeTargetKey &&
+              (isAllBotsMode || matchesCurrentSingleBot);
+            if (stillSameTarget && meta?.lingeringAgents && meta.lingeringAgents.length > 0) {
               lingeringSeqRef.current += 1;
               setLingeringNotice({
                 taskId: savedTask.taskId,
                 taskTitle: savedTask.title,
+                canEdit: resolveTaskCanEdit(savedTask),
                 agents: meta.lingeringAgents,
               });
             }
             emitChanged();
             void loadTasks({ silent: true });
-            if (expandedTaskId === savedTask.taskId) {
+            if (expandedTaskId === savedTask.taskId || selectedTaskId === savedTask.taskId) {
               void loadTaskDetail(savedTask.taskId, { force: true });
             }
-            if (meta?.dispatchedThreadId && onSwitchToThread && savedTask.ownerBotId === bot.id) {
+            if (meta?.dispatchedThreadId && onSwitchToThread && matchesCurrentSingleBot) {
               onSwitchToThread(meta.dispatchedThreadId);
             }
           }}
         />
       ) : null}
+    </>
+  );
+
+  if (layoutMode === "split") {
+    return (
+      <View testID="bot-tasks-panel" style={styles.splitRoot}>
+        <View
+          testID="bot-tasks-split-list-pane"
+          style={[
+            styles.splitListPane,
+            { borderRightColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          <View style={styles.splitControlsWrap}>{renderControlsBar()}</View>
+          <ScrollView style={styles.flexScroll} contentContainerStyle={styles.splitListContent}>
+            {renderListFeed()}
+          </ScrollView>
+        </View>
+        <View
+          testID="bot-tasks-split-detail-pane"
+          style={[styles.splitDetailPane, { backgroundColor: theme.colors.surface0 }]}
+        >
+          <ScrollView style={styles.flexScroll} contentContainerStyle={styles.splitDetailContent}>
+            {selectedTaskRecord ? (
+              renderStandaloneDetailPane(selectedTaskRecord)
+            ) : (
+              <View
+                testID="bot-tasks-split-detail-empty"
+                style={[
+                  styles.detailEmptyCard,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="ListChecks" size={18} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}
+                >
+                  {t("bots.tasksDetailEmptySelection")}
+                </Text>
+              </View>
+            )}
+          </ScrollView>
+        </View>
+        {renderModals()}
+      </View>
+    );
+  }
+
+  if (layoutMode === "drilldown") {
+    return (
+      <View testID="bot-tasks-panel" style={styles.drilldownRoot}>
+        {selectedTaskRecord ? (
+          <>
+            <View
+              testID="bot-tasks-drilldown-header"
+              style={[
+                styles.drilldownHeader,
+                {
+                  borderBottomColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                },
+              ]}
+            >
+              <Pressable
+                testID="bot-tasks-drilldown-back-btn"
+                accessibilityRole="button"
+                accessibilityLabel={t("bots.tasksBackToListAction")}
+                hitSlop={6}
+                onPress={() => setSelectedTaskId(null)}
+                style={[
+                  styles.drilldownBackBtn,
+                  webNoOutlineStyle,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                  {t("bots.tasksBackToListAction")}
+                </Text>
+              </Pressable>
+            </View>
+            <ScrollView style={styles.flexScroll} contentContainerStyle={styles.splitDetailContent}>
+              {renderStandaloneDetailPane(selectedTaskRecord)}
+            </ScrollView>
+          </>
+        ) : (
+          <>
+            <View style={styles.splitControlsWrap}>{renderControlsBar()}</View>
+            <ScrollView style={styles.flexScroll} contentContainerStyle={styles.splitListContent}>
+              {renderListFeed()}
+            </ScrollView>
+          </>
+        )}
+        {renderModals()}
+      </View>
+    );
+  }
+
+  return (
+    <View testID="bot-tasks-panel" style={styles.root}>
+      {renderControlsBar()}
+      {renderListFeed()}
+      {renderModals()}
     </View>
   );
 }
@@ -4108,6 +4825,98 @@ export function BotTasksPanel({
 const styles = StyleSheet.create({
   root: {
     gap: 8,
+  },
+  controlsBarWrap: {
+    gap: 8,
+  },
+  listFeedGap: {
+    gap: 8,
+  },
+  flexScroll: {
+    flex: 1,
+    minHeight: 0,
+  },
+  splitRoot: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "row",
+  },
+  splitListPane: {
+    width: "42%",
+    minWidth: 320,
+    maxWidth: 480,
+    minHeight: 0,
+    borderRightWidth: 1,
+  },
+  splitControlsWrap: {
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 8,
+  },
+  splitListContent: {
+    paddingHorizontal: 12,
+    paddingBottom: 16,
+  },
+  splitDetailPane: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+  },
+  splitDetailContent: {
+    padding: 14,
+    gap: 10,
+  },
+  drilldownRoot: {
+    flex: 1,
+    minHeight: 0,
+  },
+  drilldownHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  drilldownBackBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  detailPaneRoot: {
+    gap: 10,
+  },
+  detailHeaderCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    gap: 8,
+  },
+  detailHeaderTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    flex: 1,
+    minWidth: 0,
+  },
+  detailEmptyCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 28,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  popOutBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
   },
   directionHeaderRow: {
     flexDirection: "row",

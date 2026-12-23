@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { useSettings } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_CREATE_STARTER_PRESETS,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+  DEFAULT_ROUTING_PRESETS,
   getBotCreateStarterPreset,
   isBotCreateStarterDefaultName,
   makeBotDockKey,
   resolveCreateStarterPresetId,
   sanitizeAllowedDelegateBotIds,
   splitBotProviderSpec,
+  teamCollabSettings,
   type BotAttachmentRole,
   type BotAvatar as BotAvatarModel,
   type BotAvatarPresetId,
@@ -19,10 +23,14 @@ import {
   type BotMcpBinding,
   type BotMcpServerEntry,
   type BotMemoryMode,
+  type BotRoutingPolicy,
+  type BotRoutingPresetOverride,
   type BotRuntimeSummary,
   type BotScope,
   type BotTemplateId,
+  type HostModelRoutingSettings,
   type IdentityColorName,
+  type RoutingPreset,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
@@ -49,7 +57,45 @@ import {
   type HostProviderOption,
 } from "./host-registry.js";
 import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
+import { StatusTag } from "./ui-primitives.js";
 import { pickImageFileAsDataUri } from "./web.js";
+
+type RoutingTriState = "inherit" | "enabled" | "disabled";
+
+const BUILTIN_ROUTING_PRESET_IDS: readonly string[] = [
+  "plan",
+  "architect",
+  "review",
+  "impl",
+  "scout",
+  "scheduled",
+  "peak",
+];
+
+function boolToRoutingTriState(value: boolean | undefined): RoutingTriState {
+  if (value === true) return "enabled";
+  if (value === false) return "disabled";
+  return "inherit";
+}
+
+function routingTriStateToBool(mode: RoutingTriState): boolean | undefined {
+  if (mode === "enabled") return true;
+  if (mode === "disabled") return false;
+  return undefined;
+}
+
+function sanitizePresetOverridesMap(
+  raw: Record<string, BotRoutingPresetOverride | undefined> | undefined,
+): Record<string, BotRoutingPresetOverride> | null {
+  if (!raw) return null;
+  const out: Record<string, BotRoutingPresetOverride> = {};
+  Object.entries(raw).forEach(([key, override]) => {
+    if (override && typeof override === "object") {
+      out[key] = override;
+    }
+  });
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 export interface BotEditorModalProps {
   open: boolean;
@@ -59,6 +105,7 @@ export interface BotEditorModalProps {
   defaultHostId?: string | null;
   initialTemplateId?: BotCreateStarterPresetId | BotAvatarPresetId;
   editingSummary?: BotRuntimeSummary | null;
+  hostModelRoutingSettings?: HostModelRoutingSettings;
   onSaved?(summary: BotRuntimeSummary): void;
 }
 
@@ -119,9 +166,24 @@ export function BotEditorModal({
   defaultHostId,
   initialTemplateId = "custom",
   editingSummary = null,
+  hostModelRoutingSettings,
   onSaved,
 }: BotEditorModalProps) {
   const { t, locale } = useTeamCollabTranslation();
+  const hostSettingsState = useSettings(teamCollabSettings);
+  const effectiveHostRouting = useMemo<HostModelRoutingSettings>(() => {
+    if (hostModelRoutingSettings) {
+      return hostModelRoutingSettings;
+    }
+    if (hostSettingsState?.status === "ready" && hostSettingsState.values?.modelRouting) {
+      return hostSettingsState.values.modelRouting;
+    }
+    return DEFAULT_HOST_MODEL_ROUTING_SETTINGS;
+  }, [hostModelRoutingSettings, hostSettingsState]);
+  let statusTagPlatform: "ios" | "android" | "web" = "web";
+  if (Platform.OS === "ios" || Platform.OS === "android") {
+    statusTagPlatform = Platform.OS;
+  }
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
@@ -165,6 +227,16 @@ export function BotEditorModal({
   const [selectedProvider, setSelectedProvider] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedThinkingOptionId, setSelectedThinkingOptionId] = useState("");
+  const [routingDefaultPresetId, setRoutingDefaultPresetId] = useState("");
+  const [routingEscalationMode, setRoutingEscalationMode] = useState<RoutingTriState>("inherit");
+  const [routingCrossProviderRelayMode, setRoutingCrossProviderRelayMode] =
+    useState<RoutingTriState>("inherit");
+  const [routingAutoRolloverMode, setRoutingAutoRolloverMode] =
+    useState<RoutingTriState>("inherit");
+  const [preservedPresetOverrides, setPreservedPresetOverrides] = useState<Record<
+    string,
+    BotRoutingPresetOverride
+  > | null>(null);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [showLegacyModels, setShowLegacyModels] = useState(false);
   const [showUnavailableProviders, setShowUnavailableProviders] = useState(false);
@@ -305,6 +377,12 @@ export function BotEditorModal({
       setSelectedProvider(initProvider);
       setSelectedModel(initModel);
       setSelectedThinkingOptionId(initThinking);
+      const initRouting = bot.routingPolicy;
+      setRoutingDefaultPresetId(initRouting?.defaultPresetId?.trim() ?? "");
+      setRoutingEscalationMode(boolToRoutingTriState(initRouting?.escalationEnabled));
+      setRoutingCrossProviderRelayMode(boolToRoutingTriState(initRouting?.allowCrossProviderRelay));
+      setRoutingAutoRolloverMode(boolToRoutingTriState(initRouting?.autoRolloverPrimaryThreads));
+      setPreservedPresetOverrides(sanitizePresetOverridesMap(initRouting?.presetOverrides));
       setMemoryMode(bot.memoryPolicy.mode);
       setSelectedMcpIds(
         bot.mcpBindings.filter((b) => b.enabled && b.templateId).map((b) => b.templateId as string),
@@ -349,6 +427,11 @@ export function BotEditorModal({
     setSelectedProvider("");
     setSelectedModel("");
     setSelectedThinkingOptionId("");
+    setRoutingDefaultPresetId("");
+    setRoutingEscalationMode("inherit");
+    setRoutingCrossProviderRelayMode("inherit");
+    setRoutingAutoRolloverMode("inherit");
+    setPreservedPresetOverrides(null);
     setMemoryMode("local");
     setSelectedMcpIds([]);
     setSoulMarkdown(isZh ? preset.defaultSoulMarkdownZh : preset.defaultSoulMarkdown);
@@ -1059,6 +1142,28 @@ export function BotEditorModal({
       const effectiveIsPrimaryPersonalBot = scope === "personal" && isPrimaryPersonalBot;
       const effectiveHidden = effectiveIsPrimaryPersonalBot ? false : hidden;
 
+      const nextRoutingPolicy: BotRoutingPolicy = {};
+      const cleanPresetId = routingDefaultPresetId.trim();
+      if (cleanPresetId) {
+        nextRoutingPolicy.defaultPresetId = cleanPresetId;
+      }
+      const escBool = routingTriStateToBool(routingEscalationMode);
+      if (escBool !== undefined) {
+        nextRoutingPolicy.escalationEnabled = escBool;
+      }
+      const relayBool = routingTriStateToBool(routingCrossProviderRelayMode);
+      if (relayBool !== undefined) {
+        nextRoutingPolicy.allowCrossProviderRelay = relayBool;
+      }
+      const rolloverBool = routingTriStateToBool(routingAutoRolloverMode);
+      if (rolloverBool !== undefined) {
+        nextRoutingPolicy.autoRolloverPrimaryThreads = rolloverBool;
+      }
+      if (preservedPresetOverrides && Object.keys(preservedPresetOverrides).length > 0) {
+        nextRoutingPolicy.presetOverrides = preservedPresetOverrides;
+      }
+      const hasRoutingPolicy = Object.keys(nextRoutingPolicy).length > 0;
+
       if (editingSummary && targetHostEntry.updateBot) {
         const origSplit = splitBotProviderSpec(
           editingSummary.bot.provider,
@@ -1102,6 +1207,7 @@ export function BotEditorModal({
               : allowedDelegateBotIds,
             editingSummary.bot.id,
           ),
+          routingPolicy: hasRoutingPolicy ? nextRoutingPolicy : null,
         });
         let finalSummary = res.summary;
         if (
@@ -1175,6 +1281,7 @@ export function BotEditorModal({
               : allowedDelegateBotIds,
             null,
           ),
+          ...(hasRoutingPolicy ? { routingPolicy: nextRoutingPolicy } : {}),
         });
         await finalizeSaveWithCrossHostDemote(
           res.summary,
@@ -1250,6 +1357,45 @@ export function BotEditorModal({
     filteredModels.hiddenLegacyCount > 0 || (showLegacyModels && filteredModels.legacyCount > 0);
   const forceManualSection = availableProviders.length === 0 && !isProviderMarkedUnavailable;
   const showManualSection = showManualModelInput || forceManualSection;
+
+  const routingPresetChoices = useMemo(() => {
+    const extraHostIds = Object.keys(effectiveHostRouting.presets ?? {})
+      .filter((id) => !BUILTIN_ROUTING_PRESET_IDS.includes(id))
+      .sort();
+    const list = ["", ...BUILTIN_ROUTING_PRESET_IDS, ...extraHostIds];
+    const cleanSelected = routingDefaultPresetId.trim();
+    if (cleanSelected && !list.includes(cleanSelected)) {
+      list.push(cleanSelected);
+    }
+    return list;
+  }, [effectiveHostRouting.presets, routingDefaultPresetId]);
+
+  const effectiveRoutingPresetId = routingDefaultPresetId.trim() || "impl";
+  const resolvedHostPreset: RoutingPreset | undefined =
+    effectiveHostRouting.presets?.[effectiveRoutingPresetId] ??
+    DEFAULT_ROUTING_PRESETS[effectiveRoutingPresetId];
+  const resolvedBotPresetOverride = preservedPresetOverrides?.[effectiveRoutingPresetId];
+  const effectivePresetReadonly =
+    resolvedBotPresetOverride?.readonly ?? resolvedHostPreset?.readonly ?? false;
+  const effectivePresetHeterogeneous =
+    resolvedBotPresetOverride?.heterogeneous ?? resolvedHostPreset?.heterogeneous ?? false;
+  const presetOverrideCount = preservedPresetOverrides
+    ? Object.keys(preservedPresetOverrides).length
+    : 0;
+  const hasAnyRoutingSetting =
+    Boolean(routingDefaultPresetId.trim()) ||
+    routingEscalationMode !== "inherit" ||
+    routingCrossProviderRelayMode !== "inherit" ||
+    routingAutoRolloverMode !== "inherit" ||
+    presetOverrideCount > 0;
+
+  const handleResetRoutingPolicy = () => {
+    setRoutingDefaultPresetId("");
+    setRoutingEscalationMode("inherit");
+    setRoutingCrossProviderRelayMode("inherit");
+    setRoutingAutoRolloverMode("inherit");
+    setPreservedPresetOverrides(null);
+  };
 
   return (
     <Modal
@@ -2674,6 +2820,235 @@ export function BotEditorModal({
                 ) : null}
               </View>
             )}
+          </View>
+
+          <View testID="bot-editor-routing-section" style={styles.section}>
+            <View style={styles.pickerHeaderRow}>
+              <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.routingSection")}
+              </Text>
+              {hasAnyRoutingSetting ? (
+                <Pressable
+                  testID="bot-editor-routing-reset"
+                  accessibilityRole="button"
+                  onPress={handleResetRoutingPolicy}
+                  style={[
+                    styles.smallActionBtn,
+                    webNoOutlineStyle,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="RotateCcw" size={11} color={theme.colors.foregroundMuted} />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {t("bots.routingResetAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            <View testID="bot-editor-routing-badges" style={styles.chipRow}>
+              {effectivePresetReadonly ? (
+                <StatusTag
+                  icon="Lock"
+                  label={t("bots.routingBadgeReadonly")}
+                  tone="warning"
+                  platform={statusTagPlatform}
+                  theme={theme}
+                />
+              ) : null}
+              {effectivePresetHeterogeneous ? (
+                <StatusTag
+                  icon={
+                    effectiveHostRouting.allowHeterogeneousDegradation !== false
+                      ? "ShieldCheck"
+                      : "ShieldAlert"
+                  }
+                  label={
+                    effectiveHostRouting.allowHeterogeneousDegradation !== false
+                      ? t("bots.routingBadgeHeteroDegradeOk")
+                      : t("bots.routingBadgeHeteroStrict")
+                  }
+                  tone={
+                    effectiveHostRouting.allowHeterogeneousDegradation !== false
+                      ? "accent"
+                      : "warning"
+                  }
+                  platform={statusTagPlatform}
+                  theme={theme}
+                />
+              ) : null}
+              {presetOverrideCount > 0 ? (
+                <StatusTag
+                  icon="SlidersHorizontal"
+                  label={t("bots.routingBadgePresetOverrides", { count: presetOverrideCount })}
+                  tone="neutral"
+                  platform={statusTagPlatform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+
+            <View style={styles.pickerSubBlock}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.routingDefaultPresetLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {routingPresetChoices.map((presetId) => {
+                  const active = routingDefaultPresetId.trim() === presetId;
+                  const label = presetId || t("bots.routingPresetInherit");
+                  return (
+                    <Pressable
+                      key={presetId || "__inherit__"}
+                      testID={`bot-editor-routing-preset-${presetId || "inherit"}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setRoutingDefaultPresetId(presetId)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: active ? "600" : "400",
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.pickerSubBlock}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.routingEscalationLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {(["inherit", "enabled", "disabled"] as const).map((mode) => {
+                  const active = routingEscalationMode === mode;
+                  let label = t("bots.routingTriInherit");
+                  if (mode === "enabled") label = t("bots.routingTriEnabled");
+                  else if (mode === "disabled") label = t("bots.routingTriDisabled");
+                  return (
+                    <Pressable
+                      key={mode}
+                      testID={`bot-editor-routing-escalation-${mode}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setRoutingEscalationMode(mode)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.pickerSubBlock}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.routingRelayLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {(["inherit", "enabled", "disabled"] as const).map((mode) => {
+                  const active = routingCrossProviderRelayMode === mode;
+                  let label = t("bots.routingTriInherit");
+                  if (mode === "enabled") label = t("bots.routingTriAllow");
+                  else if (mode === "disabled") label = t("bots.routingTriDeny");
+                  return (
+                    <Pressable
+                      key={mode}
+                      testID={`bot-editor-routing-relay-${mode}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setRoutingCrossProviderRelayMode(mode)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.pickerSubBlock}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.routingRolloverLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {(["inherit", "enabled", "disabled"] as const).map((mode) => {
+                  const active = routingAutoRolloverMode === mode;
+                  let label = t("bots.routingTriInherit");
+                  if (mode === "enabled") label = t("bots.routingTriAllow");
+                  else if (mode === "disabled") label = t("bots.routingTriDeny");
+                  return (
+                    <Pressable
+                      key={mode}
+                      testID={`bot-editor-routing-rollover-${mode}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setRoutingAutoRolloverMode(mode)}
+                      style={[
+                        styles.chipBtn,
+                        webNoOutlineStyle,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
           </View>
 
           <View style={styles.section}>

@@ -106,6 +106,31 @@ async function prepareBotLearningTabShot() {
   await new Promise((resolve) => setTimeout(resolve, 200));
 }
 
+async function prepareModelRoutingSettingsShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const toggle = document.querySelector('[data-testid="settings-model-routing-toggle"]');
+  if (toggle) {
+    const alreadyExpanded = Boolean(
+      document.querySelector('[data-testid="model-routing-expanded-body"]'),
+    );
+    if (!alreadyExpanded && typeof toggle.click === "function") {
+      toggle.click();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    toggle.scrollIntoView({ block: "start", behavior: "instant" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+}
+
+async function prepareBotEditorRoutingShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const section = document.querySelector('[data-testid="bot-editor-routing-section"]');
+  if (section && typeof section.scrollIntoView === "function") {
+    section.scrollIntoView({ block: "center", behavior: "instant" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+}
+
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
@@ -152,6 +177,13 @@ const SHOTS = [
   { query: "view=triage", file: "triage.png", width: 1280, height: 820 },
   { query: "view=ledger", file: "usage-ledger.png", width: 1280, height: 820 },
   { query: "view=audit", file: "audit-log.png", width: 1280, height: 820 },
+  {
+    query: "view=settings&expandRouting=1",
+    file: "model-routing-settings.png",
+    width: 1080,
+    height: 1920,
+    beforeCapture: prepareModelRoutingSettingsShot,
+  },
 ];
 
 const VERIFY_SHOTS = [
@@ -244,10 +276,55 @@ const VERIFY_SHOTS = [
     height: 844,
   },
   {
+    query: "view=bot-tasks",
+    file: "bot-tasks-dark.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-tasks&theme=light",
+    file: "bot-tasks-light.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-tasks&compact=1&lang=zh-CN",
+    file: "bot-tasks-compact-zh.png",
+    width: 390,
+    height: 844,
+  },
+  {
     query: "view=bots&compact=1",
     file: "bots-compact.png",
     width: 390,
     height: 844,
+  },
+  {
+    query: "view=settings&expandRouting=1",
+    file: "settings-routing-dark.png",
+    width: 1080,
+    height: 1280,
+    beforeCapture: prepareModelRoutingSettingsShot,
+  },
+  {
+    query: "view=settings&theme=light&expandRouting=1",
+    file: "settings-routing-light.png",
+    width: 1080,
+    height: 1280,
+    beforeCapture: prepareModelRoutingSettingsShot,
+  },
+  {
+    query: "view=bot-editor&editBotId=qa-triage",
+    file: "bot-editor-routing-dark.png",
+    width: 720,
+    height: 860,
+    beforeCapture: prepareBotEditorRoutingShot,
+  },
+  {
+    query: "view=audit",
+    file: "audit-log-dark.png",
+    width: 1280,
+    height: 820,
   },
 ];
 

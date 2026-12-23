@@ -103,6 +103,7 @@ export interface BotInspectorPanelsProps {
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
   onActiveTaskCountChange?: (count: number) => void;
+  onPopOutTasksScreen?: () => void;
   botDraftKey?: string;
   botDrafts?: BotBrainDrafts;
   onChangeBotDraft?: (
@@ -150,6 +151,7 @@ export function BotInspectorPanels({
   onSwitchToThread,
   onTasksChanged,
   onActiveTaskCountChange,
+  onPopOutTasksScreen,
   botDraftKey,
   botDrafts,
   onChangeBotDraft,
@@ -1672,6 +1674,7 @@ export function BotInspectorPanels({
           onSwitchToThread={onSwitchToThread}
           onTasksChanged={onTasksChanged}
           onActiveTaskCountChange={onActiveTaskCountChange}
+          onPopOutFullScreen={onPopOutTasksScreen}
         />
       ) : null}
 

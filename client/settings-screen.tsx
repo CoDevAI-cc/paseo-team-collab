@@ -23,6 +23,7 @@ import {
 import {
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
@@ -47,6 +48,7 @@ import {
   type DiscoveredHostAccount,
   type ModelPriceOverride,
   type GitProviderKind,
+  type HostModelRoutingSettings,
   type HostNamingSettings,
   type HostSoundAlertSettings,
   type LanguageOverride,
@@ -72,6 +74,7 @@ import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
 import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { ModelRoutingSettingsSection } from "./model-routing-settings-section.js";
 import { NamingSettingsSection } from "./naming-settings-section.js";
 import { ResponsiveSettingsRow, ResponsiveSettingsSelect } from "./settings-layout-primitives.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
@@ -215,6 +218,7 @@ function normalizeServerUrlForCompare(
 
 export type TeamCollabSettingsScreenProps = PluginSurfaceProps & {
   onOpenUsage(): void;
+  defaultExpandRouting?: boolean;
 };
 
 export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
@@ -222,6 +226,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   layout,
   host,
   onOpenUsage,
+  defaultExpandRouting = false,
 }: TeamCollabSettingsScreenProps) {
   const { t, hostLocale } = useTeamCollabTranslation();
   const toast = useToast();
@@ -780,6 +785,36 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     }
     return DEFAULT_HOST_NAMING_SETTINGS;
   }, [settings]);
+
+  const effectiveModelRoutingSettings: HostModelRoutingSettings = useMemo(() => {
+    if (settings.status === "ready" && settings.values.modelRouting) {
+      return settings.values.modelRouting;
+    }
+    return DEFAULT_HOST_MODEL_ROUTING_SETTINGS;
+  }, [settings]);
+
+  const handleSaveHostModelRoutingSettings = useCallback(
+    async (nextModelRouting: HostModelRoutingSettings): Promise<boolean> => {
+      if (settings.status !== "ready" || settings.saving) {
+        return false;
+      }
+      const nextValues: TeamCollabSettings = {
+        ...settings.values,
+        modelRouting: nextModelRouting,
+      };
+      const saved = await settings.save(nextValues, settings.revision);
+      if (saved) {
+        notifyRosterUpdated();
+        toast.show(t("modelRouting.toastSaved"), { variant: "success" });
+        return true;
+      }
+      if (settings.saveError) {
+        toast.error(t("modelRouting.toastSaveFailed", { error: settings.saveError }));
+      }
+      return false;
+    },
+    [settings, t, toast],
+  );
 
   const handleSaveHostNamingSettings = useCallback(
     async (nextNaming: HostNamingSettings): Promise<boolean> => {
@@ -2345,6 +2380,17 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           hostSaving={settings.status === "ready" ? settings.saving : false}
           syncableNamingHosts={syncableNamingHosts}
           onSaveHostNamingSettings={handleSaveHostNamingSettings}
+        />
+
+        {/* 1e. Model Routing & Dispatch Guardrails Section */}
+        <ModelRoutingSettingsSection
+          theme={theme}
+          layout={layout}
+          hostModelRoutingSettings={effectiveModelRoutingSettings}
+          hostEditable={policiesEditable}
+          hostSaving={settings.status === "ready" ? settings.saving : false}
+          defaultExpanded={defaultExpandRouting}
+          onSaveHostModelRoutingSettings={handleSaveHostModelRoutingSettings}
         />
 
         {/* 2. Team Roster & Masked Credentials Section */}

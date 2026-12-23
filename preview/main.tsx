@@ -11,6 +11,7 @@ import logoSvgUrl from "../assets/logo.svg";
 import { BotEditorModal } from "../client/bot-editor-modal";
 import { BotGraphScreen } from "../client/bot-graph-screen";
 import { BotLearningTab } from "../client/bot-learning-tab";
+import { BotTasksScreen } from "../client/bot-tasks-screen";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
 import { ProgressReportCard } from "../client/progress-report-card";
@@ -24,6 +25,7 @@ import {
   initShowcaseHostRegistry,
   setPreviewBotGraphNavigationHandler,
   setPreviewBotNavigationHandler,
+  setPreviewBotTasksNavigationHandler,
 } from "./host";
 import {
   TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
@@ -50,6 +52,7 @@ const ALLOWED_VIEWS = new Set([
   "bot-editor",
   "bot-learning",
   "bot-graph",
+  "bot-tasks",
   "progress-report",
   "handoff",
   "board",
@@ -68,6 +71,8 @@ const sidebarWidth =
   Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
 const activeBotParam = search.get("activeBot")?.trim() || null;
 const botIdParam = search.get("botId")?.trim() || null;
+const editBotIdParam = search.get("editBotId")?.trim() || null;
+const expandRoutingParam = search.get("expandRouting") === "1";
 const threadIdParam = search.get("threadId")?.trim() || null;
 const compactParam = search.get("compact") === "1";
 const rawPlatformParam = search.get("platform")?.trim() || "";
@@ -95,6 +100,7 @@ const graphRootTaskIdsParam = graphRootTaskIdsRaw
       .join(",")
   : "";
 const graphTaskIdParam = search.get("taskId")?.trim() || null;
+const focusTaskIdParam = search.get("focusTaskId")?.trim() || null;
 const groupByParam = search.get("groupBy")?.trim() || null;
 if (view === "sidebar") {
   updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
@@ -190,6 +196,7 @@ function SingleView({
   activeView,
   botParams,
   graphParams,
+  tasksParams,
 }: {
   activeView: string;
   botParams?: {
@@ -209,8 +216,18 @@ function SingleView({
     taskId?: string;
     focusBotId?: string;
   };
+  tasksParams?: {
+    hostId: string;
+    botId?: string;
+    direction?: BotTaskListDirection;
+    focusTaskId?: string;
+    actorMemberId?: string;
+  };
 }) {
   if (activeView === "bot-editor") {
+    const matchedEditBot = editBotIdParam
+      ? (SHOWCASE_BOTS.find((item) => item.bot.id === editBotIdParam) ?? null)
+      : null;
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <BotEditorModal
@@ -218,8 +235,9 @@ function SingleView({
           onOpenChange={() => {}}
           theme={activeTheme}
           actorMemberId="alice"
-          defaultHostId="mac-studio-01"
+          defaultHostId={matchedEditBot?.hostId ?? "mac-studio-01"}
           initialTemplateId="custom"
+          editingSummary={matchedEditBot}
         />
       </View>
     );
@@ -283,6 +301,27 @@ function SingleView({
           layout={desktopLayout}
           host={macHost}
           params={resolvedGraph}
+          navigation={hostNavigation}
+        />
+      </View>
+    );
+  }
+
+  if (activeView === "bot-tasks") {
+    const resolvedTasks = tasksParams ?? {
+      hostId: "mac-studio-01",
+      actorMemberId: "alice",
+      ...(botIdParam ? { botId: botIdParam } : {}),
+      ...(tasksDirectionParam ? { direction: tasksDirectionParam } : {}),
+      ...(focusTaskIdParam ? { focusTaskId: focusTaskIdParam } : {}),
+    };
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotTasksScreen
+          theme={activeTheme}
+          layout={desktopLayout}
+          host={macHost}
+          params={resolvedTasks}
           navigation={hostNavigation}
         />
       </View>
@@ -442,6 +481,7 @@ function SingleView({
           layout={desktopLayout}
           host={macHost}
           navigation={hostNavigation}
+          defaultExpandRouting={expandRoutingParam}
           onOpenUsage={() => {}}
         />
       </View>
@@ -471,6 +511,7 @@ const DEMO_TABS = [
   { id: "bot-editor", label: "Create Bot" },
   { id: "bot-learning", label: "Learning Proposals" },
   { id: "bot-graph", label: "Bot Graph" },
+  { id: "bot-tasks", label: "Bot Tasks" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
   { id: "ledger", label: "Usage Ledger" },
@@ -509,6 +550,19 @@ function PreviewApp() {
     ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
     ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
   });
+  const [tasksTarget, setTasksTarget] = useState<{
+    hostId: string;
+    botId?: string;
+    direction?: BotTaskListDirection;
+    focusTaskId?: string;
+    actorMemberId?: string;
+  }>({
+    hostId: "mac-studio-01",
+    actorMemberId: "alice",
+    ...(botIdParam ? { botId: botIdParam } : {}),
+    ...(tasksDirectionParam ? { direction: tasksDirectionParam } : {}),
+    ...(focusTaskIdParam ? { focusTaskId: focusTaskIdParam } : {}),
+  });
 
   setPreviewBotNavigationHandler((target) => {
     setBotTarget(target);
@@ -525,9 +579,26 @@ function PreviewApp() {
     });
     setTab("bot-graph");
   });
+  setPreviewBotTasksNavigationHandler((target) => {
+    setTasksTarget({
+      hostId: target.hostId,
+      actorMemberId: "alice",
+      ...(target.botId ? { botId: target.botId } : {}),
+      ...(target.direction ? { direction: target.direction } : {}),
+      ...(target.focusTaskId ? { focusTaskId: target.focusTaskId } : {}),
+    });
+    setTab("bot-tasks");
+  });
 
   if (view) {
-    return <SingleView activeView={view} botParams={botTarget} graphParams={graphTarget} />;
+    return (
+      <SingleView
+        activeView={view}
+        botParams={botTarget}
+        graphParams={graphTarget}
+        tasksParams={tasksTarget}
+      />
+    );
   }
 
   return (
@@ -577,7 +648,12 @@ function PreviewApp() {
         })}
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
-        <SingleView activeView={tab} botParams={botTarget} graphParams={graphTarget} />
+        <SingleView
+          activeView={tab}
+          botParams={botTarget}
+          graphParams={graphTarget}
+          tasksParams={tasksTarget}
+        />
       </View>
     </View>
   );
