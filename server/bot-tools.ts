@@ -73,6 +73,7 @@ import { doesHubMatchBinding, syncBaselineForBot } from "./hub-baseline-client.j
 import { applyBlueprintForBot, previewBlueprintForBot } from "./hub-blueprint-sync.js";
 import { loadHubCredentials, toHubIdentitySummary } from "./hub-credentials.js";
 import { promoteSkillForBot } from "./hub-skill-promoter.js";
+import { createBotProgressReportTool } from "./progress-report.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import { formatLocalDate, type UsageLedger } from "./usage-ledger.js";
 
@@ -3895,6 +3896,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     });
 
     tools.push(proposeEvolutionTool);
+  }
+
+  if (botStore) {
+    tools.push(
+      createBotProgressReportTool({
+        bot,
+        botStore,
+        memoryStore,
+        sourceThreadId,
+      }),
+    );
   }
 
   return disabledTools ? tools.filter((tool) => !disabledTools.has(tool.name)) : tools;

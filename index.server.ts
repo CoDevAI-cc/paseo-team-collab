@@ -41,6 +41,7 @@ import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { ModelRouter } from "./server/model-router.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
+import { readBotProgressReport } from "./server/progress-report.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -101,6 +102,7 @@ import {
   teamCollabBotsMemorySearchRpc,
   teamCollabBotsProfileGetRpc,
   teamCollabBotsProfileSaveRpc,
+  teamCollabBotsProgressReportReadRpc,
   teamCollabBotsSendRpc,
   teamCollabBotsSkillDeleteRpc,
   teamCollabBotsSkillFileDeleteRpc,
@@ -2703,6 +2705,16 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     return decisionProxyService.overrideDecision(input, servicePaseo);
+  });
+  server.handle(teamCollabBotsProgressReportReadRpc, async (input) => {
+    await initialSettingsReady;
+    return readBotProgressReport({
+      botStore,
+      botId: input.botId,
+      actorMemberId: input.actorMemberId ?? null,
+      fileName: input.fileName,
+      getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    });
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);
