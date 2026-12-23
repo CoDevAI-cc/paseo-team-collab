@@ -155,7 +155,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("annotates all 103 RPC and subscription contracts with valid PASEO_DAEMON_PERMISSIONS", () => {
+  it("annotates all 104 RPC and subscription contracts with valid PASEO_DAEMON_PERMISSIONS", () => {
     const allowed = new Set<string>(PASEO_DAEMON_PERMISSIONS);
     expect(PASEO_DAEMON_PERMISSIONS).toHaveLength(9);
 
@@ -183,7 +183,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
 
     expect(coreRpcs).toHaveLength(44);
     expect(coreSubs).toHaveLength(1);
-    expect(botRpcs).toHaveLength(57);
+    expect(botRpcs).toHaveLength(58);
     expect(botSubs).toHaveLength(1);
 
     const allContracts = [...coreContracts, ...botContracts];
@@ -202,7 +202,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(103);
+    expect(seenNames.size).toBe(104);
 
     expect(teamCollabRosterStatusRpc.permissions).toEqual(["daemon.read", "workspace.read"]);
     expect(teamCollabHandoffCrossHostUnlockRpc.permissions).toEqual(["workspace.manage"]);

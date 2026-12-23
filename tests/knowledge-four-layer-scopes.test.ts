@@ -5,9 +5,14 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { BotMemoryStore } from "../server/bot-memory.js";
+import {
+  formatKnowledgeIndexBlock,
+  KNOWLEDGE_INDEX_MAX_BYTES,
+} from "../server/bot-knowledge-access.js";
+import { BotMemoryStore, buildBotPromptInstructions } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { assertRealpathInside, BotStore, normalizeKnowledgeRelPath } from "../server/bot-store.js";
+import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import type { HubCredentials } from "../server/hub-credentials.js";
 import { promoteSkillForBot } from "../server/hub-skill-promoter.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -26,7 +31,9 @@ import {
   normalizeBotKnowledgeTeamSlugs,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_SLUG_PATTERN,
+  teamCollabBotsBrainReadRpc,
   teamCollabBotsKnowledgeDeleteRpc,
+  teamCollabBotsKnowledgeListRpc,
   teamCollabBotsKnowledgeReadRpc,
   teamCollabBotsKnowledgeSaveRpc,
   TeamCollabPoliciesSchema,
@@ -35,6 +42,7 @@ import {
   TeamMemberIdSchema,
   TeamMetadataEntrySchema,
   TeamSlugSchema,
+  type TeamMemberProfile,
 } from "../shared/contracts.js";
 import { makeBotDefinition, makeEvolutionProposal } from "./helpers/bot-fixtures.js";
 
@@ -700,7 +708,7 @@ describe("knowledge four-layer scopes (PR-1)", () => {
       memoryStore.close();
     });
 
-    it("fail-closes BotRuntime on team/member while normalizing shared->host in runtime and bot_knowledge_read", async () => {
+    it("enables 4-layer BotRuntime CRUD while normalizing shared->host in runtime and bot_knowledge_read", async () => {
       const botStore = new BotStore({ dataDir: tmpDir });
       const memoryStore = new BotMemoryStore(botStore);
       const secretStore = new SecretStore({ dataDir: tmpDir });
@@ -728,35 +736,44 @@ describe("knowledge four-layer scopes (PR-1)", () => {
           knowledgePolicy: {
             ...DEFAULT_BOT_KNOWLEDGE_POLICY,
             includeHostShared: true,
+            teamSlugs: ["core"],
           },
         }),
       );
 
-      expect(() =>
+      const savedTeam = runtime.saveKnowledge({
+        scope: "team",
+        scopeId: "core",
+        relPath: "a.md",
+        content: "# Team Core",
+        actorMemberId: "alice",
+      });
+      expect(savedTeam.doc).toMatchObject({ scope: "team", scopeId: "core", canEdit: true });
+      expect(
         runtime.readKnowledge({
           scope: "team",
           scopeId: "core",
           relPath: "a.md",
           actorMemberId: "alice",
         }),
-      ).toThrow(/PR-2/);
-      expect(() =>
-        runtime.saveKnowledge({
-          scope: "member",
-          scopeId: "alice",
-          relPath: "a.md",
-          content: "# x",
-          actorMemberId: "alice",
-        }),
-      ).toThrow(/PR-2/);
-      expect(() =>
+      ).toMatchObject({ found: true, scope: "team", scopeId: "core", content: "# Team Core" });
+
+      const savedMember = runtime.saveKnowledge({
+        scope: "member",
+        scopeId: "alice",
+        relPath: "a.md",
+        content: "# Member Alice",
+        actorMemberId: "alice",
+      });
+      expect(savedMember.doc).toMatchObject({ scope: "member", scopeId: "alice", canEdit: true });
+      expect(
         runtime.deleteKnowledge({
           scope: "team",
           scopeId: "core",
           relPath: "a.md",
           actorMemberId: "alice",
-        }),
-      ).toThrow(/PR-2/);
+        }).deleted,
+      ).toBe(true);
 
       const savedHost = runtime.saveKnowledge({
         scope: "shared",
@@ -842,5 +859,1010 @@ describe("knowledge four-layer scopes (PR-1)", () => {
       });
       memoryStore.close();
     });
+  });
+});
+
+describe("knowledge four-layer scopes (PR-2)", () => {
+  let tmpDir: string;
+  let outsideDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-k4-pr2-"));
+    outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-k4-pr2-out-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  it("normalizes an existing symlinked dataDir while still rejecting internal symlinks, dangling symlinks, and files", () => {
+    const targetDataDir = path.join(outsideDir, "mounted-data");
+    fs.mkdirSync(targetDataDir, { recursive: true, mode: 0o700 });
+    const symlinkDataDir = path.join(tmpDir, "team-collab-link");
+    fs.symlinkSync(targetDataDir, symlinkDataDir);
+
+    const store = new BotStore({ dataDir: symlinkDataDir });
+    expect(store.dataDir).toBe(fs.realpathSync(targetDataDir));
+
+    const saved = store.writeKnowledgeDoc("host", "knowledge/ok.md", "# Real");
+    expect(saved.scope).toBe("host");
+    expect(store.readKnowledgeDoc("host", "knowledge/ok.md")?.content).toBe("# Real");
+
+    // Internal symlinks inside the realpath-normalized dataDir must still be blocked
+    const evilTarget = path.join(outsideDir, "secret.md");
+    fs.writeFileSync(evilTarget, "SECRET");
+    fs.symlinkSync(evilTarget, path.join(store.hostKnowledgeDir, "evil.md"));
+    expect(() => store.readKnowledgeDoc("host", "knowledge/evil.md")).toThrow(/symlink/i);
+
+    // Dangling symlink dataDir and regular file dataDir are rejected
+    const danglingLink = path.join(tmpDir, "dangling-link");
+    fs.symlinkSync(path.join(outsideDir, "does-not-exist"), danglingLink);
+    expect(() => new BotStore({ dataDir: danglingLink })).toThrow(/dangling symlink/i);
+
+    const regularFile = path.join(tmpDir, "not-a-dir");
+    fs.writeFileSync(regularFile, "file");
+    expect(() => new BotStore({ dataDir: regularFile })).toThrow(/non-directory/i);
+  });
+
+  it("enforces all 5 hard-isolation checkpoints across roster, teamSlugs, member, team-bot, and readBrain", async () => {
+    let roster: TeamMemberProfile[] = [
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        teams: ["core", "ops"],
+        enabled: true,
+      },
+      {
+        id: "bob",
+        name: "Bob",
+        email: "bob@acme.example",
+        teams: ["core"],
+        enabled: true,
+      },
+      {
+        id: "carol",
+        name: "Carol",
+        email: "carol@acme.example",
+        teams: ["ops"],
+        enabled: true,
+      },
+      {
+        id: "disabled-admin",
+        name: "Disabled",
+        email: "disabled@acme.example",
+        teams: ["core", "ops"],
+        enabled: false,
+      },
+    ];
+    let hostAdminMemberIds: string[] = ["bob"];
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => roster,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        hostAdminMemberIds,
+      }),
+    });
+
+    // Seed 4-layer docs
+    botStore.writeKnowledgeDoc("host", "knowledge/shared-guide.md", "# Host Guide\nHost body");
+    botStore.writeKnowledgeDoc("team", "knowledge/playbook.md", "# Core Playbook", "core");
+    botStore.writeKnowledgeDoc("team", "knowledge/playbook.md", "# Ops Playbook", "ops");
+    botStore.writeKnowledgeDoc("member", "knowledge/personal.md", "# Alice Note", "alice");
+    botStore.writeKnowledgeDoc("member", "knowledge/personal.md", "# Bob Note", "bob");
+
+    const personalAlice = botStore.upsertBot(
+      makeBotDefinition({
+        id: "alice-bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_alice",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["core", "ops"],
+        },
+      }),
+    );
+    const coreTeamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "core-team-bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        maintainerMemberIds: [],
+        primaryAgentId: "ag_core_team",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["core"],
+        },
+      }),
+    );
+    const globalTeamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "global-team-bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_global_team",
+        knowledgePolicy: cloneDefaultBotKnowledgePolicy(),
+      }),
+    );
+
+    // Checkpoint 1: roster > 0 requires enabled actorMemberId even for host/shared without botId
+    expect(() => runtime.listKnowledge({ scope: "host", actorMemberId: null })).toThrow(
+      /actorMemberId/i,
+    );
+    expect(() =>
+      runtime.readKnowledge({
+        scope: "shared",
+        relPath: "knowledge/shared-guide.md",
+        actorMemberId: "stranger",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.readKnowledge({
+        scope: "host",
+        relPath: "knowledge/shared-guide.md",
+        actorMemberId: "disabled-admin",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() => runtime.readBrain({ botId: globalTeamBot.id, actorMemberId: "stranger" })).toThrow(
+      /Permission denied/i,
+    );
+    expect(() => runtime.readBrain({ botId: globalTeamBot.id, actorMemberId: null })).toThrow(
+      /actorMemberId/i,
+    );
+
+    // hostAdminMemberIds non-empty restricts host save/delete even if caller is role="admin"
+    expect(() =>
+      runtime.saveKnowledge({
+        scope: "host",
+        relPath: "knowledge/new.md",
+        content: "# No",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/not authorized to modify host knowledge/i);
+    expect(() =>
+      runtime.deleteKnowledge({
+        scope: "shared",
+        relPath: "knowledge/shared-guide.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/not authorized to modify host knowledge/i);
+    expect(
+      runtime.saveKnowledge({
+        scope: "host",
+        relPath: "knowledge/bob-host.md",
+        content: "# By Bob",
+        actorMemberId: "bob",
+      }).doc.canEdit,
+    ).toBe(true);
+    expect(
+      runtime.deleteKnowledge({
+        scope: "host",
+        relPath: "knowledge/bob-host.md",
+        actorMemberId: "bob",
+      }).deleted,
+    ).toBe(true);
+
+    // Disabled member in hostAdminMemberIds is still blocked
+    hostAdminMemberIds = ["disabled-admin"];
+    expect(() =>
+      runtime.saveKnowledge({
+        scope: "host",
+        relPath: "knowledge/x.md",
+        content: "# No",
+        actorMemberId: "disabled-admin",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // Empty hostAdminMemberIds restores write access for all enabled members
+    hostAdminMemberIds = [];
+    expect(
+      runtime.saveKnowledge({
+        scope: "host",
+        relPath: "knowledge/alice-host.md",
+        content: "# By Alice",
+        actorMemberId: "alice",
+      }).ok,
+    ).toBe(true);
+    runtime.deleteKnowledge({
+      scope: "host",
+      relPath: "knowledge/alice-host.md",
+      actorMemberId: "alice",
+    });
+
+    // Checkpoint 3: member scope hard isolation (admin & hostAdminMemberIds cannot cross-access)
+    hostAdminMemberIds = ["alice"];
+    for (const op of [
+      () => runtime.listKnowledge({ scope: "member", scopeId: "bob", actorMemberId: "alice" }),
+      () =>
+        runtime.readKnowledge({
+          scope: "member",
+          scopeId: "bob",
+          relPath: "knowledge/personal.md",
+          actorMemberId: "alice",
+        }),
+      () =>
+        runtime.saveKnowledge({
+          scope: "member",
+          scopeId: "bob",
+          relPath: "knowledge/hack.md",
+          content: "# Nope",
+          actorMemberId: "alice",
+        }),
+      () =>
+        runtime.deleteKnowledge({
+          scope: "member",
+          scopeId: "bob",
+          relPath: "knowledge/personal.md",
+          actorMemberId: "alice",
+        }),
+    ]) {
+      expect(op).toThrow(/Permission denied/i);
+    }
+    expect(
+      runtime.readKnowledge({
+        scope: "member",
+        scopeId: "alice",
+        relPath: "knowledge/personal.md",
+        actorMemberId: "alice",
+      }).found,
+    ).toBe(true);
+
+    // Team scope ACL: cross-team read/write blocked even for admin
+    expect(() =>
+      runtime.readKnowledge({
+        scope: "team",
+        scopeId: "ops",
+        relPath: "knowledge/playbook.md",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/not a member of team/i);
+
+    // Checkpoint 2: createBot / updateBot / saveBrain validate teamSlugs <= owner.teams & team-bot rules
+    await expect(
+      runtime.createBot(
+        {
+          name: "Bad Personal",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "bob",
+          knowledgePolicy: {
+            ...cloneDefaultBotKnowledgePolicy(),
+            teamSlugs: ["ops"],
+          },
+        },
+        null,
+      ),
+    ).rejects.toThrow(/not in owner/i);
+    expect(() =>
+      runtime.saveBrain({
+        botId: personalAlice.id,
+        actorMemberId: "alice",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["finance"],
+        },
+      }),
+    ).toThrow(/not in owner/i);
+    expect(() =>
+      runtime.saveBrain({
+        botId: globalTeamBot.id,
+        actorMemberId: "alice",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["core"],
+        },
+      }),
+    ).toThrow(/host-wide team bot/i);
+    expect(() =>
+      runtime.saveBrain({
+        botId: coreTeamBot.id,
+        actorMemberId: "alice",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["ops"],
+        },
+      }),
+    ).toThrow(/outside 'core'/i);
+
+    // Checkpoint 5: readBrain secondary check (actor in team) + per-doc canEdit + writableKnowledgeTargets
+    hostAdminMemberIds = ["alice"];
+    const bobCoreBrain = runtime.readBrain({ botId: coreTeamBot.id, actorMemberId: "bob" });
+    expect(teamCollabBotsBrainReadRpc.output.safeParse(bobCoreBrain).success).toBe(true);
+    expect(bobCoreBrain.canEdit).toBe(false);
+    // Bob is in core (can edit team:core), not hostAdmin (cannot edit host), not bot maintainer (cannot edit bot), and team bot never exposes member
+    expect(bobCoreBrain.writableKnowledgeTargets).toEqual([{ scope: "team", scopeId: "core" }]);
+    expect(
+      bobCoreBrain.knowledgeDocs?.find((d) => d.scope === "team" && d.scopeId === "core")?.canEdit,
+    ).toBe(true);
+    expect(bobCoreBrain.knowledgeDocs?.find((d) => d.scope === "host")?.canEdit).toBe(false);
+    expect(bobCoreBrain.knowledgeDocs?.some((d) => d.scope === "member")).toBe(false);
+
+    // Checkpoint 2 + 5 dynamic revocation: remove alice from "ops" AND "core" without touching bot configs
+    roster = roster.map((m) => (m.id === "alice" ? { ...m, teams: ["core"] } : m));
+    const alicePersonalAfterDropOps = runtime.readBrain({
+      botId: personalAlice.id,
+      actorMemberId: "alice",
+    });
+    expect(
+      alicePersonalAfterDropOps.knowledgeDocs
+        ?.filter((d) => d.scope === "team")
+        .map((d) => d.scopeId),
+    ).toEqual(["core"]);
+    expect(alicePersonalAfterDropOps.writableKnowledgeTargets).toEqual([
+      { scope: "host", scopeId: null },
+      { scope: "team", scopeId: "core" },
+      { scope: "member", scopeId: "alice" },
+      { scope: "bot", scopeId: personalAlice.id },
+    ]);
+
+    // Remove alice from "core" too -> coreTeamBot still has alice as owner, but alice's readBrain hides core team docs!
+    roster = roster.map((m) => (m.id === "alice" ? { ...m, teams: [] } : m));
+    const aliceCoreBrainNoTeam = runtime.readBrain({
+      botId: coreTeamBot.id,
+      actorMemberId: "alice",
+    });
+    expect(aliceCoreBrainNoTeam.knowledgeDocs?.some((d) => d.scope === "team")).toBe(false);
+    expect(aliceCoreBrainNoTeam.writableKnowledgeTargets).toEqual([
+      { scope: "host", scopeId: null },
+      { scope: "bot", scopeId: coreTeamBot.id },
+    ]);
+
+    // Checkpoint 4: Team bot hard-blocks member; global team bot (teamSlug=null) hard-blocks team & member
+    const openCore = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: coreTeamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: tmpDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: coreTeamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: coreTeamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: null, signal: new AbortController().signal } as unknown as PluginHookContext,
+    );
+    const coreTools = new Map(openCore!.tools.map((t) => [t.name, t]));
+    const toolCtx = {
+      agentId: coreTeamBot.primaryAgentId!,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<NonNullable<ReturnType<typeof coreTools.get>>["execute"]>[1];
+
+    // Tool JSON Schema checks (no memberId/botId exposed; z.toJSONSchema succeeds)
+    for (const toolName of ["bot_knowledge_list", "bot_knowledge_read", "bot_propose_evolution"]) {
+      const tool = coreTools.get(toolName)!;
+      const jsonSchema = z.toJSONSchema(tool.input as z.ZodTypeAny) as {
+        properties?: Record<string, unknown>;
+      };
+      expect(jsonSchema.properties).not.toHaveProperty("memberId");
+      expect(jsonSchema.properties).not.toHaveProperty("botId");
+    }
+
+    const coreList = await coreTools.get("bot_knowledge_list")!.execute({}, toolCtx);
+    expect(
+      (coreList.structuredContent as { docs: Array<{ scope: string }> }).docs.some(
+        (d) => d.scope === "member",
+      ),
+    ).toBe(false);
+    const coreMemberRead = await coreTools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "member", relPath: "knowledge/personal.md" }, toolCtx);
+    expect(coreMemberRead.isError).toBe(true);
+
+    const openGlobal = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: globalTeamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: tmpDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: globalTeamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: globalTeamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: null, signal: new AbortController().signal } as unknown as PluginHookContext,
+    );
+    const globalTools = new Map(openGlobal!.tools.map((t) => [t.name, t]));
+    const globalCtx = {
+      agentId: globalTeamBot.primaryAgentId!,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<NonNullable<ReturnType<typeof globalTools.get>>["execute"]>[1];
+    const globalTeamRead = await globalTools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "team", relPath: "knowledge/playbook.md" }, globalCtx);
+    expect(globalTeamRead.isError).toBe(true);
+    const globalList = await globalTools.get("bot_knowledge_list")!.execute({}, globalCtx);
+    expect(
+      (globalList.structuredContent as { docs: Array<{ scope: string }> }).docs.every(
+        (d) => d.scope === "host" || d.scope === "bot",
+      ),
+    ).toBe(true);
+
+    // Single-user unconfigured roster mode (roster.length === 0) matches repo conventions while member keeps scopeId === actorMemberId
+    const singleRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "single-host",
+      getRosterMembers: () => [],
+    });
+    expect(
+      singleRuntime.readKnowledge({
+        scope: "team",
+        scopeId: "core",
+        relPath: "knowledge/playbook.md",
+      }).found,
+    ).toBe(true);
+    expect(() =>
+      singleRuntime.readKnowledge({
+        scope: "member",
+        scopeId: "bob",
+        relPath: "knowledge/personal.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    expect(
+      teamCollabBotsKnowledgeListRpc.output.safeParse(
+        runtime.listKnowledge({ botId: bobCoreBrain.bot.id, actorMemberId: "bob" }),
+      ).success,
+    ).toBe(true);
+
+    memoryStore.close();
+  });
+
+  it("resolves bot_knowledge_read priority, multi-team ambiguity, shared alias, and BotTextOptimizer", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    let roster: TeamMemberProfile[] = [
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        teams: ["beta", "alpha"],
+        enabled: true,
+      },
+    ];
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => roster,
+    });
+
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "priority-bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_prio",
+        knowledgePolicy: {
+          ...cloneDefaultBotKnowledgePolicy(),
+          teamSlugs: ["beta", "alpha"],
+        },
+      }),
+    );
+
+    // Multi-team collision on conflict.md (not in bot or member)
+    botStore.writeKnowledgeDoc("host", "knowledge/conflict.md", "# Host Conflict");
+    botStore.writeKnowledgeDoc("team", "knowledge/conflict.md", "# Alpha Conflict", "alpha");
+    botStore.writeKnowledgeDoc("team", "knowledge/conflict.md", "# Beta Conflict", "beta");
+
+    // Full 4-layer collision on layered.md: bot > member > team > host
+    botStore.writeKnowledgeDoc("host", "knowledge/layered.md", "# Host Layered");
+    botStore.writeKnowledgeDoc("team", "knowledge/layered.md", "# Alpha Layered", "alpha");
+    botStore.writeKnowledgeDoc("member", "knowledge/layered.md", "# Member Layered", "alice");
+    botStore.writeKnowledgeDoc("bot", "knowledge/layered.md", "# Bot Layered", bot.id);
+
+    // Host-only doc
+    botStore.writeKnowledgeDoc("host", "knowledge/host-only.md", "# Host Only");
+
+    const openRes = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: bot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: tmpDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: bot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: null, signal: new AbortController().signal } as unknown as PluginHookContext,
+    );
+    const tools = new Map(openRes!.tools.map((t) => [t.name, t]));
+    const toolCtx = {
+      agentId: bot.primaryAgentId!,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<NonNullable<ReturnType<typeof tools.get>>["execute"]>[1];
+
+    // 1. Omitted scope resolves bot > member > team > host
+    const prioBot = await tools
+      .get("bot_knowledge_read")!
+      .execute({ relPath: "knowledge/layered.md" }, toolCtx);
+    expect(prioBot.text).toBe("# Bot Layered");
+
+    // Delete bot doc -> resolves member
+    botStore.deleteKnowledgeDoc("bot", "knowledge/layered.md", bot.id);
+    const prioMember = await tools
+      .get("bot_knowledge_read")!
+      .execute({ relPath: "knowledge/layered.md" }, toolCtx);
+    expect(prioMember.text).toBe("# Member Layered");
+
+    // Explicit scope='host' or 'shared' does NOT fall back; explicit 'bot' does NOT fall back to host-only
+    const explicitHost = await tools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "shared", relPath: "knowledge/layered.md" }, toolCtx);
+    expect(explicitHost.text).toBe("# Host Layered");
+    expect(explicitHost.structuredContent).toMatchObject({ scope: "host", scopeId: null });
+
+    const noFallbackBot = await tools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "bot", relPath: "knowledge/host-only.md" }, toolCtx);
+    expect(noFallbackBot.isError).toBe(true);
+
+    // 2. Multi-team collision returns structured candidates and does NOT fall back to host
+    const ambiguousRes = await tools
+      .get("bot_knowledge_read")!
+      .execute({ relPath: "knowledge/conflict.md" }, toolCtx);
+    expect(ambiguousRes.isError).toBe(true);
+    expect(ambiguousRes.structuredContent).toMatchObject({
+      ambiguous: true,
+      scope: "team",
+      relPath: "knowledge/conflict.md",
+      candidates: [
+        expect.objectContaining({ teamSlug: "alpha" }),
+        expect.objectContaining({ teamSlug: "beta" }),
+      ],
+    });
+
+    const disambiguated = await tools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "team", teamSlug: "beta", relPath: "knowledge/conflict.md" }, toolCtx);
+    expect(disambiguated.text).toBe("# Beta Conflict");
+
+    // 3. bot_knowledge_list teamSlug filter & shared alias
+    const listedAlpha = await tools
+      .get("bot_knowledge_list")!
+      .execute({ scope: "team", teamSlug: "alpha" }, toolCtx);
+    expect(
+      (listedAlpha.structuredContent as { docs: Array<{ scopeId?: string }> }).docs.every(
+        (d) => d.scopeId === "alpha",
+      ),
+    ).toBe(true);
+
+    // 4. BotTextOptimizer sees 4-layer scoped tags and reflects dynamic roster removal
+    const optimizer = new BotTextOptimizer({
+      botStore,
+      getRosterMembers: () => roster,
+    });
+    let capturedPrompt = "";
+    await optimizer.optimize(
+      {
+        botId: bot.id,
+        actorMemberId: "alice",
+        fieldKind: "bot_knowledge",
+        currentText: "# Draft",
+      },
+      {
+        agents: {
+          create: async (req: { prompt?: string }) => {
+            capturedPrompt = req.prompt ?? "";
+            return {
+              id: "opt_ag",
+              waitForFinish: async () => ({ status: "completed", lastMessage: "# Draft" }),
+            };
+          },
+          delete: async () => {},
+        },
+      } as unknown as PluginHookContext["paseo"],
+    );
+    expect(capturedPrompt).toContain("[team:alpha]");
+    expect(capturedPrompt).toContain("[member:@alice]");
+
+    // Dynamically remove alpha from alice -> BotTextOptimizer immediately drops [team:alpha]
+    roster = [
+      { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["beta"], enabled: true },
+    ];
+    await optimizer.optimize(
+      {
+        botId: bot.id,
+        actorMemberId: "alice",
+        fieldKind: "bot_knowledge",
+        currentText: "# Draft",
+      },
+      {
+        agents: {
+          create: async (req: { prompt?: string }) => {
+            capturedPrompt = req.prompt ?? "";
+            return {
+              id: "opt_ag_2",
+              waitForFinish: async () => ({ status: "completed", lastMessage: "# Draft" }),
+            };
+          },
+          delete: async () => {},
+        },
+      } as unknown as PluginHookContext["paseo"],
+    );
+    expect(capturedPrompt).not.toContain("[team:alpha]");
+    expect(capturedPrompt).toContain("[team:beta]");
+
+    memoryStore.close();
+  });
+
+  it("formats [Knowledge Index] in 4 ordered groups with 6144B bottom-up floors, round-robin teams, and rollover", () => {
+    const bot = makeBotDefinition({
+      id: "index-bot",
+      scope: "personal",
+      ownerMemberId: "alice",
+      knowledgePolicy: {
+        ...cloneDefaultBotKnowledgePolicy(),
+        teamSlugs: ["alpha", "beta"],
+      },
+    });
+
+    // 1. Display order host -> team (teamSlug asc) -> member -> bot, preserving same relPath
+    const docs = [
+      {
+        scope: "bot" as const,
+        scopeId: bot.id,
+        relPath: "knowledge/same.md",
+        title: "Bot Copy",
+        whenToUse: "bot override",
+        bytes: 10,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      {
+        scope: "member" as const,
+        scopeId: "alice",
+        relPath: "knowledge/same.md",
+        title: "Member Copy",
+        whenToUse: "member note",
+        bytes: 10,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      {
+        scope: "team" as const,
+        scopeId: "zeta",
+        relPath: "knowledge/same.md",
+        title: "Zeta Copy",
+        whenToUse: "zeta team",
+        bytes: 10,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      {
+        scope: "team" as const,
+        scopeId: "alpha",
+        relPath: "knowledge/same.md",
+        title: "Alpha Copy",
+        whenToUse: "alpha team",
+        bytes: 10,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      {
+        scope: "host" as const,
+        relPath: "knowledge/same.md",
+        title: "Host Copy",
+        whenToUse: "host default",
+        bytes: 10,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+    ];
+
+    const prompt = buildBotPromptInstructions({
+      bot,
+      soulMarkdown: "# Soul",
+      coreMemoryMarkdown: "",
+      externalMemoryMcpNames: [],
+      knowledgeDocs: docs,
+    });
+    expect(prompt).toContain("bot > member > team > host");
+    const hostPos = prompt.indexOf("- [host] knowledge/same.md");
+    const alphaPos = prompt.indexOf("- [team:alpha] knowledge/same.md");
+    const zetaPos = prompt.indexOf("- [team:zeta] knowledge/same.md");
+    const memberPos = prompt.indexOf("- [member:@alice] knowledge/same.md");
+    const botPos = prompt.indexOf("- [bot] knowledge/same.md");
+    expect(hostPos).toBeGreaterThan(-1);
+    expect(alphaPos).toBeGreaterThan(hostPos);
+    expect(zetaPos).toBeGreaterThan(alphaPos);
+    expect(memberPos).toBeGreaterThan(zetaPos);
+    expect(botPos).toBeGreaterThan(memberPos);
+
+    // 2. 6144B cap + guaranteed floor per layer + round-robin fair team split
+    const makePadDocs = (
+      scope: "host" | "team" | "member" | "bot",
+      count: number,
+      scopeId?: string,
+    ) =>
+      Array.from({ length: count }, (_, i) => ({
+        scope,
+        ...(scopeId ? { scopeId } : {}),
+        relPath: `knowledge/doc-${String(i).padStart(2, "0")}.md`,
+        title: `Title ${i}`,
+        whenToUse: `Use case ${"x".repeat(80)} #${i}`,
+        bytes: 200,
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      }));
+
+    const heavyDocs = [
+      ...makePadDocs("host", 25),
+      ...makePadDocs("team", 15, "alpha"),
+      ...makePadDocs("team", 15, "beta"),
+      ...makePadDocs("member", 25, "alice"),
+      ...makePadDocs("bot", 25, bot.id),
+    ];
+
+    const heavyBlock = formatKnowledgeIndexBlock({
+      bot,
+      knowledgeDocs: heavyDocs,
+    })!;
+    expect(Buffer.byteLength(heavyBlock, "utf8")).toBeLessThanOrEqual(KNOWLEDGE_INDEX_MAX_BYTES);
+    expect(Buffer.byteLength(heavyBlock, "utf8")).toBeGreaterThan(4096);
+    expect(heavyBlock).toContain("[host]");
+    expect(heavyBlock).toContain("[team:alpha]");
+    expect(heavyBlock).toContain("[team:beta]");
+    expect(heavyBlock).toContain("[member:@alice]");
+    expect(heavyBlock).toContain("[bot]");
+
+    const alphaCount = (heavyBlock.match(/\[team:alpha\]/g) ?? []).length;
+    const betaCount = (heavyBlock.match(/\[team:beta\]/g) ?? []).length;
+    expect(Math.abs(alphaCount - betaCount)).toBeLessThanOrEqual(1);
+
+    // 3. Rollover: when member and host are empty, unused floor rolls to bot first (> 1536B)
+    const botHeavyBlock = formatKnowledgeIndexBlock({
+      bot,
+      knowledgeDocs: makePadDocs("bot", 40, bot.id),
+    })!;
+    expect(Buffer.byteLength(botHeavyBlock, "utf8")).toBeLessThanOrEqual(KNOWLEDGE_INDEX_MAX_BYTES);
+    expect(Buffer.byteLength(botHeavyBlock, "utf8")).toBeGreaterThan(4500);
+  });
+
+  it("supports personal bot scope='member' evolution proposals with owner approval while rejecting host/team/team-bot-member", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => [
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+        { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const personalBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "alice-evo-bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_evo_alice",
+      }),
+    );
+    const teamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "core-evo-bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        primaryAgentId: "ag_evo_team",
+      }),
+    );
+
+    const openPersonal = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: personalBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: tmpDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: personalBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: personalBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: null, signal: new AbortController().signal } as unknown as PluginHookContext,
+    );
+    const proposePersonal = openPersonal!.tools.find((t) => t.name === "bot_propose_evolution")!;
+    const personalCtx = {
+      agentId: personalBot.primaryAgentId!,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof proposePersonal.execute>[1];
+
+    // Forbidden scopes & path smuggling
+    for (const badInput of [
+      { scope: "host", targetPath: "knowledge/a.md" },
+      { scope: "shared", targetPath: "knowledge/a.md" },
+      { scope: "team", targetPath: "knowledge/a.md" },
+      { scope: "bot", targetPath: "knowledge/members/bob/secret.md" },
+    ]) {
+      const res = await proposePersonal.execute(
+        {
+          target: "knowledge",
+          title: "Forbidden",
+          rationale: "test",
+          proposedMarkdown: "# Content",
+          ...badInput,
+        },
+        personalCtx,
+      );
+      expect(res.isError).toBe(true);
+    }
+
+    const forgedHost = await proposePersonal.execute(
+      {
+        target: "knowledge",
+        scope: "bot",
+        targetPath: "knowledge/host/secret.md",
+        title: "Forged Host",
+        rationale: "test",
+        proposedMarkdown: "# Content",
+      },
+      personalCtx,
+    );
+    expect(forgedHost.isError).toBe(true);
+
+    // Team bot cannot propose member knowledge
+    const openTeam = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: teamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: tmpDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: teamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: null, signal: new AbortController().signal } as unknown as PluginHookContext,
+    );
+    const proposeTeam = openTeam!.tools.find((t) => t.name === "bot_propose_evolution")!;
+    const teamCtx = {
+      agentId: teamBot.primaryAgentId!,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof proposeTeam.execute>[1];
+    const teamMemberProposal = await proposeTeam.execute(
+      {
+        target: "knowledge",
+        scope: "member",
+        targetPath: "knowledge/prefs.md",
+        title: "Team member attempt",
+        rationale: "test",
+        proposedMarkdown: "# Content",
+      },
+      teamCtx,
+    );
+    expect(teamMemberProposal.isError).toBe(true);
+
+    // Personal bot proposes scope='member' -> queued, NOT written to disk yet
+    const queued = await proposePersonal.execute(
+      {
+        target: "knowledge",
+        scope: "member",
+        targetPath: "knowledge/workflow.md",
+        title: "Alice Workflow",
+        rationale: "Capture personal workflow",
+        proposedMarkdown: "# Alice Workflow\nStep 1",
+      },
+      personalCtx,
+    );
+    expect(queued.isError).toBeUndefined();
+    const proposalId = (
+      queued.structuredContent as { proposal: { proposalId: string; targetPath: string } }
+    ).proposal.proposalId;
+    expect(
+      (queued.structuredContent as { proposal: { targetPath: string } }).proposal.targetPath,
+    ).toBe("knowledge/members/alice/workflow.md");
+    expect(botStore.readKnowledgeDoc("member", "knowledge/workflow.md", "alice")).toBeNull();
+
+    // Non-owner Bob cannot approve
+    expect(() =>
+      runtime.resolveEvolutionProposal({
+        botId: personalBot.id,
+        proposalId,
+        decision: "accept",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // Owner Alice approves -> written to knowledge/members/alice/workflow.md
+    const accepted = runtime.resolveEvolutionProposal({
+      botId: personalBot.id,
+      proposalId,
+      decision: "accept",
+      actorMemberId: "alice",
+    });
+    expect(accepted.proposal.status).toBe("accepted");
+    expect(botStore.readKnowledgeDoc("member", "knowledge/workflow.md", "alice")?.content).toBe(
+      "# Alice Workflow\nStep 1",
+    );
+
+    // Accepted member knowledge proposal remains blocked from Hub promotion
+    const fetchSpy = vi.fn(async () => makeJsonResponse({ ok: true }));
+    const promoteRes = await promoteSkillForBot({
+      botId: personalBot.id,
+      botStore,
+      memoryStore,
+      memberId: "alice",
+      proposalId,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+    expect(promoteRes).toMatchObject({ status: "blocked_local", code: "FORBIDDEN_TARGET" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Batch accept also works for member knowledge proposals
+    const queued2 = await proposePersonal.execute(
+      {
+        target: "knowledge",
+        scope: "member",
+        targetPath: "knowledge/batch-note.md",
+        title: "Batch Note",
+        rationale: "Capture batch note",
+        proposedMarkdown: "# Batch Note",
+      },
+      personalCtx,
+    );
+    const proposal2Id = (queued2.structuredContent as { proposal: { proposalId: string } }).proposal
+      .proposalId;
+    const batchRes = runtime.batchAcceptEvolutionProposals({
+      botId: personalBot.id,
+      proposalIds: [proposal2Id],
+      actorMemberId: "alice",
+    });
+    expect(batchRes.accepted).toHaveLength(1);
+    expect(botStore.readKnowledgeDoc("member", "knowledge/batch-note.md", "alice")?.content).toBe(
+      "# Batch Note",
+    );
+
+    memoryStore.close();
   });
 });
