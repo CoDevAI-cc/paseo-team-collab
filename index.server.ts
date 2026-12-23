@@ -39,6 +39,7 @@ import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { ModelRouter } from "./server/model-router.js";
+import { RoutingEscalationService } from "./server/routing-escalation.js";
 import {
   classifyFailoverError,
   inspectTurnSideEffects,
@@ -453,6 +454,7 @@ export default function contribute(
   });
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
+  let routingEscalationRef: RoutingEscalationService | null = null;
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (hostServicePaseo) return;
     if (!paseo) return;
@@ -757,6 +759,13 @@ export default function contribute(
     onLiveIssueDetected: ({ agent, liveIssue, paseo }) => {
       capturePaseo(paseo);
       const servicePaseo = resolveServicePaseo(paseo);
+      void routingEscalationRef
+        ?.handleLiveIssue({
+          agent,
+          liveIssue,
+          paseo: servicePaseo,
+        })
+        .catch(() => {});
       void (async () => {
         try {
           if (isManagedBotMetadata(agent.metadata)) {
@@ -885,9 +894,15 @@ export default function contribute(
         .catch(() => {});
     },
   });
-  botTaskService.setOnTaskChange(() => {
+  botTaskService.setOnTaskChange((event) => {
     invalidateSnapshotCache();
     triageMonitor.bumpRevision();
+    if (event.taskId) {
+      const taskRow = botMemoryStore.getTask(event.taskId);
+      if (!taskRow || taskRow.status === "done" || taskRow.status === "cancelled") {
+        routingEscalationRef?.clearTaskState(event.taskId);
+      }
+    }
   });
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
@@ -1000,6 +1015,18 @@ export default function contribute(
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     circuitBreaker,
   });
+  const routingEscalation = new RoutingEscalationService({
+    botStore,
+    memoryStore: botMemoryStore,
+    modelRouter,
+    usageLedger,
+    botNotifier,
+    botTaskService,
+    getScheduler: () => botScheduler ?? null,
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    getHostId: () => cachedHostId ?? "local",
+  });
+  routingEscalationRef = routingEscalation;
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
@@ -1007,6 +1034,7 @@ export default function contribute(
     hubLeaseBroker,
     modelRouter,
     routingFailover,
+    routingEscalation,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
@@ -1195,6 +1223,8 @@ export default function contribute(
     usageLedger,
     attributionGuard,
     botNotifier,
+    modelRouter,
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     daemonStartedAtMs,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
@@ -4483,6 +4513,29 @@ export default function contribute(
           paseo: servicePaseo,
         });
       }
+      if (!relayedAfterTurn) {
+        try {
+          await routingEscalation.handleOuterTaskTurnOutcome({
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId ?? null,
+            cwd: effectiveCwd || agent.cwd || null,
+            outcomeKind,
+            stopKind: classification.stopKind,
+            errorMessage: outcomeErrorMessage,
+            resultSummary: artifacts.resultSummary || artifacts.assistantText,
+            metadata: snapMetadata ?? agent.metadata,
+            provider: effectiveRoutingProvider,
+            relayedAfterTurn,
+            userInterrupted,
+            paseo: servicePaseo,
+          });
+        } catch (escErr) {
+          console.warn(
+            `[TeamCollab] Routing escalation outer turn check failed for '${agent.id}':`,
+            escErr,
+          );
+        }
+      }
     } finally {
       if (isManagedBot) {
         botDelegation.clearTurnMutatedTasks(agent.id);
@@ -4563,6 +4616,7 @@ export default function contribute(
     workspaceSoundMetaCache.clear();
     managedBotChildAgentToBotId.clear();
     providerModeCapsReader.clear();
+    routingEscalation.dispose();
     routingFailover.dispose();
     modelRouter.clear();
     triageMonitor.dispose();

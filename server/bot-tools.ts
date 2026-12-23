@@ -32,10 +32,13 @@ import {
   isProjectAllowedByGuardrails,
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
+  parseManagedBotMetadata,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
   RoutingCapabilityRequirementSchema,
+  RoutingEscalationModeSchema,
   RoutingRiskLevelSchema,
+  RoutingTierSchema,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
@@ -55,6 +58,8 @@ import {
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
+import type { SwitchAgentModelTierInput, SwitchAgentModelTierResult } from "./bot-runtime.js";
+import type { RoutingEscalationService } from "./routing-escalation.js";
 import {
   normalizeKnowledgeRelPath,
   normalizeSkillReferenceRelPath,
@@ -119,6 +124,11 @@ export interface BotBuiltinToolsOptions {
   disabledTools?: ReadonlySet<string>;
   modelRouter?: ModelRouter;
   routingFailover?: RoutingFailoverManager;
+  routingEscalation?: RoutingEscalationService;
+  switchAgentModelTier?: (
+    input: Omit<SwitchAgentModelTierInput, "botId" | "paseo">,
+    paseo: PaseoApi | null | undefined,
+  ) => Promise<SwitchAgentModelTierResult>;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
 }
 
@@ -864,6 +874,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     disabledTools,
     modelRouter,
     routingFailover,
+    routingEscalation,
+    switchAgentModelTier,
     getHostModelRoutingSettings,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
@@ -3222,6 +3234,293 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
+    const checkLeafBlocked = (
+      toolName: string,
+      liveBot: BotDefinition,
+      context: { agent?: unknown; paseo?: PaseoApi | null },
+      workspaceId?: string | null,
+    ): { text: string; isError: true } | null => {
+      const callerId =
+        (context.agent as { id?: string } | undefined)?.id?.trim() ||
+        (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+        null;
+      const callerSnap =
+        callerId && context.paseo?.agents?.ref
+          ? (context.paseo.agents.ref(callerId).current?.() ?? null)
+          : null;
+      const callerRec = context.agent as
+        | {
+            env?: Readonly<Record<string, string | undefined>>;
+            metadata?: unknown;
+            labels?: Readonly<Record<string, string | undefined>>;
+          }
+        | undefined;
+      if (
+        isCallerMarkedDispatchLeaf({
+          agentId: callerId,
+          env:
+            callerRec?.env ??
+            (callerSnap as { env?: Readonly<Record<string, string | undefined>> } | null)?.env,
+          metadata: callerRec?.metadata ?? callerSnap?.metadata,
+          labels: callerRec?.labels ?? callerSnap?.labels,
+          modelRouter,
+        })
+      ) {
+        recordBotAudit(usageLedger, liveBot, {
+          category: "policy_guard",
+          action: "bot.dispatch.leaf_blocked",
+          riskLevel: "medium",
+          workspaceId: workspaceId ?? null,
+          agentId: callerId,
+          summary: `Blocked ${toolName} from leaf agent '${callerId ?? "unknown"}'`,
+        });
+        return {
+          text: `Refused: leaf dispatched agents are forbidden from calling ${toolName}.`,
+          isError: true,
+        };
+      }
+      return null;
+    };
+
+    const switchModelTierTool = defineAgentTool({
+      name: "bot_switch_model_tier",
+      title: "Switch Agent Model Tier or Profile",
+      description:
+        "Switch a managed bot thread or dispatched child agent to a different profile, provider, or tier (in-place for same provider, rollover/relay across providers) without modifying BotDefinition defaults.",
+      input: z.object({
+        targetAgentId: z.string().trim().min(1).optional(),
+        profile: z.string().trim().min(1).max(64).optional(),
+        provider: z.string().trim().min(1).max(160).optional(),
+        tier: RoutingTierSchema.optional(),
+        thinkingOptionId: z.string().trim().min(1).max(64).nullable().optional(),
+        reason: z.string().trim().max(240).optional(),
+        taskId: BotTaskIdSchema.optional(),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input, context) => {
+        const liveBot = getLiveBot();
+        const leafErr = checkLeafBlocked("bot_switch_model_tier", liveBot, context);
+        if (leafErr) {
+          return leafErr;
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        if (!input.profile?.trim() && !input.provider?.trim() && !input.tier) {
+          return {
+            text: "Provide at least one of profile, provider, or tier.",
+            isError: true,
+          };
+        }
+        if (input.taskId && botTaskService) {
+          try {
+            botTaskService.assertBotCanBindTask(liveBot, input.taskId);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
+        if (!switchAgentModelTier) {
+          return {
+            text: "Model tier switching is unavailable in this runtime.",
+            isError: true,
+          };
+        }
+        const targetAgentId =
+          input.targetAgentId?.trim() ||
+          context.agent?.id?.trim() ||
+          (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+          "";
+        if (!targetAgentId) {
+          return {
+            text: "targetAgentId is required when no caller agent session is present.",
+            isError: true,
+          };
+        }
+        const res = await switchAgentModelTier(
+          {
+            targetAgentId,
+            profile: input.profile ?? null,
+            provider: input.provider ?? null,
+            tier: input.tier ?? null,
+            thinkingOptionId: input.thinkingOptionId,
+            reason: input.reason ?? null,
+            taskId: input.taskId ?? null,
+          },
+          context.paseo,
+        );
+        if (!res.ok) {
+          return {
+            text: res.error ?? `Model switch failed (${res.reason ?? "unknown"}).`,
+            structuredContent: res,
+            isError: true,
+          };
+        }
+        return {
+          text:
+            res.headline ??
+            `Switched agent '${targetAgentId}' (${res.mode}: ${res.fromProvider ?? "unknown"} -> ${res.toProvider ?? "unknown"}).`,
+          structuredContent: res,
+        };
+      },
+    });
+
+    const escalateTaskTool = defineAgentTool({
+      name: "bot_escalate_task",
+      title: "Escalate Stuck Task",
+      description:
+        "Escalate a stuck or failing task within daily budget and maxAutoStepsPerTask guardrails using either a read-only 'advisor' session or a writable 'takeover' session (archives the old session first).",
+      input: z.object({
+        taskId: BotTaskIdSchema,
+        mode: RoutingEscalationModeSchema.default("advisor"),
+        targetAgentId: z.string().trim().min(1).optional(),
+        targetProvider: z.string().trim().min(1).max(160).optional(),
+        goalAndAcceptance: z.string().trim().max(2000).optional(),
+        verifiedFacts: z.string().trim().max(2000).optional(),
+        failedAttempts: z.string().trim().max(2000).optional(),
+        currentBlocker: z.string().trim().min(1).max(1200),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input, context) => {
+        const liveBot = getLiveBot();
+        const leafErr = checkLeafBlocked("bot_escalate_task", liveBot, context);
+        if (leafErr) {
+          return leafErr;
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        if (botTaskService) {
+          try {
+            botTaskService.assertBotCanBindTask(liveBot, input.taskId);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
+        if (!routingEscalation) {
+          return {
+            text: "Task escalation service is unavailable in this runtime.",
+            isError: true,
+          };
+        }
+        type EscalationSourceSnap = {
+          workspaceId?: string | null;
+          cwd?: string | null;
+          metadata?: unknown;
+          provider?: string | null;
+        };
+        const sourceAgentId = input.targetAgentId?.trim() || null;
+        let sourceSnap: EscalationSourceSnap | null = null;
+        if (sourceAgentId) {
+          const threadByAgent = memoryStore?.getThreadByAgentId(sourceAgentId) ?? null;
+          if (threadByAgent && threadByAgent.botId !== liveBot.id) {
+            return {
+              text: `Refused: targetAgentId '${sourceAgentId}' belongs to another managed bot.`,
+              isError: true,
+            };
+          }
+          if (context.paseo?.agents?.ref) {
+            const ref = context.paseo.agents.ref(sourceAgentId);
+            const refreshedRaw = await ref.refresh?.().catch(() => null);
+            const refreshedAgent =
+              refreshedRaw && typeof refreshedRaw === "object" && "agent" in refreshedRaw
+                ? (refreshedRaw as { agent?: unknown }).agent
+                : refreshedRaw;
+            sourceSnap = (refreshedAgent ?? ref.current?.() ?? null) as EscalationSourceSnap | null;
+          }
+          const managedMeta = parseManagedBotMetadata(sourceSnap?.metadata);
+          if (managedMeta && managedMeta.botId !== liveBot.id) {
+            return {
+              text: `Refused: targetAgentId '${sourceAgentId}' belongs to another managed bot.`,
+              isError: true,
+            };
+          }
+          if (!threadByAgent && !managedMeta && liveBot.guardrails.allowedProjectKeys.length > 0) {
+            if (!sourceSnap) {
+              return {
+                text: `Refused: cannot verify workspace allowlist for targetAgentId '${sourceAgentId}'.`,
+                isError: true,
+              };
+            }
+            const wsId = sourceSnap.workspaceId?.trim() || null;
+            let projectCandidates: Array<string | null | undefined> = [
+              wsId,
+              sourceSnap.cwd,
+              sourceSnap.cwd ? path.basename(sourceSnap.cwd) : null,
+            ];
+            if (wsId && context.paseo?.workspaces?.ref) {
+              const wsRef = context.paseo.workspaces.ref(wsId);
+              const wsSnap =
+                (await wsRef.refresh?.().catch(() => null)) ?? wsRef.current?.() ?? null;
+              if (wsSnap) {
+                const wsRec = wsSnap as {
+                  id?: string | null;
+                  projectId?: string | null;
+                  projectName?: string | null;
+                  projectDisplayName?: string | null;
+                  workspaceDirectory?: string | null;
+                  projectRootPath?: string | null;
+                };
+                const wsDir =
+                  wsRec.workspaceDirectory ?? wsRec.projectRootPath ?? sourceSnap.cwd ?? null;
+                projectCandidates = [
+                  wsRec.id ?? wsId,
+                  wsRec.projectId,
+                  wsRec.projectName,
+                  wsRec.projectDisplayName,
+                  wsDir,
+                  wsDir ? path.basename(wsDir) : null,
+                ];
+              }
+            }
+            if (!isProjectAllowedByGuardrails(liveBot.guardrails, projectCandidates)) {
+              return {
+                text: `Refused: targetAgentId '${sourceAgentId}' is outside bot allowedProjectKeys.`,
+                isError: true,
+              };
+            }
+          }
+        }
+        const res = await routingEscalation.escalateTask({
+          taskId: input.taskId,
+          mode: input.mode,
+          trigger: "manual_tool",
+          botId: liveBot.id,
+          sourceAgentId,
+          workspaceId: sourceSnap?.workspaceId ?? null,
+          cwd: sourceSnap?.cwd ?? null,
+          sourceMetadata: sourceSnap?.metadata ?? null,
+          sourceProvider: sourceSnap?.provider ?? null,
+          explicitTargetProvider: input.targetProvider ?? null,
+          goalAndAcceptance: input.goalAndAcceptance ?? null,
+          verifiedFacts: input.verifiedFacts ?? null,
+          failedAttempts: input.failedAttempts ?? null,
+          currentBlocker: input.currentBlocker,
+          paseo: context.paseo,
+        });
+        if (!res.escalated) {
+          return {
+            text: res.message ?? `Escalation refused (${res.reason ?? "unknown"}).`,
+            structuredContent: res,
+            isError: true,
+          };
+        }
+        return {
+          text:
+            res.headline ??
+            `Escalated task '${input.taskId}' via ${res.mode} to agent '${res.newAgentId ?? "unknown"}'.`,
+          structuredContent: res,
+        };
+      },
+    });
+
     tools.push(
       listWorkspacesTool,
       listAgentsTool,
@@ -3231,6 +3530,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       handoffAnnotateTool,
       createWorkspaceTool,
       assignWorkspaceTool,
+      switchModelTierTool,
+      escalateTaskTool,
     );
   }
 
