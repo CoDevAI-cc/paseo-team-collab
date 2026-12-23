@@ -230,7 +230,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           callerAgentId,
           paseo: context.paseo as never,
         });
-        const { task, lingeringAgents } = res;
+        const { task, lingeringAgents, prLinkHint } = res;
         let text = `Updated task ${task.taskId}: status=${task.status}, owner=${task.ownerBotId}.`;
         if (lingeringAgents && lingeringAgents.length > 0) {
           const archivedCount = lingeringAgents.filter((a) => a.archived).length;
@@ -249,12 +249,16 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
             .join(", ");
           text += ` Lingering sub-agents (${lingeringAgents.length}, archived=${archivedCount}): ${details}.`;
         }
+        if (prLinkHint) {
+          text += `\n${prLinkHint}`;
+        }
         return {
           text,
           structuredContent: {
             taskId: task.taskId,
             task,
             ...(lingeringAgents && lingeringAgents.length > 0 ? { lingeringAgents } : {}),
+            ...(prLinkHint ? { prLinkHint } : {}),
           },
         };
       } catch (err) {

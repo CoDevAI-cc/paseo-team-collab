@@ -1118,12 +1118,16 @@ export default function contribute(
   const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
   const WAITING_PR_RECONCILE_INTERVAL_MS = 30 * 60_000;
   const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
+  const ORPHAN_DELEGATION_RECONCILE_INTERVAL_MS = 15 * 60_000;
+  const ORPHAN_DELEGATION_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
   let lastWaitingPrReconcileMs = 0;
+  let lastOrphanDelegationReconcileMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   let waitingPrReconcileInFlight = false;
+  let orphanDelegationReconcileInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -1187,6 +1191,21 @@ export default function contribute(
           console.warn("[TeamCollab] Waiting PR task reconciliation failed:", err);
         } finally {
           waitingPrReconcileInFlight = false;
+        }
+      }
+      const orphanDelegationDue =
+        lastOrphanDelegationReconcileMs === 0
+          ? nowMs - daemonStartedAtMs >= ORPHAN_DELEGATION_RECONCILE_INITIAL_DELAY_MS
+          : nowMs - lastOrphanDelegationReconcileMs >= ORPHAN_DELEGATION_RECONCILE_INTERVAL_MS;
+      if (paseo && !orphanDelegationReconcileInFlight && orphanDelegationDue) {
+        orphanDelegationReconcileInFlight = true;
+        lastOrphanDelegationReconcileMs = nowMs;
+        try {
+          await botTaskService.reconcileOrphanDelegationTasks({ paseo, nowMs });
+        } catch (err) {
+          console.warn("[TeamCollab] Orphan delegation task reconciliation failed:", err);
+        } finally {
+          orphanDelegationReconcileInFlight = false;
         }
       }
     },

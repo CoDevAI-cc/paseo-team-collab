@@ -4305,6 +4305,7 @@ export class BotMemoryStore {
         `SELECT ${DELEGATION_SELECT_COLS}
          FROM bot_delegations
          WHERE caller_bot_id = ? AND task_id IS NULL
+           AND delegation_id NOT LIKE 'del_nt_%'
          ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
@@ -4485,6 +4486,86 @@ export class BotMemoryStore {
       )
       .get(taskId.trim()) as BotDelegationRow | undefined;
     return row ? this.mapDelegationRow(row) : null;
+  }
+
+  listOrphanDelegationWrapperTasks(options: {
+    cutoffCompletedAtIso: string;
+    limit?: number;
+  }): Array<{ task: BotTaskDbRow; delegation: BotDelegationRecord }> {
+    const cutoff = options.cutoffCompletedAtIso.trim();
+    if (this.closed || !cutoff) return [];
+    const rawLimit = options.limit ?? 50;
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const pairs = this.db
+      .prepare(
+        `WITH latest_settled AS (
+           SELECT
+             delegation_id,
+             task_id,
+             status,
+             verdict,
+             result_summary,
+             completed_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY task_id
+               ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, rowid DESC
+             ) AS rn
+           FROM bot_delegations
+           WHERE task_id IS NOT NULL
+             AND status IN ('completed', 'failed', 'canceled')
+         )
+         SELECT t.task_id AS task_id, ls.delegation_id AS delegation_id
+         FROM bot_tasks t
+         INNER JOIN latest_settled ls
+           ON ls.task_id = t.task_id AND ls.rn = 1
+         WHERE t.status = 'in_progress'
+           AND t.auto_created = 1
+           AND t.auto_create_source = 'delegation'
+           AND ls.status = 'completed'
+           AND ls.completed_at IS NOT NULL
+           AND TRIM(ls.completed_at) != ''
+           AND ls.completed_at <= ?
+           AND (ls.verdict IS NULL OR ls.verdict NOT IN ('revise', 'escalate_to_user'))
+           AND COALESCE(ls.result_summary, '') NOT LIKE 'TIMEOUT: still in progress%'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM bot_delegations ad
+             WHERE ad.task_id = t.task_id
+               AND ad.status IN ('running', 'waiting_permission', 'needs_input')
+           )
+         ORDER BY ls.completed_at ASC, t.task_id ASC
+         LIMIT ?`,
+      )
+      .all(cutoff, bounded) as Array<{ task_id: string; delegation_id: string }>;
+    if (pairs.length === 0) return [];
+    const tasksById = new Map<string, BotTaskDbRow>();
+    for (const task of this.getTasksByIds(pairs.map((p) => p.task_id))) {
+      tasksById.set(task.taskId, task);
+    }
+    const delIds = Array.from(new Set(pairs.map((p) => p.delegation_id)));
+    const placeholders = delIds.map(() => "?").join(", ");
+    const delRows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE delegation_id IN (${placeholders})`,
+      )
+      .all(...delIds) as BotDelegationRow[];
+    const delsById = new Map<string, BotDelegationRecord>();
+    for (const row of delRows) {
+      const mapped = this.mapDelegationRow(row);
+      delsById.set(mapped.delegationId, mapped);
+    }
+    const out: Array<{ task: BotTaskDbRow; delegation: BotDelegationRecord }> = [];
+    for (const pair of pairs) {
+      const task = tasksById.get(pair.task_id);
+      const delegation = delsById.get(pair.delegation_id);
+      if (task && delegation) {
+        out.push({ task, delegation });
+      }
+    }
+    return out;
   }
 
   setDelegationLastNotifiedTaskStatus(delegationId: string, status: string): void {
@@ -8036,6 +8117,7 @@ export function buildBotPromptInstructions(params: {
     [
       "[Bot Tooling Conventions]",
       '- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations. In a thread context, bot_task_list defaults to the current thread\'s task tree (scope="thread"); pass scope="mine" to list all of this bot\'s tasks across threads, or scope="related" for cross-bot task trees.',
+      "- Delegation tracking: Pass trackTask=false on team_bot_delegate for pure notifications, status confirmations, or close-task notices so no wrapper or caller-backfill tasks are created.",
       '- Dispatching agents: Prefer bot_dispatch_agent for workspace dispatches — it runs in the foreground (background=false), supports provider, modeId, thinkingOptionId, systemPrompt, and labels, stamps paseo.parent-agent-id automatically, and auto-creates/links taskId within allowedProjectKeys. Only fall back to Paseo native create_agent when cross-server placement (serverId) or attached subagent archive-cascade is explicitly needed; when doing so, call bot_task_create first and pass labels as a plain JSON object { "team-collab.task-id": "<taskId>" } (never embed literal quotes inside key names; if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (pass allowInteractiveMode: true on bot_dispatch_agent, or labels: { "team-collab.allow-interactive-mode": "true" } on create_agent).',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",

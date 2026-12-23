@@ -110,6 +110,7 @@ type SyncWaitEvent =
       status: BotDelegationStatus;
       verdict: BotReviewVerdict | null;
       resultSummary: string | null;
+      prLinkReminder?: string | null;
     }
   | {
       kind: "paused";
@@ -567,6 +568,7 @@ export class BotDelegationCoordinator {
     status: BotDelegationStatus,
     verdict: BotReviewVerdict | null,
     resultSummary: string | null,
+    prLinkReminder?: string | null,
   ): string {
     const body = resultSummary?.trim() || "(no output recorded)";
     const lines = [
@@ -580,6 +582,9 @@ export class BotDelegationCoordinator {
       lines.push(`Verdict: ${verdict.toUpperCase()}`);
     }
     lines.push(`Task: ${del.taskSummary}`, "", "Summary:", body);
+    if (prLinkReminder?.trim()) {
+      lines.push("", prLinkReminder.trim());
+    }
     return lines.join("\n");
   }
 
@@ -602,6 +607,7 @@ export class BotDelegationCoordinator {
     nowIso: string,
     paseo: PaseoApi | null | undefined,
     visited?: Set<string>,
+    prLinkReminder?: string | null,
   ): Promise<boolean> {
     if (this.inFlightCallbackDeliveries.has(record.delegationId)) {
       return false;
@@ -613,7 +619,22 @@ export class BotDelegationCoordinator {
       }
       const latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
       const nextAttempts = (latest.callbackAttempts ?? 0) + 1;
-      const text = this.buildDelegationCallbackMessage(latest, status, verdict, resultSummary);
+      let effectivePrReminder: string | null = null;
+      if (prLinkReminder !== undefined) {
+        effectivePrReminder = prLinkReminder;
+      } else if (status === "completed" && this.botTaskService) {
+        effectivePrReminder = this.botTaskService.buildCallerPrLinkReminder({
+          delegation: latest,
+          resultSummary,
+        });
+      }
+      const text = this.buildDelegationCallbackMessage(
+        latest,
+        status,
+        verdict,
+        resultSummary,
+        effectivePrReminder,
+      );
       const sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
         ? ({
             ok: false,
@@ -1312,6 +1333,13 @@ export class BotDelegationCoordinator {
         parentTaskId: BotTaskIdSchema.optional().describe(
           "Optional parent task ID when delegating a subtask across bots",
         ),
+        trackTask: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe(
+            "Whether to track this delegation as a structured task (default true). Set false for pure notifications, status confirmations, or close-task notices to skip creating wrapper and caller-backfill tasks.",
+          ),
         timeoutSec: z
           .number()
           .int()
@@ -1526,8 +1554,31 @@ export class BotDelegationCoordinator {
         const plannedIntent: BotDelegationIntent =
           rawInput.intent ?? (botRole === "approver" ? "review_plan" : "task");
         const requestedThreadMode: BotDelegationThreadMode = rawInput.threadMode ?? "auto";
+        const trackTask = rawInput.trackTask !== false;
         const cleanRequestedTaskId = rawInput.taskId?.trim() || null;
         const cleanRequestedParentTaskId = rawInput.parentTaskId?.trim() || null;
+        if (!trackTask && (cleanRequestedTaskId || cleanRequestedParentTaskId)) {
+          return {
+            text: "Invalid arguments: trackTask=false cannot be combined with taskId or parentTaskId. Reference the task ID inside the task text, or omit trackTask: false.",
+            isError: true,
+            structuredContent: {
+              errorCode: "invalid_arguments",
+              botId: bot.id,
+              trackTask: false,
+            },
+          };
+        }
+        if (!trackTask && requestedThreadMode === "per_task") {
+          return {
+            text: 'Invalid arguments: trackTask=false cannot be combined with threadMode="per_task". Use threadMode="reuse_caller", "new_thread", or omit threadMode.',
+            isError: true,
+            structuredContent: {
+              errorCode: "invalid_arguments",
+              botId: bot.id,
+              trackTask: false,
+            },
+          };
+        }
         let spawnsChild = false;
         let resolvedCallerTaskId: string | null = null;
         let effectiveParentTaskId: string | null = cleanRequestedParentTaskId;
@@ -1537,7 +1588,7 @@ export class BotDelegationCoordinator {
         let explicitReuseTaskId: string | null = null;
         let dedupTaskId: string | null = null;
 
-        if (this.botTaskService) {
+        if (trackTask && this.botTaskService) {
           if (cleanRequestedTaskId || cleanRequestedParentTaskId) {
             try {
               const refPlan = this.botTaskService.validateDelegationTaskRefs({
@@ -1697,6 +1748,8 @@ export class BotDelegationCoordinator {
         let resolvedThreadMode: "reuse_caller" | "per_task" | "new_thread";
         if (requestedThreadMode === "reuse_caller" || requestedThreadMode === "new_thread") {
           resolvedThreadMode = requestedThreadMode;
+        } else if (!trackTask) {
+          resolvedThreadMode = "reuse_caller";
         } else if (
           requestedThreadMode === "per_task" ||
           cleanRequestedTaskId ||
@@ -1819,7 +1872,7 @@ export class BotDelegationCoordinator {
           }
 
           intent = plannedIntent;
-          delegationId = `del_${crypto.randomBytes(6).toString("hex")}`;
+          delegationId = `${trackTask ? "del" : "del_nt"}_${crypto.randomBytes(6).toString("hex")}`;
           const nowIso = new Date().toISOString();
           mode = rawInput.mode ?? "auto";
 
@@ -1863,7 +1916,7 @@ export class BotDelegationCoordinator {
           return { text: "Delegation creation aborted.", isError: true };
         }
 
-        if (this.botTaskService) {
+        if (trackTask && this.botTaskService) {
           try {
             const taskRes = await this.botTaskService.ensureTaskForDelegation({
               callerBot,
@@ -2043,6 +2096,7 @@ export class BotDelegationCoordinator {
               mode,
               callerBotId,
               depth: nextDepth,
+              ...(!trackTask ? { trackTask: false } : {}),
             }),
           });
         } catch (err) {
@@ -2091,12 +2145,15 @@ export class BotDelegationCoordinator {
         };
         const reparentSuffix = reparentHint ? `\nNote: ${reparentHint}` : "";
 
+        const trackTaskMeta = !trackTask ? { trackTask: false as const } : {};
+
         if (!waiterPromise) {
           return {
             text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.${reparentSuffix}`,
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...trackTaskMeta,
               ...callerMeta,
               botId: bot.id,
               botName: bot.name,
@@ -2115,12 +2172,14 @@ export class BotDelegationCoordinator {
           const isFailed = outcome.status === "failed" || outcome.status === "canceled";
           const summaryText = outcome.resultSummary?.trim() || "(no text output)";
           const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
+          const prReminderSuffix = outcome.prLinkReminder ? `\n${outcome.prLinkReminder}` : "";
           return {
-            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}${reparentSuffix}`,
+            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}${prReminderSuffix}${reparentSuffix}`,
             isError: isFailed,
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...trackTaskMeta,
               ...callerMeta,
               botId: bot.id,
               botName: bot.name,
@@ -2131,6 +2190,7 @@ export class BotDelegationCoordinator {
               status: outcome.status,
               verdict: outcome.verdict,
               resultSummary: summaryText,
+              ...(outcome.prLinkReminder ? { prLinkReminder: outcome.prLinkReminder } : {}),
             },
           };
         }
@@ -2146,6 +2206,7 @@ export class BotDelegationCoordinator {
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...trackTaskMeta,
               ...callerMeta,
               botId: bot.id,
               botName: bot.name,
@@ -2164,6 +2225,7 @@ export class BotDelegationCoordinator {
           structuredContent: {
             delegationId,
             ...(taskId ? { taskId, taskAutoCreated } : {}),
+            ...trackTaskMeta,
             ...callerMeta,
             botId: bot.id,
             botName: bot.name,
@@ -3578,10 +3640,47 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
-    this.stampSettledTaskStatusIfMilestone(del);
-    this.botTaskService?.notifyDelegationUpdated({ ...del, status: nextStatus }, nowIso);
+    const updatedDel: BotDelegationRecord = {
+      ...del,
+      status: nextStatus,
+      verdict,
+      resultSummary: summary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.botTaskService?.notifyDelegationUpdated(updatedDel, nowIso);
+    let prLinkReminder: string | null = null;
+    if (nextStatus === "completed" && this.botTaskService) {
+      try {
+        prLinkReminder = this.botTaskService.recordAndRemindPrLinksOnDelegationCompleted({
+          delegation: updatedDel,
+          resultSummary: summary,
+          nowIso,
+        }).prLinkReminder;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed to record/remind PR links on delegation ${del.delegationId}: ${msg}`,
+        );
+      }
+      try {
+        await this.botTaskService.maybeAutoCompleteDelegationWrapperTask({
+          delegation: updatedDel,
+          verdict,
+          source: "delegation_settlement",
+          nowIso,
+          paseo: params.paseo,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed to auto-complete wrapper task for delegation ${del.delegationId}: ${msg}`,
+        );
+      }
+    }
+    this.stampSettledTaskStatusIfMilestone(updatedDel);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
-    this.resumeAncestorsIfUnblocked(del, nowIso);
+    this.resumeAncestorsIfUnblocked(updatedDel, nowIso);
 
     const isManagedByPlanGate = Array.from(this.activePlanGatesByRequestId.values()).some(
       (gate) => gate.delegationId === del.delegationId,
@@ -3626,6 +3725,7 @@ export class BotDelegationCoordinator {
         status: nextStatus,
         verdict,
         resultSummary: summary,
+        prLinkReminder,
       });
       triggerDecisionProxyShadow();
       return;
@@ -3633,12 +3733,14 @@ export class BotDelegationCoordinator {
 
     try {
       await this.deliverTerminalDelegationCallback(
-        del,
+        updatedDel,
         nextStatus,
         verdict,
         summary,
         nowIso,
         params.paseo,
+        undefined,
+        prLinkReminder,
       );
     } finally {
       triggerDecisionProxyShadow();
