@@ -1520,7 +1520,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         ],
         knowledgeDocs: [
           {
-            scope: "shared",
+            scope: "host",
             relPath: "knowledge/host-sop.md",
             title: "Host SOP",
             whenToUse: "When checking daemon status",
