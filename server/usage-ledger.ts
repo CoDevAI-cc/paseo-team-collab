@@ -393,6 +393,7 @@ export interface RecordTurnEndInput {
   turnId: string | null;
   finishedAt?: Date | string;
   startedAtMs?: number;
+  durationMs?: number | null;
   owner: WorkspaceOwnerMetadata | null;
   workspaceId?: string | null;
   branch?: string | null;
@@ -1370,8 +1371,20 @@ export class UsageLedger {
       this.turnStarts.delete(fallbackStartKey);
     }
 
-    const startMs = input.startedAtMs ?? startEntry?.startedAtMs ?? finishedMs;
-    const durationMs = Math.max(0, Math.round(finishedMs - startMs));
+    const hasExplicitDurationMs =
+      typeof input.durationMs === "number" &&
+      Number.isFinite(input.durationMs) &&
+      input.durationMs >= 0;
+    const explicitStartMs =
+      typeof input.startedAtMs === "number" &&
+      Number.isFinite(input.startedAtMs) &&
+      input.startedAtMs >= 0
+        ? input.startedAtMs
+        : undefined;
+    const startMs = explicitStartMs ?? startEntry?.startedAtMs ?? finishedMs;
+    const durationMs = hasExplicitDurationMs
+      ? Math.round(input.durationMs!)
+      : Math.max(0, Math.round(finishedMs - startMs));
 
     const prevLastSeen = this.lastSeenUsageByAgent.get(input.agentId);
     const baselineUsage = startEntry?.baselineUsage ?? prevLastSeen;

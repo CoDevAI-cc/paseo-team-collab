@@ -25,6 +25,7 @@ import {
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
   teamCollabRosterStatusRpc,
+  teamCollabSoundEventsSubscription,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
@@ -2697,5 +2698,334 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     expect(second.totals.commitCount).toBe(first.totals.commitCount);
 
     ledger.close();
+  });
+
+  it("prefers explicit valid durationMs in recordTurnEnd and falls back safely for null/negative/NaN", async () => {
+    const ledger = new UsageLedger({ dataDir });
+    const owner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    const tStart = Date.parse("2026-12-20T10:00:00.000Z");
+    const tEnd = Date.parse("2026-12-20T10:00:12.000Z");
+
+    // 1. Explicit positive durationMs overrides finishedMs - startedAtMs
+    ledger.recordTurnEnd({
+      agentId: "ag_dur",
+      turnId: "turn_explicit_float",
+      startedAtMs: tStart,
+      finishedAt: new Date(tEnd),
+      durationMs: 4321.6,
+      owner,
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      outcome: "completed",
+      referenceNowMs: tEnd,
+    });
+
+    // 2. Explicit 0 durationMs is respected
+    ledger.recordTurnEnd({
+      agentId: "ag_dur",
+      turnId: "turn_explicit_zero",
+      startedAtMs: tStart,
+      finishedAt: new Date(tEnd),
+      durationMs: 0,
+      owner,
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      outcome: "completed",
+      referenceNowMs: tEnd,
+    });
+
+    // 3. Invalid durationMs (negative / NaN / null) falls back to finishedMs - startedAtMs (12000ms)
+    ledger.recordTurnEnd({
+      agentId: "ag_dur",
+      turnId: "turn_invalid_neg",
+      startedAtMs: tStart,
+      finishedAt: new Date(tEnd),
+      durationMs: -50,
+      owner,
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      outcome: "completed",
+      referenceNowMs: tEnd,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_dur",
+      turnId: "turn_invalid_nan",
+      startedAtMs: tStart,
+      finishedAt: new Date(tEnd),
+      durationMs: Number.NaN,
+      owner,
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      outcome: "completed",
+      referenceNowMs: tEnd,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_dur",
+      turnId: "turn_null",
+      startedAtMs: tStart,
+      finishedAt: new Date(tEnd),
+      durationMs: null,
+      owner,
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      outcome: "completed",
+      referenceNowMs: tEnd,
+    });
+
+    const queried = await ledger.queryUsage({
+      fromDate: "2026-12-20",
+      toDate: "2026-12-20",
+      limitTurns: 20,
+    });
+    const byTurn = new Map(queried.recentTurns.map((t) => [t.turnId, t.durationMs]));
+    expect(byTurn.get("turn_explicit_float")).toBe(4322);
+    expect(byTurn.get("turn_explicit_zero")).toBe(0);
+    expect(byTurn.get("turn_invalid_neg")).toBe(12_000);
+    expect(byTurn.get("turn_invalid_nan")).toBe(12_000);
+    expect(byTurn.get("turn_null")).toBe(12_000);
+
+    // Check daily_rollups.duration_ms matches sum: 4322 + 0 + 12000 * 3 = 40322
+    const internalDb = (ledger as unknown as { db: DatabaseSync }).db;
+    const rollup = internalDb
+      .prepare(`SELECT duration_ms FROM daily_rollups WHERE owner_id = 'alice'`)
+      .get() as { duration_ms: number } | undefined;
+    expect(rollup?.duration_ms).toBe(40_322);
+
+    ledger.close();
+  });
+
+  it("resolves agent.turn.after payload durationMs, ISO/numeric startedAt, and legacy turnStartedAtMsByKey fallback consistently across usageLedger and sound alerts", async () => {
+    const rpcHandlers = new Map<string, (input: unknown, ctx: { paseo: unknown }) => unknown>();
+    const hookHandlers = new Map<
+      string,
+      (payload: unknown, ctx: { paseo: unknown; signal: AbortSignal }) => unknown
+    >();
+    const subHandlers = new Map<
+      string,
+      (
+        input: unknown,
+        ctx: { paseo: unknown; push: (ev: unknown) => Promise<void>; signal: AbortSignal },
+      ) => unknown
+    >();
+
+    const fakeServer: PluginServerContext = {
+      registerSettings(def) {
+        return {
+          read: async () => ({
+            status: "ready" as const,
+            revision: "rev_1",
+            values: def.schema.parse({}),
+          }),
+          subscribe: () => () => {},
+        };
+      },
+      handle(contract: { name: string }, handler: (...args: never[]) => unknown) {
+        if ("event" in contract) {
+          subHandlers.set(
+            contract.name,
+            handler as unknown as (
+              input: unknown,
+              ctx: { paseo: unknown; push: (ev: unknown) => Promise<void>; signal: AbortSignal },
+            ) => unknown,
+          );
+        } else {
+          rpcHandlers.set(
+            contract.name,
+            handler as unknown as (input: unknown, ctx: { paseo: unknown }) => unknown,
+          );
+        }
+      },
+      addHook(name: string, handler: (...args: never[]) => unknown) {
+        hookHandlers.set(
+          name,
+          handler as unknown as (
+            payload: unknown,
+            ctx: { paseo: unknown; signal: AbortSignal },
+          ) => unknown,
+        );
+        return () => {
+          hookHandlers.delete(name);
+        };
+      },
+      on: () => () => {},
+      before: () => () => {},
+      registerProvider: () => {},
+      registerUsageSource: () => {},
+      registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
+      notifications: {
+        send: async () => ({ status: "sent", notificationId: "n_test" }),
+      },
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          requestId: "r1",
+          entries: [],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          id: "wks_dur",
+          current: () => null,
+          refresh: async () => null,
+          setMetadata: async () => {},
+        }),
+      },
+      agents: {
+        list: async () => ({
+          requestId: "r2",
+          entries: [],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          id: "ag_hook_dur",
+          current: () => ({
+            id: "ag_hook_dur",
+            workspaceId: null,
+            cwd: tempRoot,
+            status: "idle",
+            provider: "codex",
+            model: "gpt-5.3-codex",
+            metadata: {},
+          }),
+          refresh: async () => ({
+            agent: {
+              id: "ag_hook_dur",
+              workspaceId: null,
+              cwd: tempRoot,
+              status: "idle",
+              provider: "codex",
+              model: "gpt-5.3-codex",
+              metadata: {},
+            },
+            project: null,
+          }),
+          timeline: {
+            refetch: async () => ({ entries: [] }),
+          },
+        }),
+      },
+    };
+
+    const cleanup = contribute(fakeServer, { dataDir });
+    const controller = new AbortController();
+    const soundEvents: Array<{ eventId: string; durationMs: number | null }> = [];
+    subHandlers.get(teamCollabSoundEventsSubscription.name)?.(
+      {},
+      {
+        paseo: fakePaseo,
+        push: async (ev) => {
+          const parsed = teamCollabSoundEventsSubscription.event.parse(ev);
+          soundEvents.push({ eventId: parsed.eventId, durationMs: parsed.durationMs });
+        },
+        signal: controller.signal,
+      },
+    );
+
+    const turnBefore = hookHandlers.get("agent.turn.before")!;
+    const turnAfter = hookHandlers.get("agent.turn.after")!;
+    const ctx = { paseo: fakePaseo, signal: controller.signal };
+    const agent = {
+      id: "ag_hook_dur",
+      workspaceId: null,
+      cwd: tempRoot,
+      provider: "codex",
+      metadata: {},
+    };
+
+    const tNow = Date.parse("2026-12-23T08:00:30.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // 1. Payload carries durationMs (even without turn.before) -> takes precedence
+      vi.setSystemTime(tNow);
+      await turnAfter(
+        {
+          agent,
+          turnId: "t_payload_dur",
+          outcome: { kind: "completed" },
+          startedAt: "2026-12-23T08:00:00.000Z",
+          durationMs: 7654,
+        },
+        ctx,
+      );
+
+      // 2. Payload carries ISO startedAt (without durationMs or turn.before) -> nowMs - startedAt
+      vi.setSystemTime(tNow);
+      await turnAfter(
+        {
+          agent,
+          turnId: "t_iso_start",
+          outcome: { kind: "completed" },
+          startedAt: "2026-12-23T08:00:25.000Z",
+        },
+        ctx,
+      );
+
+      // 3. Payload carries numeric ms startedAt (clamped >= 0 if slightly in future)
+      vi.setSystemTime(tNow);
+      await turnAfter(
+        {
+          agent,
+          turnId: "t_num_start",
+          outcome: { kind: "completed" },
+          startedAt: tNow - 3200,
+        },
+        ctx,
+      );
+      await turnAfter(
+        {
+          agent,
+          turnId: "t_future_start",
+          outcome: { kind: "completed" },
+          startedAt: tNow + 5000,
+        },
+        ctx,
+      );
+
+      // 4. Legacy host: neither startedAt nor durationMs -> uses turn.before turnStartedAtMsByKey
+      vi.setSystemTime(tNow - 9500);
+      await turnBefore({ agent, turnId: "t_legacy" }, ctx);
+      vi.setSystemTime(tNow);
+      await turnAfter(
+        {
+          agent,
+          turnId: "t_legacy",
+          outcome: { kind: "completed" },
+        },
+        ctx,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const usageHandler = rpcHandlers.get(teamCollabUsageQueryRpc.name)!;
+    const summary = teamCollabUsageQueryRpc.output.parse(
+      await usageHandler(teamCollabUsageQueryRpc.input.parse({}), { paseo: fakePaseo }),
+    );
+    const ledgerDurationByTurn = new Map(summary.recentTurns.map((t) => [t.turnId, t.durationMs]));
+    expect(ledgerDurationByTurn.get("t_payload_dur")).toBe(7654);
+    expect(ledgerDurationByTurn.get("t_iso_start")).toBe(5000);
+    expect(ledgerDurationByTurn.get("t_num_start")).toBe(3200);
+    expect(ledgerDurationByTurn.get("t_future_start")).toBe(0);
+    expect(ledgerDurationByTurn.get("t_legacy")).toBe(9500);
+
+    const soundDurationByTurn = (turnId: string) =>
+      soundEvents.find((e) => e.eventId.includes(`:${turnId}:`))?.durationMs;
+    expect(soundDurationByTurn("t_payload_dur")).toBe(7654);
+    expect(soundDurationByTurn("t_iso_start")).toBe(5000);
+    expect(soundDurationByTurn("t_num_start")).toBe(3200);
+    expect(soundDurationByTurn("t_future_start")).toBe(0);
+    expect(soundDurationByTurn("t_legacy")).toBe(9500);
+
+    controller.abort();
+    await cleanup();
   });
 });
