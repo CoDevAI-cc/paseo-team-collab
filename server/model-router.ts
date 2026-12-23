@@ -18,6 +18,7 @@ import {
   inferProviderFamily,
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
+  resolveDefaultFirstByteTimeoutSec,
   splitBotProviderSpec,
   TEAM_COLLAB_ROUTING_META_KEY,
   type AgentRoutingMetadata,
@@ -37,7 +38,11 @@ import {
   type RoutingTriggerSource,
   type UnattendedChildModeGuardResult,
 } from "../shared/contracts.js";
-import { normalizeCircuitProviderKey, ProviderCircuitBreaker } from "./routing-failover.js";
+import {
+  normalizeCircuitProviderKey,
+  ProviderCircuitBreaker,
+  type RoutingFailoverManager,
+} from "./routing-failover.js";
 
 const DEFAULT_SNAPSHOT_TTL_MS = 30_000;
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 2_000;
@@ -542,6 +547,11 @@ export interface ModelRouterOptions {
   readonly budgetAdvisor?: BudgetRoutingAdvisor;
   readonly repoConfigLoader?: RepoTeamCollabConfigLoader;
   readonly circuitBreaker?: ProviderCircuitBreaker;
+  readonly routingFailover?: RoutingFailoverManager;
+  readonly hasConcurrencyCapacity?: (
+    providerSpec: string,
+    excludeAgentId?: string | null,
+  ) => boolean;
   readonly snapshotTtlMs?: number;
   readonly snapshotTimeoutMs?: number;
 }
@@ -575,6 +585,7 @@ export interface ModelRouteResolveInput {
   readonly dailySpentUsd?: number;
   readonly fallbackDefaultProvider?: string | null;
   readonly excludeProviders?: readonly string[];
+  readonly excludeAgentId?: string | null;
   readonly plannedProviderOverride?: string | null;
 }
 
@@ -611,20 +622,34 @@ function mergePresetWithOverride(
   base: RoutingPreset,
   override: BotRoutingPresetOverride | undefined,
 ): RoutingPreset {
+  const defaultTimeout = resolveDefaultFirstByteTimeoutSec(base.id);
   if (!override) {
     return {
       ...base,
+      ...(base.preferredModels !== undefined ? { preferredModels: [...base.preferredModels] } : {}),
       fallbackChain: [...base.fallbackChain],
+      ...(base.disallowedFallbacks !== undefined
+        ? { disallowedFallbacks: [...base.disallowedFallbacks] }
+        : {}),
       requiredCaps: [...base.requiredCaps],
+      firstByteTimeoutSec: base.firstByteTimeoutSec ?? defaultTimeout,
     };
   }
   const primary = override.primary !== undefined ? override.primary : base.primary;
+  const preferredModels =
+    override.preferredModels !== undefined ? override.preferredModels : base.preferredModels;
   const thinkingOptionId =
     override.thinkingOptionId !== undefined ? override.thinkingOptionId : base.thinkingOptionId;
+  const disallowedFallbacks =
+    override.disallowedFallbacks !== undefined
+      ? override.disallowedFallbacks
+      : base.disallowedFallbacks;
   const escalationTarget =
     override.escalationTarget !== undefined ? override.escalationTarget : base.escalationTarget;
   const lazyToolConfig =
     override.lazyToolConfig !== undefined ? override.lazyToolConfig : base.lazyToolConfig;
+  const maxToolCalls =
+    override.maxToolCalls !== undefined ? override.maxToolCalls : base.maxToolCalls;
   const stepDownOnPlanApprove =
     override.stepDownOnPlanApprove !== undefined
       ? override.stepDownOnPlanApprove
@@ -633,9 +658,11 @@ function mergePresetWithOverride(
     id: base.id,
     tier: override.tier ?? base.tier,
     ...(primary !== undefined ? { primary } : {}),
+    ...(preferredModels !== undefined ? { preferredModels: [...preferredModels] } : {}),
     ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
     fallbackChain:
       override.fallbackChain !== undefined ? [...override.fallbackChain] : [...base.fallbackChain],
+    ...(disallowedFallbacks !== undefined ? { disallowedFallbacks: [...disallowedFallbacks] } : {}),
     ...(escalationTarget !== undefined ? { escalationTarget } : {}),
     readonly: override.readonly ?? base.readonly,
     leaf: override.leaf ?? base.leaf,
@@ -643,9 +670,154 @@ function mergePresetWithOverride(
     requiredCaps:
       override.requiredCaps !== undefined ? [...override.requiredCaps] : [...base.requiredCaps],
     heterogeneous: override.heterogeneous ?? base.heterogeneous,
-    firstByteTimeoutSec: override.firstByteTimeoutSec ?? base.firstByteTimeoutSec,
+    firstByteTimeoutSec: override.firstByteTimeoutSec ?? base.firstByteTimeoutSec ?? defaultTimeout,
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
     ...(stepDownOnPlanApprove !== undefined ? { stepDownOnPlanApprove } : {}),
   };
+}
+
+interface ParsedModelSpecParts {
+  readonly lower: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly modelTail: string;
+}
+
+function parseModelSpecParts(raw: string): ParsedModelSpecParts {
+  const lower = raw.trim().toLowerCase();
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx > 0 && slashIdx < lower.length - 1) {
+    const provider = lower.slice(0, slashIdx).trim();
+    const model = lower.slice(slashIdx + 1).trim();
+    const lastSlash = model.lastIndexOf("/");
+    const modelTail = lastSlash >= 0 ? model.slice(lastSlash + 1) : model;
+    return { lower, provider, model, modelTail };
+  }
+  return { lower, provider: lower, model: lower, modelTail: lower };
+}
+
+function scorePreferredPatternMatch(pattern: string, candidateSpec: string): number {
+  const pat = parseModelSpecParts(pattern);
+  const cand = parseModelSpecParts(candidateSpec);
+  if (!pat.lower || !cand.lower) {
+    return 0;
+  }
+  if (cand.lower === pat.lower) {
+    return 100;
+  }
+  if (pat.lower.includes("/")) {
+    if (cand.provider === pat.provider) {
+      if (cand.model === pat.model) {
+        return 100;
+      }
+      if (
+        cand.model === pat.modelTail ||
+        cand.model.endsWith(`/${pat.modelTail}`) ||
+        cand.model.includes(pat.modelTail)
+      ) {
+        return 80;
+      }
+      return 0;
+    }
+    return cand.model === pat.model ? 40 : 0;
+  }
+  if (cand.model === pat.lower || cand.provider === pat.lower) {
+    return 90;
+  }
+  if (cand.model.endsWith(`/${pat.lower}`) || cand.model.endsWith(`-${pat.lower}`)) {
+    return 70;
+  }
+  if (cand.model.includes(pat.lower)) {
+    return 50;
+  }
+  return 0;
+}
+
+function matchesAnyModelPattern(
+  candidateSpec: string,
+  patterns: readonly string[] | undefined,
+): boolean {
+  if (!patterns || patterns.length === 0) {
+    return false;
+  }
+  for (const pat of patterns) {
+    if (scorePreferredPatternMatch(pat, candidateSpec) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOrchestratorNeonSpec(candidateSpec: string): boolean {
+  return candidateSpec.trim().toLowerCase().includes("orchestrator-neon");
+}
+
+function collectKnownAvailableSpecs(
+  hostSettings: HostModelRoutingSettings,
+  snapshotCatalog: readonly BotProviderCatalogEntry[],
+): string[] {
+  const availabilityByProvider = new Map<string, boolean>();
+  for (const entry of snapshotCatalog) {
+    availabilityByProvider.set(entry.provider, entry.available);
+  }
+  const seen = new Set<string>();
+  const specs: string[] = [];
+  const pushSpec = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean)) {
+      return;
+    }
+    seen.add(clean);
+    specs.push(clean);
+  };
+
+  for (const catalogKey of Object.keys(hostSettings.catalog)) {
+    const provId = splitBotProviderSpec(catalogKey).provider ?? catalogKey;
+    if (availabilityByProvider.get(provId) === false) {
+      continue;
+    }
+    pushSpec(catalogKey);
+  }
+  for (const entry of snapshotCatalog) {
+    if (!entry.available) {
+      continue;
+    }
+    if (entry.models.length === 0) {
+      pushSpec(entry.provider);
+      continue;
+    }
+    for (const modelId of entry.models) {
+      const cleanModel = modelId.trim();
+      if (!cleanModel) continue;
+      pushSpec(entry.provider.includes("/") ? entry.provider : `${entry.provider}/${cleanModel}`);
+    }
+  }
+  return specs;
+}
+
+function findMatchingKnownSpecs(
+  patterns: readonly string[] | undefined,
+  knownSpecs: readonly string[],
+): string[] {
+  if (!patterns || patterns.length === 0 || knownSpecs.length === 0) {
+    return [];
+  }
+  const scored: Array<{ spec: string; score: number; index: number }> = [];
+  for (let idx = 0; idx < knownSpecs.length; idx += 1) {
+    const spec = knownSpecs[idx]!;
+    let best = 0;
+    for (const pattern of patterns) {
+      const s = scorePreferredPatternMatch(pattern, spec);
+      if (s > best) {
+        best = s;
+      }
+    }
+    if (best > 0) {
+      scored.push({ spec, score: best, index: idx });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.map((item) => item.spec);
 }
 
 function lookupCatalogCaps(
@@ -712,6 +884,10 @@ export class ModelRouter {
   private readonly budgetAdvisor: BudgetRoutingAdvisor;
   private readonly repoConfigLoader: RepoTeamCollabConfigLoader;
   private readonly circuitBreaker: ProviderCircuitBreaker;
+  private readonly hasConcurrencyCapacity: (
+    providerSpec: string,
+    excludeAgentId?: string | null,
+  ) => boolean;
   private readonly snapshotTtlMs: number;
   private readonly snapshotTimeoutMs: number;
   private snapshotCache: ProviderSnapshotCacheEntry | null = null;
@@ -724,9 +900,16 @@ export class ModelRouter {
     this.repoConfigLoader = options?.repoConfigLoader ?? new RepoTeamCollabConfigLoader();
     this.circuitBreaker =
       options?.circuitBreaker ??
+      options?.routingFailover?.getCircuitBreaker() ??
       new ProviderCircuitBreaker({
         getSettings: () => this.getHostSettings().circuitBreaker,
       });
+    this.hasConcurrencyCapacity =
+      options?.hasConcurrencyCapacity ??
+      (options?.routingFailover
+        ? (providerSpec, excludeAgentId) =>
+            options.routingFailover!.hasConcurrencyCapacity(providerSpec, excludeAgentId)
+        : () => true);
     this.snapshotTtlMs = options?.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
     this.snapshotTimeoutMs = options?.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS;
   }
@@ -750,15 +933,15 @@ export class ModelRouter {
     if (!hasHostPreset && !botOverride) {
       return null;
     }
-    const fallbackBase: RoutingPreset = hostSettings.presets.impl ?? {
+    const fallbackBase: RoutingPreset = {
       id: cleanId,
-      tier: "standard",
+      tier: hostSettings.presets.impl?.tier ?? "standard",
       fallbackChain: [],
       readonly: false,
       leaf: true,
       requiredCaps: [],
       heterogeneous: false,
-      firstByteTimeoutSec: 60,
+      firstByteTimeoutSec: resolveDefaultFirstByteTimeoutSec(cleanId),
     };
     const basePreset = hasHostPreset
       ? hostSettings.presets[cleanId]!
@@ -885,15 +1068,15 @@ export class ModelRouter {
       presetId = "impl";
     }
 
-    const fallbackBasePreset: RoutingPreset = hostSettings.presets.impl ?? {
+    const fallbackBasePreset: RoutingPreset = {
       id: presetId,
-      tier: "standard",
+      tier: hostSettings.presets.impl?.tier ?? "standard",
       fallbackChain: [],
       readonly: false,
       leaf: true,
       requiredCaps: [],
       heterogeneous: false,
-      firstByteTimeoutSec: 60,
+      firstByteTimeoutSec: resolveDefaultFirstByteTimeoutSec(presetId),
     };
     const hasPreset = Object.prototype.hasOwnProperty.call(hostSettings.presets, presetId);
     const rawBasePreset = hasPreset
@@ -986,6 +1169,7 @@ export class ModelRouter {
     }
 
     const snapshotState = await this.readSnapshotCache(input.paseo);
+    const knownAvailableSpecs = collectKnownAvailableSpecs(hostSettings, snapshotState.catalog);
 
     const candidates: CandidateSpec[] = [];
     const seenProviders = new Set<string>();
@@ -1001,22 +1185,55 @@ export class ModelRouter {
       pushCandidate({ provider: explicitProvider, source: "explicit" });
     }
 
+    const pushPreferredMatchesForPreset = (preset: RoutingPreset) => {
+      const matched = findMatchingKnownSpecs(preset.preferredModels, knownAvailableSpecs);
+      for (const spec of matched) {
+        pushCandidate({
+          provider: spec,
+          thinkingOptionId: preset.thinkingOptionId,
+          source: "tier_match",
+        });
+      }
+    };
+
     const addTierMatchedCandidates = () => {
+      const matchingTierPresets: RoutingPreset[] = [];
       for (const preset of Object.values(hostSettings.presets)) {
         const effective = mergePresetWithOverride(
           preset,
           input.bot.routingPolicy?.presetOverrides?.[preset.id],
         );
-        if (effective.tier === effectiveTier && effective.primary?.trim()) {
-          pushCandidate({
-            provider: effective.primary.trim(),
-            thinkingOptionId: effective.thinkingOptionId,
-            source: "tier_match",
-          });
+        if (effective.tier === effectiveTier) {
+          matchingTierPresets.push(effective);
+          if (effective.primary?.trim()) {
+            pushCandidate({
+              provider: effective.primary.trim(),
+              thinkingOptionId: effective.thinkingOptionId,
+              source: "tier_match",
+            });
+          }
         }
       }
-      for (const [catalogKey, entry] of Object.entries(hostSettings.catalog)) {
-        if (entry.tier === effectiveTier) {
+      const catalogTierKeys = Object.entries(hostSettings.catalog)
+        .filter(([, entry]) => entry.tier === effectiveTier)
+        .map(([catalogKey]) => catalogKey);
+      const tierPreferredPatterns = matchingTierPresets.flatMap((p) => p.preferredModels ?? []);
+      const catalogHasExplicitOverride =
+        catalogTierKeys.length > 0 &&
+        !catalogTierKeys.some((key) => matchesAnyModelPattern(key, tierPreferredPatterns));
+
+      if (catalogHasExplicitOverride) {
+        for (const catalogKey of catalogTierKeys) {
+          pushCandidate({ provider: catalogKey, source: "tier_match" });
+        }
+        for (const preset of matchingTierPresets) {
+          pushPreferredMatchesForPreset(preset);
+        }
+      } else {
+        for (const preset of matchingTierPresets) {
+          pushPreferredMatchesForPreset(preset);
+        }
+        for (const catalogKey of catalogTierKeys) {
           pushCandidate({ provider: catalogKey, source: "tier_match" });
         }
       }
@@ -1033,12 +1250,51 @@ export class ModelRouter {
         source: "preset_primary",
       });
     } else if (effectiveTier === mergedPreset.tier && !explicitProvider) {
+      const activeTierCatalogKeys = Object.entries(hostSettings.catalog)
+        .filter(([, entry]) => entry.tier === effectiveTier)
+        .map(([catalogKey]) => catalogKey);
+      const presetPreferredPatterns = mergedPreset.preferredModels ?? [];
+      const catalogExplicitlyOverridesPreset =
+        activeTierCatalogKeys.length > 0 &&
+        !activeTierCatalogKeys.some((key) => matchesAnyModelPattern(key, presetPreferredPatterns));
+
+      if (!catalogExplicitlyOverridesPreset) {
+        pushPreferredMatchesForPreset(mergedPreset);
+      }
       addTierMatchedCandidates();
+      if (catalogExplicitlyOverridesPreset) {
+        pushPreferredMatchesForPreset(mergedPreset);
+      }
     }
 
     for (const fb of sortFallbackChain(mergedPreset.fallbackChain)) {
+      const fbClean = fb.provider.trim();
+      if (!fbClean) continue;
+      if (knownAvailableSpecs.includes(fbClean)) {
+        pushCandidate({
+          provider: fbClean,
+          thinkingOptionId: fb.thinkingOptionId,
+          source: "fallback",
+        });
+        continue;
+      }
+      const matchedFb = findMatchingKnownSpecs([fbClean], knownAvailableSpecs);
+      if (matchedFb.length > 0) {
+        for (const spec of matchedFb) {
+          pushCandidate({
+            provider: spec,
+            thinkingOptionId: fb.thinkingOptionId,
+            source: "fallback",
+          });
+        }
+        continue;
+      }
+      // Skip bare model preference names (no "/") when host snapshot/catalog already reports providers
+      if (!fbClean.includes("/") && snapshotState.catalog.length > 0) {
+        continue;
+      }
       pushCandidate({
-        provider: fb.provider,
+        provider: fbClean,
         thinkingOptionId: fb.thinkingOptionId,
         source: "fallback",
       });
@@ -1070,10 +1326,42 @@ export class ModelRouter {
       pushCandidate({ provider: "claude", source: "default" });
     }
 
-    const plannedProvider = input.plannedProviderOverride?.trim() || candidates[0]!.provider;
+    // Keep orchestrator-neon strictly as an ultimate fallback unless explicitly requested.
+    const nonOrchestrator: CandidateSpec[] = [];
+    const orchestratorFallbacks: CandidateSpec[] = [];
+    for (const cand of candidates) {
+      if (cand.source !== "explicit" && isOrchestratorNeonSpec(cand.provider)) {
+        orchestratorFallbacks.push(cand);
+      } else {
+        nonOrchestrator.push(cand);
+      }
+    }
+    const orderedCandidates = [...nonOrchestrator, ...orchestratorFallbacks];
+
+    // Filter out preset disallowedFallbacks (e.g. review forbids orchestrator-neon)
+    const disallowedPatterns = mergedPreset.disallowedFallbacks ?? [];
+    const allowedCandidates =
+      disallowedPatterns.length > 0
+        ? orderedCandidates.filter(
+            (cand) => !matchesAnyModelPattern(cand.provider, disallowedPatterns),
+          )
+        : orderedCandidates;
+    if (allowedCandidates.length === 0) {
+      return {
+        ok: false,
+        reason: "circuit_open",
+        message: `All candidate providers for preset '${presetId}' are disallowed or unavailable.`,
+      };
+    }
+
+    const plannedProvider =
+      (input.plannedProviderOverride?.trim() &&
+      !matchesAnyModelPattern(input.plannedProviderOverride.trim(), disallowedPatterns)
+        ? input.plannedProviderOverride.trim()
+        : undefined) || allowedCandidates[0]!.provider;
 
     // 1. Capability hard filter
-    const capFiltered = candidates.filter((cand) =>
+    const capFiltered = allowedCandidates.filter((cand) =>
       matchesRequiredCaps(cand.provider, requiredCaps, hostSettings.catalog),
     );
     if (requiredCaps.length > 0 && capFiltered.length === 0) {
@@ -1105,7 +1393,7 @@ export class ModelRouter {
       };
     }
 
-    // 2b. Exclude tried providers and skip open circuit breakers
+    // 2b. Exclude tried providers, skip open circuit breakers, and enforce provider concurrency limits
     const excludedKeys = new Set<string>();
     for (const rawExcluded of input.excludeProviders ?? []) {
       const key = normalizeCircuitProviderKey(rawExcluded);
@@ -1114,6 +1402,10 @@ export class ModelRouter {
       }
     }
     const plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
+    const plannedConcurrencyLimited = !this.hasConcurrencyCapacity(
+      plannedProvider,
+      input.excludeAgentId,
+    );
     const pool = availableCandidates.filter((cand) => {
       const key = normalizeCircuitProviderKey(cand.provider);
       if (key && excludedKeys.has(key)) {
@@ -1122,13 +1414,16 @@ export class ModelRouter {
       if (this.circuitBreaker.isOpen(cand.provider)) {
         return false;
       }
+      if (!this.hasConcurrencyCapacity(cand.provider, input.excludeAgentId)) {
+        return false;
+      }
       return true;
     });
     if (pool.length === 0) {
       return {
         ok: false,
         reason: "circuit_open",
-        message: `All candidate providers for preset '${presetId}' are circuit-open or excluded.`,
+        message: `All candidate providers for preset '${presetId}' are circuit-open, concurrency-limited, or excluded.`,
       };
     }
 
@@ -1184,9 +1479,20 @@ export class ModelRouter {
     if (plannedCircuitOpen) {
       reasonParts.push(`circuit_open:${plannedProvider}`);
     }
+    if (plannedConcurrencyLimited) {
+      reasonParts.push(`concurrency_limit:${plannedProvider}`);
+    }
     const fallbackUsed =
-      plannedCircuitOpen || heterogeneousDegraded || selected.provider !== plannedProvider;
-    if (selected.provider !== plannedProvider && !heterogeneousDegraded && !plannedCircuitOpen) {
+      plannedCircuitOpen ||
+      plannedConcurrencyLimited ||
+      heterogeneousDegraded ||
+      selected.provider !== plannedProvider;
+    if (
+      selected.provider !== plannedProvider &&
+      !heterogeneousDegraded &&
+      !plannedCircuitOpen &&
+      !plannedConcurrencyLimited
+    ) {
       reasonParts.push("fallback");
     }
 
@@ -1219,6 +1525,8 @@ export class ModelRouter {
       };
     }
 
+    const resolvedTimeoutSec =
+      mergedPreset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(presetId);
     const decision: AgentRoutingMetadata = {
       presetId,
       tier: effectiveTier,
@@ -1238,7 +1546,10 @@ export class ModelRouter {
       risk,
       ...(producerProvider ? { producerProvider } : {}),
       ...(producerFamily ? { producerFamily } : {}),
-      firstByteTimeoutSec: mergedPreset.firstByteTimeoutSec,
+      firstByteTimeoutSec: resolvedTimeoutSec,
+      ...(mergedPreset.maxToolCalls !== undefined
+        ? { maxToolCalls: mergedPreset.maxToolCalls }
+        : {}),
       decidedAt: new Date().toISOString(),
     };
 
@@ -1248,7 +1559,7 @@ export class ModelRouter {
       adapted,
       repoConfig,
       summary: formatRoutingDecisionSummary(decision),
-      firstByteTimeoutSec: mergedPreset.firstByteTimeoutSec,
+      firstByteTimeoutSec: resolvedTimeoutSec,
     };
   }
 }

@@ -22,6 +22,7 @@ import {
 } from "./server/decision-proxy.js";
 import {
   applyDispatchOpenBeforeGuard,
+  clearDispatchToolCallBudget,
   evaluateReadonlyDispatchPermissionGuard,
 } from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
@@ -1012,10 +1013,12 @@ export default function contribute(
   const routingFailover = new RoutingFailoverManager({
     circuitBreaker,
     getCircuitBreakerSettings: () => cachedSettings.modelRouting?.circuitBreaker,
+    getProviderConcurrencyLimits: () => cachedSettings.modelRouting?.providerConcurrencyLimits,
   });
   const modelRouter = new ModelRouter({
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     circuitBreaker,
+    routingFailover,
   });
   const routingEscalation = new RoutingEscalationService({
     botStore,
@@ -3901,6 +3904,13 @@ export default function contribute(
     if (agent.cwd) {
       usageLedger.registerRepoDirectory(agent.cwd);
     }
+    const turnRoutingMeta =
+      modelRouter.getActiveRouting(agent.id) ?? parseAgentRoutingMetadata(agent.metadata);
+    if (turnRoutingMeta?.actualProvider) {
+      routingFailover.acquireConcurrencySlot(agent.id, turnRoutingMeta.actualProvider, {
+        enforceLimit: false,
+      });
+    }
 
     let baselineUsage = undefined;
     if (context.paseo?.agents?.ref) {
@@ -3969,6 +3979,7 @@ export default function contribute(
       return;
     }
     routingFailover.markProgress(agent.id);
+    routingFailover.releaseConcurrencySlot(agent.id);
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
     if (!isManagedBot && agent.background) {
       if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
@@ -4593,6 +4604,7 @@ export default function contribute(
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
     routingFailover.forgetAgent(agent.id);
+    clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
     void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
@@ -4613,6 +4625,7 @@ export default function contribute(
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
       routingFailover.forgetAgent(agent.id);
+      clearDispatchToolCallBudget(agent.id);
       modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);

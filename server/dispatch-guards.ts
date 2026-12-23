@@ -203,6 +203,10 @@ export function isCallerMarkedDispatchLeaf(params: {
   if (params.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY] === "true") {
     return true;
   }
+  // Managed Bot primary/delegation/schedule threads are coordinators, not leaf children.
+  if (isManagedBotMetadata(params.metadata) && !hasDispatchedByBotFlag(params.metadata)) {
+    return false;
+  }
   const metaRouting = parseAgentRoutingMetadata(params.metadata);
   if (metaRouting?.leaf === true) {
     return true;
@@ -211,6 +215,45 @@ export function isCallerMarkedDispatchLeaf(params: {
     return true;
   }
   return false;
+}
+
+export function formatToolCallBudgetGuidance(
+  maxToolCalls: number | null | undefined,
+): string | null {
+  if (typeof maxToolCalls !== "number" || !Number.isFinite(maxToolCalls) || maxToolCalls <= 0) {
+    return null;
+  }
+  const cap = Math.trunc(maxToolCalls);
+  return `[Tool Call Budget]\nHard limit: at most ${cap} tool calls total in this session (maxToolCalls=${cap}). Prioritize targeted reads/diffs and deliver your final verdict before reaching ${cap} tool calls.`;
+}
+
+export function appendToolCallBudgetSystemPrompt(
+  systemPrompt: string | undefined,
+  maxToolCalls: number | null | undefined,
+): string | undefined {
+  const guidance = formatToolCallBudgetGuidance(maxToolCalls);
+  if (!guidance) {
+    return systemPrompt;
+  }
+  const trimmed = systemPrompt?.trim();
+  if (!trimmed) {
+    return guidance;
+  }
+  if (trimmed.includes("[Tool Call Budget]")) {
+    return systemPrompt;
+  }
+  return `${trimmed}\n\n${guidance}`;
+}
+
+const MAX_TOOL_CALL_TRACKER_ENTRIES = 500;
+const toolCallTrackerByAgentId = new Map<string, { count: number; seenRequestIds: Set<string> }>();
+
+export function clearDispatchToolCallBudget(agentId?: string | null): void {
+  if (!agentId) {
+    toolCallTrackerByAgentId.clear();
+    return;
+  }
+  toolCallTrackerByAgentId.delete(agentId.trim());
 }
 
 function formatRepoGuidanceBlock(repoConfig: RepoTeamCollabConfig | null): string | null {
@@ -349,6 +392,10 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
       guidanceBlocks.push(
         "[Read-Only Dispatch Guard]\nThis session is strictly read-only. File writes, edits, patches, deletions, redirections, and mutating shell commands are blocked.",
       );
+    }
+    const budgetBlock = formatToolCallBudgetGuidance(routingMeta?.maxToolCalls);
+    if (budgetBlock) {
+      guidanceBlocks.push(budgetBlock);
     }
     if (guidanceBlocks.length > 0) {
       nextAppendPrompt = [...(request.appendSystemPrompt ?? []), ...guidanceBlocks];
@@ -754,13 +801,14 @@ export function isShellToolName(name: string | undefined): boolean {
   return last.split(/[_-]+/).some((tok) => SHELL_WORD_TOKENS.has(tok));
 }
 
-/** Evaluates read-only guard on `agent.permission.before`. Unconditionally returns `undefined` when `kind === "plan"`. */
+/** Evaluates read-only and tool-call budget guards on `agent.permission.before`. Unconditionally returns `undefined` when `kind === "plan"`. */
 export function evaluateReadonlyDispatchPermissionGuard(params: {
   payload: PluginHookPayload<"agent.permission.before">;
   modelRouter: ModelRouter;
   usageLedger?: UsageLedger;
   agentMetadata?: unknown;
   agentLabels?: Readonly<Record<string, string | undefined>> | null;
+  observedToolCallCount?: number;
 }): PermissionHookBlockingDecision | undefined {
   const { payload, modelRouter, usageLedger } = params;
   // Never block Plan Gate.
@@ -772,14 +820,11 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
   const effectiveMeta = params.agentMetadata ?? payload.agent?.metadata;
   const metaRouting = parseAgentRoutingMetadata(effectiveMeta);
   const registryRouting = agentId ? modelRouter.getActiveRouting(agentId) : null;
+  const effectiveMaxToolCalls = metaRouting?.maxToolCalls ?? registryRouting?.maxToolCalls;
   const isReadonly =
     metaRouting?.readonly === true ||
     registryRouting?.readonly === true ||
     params.agentLabels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
-
-  if (!isReadonly) {
-    return undefined;
-  }
 
   const req = payload.request;
   const toolName = req?.name ?? "";
@@ -801,26 +846,72 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
     return { type: "deny", message: safeMessage };
   };
 
-  const reqKind = (req?.kind as string | undefined) ?? "";
-  if (
-    reqKind === "write" ||
-    reqKind === "edit" ||
-    WRITE_DETAIL_TYPES.has(detailType) ||
-    isWriteToolName(toolName)
-  ) {
-    return deny(
-      `Read-only dispatch blocked write/edit tool '${toolName || detailType || reqKind}'.`,
-      JSON.stringify({ toolName, detailType, kind: reqKind }),
-    );
+  if (isReadonly) {
+    const reqKind = (req?.kind as string | undefined) ?? "";
+    if (
+      reqKind === "write" ||
+      reqKind === "edit" ||
+      WRITE_DETAIL_TYPES.has(detailType) ||
+      isWriteToolName(toolName)
+    ) {
+      return deny(
+        `Read-only dispatch blocked write/edit tool '${toolName || detailType || reqKind}'.`,
+        JSON.stringify({ toolName, detailType, kind: reqKind }),
+      );
+    }
+
+    const extractedCommand = req ? extractCommandFromPermissionRequest(req) : null;
+    if (detailType === "shell" || isShellToolName(toolName) || extractedCommand !== null) {
+      if (!extractedCommand || !isStrictlyReadonlyShellCommand(extractedCommand)) {
+        return deny(
+          `Read-only dispatch blocked non-allowlisted shell command: ${(extractedCommand ?? "(empty)").slice(0, 180)}`,
+          JSON.stringify({ toolName, command: extractedCommand ?? "" }),
+        );
+      }
+    }
   }
 
-  const extractedCommand = req ? extractCommandFromPermissionRequest(req) : null;
-  if (detailType === "shell" || isShellToolName(toolName) || extractedCommand !== null) {
-    if (!extractedCommand || !isStrictlyReadonlyShellCommand(extractedCommand)) {
-      return deny(
-        `Read-only dispatch blocked non-allowlisted shell command: ${(extractedCommand ?? "(empty)").slice(0, 180)}`,
-        JSON.stringify({ toolName, command: extractedCommand ?? "" }),
-      );
+  if (
+    agentId &&
+    typeof effectiveMaxToolCalls === "number" &&
+    Number.isFinite(effectiveMaxToolCalls) &&
+    effectiveMaxToolCalls > 0
+  ) {
+    const cap = Math.trunc(effectiveMaxToolCalls);
+    const cleanAgentId = agentId.trim();
+    let tracker = toolCallTrackerByAgentId.get(cleanAgentId);
+    if (!tracker) {
+      if (toolCallTrackerByAgentId.size >= MAX_TOOL_CALL_TRACKER_ENTRIES) {
+        const oldest = toolCallTrackerByAgentId.keys().next().value;
+        if (oldest !== undefined) {
+          toolCallTrackerByAgentId.delete(oldest);
+        }
+      }
+      tracker = { count: 0, seenRequestIds: new Set<string>() };
+      toolCallTrackerByAgentId.set(cleanAgentId, tracker);
+    }
+    const observed =
+      typeof params.observedToolCallCount === "number" &&
+      Number.isFinite(params.observedToolCallCount)
+        ? Math.max(0, Math.trunc(params.observedToolCallCount))
+        : 0;
+    const baselineCount = Math.max(tracker.count, observed);
+    const reqId = req?.id?.trim() || "";
+    const alreadySeen = Boolean(reqId && tracker.seenRequestIds.has(reqId));
+    if (!alreadySeen) {
+      if (baselineCount >= cap) {
+        return deny(
+          `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final verdict now.`,
+          JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap }),
+        );
+      }
+      tracker.count = baselineCount + 1;
+      if (reqId) {
+        if (tracker.seenRequestIds.size >= 1000) {
+          tracker.seenRequestIds.clear();
+        }
+        tracker.seenRequestIds.add(reqId);
+      }
     }
   }
 
