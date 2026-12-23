@@ -12,9 +12,9 @@
 
 ## PR-2：熔断器与跨 Provider 接力
 
-- [ ] 实现 provider 级内存熔断器（`failureThreshold`、`cooldownSec`、`quotaMaxCooldownSec`）与 `firstByteTimeoutSec` 首字节超时故障转移。
-- [ ] 实现跨 provider 接力自动新建延续会话（人工与自动化主线程均保留原历史，首条消息标注 `[Routing] 原计划 X -> 实际 Y`）并写入 `bot_task_events`。
-- [ ] 补充熔断、配额退避、超时转移与延续会话集成测试。
+- [x] 实现 provider 级内存熔断器（`failureThreshold`、`cooldownSec`、`quotaMaxCooldownSec`）与 `firstByteTimeoutSec` 首字节超时故障转移。
+- [x] 实现跨 provider 接力自动新建延续会话（人工与自动化主线程均保留原历史，首条消息标注 `[Routing] 原计划 X -> 实际 Y`）并写入 `bot_task_events`。
+- [x] 补充熔断、配额退避、超时转移与延续会话集成测试。
 
 ## PR-3：显式切换、Plan 降档与卡死自动升级
 
