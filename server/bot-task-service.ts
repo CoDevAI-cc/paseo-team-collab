@@ -11,6 +11,7 @@ import {
   BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE,
   BOT_TASK_RECONCILE_MAX_THREADS_PER_BOT_PER_TICK,
   BotTaskIdSchema,
+  DECISION_PROXY_LIMITS,
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   MAX_BOT_DELEGATION_DEPTH,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
@@ -1453,6 +1454,24 @@ export class BotTaskService {
     });
   }
 
+  notifyDecisionUpdated(
+    taskId: string,
+    botId: string,
+    eventKind: "decision_recorded" | "decision_overridden" = "decision_recorded",
+    updatedAt: string = new Date().toISOString(),
+  ): void {
+    const cleanTaskId = taskId.trim();
+    if (!cleanTaskId) return;
+    const task = this.memoryStore.getTask(cleanTaskId);
+    const botIds = [botId.trim(), ...(task ? [task.ownerBotId] : [])].filter(Boolean);
+    this.emitTaskChange({
+      botIds,
+      taskId: cleanTaskId,
+      eventKind,
+      updatedAt,
+    });
+  }
+
   canMemberViewBotRecord(
     bot: BotDefinition | null,
     actorMemberId: string | null | undefined,
@@ -2387,6 +2406,7 @@ export class BotTaskService {
     const outboundDelegationsByCallerTaskId =
       this.memoryStore.listDelegationsByCallerTaskIds(taskIds);
     const lastNotesByTaskId = this.memoryStore.listLatestProgressNotesForTasks(taskIds);
+    const autoDecisionSummariesByTaskId = this.memoryStore.getTaskAutoDecisionSummaries(taskIds);
     const treeProgressCache =
       params.treeProgressCache ?? new Map<string, CachedTreeProgressEntry>();
     this.hydrateProgressForTree({
@@ -3044,6 +3064,7 @@ export class BotTaskService {
         }
       }
 
+      const autoDecisionSummary = autoDecisionSummariesByTaskId.get(row.taskId);
       return {
         ...row,
         sourceThreadId: safeSourceThreadId,
@@ -3072,6 +3093,7 @@ export class BotTaskService {
         outboundGroupKind,
         rootTaskTitle,
         progress,
+        ...(autoDecisionSummary && autoDecisionSummary.total > 0 ? { autoDecisionSummary } : {}),
         ...(threadBriefInfo
           ? {
               sourceThread: threadBriefInfo.sourceThread,
@@ -4277,6 +4299,10 @@ export class BotTaskService {
         delegations: inboundDelegations,
         outboundDelegations,
         completedItems,
+        decisions: this.memoryStore.listTaskDecisions(
+          raw.taskId,
+          DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+        ),
       },
     };
   }
@@ -5158,6 +5184,10 @@ export class BotTaskService {
         driftState: c.driftState,
       })),
       completedItems,
+      decisions: this.memoryStore.listTaskDecisions(
+        raw.taskId,
+        DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+      ),
     };
   }
 

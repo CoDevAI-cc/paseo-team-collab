@@ -17,6 +17,7 @@ export const TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY = "team-collab.attached-bot
 export const TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY = "team-collab.attached-bots-sync" as const;
 export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const;
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
+export const TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE = "decision-proxy" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
 export const TEAM_BOT_LEARNING_SCREEN_ID = "team-collab-bot-learning" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
@@ -1935,6 +1936,7 @@ export function parseAttachedBotsSyncNonce(raw: unknown): string | null {
 
 const MANAGED_BOT_DIR_PATTERN = /(?:^|[\\/])plugin-data[\\/]team-collab[\\/]bots(?:[\\/]|$)/i;
 const OPTIMIZER_DIR_PATTERN = /(?:^|[\\/])_optimizer(?:[\\/]|$)/i;
+const DECISION_PROXY_DIR_PATTERN = /(?:^|[\\/])_decision-proxy(?:[\\/]|$)/i;
 
 export function isManagedBotDirectory(dir: string | null | undefined): boolean {
   if (typeof dir !== "string") return false;
@@ -1946,6 +1948,12 @@ export function isOptimizerDirectory(dir: string | null | undefined): boolean {
   if (typeof dir !== "string") return false;
   const trimmed = dir.trim();
   return trimmed.length > 0 && OPTIMIZER_DIR_PATTERN.test(trimmed);
+}
+
+export function isDecisionProxyDirectory(dir: string | null | undefined): boolean {
+  if (typeof dir !== "string") return false;
+  const trimmed = dir.trim();
+  return trimmed.length > 0 && DECISION_PROXY_DIR_PATTERN.test(trimmed);
 }
 
 export function isInternalBotWorkspaceRecord(
@@ -1967,6 +1975,7 @@ export function isInternalBotWorkspaceRecord(
     ws.background === true ||
     isManagedBotMetadata(ws.metadata) ||
     isInternalOptimizerAgentRecord(ws) ||
+    isInternalDecisionProxyAgentRecord(ws) ||
     isManagedBotDirectory(ws.directory) ||
     isManagedBotDirectory(ws.workspaceDirectory) ||
     isManagedBotDirectory(ws.projectRootPath) ||
@@ -2012,6 +2021,40 @@ export function isInternalOptimizerAgentRecord(
   );
 }
 
+export function isInternalDecisionProxyAgentRecord(
+  ag:
+    | {
+        labels?: unknown;
+        metadata?: unknown;
+        cwd?: string | null;
+        directory?: string | null;
+        workspaceDirectory?: string | null;
+        projectRootPath?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!ag) return false;
+  const labelRec =
+    ag.labels && typeof ag.labels === "object" ? (ag.labels as Record<string, unknown>) : null;
+  if (labelRec?.[TEAM_COLLAB_INTERNAL_META_KEY] === TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE) {
+    return true;
+  }
+  const metaRec =
+    ag.metadata && typeof ag.metadata === "object"
+      ? (ag.metadata as Record<string, unknown>)
+      : null;
+  if (metaRec?.[TEAM_COLLAB_INTERNAL_META_KEY] === TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE) {
+    return true;
+  }
+  return (
+    isDecisionProxyDirectory(ag.cwd) ||
+    isDecisionProxyDirectory(ag.directory) ||
+    isDecisionProxyDirectory(ag.workspaceDirectory) ||
+    isDecisionProxyDirectory(ag.projectRootPath)
+  );
+}
+
 export function isInternalBotAgentRecord(
   ag:
     | {
@@ -2028,6 +2071,7 @@ export function isInternalBotAgentRecord(
     ag.background === true ||
     isManagedBotMetadata(ag.metadata) ||
     isInternalOptimizerAgentRecord(ag) ||
+    isInternalDecisionProxyAgentRecord(ag) ||
     isManagedBotDirectory(ag.cwd)
   );
 }

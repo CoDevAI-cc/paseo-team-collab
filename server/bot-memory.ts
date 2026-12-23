@@ -6,8 +6,11 @@ import { z } from "zod";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
+  BotTaskDecisionSchema,
   classifyMemoryRelPath,
   collectTaskSubtreeIds,
+  DECISION_PROXY_LIMITS,
+  DecisionPrecedentSchema,
   detectTaskDependencyCycle,
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
@@ -15,6 +18,8 @@ import {
   normalizeAcceptanceCriteria,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
+  sanitizeDecisionOptions,
+  sanitizeDecisionText,
   validateTaskParentReparenting,
   type BotDefinition,
   type BotDelegationIntent,
@@ -35,6 +40,8 @@ import {
   type BotTaskAcceptanceCriterionInput,
   type BotTaskActorKind,
   type BotTaskAutoCreateSource,
+  type BotTaskAutoDecisionSummary,
+  type BotTaskDecision,
   type BotTaskDeliverable,
   type BotTaskDeliverableInput,
   type BotTaskDeliverableKind,
@@ -47,6 +54,14 @@ import {
   type BotTaskPriority,
   type BotTaskProgressLastNote,
   type BotTaskRequesterKind,
+  type DecisionActor,
+  type DecisionPrecedent,
+  type DecisionPrecedentSource,
+  type DecisionPrecedentStatus,
+  type DecisionProxyMode,
+  type DecisionRiskTier,
+  type DecisionRollbackCost,
+  type DecisionStatus,
   type ValidateTaskReparentResult,
   type BotTaskStatus,
   type BotThreadArchivedReason,
@@ -502,7 +517,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 13;
+const BOT_MEMORY_SCHEMA_VERSION = 14;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -785,6 +800,59 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_task_events_bot_pair
         ON bot_task_events(from_bot_id, to_bot_id, created_at DESC)
         WHERE from_bot_id IS NOT NULL AND to_bot_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS bot_task_decisions (
+        decision_id TEXT PRIMARY KEY,
+        task_id TEXT,
+        delegation_id TEXT,
+        bot_id TEXT NOT NULL,
+        owner_member_id TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        proxy_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_by TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        conclusion TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        options_json TEXT NOT NULL DEFAULT '[]',
+        confidence REAL,
+        precedent_ids_json TEXT NOT NULL DEFAULT '[]',
+        rollback_cost TEXT NOT NULL DEFAULT 'medium',
+        rule_hits_json TEXT NOT NULL DEFAULT '[]',
+        commit_after TEXT,
+        overridden_at TEXT,
+        override_choice TEXT,
+        override_note TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_task
+        ON bot_task_decisions(task_id, created_at DESC)
+        WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_pending_commit
+        ON bot_task_decisions(status, commit_after)
+        WHERE commit_after IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_delegation
+        ON bot_task_decisions(delegation_id)
+        WHERE delegation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_decisions_bot_override
+        ON bot_task_decisions(bot_id, status, overridden_at DESC);
+
+      CREATE TABLE IF NOT EXISTS decision_precedents (
+        precedent_id TEXT PRIMARY KEY,
+        owner_member_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        scenario_pattern TEXT NOT NULL,
+        rule_summary TEXT NOT NULL,
+        preferred_choice TEXT NOT NULL,
+        risk_floor TEXT NOT NULL DEFAULT 'L1',
+        source TEXT NOT NULL,
+        weight REAL NOT NULL DEFAULT 1.0,
+        override_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decision_precedents_owner
+        ON decision_precedents(owner_member_id, status, domain);
     `);
 
     const existingDelegationCols = new Set(
@@ -1155,7 +1223,7 @@ export class BotMemoryStore {
             ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
         `);
 
-        if (addedCallerCols || currentUserVersion < BOT_MEMORY_SCHEMA_VERSION) {
+        if (addedCallerCols || currentUserVersion < 13) {
           this.backfillLegacyOrphanDelegationsInner();
         }
 
@@ -5467,7 +5535,10 @@ export class BotMemoryStore {
       kindRaw === "reassigned" ||
       kindRaw === "linked" ||
       kindRaw === "deliverable_added" ||
-      kindRaw === "dispatched_to_bot"
+      kindRaw === "dispatched_to_bot" ||
+      kindRaw === "progress_note" ||
+      kindRaw === "decision_recorded" ||
+      kindRaw === "decision_overridden"
         ? kindRaw
         : "updated";
     const actorRaw = String(row.actor_kind ?? "system");
@@ -6985,6 +7056,584 @@ export class BotMemoryStore {
     }
 
     return { taskLinks, dispatches };
+  }
+
+  private parseStringArrayJson(raw: unknown): string[] {
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  private mapTaskDecisionRow(row: Record<string, unknown>): BotTaskDecision {
+    const riskRaw = String(row.risk_tier ?? "L2");
+    const riskTier: DecisionRiskTier =
+      riskRaw === "L1" || riskRaw === "L2" || riskRaw === "L3" ? riskRaw : "L2";
+    const modeRaw = String(row.proxy_mode ?? "shadow");
+    const proxyMode: DecisionProxyMode =
+      modeRaw === "shadow" || modeRaw === "auto_l1" || modeRaw === "auto_l2_delayed"
+        ? modeRaw
+        : "shadow";
+    const statusRaw = String(row.status ?? "escalated_human");
+    const status: DecisionStatus =
+      statusRaw === "shadow" ||
+      statusRaw === "auto_applied" ||
+      statusRaw === "pending_review" ||
+      statusRaw === "committed" ||
+      statusRaw === "overridden" ||
+      statusRaw === "escalated_human"
+        ? statusRaw
+        : "escalated_human";
+    const actorRaw = String(row.decided_by ?? "human");
+    const decidedBy: DecisionActor = actorRaw === "proxy" ? "proxy" : "human";
+    const rollbackRaw = String(row.rollback_cost ?? "medium");
+    const rollbackCost: DecisionRollbackCost =
+      rollbackRaw === "trivial" ||
+      rollbackRaw === "low" ||
+      rollbackRaw === "medium" ||
+      rollbackRaw === "high" ||
+      rollbackRaw === "irreversible"
+        ? rollbackRaw
+        : "medium";
+    const rawConf = row.confidence;
+    const confidence =
+      typeof rawConf === "number" && Number.isFinite(rawConf)
+        ? Math.max(0, Math.min(1, rawConf))
+        : null;
+    const overrideChoiceRaw =
+      typeof row.override_choice === "string" && row.override_choice.trim()
+        ? sanitizeDecisionText(row.override_choice, DECISION_PROXY_LIMITS.OVERRIDE_CHOICE_MAX_CP)
+        : null;
+    const overrideNoteRaw =
+      typeof row.override_note === "string"
+        ? sanitizeDecisionText(row.override_note, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : null;
+
+    return {
+      decisionId: String(row.decision_id ?? ""),
+      taskId: typeof row.task_id === "string" && row.task_id.trim() ? row.task_id.trim() : null,
+      delegationId:
+        typeof row.delegation_id === "string" && row.delegation_id.trim()
+          ? row.delegation_id.trim()
+          : null,
+      botId: String(row.bot_id ?? ""),
+      ownerMemberId: String(row.owner_member_id ?? "")
+        .trim()
+        .toLowerCase(),
+      riskTier,
+      proxyMode,
+      status,
+      decidedBy,
+      topic:
+        sanitizeDecisionText(String(row.topic ?? ""), DECISION_PROXY_LIMITS.TOPIC_MAX_CP) ||
+        "决策评估",
+      conclusion:
+        sanitizeDecisionText(
+          String(row.conclusion ?? ""),
+          DECISION_PROXY_LIMITS.CONCLUSION_MAX_CP,
+        ) || "转交人工确认",
+      rationale: sanitizeDecisionText(
+        String(row.rationale ?? ""),
+        DECISION_PROXY_LIMITS.RATIONALE_MAX_CP,
+      ),
+      options: sanitizeDecisionOptions(this.parseStringArrayJson(row.options_json)),
+      confidence,
+      precedentIds: this.parseStringArrayJson(row.precedent_ids_json).map((id) => id.slice(0, 64)),
+      rollbackCost,
+      ruleHits: this.parseStringArrayJson(row.rule_hits_json).map((hit) => hit.slice(0, 80)),
+      commitAfter:
+        typeof row.commit_after === "string" && row.commit_after.trim()
+          ? row.commit_after.trim()
+          : null,
+      overriddenAt:
+        typeof row.overridden_at === "string" && row.overridden_at.trim()
+          ? row.overridden_at.trim()
+          : null,
+      overrideChoice: overrideChoiceRaw || null,
+      overrideNote: typeof row.override_note === "string" ? overrideNoteRaw : null,
+      createdAt: String(row.created_at ?? ""),
+    };
+  }
+
+  private mapDecisionPrecedentRow(row: Record<string, unknown>): DecisionPrecedent {
+    const riskRaw = String(row.risk_floor ?? "L1");
+    const riskFloor: DecisionRiskTier =
+      riskRaw === "L1" || riskRaw === "L2" || riskRaw === "L3" ? riskRaw : "L1";
+    const sourceRaw = String(row.source ?? "override");
+    const source: DecisionPrecedentSource =
+      sourceRaw === "user_md" ||
+      sourceRaw === "digest_seed" ||
+      sourceRaw === "override" ||
+      sourceRaw === "curator_proposal"
+        ? sourceRaw
+        : "override";
+    const statusRaw = String(row.status ?? "active");
+    const status: DecisionPrecedentStatus =
+      statusRaw === "active" || statusRaw === "superseded" || statusRaw === "disabled"
+        ? statusRaw
+        : "active";
+    const rawWeight = Number(row.weight ?? 1.0);
+    const weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, rawWeight)) : 1.0;
+    const rawOverrides = Number(row.override_count ?? 0);
+    const overrideCount = Number.isFinite(rawOverrides) ? Math.max(0, Math.trunc(rawOverrides)) : 0;
+
+    return {
+      precedentId: String(row.precedent_id ?? ""),
+      ownerMemberId: String(row.owner_member_id ?? "")
+        .trim()
+        .toLowerCase(),
+      domain: sanitizeDecisionText(String(row.domain ?? "general"), 64).toLowerCase() || "general",
+      scenarioPattern: sanitizeDecisionText(String(row.scenario_pattern ?? ""), 200) || "general",
+      ruleSummary: sanitizeDecisionText(String(row.rule_summary ?? ""), 240) || "rule",
+      preferredChoice: sanitizeDecisionText(String(row.preferred_choice ?? ""), 40) || "confirm",
+      riskFloor,
+      source,
+      weight,
+      overrideCount,
+      status,
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  insertTaskDecision(input: {
+    decisionId?: string;
+    taskId?: string | null;
+    delegationId?: string | null;
+    botId: string;
+    ownerMemberId: string;
+    riskTier: DecisionRiskTier;
+    proxyMode: DecisionProxyMode;
+    status: DecisionStatus;
+    decidedBy: DecisionActor;
+    topic: string;
+    conclusion: string;
+    rationale?: string;
+    options?: readonly string[] | null;
+    confidence?: number | null;
+    precedentIds?: readonly string[];
+    rollbackCost?: DecisionRollbackCost;
+    ruleHits?: readonly string[];
+    commitAfter?: string | null;
+    overriddenAt?: string | null;
+    overrideChoice?: string | null;
+    overrideNote?: string | null;
+    createdAt?: string;
+  }): BotTaskDecision {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+    const decisionId =
+      input.decisionId?.trim() ||
+      `dec_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const normalizedOwner = input.ownerMemberId.trim().toLowerCase() || "unknown";
+    const taskId = input.taskId?.trim() || null;
+    const delegationId = input.delegationId?.trim() || null;
+    const topic =
+      sanitizeDecisionText(input.topic, DECISION_PROXY_LIMITS.TOPIC_MAX_CP) || "决策评估";
+    const conclusion =
+      sanitizeDecisionText(input.conclusion, DECISION_PROXY_LIMITS.CONCLUSION_MAX_CP) ||
+      "转交人工确认";
+    const rationale = sanitizeDecisionText(
+      input.rationale ?? "",
+      DECISION_PROXY_LIMITS.RATIONALE_MAX_CP,
+    );
+    const options = sanitizeDecisionOptions(input.options);
+    const overrideChoice = input.overrideChoice?.trim()
+      ? sanitizeDecisionText(input.overrideChoice, DECISION_PROXY_LIMITS.OVERRIDE_CHOICE_MAX_CP) ||
+        null
+      : null;
+    const overrideNote =
+      typeof input.overrideNote === "string"
+        ? sanitizeDecisionText(input.overrideNote, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : null;
+    const precedentIds = Array.from(
+      new Set((input.precedentIds ?? []).map((id) => id.trim().slice(0, 64)).filter(Boolean)),
+    );
+    const ruleHits = Array.from(
+      new Set((input.ruleHits ?? []).map((hit) => hit.trim().slice(0, 80)).filter(Boolean)),
+    );
+    const confidence =
+      typeof input.confidence === "number" && Number.isFinite(input.confidence)
+        ? Math.max(0, Math.min(1, input.confidence))
+        : null;
+
+    const record = BotTaskDecisionSchema.parse({
+      decisionId,
+      taskId,
+      delegationId,
+      botId: input.botId.trim(),
+      ownerMemberId: normalizedOwner,
+      riskTier: input.riskTier,
+      proxyMode: input.proxyMode,
+      status: input.status,
+      decidedBy: input.decidedBy,
+      topic,
+      conclusion,
+      rationale,
+      options,
+      confidence,
+      precedentIds,
+      rollbackCost: input.rollbackCost ?? "medium",
+      ruleHits,
+      commitAfter: input.commitAfter?.trim() || null,
+      overriddenAt: input.overriddenAt?.trim() || null,
+      overrideChoice,
+      overrideNote,
+      createdAt,
+    });
+
+    this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO bot_task_decisions (
+             decision_id, task_id, delegation_id, bot_id, owner_member_id,
+             risk_tier, proxy_mode, status, decided_by,
+             topic, conclusion, rationale, options_json,
+             confidence, precedent_ids_json, rollback_cost, rule_hits_json,
+             commit_after, overridden_at, override_choice, override_note, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.decisionId,
+          record.taskId,
+          record.delegationId,
+          record.botId,
+          record.ownerMemberId,
+          record.riskTier,
+          record.proxyMode,
+          record.status,
+          record.decidedBy,
+          record.topic,
+          record.conclusion,
+          record.rationale,
+          JSON.stringify(record.options),
+          record.confidence,
+          JSON.stringify(record.precedentIds),
+          record.rollbackCost,
+          JSON.stringify(record.ruleHits),
+          record.commitAfter,
+          record.overriddenAt,
+          record.overrideChoice,
+          record.overrideNote,
+          record.createdAt,
+        );
+
+      if (record.taskId) {
+        this.insertTaskEventInner({
+          taskId: record.taskId,
+          eventKind: "decision_recorded",
+          actorKind: "system",
+          actorId: record.botId,
+          summary: `[${record.riskTier}/${record.status}] ${record.topic}: ${record.conclusion}`,
+          detailJson: JSON.stringify({
+            decisionId: record.decisionId,
+            riskTier: record.riskTier,
+            proxyMode: record.proxyMode,
+            status: record.status,
+            decidedBy: record.decidedBy,
+          }),
+          createdAt: record.createdAt,
+        });
+      }
+    });
+
+    return record;
+  }
+
+  getTaskDecision(decisionId: string): BotTaskDecision | null {
+    if (this.closed || !decisionId.trim()) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+      .get(decisionId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskDecisionRow(row) : null;
+  }
+
+  listTaskDecisions(
+    taskId: string,
+    limit: number = DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+  ): BotTaskDecision[] {
+    if (this.closed || !taskId.trim()) return [];
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_task_decisions
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(taskId.trim(), bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapTaskDecisionRow(row));
+  }
+
+  getTaskAutoDecisionSummaries(
+    taskIds: readonly string[],
+  ): Map<string, BotTaskAutoDecisionSummary> {
+    const out = new Map<string, BotTaskAutoDecisionSummary>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `WITH ranked AS (
+             SELECT
+               task_id,
+               decision_id,
+               risk_tier,
+               status,
+               decided_by,
+               topic,
+               conclusion,
+               commit_after,
+               created_at,
+               COUNT(*) OVER (PARTITION BY task_id) AS total_cnt,
+               SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS pending_review_cnt,
+               SUM(CASE WHEN status IN ('auto_applied', 'committed') THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS auto_applied_cnt,
+               SUM(CASE WHEN status = 'shadow' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS shadow_cnt,
+               SUM(CASE WHEN status = 'overridden' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS overridden_cnt,
+               SUM(CASE WHEN status = 'escalated_human' THEN 1 ELSE 0 END) OVER (PARTITION BY task_id) AS escalated_cnt,
+               ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS rn
+             FROM bot_task_decisions
+             WHERE task_id IN (${placeholders})
+           )
+           SELECT * FROM ranked WHERE rn = 1`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const taskId = String(row.task_id ?? "").trim();
+        const total = Number(row.total_cnt ?? 0);
+        if (!taskId || total <= 0) continue;
+        const mapped = this.mapTaskDecisionRow(row);
+        out.set(taskId, {
+          total,
+          pendingReviewCount: Number(row.pending_review_cnt ?? 0),
+          autoAppliedCount: Number(row.auto_applied_cnt ?? 0),
+          shadowCount: Number(row.shadow_cnt ?? 0),
+          overriddenCount: Number(row.overridden_cnt ?? 0),
+          escalatedCount: Number(row.escalated_cnt ?? 0),
+          latest: {
+            decisionId: mapped.decisionId,
+            riskTier: mapped.riskTier,
+            status: mapped.status,
+            decidedBy: mapped.decidedBy,
+            topic: mapped.topic,
+            conclusion: mapped.conclusion,
+            commitAfter: mapped.commitAfter,
+            createdAt: mapped.createdAt,
+          },
+        });
+      }
+    }
+    return out;
+  }
+
+  hasRecentOwnerDomainOverride(ownerMemberId: string, domain: string, sinceIso: string): boolean {
+    if (this.closed) return false;
+    const normalizedOwner = ownerMemberId.trim().toLowerCase();
+    const normalizedDomain = domain.trim().toLowerCase();
+    if (!normalizedOwner || !normalizedDomain) return false;
+
+    const precedentHit = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM decision_precedents
+         WHERE owner_member_id = ?
+           AND LOWER(domain) = ?
+           AND (source = 'override' OR override_count > 0)
+           AND status != 'disabled'
+           AND updated_at >= ?
+         LIMIT 1`,
+      )
+      .get(normalizedOwner, normalizedDomain, sinceIso) as { hit?: number } | undefined;
+    if (precedentHit) return true;
+
+    const domainTag = `domain:${normalizedDomain}`;
+    const decisionRows = this.db
+      .prepare(
+        `SELECT rule_hits_json, precedent_ids_json
+         FROM bot_task_decisions
+         WHERE owner_member_id = ?
+           AND status = 'overridden'
+           AND COALESCE(overridden_at, created_at) >= ?
+         ORDER BY COALESCE(overridden_at, created_at) DESC
+         LIMIT 200`,
+      )
+      .all(normalizedOwner, sinceIso) as Array<{
+      rule_hits_json?: string;
+      precedent_ids_json?: string;
+    }>;
+
+    const referencedPrecedentIds: string[] = [];
+    for (const row of decisionRows) {
+      const hits = this.parseStringArrayJson(row.rule_hits_json);
+      if (hits.some((h) => h.toLowerCase() === domainTag)) {
+        return true;
+      }
+      for (const pid of this.parseStringArrayJson(row.precedent_ids_json)) {
+        referencedPrecedentIds.push(pid);
+      }
+    }
+
+    if (referencedPrecedentIds.length > 0) {
+      const uniqueIds = Array.from(new Set(referencedPrecedentIds)).slice(0, 400);
+      const placeholders = uniqueIds.map(() => "?").join(", ");
+      const matchRow = this.db
+        .prepare(
+          `SELECT 1 AS hit FROM decision_precedents
+           WHERE owner_member_id = ?
+             AND LOWER(domain) = ?
+             AND precedent_id IN (${placeholders})
+           LIMIT 1`,
+        )
+        .get(normalizedOwner, normalizedDomain, ...uniqueIds) as { hit?: number } | undefined;
+      if (matchRow) return true;
+    }
+
+    return false;
+  }
+
+  countDailyOverridesForBot(botId: string, dayStartIso: string): number {
+    if (this.closed || !botId.trim()) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM bot_task_decisions
+         WHERE bot_id = ?
+           AND status = 'overridden'
+           AND COALESCE(overridden_at, created_at) >= ?`,
+      )
+      .get(botId.trim(), dayStartIso) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  upsertDecisionPrecedent(input: {
+    precedentId?: string;
+    ownerMemberId: string;
+    domain?: string;
+    scenarioPattern: string;
+    ruleSummary: string;
+    preferredChoice: string;
+    riskFloor?: DecisionRiskTier;
+    source: DecisionPrecedentSource;
+    weight?: number;
+    overrideCount?: number;
+    status?: DecisionPrecedentStatus;
+    updatedAt?: string;
+  }): DecisionPrecedent {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const updatedAt = input.updatedAt?.trim() || new Date().toISOString();
+    const precedentId =
+      input.precedentId?.trim() ||
+      `prc_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const ownerMemberId = input.ownerMemberId.trim().toLowerCase() || "unknown";
+    const domain =
+      sanitizeDecisionText(input.domain?.trim() || "general", 64).toLowerCase() || "general";
+    const defaultWeight = input.source === "override" ? 3.0 : 1.0;
+    const rawWeight = input.weight ?? defaultWeight;
+    const weight = Number.isFinite(rawWeight)
+      ? Math.max(0, Math.min(100, rawWeight))
+      : defaultWeight;
+
+    const record = DecisionPrecedentSchema.parse({
+      precedentId,
+      ownerMemberId,
+      domain,
+      scenarioPattern: sanitizeDecisionText(input.scenarioPattern, 200),
+      ruleSummary: sanitizeDecisionText(input.ruleSummary, 240),
+      preferredChoice: sanitizeDecisionText(input.preferredChoice, 40),
+      riskFloor: input.riskFloor ?? "L1",
+      source: input.source,
+      weight,
+      overrideCount: Math.max(0, Math.trunc(input.overrideCount ?? 0)),
+      status: input.status ?? "active",
+      updatedAt,
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO decision_precedents (
+           precedent_id, owner_member_id, domain, scenario_pattern, rule_summary,
+           preferred_choice, risk_floor, source, weight, override_count, status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(precedent_id) DO UPDATE SET
+           owner_member_id = excluded.owner_member_id,
+           domain = excluded.domain,
+           scenario_pattern = excluded.scenario_pattern,
+           rule_summary = excluded.rule_summary,
+           preferred_choice = excluded.preferred_choice,
+           risk_floor = excluded.risk_floor,
+           source = excluded.source,
+           weight = excluded.weight,
+           override_count = excluded.override_count,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.precedentId,
+        record.ownerMemberId,
+        record.domain,
+        record.scenarioPattern,
+        record.ruleSummary,
+        record.preferredChoice,
+        record.riskFloor,
+        record.source,
+        record.weight,
+        record.overrideCount,
+        record.status,
+        record.updatedAt,
+      );
+
+    return record;
+  }
+
+  getDecisionPrecedent(precedentId: string): DecisionPrecedent | null {
+    if (this.closed || !precedentId.trim()) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM decision_precedents WHERE precedent_id = ?`)
+      .get(precedentId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapDecisionPrecedentRow(row) : null;
+  }
+
+  listDecisionPrecedents(params: {
+    ownerMemberId: string;
+    status?: DecisionPrecedentStatus;
+    domain?: string;
+    limit?: number;
+  }): DecisionPrecedent[] {
+    if (this.closed) return [];
+    const ownerMemberId = params.ownerMemberId.trim().toLowerCase();
+    if (!ownerMemberId) return [];
+    const clauses: string[] = ["owner_member_id = ?"];
+    const args: Array<string | number> = [ownerMemberId];
+    if (params.status) {
+      clauses.push("status = ?");
+      args.push(params.status);
+    }
+    if (params.domain?.trim()) {
+      clauses.push("LOWER(domain) = ?");
+      args.push(params.domain.trim().toLowerCase());
+    }
+    const bounded = Math.max(1, Math.min(500, Math.floor(params.limit ?? 100)));
+    args.push(bounded);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM decision_precedents
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY weight DESC, updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...args) as Record<string, unknown>[];
+    return rows.map((row) => this.mapDecisionPrecedentRow(row));
   }
 
   close(): void {

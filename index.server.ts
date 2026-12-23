@@ -16,6 +16,7 @@ import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
+import { DecisionProxyService } from "./server/decision-proxy.js";
 import {
   applyDispatchOpenBeforeGuard,
   evaluateReadonlyDispatchPermissionGuard,
@@ -52,6 +53,7 @@ import {
   getBotModePermissivenessRank,
   groupsSettings,
   isInternalBotWorkspaceRecord,
+  isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
@@ -394,6 +396,7 @@ export default function contribute(
     auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
+    decisionProxy: cachedSettings.decisionProxy,
     botThreadTaskAutoArchiveHours: cachedSettings.botThreadTaskAutoArchiveHours,
   });
 
@@ -522,18 +525,32 @@ export default function contribute(
         changes[key] = { from: prev[key], to: next[key] };
       }
     }
+    const prevDp = prev.decisionProxy;
+    const nextDp = next.decisionProxy;
+    const decisionProxyChanged = JSON.stringify(prevDp) !== JSON.stringify(nextDp);
+    if (decisionProxyChanged) {
+      changes.decisionProxy = { from: prevDp, to: nextDp };
+    }
     const changedKeys = Object.keys(changes);
     if (changedKeys.length === 0) {
       return;
     }
 
+    const decisionProxyLeftShadow =
+      decisionProxyChanged && prevDp.mode === "shadow" && nextDp.mode !== "shadow";
     const highRiskWeakened =
       (prev.blockUnclaimedGitCommitPush && !next.blockUnclaimedGitCommitPush) ||
-      (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit);
+      (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit) ||
+      decisionProxyLeftShadow;
     const riskLevel = highRiskWeakened ? "high" : "medium";
-    const summaryParts = changedKeys.map(
-      (k) => `${k}: ${String(changes[k].from)} -> ${String(changes[k].to)}`,
-    );
+    const summaryParts = changedKeys.map((k) => {
+      if (k === "decisionProxy") {
+        const fromLabel = prevDp.enabled ? prevDp.mode : "off";
+        const toLabel = nextDp.enabled ? nextDp.mode : "off";
+        return `decisionProxy: ${fromLabel} -> ${toLabel}`;
+      }
+      return `${k}: ${String(changes[k].from)} -> ${String(changes[k].to)}`;
+    });
 
     try {
       usageLedger.recordAuditEvent({
@@ -1121,11 +1138,18 @@ export default function contribute(
     },
   });
   botScheduler.start(() => latestPaseo);
+  const decisionProxyService = new DecisionProxyService({
+    botStore,
+    memoryStore: botMemoryStore,
+    usageLedger,
+    getPolicies,
+  });
   const botDelegation = new BotDelegationCoordinator({
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
     botTaskService,
+    decisionProxy: decisionProxyService,
     getScheduler: () => botScheduler ?? null,
     usageLedger,
     attributionGuard,
@@ -2743,6 +2767,12 @@ export default function contribute(
             reqRec.labels ?? (payload.request.agent as { labels?: unknown } | undefined)?.labels,
           metadata: payload.request.metadata ?? payload.request.agent?.metadata,
           cwd: candidateDir,
+        }) ||
+        isInternalDecisionProxyAgentRecord({
+          labels:
+            reqRec.labels ?? (payload.request.agent as { labels?: unknown } | undefined)?.labels,
+          metadata: payload.request.metadata ?? payload.request.agent?.metadata,
+          cwd: candidateDir,
         })
       ) {
         return;
@@ -2949,6 +2979,10 @@ export default function contribute(
     if (
       reqRec.internal === true ||
       isInternalOptimizerAgentRecord({
+        labels: reqRec.labels,
+        metadata: payload.request.metadata,
+      }) ||
+      isInternalDecisionProxyAgentRecord({
         labels: reqRec.labels,
         metadata: payload.request.metadata,
       }) ||
@@ -3182,6 +3216,7 @@ export default function contribute(
     );
     if (
       isInternalOptimizerAgentRecord(payload.agent) ||
+      isInternalDecisionProxyAgentRecord(payload.agent) ||
       namingManager.isInternalAgent(payload.agent) ||
       (isManagedBotMetadata(payload.agent.metadata) && !hasParentAgentId)
     ) {
@@ -3254,7 +3289,10 @@ export default function contribute(
     capturePaseo(ctx?.paseo);
     const servicePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx?.paseo;
     const serviceCtx = { ...ctx, paseo: servicePaseo };
-    if (isInternalOptimizerAgentRecord(payload.request)) {
+    if (
+      isInternalOptimizerAgentRecord(payload.request) ||
+      isInternalDecisionProxyAgentRecord(payload.request)
+    ) {
       return;
     }
     if (isManagedBotMetadata(payload.request?.metadata)) {
@@ -3325,6 +3363,7 @@ export default function contribute(
       if (
         payload.agent?.background ||
         isInternalOptimizerAgentRecord(payload.agent) ||
+        isInternalDecisionProxyAgentRecord(payload.agent) ||
         isManagedBotMetadata(payload.agent?.metadata) ||
         namingManager.isInternalAgent(payload.agent)
       ) {
@@ -3579,6 +3618,7 @@ export default function contribute(
       if (
         payload.agent.background ||
         isInternalOptimizerAgentRecord(payload.agent) ||
+        isInternalDecisionProxyAgentRecord(payload.agent) ||
         isManagedBotMetadata(payload.agent.metadata) ||
         namingManager.isInternalAgent(payload.agent)
       ) {
@@ -3667,7 +3707,11 @@ export default function contribute(
     capturePaseo(context?.paseo);
     const { agent, turnId } = payload;
     if (!agent) return;
-    if (isInternalOptimizerAgentRecord(agent) || namingManager.isInternalAgent(agent)) {
+    if (
+      isInternalOptimizerAgentRecord(agent) ||
+      isInternalDecisionProxyAgentRecord(agent) ||
+      namingManager.isInternalAgent(agent)
+    ) {
       return;
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
@@ -3791,7 +3835,11 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(context?.paseo) ?? context.paseo;
     const { agent, turnId, outcome } = payload;
     if (!agent) return;
-    if (isInternalOptimizerAgentRecord(agent) || namingManager.isInternalAgent(agent)) {
+    if (
+      isInternalOptimizerAgentRecord(agent) ||
+      isInternalDecisionProxyAgentRecord(agent) ||
+      namingManager.isInternalAgent(agent)
+    ) {
       return;
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
