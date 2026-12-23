@@ -284,7 +284,7 @@ type ModalLoadState =
   | { kind: "idle" }
   | { kind: "loading" }
   | { kind: "not_found"; fileName: string }
-  | { kind: "error"; message: string }
+  | { kind: "error"; message: string | null }
   | {
       kind: "ready";
       markdown: string;
@@ -338,7 +338,7 @@ export const ProgressReportModal = memo(function ProgressReportModal(
     if (!hostEntry?.readBotProgressReport) {
       setLoadState({
         kind: "error",
-        message: t("progressReport.rpcUnavailable"),
+        message: null,
       });
       return;
     }
@@ -374,7 +374,7 @@ export const ProgressReportModal = memo(function ProgressReportModal(
         const message = err instanceof Error ? err.message : String(err);
         setLoadState({ kind: "error", message });
       });
-  }, [actorMemberId, botId, fileName, hostId, open, reloadNonce, t]);
+  }, [actorMemberId, botId, fileName, hostId, open, reloadNonce]);
 
   const handleRetry = useCallback(() => {
     setReloadNonce((n) => n + 1);
@@ -716,7 +716,9 @@ export const ProgressReportModal = memo(function ProgressReportModal(
             <Icon name="AlertCircle" size={20} color={theme.colors.statusDanger} />
             <Text style={styles.stateTitle}>{t("progressReport.loadErrorTitle")}</Text>
             <Text style={styles.stateDesc}>
-              {t("progressReport.loadErrorHint", { error: loadState.message })}
+              {t("progressReport.loadErrorHint", {
+                error: loadState.message ?? t("progressReport.rpcUnavailable"),
+              })}
             </Text>
             <Pressable
               testID="progress-report-modal-retry-btn"
