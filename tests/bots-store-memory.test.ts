@@ -2879,11 +2879,12 @@ describe("BotStore and BotMemoryStore", () => {
       completedAt: nowIso,
     };
     memoryStore.createDelegation({ ...base, delegationId: "del_legacy_orphan" });
+    memoryStore.createDelegation({ ...base, delegationId: "delXntY_not_prefix" });
     memoryStore.createDelegation({ ...base, delegationId: "del_nt_notice_1" });
 
     expect(
-      memoryStore.listOrphanDelegationsByCallerBotId("bot-a").map((d) => d.delegationId),
-    ).toEqual(["del_legacy_orphan"]);
+      new Set(memoryStore.listOrphanDelegationsByCallerBotId("bot-a").map((d) => d.delegationId)),
+    ).toEqual(new Set(["del_legacy_orphan", "delXntY_not_prefix"]));
     memoryStore.close();
   });
 
@@ -2988,13 +2989,15 @@ describe("BotStore and BotMemoryStore", () => {
     addDel("del_settled_ok", "tsk_active_del", { completedAt: oldIso });
     addDel("del_still_running", "tsk_active_del", { status: "running", completedAt: null });
 
-    // Excluded: non-wrapper / wrong source / non-in_progress status
+    // Excluded: non-wrapper / wrong source / non-in_progress status / owner mismatch
     makeWrapper("tsk_manual", { autoCreated: false });
     addDel("del_manual", "tsk_manual", { completedAt: oldIso });
     makeWrapper("tsk_backfill", { autoCreateSource: "delegation_caller_backfill" });
     addDel("del_backfill", "tsk_backfill", { completedAt: oldIso });
     makeWrapper("tsk_waiting", { status: "waiting" });
     addDel("del_waiting", "tsk_waiting", { completedAt: oldIso });
+    makeWrapper("tsk_owner_mismatch", { ownerBotId: "bot-other" });
+    addDel("del_owner_mismatch", "tsk_owner_mismatch", { botId: "bot-b", completedAt: oldIso });
 
     const hits = memoryStore.listOrphanDelegationWrapperTasks({
       cutoffCompletedAtIso: cutoffIso,
@@ -3011,6 +3014,15 @@ describe("BotStore and BotMemoryStore", () => {
     expect(
       memoryStore.listOrphanDelegationWrapperTasks({ cutoffCompletedAtIso: cutoffIso, limit: 1 }),
     ).toHaveLength(1);
+    expect(
+      memoryStore
+        .listOrphanDelegationWrapperTasks({
+          cutoffCompletedAtIso: cutoffIso,
+          limit: 10,
+          cursor: { completedAt: oldIso, taskId: "tsk_elig_null" },
+        })
+        .map((h) => h.task.taskId),
+    ).toEqual(["tsk_elig_approve"]);
     memoryStore.close();
   });
 });

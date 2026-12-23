@@ -108,6 +108,8 @@ export function generateBotTaskId(): string {
 
 export const BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS = 60 * 60 * 1000;
 
+const ORPHAN_DELEGATION_LIVE_MAP_REFRESH_AFTER_AWAIT_MS = 5_000;
+
 const PR_URL_CANDIDATE_RE = /https?:\/\/[^\s<>()[\]{}"'`\u3000-\u303f\uff00-\uffef]+/gi;
 
 export type CallerTaskResolution =
@@ -549,7 +551,8 @@ export function extractCanonicalPrUrlsFromTexts(
   for (const raw of texts) {
     if (!raw) continue;
     for (const match of raw.matchAll(PR_URL_CANDIDATE_RE)) {
-      const parsed = parseCanonicalPrUrl(match[0]);
+      const cleaned = match[0].replace(/[.,;:!?]+$/, "");
+      const parsed = parseCanonicalPrUrl(cleaned);
       if (
         !parsed ||
         (parsed.forgeKind !== "github" && parsed.forgeKind !== "gitea") ||
@@ -651,6 +654,17 @@ function comparePrReconcileCursor(
   return a.taskId < b.taskId ? -1 : 1;
 }
 
+function compareOrphanReconcileCursor(
+  a: { completedAt: string; taskId: string },
+  b: { completedAt: string; taskId: string },
+): number {
+  if (a.completedAt !== b.completedAt) {
+    return a.completedAt < b.completedAt ? -1 : 1;
+  }
+  if (a.taskId === b.taskId) return 0;
+  return a.taskId < b.taskId ? -1 : 1;
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -672,6 +686,7 @@ export class BotTaskService {
     map: Map<string, LiveAgentMeta>;
   } | null = null;
   private prReconcileCursor: { updatedAt: string; taskId: string } | null = null;
+  private orphanDelegationReconcileCursor: { completedAt: string; taskId: string } | null = null;
   private readonly terminalAtByTargetId = new Map<string, string>();
   private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
@@ -7676,7 +7691,14 @@ export class BotTaskService {
     const summaryPrs = extractCanonicalPrUrlsFromTexts([resultSummary]);
     const addedPrUrls: string[] = [];
     const targetTaskId = delegation.taskId?.trim() || null;
-    if (targetTaskId && summaryPrs.length > 0 && this.memoryStore.getTask(targetTaskId)) {
+    const targetTask = targetTaskId ? this.memoryStore.getTask(targetTaskId) : null;
+    if (
+      targetTaskId &&
+      summaryPrs.length > 0 &&
+      targetTask &&
+      targetTask.ownerBotId === delegation.botId &&
+      !isBotTaskTerminalStatus(targetTask.status)
+    ) {
       const existingPrMap = collectTaskCanonicalPrs(
         this.memoryStore.listTaskDeliverables(targetTaskId),
       );
@@ -7782,11 +7804,9 @@ export class BotTaskService {
     const hasLiveListCapability = typeof activePaseo?.agents?.list === "function";
 
     let liveMap: Map<string, LiveAgentMeta> | null = null;
-    let usedPreloadedLiveMap = false;
     let didAwait = false;
     if (params.preloadedLiveMap) {
       liveMap = params.preloadedLiveMap;
-      usedPreloadedLiveMap = true;
     } else if (hasLiveListCapability) {
       liveMap = await this.fetchLiveAgentMetaMap(params.paseo, safeNowMs, { forceRefresh: true });
       didAwait = true;
@@ -7830,19 +7850,8 @@ export class BotTaskService {
       }
     }
 
-    // TOCTOU secondary check before committing task status update.
-    if (source === "orphan_reconciler" && usedPreloadedLiveMap && hasLiveListCapability) {
-      const freshLiveMap = await this.fetchLiveAgentMetaMap(params.paseo, safeNowMs, {
-        forceRefresh: true,
-      });
-      if (!freshLiveMap) {
-        return { completed: false, taskId, reason: "live_map_unavailable_toctou" };
-      }
-      liveMap = freshLiveMap;
-      didAwait = true;
-    }
-
-    if (didAwait || usedPreloadedLiveMap) {
+    // TOCTOU secondary check when an async fetch yielded before committing task status update.
+    if (didAwait) {
       const latestTask = this.memoryStore.getTask(task.taskId);
       const latestErr = checkTaskEligible(latestTask);
       if (latestErr || !latestTask) {
@@ -7966,14 +7975,50 @@ export class BotTaskService {
       params.minCompletedAgeMs ?? BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS,
     );
     const cutoffCompletedAtIso = new Date(nowMs - minAgeMs).toISOString();
-    const candidates = this.memoryStore.listOrphanDelegationWrapperTasks({
+    const rawLimit = params.limit ?? 50;
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const batchLimit = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const startCursor = this.orphanDelegationReconcileCursor;
+    const tailRows = this.memoryStore.listOrphanDelegationWrapperTasks({
       cutoffCompletedAtIso,
-      limit: params.limit ?? 50,
+      limit: batchLimit,
+      cursor: startCursor,
     });
+    const candidates = [...tailRows];
+    const seenTaskIds = new Set(tailRows.map((c) => c.task.taskId));
+    let coveredFullTable = false;
+    if (startCursor === null) {
+      coveredFullTable = tailRows.length < batchLimit;
+    } else if (tailRows.length < batchLimit) {
+      const remaining = batchLimit - tailRows.length;
+      const headRows = this.memoryStore.listOrphanDelegationWrapperTasks({
+        cutoffCompletedAtIso,
+        limit: remaining,
+        cursor: null,
+      });
+      let reachedStartCursor = headRows.length < remaining;
+      for (const row of headRows) {
+        const rowCompletedAt = row.delegation.completedAt?.trim() ?? "";
+        if (
+          compareOrphanReconcileCursor(
+            { completedAt: rowCompletedAt, taskId: row.task.taskId },
+            startCursor,
+          ) >= 0
+        ) {
+          reachedStartCursor = true;
+        }
+        if (!seenTaskIds.has(row.task.taskId)) {
+          seenTaskIds.add(row.task.taskId);
+          candidates.push(row);
+        }
+      }
+      coveredFullTable = reachedStartCursor;
+    }
     if (candidates.length === 0) {
+      this.orphanDelegationReconcileCursor = null;
       return { scannedCount: 0, completedTaskIds: [], skippedTaskIds: [] };
     }
-    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, { forceRefresh: true });
+    let liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, { forceRefresh: true });
     if (!liveMap) {
       return {
         scannedCount: candidates.length,
@@ -7981,9 +8026,32 @@ export class BotTaskService {
         skippedTaskIds: candidates.map((c) => c.task.taskId),
       };
     }
+    let liveMapFetchedAtRealMs = Date.now();
+    let yieldedSinceLiveMapFetch = false;
+    let abortedDueToLiveMap = false;
+    let lastEvaluatedCursor: { completedAt: string; taskId: string } | null = null;
     const completedTaskIds: string[] = [];
     const skippedTaskIds: string[] = [];
-    for (const candidate of candidates) {
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const candidate = candidates[idx]!;
+      if (
+        yieldedSinceLiveMapFetch &&
+        Date.now() - liveMapFetchedAtRealMs > ORPHAN_DELEGATION_LIVE_MAP_REFRESH_AFTER_AWAIT_MS
+      ) {
+        const refreshed = await this.fetchLiveAgentMetaMap(params.paseo, Date.now(), {
+          forceRefresh: true,
+        });
+        if (!refreshed) {
+          for (let rem = idx; rem < candidates.length; rem += 1) {
+            skippedTaskIds.push(candidates[rem]!.task.taskId);
+          }
+          abortedDueToLiveMap = true;
+          break;
+        }
+        liveMap = refreshed;
+        liveMapFetchedAtRealMs = Date.now();
+        yieldedSinceLiveMapFetch = false;
+      }
       const res = await this.maybeAutoCompleteDelegationWrapperTask({
         delegation: candidate.delegation,
         verdict: candidate.delegation.verdict ?? null,
@@ -7993,14 +8061,31 @@ export class BotTaskService {
         paseo: params.paseo,
         preloadedLiveMap: liveMap,
       });
+      const candidateCompletedAt = candidate.delegation.completedAt?.trim() ?? "";
+      if (candidateCompletedAt) {
+        lastEvaluatedCursor = {
+          completedAt: candidateCompletedAt,
+          taskId: candidate.task.taskId,
+        };
+      }
       if (res.completed && res.taskId) {
         completedTaskIds.push(res.taskId);
+        yieldedSinceLiveMapFetch = true;
       } else {
         skippedTaskIds.push(candidate.task.taskId);
       }
     }
+    if (!abortedDueToLiveMap) {
+      if (coveredFullTable) {
+        this.orphanDelegationReconcileCursor = null;
+      } else if (lastEvaluatedCursor) {
+        this.orphanDelegationReconcileCursor = lastEvaluatedCursor;
+      }
+    } else if (lastEvaluatedCursor) {
+      this.orphanDelegationReconcileCursor = lastEvaluatedCursor;
+    }
     return {
-      scannedCount: candidates.length,
+      scannedCount: completedTaskIds.length + skippedTaskIds.length,
       completedTaskIds,
       skippedTaskIds,
     };

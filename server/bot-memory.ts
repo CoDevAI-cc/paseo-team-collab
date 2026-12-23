@@ -4305,7 +4305,7 @@ export class BotMemoryStore {
         `SELECT ${DELEGATION_SELECT_COLS}
          FROM bot_delegations
          WHERE caller_bot_id = ? AND task_id IS NULL
-           AND delegation_id NOT LIKE 'del_nt_%'
+           AND substr(delegation_id, 1, 7) != 'del_nt_'
          ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
@@ -4491,17 +4491,28 @@ export class BotMemoryStore {
   listOrphanDelegationWrapperTasks(options: {
     cutoffCompletedAtIso: string;
     limit?: number;
+    cursor?: { completedAt: string; taskId: string } | null;
   }): Array<{ task: BotTaskDbRow; delegation: BotDelegationRecord }> {
     const cutoff = options.cutoffCompletedAtIso.trim();
     if (this.closed || !cutoff) return [];
     const rawLimit = options.limit ?? 50;
     const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
     const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const cursorCompletedAt = options.cursor?.completedAt?.trim() || "";
+    const cursorTaskId = options.cursor?.taskId?.trim() || "";
+    const hasCursor = Boolean(cursorCompletedAt && cursorTaskId);
+    const cursorSql = hasCursor
+      ? `AND (ls.completed_at > ? OR (ls.completed_at = ? AND t.task_id > ?))`
+      : "";
+    const args: Array<string | number> = hasCursor
+      ? [cutoff, cursorCompletedAt, cursorCompletedAt, cursorTaskId, bounded]
+      : [cutoff, bounded];
     const pairs = this.db
       .prepare(
         `WITH latest_settled AS (
            SELECT
              delegation_id,
+             bot_id,
              task_id,
              status,
              verdict,
@@ -4522,6 +4533,7 @@ export class BotMemoryStore {
          WHERE t.status = 'in_progress'
            AND t.auto_created = 1
            AND t.auto_create_source = 'delegation'
+           AND t.owner_bot_id = ls.bot_id
            AND ls.status = 'completed'
            AND ls.completed_at IS NOT NULL
            AND TRIM(ls.completed_at) != ''
@@ -4534,10 +4546,11 @@ export class BotMemoryStore {
              WHERE ad.task_id = t.task_id
                AND ad.status IN ('running', 'waiting_permission', 'needs_input')
            )
+           ${cursorSql}
          ORDER BY ls.completed_at ASC, t.task_id ASC
          LIMIT ?`,
       )
-      .all(cutoff, bounded) as Array<{ task_id: string; delegation_id: string }>;
+      .all(...args) as Array<{ task_id: string; delegation_id: string }>;
     if (pairs.length === 0) return [];
     const tasksById = new Map<string, BotTaskDbRow>();
     for (const task of this.getTasksByIds(pairs.map((p) => p.task_id))) {

@@ -11,6 +11,7 @@ import {
   BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS,
   BotTaskService,
   DelegationTaskRefError,
+  extractCanonicalPrUrlsFromTexts,
   pickTaskIdFromMetaAndLabels,
 } from "../server/bot-task-service.js";
 import { createBotTaskTools } from "../server/bot-task-tools.js";
@@ -7850,7 +7851,7 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       expect(failClosed.completedTaskIds).toEqual([]);
       expect(memoryStore.getTask(tOk.task.taskId)?.status).toBe("in_progress");
 
-      // Normal run: 1 initial list + 1 TOCTOU fresh list ONLY for tOk (skipped candidates trigger 0 extra calls)
+      // Normal run: single initial agents.list call (no per-candidate forceRefresh)
       listCallCount = 0;
       const res = await taskService.reconcileOrphanDelegationTasks({
         paseo: mockPaseo as never,
@@ -7865,7 +7866,7 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
           tBotPerm.task.taskId,
         ]),
       );
-      expect(listCallCount).toBe(2);
+      expect(listCallCount).toBe(1);
       expect(memoryStore.getTask(tOk.task.taskId)?.status).toBe("done");
       expect(
         memoryStore
@@ -7894,15 +7895,14 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       }
       expect(memoryStore.getTask(tWaiting.task.taskId)?.status).toBe("waiting");
 
-      // TOCTOU race: status changes to waiting between preload and fresh list -> skip
+      // TOCTOU race: status changes to waiting while initial agents.list await is in flight -> skip
       const tToctou = seedCandidate("toctou");
-      let seenInitial = false;
+      let mutated = false;
       onListCall = () => {
-        if (!seenInitial) {
-          seenInitial = true;
-          return;
+        if (!mutated) {
+          mutated = true;
+          memoryStore.updateTask(tToctou.task.taskId, { status: "waiting" });
         }
-        memoryStore.updateTask(tToctou.task.taskId, { status: "waiting" });
       };
       const toctouRes = await taskService.reconcileOrphanDelegationTasks({
         paseo: mockPaseo as never,
@@ -7917,6 +7917,283 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       taskService.setUsageLedger(null);
       ledger.close();
     }
+  });
+
+  it("paginates orphan delegation reconcile with a rolling cursor, avoids starvation, refreshes liveMap after >5s post-await, and keeps list calls bounded", async () => {
+    const nowMs = Date.parse("2026-12-23T14:00:00.000Z");
+    const baseCompletedMs = nowMs - 3 * 60 * 60_000;
+    let listCallCount = 0;
+    let failList = false;
+    let fakeNowMs = nowMs;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNowMs);
+    let advanceOnAppendMs = 0;
+    const mockPaseo = {
+      agents: {
+        list: async () => {
+          listCallCount += 1;
+          if (failList) {
+            throw new Error("agents.list down");
+          }
+          return { entries: [] };
+        },
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: {
+            append: async () => {
+              if (advanceOnAppendMs > 0) {
+                fakeNowMs += advanceOnAppendMs;
+              }
+            },
+          },
+        }),
+      },
+    };
+
+    try {
+      const seed = (
+        key: string,
+        offsetMin: number,
+        opts?: { ownerBotId?: string; withActiveChild?: boolean; withThread?: boolean },
+      ) => {
+        const completedIso = new Date(baseCompletedMs + offsetMin * 60_000).toISOString();
+        const thrId = opts?.withThread ? `thr_pg_${key}` : null;
+        if (thrId) {
+          memoryStore.upsertThread({
+            threadId: thrId,
+            botId: teamBot.id,
+            agentId: `ag_pg_${key}`,
+            title: `PG ${key}`,
+            isPrimary: false,
+            createdByMemberId: "alice",
+            kind: "delegation",
+            createdAt: completedIso,
+            lastActivityAt: completedIso,
+          });
+        }
+        const task = memoryStore.createTask({
+          title: `PG Orphan ${key}`,
+          ownerBotId: opts?.ownerBotId ?? teamBot.id,
+          sourceThreadId: thrId,
+          status: "in_progress",
+          autoCreated: true,
+          autoCreateSource: "delegation",
+          nowIso: completedIso,
+        });
+        memoryStore.createDelegation({
+          delegationId: `del_pg_orp_${key}`,
+          callerAgentId: "ag_caller_pg",
+          callerWorkspaceId: "ws_1",
+          callerTitle: "Caller",
+          botId: teamBot.id,
+          botName: teamBot.name,
+          botThreadId: thrId ?? `thr_pg_none_${key}`,
+          botAgentId: `ag_pg_${key}`,
+          actorMemberId: "alice",
+          taskSummary: `Work ${key}`,
+          intent: "task",
+          mode: "async",
+          status: "completed",
+          verdict: null,
+          resultSummary: "done",
+          callbackDelivered: true,
+          taskId: task.taskId,
+          createdAt: completedIso,
+          updatedAt: completedIso,
+          completedAt: completedIso,
+        });
+        if (opts?.withActiveChild) {
+          memoryStore.createTask({
+            title: `Active child ${key}`,
+            parentTaskId: task.taskId,
+            ownerBotId: teamBot.id,
+            status: "in_progress",
+            nowIso: completedIso,
+          });
+        }
+        return task;
+      };
+
+      // 3 ineligible (active child), 1 owner_mismatch (filtered in SQL), and 1 later eligible orphan
+      seed("blk1", 1, { withActiveChild: true });
+      seed("blk2", 2, { withActiveChild: true });
+      seed("blk3", 3, { withActiveChild: true });
+      seed("mismatch", 4, { ownerBotId: personalAliceBot.id });
+      const eligible = seed("elig", 5, { withThread: true });
+
+      // Tick 1 with limit=2 scans blk1 & blk2 -> advances cursor past them
+      listCallCount = 0;
+      const tick1 = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 2,
+      });
+      expect(tick1.completedTaskIds).toEqual([]);
+      expect(tick1.skippedTaskIds).toHaveLength(2);
+      expect(listCallCount).toBe(1);
+
+      // !liveMap preserves cursor without advancing
+      failList = true;
+      const failedTick = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 2,
+      });
+      expect(failedTick.completedTaskIds).toEqual([]);
+      expect(failedTick.skippedTaskIds).toHaveLength(2);
+      failList = false;
+
+      // Tick 2 resumes after blk2 -> skips blk3, SQL excludes mismatch, completes eligible!
+      listCallCount = 0;
+      const tick2 = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 2,
+      });
+      expect(tick2.completedTaskIds).toEqual([eligible.taskId]);
+      expect(listCallCount).toBe(1);
+      expect(memoryStore.getTask(eligible.taskId)?.status).toBe("done");
+
+      // M3: 5 skipped candidates only call agents.list once
+      const isolatedSvc = new BotTaskService({
+        botStore,
+        memoryStore,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => roster,
+      });
+      seed("blk4", 6, { withActiveChild: true });
+      seed("blk5", 7, { withActiveChild: true });
+      listCallCount = 0;
+      const skipRes = await isolatedSvc.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 10,
+      });
+      expect(skipRes.completedTaskIds).toEqual([]);
+      expect(skipRes.skippedTaskIds).toHaveLength(5);
+      expect(listCallCount).toBe(1);
+
+      // M3: when candidate 1 completes and yields >5s, candidate 2 refreshes liveMap once
+      const slow1 = seed("slow1", 8, { withThread: true });
+      const slow2 = seed("slow2", 9, { withThread: true });
+      listCallCount = 0;
+      advanceOnAppendMs = 6_000;
+      const slowRes = await isolatedSvc.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 10,
+      });
+      advanceOnAppendMs = 0;
+      expect(slowRes.completedTaskIds).toEqual([slow1.taskId, slow2.taskId]);
+      expect(listCallCount).toBe(2);
+
+      // Fail-closed if refresh after >5s yield throws
+      const abort1 = seed("abort1", 10, { withThread: true });
+      const abort2 = seed("abort2", 11, { withThread: true });
+      let callsForAbort = 0;
+      const abortPaseo = {
+        agents: {
+          list: async () => {
+            callsForAbort += 1;
+            if (callsForAbort >= 2) {
+              throw new Error("refresh failed");
+            }
+            return { entries: [] };
+          },
+          ref: mockPaseo.agents.ref,
+        },
+      };
+      advanceOnAppendMs = 6_000;
+      const abortRes = await isolatedSvc.reconcileOrphanDelegationTasks({
+        paseo: abortPaseo as never,
+        nowMs,
+        limit: 10,
+      });
+      advanceOnAppendMs = 0;
+      expect(abortRes.completedTaskIds).toEqual([abort1.taskId]);
+      expect(abortRes.skippedTaskIds).toContain(abort2.taskId);
+      expect(memoryStore.getTask(abort2.taskId)?.status).toBe("in_progress");
+      isolatedSvc.dispose();
+    } finally {
+      advanceOnAppendMs = 0;
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("strips trailing sentence punctuation in extractCanonicalPrUrlsFromTexts and guards target PR writeback", () => {
+    const urls = extractCanonicalPrUrlsFromTexts([
+      "见 https://github.com/CoDevAI-cc/paseo-team-collab/pull/91.",
+      "还有 https://gitea.corp.io/team/api/pulls/42,",
+      "以及 https://github.com/acme/web/pull/12;",
+      "完成 https://github.com/acme/web/pull/13!",
+      "确认 https://github.com/acme/web/pull/14?",
+    ]);
+    expect(urls.map((u) => u.canonicalWebUrl)).toEqual([
+      "https://github.com/CoDevAI-cc/paseo-team-collab/pull/91",
+      "https://gitea.corp.io/team/api/pulls/42",
+      "https://github.com/acme/web/pull/12",
+      "https://github.com/acme/web/pull/13",
+      "https://github.com/acme/web/pull/14",
+    ]);
+
+    const nowIso = "2026-12-23T14:30:00.000Z";
+    const callerTask = memoryStore.createTask({
+      title: "Waiting parent",
+      ownerBotId: teamBot.id,
+      status: "waiting",
+      nowIso,
+    });
+    const doneTarget = memoryStore.createTask({
+      title: "Done target",
+      ownerBotId: teamBot.id,
+      status: "done",
+      nowIso,
+    });
+    const otherOwnerTarget = memoryStore.createTask({
+      title: "Other owner target",
+      ownerBotId: personalAliceBot.id,
+      status: "in_progress",
+      nowIso,
+    });
+    const baseDel = {
+      callerAgentId: "ag_caller_l2",
+      callerWorkspaceId: "ws_1",
+      callerTitle: "Caller",
+      callerBotId: teamBot.id,
+      callerTaskId: callerTask.taskId,
+      botId: teamBot.id,
+      botName: teamBot.name,
+      botThreadId: "thr_l2",
+      botAgentId: "ag_l2",
+      actorMemberId: "alice",
+      taskSummary: "Ship PR",
+      intent: "task" as const,
+      mode: "async" as const,
+      status: "completed" as const,
+      verdict: null,
+      resultSummary: "Opened https://github.com/acme/web/pull/77.",
+      callbackDelivered: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: nowIso,
+    };
+
+    const resDone = taskService.recordAndRemindPrLinksOnDelegationCompleted({
+      delegation: { ...baseDel, delegationId: "del_l2_done", taskId: doneTarget.taskId },
+      resultSummary: baseDel.resultSummary,
+      nowIso,
+    });
+    expect(resDone.addedPrUrls).toEqual([]);
+    expect(memoryStore.listTaskDeliverables(doneTarget.taskId)).toEqual([]);
+    expect(resDone.prLinkReminder).toContain(`bot_task_update(taskId="${callerTask.taskId}"`);
+
+    const resMismatch = taskService.recordAndRemindPrLinksOnDelegationCompleted({
+      delegation: { ...baseDel, delegationId: "del_l2_owner", taskId: otherOwnerTarget.taskId },
+      resultSummary: baseDel.resultSummary,
+      nowIso,
+    });
+    expect(resMismatch.addedPrUrls).toEqual([]);
+    expect(memoryStore.listTaskDeliverables(otherOwnerTarget.taskId)).toEqual([]);
+    expect(resMismatch.prLinkReminder).toContain(`bot_task_update(taskId="${callerTask.taskId}"`);
   });
 
   it("keeps terminal bot_task_update idempotent without creating tasks or reopening archived threads", async () => {
