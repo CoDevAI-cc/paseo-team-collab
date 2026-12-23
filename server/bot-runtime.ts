@@ -112,7 +112,6 @@ import {
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
-  normalizeBotKnowledgeScope,
   parseAgentRoutingMetadata,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
@@ -187,6 +186,8 @@ import {
   type TeamCollabBotsInboxInput,
   type TeamCollabBotsInboxOutput,
   type TeamCollabBotsKnowledgeDeleteInput,
+  type TeamCollabBotsKnowledgeListInput,
+  type TeamCollabBotsKnowledgeListOutput,
   type TeamCollabBotsKnowledgeReadInput,
   type TeamCollabBotsKnowledgeSaveInput,
   type TeamCollabBotsMarkReadInput,
@@ -216,6 +217,14 @@ import {
   type TeamCollabMcpRegistryUpsertInput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import {
+  assertKnowledgeRpcScopeAccess,
+  listAccessibleKnowledgeForBot,
+  listKnowledgeForScopeRpc,
+  parseKnowledgeEvolutionTargetPath,
+  resolveKnowledgeActor,
+  validateBotKnowledgePolicyForWrite,
+} from "./bot-knowledge-access.js";
 import {
   normalizeArchiveMemoryRelPath,
   normalizeKnowledgeRelPath,
@@ -399,6 +408,7 @@ export interface BotRuntimeOptions {
   getPolicies?: () => {
     enforceWorktreeOnCreate: boolean;
     botThreadTaskAutoArchiveHours?: number;
+    hostAdminMemberIds?: readonly string[];
   };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
@@ -916,6 +926,7 @@ export class BotRuntime {
   private readonly getPolicies?: () => {
     enforceWorktreeOnCreate: boolean;
     botThreadTaskAutoArchiveHours?: number;
+    hostAdminMemberIds?: readonly string[];
   };
   private readonly onWorkspaceAssigned?: (
     workspaceId: string,
@@ -1018,6 +1029,10 @@ export class BotRuntime {
     if (!actor) return [];
     const member = this.getRosterMembers().find((m) => m.id.trim().toLowerCase() === actor);
     return Array.isArray(member?.teams) ? [...member.teams] : [];
+  }
+
+  private getHostAdminMemberIds(): readonly string[] {
+    return this.getPolicies?.()?.hostAdminMemberIds ?? [];
   }
 
   private assertCanView(bot: BotDefinition, actorMemberId: string | null | undefined): void {
@@ -2742,6 +2757,20 @@ export class BotRuntime {
     const nextIsPrimaryPersonalBot =
       input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false;
 
+    const nextTeamSlug = input.scope === "team" ? (input.teamSlug ?? null) : null;
+    const rawKnowledgePolicy = input.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy();
+    const validatedTeamSlugs = validateBotKnowledgePolicyForWrite({
+      scope: input.scope,
+      teamSlug: nextTeamSlug,
+      ownerMemberId: actorMemberId,
+      knowledgePolicy: rawKnowledgePolicy,
+      roster: this.getRosterMembers(),
+    });
+    const knowledgePolicy = {
+      ...rawKnowledgePolicy,
+      teamSlugs: validatedTeamSlugs,
+    };
+
     const bot: BotDefinition = {
       id: botId,
       name: input.name,
@@ -2751,7 +2780,7 @@ export class BotRuntime {
       avatar,
       scope: input.scope,
       ownerMemberId: actorMemberId,
-      teamSlug: input.scope === "team" ? (input.teamSlug ?? null) : null,
+      teamSlug: nextTeamSlug,
       maintainerMemberIds: input.maintainerMemberIds ?? [],
       primaryAgentId: null,
       ...(normalizedSpec.provider ? { provider: normalizedSpec.provider } : {}),
@@ -2760,7 +2789,7 @@ export class BotRuntime {
         ? { thinkingOptionId: input.thinkingOptionId.trim() }
         : {}),
       memoryPolicy: input.memoryPolicy ?? { ...DEFAULT_BOT_MEMORY_POLICY },
-      knowledgePolicy: input.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy(),
+      knowledgePolicy,
       mcpBindings: input.mcpBindings ?? [],
       enabledHostSkillIds: input.enabledHostSkillIds ?? [],
       enabledBuiltinToolGroups:
@@ -2954,6 +2983,34 @@ export class BotRuntime {
       nextRoutingPolicy = input.routingPolicy;
     }
 
+    const rawKnowledgePolicy =
+      input.knowledgePolicy ?? existing.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy();
+    let validatedKnowledgePolicy = rawKnowledgePolicy;
+    if (input.knowledgePolicy !== undefined) {
+      const validatedTeamSlugs = validateBotKnowledgePolicyForWrite({
+        scope: nextScope,
+        teamSlug: nextTeamSlug,
+        ownerMemberId: existing.ownerMemberId,
+        knowledgePolicy: rawKnowledgePolicy,
+        roster: this.getRosterMembers(),
+      });
+      validatedKnowledgePolicy = {
+        ...rawKnowledgePolicy,
+        teamSlugs: validatedTeamSlugs,
+      };
+    } else if (nextScope === "team") {
+      const botTeam = typeof nextTeamSlug === "string" ? nextTeamSlug.trim().toLowerCase() : "";
+      const existingSlugs = rawKnowledgePolicy.teamSlugs ?? [];
+      if (!botTeam && existingSlugs.length > 0) {
+        validatedKnowledgePolicy = { ...rawKnowledgePolicy, teamSlugs: [] };
+      } else if (botTeam && existingSlugs.some((slug) => slug.trim().toLowerCase() !== botTeam)) {
+        validatedKnowledgePolicy = {
+          ...rawKnowledgePolicy,
+          teamSlugs: existingSlugs.filter((slug) => slug.trim().toLowerCase() === botTeam),
+        };
+      }
+    }
+
     const nextBot: BotDefinition = {
       ...existing,
       name: input.name ?? existing.name,
@@ -2969,8 +3026,7 @@ export class BotRuntime {
       ...(nextModel ? { model: nextModel } : {}),
       ...(nextThinkingOptionId ? { thinkingOptionId: nextThinkingOptionId } : {}),
       memoryPolicy: input.memoryPolicy ?? existing.memoryPolicy,
-      knowledgePolicy:
-        input.knowledgePolicy ?? existing.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy(),
+      knowledgePolicy: validatedKnowledgePolicy,
       mcpBindings: input.mcpBindings ?? existing.mcpBindings,
       enabledHostSkillIds: input.enabledHostSkillIds ?? existing.enabledHostSkillIds,
       enabledBuiltinToolGroups: input.enabledBuiltinToolGroups ?? existing.enabledBuiltinToolGroups,
@@ -3390,10 +3446,6 @@ export class BotRuntime {
     return { scope: "team", targetId, markdown: profile.markdown };
   }
 
-  private listAllLocalKnowledgeDocs(botId: string): BotKnowledgeDocSummary[] {
-    return [...this.botStore.listSharedKnowledge(), ...this.botStore.listBotKnowledge(botId)];
-  }
-
   private buildTeamRosterSummaryLine(bot: BotDefinition): string {
     if (bot.scope !== "team") {
       return "";
@@ -3418,14 +3470,11 @@ export class BotRuntime {
   }
 
   private listAccessibleKnowledgeDocs(bot: BotDefinition): BotKnowledgeDocSummary[] {
-    const mode = bot.knowledgePolicy?.mode ?? "local";
-    if (mode === "hub") {
-      return [];
-    }
-    const shared =
-      bot.knowledgePolicy?.includeHostShared !== false ? this.botStore.listSharedKnowledge() : [];
-    const botDocs = this.botStore.listBotKnowledge(bot.id);
-    return [...shared, ...botDocs];
+    return listAccessibleKnowledgeForBot({
+      bot,
+      botStore: this.botStore,
+      roster: this.getRosterMembers(),
+    }).docs;
   }
 
   private resolveRuntimeMemoryAccess(
@@ -3494,9 +3543,16 @@ export class BotRuntime {
       includePrivate: memAccess.allowPrivate,
       allowedPrivateMemberId: memAccess.memberId,
     });
-    const knowledgeDocs = this.listAccessibleKnowledgeDocs(bot);
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
+    const { docs: knowledgeDocs, writableKnowledgeTargets } = listAccessibleKnowledgeForBot({
+      bot: alignedBot,
+      botStore: this.botStore,
+      roster: this.getRosterMembers(),
+      hostAdminMemberIds: this.getHostAdminMemberIds(),
+      actorMemberId: input.actorMemberId,
+      includeWriteMetadata: true,
+    });
     const evaluated = this.evaluateThreadsAndRuntimeStatus(
       alignedBot,
       input.actorMemberId,
@@ -3527,6 +3583,7 @@ export class BotRuntime {
       coreMemoryBytes: core.bytes,
       memoryDocs,
       knowledgeDocs,
+      writableKnowledgeTargets,
       mcpTemplates: this.botStore.listMcpTemplates(),
       configuredSecretKeys: this.secretStore.listBotSecretKeys(),
       threads: evaluated.threads,
@@ -3558,10 +3615,47 @@ export class BotRuntime {
     };
   }
 
+  private isMemberKnowledgeEvolutionAuthorized(
+    bot: BotDefinition,
+    memberId: string | undefined,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    if (bot.scope !== "personal") {
+      return false;
+    }
+    const ownerKey = bot.ownerMemberId.trim().toLowerCase();
+    const actorKey = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    return Boolean(actorKey) && memberId === ownerKey && actorKey === ownerKey;
+  }
+
+  private canActorEditEvolutionProposal(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "target" | "targetPath">,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    if (!canMemberEditBot(bot, actorMemberId)) {
+      return false;
+    }
+    if (proposal.target !== "knowledge") {
+      return true;
+    }
+    try {
+      const parsed = parseKnowledgeEvolutionTargetPath(proposal.targetPath);
+      if (parsed.scope !== "member") {
+        return true;
+      }
+      return this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId);
+    } catch {
+      return false;
+    }
+  }
+
   private readCurrentEvolutionMarkdown(
-    botId: string,
+    bot: BotDefinition,
     proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+    actorMemberId: string | null | undefined,
   ): string {
+    const botId = bot.id;
     switch (proposal.target) {
       case "soul":
         return this.botStore.readSoul(botId);
@@ -3575,7 +3669,17 @@ export class BotRuntime {
         const targetPath = proposal.targetPath?.trim();
         if (!targetPath) return "";
         try {
-          return this.botStore.readKnowledgeDoc("bot", targetPath, botId)?.content ?? "";
+          const parsed = parseKnowledgeEvolutionTargetPath(targetPath);
+          if (parsed.scope === "member") {
+            if (!this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId)) {
+              return "";
+            }
+            return (
+              this.botStore.readKnowledgeDoc("member", parsed.relPath, parsed.memberId)?.content ??
+              ""
+            );
+          }
+          return this.botStore.readKnowledgeDoc("bot", parsed.relPath, botId)?.content ?? "";
         } catch {
           return "";
         }
@@ -3639,15 +3743,48 @@ export class BotRuntime {
         rationale: proposal.rationale,
         createdAt: proposal.createdAt,
         riskTier: resolveEvolutionRiskTier(proposal.target),
-        currentMarkdown: this.readCurrentEvolutionMarkdown(proposal.botId, proposal),
+        currentMarkdown: this.readCurrentEvolutionMarkdown(bot, proposal, actorMemberId),
         proposedMarkdown: proposal.proposedMarkdown,
-        canEdit: canMemberEditBot(bot, actorMemberId),
+        canEdit: this.canActorEditEvolutionProposal(bot, proposal, actorMemberId),
       };
     });
     return {
       hostId,
       items: sortPendingEvolutionItems(items),
     };
+  }
+
+  private applyKnowledgeEvolutionProposal(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "targetPath">,
+    markdown: string,
+    actorMemberId: string,
+  ): string {
+    const parsed = parseKnowledgeEvolutionTargetPath(proposal.targetPath);
+    if (parsed.scope === "member") {
+      if (bot.scope !== "personal") {
+        throw new Error(
+          "Permission denied: only personal bots can apply member-scoped knowledge proposals",
+        );
+      }
+      const ownerKey = bot.ownerMemberId.trim().toLowerCase();
+      const actorKey = actorMemberId.trim().toLowerCase();
+      if (!parsed.memberId || parsed.memberId !== ownerKey || actorKey !== ownerKey) {
+        throw new Error(
+          `Permission denied: member knowledge proposal can only be approved by owner '@${bot.ownerMemberId}'`,
+        );
+      }
+      resolveKnowledgeActor({
+        roster: this.getRosterMembers(),
+        actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+        requireNonEmptyActor: true,
+      });
+      this.botStore.writeKnowledgeDoc("member", parsed.relPath, markdown, parsed.memberId);
+      return `knowledge/members/${parsed.memberId}/${parsed.relPath.slice("knowledge/".length)}`;
+    }
+    this.botStore.writeKnowledgeDoc("bot", parsed.relPath, markdown, bot.id);
+    return parsed.relPath;
   }
 
   batchAcceptEvolutionProposals(
@@ -3661,6 +3798,7 @@ export class BotRuntime {
 
     const uniqueIds = Array.from(new Set(input.proposalIds));
     const validated: Array<{ existing: BotEvolutionProposal; targetPath: string }> = [];
+    let hasMemberKnowledgeProposal = false;
     for (const proposalId of uniqueIds) {
       const existing = this.memoryStore.getEvolutionProposal(proposalId);
       if (!existing || existing.botId !== bot.id) {
@@ -3674,16 +3812,42 @@ export class BotRuntime {
           `Batch accept only supports 'knowledge' proposals; rejected '${existing.proposalId}' with target '${existing.target}'.`,
         );
       }
-      const targetPath = normalizeKnowledgeRelPath(
-        existing.targetPath || "knowledge/evolved-note.md",
-      );
-      validated.push({ existing, targetPath });
+      const parsed = parseKnowledgeEvolutionTargetPath(existing.targetPath);
+      if (parsed.scope === "member") {
+        if (!this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, input.actorMemberId)) {
+          throw new Error(
+            `Permission denied: member knowledge proposal '${existing.proposalId}' can only be approved by owner '@${bot.ownerMemberId}'`,
+          );
+        }
+        hasMemberKnowledgeProposal = true;
+      }
+      validated.push({
+        existing,
+        targetPath:
+          parsed.scope === "member"
+            ? `knowledge/members/${parsed.memberId}/${parsed.relPath.slice("knowledge/".length)}`
+            : parsed.relPath,
+      });
+    }
+
+    if (hasMemberKnowledgeProposal) {
+      resolveKnowledgeActor({
+        roster: this.getRosterMembers(),
+        actorMemberId: input.actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+        requireNonEmptyActor: true,
+      });
     }
 
     const nowIso = new Date().toISOString();
     const accepted: BotEvolutionProposal[] = [];
     for (const { existing, targetPath } of validated) {
-      this.botStore.writeKnowledgeDoc("bot", targetPath, existing.proposedMarkdown, bot.id);
+      this.applyKnowledgeEvolutionProposal(
+        bot,
+        existing,
+        existing.proposedMarkdown,
+        input.actorMemberId,
+      );
       const resolved = this.memoryStore.resolveEvolutionProposal({
         proposalId: existing.proposalId,
         status: "accepted",
@@ -3902,8 +4066,7 @@ export class BotRuntime {
           this.botStore.writeUserOverride(bot.id, finalMarkdown);
           break;
         case "knowledge": {
-          const targetPath = existing.targetPath || "knowledge/evolved-note.md";
-          this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
+          this.applyKnowledgeEvolutionProposal(bot, existing, finalMarkdown, input.actorMemberId);
           break;
         }
         case "private_skill": {
@@ -4004,10 +4167,24 @@ export class BotRuntime {
 
     let updatedBot = bot;
     if (input.memoryPolicy || input.knowledgePolicy) {
+      let nextKnowledgePolicy = bot.knowledgePolicy;
+      if (input.knowledgePolicy) {
+        const validatedTeamSlugs = validateBotKnowledgePolicyForWrite({
+          scope: bot.scope,
+          teamSlug: bot.teamSlug,
+          ownerMemberId: bot.ownerMemberId,
+          knowledgePolicy: input.knowledgePolicy,
+          roster: this.getRosterMembers(),
+        });
+        nextKnowledgePolicy = {
+          ...input.knowledgePolicy,
+          teamSlugs: validatedTeamSlugs,
+        };
+      }
       updatedBot = {
         ...bot,
         ...(input.memoryPolicy ? { memoryPolicy: input.memoryPolicy } : {}),
-        ...(input.knowledgePolicy ? { knowledgePolicy: input.knowledgePolicy } : {}),
+        ...(nextKnowledgePolicy ? { knowledgePolicy: nextKnowledgePolicy } : {}),
         updatedAt: new Date().toISOString(),
       };
       this.botStore.upsertBot(updatedBot);
@@ -8543,41 +8720,93 @@ export class BotRuntime {
     };
   }
 
-  readKnowledge(
-    input: Omit<TeamCollabBotsKnowledgeReadInput, "scope"> & { scope: BotKnowledgeScopeInput },
-  ) {
-    const scope = normalizeBotKnowledgeScope(input.scope);
-    if (scope === "team" || scope === "member") {
-      throw new Error(
-        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
-      );
-    }
-    let bot: BotDefinition | null = null;
-    if (scope === "bot") {
-      if (!input.botId) {
-        throw new Error("botId is required for bot-scoped knowledge");
-      }
-      bot = this.botStore.getBot(input.botId);
+  listKnowledge(input: TeamCollabBotsKnowledgeListInput): TeamCollabBotsKnowledgeListOutput {
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    if (input.botId && input.scope === undefined) {
+      const bot = this.botStore.getBot(input.botId);
       if (!bot) {
         throw new Error(`Bot '${input.botId}' not found`);
       }
       this.assertCanView(bot, input.actorMemberId);
+      const { docs, writableKnowledgeTargets } = listAccessibleKnowledgeForBot({
+        bot,
+        botStore: this.botStore,
+        roster,
+        hostAdminMemberIds,
+        actorMemberId: input.actorMemberId,
+        includeWriteMetadata: true,
+      });
+      return {
+        scope: null,
+        scopeId: null,
+        knowledgeDocs: docs,
+        writableKnowledgeTargets,
+      };
+    }
+
+    if (input.botId && input.scope !== undefined) {
+      const bot = this.botStore.getBot(input.botId);
+      if (!bot) {
+        throw new Error(`Bot '${input.botId}' not found`);
+      }
+      this.assertCanView(bot, input.actorMemberId);
+    }
+
+    const res = listKnowledgeForScopeRpc({
+      scopeInput: input.scope ?? "host",
+      scopeId: input.scopeId,
+      botId: input.botId,
+      actorMemberId: input.actorMemberId,
+      botStore: this.botStore,
+      roster,
+      hostAdminMemberIds,
+    });
+    return {
+      scope: res.scope,
+      scopeId: res.scopeId,
+      knowledgeDocs: res.docs,
+    };
+  }
+
+  readKnowledge(
+    input: Omit<TeamCollabBotsKnowledgeReadInput, "scope"> & { scope: BotKnowledgeScopeInput },
+  ) {
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    const checked = assertKnowledgeRpcScopeAccess({
+      operation: "read",
+      scopeInput: input.scope,
+      scopeId: input.scopeId,
+      botId: input.botId,
+      actorMemberId: input.actorMemberId,
+      roster,
+      hostAdminMemberIds,
+    });
+
+    if (checked.scope === "bot") {
+      const bot = this.botStore.getBot(checked.scopeId!);
+      if (!bot) {
+        throw new Error(`Bot '${checked.scopeId}' not found`);
+      }
+      this.assertCanView(bot, input.actorMemberId);
     } else if (input.botId) {
-      bot = this.botStore.getBot(input.botId);
+      const bot = this.botStore.getBot(input.botId);
       if (bot) {
         this.assertCanView(bot, input.actorMemberId);
       }
     }
+
     const normalized = normalizeKnowledgeRelPath(input.relPath);
     const loaded = this.botStore.readKnowledgeDoc(
-      scope,
+      checked.scope,
       normalized,
-      scope === "bot" ? bot?.id : input.scopeId,
+      checked.scopeId ?? undefined,
     );
     return {
       found: loaded !== null,
-      scope,
-      scopeId: loaded?.scopeId ?? (scope === "bot" ? (bot?.id ?? null) : null),
+      scope: checked.scope,
+      scopeId: loaded?.scopeId ?? checked.scopeId,
       relPath: normalized,
       title: loaded?.title ?? normalized,
       whenToUse: loaded?.whenToUse ?? "",
@@ -8586,83 +8815,125 @@ export class BotRuntime {
     };
   }
 
-  private resolveKnowledgeMutationBot(
-    scope: "host" | "bot",
+  private resolveKnowledgeMutationContext(
+    operation: "write",
+    scopeInput: BotKnowledgeScopeInput,
+    scopeId: string | undefined,
     botId: string | undefined,
     actorMemberId: string,
-  ): BotDefinition | null {
-    if (scope === "bot") {
-      if (!botId) {
-        throw new Error("botId is required for bot-scoped knowledge");
-      }
-      const bot = this.botStore.getBot(botId);
+  ): {
+    scope: "host" | "team" | "member" | "bot";
+    scopeId: string | null;
+    bot: BotDefinition | null;
+    canEditDoc: boolean;
+  } {
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    const checked = assertKnowledgeRpcScopeAccess({
+      operation,
+      scopeInput,
+      scopeId,
+      botId,
+      actorMemberId,
+      roster,
+      hostAdminMemberIds,
+    });
+
+    let bot: BotDefinition | null = null;
+    if (checked.scope === "bot") {
+      bot = this.botStore.getBot(checked.scopeId!);
       if (!bot) {
-        throw new Error(`Bot '${botId}' not found`);
+        throw new Error(`Bot '${checked.scopeId}' not found`);
       }
       this.assertCanEdit(bot, actorMemberId);
-      return bot;
-    }
-    const actor = actorMemberId.trim().toLowerCase();
-    if (!actor) {
-      throw new Error("actorMemberId is required");
-    }
-    if (botId) {
-      const bot = this.botStore.getBot(botId);
+    } else if (botId) {
+      bot = this.botStore.getBot(botId);
       if (bot) {
-        this.assertCanEdit(bot, actorMemberId);
-        return bot;
+        this.assertCanView(bot, actorMemberId);
       }
     }
-    const roster = this.getRosterMembers();
-    if (
-      roster.length > 0 &&
-      !roster.some((m) => m.enabled !== false && m.id.trim().toLowerCase() === actor)
-    ) {
-      throw new Error(`Permission denied: unknown roster member '@${actor}'`);
-    }
-    return null;
+
+    return {
+      scope: checked.scope,
+      scopeId: checked.scopeId,
+      bot,
+      canEditDoc: true,
+    };
   }
 
   saveKnowledge(
     input: Omit<TeamCollabBotsKnowledgeSaveInput, "scope"> & { scope: BotKnowledgeScopeInput },
   ) {
-    const scope = normalizeBotKnowledgeScope(input.scope);
-    if (scope === "team" || scope === "member") {
-      throw new Error(
-        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
-      );
-    }
-    const bot = this.resolveKnowledgeMutationBot(scope, input.botId, input.actorMemberId);
-    const doc = this.botStore.writeKnowledgeDoc(
-      scope,
+    const ctx = this.resolveKnowledgeMutationContext(
+      "write",
+      input.scope,
+      input.scopeId,
+      input.botId,
+      input.actorMemberId,
+    );
+    const saved = this.botStore.writeKnowledgeDoc(
+      ctx.scope,
       input.relPath,
       input.content,
-      scope === "bot" ? bot?.id : input.scopeId,
+      ctx.scopeId ?? undefined,
     );
-    const knowledgeDocs = bot
-      ? this.listAllLocalKnowledgeDocs(bot.id)
-      : this.botStore.listHostKnowledge();
+    const doc = { ...saved, canEdit: ctx.canEditDoc };
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    const knowledgeDocs = ctx.bot
+      ? listAccessibleKnowledgeForBot({
+          bot: ctx.bot,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+          actorMemberId: input.actorMemberId,
+          includeWriteMetadata: true,
+        }).docs
+      : listKnowledgeForScopeRpc({
+          scopeInput: ctx.scope,
+          scopeId: ctx.scopeId,
+          actorMemberId: input.actorMemberId,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+        }).docs;
     return { ok: true, doc, knowledgeDocs };
   }
 
   deleteKnowledge(
     input: Omit<TeamCollabBotsKnowledgeDeleteInput, "scope"> & { scope: BotKnowledgeScopeInput },
   ) {
-    const scope = normalizeBotKnowledgeScope(input.scope);
-    if (scope === "team" || scope === "member") {
-      throw new Error(
-        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
-      );
-    }
-    const bot = this.resolveKnowledgeMutationBot(scope, input.botId, input.actorMemberId);
-    const deleted = this.botStore.deleteKnowledgeDoc(
-      scope,
-      input.relPath,
-      scope === "bot" ? bot?.id : input.scopeId,
+    const ctx = this.resolveKnowledgeMutationContext(
+      "write",
+      input.scope,
+      input.scopeId,
+      input.botId,
+      input.actorMemberId,
     );
-    const knowledgeDocs = bot
-      ? this.listAllLocalKnowledgeDocs(bot.id)
-      : this.botStore.listHostKnowledge();
+    const deleted = this.botStore.deleteKnowledgeDoc(
+      ctx.scope,
+      input.relPath,
+      ctx.scopeId ?? undefined,
+    );
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    const knowledgeDocs = ctx.bot
+      ? listAccessibleKnowledgeForBot({
+          bot: ctx.bot,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+          actorMemberId: input.actorMemberId,
+          includeWriteMetadata: true,
+        }).docs
+      : listKnowledgeForScopeRpc({
+          scopeInput: ctx.scope,
+          scopeId: ctx.scopeId,
+          actorMemberId: input.actorMemberId,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+        }).docs;
     return { ok: true, deleted, knowledgeDocs };
   }
 

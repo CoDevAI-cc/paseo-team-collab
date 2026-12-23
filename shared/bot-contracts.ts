@@ -261,6 +261,12 @@ export type TeamCollabBotsEnsurePrimaryOutput = z.infer<
   typeof teamCollabBotsEnsurePrimaryRpc.output
 >;
 
+export const BotKnowledgeTargetSchema = z.object({
+  scope: BotKnowledgeScopeSchema,
+  scopeId: z.string().trim().min(1).max(64).nullable().default(null),
+});
+export type BotKnowledgeTarget = z.infer<typeof BotKnowledgeTargetSchema>;
+
 export const teamCollabBotsBrainReadRpc = definePermittedRpc({
   name: "team_collab.bots.brain_read.request",
   permissions: ["workspace.read"],
@@ -283,6 +289,7 @@ export const teamCollabBotsBrainReadRpc = definePermittedRpc({
     coreMemoryBytes: z.number().int().nonnegative(),
     memoryDocs: z.array(BotMemoryDocSummarySchema),
     knowledgeDocs: z.array(BotKnowledgeDocSummarySchema).optional(),
+    writableKnowledgeTargets: z.array(BotKnowledgeTargetSchema).optional(),
     mcpTemplates: z.array(BotMcpServerEntrySchema),
     configuredSecretKeys: z.array(z.string()),
     threads: z.array(BotThreadSummarySchema),
@@ -838,6 +845,27 @@ export const teamCollabBotsProfileSaveRpc = definePermittedRpc({
 });
 export type TeamCollabBotsProfileSaveInput = z.infer<typeof teamCollabBotsProfileSaveRpc.input>;
 export type TeamCollabBotsProfileSaveOutput = z.infer<typeof teamCollabBotsProfileSaveRpc.output>;
+
+export const teamCollabBotsKnowledgeListRpc = definePermittedRpc({
+  name: "team_collab.bots.knowledge_list.request",
+  permissions: ["workspace.read"],
+  input: z.object({
+    botId: BotIdSchema.optional(),
+    scope: BotKnowledgeScopeSchema.optional(),
+    scopeId: z.string().trim().min(1).max(64).optional(),
+    actorMemberId: ActorMemberIdInput,
+  }),
+  output: z.object({
+    scope: BotKnowledgeScopeSchema.nullable().default(null),
+    scopeId: z.string().nullable().default(null),
+    knowledgeDocs: z.array(BotKnowledgeDocSummarySchema),
+    writableKnowledgeTargets: z.array(BotKnowledgeTargetSchema).optional(),
+  }),
+});
+export type TeamCollabBotsKnowledgeListInput = z.infer<typeof teamCollabBotsKnowledgeListRpc.input>;
+export type TeamCollabBotsKnowledgeListOutput = z.infer<
+  typeof teamCollabBotsKnowledgeListRpc.output
+>;
 
 export const teamCollabBotsKnowledgeReadRpc = definePermittedRpc({
   name: "team_collab.bots.knowledge_read.request",

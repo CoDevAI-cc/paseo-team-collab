@@ -14,6 +14,7 @@ import {
   type TeamMemberProfile,
   type TextOptimizeFieldKind,
 } from "../shared/contracts.js";
+import { formatKnowledgeDocLine, listAccessibleKnowledgeForBot } from "./bot-knowledge-access.js";
 import type { BotStore } from "./bot-store.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -405,20 +406,16 @@ export class BotTextOptimizer {
       coreMemoryMarkdown = this.botStore.readCoreMemory(bot.id).content;
 
       try {
-        const kMode = bot.knowledgePolicy?.mode ?? "local";
-        const kLines: string[] = [];
-        if (kMode !== "hub") {
-          const sharedDocs =
-            bot.knowledgePolicy?.includeHostShared === false
-              ? []
-              : this.botStore.listSharedKnowledge();
-          const botDocs = this.botStore.listBotKnowledge(bot.id);
-          for (const doc of [...sharedDocs, ...botDocs].slice(0, 12)) {
-            const detail = doc.whenToUse || doc.title;
-            kLines.push(`- [${doc.scope}] ${doc.relPath}${detail ? ` — ${detail}` : ""}`);
-          }
-        }
-        knowledgeIndexText = kLines.join("\n");
+        const { docs: accessibleDocs } = listAccessibleKnowledgeForBot({
+          bot,
+          botStore: this.botStore,
+          roster: this.getRosterMembers?.() ?? [],
+          actorMemberId: actor,
+        });
+        knowledgeIndexText = accessibleDocs
+          .slice(0, 12)
+          .map((doc) => formatKnowledgeDocLine(doc))
+          .join("\n");
       } catch {
         knowledgeIndexText = "";
       }

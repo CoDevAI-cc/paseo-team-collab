@@ -11,10 +11,10 @@
 
 ## PR-2：运行时权限、工具与提示词索引
 
-- [ ] 实现 `hostAdminMemberIds`、`team`、`member` 完整写权限校验与 `canEdit` 返回值。
-- [ ] 在 `bot_knowledge_list` / `bot_knowledge_read` 与 `[Knowledge Index]` 中接入 4 层知识与 `teamSlugs ∩ owner.teams` 动态交集。
-- [ ] 支持 Personal Bot `bot_propose_evolution(target="knowledge", scope="member")` 所有者审批，并禁止 Bot 对 `host`/`team` 发起知识提案。
-- [ ] 补充 PR-2 权限、交集、演进提案与提示词分组测试。
+- [x] 实现 `hostAdminMemberIds`、`team`、`member` 完整写权限校验与 `canEdit` / `writableKnowledgeTargets` 返回值（含统一 helper `server/bot-knowledge-access.ts` 与 `dataDir` symlink 归一化）。
+- [x] 在 `bot_knowledge_list` / `bot_knowledge_read`、`BotTextOptimizer` 与 `[Knowledge Index]`（6144B 自底向上保底 + 余额顺延）中接入 4 层知识与 `teamSlugs ∩ owner.teams` 动态交集。
+- [x] 支持 Personal Bot `bot_propose_evolution(target="knowledge", scope="member")` 所有者审批，并禁止 Bot 对 `host`/`team` 发起知识提案及团队 Bot 发起 `member` 提案。
+- [x] 补充 PR-2 权限、交集、演进提案与提示词分组测试。
 
 ## PR-3：UI、本地化、文档与归档
 
