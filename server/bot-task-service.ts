@@ -7648,6 +7648,27 @@ export class BotTaskService {
         skippedTaskIds.push(task.taskId);
         continue;
       }
+      const freshLiveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, {
+        forceRefresh: true,
+      });
+      if (!freshLiveMap) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      liveMap = freshLiveMap;
+      const [hydratedLatest] = this.hydrateTaskRecords({
+        rows: [latest],
+        liveMap: freshLiveMap,
+        nowMs,
+      });
+      if (
+        !hydratedLatest ||
+        hydratedLatest.executionSummary.activeCount > 0 ||
+        hasBotTaskPendingPermission(hydratedLatest)
+      ) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
 
       const mergedPrDetails: Array<{
         canonicalKey: string;

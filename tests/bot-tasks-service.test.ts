@@ -7558,4 +7558,101 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       isolatedService.dispose();
     }
   });
+
+  it("re-checks fresh live execution links, pending permissions, and fail-closed liveMap during PR reconcile TOCTOU", async () => {
+    const nowMs = Date.parse("2026-12-22T14:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    let failAgentsList = false;
+    const liveEntries: Array<Record<string, unknown>> = [
+      { id: "ag_toctou_perm", status: "idle", pendingPermissions: [] },
+    ];
+    const mockPaseo = {
+      agents: {
+        list: async () => {
+          if (failAgentsList) {
+            throw new Error("agents.list unavailable during TOCTOU");
+          }
+          return { entries: liveEntries };
+        },
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: { append: async () => {} },
+        }),
+      },
+    };
+    const addPr = (taskId: string, ref: string, itemIso: string) => {
+      memoryStore.addTaskDeliverable(
+        taskId,
+        { kind: "pr", label: "PR", ref, createdBy: "bot:test" },
+        { actorKind: "system", actorId: "bot:test", nowIso: itemIso },
+      );
+    };
+
+    const tExecAdded = memoryStore.createTask({
+      title: "TOCTOU new running exec",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:00:00.000Z",
+    });
+    addPr(tExecAdded.taskId, "https://github.com/acme/toctou/pull/1", "2026-12-22T01:00:00.000Z");
+
+    const tPermAdded = memoryStore.createTask({
+      title: "TOCTOU new pending permission",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:01:00.000Z",
+    });
+    addPr(tPermAdded.taskId, "https://github.com/acme/toctou/pull/2", "2026-12-22T01:01:00.000Z");
+    memoryStore.addTaskLink({
+      taskId: tPermAdded.taskId,
+      kind: "agent",
+      targetId: "ag_toctou_perm",
+      relation: "executes",
+    });
+
+    const tLiveMapFail = memoryStore.createTask({
+      title: "TOCTOU freshLiveMap failure",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:02:00.000Z",
+    });
+    addPr(tLiveMapFail.taskId, "https://github.com/acme/toctou/pull/3", "2026-12-22T01:02:00.000Z");
+
+    const res = await taskService.reconcileWaitingPrTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+      prStateProber: async (pr) => {
+        if (pr.number === 1) {
+          memoryStore.addTaskLink({
+            taskId: tExecAdded.taskId,
+            kind: "agent",
+            targetId: "ag_toctou_exec",
+            relation: "executes",
+          });
+          liveEntries.push({ id: "ag_toctou_exec", status: "running" });
+        } else if (pr.number === 2) {
+          liveEntries[0] = {
+            id: "ag_toctou_perm",
+            status: "idle",
+            pendingPermissions: [{ id: "perm_toctou_1", kind: "tool", name: "bash" }],
+          };
+        } else if (pr.number === 3) {
+          failAgentsList = true;
+        }
+        return {
+          state: "merged" as const,
+          mergedAt: nowIso,
+          canonicalWebUrl: pr.canonicalWebUrl,
+        };
+      },
+    });
+
+    expect(res.completedTaskIds).toEqual([]);
+    expect(new Set(res.skippedTaskIds)).toEqual(
+      new Set([tExecAdded.taskId, tPermAdded.taskId, tLiveMapFail.taskId]),
+    );
+    expect(memoryStore.getTask(tExecAdded.taskId)?.status).toBe("waiting");
+    expect(memoryStore.getTask(tPermAdded.taskId)?.status).toBe("waiting");
+    expect(memoryStore.getTask(tLiveMapFail.taskId)?.status).toBe("waiting");
+  });
 });
