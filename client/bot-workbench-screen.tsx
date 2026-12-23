@@ -23,7 +23,6 @@ import {
   BOT_SETTINGS_SECTIONS,
   isBotFrontstageVisible,
   makeBotDockKey,
-  pickPrimaryBotThreadId,
   resolveBotThreadKind,
   resolveBotWorkbenchRoute,
   resolveDefaultBotThreadId,
@@ -769,10 +768,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const activeThread = useMemo(() => {
     const candidateThreads = threads.length > 0 ? threads : (summary?.threads ?? []);
     if (candidateThreads.length === 0) return null;
-    const primaryId = pickPrimaryBotThreadId(candidateThreads);
+    const explicit = candidateThreads.find((thr) => thr.threadId === selectedThreadId);
+    if (explicit) return explicit;
+    const fallbackId = resolveDefaultBotThreadId({ threads: candidateThreads });
     return (
-      candidateThreads.find((thr) => thr.threadId === selectedThreadId) ??
-      (primaryId ? candidateThreads.find((thr) => thr.threadId === primaryId) : undefined) ??
+      (fallbackId ? candidateThreads.find((thr) => thr.threadId === fallbackId) : undefined) ??
       candidateThreads[0]
     );
   }, [threads, summary?.threads, selectedThreadId]);

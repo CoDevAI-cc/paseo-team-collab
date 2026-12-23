@@ -4374,6 +4374,19 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         threads: alicePromoted.activeThreads,
         lastThreadId: tThrPinnedOlder.threadId,
       }),
+    ).toBe(tThrPinnedOlder.threadId);
+    expect(
+      resolveDefaultBotThreadId({
+        threads: alicePromoted.activeThreads,
+        requestedThreadId: tThr2.threadId,
+        lastThreadId: tThrPinnedOlder.threadId,
+      }),
+    ).toBe(tThr2.threadId);
+    expect(
+      resolveDefaultBotThreadId({
+        threads: alicePromoted.activeThreads,
+        lastThreadId: "thr_deleted_or_archived",
+      }),
     ).toBe(tThr2.threadId);
 
     // 3. Rejects archived, archived+setPrimary combo, delegation/schedule, and externally archived/deleted agents

@@ -1753,7 +1753,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     }
   });
 
-  it("prioritizes Primary under D1, falls back to lastThread, persists LRU-50 draft/inspectorTab/splitWidth, omits redundant composer controls, and supports native agent entry", async () => {
+  it("restores persisted lastThread over Primary, falls back to Primary when missing/archived, honors explicit threadId, persists LRU-50 draft/inspectorTab/splitWidth, omits redundant composer controls, and supports native agent entry", async () => {
     setPlatformOs("ios");
     const sendMessageCalls: Array<Record<string, unknown>> = [];
     const openAgentCalls: Array<{ agentId: string; serverId?: string }> = [];
@@ -1922,8 +1922,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         return inst;
       };
 
-      // D1: Fresh mount without threadId opens Primary (thr_primary) even when lastThreadByBot is thr_work
-      renderer = await mountWorkbench();
+      // Explicit requestedThreadId overrides persisted lastThreadByBot (thr_work -> thr_primary)
+      renderer = await mountWorkbench("thr_primary");
       const primaryInput = renderer.root.find(
         (n) =>
           String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
@@ -1935,8 +1935,21 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => renderer!.unmount());
       renderer = null;
 
-      // D1 fallback: When no active Primary exists, opens saved lastThreadByBot (thr_work) over thr_unread
-      currentThreads = [thr1, thr2, thrUnread].map((t) => ({ ...t, isPrimary: false }));
+      // Restore lastThreadByBot back to thr_work after explicit open above, and verify stale/deleted falls back to Primary
+      updateSidebarPreferences({
+        botWorkbenchUi: {
+          ...getSidebarPreferences().botWorkbenchUi,
+          lastThreadByBot: { "m4:conductor-1": "thr_deleted_stale" },
+        },
+      });
+      renderer = await mountWorkbench();
+      expect(
+        renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1").length,
+      ).toBeGreaterThan(0);
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      // Re-seed lastThreadByBot to thr_work -> fresh mount without threadId restores thr_work (over Primary and thr_unread)
       updateSidebarPreferences({
         botWorkbenchUi: {
           ...getSidebarPreferences().botWorkbenchUi,
@@ -2877,7 +2890,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       },
     });
 
-    // Save stale lastThreadByBot for bot-b so we verify D1 resets to bot-b's Primary (thr_b1)
+    // Save lastThreadByBot for bot-b so we verify botId switch restores bot-b's saved thread without leaking bot-a's thread
     updateSidebarPreferences({
       botWorkbenchUi: {
         lastThreadByBot: { "m4:bot-b": "thr_b2" },
@@ -2935,7 +2948,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2").length,
       ).toBeGreaterThan(0);
 
-      // Switch botId to bot-b -> MUST reset to bot-b's Primary (ag_b1), NOT keep thr_a2 or jump to thr_b2
+      // Switch botId to bot-b -> restores bot-b's saved thr_b2 (ag_b2), NOT keeping bot-a's thr_a2
       await act(async () => {
         renderer!.update(
           <BotWorkbenchScreen
@@ -2948,9 +2961,11 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await new Promise((r) => setTimeout(r, 30));
       });
       expect(
-        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_b1").length,
+        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_b2").length,
       ).toBeGreaterThan(0);
       expect(renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2")).toHaveLength(0);
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:bot-a"]).toBe("thr_a2");
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:bot-b"]).toBe("thr_b2");
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());
@@ -3974,6 +3989,14 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await new Promise((resolve) => setTimeout(resolve, 40));
       });
       expect(JSON.stringify(wbRenderer.toJSON())).not.toContain("Stale Linked Task");
+
+      // Switch Tasks panel to All Threads since tsk_m3_jump belongs to thr_m3_missing
+      const allThreadsBtn = wbRenderer.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-tasks-thread-scope-all",
+      );
+      await act(async () => {
+        allThreadsBtn.props.onPress();
+      });
 
       // Clicking missing thread fails cleanly and clears pendingSwitchThreadIdRef so later refresh does NOT hijack selection
       expect(

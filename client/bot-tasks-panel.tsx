@@ -5,6 +5,8 @@ import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo
 import {
   countBotTaskPendingPermissions,
   deriveBotTaskThreadLifecycleState,
+  filterBotTasksForThread,
+  filterLegacyDelegationsForThread,
   isBotTaskActiveStatus,
   normalizeAcceptanceCriteria,
   resolveBotThreadKind,
@@ -522,6 +524,11 @@ export function BotTasksPanel({
   const [direction, setDirection] = useState<BotTasksDirection>(
     () => focusedTasksDirection ?? "received",
   );
+  const cleanSourceThreadId = sourceThreadId?.trim() || null;
+  const hasThreadContext = Boolean(cleanSourceThreadId);
+  const [threadScopeMode, setThreadScopeMode] = useState<"thread" | "all">(() =>
+    hasThreadContext ? "thread" : "all",
+  );
   const [filter, setFilter] = useState<BotTasksFilterKind>("active");
   const [searchDraft, setSearchDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -533,6 +540,7 @@ export function BotTasksPanel({
   >([]);
   const [counts, setCounts] = useState<BotTaskListCounts>(EMPTY_COUNTS);
   const [loading, setLoading] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mutatingTaskId, setMutatingTaskId] = useState<string | null>(null);
   const [confirmForceDispatchId, setConfirmForceDispatchId] = useState<string | null>(null);
@@ -582,6 +590,8 @@ export function BotTasksPanel({
   const selfNotifyRef = useRef(false);
   const activeTargetKey = `${hostEntry.hostId}:${bot?.id ?? "__all__"}`;
   const prevTargetKeyRef = useRef(activeTargetKey);
+  const prevHasThreadContextRef = useRef(hasThreadContext);
+  const pendingFocusTaskIdRef = useRef<string | null>(focusedTaskId?.trim() || null);
   const activeTargetRef = useRef(activeTargetKey);
   activeTargetRef.current = activeTargetKey;
 
@@ -595,6 +605,8 @@ export function BotTasksPanel({
   useEffect(() => {
     if (prevTargetKeyRef.current !== activeTargetKey) {
       prevTargetKeyRef.current = activeTargetKey;
+      prevHasThreadContextRef.current = hasThreadContext;
+      pendingFocusTaskIdRef.current = focusedTaskId?.trim() || null;
       loadSeqRef.current += 1;
       detailSeqRef.current += 1;
       detailEpochRef.current += 1;
@@ -603,12 +615,14 @@ export function BotTasksPanel({
       lingeringSeqRef.current += 1;
       mutationEpochRef.current += 1;
       setDirection(focusedTasksDirection ?? "received");
+      setThreadScopeMode(hasThreadContext ? "thread" : "all");
       setFilter("active");
       setSearchDraft("");
       setSearchQuery("");
       setTasks([]);
       setLegacyUnlinkedDelegations([]);
       setCounts(EMPTY_COUNTS);
+      setHasLoadedOnce(false);
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
       setOpenMenuTaskId(null);
@@ -635,7 +649,21 @@ export function BotTasksPanel({
       setEditorOpen(false);
       setEditingTask(null);
     }
-  }, [activeTargetKey, focusedTasksDirection]);
+  }, [activeTargetKey, focusedTaskId, focusedTasksDirection, hasThreadContext]);
+
+  useEffect(() => {
+    if (prevHasThreadContextRef.current === hasThreadContext) {
+      return;
+    }
+    prevHasThreadContextRef.current = hasThreadContext;
+    if (!hasThreadContext) {
+      setThreadScopeMode("all");
+      return;
+    }
+    if (!pendingFocusTaskIdRef.current) {
+      setThreadScopeMode("thread");
+    }
+  }, [hasThreadContext]);
 
   const resolveOwnerBotName = useCallback(
     (task: BotTaskRecord): string =>
@@ -764,6 +792,7 @@ export function BotTasksPanel({
         setCounts(res.counts);
         setLegacyUnlinkedDelegations(res.legacyUnlinkedDelegations ?? []);
         setLoadError(null);
+        setHasLoadedOnce(true);
         const receivedActiveCount = res.counts.receivedActive ?? res.counts.active;
         onActiveTaskCountChangeRef.current?.(receivedActiveCount);
       } catch (err) {
@@ -774,6 +803,7 @@ export function BotTasksPanel({
         ) {
           return;
         }
+        setHasLoadedOnce(true);
         setLoadError(
           err instanceof Error && err.message.trim()
             ? err.message
@@ -887,9 +917,52 @@ export function BotTasksPanel({
     [activeTargetKey, actorMemberId, bot, botSummaryById, canEdit, hostEntry],
   );
 
+  const threadScopedTasks = useMemo(
+    () => (cleanSourceThreadId ? filterBotTasksForThread(tasks, cleanSourceThreadId) : tasks),
+    [cleanSourceThreadId, tasks],
+  );
+  const threadScopedTaskIdSet = useMemo(
+    () => new Set(threadScopedTasks.map((item) => item.taskId)),
+    [threadScopedTasks],
+  );
+  const isThreadFiltered = hasThreadContext && threadScopeMode === "thread";
+  const visibleTasks = isThreadFiltered ? threadScopedTasks : tasks;
+  const visibleLegacyDelegations = useMemo(
+    () =>
+      isThreadFiltered && cleanSourceThreadId
+        ? filterLegacyDelegationsForThread(legacyUnlinkedDelegations, cleanSourceThreadId)
+        : legacyUnlinkedDelegations,
+    [cleanSourceThreadId, isThreadFiltered, legacyUnlinkedDelegations],
+  );
+
+  useEffect(() => {
+    setOpenMenuTaskId(null);
+    if (!isThreadFiltered) return;
+    if (
+      expandedTaskId &&
+      expandedTaskId !== pendingFocusTaskIdRef.current &&
+      !threadScopedTaskIdSet.has(expandedTaskId)
+    ) {
+      setExpandedTaskId(null);
+    }
+    if (
+      selectedTaskId &&
+      selectedTaskId !== pendingFocusTaskIdRef.current &&
+      !threadScopedTaskIdSet.has(selectedTaskId)
+    ) {
+      setSelectedTaskId(null);
+    }
+  }, [
+    cleanSourceThreadId,
+    expandedTaskId,
+    isThreadFiltered,
+    selectedTaskId,
+    threadScopedTaskIdSet,
+  ]);
+
   const receivedGroups = useMemo<ThreadTaskGroup[]>(() => {
     const grouped = new Map<string, ThreadTaskGroup>();
-    tasks.forEach((task) => {
+    visibleTasks.forEach((task) => {
       const resolvedThreads = resolveTaskLinkedThreads(task, effectiveThreads, archivedThreads);
       const primaryThr =
         resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
@@ -917,7 +990,7 @@ export function BotTasksPanel({
       group.triggerSource = deriveTriggerSource(group.primaryThread, group.tasks);
     });
     return out;
-  }, [archivedThreads, effectiveThreads, t, tasks, threadSummaryById]);
+  }, [archivedThreads, effectiveThreads, t, threadSummaryById, visibleTasks]);
 
   const outboundPartitions = useMemo<{
     rootGroups: RootTaskGroup[];
@@ -925,7 +998,7 @@ export function BotTasksPanel({
   }>(() => {
     const unattachedLegacy: BotTaskRecord[] = [];
     const byRoot = new Map<string, RootTaskGroup>();
-    tasks.forEach((task) => {
+    visibleTasks.forEach((task) => {
       if (task.outboundGroupKind === "unattached_legacy") {
         unattachedLegacy.push(task);
         return;
@@ -954,13 +1027,29 @@ export function BotTasksPanel({
       }
     });
     return { rootGroups, unattachedLegacy };
-  }, [t, tasks]);
+  }, [t, visibleTasks]);
 
   useEffect(() => {
-    if (!focusedTaskId) return;
-    setHighlightedTaskId(focusedTaskId);
-    const hit = tasks.find((item) => item.taskId === focusedTaskId);
+    if (focusedTaskId) {
+      pendingFocusTaskIdRef.current = focusedTaskId.trim() || null;
+      setHighlightedTaskId(focusedTaskId);
+      if (layoutMode !== "drawer") {
+        setSelectedTaskId(focusedTaskId);
+        void loadTaskDetail(focusedTaskId, { force: true });
+      }
+      onFocusTaskConsumed?.();
+    }
+    const targetTaskId = pendingFocusTaskIdRef.current;
+    if (!targetTaskId) return;
+    const hit = tasks.find((item) => item.taskId === targetTaskId);
     if (hit) {
+      if (
+        hasThreadContext &&
+        threadScopeMode === "thread" &&
+        !threadScopedTaskIdSet.has(hit.taskId)
+      ) {
+        setThreadScopeMode("all");
+      }
       if (hit.outboundGroupKind === "unattached_legacy") {
         setLegacyGroupExpanded(true);
       }
@@ -976,42 +1065,47 @@ export function BotTasksPanel({
         delete next[`root:${hit.rootTaskId}`];
         return next;
       });
+      pendingFocusTaskIdRef.current = null;
+      return;
     }
-    if (layoutMode !== "drawer") {
-      setSelectedTaskId(focusedTaskId);
-      void loadTaskDetail(focusedTaskId, { force: true });
+    if (hasLoadedOnce && !loading) {
+      pendingFocusTaskIdRef.current = null;
     }
-    onFocusTaskConsumed?.();
   }, [
     archivedThreads,
     effectiveThreads,
     focusedTaskId,
+    hasLoadedOnce,
+    hasThreadContext,
     layoutMode,
     loadTaskDetail,
+    loading,
     onFocusTaskConsumed,
     tasks,
+    threadScopeMode,
+    threadScopedTaskIdSet,
   ]);
 
   useEffect(() => {
-    if (layoutMode !== "split" || (loading && tasks.length === 0)) {
+    if (layoutMode !== "split" || (loading && visibleTasks.length === 0)) {
       return;
     }
-    if (tasks.length === 0) {
+    if (visibleTasks.length === 0) {
       if (selectedTaskId !== null) {
         setSelectedTaskId(null);
       }
       return;
     }
-    if (selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId)) {
+    if (selectedTaskId && visibleTasks.some((item) => item.taskId === selectedTaskId)) {
       return;
     }
     const nextId =
-      highlightedTaskId && tasks.some((item) => item.taskId === highlightedTaskId)
+      highlightedTaskId && visibleTasks.some((item) => item.taskId === highlightedTaskId)
         ? highlightedTaskId
-        : tasks[0]!.taskId;
+        : visibleTasks[0]!.taskId;
     setSelectedTaskId(nextId);
     void loadTaskDetail(nextId);
-  }, [highlightedTaskId, layoutMode, loadTaskDetail, loading, selectedTaskId, tasks]);
+  }, [highlightedTaskId, layoutMode, loadTaskDetail, loading, selectedTaskId, visibleTasks]);
 
   const emitChanged = useCallback(() => {
     selfNotifyRef.current = true;
@@ -1501,9 +1595,9 @@ export function BotTasksPanel({
     [currentDirectionActiveCount, totalReviewCount, t],
   );
 
-  const showSearchBox = tasks.length > 5 || searchDraft.length > 0 || searchQuery.length > 0;
+  const showSearchBox = visibleTasks.length > 5 || searchDraft.length > 0 || searchQuery.length > 0;
   const hasLegacyOutboundItems =
-    outboundPartitions.unattachedLegacy.length > 0 || legacyUnlinkedDelegations.length > 0;
+    outboundPartitions.unattachedLegacy.length > 0 || visibleLegacyDelegations.length > 0;
 
   const renderCompletedItemRow = (item: BotTaskCompletedItem) => {
     let iconName: "ArrowRightLeft" | "GitPullRequest" | "FileText" = "FileText";
@@ -1517,7 +1611,7 @@ export function BotTasksPanel({
         key={item.id}
         style={[
           styles.completedItemRow,
-          { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          { backgroundColor: withColorAlpha(theme.colors.surface0, 0.68) },
         ]}
       >
         <Icon name={iconName} size={11} color={theme.colors.accent} />
@@ -1562,8 +1656,10 @@ export function BotTasksPanel({
           style={[
             styles.delegationRunCard,
             {
-              backgroundColor: theme.colors.surface0,
-              borderColor: isFailed ? theme.colors.statusDanger : theme.colors.border,
+              backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
+              ...(isFailed
+                ? { borderLeftWidth: 2, borderLeftColor: theme.colors.statusDanger }
+                : {}),
             },
           ]}
         >
@@ -1727,13 +1823,7 @@ export function BotTasksPanel({
         />
 
         {/* Section 1: Self Progress */}
-        <View
-          testID={`bot-task-detail-self-${task.taskId}`}
-          style={[
-            styles.detailSection,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-          ]}
-        >
+        <View testID={`bot-task-detail-self-${task.taskId}`} style={styles.detailSection}>
           <View style={styles.detailSectionHeader}>
             <Icon name="ListChecks" size={11} color={theme.colors.accent} />
             <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
@@ -1816,8 +1906,7 @@ export function BotTasksPanel({
                   style={[
                     styles.noteRow,
                     {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.border,
+                      backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
                     },
                   ]}
                 >
@@ -1836,7 +1925,7 @@ export function BotTasksPanel({
             <View
               style={[
                 styles.noteRow,
-                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.68) },
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
@@ -1914,7 +2003,8 @@ export function BotTasksPanel({
           testID={`bot-task-detail-subtree-${task.taskId}`}
           style={[
             styles.detailSection,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            styles.detailSectionSeparated,
+            { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
           ]}
         >
           <View style={styles.detailSectionHeader}>
@@ -1942,8 +2032,9 @@ export function BotTasksPanel({
                   style={[
                     styles.noteRow,
                     {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.statusDanger,
+                      backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.1),
+                      borderLeftWidth: 2,
+                      borderLeftColor: theme.colors.statusDanger,
                     },
                   ]}
                 >
@@ -1978,8 +2069,7 @@ export function BotTasksPanel({
                     style={[
                       styles.childRow,
                       {
-                        backgroundColor: theme.colors.surface1,
-                        borderColor: theme.colors.border,
+                        backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
                       },
                     ]}
                   >
@@ -2026,7 +2116,8 @@ export function BotTasksPanel({
           testID={`bot-task-detail-completed-${task.taskId}`}
           style={[
             styles.detailSection,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            styles.detailSectionSeparated,
+            { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
           ]}
         >
           <View style={styles.detailSectionHeader}>
@@ -2053,7 +2144,8 @@ export function BotTasksPanel({
             testID={`bot-task-detail-delegations-${task.taskId}`}
             style={[
               styles.detailSection,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              styles.detailSectionSeparated,
+              { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
             ]}
           >
             <View style={styles.detailSectionHeader}>
@@ -2075,7 +2167,8 @@ export function BotTasksPanel({
             testID={`bot-task-detail-reopens-${task.taskId}`}
             style={[
               styles.detailSection,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              styles.detailSectionSeparated,
+              { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
             ]}
           >
             <View style={styles.detailSectionHeader}>
@@ -2091,8 +2184,7 @@ export function BotTasksPanel({
                   style={[
                     styles.noteRow,
                     {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.border,
+                      backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
                     },
                   ]}
                 >
@@ -2133,7 +2225,11 @@ export function BotTasksPanel({
         <View
           style={[
             styles.detailHeaderCard,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            {
+              backgroundColor: theme.colors.surface1,
+              borderLeftWidth: 3,
+              borderLeftColor: statusTone,
+            },
           ]}
         >
           <View style={styles.taskTopRow}>
@@ -2522,6 +2618,8 @@ export function BotTasksPanel({
       cardLeftAccentColor = theme.colors.statusWarning;
     } else if (primaryRuntimeChip) {
       cardLeftAccentColor = primaryRuntimeChip.color;
+    } else if (isExpanded || isFocused) {
+      cardLeftAccentColor = theme.colors.accent;
     }
     const alertTitleColor = isDarkSurface(theme.colors.surface0)
       ? theme.colors.statusDanger
@@ -2530,6 +2628,8 @@ export function BotTasksPanel({
     const dangerTintBorder = withColorAlpha(theme.colors.statusDanger, 0.28);
     const warningTintBg = withColorAlpha(theme.colors.statusWarning, 0.13);
     const warningTintBorder = withColorAlpha(theme.colors.statusWarning, 0.28);
+    const subtleChipBg = withColorAlpha(theme.colors.surface0, 0.72);
+    const subtleBlockBg = withColorAlpha(theme.colors.surface0, 0.68);
 
     const sourceThreadBotId = task.sourceThread?.botId ?? task.ownerBotId;
     const canOpenSourceThread = canNavigateToThread(task.sourceThreadId, sourceThreadBotId);
@@ -2582,7 +2682,8 @@ export function BotTasksPanel({
         style={[
           styles.taskCard,
           {
-            backgroundColor: isFocused ? theme.colors.surface2 : theme.colors.surface1,
+            backgroundColor:
+              isFocused || isExpanded ? theme.colors.surface2 : theme.colors.surface1,
             borderColor: cardBorderColor,
             borderLeftWidth: 3,
             borderLeftColor: cardLeftAccentColor,
@@ -2598,21 +2699,27 @@ export function BotTasksPanel({
               layoutMode === "drawer" ? { expanded: isExpanded } : { selected: isSelected }
             }
             onPress={() => handleSelectOrToggleTask(task.taskId)}
-            style={styles.expandTitleBtn}
+            style={({ pressed }) => [
+              styles.expandTitleBtn,
+              webNoOutlineStyle,
+              pressed ? { opacity: 0.72 } : null,
+            ]}
           >
-            {layoutMode === "drawer" ? (
-              <Icon
-                name={isExpanded ? "ChevronDown" : "ChevronRight"}
-                size={12}
-                color={theme.colors.foregroundMuted}
-              />
-            ) : (
-              <Icon
-                name="ChevronRight"
-                size={12}
-                color={isSelected ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-            )}
+            <View style={styles.chevronSlot}>
+              {layoutMode === "drawer" ? (
+                <Icon
+                  name={isExpanded ? "ChevronDown" : "ChevronRight"}
+                  size={13}
+                  color={isExpanded ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+              ) : (
+                <Icon
+                  name="ChevronRight"
+                  size={13}
+                  color={isSelected ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+              )}
+            </View>
             <Text numberOfLines={2} style={[styles.taskTitle, { color: theme.colors.foreground }]}>
               {task.title}
             </Text>
@@ -2678,7 +2785,8 @@ export function BotTasksPanel({
               testID={`bot-task-owner-bot-badge-${task.taskId}`}
               style={[
                 styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                styles.metaChipBorderless,
+                { backgroundColor: subtleChipBg },
               ]}
             >
               <Icon name="Bot" size={10} color={theme.colors.accent} />
@@ -2690,10 +2798,7 @@ export function BotTasksPanel({
 
           <View
             testID={`bot-task-executor-badge-${task.taskId}`}
-            style={[
-              styles.metaChip,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
+            style={[styles.metaChip, styles.metaChipBorderless, { backgroundColor: subtleChipBg }]}
           >
             <Icon name={executorMeta.icon} size={10} color={theme.colors.foregroundMuted} />
             <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
@@ -2711,7 +2816,8 @@ export function BotTasksPanel({
                 key={`${task.taskId}:sec:${kind}`}
                 style={[
                   styles.metaChip,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  styles.metaChipBorderless,
+                  { backgroundColor: subtleChipBg },
                 ]}
               >
                 <Text
@@ -2728,7 +2834,8 @@ export function BotTasksPanel({
               testID={`bot-task-depth-limit-${task.taskId}`}
               style={[
                 styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.statusWarning },
+                styles.metaChipBorderless,
+                { backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.14) },
               ]}
             >
               <Icon name="ShieldAlert" size={10} color={theme.colors.statusWarning} />
@@ -2742,7 +2849,8 @@ export function BotTasksPanel({
             <View
               style={[
                 styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                styles.metaChipBorderless,
+                { backgroundColor: subtleChipBg },
               ]}
             >
               <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
@@ -2760,7 +2868,8 @@ export function BotTasksPanel({
             <View
               style={[
                 styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.statusWarning },
+                styles.metaChipBorderless,
+                { backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.14) },
               ]}
             >
               <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
@@ -2774,7 +2883,8 @@ export function BotTasksPanel({
               testID={`bot-task-pending-rollup-${task.taskId}`}
               style={[
                 styles.metaChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.accent },
+                styles.metaChipBorderless,
+                { backgroundColor: withColorAlpha(theme.colors.accent, 0.12) },
               ]}
             >
               <Icon name="Clock" size={10} color={theme.colors.accent} />
@@ -2796,7 +2906,9 @@ export function BotTasksPanel({
             testID={`bot-task-more-menu-${task.taskId}`}
             style={[
               styles.moreMenuRow,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              {
+                backgroundColor: subtleBlockBg,
+              },
             ]}
           >
             {taskCanEdit && hostEntry.updateBotTask ? (
@@ -2962,10 +3074,7 @@ export function BotTasksPanel({
         {hasRootSubtree && subtree ? (
           <View
             testID={`bot-task-progress-root-${task.taskId}`}
-            style={[
-              styles.progressBlock,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
+            style={[styles.progressBlock, { backgroundColor: subtleBlockBg }]}
           >
             <Text
               testID={`bot-task-progress-tasks-label-${task.taskId}`}
@@ -3194,11 +3303,12 @@ export function BotTasksPanel({
                   accessibilityRole="button"
                   hitSlop={4}
                   onPress={() => openTaskThread(primaryThr.threadId, threadTargetBotId)}
-                  style={[
+                  style={({ pressed }) => [
                     styles.linkedThreadBar,
+                    webNoOutlineStyle,
                     {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
+                      backgroundColor: subtleBlockBg,
+                      opacity: pressed ? 0.78 : 1,
                     },
                   ]}
                 >
@@ -3210,8 +3320,7 @@ export function BotTasksPanel({
                   style={[
                     styles.linkedThreadBar,
                     {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
+                      backgroundColor: subtleBlockBg,
                     },
                   ]}
                 >
@@ -3308,6 +3417,7 @@ export function BotTasksPanel({
               {
                 backgroundColor: dangerTintBg,
                 borderColor: dangerTintBorder,
+                borderLeftColor: theme.colors.statusDanger,
               },
             ]}
           >
@@ -3378,6 +3488,7 @@ export function BotTasksPanel({
               {
                 backgroundColor: dangerTintBg,
                 borderColor: dangerTintBorder,
+                borderLeftColor: theme.colors.statusDanger,
               },
             ]}
           >
@@ -3447,8 +3558,8 @@ export function BotTasksPanel({
             style={[
               styles.driftBox,
               {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
+                backgroundColor: subtleBlockBg,
+                borderLeftColor: theme.colors.statusWarning,
               },
             ]}
           >
@@ -3520,6 +3631,7 @@ export function BotTasksPanel({
               {
                 backgroundColor: warningTintBg,
                 borderColor: warningTintBorder,
+                borderLeftColor: theme.colors.statusWarning,
               },
             ]}
           >
@@ -3573,7 +3685,13 @@ export function BotTasksPanel({
         {isExpanded ? (
           <View
             testID={`bot-task-detail-${task.taskId}`}
-            style={[styles.detailContainer, { borderTopColor: theme.colors.border }]}
+            style={[
+              styles.detailContainer,
+              {
+                borderTopColor: withColorAlpha(theme.colors.border, 0.7),
+                borderLeftColor: withColorAlpha(theme.colors.accent, 0.55),
+              },
+            ]}
           >
             {renderTaskDetailSections(task)}
           </View>
@@ -3585,11 +3703,12 @@ export function BotTasksPanel({
   const selectedTaskRecord = useMemo<BotTaskRecord | null>(() => {
     if (!selectedTaskId) return null;
     return (
+      visibleTasks.find((item) => item.taskId === selectedTaskId) ??
       tasks.find((item) => item.taskId === selectedTaskId) ??
       taskDetailById[selectedTaskId]?.task ??
       null
     );
-  }, [selectedTaskId, taskDetailById, tasks]);
+  }, [selectedTaskId, taskDetailById, tasks, visibleTasks]);
 
   const renderControlsBar = () => (
     <View style={styles.controlsBarWrap}>
@@ -3709,7 +3828,74 @@ export function BotTasksPanel({
         </View>
       </View>
 
-      {/* Row 2: Filter chips */}
+      {/* Row 2: Thread scope switch (when opened from a thread) + Filter chips */}
+      {hasThreadContext ? (
+        <View
+          testID="bot-tasks-thread-scope-bar"
+          style={[styles.threadScopeBar, { backgroundColor: theme.colors.surface1 }]}
+        >
+          {(
+            [
+              {
+                id: "thread" as const,
+                label:
+                  tasks.length > 0
+                    ? `${t("bots.tasksScopeCurrentThread")} (${threadScopedTasks.length})`
+                    : t("bots.tasksScopeCurrentThread"),
+              },
+              {
+                id: "all" as const,
+                label:
+                  tasks.length > 0
+                    ? `${t("bots.tasksScopeAllThreads")} (${tasks.length})`
+                    : t("bots.tasksScopeAllThreads"),
+              },
+            ] as const
+          ).map((item) => {
+            const active = threadScopeMode === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                testID={`bot-tasks-thread-scope-${item.id}`}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  if (threadScopeMode === item.id) return;
+                  setOpenMenuTaskId(null);
+                  setThreadScopeMode(item.id);
+                }}
+                style={({ pressed }) => [
+                  styles.threadScopeBtn,
+                  webNoOutlineStyle,
+                  {
+                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    borderColor: active ? withColorAlpha(theme.colors.accent, 0.55) : "transparent",
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Icon
+                  name={item.id === "thread" ? "MessageSquare" : "Layers"}
+                  size={11}
+                  color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: active ? "600" : "500",
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {/* Row 3: Filter chips */}
       <View style={styles.filterGroup}>
         {filterChips.map((chip) => {
           const active = filter === chip.id;
@@ -4083,16 +4269,45 @@ export function BotTasksPanel({
 
       {!loadError &&
       !loading &&
+      isThreadFiltered &&
+      visibleTasks.length === 0 &&
+      (direction !== "outbound" || visibleLegacyDelegations.length === 0) &&
+      tasks.length > 0 ? (
+        <View
+          testID="bot-tasks-empty-thread-scope"
+          style={[styles.emptyBox, { backgroundColor: theme.colors.surface1 }]}
+        >
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 17 }}>
+            {t("bots.tasksEmptyCurrentThread")}
+          </Text>
+          <View style={styles.emptyActions}>
+            <Pressable
+              testID="bot-tasks-switch-all-threads-btn"
+              accessibilityRole="button"
+              onPress={() => setThreadScopeMode("all")}
+              style={[
+                styles.actionBtn,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Layers" size={11} color={theme.colors.accent} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                {t("bots.tasksSwitchToAllThreadsAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {!loadError &&
+      !loading &&
       direction === "received" &&
       tasks.length === 0 &&
       filter === "active" &&
       !searchQuery ? (
         <View
           testID="bot-tasks-empty-onboarding"
-          style={[
-            styles.emptyBox,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
+          style={[styles.emptyBox, { backgroundColor: theme.colors.surface1 }]}
         >
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 17 }}>
             {t(isAllBotsMode ? "bots.tasksEmptyActiveAllBots" : "bots.tasksEmptyActive")}
@@ -4144,10 +4359,7 @@ export function BotTasksPanel({
       !searchQuery ? (
         <View
           testID="bot-tasks-empty-outbound"
-          style={[
-            styles.emptyBox,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
+          style={[styles.emptyBox, { backgroundColor: theme.colors.surface1 }]}
         >
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, lineHeight: 17 }}>
             {t(isAllBotsMode ? "bots.tasksOutboundEmptyAllBots" : "bots.tasksOutboundEmpty")}
@@ -4176,12 +4388,7 @@ export function BotTasksPanel({
       tasks.length === 0 &&
       (direction !== "outbound" || legacyUnlinkedDelegations.length === 0) &&
       (filter !== "active" || Boolean(searchQuery)) ? (
-        <View
-          style={[
-            styles.emptyBox,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
-        >
+        <View style={[styles.emptyBox, { backgroundColor: theme.colors.surface1 }]}>
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
             {t("bots.tasksEmptyFiltered")}
           </Text>
@@ -4212,7 +4419,8 @@ export function BotTasksPanel({
                 <View
                   style={[
                     styles.metaChip,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                    styles.metaChipBorderless,
+                    { backgroundColor: withColorAlpha(theme.colors.surface0, 0.78) },
                   ]}
                 >
                   <Icon name={triggerMeta.icon} size={10} color={theme.colors.foregroundMuted} />
@@ -4267,7 +4475,7 @@ export function BotTasksPanel({
                 <View
                   style={[
                     styles.groupHeaderRow,
-                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    { backgroundColor: withColorAlpha(theme.colors.surface1, 0.72) },
                   ]}
                 >
                   <Pressable
@@ -4298,7 +4506,12 @@ export function BotTasksPanel({
                   )}
                 </View>
                 {!collapsed ? (
-                  <View style={styles.groupBody}>
+                  <View
+                    style={[
+                      styles.groupBody,
+                      { borderLeftColor: withColorAlpha(theme.colors.border, 0.55) },
+                    ]}
+                  >
                     {group.tasks.map((task) =>
                       renderTaskCard(task, { groupThreadId: group.threadId }),
                     )}
@@ -4320,7 +4533,7 @@ export function BotTasksPanel({
                 <View
                   style={[
                     styles.groupHeaderRow,
-                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    { backgroundColor: withColorAlpha(theme.colors.surface1, 0.72) },
                   ]}
                 >
                   <Pressable
@@ -4367,7 +4580,12 @@ export function BotTasksPanel({
                   </Pressable>
                 </View>
                 {!collapsed ? (
-                  <View style={styles.groupBody}>
+                  <View
+                    style={[
+                      styles.groupBody,
+                      { borderLeftColor: withColorAlpha(theme.colors.border, 0.55) },
+                    ]}
+                  >
                     {group.tasks.map((task) => renderTaskCard(task))}
                   </View>
                 ) : null}
@@ -4380,7 +4598,7 @@ export function BotTasksPanel({
               <View
                 style={[
                   styles.groupHeaderRow,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.72) },
                 ]}
               >
                 <Pressable
@@ -4409,16 +4627,22 @@ export function BotTasksPanel({
                     {t("bots.tasksLegacyUnattachedGroup")}
                   </Text>
                   <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {`(${outboundPartitions.unattachedLegacy.length + legacyUnlinkedDelegations.length})`}
+                    {`(${outboundPartitions.unattachedLegacy.length + visibleLegacyDelegations.length})`}
                   </Text>
                 </Pressable>
               </View>
               {legacyGroupExpanded ? (
-                <View testID="bot-tasks-legacy-group-body" style={styles.groupBody}>
+                <View
+                  testID="bot-tasks-legacy-group-body"
+                  style={[
+                    styles.groupBody,
+                    { borderLeftColor: withColorAlpha(theme.colors.border, 0.55) },
+                  ]}
+                >
                   {outboundPartitions.unattachedLegacy.map((task) =>
                     renderTaskCard(task, { isLegacyO2: true }),
                   )}
-                  {legacyUnlinkedDelegations.map((run) => {
+                  {visibleLegacyDelegations.map((run) => {
                     const statusKey = getAnyBotOrTaskStatusLabelKey(run.status);
                     const durText = formatDurationMs(run.durationMs);
                     const canJumpTarget = Boolean(
@@ -4432,7 +4656,7 @@ export function BotTasksPanel({
                           styles.legacyDelegationCard,
                           {
                             backgroundColor: theme.colors.surface1,
-                            borderColor: theme.colors.border,
+                            borderLeftColor: theme.colors.statusWarning,
                           },
                         ]}
                       >
@@ -4890,8 +5114,8 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   detailHeaderCard: {
-    borderWidth: 1,
-    borderRadius: 10,
+    borderWidth: 0,
+    borderRadius: 8,
     padding: 12,
     gap: 8,
   },
@@ -4902,7 +5126,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   detailEmptyCard: {
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 10,
     padding: 28,
     alignItems: "center",
@@ -4942,6 +5166,25 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingVertical: 5,
     paddingHorizontal: 6,
+  },
+  threadScopeBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 8,
+    padding: 2,
+    gap: 4,
+  },
+  threadScopeBtn: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
   },
   filterGroup: {
     flexDirection: "row",
@@ -4994,7 +5237,7 @@ const styles = StyleSheet.create({
     paddingVertical: 0,
   },
   emptyBox: {
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 8,
     padding: 12,
     gap: 10,
@@ -5010,9 +5253,9 @@ const styles = StyleSheet.create({
   groupHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 6,
+    borderWidth: 0,
+    borderRadius: 6,
+    paddingHorizontal: 8,
     paddingVertical: 5,
     gap: 4,
   },
@@ -5039,16 +5282,21 @@ const styles = StyleSheet.create({
   },
   groupBody: {
     gap: 6,
+    paddingLeft: 8,
+    marginLeft: 9,
+    borderLeftWidth: StyleSheet.hairlineWidth,
   },
   taskCard: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
+    borderWidth: 0,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
     gap: 6,
   },
   legacyDelegationCard: {
-    borderWidth: 1,
-    borderRadius: 9,
+    borderWidth: 0,
+    borderLeftWidth: 2,
+    borderRadius: 8,
     padding: 9,
     gap: 5,
   },
@@ -5063,7 +5311,14 @@ const styles = StyleSheet.create({
     minWidth: 0,
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 5,
+    gap: 6,
+  },
+  chevronSlot: {
+    width: 16,
+    height: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   taskTitle: {
     fontSize: 13,
@@ -5116,9 +5371,12 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     maxWidth: "100%",
   },
+  metaChipBorderless: {
+    borderWidth: 0,
+  },
   progressBlock: {
-    borderWidth: 1,
-    borderRadius: 8,
+    borderWidth: 0,
+    borderRadius: 6,
     padding: 8,
     gap: 6,
   },
@@ -5143,8 +5401,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 5,
-    borderWidth: 1,
-    borderRadius: 8,
+    borderWidth: 0,
+    borderRadius: 6,
     padding: 6,
   },
   menuActionBtn: {
@@ -5157,8 +5415,9 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   driftBox: {
-    borderWidth: 1,
-    borderRadius: 8,
+    borderWidth: 0,
+    borderLeftWidth: 2,
+    borderRadius: 6,
     padding: 8,
     gap: 6,
   },
@@ -5196,10 +5455,10 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 5,
-    borderWidth: 1,
-    borderRadius: 7,
-    paddingHorizontal: 7,
-    paddingVertical: 4,
+    borderWidth: 0,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
   },
   threadStateChip: {
     borderWidth: 1,
@@ -5208,15 +5467,22 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
   },
   detailContainer: {
+    marginTop: 2,
     borderTopWidth: StyleSheet.hairlineWidth,
+    borderLeftWidth: 2,
     paddingTop: 8,
+    paddingLeft: 10,
     gap: 8,
   },
   detailSection: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 8,
+    borderWidth: 0,
+    paddingVertical: 3,
+    paddingHorizontal: 2,
     gap: 6,
+  },
+  detailSectionSeparated: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 7,
   },
   detailSectionHeader: {
     flexDirection: "row",
@@ -5236,9 +5502,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "flex-start",
     gap: 6,
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 6,
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 5,
   },
   noteInputRow: {
@@ -5259,23 +5525,23 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 6,
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 5,
   },
   completedItemRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 6,
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 5,
   },
   delegationRunCard: {
-    borderWidth: 1,
-    borderRadius: 7,
+    borderWidth: 0,
+    borderRadius: 6,
     padding: 7,
     gap: 4,
   },

@@ -2263,7 +2263,7 @@ export function pickUrgentBotThreadId(threads: readonly BotThreadSummary[]): str
 
 /**
  * Resolve the default thread ID when opening a Bot:
- * explicit requestedThreadId -> active Primary -> valid lastThreadId -> urgent -> first active thread.
+ * explicit requestedThreadId -> valid lastThreadId -> active Primary -> urgent -> first active thread.
  */
 export function resolveDefaultBotThreadId(params: {
   threads: readonly BotThreadSummary[];
@@ -2278,13 +2278,13 @@ export function resolveDefaultBotThreadId(params: {
   if (requested && active.some((thr) => thr.threadId === requested)) {
     return requested;
   }
-  const primaryId = pickPrimaryBotThreadId(active);
-  if (primaryId) {
-    return primaryId;
-  }
   const saved = params.lastThreadId?.trim();
   if (saved && active.some((thr) => thr.threadId === saved)) {
     return saved;
+  }
+  const primaryId = pickPrimaryBotThreadId(active);
+  if (primaryId) {
+    return primaryId;
   }
   return pickUrgentBotThreadId(active) ?? active[0]?.threadId;
 }

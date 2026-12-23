@@ -357,10 +357,7 @@ export function BotTaskDecisionsSection({
   return (
     <View
       testID={`bot-task-decisions-section-${taskId}`}
-      style={[
-        styles.section,
-        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-      ]}
+      style={[styles.section, { backgroundColor: "transparent" }]}
     >
       <View style={styles.sectionHeader}>
         <Icon name="Shield" size={11} color={theme.colors.accent} />
@@ -442,8 +439,13 @@ export function BotTaskDecisionsSection({
               style={[
                 styles.itemCard,
                 {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: isExpanded ? statusMeta.color : theme.colors.border,
+                  backgroundColor: isExpanded
+                    ? theme.colors.surface2
+                    : withColorAlpha(theme.colors.surface0, 0.68),
+                  borderLeftWidth: 2,
+                  borderLeftColor: isExpanded
+                    ? statusMeta.color
+                    : withColorAlpha(statusMeta.color, 0.5),
                 },
               ]}
             >
@@ -772,9 +774,10 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
   },
   section: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 8,
+    borderWidth: 0,
+    borderRadius: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 2,
     gap: 6,
   },
   sectionHeader: {
@@ -783,10 +786,10 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   list: {
-    gap: 4,
+    gap: 5,
   },
   itemCard: {
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 6,
     overflow: "hidden",
   },
@@ -807,7 +810,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   expandedBody: {
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 8,
     paddingVertical: 6,
     gap: 4,
