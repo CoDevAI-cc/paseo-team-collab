@@ -489,7 +489,6 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorTemplateId, setEditorTemplateId] = useState<BotCreateStarterPresetId>("custom");
-  const [editingSummary, setEditingSummary] = useState<BotRuntimeSummary | null>(null);
   const [menuTarget, setMenuTarget] = useState<BotRuntimeSummary | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<BotRuntimeSummary | null>(null);
 
@@ -699,7 +698,6 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   );
 
   const openCreateWizard = useCallback((templateId: BotCreateStarterPresetId = "custom") => {
-    setEditingSummary(null);
     setEditorTemplateId(templateId);
     setEditorOpen(true);
   }, []);
@@ -1484,11 +1482,8 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           actorMemberId={actorMemberId}
           defaultHostId={capableHosts[0]?.hostId ?? null}
           initialTemplateId={editorTemplateId}
-          editingSummary={editingSummary}
           onSaved={(summary) => {
-            if (!editingSummary) {
-              openBot(summary);
-            }
+            openBot(summary);
           }}
         />
 
@@ -1679,11 +1674,17 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                 {menuTarget.canEdit ? (
                   <>
                     <Pressable
+                      testID={`bot-menu-edit-${menuTarget.bot.id}`}
                       accessibilityRole="button"
                       onPress={() => {
-                        setEditingSummary(menuTarget);
+                        const target = menuTarget;
                         setMenuTarget(null);
-                        setEditorOpen(true);
+                        openBotTarget({
+                          hostId: target.hostId,
+                          botId: target.bot.id,
+                          botName: target.bot.name,
+                          inspectorTab: "general",
+                        });
                       }}
                       style={[styles.menuRow, { borderColor: theme.colors.border }]}
                     >

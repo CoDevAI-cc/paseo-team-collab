@@ -46,6 +46,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
 import { BotDock, computeCompactVisibleBotCount } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
@@ -1128,16 +1129,14 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       expect(JSON.stringify(renderer.toJSON())).not.toContain("bots.agentPanelForceReloadAction");
       await act(async () => renderer.unmount());
 
-      // 4. BotEditorModal renders autoAttachToAgents 3-chip selector and saves selected mode
+      // 4. BotGeneralSettingsPanel renders autoAttachToAgents 3-chip selector and saves selected mode
       await act(async () => {
         renderer = TestRenderer.create(
-          React.createElement(BotEditorModal, {
-            open: true,
-            onOpenChange: () => {},
+          React.createElement(BotGeneralSettingsPanel, {
             theme: TEST_THEME,
             actorMemberId: "jerry",
-            defaultHostId: "m4",
-            editingSummary: SAMPLE_BOT_SUMMARY,
+            summary: SAMPLE_BOT_SUMMARY,
+            canEdit: true,
           }),
         );
       });

@@ -218,6 +218,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { AuditView } from "../client/audit-view.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { ModelRoutingSettingsSection } from "../client/model-routing-settings-section.js";
 
@@ -725,13 +726,11 @@ describe("BotEditorModal routingPolicy editor & badges", () => {
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       tree = TestRenderer.create(
-        <BotEditorModal
-          open
-          onOpenChange={() => {}}
+        <BotGeneralSettingsPanel
           theme={TEST_BOT_THEME}
           actorMemberId="jerry"
-          defaultHostId="m4"
-          editingSummary={editingBot}
+          summary={editingBot}
+          canEdit
           hostModelRoutingSettings={strictHostRouting}
         />,
       );
@@ -756,13 +755,11 @@ describe("BotEditorModal routingPolicy editor & badges", () => {
     };
     await act(async () => {
       tree.update(
-        <BotEditorModal
-          open
-          onOpenChange={() => {}}
+        <BotGeneralSettingsPanel
           theme={TEST_BOT_THEME}
           actorMemberId="jerry"
-          defaultHostId="m4"
-          editingSummary={backgroundRefreshed}
+          summary={backgroundRefreshed}
+          canEdit
           hostModelRoutingSettings={strictHostRouting}
         />,
       );

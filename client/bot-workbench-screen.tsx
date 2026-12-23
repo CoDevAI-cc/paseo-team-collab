@@ -11,7 +11,6 @@ import {
   type LayoutChangeEvent,
   Platform,
   Pressable,
-  ScrollView as RNScrollView,
   StyleSheet,
   Text,
   View,
@@ -21,16 +20,16 @@ import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  BOT_CANONICAL_INSPECTOR_TABS,
+  BOT_SETTINGS_SECTIONS,
   isBotFrontstageVisible,
   makeBotDockKey,
-  normalizeBotInspectorTab,
   pickPrimaryBotThreadId,
   resolveBotThreadKind,
+  resolveBotWorkbenchRoute,
   resolveDefaultBotThreadId,
-  type BotCanonicalInspectorTab,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
+  type BotSettingsSection,
   type BotThreadAutoArchivePauseReason,
   type BotThreadSummary,
   type TeamCollabBotsBrainReadOutput,
@@ -40,7 +39,7 @@ import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
 import { pickReadableForeground } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
-import { BotEditorModal } from "./bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "./bot-general-settings-panel.js";
 import {
   BotInspectorPanels,
   shouldClearBotDraftValue,
@@ -76,14 +75,7 @@ import {
 } from "./web.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
-type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
-
-const MORE_SUB_TABS = ["setup", "knowledge", "memory", "capabilities", "runtime"] as const;
-type MoreSubTab = (typeof MORE_SUB_TABS)[number];
-
-function isMoreSubTab(tab: WorkbenchMobileTab): tab is MoreSubTab {
-  return (MORE_SUB_TABS as readonly string[]).includes(tab);
-}
+type WorkbenchMobileTab = "chat" | "tasks";
 
 type CompactContextRibbonKind =
   | "archived"
@@ -181,7 +173,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const botId = params.botId || "";
   const workbenchBotKey = makeBotDockKey(targetHostId, botId);
   const requestedThreadId = params.threadId || "";
-  const requestedInspectorTab = normalizeBotInspectorTab(params.inspectorTab);
+  const requestedRoute = useMemo(
+    () => resolveBotWorkbenchRoute(params.inspectorTab),
+    [params.inspectorTab],
+  );
   const requestedFocusTaskId =
     typeof params.focusTaskId === "string" && params.focusTaskId.trim()
       ? params.focusTaskId.trim()
@@ -190,8 +185,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     params.tasksDirection === "outbound" || params.tasksDirection === "received"
       ? params.tasksDirection
       : null;
-  const persistedInspectorTab =
-    sidebarPrefs.botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "tasks";
 
   const hostDisplayName = useMemo(() => {
     const matched = paseoHosts.find((entry) => entry.serverId === targetHostId);
@@ -218,31 +211,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [summary, setSummary] = useState<BotRuntimeSummary | null>(null);
   const [brain, setBrain] = useState<TeamCollabBotsBrainReadOutput | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string>(() => requestedThreadId);
-  const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
-  const [lastMoreSubTab, setLastMoreSubTab] = useState<MoreSubTab>("setup");
+  const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>(() =>
+    requestedFocusTaskId || requestedRoute?.kind === "tasks" ? "tasks" : "chat",
+  );
   const [botOverviewOpen, setBotOverviewOpen] = useState(false);
   const [dismissedModelDriftKeys, setDismissedModelDriftKeys] = useState<Record<string, true>>({});
   const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const mobileSubTabScrollRef = useRef<RNScrollView | null>(null);
-  const mobileSubTabsViewportWidthRef = useRef(0);
-  const mobileSubTabLayoutsRef = useRef<Partial<Record<MoreSubTab, { x: number; width: number }>>>(
-    {},
-  );
-  const scrollMobileSubTabToCenter = useCallback((tabId: MoreSubTab) => {
-    const viewportWidth = mobileSubTabsViewportWidthRef.current;
-    const rect = mobileSubTabLayoutsRef.current[tabId];
-    if (!rect || viewportWidth <= 0) return;
-    mobileSubTabScrollRef.current?.scrollTo?.({
-      x: Math.max(0, rect.x + rect.width / 2 - viewportWidth / 2),
-      animated: false,
-    });
-  }, []);
-  useEffect(() => {
-    if (isMoreSubTab(mobileTab)) {
-      setLastMoreSubTab(mobileTab);
-      scrollMobileSubTabToCenter(mobileTab);
-    }
-  }, [mobileTab, scrollMobileSubTabToCenter]);
   useEffect(() => {
     if (!layout.compact || layout.platform === "web" || mobileTab !== "chat") {
       setKeyboardVisible(false);
@@ -263,56 +237,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       });
     };
   }, [layout.compact, layout.platform, mobileTab]);
-  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(() =>
-    requestedFocusTaskId ? "tasks" : (requestedInspectorTab ?? persistedInspectorTab),
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(() =>
+    Boolean(!requestedFocusTaskId && requestedRoute?.kind === "settings"),
   );
-  const inspectorTabScrollRef = useRef<RNScrollView | null>(null);
-  const inspectorTabLayoutsRef = useRef<
-    Partial<Record<BotCanonicalInspectorTab, { x: number; width: number }>>
-  >({});
-  const [inspectorTabViewportW, setInspectorTabViewportW] = useState(0);
-  const [inspectorTabContentW, setInspectorTabContentW] = useState(0);
-  const [inspectorTabScrollX, setInspectorTabScrollX] = useState(0);
-  const inspectorTabScrollMetaRef = useRef({ viewportW: 0, scrollX: 0 });
-  inspectorTabScrollMetaRef.current = {
-    viewportW: inspectorTabViewportW,
-    scrollX: inspectorTabScrollX,
-  };
-  const scrollInspectorTabIntoView = useCallback((tabId: BotCanonicalInspectorTab) => {
-    const rect = inspectorTabLayoutsRef.current[tabId];
-    if (!rect) return;
-    const { viewportW, scrollX } = inspectorTabScrollMetaRef.current;
-    if (viewportW > 0) {
-      const tabLeft = rect.x;
-      const tabRight = rect.x + rect.width;
-      if (tabLeft >= scrollX + 4 && tabRight <= scrollX + viewportW - 4) {
-        return;
-      }
-      if (tabRight > scrollX + viewportW - 4) {
-        inspectorTabScrollRef.current?.scrollTo?.({
-          x: Math.max(0, tabRight - viewportW + 12),
-          animated: false,
-        });
-        return;
-      }
-    }
-    inspectorTabScrollRef.current?.scrollTo?.({
-      x: Math.max(0, rect.x - 12),
-      animated: false,
-    });
-  }, []);
-  const scrollInspectorTabsBy = useCallback(
-    (delta: number) => {
-      const maxOffset = Math.max(0, inspectorTabContentW - inspectorTabViewportW);
-      const nextX = Math.max(0, Math.min(maxOffset, inspectorTabScrollX + delta));
-      inspectorTabScrollRef.current?.scrollTo?.({ x: nextX, animated: true });
-      setInspectorTabScrollX(nextX);
-    },
-    [inspectorTabContentW, inspectorTabScrollX, inspectorTabViewportW],
+  const [settingsSection, setSettingsSection] = useState<BotSettingsSection>(() =>
+    requestedRoute?.kind === "settings" ? requestedRoute.section : "general",
   );
-  useEffect(() => {
-    scrollInspectorTabIntoView(inspectorTab);
-  }, [inspectorTab, scrollInspectorTabIntoView]);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
     () => requestedFocusTaskId || null,
   );
@@ -322,7 +252,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [desktopSplitWidth, setDesktopSplitWidth] = useState(
     () => sidebarPrefs.botWorkbenchUi.splitWidth,
   );
-  const [editorOpen, setEditorOpen] = useState(false);
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
@@ -347,9 +276,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     {},
   );
   const [brainDraftsByBot, setBrainDraftsByBot] = useState<Record<string, BotBrainDrafts>>({});
-  const tasksPanelMounted = layout.compact
-    ? mobileTab === "tasks"
-    : inspectorOpen && inspectorTab === "tasks";
+  const tasksPanelMounted =
+    !settingsOpen && (layout.compact ? mobileTab === "tasks" : inspectorOpen);
   const tasksPanelMountedRef = useRef(tasksPanelMounted);
   tasksPanelMountedRef.current = tasksPanelMounted;
   const lastSummaryActiveCountByBotRef = useRef<Record<string, number>>({});
@@ -407,7 +335,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
-  }, [targetKey, requestedThreadId]);
+    if (!requestedRoute || requestedRoute.kind === "tasks") {
+      setSettingsOpen(false);
+    }
+  }, [targetKey, requestedThreadId, requestedRoute?.kind]);
 
   const handleActiveTaskCountChange = useCallback(
     (count: number) => {
@@ -458,24 +389,44 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     appliedReqThreadRef.current = "";
   }, [targetKey, requestedThreadId]);
 
+  let requestedRouteKey = "";
+  if (requestedRoute?.kind === "tasks") {
+    requestedRouteKey = "tasks";
+  } else if (requestedRoute?.kind === "settings") {
+    requestedRouteKey = `settings:${requestedRoute.section}`;
+  }
+
   useEffect(() => {
     appliedReqInspectorRef.current = "";
-  }, [targetKey, requestedInspectorTab]);
+  }, [targetKey, requestedRouteKey]);
 
-  const selectInspectorTab = useCallback(
-    (tabId: BotCanonicalInspectorTab) => {
-      setInspectorTab(tabId);
-      updateBotWorkbenchInspectorTab(workbenchBotKey, tabId);
+  const selectSettingsSection = useCallback(
+    (section: BotSettingsSection) => {
+      setSettingsSection(section);
+      if (section !== "general") {
+        updateBotWorkbenchInspectorTab(workbenchBotKey, section);
+      }
     },
     [workbenchBotKey],
   );
 
-  useEffect(() => {
-    if (requestedInspectorTab || requestedFocusTaskId) return;
-    setInspectorTab(
-      getSidebarPreferences().botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "tasks",
-    );
-  }, [requestedFocusTaskId, requestedInspectorTab, workbenchBotKey]);
+  const openSettingsSection = useCallback(
+    (section: BotSettingsSection) => {
+      setSettingsSection(section);
+      setSettingsOpen(true);
+      if (section !== "general") {
+        updateBotWorkbenchInspectorTab(workbenchBotKey, section);
+      }
+    },
+    [workbenchBotKey],
+  );
+
+  const openTasksPane = useCallback(() => {
+    setSettingsOpen(false);
+    setInspectorOpenPersisted(true);
+    setMobileTab("tasks");
+    updateBotWorkbenchInspectorTab(workbenchBotKey, "tasks");
+  }, [setInspectorOpenPersisted, workbenchBotKey]);
 
   useEffect(() => {
     if (!requestedTasksDirection) return;
@@ -485,10 +436,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   useEffect(() => {
     if (!requestedFocusTaskId) return;
     setFocusedTaskId(requestedFocusTaskId);
-    selectInspectorTab("tasks");
-    setInspectorOpenPersisted(true);
-    setMobileTab("tasks");
-  }, [requestedFocusTaskId, selectInspectorTab, setInspectorOpenPersisted]);
+    openTasksPane();
+  }, [requestedFocusTaskId, openTasksPane]);
 
   useEffect(() => {
     const pending =
@@ -501,9 +450,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (pending.direction === "received" || pending.direction === "outbound") {
         setFocusedTasksDirection(pending.direction);
       }
-      selectInspectorTab("tasks");
-      setInspectorOpenPersisted(true);
-      setMobileTab("tasks");
+      openTasksPane();
     }
     return subscribeFocusBotTask((req) => {
       if (req.botId !== botId) return;
@@ -514,21 +461,21 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (req.direction === "received" || req.direction === "outbound") {
         setFocusedTasksDirection(req.direction);
       }
-      selectInspectorTab("tasks");
-      setInspectorOpenPersisted(true);
-      setMobileTab("tasks");
+      openTasksPane();
     });
-  }, [botId, resolvedHostId, selectInspectorTab, setInspectorOpenPersisted, targetHostId]);
+  }, [botId, openTasksPane, resolvedHostId, targetHostId]);
 
   useEffect(() => {
-    if (!requestedInspectorTab) return;
-    const reqKey = `${targetKey}:${requestedInspectorTab}`;
+    if (!requestedRoute || !requestedRouteKey) return;
+    const reqKey = `${targetKey}:${requestedRouteKey}`;
     if (appliedReqInspectorRef.current === reqKey) return;
     appliedReqInspectorRef.current = reqKey;
-    selectInspectorTab(requestedInspectorTab);
-    setInspectorOpenPersisted(true);
-    setMobileTab(requestedInspectorTab);
-  }, [requestedInspectorTab, selectInspectorTab, setInspectorOpenPersisted, targetKey]);
+    if (requestedRoute.kind === "settings") {
+      openSettingsSection(requestedRoute.section);
+    } else {
+      openTasksPane();
+    }
+  }, [openSettingsSection, openTasksPane, requestedRoute, requestedRouteKey, targetKey]);
 
   const handleDesktopSplitLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -1503,8 +1450,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const pendingSkillCount = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "private_skill",
   ).length;
-  const pendingMoreCount = pendingSetupCount + pendingKnowledgeCount + pendingSkillCount;
-  const hideChromeForKeyboard = Boolean(keyboardVisible && layout.compact && mobileTab === "chat");
+  const pendingEvolutionTotal = evolutionProposals.filter((p) => p.status === "pending").length;
+  const hideChromeForKeyboard = Boolean(
+    !settingsOpen && keyboardVisible && layout.compact && mobileTab === "chat",
+  );
   let statusLabel = t("bots.statusIdle");
   if (summary.status === "waiting_permission") {
     statusLabel = t("bots.statusWaitingPermission");
@@ -1629,9 +1578,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     budgetColor = theme.colors.statusWarning;
   }
   const openTriggersInspector = () => {
-    selectInspectorTab("runtime");
-    setInspectorOpenPersisted(true);
-    setMobileTab("runtime");
+    openSettingsSection("runtime");
   };
 
   const handleUnhideBot = async () => {
@@ -1882,11 +1829,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 hitSlop={4}
                 onPress={() => {
                   setFocusedTaskId(item.taskId);
-                  selectInspectorTab("tasks");
-                  setInspectorOpenPersisted(true);
-                  if (layout.compact) {
-                    setMobileTab("tasks");
-                  }
+                  openTasksPane();
                 }}
                 style={[
                   styles.linkedTaskChip,
@@ -1909,11 +1852,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               accessibilityRole="button"
               hitSlop={4}
               onPress={() => {
-                selectInspectorTab("tasks");
-                setInspectorOpenPersisted(true);
-                if (layout.compact) {
-                  setMobileTab("tasks");
-                }
+                openTasksPane();
               }}
               style={[
                 styles.linkedTaskChip,
@@ -2469,7 +2408,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     <Pressable
       accessibilityRole="button"
       hitSlop={6}
-      onPress={() => setEditorOpen(true)}
+      onPress={() => openSettingsSection("general")}
       style={[
         styles.modelBadgeRow,
         { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2588,9 +2527,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     guardrail && guardrail.dailyBudgetUsd > 0 ? (
       <Pressable
         key="budget"
+        testID="bot-workbench-budget-pill"
         accessibilityRole="button"
         hitSlop={4}
-        onPress={openTriggersInspector}
+        onPress={() => openSettingsSection("runtime")}
         style={[
           styles.headerBtn,
           webNoOutlineStyle,
@@ -2608,10 +2548,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     ) : (
       <Pressable
         key="budget"
+        testID="bot-workbench-budget-pill"
         accessibilityRole="button"
         accessibilityLabel={t("bots.openTriggersAction")}
         hitSlop={4}
-        onPress={openTriggersInspector}
+        onPress={() => openSettingsSection("runtime")}
         style={[
           styles.headerBtn,
           webNoOutlineStyle,
@@ -2625,28 +2566,42 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       </Pressable>
     );
 
-  const settingsBtnNode = brain.canEdit ? (
+  const settingsBtnNode = (
     <Pressable
       key="settings"
+      testID="bot-workbench-settings-btn"
       accessibilityRole="button"
-      accessibilityLabel={t("bots.editBotTitle", { name: bot.name })}
+      accessibilityLabel={t("bots.settingsOpenA11y", { name: bot.name })}
       hitSlop={4}
-      onPress={() => setEditorOpen(true)}
+      onPress={() => openSettingsSection("general")}
       style={[
         styles.headerBtn,
+        styles.settingsIconBtn,
         webNoOutlineStyle,
         layout.compact ? styles.headerBtnCompact : undefined,
         { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
       ]}
     >
       <Icon name="Settings" size={14} color={theme.colors.foreground} />
+      {pendingEvolutionTotal > 0 ? (
+        <View
+          testID="bot-workbench-settings-evolution-dot"
+          style={[
+            styles.settingsEvolutionDot,
+            {
+              backgroundColor: theme.colors.accent,
+              borderColor: theme.colors.surface0,
+            },
+          ]}
+        />
+      ) : null}
     </Pressable>
-  ) : null;
+  );
 
   const inspectorBtnLabel =
     displayActiveTaskCount > 0
       ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
-      : t("bots.inspectorToggle");
+      : t("bots.tabTasks");
 
   const inspectorBorderColor =
     urgentTaskAlertCount > 0 ? theme.colors.statusDanger : theme.colors.border;
@@ -2695,6 +2650,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const moreActionsBtnNode = (
     <Pressable
       key="more"
+      testID="bot-workbench-more-btn"
       accessibilityRole="button"
       accessibilityLabel={t("bots.threadActionsMenu")}
       disabled={threadBusy}
@@ -2833,187 +2789,62 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     );
   };
 
-  const canScrollTabsLeft = inspectorTabScrollX > 4;
-  const canScrollTabsRight =
-    inspectorTabContentW > inspectorTabViewportW + 4 &&
-    inspectorTabScrollX + inspectorTabViewportW < inspectorTabContentW - 4;
+  const getSettingsSectionMeta = (sectionId: BotSettingsSection) => {
+    switch (sectionId) {
+      case "general":
+        return { label: t("bots.tabGeneral"), icon: "SlidersHorizontal" as const, badge: 0 };
+      case "setup":
+        return {
+          label: t("bots.tabSetup"),
+          icon: "FileText" as const,
+          badge: pendingSetupCount,
+        };
+      case "knowledge":
+        return {
+          label: t("bots.tabKnowledge"),
+          icon: "Layers" as const,
+          badge: pendingKnowledgeCount,
+        };
+      case "memory":
+        return { label: t("bots.tabMemory"), icon: "Database" as const, badge: 0 };
+      case "capabilities":
+        return {
+          label: t("bots.tabCapabilities"),
+          icon: "Zap" as const,
+          badge: pendingSkillCount,
+        };
+      case "runtime":
+        return { label: t("bots.tabRuntime"), icon: "Clock" as const, badge: 0 };
+    }
+  };
 
-  const renderDesktopInspectorInner = () => (
-    <>
-      <View
-        style={[
-          styles.inspectorHeaderRow,
-          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-        ]}
-      >
-        {canScrollTabsLeft ? (
-          <Pressable
-            testID="bot-workbench-inspector-tabs-scroll-left"
-            accessibilityRole="button"
-            accessibilityLabel={t("bots.scrollTabsLeftA11y")}
-            hitSlop={4}
-            onPress={() => scrollInspectorTabsBy(-140)}
-            style={[
-              styles.inspectorTabScrollBtn,
-              webNoOutlineStyle,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-              },
-            ]}
-          >
-            <Icon name="ChevronLeft" size={12} color={theme.colors.foreground} />
-          </Pressable>
-        ) : null}
-        <RNScrollView
-          ref={inspectorTabScrollRef}
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          scrollEventThrottle={16}
-          onLayout={(ev) => {
-            const nextW = Math.round(ev.nativeEvent.layout.width);
-            setInspectorTabViewportW((prev) => (prev === nextW ? prev : nextW));
+  const knowledgeOwnerTeams =
+    hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
+      ? (() => {
+          const owner = hostEntry.latestSnapshot.members.find(
+            (m) => m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
+          );
+          return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
+        })()
+      : undefined;
+
+  const renderSettingsContent = () => {
+    if (settingsSection === "general") {
+      return (
+        <BotGeneralSettingsPanel
+          theme={theme}
+          actorMemberId={effectiveActorMemberId}
+          summary={summary}
+          canEdit={brain.canEdit}
+          onSaved={() => {
+            void loadData();
           }}
-          onContentSizeChange={(w) => {
-            const nextW = Math.round(w);
-            setInspectorTabContentW((prev) => (prev === nextW ? prev : nextW));
-          }}
-          onScroll={(ev) => {
-            const nextX = Math.round(ev.nativeEvent.contentOffset.x);
-            setInspectorTabScrollX((prev) => (prev === nextX ? prev : nextX));
-          }}
-          style={styles.inspectorTabBar}
-          contentContainerStyle={styles.inspectorTabBarContent}
-        >
-          {BOT_CANONICAL_INSPECTOR_TABS.map((tabId) => {
-            const active = inspectorTab === tabId;
-            let label = t("bots.tabRuntime");
-            const isTasksDrift = tabId === "tasks" && urgentTaskAlertCount > 0;
-            if (tabId === "tasks") {
-              label =
-                displayActiveTaskCount > 0
-                  ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
-                  : t("bots.tabTasks");
-            } else if (tabId === "setup") {
-              label =
-                pendingSetupCount > 0
-                  ? `${t("bots.tabSetup")} (${pendingSetupCount})`
-                  : t("bots.tabSetup");
-            } else if (tabId === "knowledge") {
-              label =
-                pendingKnowledgeCount > 0
-                  ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
-                  : t("bots.tabKnowledge");
-            } else if (tabId === "memory") {
-              label = t("bots.tabMemory");
-            } else if (tabId === "capabilities") {
-              label =
-                pendingSkillCount > 0
-                  ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
-                  : t("bots.tabCapabilities");
-            }
-            const tabTextColor = active ? theme.colors.foreground : theme.colors.foregroundMuted;
-            return (
-              <Pressable
-                key={tabId}
-                testID={`bot-workbench-inspector-tab-${tabId}`}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onLayout={(ev) => {
-                  const { x, width } = ev.nativeEvent.layout;
-                  inspectorTabLayoutsRef.current[tabId] = { x, width };
-                  if (tabId === inspectorTab) {
-                    scrollInspectorTabIntoView(tabId);
-                  }
-                }}
-                onPress={() => selectInspectorTab(tabId)}
-                style={[
-                  styles.inspectorTabBtn,
-                  webNoOutlineStyle,
-                  active
-                    ? {
-                        backgroundColor: theme.colors.surface2,
-                        borderColor: isTasksDrift ? theme.colors.statusDanger : theme.colors.border,
-                      }
-                    : { borderColor: "transparent" },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: 12,
-                    fontWeight: active ? "600" : "400",
-                    color: tabTextColor,
-                  }}
-                >
-                  {label}
-                </Text>
-                {isTasksDrift ? (
-                  <View
-                    testID="bot-workbench-tasks-drift-dot"
-                    style={[styles.inspectorTabDot, { backgroundColor: theme.colors.statusDanger }]}
-                  />
-                ) : null}
-              </Pressable>
-            );
-          })}
-        </RNScrollView>
-        {canScrollTabsRight ? (
-          <Pressable
-            testID="bot-workbench-inspector-tabs-scroll-right"
-            accessibilityRole="button"
-            accessibilityLabel={t("bots.scrollTabsRightA11y")}
-            hitSlop={4}
-            onPress={() => scrollInspectorTabsBy(140)}
-            style={[
-              styles.inspectorTabScrollBtn,
-              webNoOutlineStyle,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-              },
-            ]}
-          >
-            <Icon name="ChevronRight" size={12} color={theme.colors.foreground} />
-          </Pressable>
-        ) : null}
-        {inspectorTab === "tasks" ? (
-          <Pressable
-            testID="bot-workbench-tasks-popout-btn"
-            accessibilityRole="button"
-            accessibilityLabel={t("bots.tasksPopOutA11y")}
-            hitSlop={4}
-            onPress={handlePopOutTasksScreen}
-            style={[
-              styles.inspectorPopOutBtn,
-              webNoOutlineStyle,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-              },
-            ]}
-          >
-            <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
-            <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
-              {t("bots.tasksPopOutAction")}
-            </Text>
-          </Pressable>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("bots.inspectorCloseA11y")}
-          hitSlop={4}
-          onPress={() => setInspectorOpenPersisted(false)}
-          style={[
-            styles.inspectorCloseBtn,
-            webNoOutlineStyle,
-            { borderColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-        </Pressable>
-      </View>
+        />
+      );
+    }
+    return (
       <BotInspectorPanels
-        activeTab={inspectorTab}
+        activeTab={settingsSection}
         theme={theme}
         hostEntry={hostEntry}
         bot={bot}
@@ -3028,16 +2859,278 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
         knowledgeDocs={brain.knowledgeDocs}
         writableKnowledgeTargets={brain.writableKnowledgeTargets}
-        ownerTeams={
-          hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
-            ? (() => {
-                const owner = hostEntry.latestSnapshot.members.find(
-                  (m) => m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
-                );
-                return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
-              })()
-            : undefined
-        }
+        ownerTeams={knowledgeOwnerTeams}
+        coreMemoryMarkdown={brain.coreMemoryMarkdown}
+        coreMemoryBytes={brain.coreMemoryBytes}
+        memoryDocs={brain.memoryDocs}
+        mcpTemplates={brain.mcpTemplates}
+        configuredSecretKeys={brain.configuredSecretKeys}
+        skills={brain.skills}
+        evolutionProposals={evolutionProposals}
+        guardrailStatus={brain.guardrailStatus}
+        recentRuns={brain.recentRuns}
+        onRefreshBrain={refreshBrainAndNotifyDock}
+        onRolloverThread={activeThread ? handleRolloverThread : undefined}
+        threadBusy={threadBusy}
+        canEditTasks={canEditTasks}
+        threads={threads}
+        archivedThreads={archivedThreads}
+        sourceThreadId={activeThread?.threadId ?? null}
+        focusedTaskId={focusedTaskId}
+        focusedTasksDirection={focusedTasksDirection}
+        onFocusTaskConsumed={handleFocusTaskConsumed}
+        onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
+        onSwitchToThread={handleSwitchToTaskThread}
+        onTasksChanged={emitTeamBotsChanged}
+        onActiveTaskCountChange={handleActiveTaskCountChange}
+        botDraftKey={botCountKey}
+        botDrafts={brainDraftsByBot[botCountKey]}
+        onChangeBotDraft={handleChangeBotDraft}
+      />
+    );
+  };
+
+  const renderSettingsView = () => (
+    <View testID="bot-workbench-settings-view" style={styles.settingsViewRoot}>
+      <View
+        testID="bot-workbench-settings-header"
+        style={[
+          styles.settingsHeaderBar,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        <Pressable
+          testID="bot-workbench-settings-back-btn"
+          accessibilityRole="button"
+          accessibilityLabel={t("bots.settingsBackToChat")}
+          hitSlop={4}
+          onPress={() => setSettingsOpen(false)}
+          style={[
+            styles.settingsBackBtn,
+            webNoOutlineStyle,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+            {t("bots.settingsBackToChat")}
+          </Text>
+        </Pressable>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>·</Text>
+        <BotAvatar
+          avatar={bot.avatar}
+          avatarDataUri={summary.avatarDataUri}
+          size={22}
+          status={summary.status}
+          scope={bot.scope}
+          hostId={targetHostId}
+          showBadges={false}
+          theme={theme}
+        />
+        <Text
+          numberOfLines={1}
+          style={[styles.settingsHeaderTitle, { color: theme.colors.foreground }]}
+        >
+          {bot.name}
+        </Text>
+      </View>
+
+      {layout.compact ? (
+        <>
+          <View
+            testID="bot-workbench-settings-mobile-nav"
+            accessibilityLabel={t("bots.settingsNavA11y")}
+            style={[
+              styles.settingsMobileNav,
+              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+            ]}
+          >
+            {BOT_SETTINGS_SECTIONS.map((sectionId) => {
+              const active = settingsSection === sectionId;
+              const meta = getSettingsSectionMeta(sectionId);
+              const label = meta.badge > 0 ? `${meta.label} (${meta.badge})` : meta.label;
+              return (
+                <Pressable
+                  key={sectionId}
+                  testID={`bot-workbench-settings-nav-${sectionId}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => selectSettingsSection(sectionId)}
+                  style={[
+                    styles.settingsMobileNavChip,
+                    webNoOutlineStyle,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name={meta.icon}
+                    size={12}
+                    color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
+            {renderSettingsContent()}
+          </View>
+        </>
+      ) : (
+        <View style={styles.settingsDesktopBody}>
+          <View
+            testID="bot-workbench-settings-nav"
+            accessibilityLabel={t("bots.settingsNavA11y")}
+            style={[
+              styles.settingsNavRail,
+              { backgroundColor: theme.colors.surface1, borderRightColor: theme.colors.border },
+            ]}
+          >
+            {BOT_SETTINGS_SECTIONS.map((sectionId) => {
+              const active = settingsSection === sectionId;
+              const meta = getSettingsSectionMeta(sectionId);
+              return (
+                <Pressable
+                  key={sectionId}
+                  testID={`bot-workbench-settings-nav-${sectionId}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => selectSettingsSection(sectionId)}
+                  style={[
+                    styles.settingsNavItem,
+                    webNoOutlineStyle,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : "transparent",
+                      borderColor: active ? theme.colors.border : "transparent",
+                    },
+                  ]}
+                >
+                  <Icon
+                    name={meta.icon}
+                    size={14}
+                    color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      fontSize: 12,
+                      fontWeight: active ? "600" : "400",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {meta.label}
+                  </Text>
+                  {meta.badge > 0 ? (
+                    <View
+                      style={[styles.settingsNavBadge, { backgroundColor: theme.colors.accent }]}
+                    >
+                      <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
+                        {meta.badge}
+                      </Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+          <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
+            {renderSettingsContent()}
+          </View>
+        </View>
+      )}
+    </View>
+  );
+
+  const renderDesktopInspectorInner = () => (
+    <>
+      <View
+        testID="bot-workbench-tasks-drawer-header"
+        style={[
+          styles.inspectorHeaderRow,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        <View style={styles.tasksDrawerTitleWrap}>
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+          >
+            {displayActiveTaskCount > 0
+              ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
+              : t("bots.tabTasks")}
+          </Text>
+          {urgentTaskAlertCount > 0 ? (
+            <View
+              testID="bot-workbench-tasks-drift-dot"
+              style={[styles.inspectorTabDot, { backgroundColor: theme.colors.statusDanger }]}
+            />
+          ) : null}
+        </View>
+        <Pressable
+          testID="bot-workbench-tasks-popout-btn"
+          accessibilityRole="button"
+          accessibilityLabel={t("bots.tasksPopOutA11y")}
+          hitSlop={4}
+          onPress={handlePopOutTasksScreen}
+          style={[
+            styles.inspectorPopOutBtn,
+            webNoOutlineStyle,
+            {
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+            },
+          ]}
+        >
+          <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+          <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
+            {t("bots.tasksPopOutAction")}
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="bot-workbench-tasks-close-btn"
+          accessibilityRole="button"
+          accessibilityLabel={t("bots.tasksDrawerCloseA11y")}
+          hitSlop={4}
+          onPress={() => setInspectorOpenPersisted(false)}
+          style={[
+            styles.inspectorCloseBtn,
+            webNoOutlineStyle,
+            { borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+      <BotInspectorPanels
+        activeTab="tasks"
+        theme={theme}
+        hostEntry={hostEntry}
+        bot={bot}
+        actorMemberId={effectiveActorMemberId}
+        canEdit={brain.canEdit}
+        soulMarkdown={brain.soulMarkdown}
+        agentsMarkdown={brain.agentsMarkdown}
+        agentsIsDefault={brain.agentsIsDefault}
+        userMarkdown={brain.userMarkdown}
+        inheritedProfileScope={brain.inheritedProfileScope}
+        inheritedProfileId={brain.inheritedProfileId}
+        inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
+        knowledgeDocs={brain.knowledgeDocs}
+        writableKnowledgeTargets={brain.writableKnowledgeTargets}
+        ownerTeams={knowledgeOwnerTeams}
         coreMemoryMarkdown={brain.coreMemoryMarkdown}
         coreMemoryBytes={brain.coreMemoryBytes}
         memoryDocs={brain.memoryDocs}
@@ -3081,320 +3174,220 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
-      {renderHeader()}
-
-      {layout.compact ? (
+      {settingsOpen ? (
+        renderSettingsView()
+      ) : (
         <>
-          {!hideChromeForKeyboard ? (
-            <>
-              <View
-                testID="bot-workbench-mobile-primary-tabs"
-                style={[
-                  styles.mobilePrimaryTabsRow,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderBottomColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Pressable
-                  testID="bot-workbench-mobile-tab-chat"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: mobileTab === "chat" }}
-                  onPress={() => setMobileTab("chat")}
-                  style={[
-                    styles.mobilePrimaryTabBtn,
-                    webNoOutlineStyle,
-                    mobileTab === "chat"
-                      ? {
-                          borderBottomColor: theme.colors.accent,
-                          borderBottomWidth: 2,
-                        }
-                      : null,
-                  ]}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      fontWeight: mobileTab === "chat" ? "600" : "400",
-                      color:
-                        mobileTab === "chat"
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("bots.tabChat")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  testID="bot-workbench-mobile-tab-tasks"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: mobileTab === "tasks" }}
-                  onPress={() => setMobileTab("tasks")}
-                  style={[
-                    styles.mobilePrimaryTabBtn,
-                    webNoOutlineStyle,
-                    mobileTab === "tasks"
-                      ? {
-                          borderBottomColor: theme.colors.accent,
-                          borderBottomWidth: 2,
-                        }
-                      : null,
-                  ]}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      fontWeight: mobileTab === "tasks" ? "600" : "400",
-                      color:
-                        mobileTab === "tasks"
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {displayActiveTaskCount > 0
-                      ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
-                      : t("bots.tabTasks")}
-                  </Text>
-                  {urgentTaskAlertCount > 0 ? (
-                    <View
-                      testID="bot-workbench-mobile-tasks-drift-dot"
-                      style={[
-                        styles.inspectorTabDot,
-                        { backgroundColor: theme.colors.statusDanger },
-                      ]}
-                    />
-                  ) : null}
-                </Pressable>
-                <Pressable
-                  testID="bot-workbench-mobile-tab-more"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: isMoreSubTab(mobileTab) }}
-                  onPress={() => setMobileTab(lastMoreSubTab)}
-                  style={[
-                    styles.mobilePrimaryTabBtn,
-                    webNoOutlineStyle,
-                    isMoreSubTab(mobileTab)
-                      ? {
-                          borderBottomColor: theme.colors.accent,
-                          borderBottomWidth: 2,
-                        }
-                      : null,
-                  ]}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      fontWeight: isMoreSubTab(mobileTab) ? "600" : "400",
-                      color: isMoreSubTab(mobileTab)
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {pendingMoreCount > 0
-                      ? `${t("bots.tabMoreCompact")} (${pendingMoreCount})`
-                      : t("bots.tabMoreCompact")}
-                  </Text>
-                </Pressable>
-              </View>
+          {renderHeader()}
 
-              {isMoreSubTab(mobileTab) ? (
+          {layout.compact ? (
+            <>
+              {!hideChromeForKeyboard ? (
                 <View
-                  testID="bot-workbench-mobile-sub-tabs"
-                  onLayout={(ev) => {
-                    const width = ev.nativeEvent.layout.width;
-                    if (width > 0) {
-                      mobileSubTabsViewportWidthRef.current = width;
-                      scrollMobileSubTabToCenter(mobileTab);
-                    }
-                  }}
+                  testID="bot-workbench-mobile-primary-tabs"
                   style={[
-                    styles.mobileSubTabsBar,
+                    styles.mobilePrimaryTabsRow,
                     {
-                      backgroundColor: theme.colors.surface0,
+                      backgroundColor: theme.colors.surface1,
                       borderBottomColor: theme.colors.border,
                     },
                   ]}
                 >
-                  <RNScrollView
-                    ref={mobileSubTabScrollRef}
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.mobileSubTabsContent}
+                  <Pressable
+                    testID="bot-workbench-mobile-tab-chat"
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: mobileTab === "chat" }}
+                    onPress={() => setMobileTab("chat")}
+                    style={[
+                      styles.mobilePrimaryTabBtn,
+                      webNoOutlineStyle,
+                      mobileTab === "chat"
+                        ? {
+                            borderBottomColor: theme.colors.accent,
+                            borderBottomWidth: 2,
+                          }
+                        : null,
+                    ]}
                   >
-                    {MORE_SUB_TABS.map((tabId) => {
-                      const active = mobileTab === tabId;
-                      let label = t("bots.tabRuntime");
-                      if (tabId === "setup") {
-                        label =
-                          pendingSetupCount > 0
-                            ? `${t("bots.tabSetup")} (${pendingSetupCount})`
-                            : t("bots.tabSetup");
-                      } else if (tabId === "knowledge") {
-                        label =
-                          pendingKnowledgeCount > 0
-                            ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
-                            : t("bots.tabKnowledge");
-                      } else if (tabId === "memory") {
-                        label = t("bots.tabMemory");
-                      } else if (tabId === "capabilities") {
-                        label =
-                          pendingSkillCount > 0
-                            ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
-                            : t("bots.tabCapabilities");
-                      }
-                      return (
-                        <Pressable
-                          key={tabId}
-                          testID={`bot-workbench-mobile-subtab-${tabId}`}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: active }}
-                          onLayout={(ev) => {
-                            const { x, width } = ev.nativeEvent.layout;
-                            mobileSubTabLayoutsRef.current[tabId] = { x, width };
-                            if (tabId === mobileTab) {
-                              scrollMobileSubTabToCenter(tabId);
-                            }
-                          }}
-                          onPress={() => setMobileTab(tabId)}
-                          style={[
-                            styles.mobileSubTabBtn,
-                            webNoOutlineStyle,
-                            active
-                              ? {
-                                  backgroundColor: theme.colors.surface2,
-                                  borderColor: theme.colors.border,
-                                }
-                              : { borderColor: "transparent" },
-                          ]}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              fontSize: 11,
-                              fontWeight: active ? "600" : "400",
-                              color: active
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                            }}
-                          >
-                            {label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </RNScrollView>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: mobileTab === "chat" ? "600" : "400",
+                        color:
+                          mobileTab === "chat"
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {t("bots.tabChat")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID="bot-workbench-mobile-tab-tasks"
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: mobileTab === "tasks" }}
+                    onPress={() => setMobileTab("tasks")}
+                    style={[
+                      styles.mobilePrimaryTabBtn,
+                      webNoOutlineStyle,
+                      mobileTab === "tasks"
+                        ? {
+                            borderBottomColor: theme.colors.accent,
+                            borderBottomWidth: 2,
+                          }
+                        : null,
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: mobileTab === "tasks" ? "600" : "400",
+                        color:
+                          mobileTab === "tasks"
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {displayActiveTaskCount > 0
+                        ? `${t("bots.tabTasks")} (${displayActiveTaskCount})`
+                        : t("bots.tabTasks")}
+                    </Text>
+                    {urgentTaskAlertCount > 0 ? (
+                      <View
+                        testID="bot-workbench-mobile-tasks-drift-dot"
+                        style={[
+                          styles.inspectorTabDot,
+                          { backgroundColor: theme.colors.statusDanger },
+                        ]}
+                      />
+                    ) : null}
+                  </Pressable>
+                  <Pressable
+                    testID="bot-workbench-mobile-settings-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel={t("bots.settingsOpenA11y", { name: bot.name })}
+                    hitSlop={4}
+                    onPress={() => openSettingsSection("general")}
+                    style={[
+                      styles.mobileSettingsGearBtn,
+                      webNoOutlineStyle,
+                      { borderLeftColor: theme.colors.border },
+                    ]}
+                  >
+                    <Icon name="Settings" size={15} color={theme.colors.foreground} />
+                    {pendingEvolutionTotal > 0 ? (
+                      <View
+                        testID="bot-workbench-mobile-settings-evolution-dot"
+                        style={[
+                          styles.settingsEvolutionDot,
+                          {
+                            backgroundColor: theme.colors.accent,
+                            borderColor: theme.colors.surface1,
+                          },
+                        ]}
+                      />
+                    ) : null}
+                  </Pressable>
                 </View>
               ) : null}
-            </>
-          ) : null}
 
-          <View style={styles.bodyFlex}>
-            {mobileTab === "chat" ? (
-              renderChatPane()
-            ) : (
-              <BotInspectorPanels
-                activeTab={mobileTab}
-                theme={theme}
-                hostEntry={hostEntry}
-                bot={bot}
-                actorMemberId={effectiveActorMemberId}
-                canEdit={brain.canEdit}
-                soulMarkdown={brain.soulMarkdown}
-                agentsMarkdown={brain.agentsMarkdown}
-                agentsIsDefault={brain.agentsIsDefault}
-                userMarkdown={brain.userMarkdown}
-                inheritedProfileScope={brain.inheritedProfileScope}
-                inheritedProfileId={brain.inheritedProfileId}
-                inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
-                knowledgeDocs={brain.knowledgeDocs}
-                writableKnowledgeTargets={brain.writableKnowledgeTargets}
-                ownerTeams={
-                  hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
-                    ? (() => {
-                        const owner = hostEntry.latestSnapshot.members.find(
-                          (m) =>
-                            m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
-                        );
-                        return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
-                      })()
-                    : undefined
-                }
-                coreMemoryMarkdown={brain.coreMemoryMarkdown}
-                coreMemoryBytes={brain.coreMemoryBytes}
-                memoryDocs={brain.memoryDocs}
-                mcpTemplates={brain.mcpTemplates}
-                configuredSecretKeys={brain.configuredSecretKeys}
-                skills={brain.skills}
-                evolutionProposals={evolutionProposals}
-                guardrailStatus={brain.guardrailStatus}
-                recentRuns={brain.recentRuns}
-                onRefreshBrain={refreshBrainAndNotifyDock}
-                onRolloverThread={activeThread ? handleRolloverThread : undefined}
-                threadBusy={threadBusy}
-                canEditTasks={canEditTasks}
-                threads={threads}
-                archivedThreads={archivedThreads}
-                sourceThreadId={activeThread?.threadId ?? null}
-                focusedTaskId={focusedTaskId}
-                focusedTasksDirection={focusedTasksDirection}
-                onFocusTaskConsumed={handleFocusTaskConsumed}
-                onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
-                onSwitchToThread={handleSwitchToTaskThread}
-                onTasksChanged={emitTeamBotsChanged}
-                onActiveTaskCountChange={handleActiveTaskCountChange}
-                onPopOutTasksScreen={layout.compact ? handlePopOutTasksScreen : undefined}
-                botDraftKey={botCountKey}
-                botDrafts={brainDraftsByBot[botCountKey]}
-                onChangeBotDraft={handleChangeBotDraft}
-              />
-            )}
-          </View>
-        </>
-      ) : (
-        <View style={styles.desktopSplit} onLayout={handleDesktopSplitLayout}>
-          <View style={styles.desktopLeft}>{renderChatPane()}</View>
-          {inspectorOpen && isOverlayInspector ? (
-            <View style={styles.inspectorOverlayLayer} pointerEvents="box-none">
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("bots.inspectorCloseA11y")}
-                onPress={() => setInspectorOpenPersisted(false)}
-                style={styles.inspectorBackdrop}
-              />
-              <View
-                style={[
-                  styles.desktopRight,
-                  styles.desktopRightOverlay,
-                  {
-                    width: desktopDrawerWidth,
-                    borderLeftColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  },
-                ]}
-              >
-                {renderDesktopInspectorInner()}
+              <View style={styles.bodyFlex}>
+                {mobileTab === "chat" ? (
+                  renderChatPane()
+                ) : (
+                  <BotInspectorPanels
+                    activeTab="tasks"
+                    theme={theme}
+                    hostEntry={hostEntry}
+                    bot={bot}
+                    actorMemberId={effectiveActorMemberId}
+                    canEdit={brain.canEdit}
+                    soulMarkdown={brain.soulMarkdown}
+                    agentsMarkdown={brain.agentsMarkdown}
+                    agentsIsDefault={brain.agentsIsDefault}
+                    userMarkdown={brain.userMarkdown}
+                    inheritedProfileScope={brain.inheritedProfileScope}
+                    inheritedProfileId={brain.inheritedProfileId}
+                    inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
+                    knowledgeDocs={brain.knowledgeDocs}
+                    writableKnowledgeTargets={brain.writableKnowledgeTargets}
+                    ownerTeams={knowledgeOwnerTeams}
+                    coreMemoryMarkdown={brain.coreMemoryMarkdown}
+                    coreMemoryBytes={brain.coreMemoryBytes}
+                    memoryDocs={brain.memoryDocs}
+                    mcpTemplates={brain.mcpTemplates}
+                    configuredSecretKeys={brain.configuredSecretKeys}
+                    skills={brain.skills}
+                    evolutionProposals={evolutionProposals}
+                    guardrailStatus={brain.guardrailStatus}
+                    recentRuns={brain.recentRuns}
+                    onRefreshBrain={refreshBrainAndNotifyDock}
+                    onRolloverThread={activeThread ? handleRolloverThread : undefined}
+                    threadBusy={threadBusy}
+                    canEditTasks={canEditTasks}
+                    threads={threads}
+                    archivedThreads={archivedThreads}
+                    sourceThreadId={activeThread?.threadId ?? null}
+                    focusedTaskId={focusedTaskId}
+                    focusedTasksDirection={focusedTasksDirection}
+                    onFocusTaskConsumed={handleFocusTaskConsumed}
+                    onFocusTasksDirectionConsumed={handleFocusTasksDirectionConsumed}
+                    onSwitchToThread={handleSwitchToTaskThread}
+                    onTasksChanged={emitTeamBotsChanged}
+                    onActiveTaskCountChange={handleActiveTaskCountChange}
+                    onPopOutTasksScreen={layout.compact ? handlePopOutTasksScreen : undefined}
+                    botDraftKey={botCountKey}
+                    botDrafts={brainDraftsByBot[botCountKey]}
+                    onChangeBotDraft={handleChangeBotDraft}
+                  />
+                )}
               </View>
+            </>
+          ) : (
+            <View style={styles.desktopSplit} onLayout={handleDesktopSplitLayout}>
+              <View style={styles.desktopLeft}>{renderChatPane()}</View>
+              {inspectorOpen && isOverlayInspector ? (
+                <View style={styles.inspectorOverlayLayer} pointerEvents="box-none">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("bots.tasksDrawerCloseA11y")}
+                    onPress={() => setInspectorOpenPersisted(false)}
+                    style={styles.inspectorBackdrop}
+                  />
+                  <View
+                    style={[
+                      styles.desktopRight,
+                      styles.desktopRightOverlay,
+                      {
+                        width: desktopDrawerWidth,
+                        borderLeftColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                      },
+                    ]}
+                  >
+                    {renderDesktopInspectorInner()}
+                  </View>
+                </View>
+              ) : null}
+              {inspectorOpen && !isOverlayInspector ? (
+                <View
+                  style={[
+                    styles.desktopRight,
+                    {
+                      width: desktopDrawerWidth,
+                      borderLeftColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    },
+                  ]}
+                >
+                  {renderDesktopInspectorInner()}
+                </View>
+              ) : null}
             </View>
-          ) : null}
-          {inspectorOpen && !isOverlayInspector ? (
-            <View
-              style={[
-                styles.desktopRight,
-                {
-                  width: desktopDrawerWidth,
-                  borderLeftColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
-                },
-              ]}
-            >
-              {renderDesktopInspectorInner()}
-            </View>
-          ) : null}
-        </View>
+          )}
+        </>
       )}
 
       <Modal
@@ -3666,7 +3659,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   accessibilityRole="button"
                   onPress={() => {
                     setBotOverviewOpen(false);
-                    setEditorOpen(true);
+                    openSettingsSection("general");
                   }}
                   style={[
                     styles.threadActionRow,
@@ -3991,70 +3984,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               </Pressable>
             ) : null}
 
-            <View
-              style={[styles.threadActionSectionDivider, { borderTopColor: theme.colors.border }]}
-            >
-              <Text
-                style={[styles.threadActionSectionLabel, { color: theme.colors.foregroundMuted }]}
-              >
-                {t("bots.threadActionsSectionBot")}
-              </Text>
-            </View>
-            {brain.canEdit ? (
-              <Pressable
-                testID="bot-workbench-menu-edit-bot-action"
-                accessibilityRole="button"
-                onPress={() => {
-                  setThreadActionsOpen(false);
-                  setEditorOpen(true);
-                }}
-                style={[
-                  styles.threadActionRow,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Settings" size={14} color={theme.colors.accent} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
-                  {t("bots.compactEditBotAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-            <Pressable
-              testID="bot-workbench-menu-runtime-action"
-              accessibilityRole="button"
-              onPress={() => {
-                setThreadActionsOpen(false);
-                openTriggersInspector();
-              }}
-              style={[
-                styles.threadActionRow,
-                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-              ]}
-            >
-              <Icon name="Clock" size={14} color={theme.colors.foreground} />
-              <View style={styles.threadActionRowText}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
-                  {t("bots.compactBudgetRuntimeAction")}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color:
-                      guardrail && guardrail.dailyBudgetUsd > 0
-                        ? budgetColor
-                        : theme.colors.foregroundMuted,
-                    fontSize: 11,
-                  }}
-                >
-                  {guardrail && guardrail.dailyBudgetUsd > 0
-                    ? t("bots.budgetDailyPillLabel", {
-                        spent: guardrail.dailySpentUsd.toFixed(2),
-                        budget: guardrail.dailyBudgetUsd.toFixed(2),
-                      })
-                    : t("bots.tabRuntime")}
-                </Text>
-              </View>
-            </Pressable>
             {displayedThread?.agentId && navigation?.openAgent ? (
               <Pressable
                 testID="bot-workbench-open-native-action"
@@ -4176,18 +4105,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           )}
         </Modal.Content>
       </Modal>
-
-      <BotEditorModal
-        open={editorOpen}
-        onOpenChange={setEditorOpen}
-        theme={theme}
-        actorMemberId={effectiveActorMemberId}
-        defaultHostId={targetHostId}
-        editingSummary={summary}
-        onSaved={() => {
-          void loadData();
-        }}
-      />
     </View>
   );
 }
@@ -4404,24 +4321,108 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingHorizontal: 6,
   },
-  mobileSubTabsBar: {
-    height: 34,
-    borderBottomWidth: 1,
+  mobileSettingsGearBtn: {
+    width: 44,
+    height: "100%",
+    alignItems: "center",
     justifyContent: "center",
+    borderLeftWidth: 1,
+    flexShrink: 0,
+    position: "relative",
   },
-  mobileSubTabsContent: {
+  settingsIconBtn: {
+    position: "relative",
+  },
+  settingsEvolutionDot: {
+    position: "absolute",
+    top: 3,
+    right: 3,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  settingsViewRoot: {
+    flex: 1,
+    minHeight: 0,
+  },
+  settingsHeaderBar: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 10,
-    gap: 6,
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    flexShrink: 0,
   },
-  mobileSubTabBtn: {
-    height: 24,
-    paddingHorizontal: 9,
-    borderRadius: 6,
+  settingsBackBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 7,
     borderWidth: 1,
+    flexShrink: 0,
+  },
+  settingsHeaderTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  settingsDesktopBody: {
+    flex: 1,
+    flexDirection: "row",
+    minHeight: 0,
+  },
+  settingsNavRail: {
+    width: 180,
+    borderRightWidth: 1,
+    padding: 10,
+    gap: 4,
+    flexShrink: 0,
+  },
+  settingsNavItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  settingsNavBadge: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
     alignItems: "center",
     justifyContent: "center",
+  },
+  settingsMobileNav: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  settingsMobileNavChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  settingsContentArea: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
   },
   compactRibbonRow: {
     height: 34,
@@ -4604,17 +4605,16 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     borderBottomWidth: 1,
-    paddingHorizontal: 4,
-    gap: 2,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    gap: 6,
   },
-  inspectorTabScrollBtn: {
-    width: 20,
-    height: 24,
-    borderRadius: 6,
-    borderWidth: 1,
+  tasksDrawerTitleWrap: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
+    gap: 6,
   },
   inspectorCloseBtn: {
     width: 24,
@@ -4623,7 +4623,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    marginLeft: 2,
     flexShrink: 0,
   },
   inspectorPopOutBtn: {
@@ -4634,28 +4633,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     borderWidth: 1,
     paddingHorizontal: 6,
-    marginLeft: 2,
     flexShrink: 0,
-  },
-  inspectorTabBar: {
-    flex: 1,
-    minWidth: 0,
-  },
-  inspectorTabBarContent: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 6,
-    paddingHorizontal: 2,
-    gap: 2,
-  },
-  inspectorTabBtn: {
-    flexDirection: "row",
-    gap: 4,
-    alignItems: "center",
-    paddingHorizontal: 6,
-    paddingVertical: 6,
-    borderRadius: 7,
-    borderWidth: 1,
   },
   inspectorTabDot: {
     width: 6,
