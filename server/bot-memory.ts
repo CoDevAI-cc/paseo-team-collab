@@ -2207,27 +2207,6 @@ export class BotMemoryStore {
     return rows.map(mapBotThreadRow);
   }
 
-  findStaleSettledDelegationThreads(cutoffIso: string, limit = 200): BotThreadSummary[] {
-    if (this.closed) return [];
-    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT ${THREAD_SELECT_COLS}
-         FROM bot_threads
-         WHERE archived_at IS NULL
-           AND is_primary = 0
-           AND pinned_at IS NULL
-           AND kind = 'delegation'
-           AND delegation_settled_at IS NOT NULL
-           AND delegation_settled_at <= ?
-           AND last_activity_at <= ?
-         ORDER BY delegation_settled_at ASC
-         LIMIT ?`,
-      )
-      .all(cutoffIso, cutoffIso, bounded) as unknown as BotThreadRow[];
-    return rows.map(mapBotThreadRow);
-  }
-
   findSettledDelegationAutoArchiveCandidateThreads(
     botIds: readonly string[],
     options:
