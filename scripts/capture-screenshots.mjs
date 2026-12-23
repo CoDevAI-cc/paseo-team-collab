@@ -244,6 +244,24 @@ const VERIFY_SHOTS = [
     height: 844,
   },
   {
+    query: "view=bot-tasks",
+    file: "bot-tasks-dark.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-tasks&theme=light",
+    file: "bot-tasks-light.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-tasks&compact=1&lang=zh-CN",
+    file: "bot-tasks-compact-zh.png",
+    width: 390,
+    height: 844,
+  },
+  {
     query: "view=bots&compact=1",
     file: "bots-compact.png",
     width: 390,

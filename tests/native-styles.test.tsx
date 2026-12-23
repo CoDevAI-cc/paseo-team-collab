@@ -268,6 +268,7 @@ import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
 import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
+import { BotTasksScreen } from "../client/bot-tasks-screen.js";
 import { BotTopologyView } from "../client/bot-topology-view.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
@@ -2620,6 +2621,56 @@ describe("native-safe styles across all client UI surfaces", () => {
         handoffDrawerTree.root,
         `BotGraphDetailDrawer[handoff_target](${platform})`,
       );
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders BotTasksScreen cleanly on %s in both split and compact drilldown modes",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+
+      const desktopTree = await renderAndFlush(
+        <BotTasksScreen
+          theme={previewHost.theme}
+          layout={makeLayout(platform, false)}
+          host={host}
+          params={{ hostId: "mac-studio-01", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(desktopTree.root, `BotTasksScreen[split](${platform})`);
+
+      const compactTree = await renderAndFlush(
+        <BotTasksScreen
+          theme={previewHost.theme}
+          layout={makeLayout(platform, true)}
+          host={host}
+          params={{ hostId: "mac-studio-01", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(compactTree.root, `BotTasksScreen[drilldown-list](${platform})`);
+
+      const firstExpandBtns = compactTree.root.findAll(
+        (node) =>
+          typeof node.props?.testID === "string" &&
+          node.props.testID.startsWith("bot-task-expand-btn-"),
+      );
+      expect(firstExpandBtns.length).toBeGreaterThan(0);
+      await act(async () => {
+        firstExpandBtns[0]!.props.onPress();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assertNativeSafeTree(compactTree.root, `BotTasksScreen[drilldown-detail](${platform})`);
     },
   );
 });
