@@ -21,6 +21,7 @@ import { UsageLedger } from "../server/usage-ledger.js";
 import {
   DEFAULT_BOT_GUARDRAILS,
   parseBotReviewVerdict,
+  resolveBotThreadKind,
   TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
@@ -725,8 +726,9 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(allCallerDels[0]?.botAgentId).toBe(firstDel.botAgentId);
 
     const brainThreads = memoryStore.listThreads("ops-helper");
-    const delThreads = brainThreads.filter((t) => t.title.startsWith("Delegate · "));
+    const delThreads = brainThreads.filter((t) => resolveBotThreadKind(t) === "delegation");
     expect(delThreads).toHaveLength(1);
+    expect(delThreads[0]?.title).toBe("Inspect CI logs for PR #42");
 
     const statusOut = await statusTool.execute(
       { delegationId: allCallerDels[0]!.delegationId },
@@ -2589,9 +2591,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(firstDel.status).toBe("running");
 
     const threadAfterDispatch = memoryStore.getThread(firstDel.botThreadId)!;
-    expect(threadAfterDispatch.title).toBe(
-      "Delegate · Feature Worker · Check CI flake in sqlite test runner",
-    );
+    expect(threadAfterDispatch.title).toBe("Check CI flake in sqlite test…");
     expect(threadAfterDispatch.kind).toBe("delegation");
     expect(threadAfterDispatch.sourceAgentRef).toBe("m4:ag_caller_m2");
     expect(threadAfterDispatch.delegationSettledAt).toBeNull();
@@ -8600,6 +8600,174 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         (m) => m.agentId === callerAgent.id && m.text.includes(alreadyDel.delegationId),
       );
       expect(alreadyCb?.text).not.toContain("PR Link Reminder:");
+    } finally {
+      localCoord.dispose();
+    }
+  });
+
+  it("supports explicit title priority, multiline Markdown derivation, and noise fallback in team_bot_delegate", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      const callerBotRes = await runtime.createBot(
+        {
+          name: "Caller Lead",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: ["worker-title"],
+        },
+        harness.paseo,
+      );
+      const workerRes = await runtime.createBot(
+        {
+          id: "worker-title",
+          name: "Worker Title",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const callerPrimary = callerBotRes.summary.threads[0]!;
+      const callerAgent = harness.agents.get(callerPrimary.agentId)!;
+
+      const openRes = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: callerAgent.id,
+            workspaceId: null,
+            cwd: callerAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: callerAgent.title,
+            background: false,
+            labels: callerAgent.labels,
+            metadata: callerAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const ctx = makeToolContext(callerAgent, harness.paseo) as never;
+
+      // 1. Explicit title (with newlines & >60 chars truncation) wins for thread, target task, and caller backfill
+      const longExplicit = `  修复\n${"a".repeat(70)}  `;
+      const r1 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          title: longExplicit,
+          task: "Detailed task body that should stay in taskSummary",
+          mode: "async",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string; taskId: string; callerTaskId: string } };
+      const del1 = memoryStore.getDelegation(r1.structuredContent.delegationId)!;
+      const expectedExplicit = `修复 ${"a".repeat(56)}…`;
+      expect(Array.from(expectedExplicit)).toHaveLength(60);
+      expect(memoryStore.getThread(del1.botThreadId)?.title).toBe(expectedExplicit);
+      expect(memoryStore.getTask(r1.structuredContent.taskId)?.title).toBe(expectedExplicit);
+      expect(memoryStore.getTask(r1.structuredContent.callerTaskId)?.title).toBe(expectedExplicit);
+      expect(del1.taskSummary).toBe("Detailed task body that should stay in taskSummary");
+
+      // 2. Omitted title derives concise title from multiline Markdown task while keeping full taskSummary
+      const r2 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "---\n\n> ## [P0] 修复 `team_bot_delegate` 问题。补充单测\n第二行很长很长的详细背景说明",
+          mode: "async",
+          threadMode: "new_thread",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string; taskId: string } };
+      const del2 = memoryStore.getDelegation(r2.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del2.botThreadId)?.title).toBe("P0 修复 team_bot_delegate 问题");
+      expect(memoryStore.getTask(r2.structuredContent.taskId)?.title).toBe(
+        "P0 修复 team_bot_delegate 问题",
+      );
+      expect(del2.taskSummary).toContain("第二行很长很长的详细背景说明");
+
+      // 3. Pure Markdown decorative noise & pure punctuation task fall back to `Delegate · <cleanCaller>`
+      const r3 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "---\n> #\n- [ ]\n",
+          title: "   ",
+          mode: "async",
+          threadMode: "new_thread",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string } };
+      const del3 = memoryStore.getDelegation(r3.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del3.botThreadId)?.title).toBe("Delegate · Bot Caller Lead");
+
+      const r4 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "**...**\n。。。",
+          mode: "async",
+          threadMode: "new_thread",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string } };
+      const del4 = memoryStore.getDelegation(r4.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del4.botThreadId)?.title).toBe("Delegate · Bot Caller Lead");
+
+      // 4. Fenced code block outside-preference & active per_task title preservation
+      const r5 = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          task: "```ts\nconst leak = 1;\n```\n修复鉴权中间件",
+          mode: "async",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string; taskId: string } };
+      const del5 = memoryStore.getDelegation(r5.structuredContent.delegationId)!;
+      expect(memoryStore.getThread(del5.botThreadId)?.title).toBe("修复鉴权中间件");
+
+      // Settle del5, then verify active thread preserves existing title on follow-up per_task
+      await localCoord.handleBotTurnAfter({
+        botAgentId: del5.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: harness.paseo,
+      });
+      const r5Followup = (await delegateTool.execute(
+        {
+          botId: workerRes.summary.bot.id,
+          taskId: r5.structuredContent.taskId,
+          title: "New Followup Title Ignored",
+          task: "Follow up on auth middleware",
+          mode: "async",
+        },
+        ctx,
+      )) as { structuredContent: { delegationId: string } };
+      const del5Followup = memoryStore.getDelegation(r5Followup.structuredContent.delegationId)!;
+      expect(del5Followup.botThreadId).toBe(del5.botThreadId);
+      expect(memoryStore.getThread(del5Followup.botThreadId)?.title).toBe("修复鉴权中间件");
     } finally {
       localCoord.dispose();
     }

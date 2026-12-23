@@ -4532,6 +4532,8 @@ export class BotRuntime {
     callerAgentId: string;
     callerTitle?: string | null;
     taskSummary?: string | null;
+    rawTask?: string | null;
+    title?: string | null;
     actorMemberId?: string | null;
     threadMode: "reuse_caller" | "per_task" | "new_thread";
     taskId?: string | null;
@@ -4556,7 +4558,11 @@ export class BotRuntime {
       );
     }
     const label = callerTitle?.trim() || callerAgentId.slice(0, 8);
-    const delegationTitle = formatDelegationThreadTitle(label, taskSummary);
+    const delegationTitle = formatDelegationThreadTitle(
+      label,
+      params.rawTask ?? taskSummary,
+      params.title,
+    );
     const baseCallerRef = `${this.getHostId()}:${callerAgentId}`;
     const createdByMemberId = actorMemberId?.trim() || bot.ownerMemberId;
 

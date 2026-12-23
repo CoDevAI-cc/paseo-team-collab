@@ -27,6 +27,7 @@ import {
   countBotTaskPendingPermissions,
   deriveBotTaskExecutorKind,
   deriveBotTaskThreadLifecycleState,
+  deriveConciseDelegationTitle,
   formatAcceptanceCriteriaForPrompt,
   formatActiveBotTasksPromptBlock,
   hasBotTaskPendingPermission,
@@ -35,10 +36,12 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   isBotTaskTerminalStatus,
+  isBotThreadPlaceholderTitle,
   isBotWithinQuietHours,
   isInternalBotAgentRecord,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
+  normalizeDelegationTitle,
   parseWorkspaceDispatchedBotMetadata,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
@@ -6016,6 +6019,8 @@ export class BotTaskService {
     delegationId: string;
     actorMemberId?: string | null;
     taskSummary: string;
+    rawTask?: string | null;
+    title?: string | null;
     requestedTaskId?: string | null;
     requestedParentTaskId?: string | null;
     preallocatedTaskId?: string | null;
@@ -6075,10 +6080,12 @@ export class BotTaskService {
       const isDefaultTitle =
         !rawThreadTitle ||
         DEFAULT_CALLER_THREAD_TITLES.has(rawThreadTitle.toLowerCase()) ||
+        isBotThreadPlaceholderTitle(rawThreadTitle, params.callerBot?.name) ||
         rawThreadTitle.startsWith("Delegate ·") ||
         rawThreadTitle.startsWith("Auto ·");
       const fallbackTitle =
-        params.taskSummary.replace(/\s+/g, " ").trim().slice(0, 100) ||
+        normalizeDelegationTitle(params.title, 60) ||
+        deriveConciseDelegationTitle(params.rawTask ?? params.taskSummary, 40) ||
         `Delegate to ${params.targetBot.name}`;
       const backfillTitle = (isDefaultTitle ? fallbackTitle : rawThreadTitle).slice(0, 100);
       const backfillDetail = JSON.stringify({
@@ -6192,7 +6199,8 @@ export class BotTaskService {
         }
       }
       const cleanTitle =
-        params.taskSummary.replace(/\s+/g, " ").trim().slice(0, 100) ||
+        normalizeDelegationTitle(params.title, 60) ||
+        deriveConciseDelegationTitle(params.rawTask ?? params.taskSummary, 40) ||
         `Delegate to ${params.targetBot.name}`;
       taskRow = this.memoryStore.createTask({
         ...(cleanPreallocatedTaskId ? { taskId: cleanPreallocatedTaskId } : {}),

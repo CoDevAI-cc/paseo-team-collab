@@ -12,6 +12,7 @@ import {
   collectTaskSubtreeIds,
   DECISION_PROXY_LIMITS,
   DecisionPrecedentSchema,
+  deriveConciseDelegationTitle,
   detectTaskDependencyCycle,
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
@@ -1479,7 +1480,10 @@ export class BotMemoryStore {
           DEFAULT_THREAD_TITLES.has(rawThreadTitle.toLowerCase()) ||
           rawThreadTitle.startsWith("Delegate ·") ||
           rawThreadTitle.startsWith("Auto ·");
-        const fallbackTitle = (del.task_summary || childTask.title || "Delegated task").trim();
+        const fallbackTitle =
+          deriveConciseDelegationTitle(del.task_summary, 40) ||
+          deriveConciseDelegationTitle(childTask.title, 40) ||
+          "Delegated task";
         const backfillTitle = (isDefaultTitle ? fallbackTitle : rawThreadTitle).slice(0, 100);
         const backfillTaskId = `tsk_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
