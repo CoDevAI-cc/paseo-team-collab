@@ -8,44 +8,96 @@ permissions: {}
 
 jobs:
   validate:
-    name: Validate PR title
+    name: Validate PR title and body
+    if: github.event.pull_request.user.type != 'Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check Conventional Commits PR title
+      - name: Check PR title and template body
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           python3 - <<'PY'
           import os, re, sys
 
           title = os.environ.get("PR_TITLE", "").strip()
+          raw_body = os.environ.get("PR_BODY", "") or ""
           errors = []
+
+          # --- Title checks ---
           pattern = re.compile(
               r"^(feat|fix|perf|refactor|test|docs|chore)(\([a-z0-9-]+\))?: "
               r"(\[[a-z0-9-]+ [0-9]+/[0-9]+\] )?[A-Za-z0-9].*$"
           )
           if not pattern.match(title):
               errors.append(
-                  "Expected `<type>(<scope>): <imperative summary>` "
+                  "Title: expected `<type>(<scope>): <imperative summary>` "
                   "(types: feat|fix|perf|refactor|test|docs|chore; optional `[series k/n]` prefix)."
               )
           if len(title) > 72:
-              errors.append(f"Title length is {len(title)} chars (max 72).")
+              errors.append(f"Title: length is {len(title)} chars (max 72).")
           if re.search(r"[\u4e00-\u9fff]", title):
-              errors.append("Title must be in English (no CJK characters).")
+              errors.append("Title: must be in English (no CJK characters).")
           if title.endswith("."):
-              errors.append("Title must not end with a period.")
+              errors.append("Title: must not end with a period.")
           if "—" in title:
-              errors.append("Avoid em-dash stuffing in title; keep one focused subject.")
+              errors.append("Title: avoid em-dash stuffing; keep one focused subject.")
           if re.search(r"\[P[0-3]\b|hotfix|re-open of #", title, re.IGNORECASE):
-              errors.append("Remove ad-hoc status/process tags (`[P0]`, `Hotfix`, `re-open of #...`) from title.")
+              errors.append(
+                  "Title: remove ad-hoc status/process tags (`[P0]`, `Hotfix`, `re-open of #...`)."
+              )
+
+          # --- Body checks (matches .github/PULL_REQUEST_TEMPLATE.md) ---
+          # Strip fenced code blocks and HTML comments before parsing headings/content.
+          body = re.sub(r"```[\s\S]*?```", "", raw_body)
+          body = re.sub(r"<!--[\s\S]*?-->", "", body)
+
+          required_sections = [
+              "Linked issue",
+              "Type of change",
+              "Reasoning",
+              "Goals",
+              "Non-goals",
+              "QA",
+              "Checklist",
+          ]
+          section_matches = list(re.finditer(r"^###\s+(.+?)\s*$", body, re.MULTILINE))
+          sections = {}
+          for idx, match in enumerate(section_matches):
+              name = match.group(1).strip()
+              start = match.end()
+              end = section_matches[idx + 1].start() if idx + 1 < len(section_matches) else len(body)
+              sections[name] = body[start:end].strip()
+
+          missing = [name for name in required_sections if name not in sections]
+          if missing:
+              errors.append(
+                  "Body: missing required template heading(s): "
+                  + ", ".join(f"`### {name}`" for name in missing)
+              )
+
+          if "Type of change" in sections:
+              if not re.search(r"^\s*-\s*\[[xX]\]\s+\S", sections["Type of change"], re.MULTILINE):
+                  errors.append("Body: check at least one box under `### Type of change`.")
+
+          for name in ("Reasoning", "Goals", "QA"):
+              if name in sections and not sections[name].strip():
+                  errors.append(f"Body: `### {name}` must not be empty.")
+
+          if "Checklist" in sections:
+              if not re.search(r"^\s*-\s*\[[ xX]\]\s+\S", sections["Checklist"], re.MULTILINE):
+                  errors.append("Body: `### Checklist` must include checklist items.")
 
           if errors:
-              print(f"Invalid PR title: {title!r}", file=sys.stderr)
+              print(f"PR validation failed for title: {title!r}", file=sys.stderr)
               for err in errors:
                   print(f"- {err}", file=sys.stderr)
+              print(
+                  "\nSee .github/PULL_REQUEST_TEMPLATE.md and AGENTS.md ## Pull Request Standards.",
+                  file=sys.stderr,
+              )
               sys.exit(1)
 
-          print(f"Valid PR title ({len(title)} chars): {title}")
+          print(f"Valid PR title ({len(title)} chars) and template body ({len(required_sections)} sections).")
           PY
