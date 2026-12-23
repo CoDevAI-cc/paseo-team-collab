@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { formatKnowledgeIndexBlock } from "./bot-knowledge-access.js";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
@@ -8148,29 +8149,13 @@ export function buildBotPromptInstructions(params: {
   }
 
   // 6. Read-only Knowledge Index
-  const knowledgeMode = bot.knowledgePolicy?.mode ?? "local";
-  const knowledgeLines: string[] = [];
-  if (externalKnowledgeMcpNames && externalKnowledgeMcpNames.length > 0) {
-    knowledgeLines.push(
-      `External Knowledge MCP(s): ${externalKnowledgeMcpNames.join(", ")} (query directly for authoritative repo/wiki context).`,
-    );
-  }
-  if (knowledgeMode !== "hub" && knowledgeDocs && knowledgeDocs.length > 0) {
-    knowledgeLines.push(
-      "Local read-only knowledge docs (call bot_knowledge_read when a doc matches):",
-    );
-    for (const doc of knowledgeDocs) {
-      let hint = "";
-      if (doc.whenToUse) {
-        hint = ` — when: ${doc.whenToUse}`;
-      } else if (doc.title) {
-        hint = ` — ${doc.title}`;
-      }
-      knowledgeLines.push(`- [${doc.scope}] ${doc.relPath}${hint}`);
-    }
-  }
-  if (knowledgeLines.length > 0) {
-    sections.push(`[Knowledge Index]\n${truncateUtf8(knowledgeLines.join("\n"), 4096)}`);
+  const knowledgeIndexBlock = formatKnowledgeIndexBlock({
+    bot,
+    knowledgeDocs,
+    externalKnowledgeMcpNames,
+  });
+  if (knowledgeIndexBlock) {
+    sections.push(`[Knowledge Index]\n${knowledgeIndexBlock}`);
   }
 
   // 7. Progressive Skills Index

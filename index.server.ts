@@ -101,6 +101,7 @@ import {
   teamCollabBotsHubPromoteSkillRpc,
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
+  teamCollabBotsKnowledgeListRpc,
   teamCollabBotsKnowledgeReadRpc,
   teamCollabBotsKnowledgeSaveRpc,
   teamCollabBotsListRpc,
@@ -414,6 +415,7 @@ export default function contribute(
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
     decisionProxy: cachedSettings.decisionProxy,
     botThreadTaskAutoArchiveHours: cachedSettings.botThreadTaskAutoArchiveHours,
+    hostAdminMemberIds: cachedSettings.hostAdminMemberIds,
   });
 
   const secretStore = new SecretStore({
@@ -2604,6 +2606,10 @@ export default function contribute(
   server.handle(teamCollabBotsProfileSaveRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.saveProfile(input);
+  });
+  server.handle(teamCollabBotsKnowledgeListRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.listKnowledge(input);
   });
   server.handle(teamCollabBotsKnowledgeReadRpc, async (input) => {
     await initialSettingsReady;

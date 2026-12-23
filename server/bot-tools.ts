@@ -18,8 +18,11 @@ import {
   BotEvolutionTargetSchema,
   BotHubBindingSchema,
   BotIdSchema,
+  BotKnowledgeScopeSchema,
   BotScheduleSchema,
   BotTaskIdSchema,
+  TeamSlugSchema,
+  type BotKnowledgeScope,
   computeScheduleNextRunAt,
   evaluateUnattendedChildModeGuard,
   formatRoutingDecisionSummary,
@@ -62,6 +65,13 @@ import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { SwitchAgentModelTierInput, SwitchAgentModelTierResult } from "./bot-runtime.js";
 import type { RoutingEscalationService } from "./routing-escalation.js";
+import {
+  buildMemberKnowledgeEvolutionTargetPath,
+  formatKnowledgeDocLine,
+  listAccessibleKnowledgeForBot,
+  parseKnowledgeEvolutionTargetPath,
+  resolveBotKnowledgeAccess,
+} from "./bot-knowledge-access.js";
 import {
   normalizeKnowledgeRelPath,
   normalizeSkillReferenceRelPath,
@@ -4557,9 +4567,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_knowledge_list",
       title: "List Read-Only Knowledge Docs",
       description:
-        "List available read-only reference documents under shared and bot knowledge/ with titles and when_to_use hints.",
-      input: z.object({}),
-      execute: () => {
+        "List available read-only reference documents across accessible layers (host, team, member, bot) with scope tags, titles, and when_to_use hints.",
+      input: z.object({
+        scope: BotKnowledgeScopeSchema.optional().describe(
+          "Optional scope filter: 'host' (alias 'shared'), 'team', 'member', or 'bot'.",
+        ),
+        teamSlug: TeamSlugSchema.optional().describe(
+          "Optional team slug filter when listing team-scoped knowledge.",
+        ),
+      }),
+      execute: ({ scope, teamSlug }) => {
         const liveBot = getLiveBot();
         const mode = liveBot.knowledgePolicy?.mode ?? "local";
         if (mode === "hub") {
@@ -4568,25 +4585,83 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             structuredContent: { docs: [] },
           };
         }
-        const shared =
-          liveBot.knowledgePolicy?.includeHostShared !== false
-            ? botStore.listSharedKnowledge()
-            : [];
-        const privateDocs = botStore.listBotKnowledge(liveBot.id);
-        const docs = [...shared, ...privateDocs];
-        if (docs.length === 0) {
+        const normalizedScope =
+          scope !== undefined
+            ? normalizeBotKnowledgeScope(scope as BotKnowledgeScopeInput)
+            : undefined;
+        const normalizedTeamSlug = teamSlug?.trim().toLowerCase();
+        if (normalizedTeamSlug && normalizedScope && normalizedScope !== "team") {
           return {
-            text: "No local read-only knowledge documents found.",
-            structuredContent: { docs },
+            isError: true,
+            text: "teamSlug filter is only valid when scope is omitted or 'team'.",
           };
         }
-        const summary = docs
-          .map(
-            (doc) =>
-              `- [${doc.scope}] ${doc.relPath}${doc.whenToUse ? ` (when: ${doc.whenToUse})` : ""}`,
-          )
-          .join("\n");
-        return { text: summary, structuredContent: { docs } };
+        const roster = getRosterMembers?.() ?? [];
+        const { access, docs: allDocs } = listAccessibleKnowledgeForBot({
+          bot: liveBot,
+          botStore,
+          roster,
+        });
+
+        if (normalizedScope === "host" && !access.allowHost) {
+          return {
+            isError: true,
+            text: "Shared host knowledge is disabled for this bot.",
+          };
+        }
+        if (normalizedScope === "member") {
+          if (liveBot.scope === "team") {
+            return {
+              isError: true,
+              text: "Team bots cannot access member-scoped knowledge.",
+            };
+          }
+          if (!access.memberId) {
+            return {
+              isError: true,
+              text: "Member knowledge is disabled or unavailable for this bot.",
+            };
+          }
+        }
+        if (normalizedScope === "team") {
+          if (liveBot.scope === "team" && !liveBot.teamSlug) {
+            return {
+              isError: true,
+              text: "Host-wide team bots (teamSlug=null) cannot access team-scoped knowledge.",
+            };
+          }
+          if (liveBot.knowledgePolicy?.includeTeamKnowledge === false) {
+            return {
+              isError: true,
+              text: "Team knowledge is disabled for this bot.",
+            };
+          }
+        }
+        if (normalizedTeamSlug && !access.teamSlugs.includes(normalizedTeamSlug)) {
+          return {
+            isError: true,
+            text: `Team knowledge scope '${normalizedTeamSlug}' is not accessible to this bot.`,
+          };
+        }
+
+        const filteredDocs = allDocs.filter((doc) => {
+          if (normalizedScope && doc.scope !== normalizedScope) {
+            return false;
+          }
+          if (normalizedTeamSlug) {
+            return doc.scope === "team" && doc.scopeId === normalizedTeamSlug;
+          }
+          return true;
+        });
+
+        if (filteredDocs.length === 0) {
+          return {
+            text: "No local read-only knowledge documents found.",
+            structuredContent: { docs: filteredDocs },
+          };
+        }
+        const summary = filteredDocs.map((doc) => formatKnowledgeDocLine(doc)).join("\n");
+        return { text: summary, structuredContent: { docs: filteredDocs } };
       },
     });
 
@@ -4594,11 +4669,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_knowledge_read",
       title: "Read Knowledge Document",
       description:
-        "Read a read-only reference document from shared host knowledge or this bot's knowledge/ directory.",
+        "Read a read-only reference document. Omit scope to resolve by priority (bot -> member -> team -> host), or specify scope ('host'/'shared', 'team', 'member', 'bot') and optional teamSlug.",
       input: z.object({
-        scope: z
-          .preprocess((v) => (v === "shared" ? "host" : v), z.enum(["host", "bot"]))
-          .default("bot"),
+        scope: BotKnowledgeScopeSchema.optional().describe(
+          "Optional scope ('host'/'shared', 'team', 'member', 'bot'). Omit to resolve in order: bot -> member -> team -> host.",
+        ),
+        teamSlug: TeamSlugSchema.optional().describe(
+          "Optional team slug when reading from 'team' scope (required if multiple teams match the same path).",
+        ),
         relPath: z
           .string()
           .trim()
@@ -4606,7 +4684,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           .max(200)
           .describe("Relative path such as 'knowledge/architecture.md'."),
       }),
-      execute: ({ scope, relPath }) => {
+      execute: ({ scope, teamSlug, relPath }) => {
         const liveBot = getLiveBot();
         if ((liveBot.knowledgePolicy?.mode ?? "local") === "hub") {
           return {
@@ -4614,34 +4692,196 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             text: "Local knowledge is disabled when knowledgePolicy.mode is 'hub'.",
           };
         }
-        const normalizedScope = normalizeBotKnowledgeScope(scope as BotKnowledgeScopeInput);
-        if (normalizedScope !== "host" && normalizedScope !== "bot") {
+
+        let normalizedPath: string;
+        try {
+          normalizedPath = normalizeKnowledgeRelPath(relPath);
+        } catch (err) {
           return {
             isError: true,
-            text: `Unsupported knowledge scope: ${String(scope)}`,
+            text: err instanceof Error ? err.message : String(err),
           };
         }
-        if (normalizedScope === "host" && liveBot.knowledgePolicy?.includeHostShared === false) {
+
+        const roster = getRosterMembers?.() ?? [];
+        const access = resolveBotKnowledgeAccess({
+          bot: liveBot,
+          roster,
+        });
+        const normalizedTeamSlug = teamSlug?.trim().toLowerCase();
+        let explicitScope: BotKnowledgeScope | undefined;
+        if (scope !== undefined) {
+          explicitScope = normalizeBotKnowledgeScope(scope as BotKnowledgeScopeInput);
+        } else if (normalizedTeamSlug) {
+          explicitScope = "team";
+        }
+
+        if (normalizedTeamSlug && explicitScope && explicitScope !== "team") {
           return {
             isError: true,
-            text: "Shared host knowledge is disabled for this bot.",
+            text: "teamSlug is only valid when reading 'team'-scoped knowledge.",
           };
         }
-        const normalized = normalizeKnowledgeRelPath(relPath);
-        const doc = botStore.readKnowledgeDoc(
-          normalizedScope,
-          normalized,
-          normalizedScope === "bot" ? liveBot.id : undefined,
-        );
-        if (!doc) {
+
+        const readFromTeamLayer = () => {
+          if (liveBot.scope === "team" && !liveBot.teamSlug) {
+            return {
+              error: "Host-wide team bots (teamSlug=null) cannot access team-scoped knowledge.",
+            };
+          }
+          if (liveBot.knowledgePolicy?.includeTeamKnowledge === false) {
+            return {
+              error: "Team knowledge is disabled for this bot.",
+            };
+          }
+          if (normalizedTeamSlug) {
+            if (!access.teamSlugs.includes(normalizedTeamSlug)) {
+              return {
+                error: `Team knowledge scope '${normalizedTeamSlug}' is not accessible to this bot.`,
+              };
+            }
+            const teamDoc = botStore.readKnowledgeDoc("team", normalizedPath, normalizedTeamSlug);
+            if (!teamDoc) {
+              return {
+                error: `Knowledge document not found: [team:${normalizedTeamSlug}] ${normalizedPath}`,
+              };
+            }
+            return { doc: teamDoc };
+          }
+          const matches = access.teamSlugs
+            .map((slug) => botStore.readKnowledgeDoc("team", normalizedPath, slug))
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          if (matches.length === 1) {
+            return { doc: matches[0]! };
+          }
+          if (matches.length > 1) {
+            return {
+              ambiguous: matches,
+            };
+          }
           return {
-            isError: true,
-            text: `Knowledge document not found: [${normalizedScope}] ${normalized}`,
+            error: `Knowledge document not found in accessible teams: ${normalizedPath}`,
           };
+        };
+
+        if (explicitScope !== undefined) {
+          if (explicitScope === "host") {
+            if (!access.allowHost) {
+              return {
+                isError: true,
+                text: "Shared host knowledge is disabled for this bot.",
+              };
+            }
+            const doc = botStore.readKnowledgeDoc("host", normalizedPath);
+            if (!doc) {
+              return {
+                isError: true,
+                text: `Knowledge document not found: [host] ${normalizedPath}`,
+              };
+            }
+            return { text: doc.content, structuredContent: doc };
+          }
+          if (explicitScope === "member") {
+            if (liveBot.scope === "team") {
+              return {
+                isError: true,
+                text: "Team bots cannot access member-scoped knowledge.",
+              };
+            }
+            if (!access.memberId) {
+              return {
+                isError: true,
+                text: "Member knowledge is disabled or unavailable for this bot.",
+              };
+            }
+            const doc = botStore.readKnowledgeDoc("member", normalizedPath, access.memberId);
+            if (!doc) {
+              return {
+                isError: true,
+                text: `Knowledge document not found: [member:@${access.memberId}] ${normalizedPath}`,
+              };
+            }
+            return { text: doc.content, structuredContent: doc };
+          }
+          if (explicitScope === "team") {
+            const teamRes = readFromTeamLayer();
+            if ("doc" in teamRes && teamRes.doc) {
+              return { text: teamRes.doc.content, structuredContent: teamRes.doc };
+            }
+            if ("ambiguous" in teamRes && teamRes.ambiguous) {
+              const candidates = teamRes.ambiguous.map((item) => ({
+                scope: "team" as const,
+                teamSlug: item.scopeId,
+                relPath: item.relPath,
+                title: item.title,
+              }));
+              return {
+                isError: true,
+                text: `Ambiguous team knowledge path '${normalizedPath}' found in multiple teams (${candidates.map((c) => c.teamSlug).join(", ")}). Re-run bot_knowledge_read with explicit scope='team' and teamSlug.`,
+                structuredContent: {
+                  ambiguous: true,
+                  scope: "team",
+                  relPath: normalizedPath,
+                  candidates,
+                },
+              };
+            }
+            return { isError: true, text: teamRes.error ?? "Team knowledge document not found." };
+          }
+          const botDoc = botStore.readKnowledgeDoc("bot", normalizedPath, liveBot.id);
+          if (!botDoc) {
+            return {
+              isError: true,
+              text: `Knowledge document not found: [bot] ${normalizedPath}`,
+            };
+          }
+          return { text: botDoc.content, structuredContent: botDoc };
+        }
+
+        // Default resolution priority: bot -> member -> team -> host
+        const botHit = botStore.readKnowledgeDoc("bot", normalizedPath, liveBot.id);
+        if (botHit) {
+          return { text: botHit.content, structuredContent: botHit };
+        }
+        if (access.memberId) {
+          const memberHit = botStore.readKnowledgeDoc("member", normalizedPath, access.memberId);
+          if (memberHit) {
+            return { text: memberHit.content, structuredContent: memberHit };
+          }
+        }
+        if (access.teamSlugs.length > 0) {
+          const teamRes = readFromTeamLayer();
+          if ("doc" in teamRes && teamRes.doc) {
+            return { text: teamRes.doc.content, structuredContent: teamRes.doc };
+          }
+          if ("ambiguous" in teamRes && teamRes.ambiguous) {
+            const candidates = teamRes.ambiguous.map((item) => ({
+              scope: "team" as const,
+              teamSlug: item.scopeId,
+              relPath: item.relPath,
+              title: item.title,
+            }));
+            return {
+              isError: true,
+              text: `Ambiguous team knowledge path '${normalizedPath}' found in multiple teams (${candidates.map((c) => c.teamSlug).join(", ")}). Re-run bot_knowledge_read with explicit scope='team' and teamSlug.`,
+              structuredContent: {
+                ambiguous: true,
+                scope: "team",
+                relPath: normalizedPath,
+                candidates,
+              },
+            };
+          }
+        }
+        if (access.allowHost) {
+          const hostHit = botStore.readKnowledgeDoc("host", normalizedPath);
+          if (hostHit) {
+            return { text: hostHit.content, structuredContent: hostHit };
+          }
         }
         return {
-          text: doc.content,
-          structuredContent: doc,
+          isError: true,
+          text: `Knowledge document not found: ${normalizedPath}`,
         };
       },
     });
@@ -4713,6 +4953,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'user_override' (bot-private USER.md supplement/override to shared profile ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc). Shared profiles/ are human-owned — never propose them.",
         ),
         skillId: BotIdSchema.optional(),
+        scope: BotKnowledgeScopeSchema.optional().describe(
+          "For target='knowledge' ONLY: 'bot' (default) or 'member' (personal bot proposing to its owner's member knowledge after owner approval). 'host'/'shared' and 'team' are forbidden.",
+        ),
         targetPath: z
           .string()
           .trim()
@@ -4755,6 +4998,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
         }
 
+        if (input.scope !== undefined && input.target !== "knowledge") {
+          return {
+            text: "Refused: 'scope' is only supported when target='knowledge'.",
+            isError: true,
+          };
+        }
+
         if (input.target === "private_skill" && !input.skillId) {
           return {
             text: "skillId is required when target='private_skill'.",
@@ -4764,6 +5014,41 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
         let resolvedTargetPath: string | null = null;
         if (input.target === "knowledge") {
+          const proposalScope =
+            input.scope !== undefined
+              ? normalizeBotKnowledgeScope(input.scope as BotKnowledgeScopeInput)
+              : "bot";
+          if (proposalScope === "host" || proposalScope === "team") {
+            return {
+              text: `Refused: bots cannot propose '${proposalScope}' knowledge evolutions. Only 'bot' or (for personal bots) 'member' scope is allowed.`,
+              isError: true,
+            };
+          }
+          if (proposalScope === "member") {
+            if (liveBot.scope !== "personal") {
+              return {
+                text: "Refused: team bots cannot propose 'member'-scoped knowledge evolutions.",
+                isError: true,
+              };
+            }
+            if (liveBot.knowledgePolicy?.includeMemberKnowledge === false) {
+              return {
+                text: "Refused: member knowledge is disabled for this bot.",
+                isError: true,
+              };
+            }
+            const roster = getRosterMembers?.() ?? [];
+            if (roster.length > 0) {
+              const ownerKey = liveBot.ownerMemberId.trim().toLowerCase();
+              const owner = roster.find((m) => m.id.trim().toLowerCase() === ownerKey);
+              if (!owner || owner.enabled === false) {
+                return {
+                  text: `Refused: owner '@${liveBot.ownerMemberId}' is not an enabled roster member.`,
+                  isError: true,
+                };
+              }
+            }
+          }
           const fallbackSlug = input.title
             .toLowerCase()
             .replace(/[^a-z0-9._-]+/g, "-")
@@ -4771,7 +5056,23 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             .slice(0, 48);
           const candidate = rawTargetPath || `knowledge/proposed-${fallbackSlug || "note"}.md`;
           try {
-            resolvedTargetPath = normalizeKnowledgeRelPath(candidate);
+            const normalizedRel = normalizeKnowledgeRelPath(candidate);
+            const lowerRel = normalizedRel.toLowerCase();
+            if (
+              lowerRel.startsWith("knowledge/members/") ||
+              lowerRel.startsWith("knowledge/teams/") ||
+              lowerRel.startsWith("knowledge/host/") ||
+              lowerRel.startsWith("knowledge/shared/")
+            ) {
+              return {
+                text: "Refused: do not pass scoped directory prefixes (members/teams/host/shared) inside targetPath; use 'scope' instead.",
+                isError: true,
+              };
+            }
+            resolvedTargetPath =
+              proposalScope === "member"
+                ? buildMemberKnowledgeEvolutionTargetPath(liveBot.ownerMemberId, normalizedRel)
+                : normalizedRel;
           } catch (err) {
             return {
               text: err instanceof Error ? err.message : String(err),
@@ -4824,8 +5125,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             break;
           case "knowledge":
             if (resolvedTargetPath) {
+              const parsedTarget = parseKnowledgeEvolutionTargetPath(resolvedTargetPath);
               currentContent =
-                botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
+                parsedTarget.scope === "member"
+                  ? (botStore.readKnowledgeDoc(
+                      "member",
+                      parsedTarget.relPath,
+                      parsedTarget.memberId,
+                    )?.content ?? "")
+                  : (botStore.readKnowledgeDoc("bot", parsedTarget.relPath, liveBot.id)?.content ??
+                    "");
             }
             break;
           case "private_skill":
