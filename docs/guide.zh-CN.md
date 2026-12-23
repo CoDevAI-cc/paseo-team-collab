@@ -206,10 +206,12 @@
 | `scheduled` | `fast`     | 否         | 是                 | 否                 | —                            |
 | `peak`      | `max`      | 否         | 是                 | 否                 | —                            |
 
+内置默认分层偏好（在宿主 `catalog` 或 `primary` 未显式覆盖时生效）：`plan`/`architect` 默认偏好 `gemini-4-neon`（仅终极 fallback 允许回退 `orchestrator-neon`）；`impl` 默认偏好 `gemini-4-hydrogen`；`review` 首选 `pi/custom/glm-5.4`（`firstByteTimeoutSec: 45s`、`maxToolCalls: 25`、`fallbackChain` 指向 `gemini-4-neon`，且显式禁止回退 `orchestrator-neon`）。
+
 ### 9.3 熔断、首字节超时与跨 Provider 延续会话
 
-- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`），触发后进入冷却 `cooldownSec`（默认 `300s`），配额类错误退避上限为 `quotaMaxCooldownSec`（默认 `1800s`）。
-- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
+- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`）、冷却 `cooldownSec`（默认 `300s`）、配额类退避上限 `quotaMaxCooldownSec`（默认 `1800s`），并支持 `providerConcurrencyLimits`（默认 `{ pi: 2 }`，达到并发上限时跳过并回退到备选模型）。并发槽位在 `agents.create` 前通过 `pending:*` 占槽，创建返回且首回合仍活跃时转移到 `agentId`（若首回合已在 `create` 返回前通过 `agent.turn.after` 结束则直接释放 `pending:*` 不再重占），并在 `agent.turn.after`、`agent.close.after`、`agent.archive.after` 释放。
+- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，`review` 默认 `45s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
 - 开启 `autoRolloverPrimaryThreads` 后，主线程跨 Provider 故障转移会保留原线程历史，并新建首条消息标注 `[Routing] 原计划 X -> 实际 Y` 的延续会话。
 - 对 `heterogeneous: true` 的预设，路由器优先选择与产出方不同 provider 且不同家族的候选；无可用异构候选时，开启 `allowHeterogeneousDegradation` 会显式降级并标注 `heterogeneous_degraded`，关闭时直接拦截派发（`heterogeneous_unavailable`）。
 
@@ -223,7 +225,7 @@
 ### 9.5 Scheme B 叶节点防嵌套与只读守卫顺序
 
 - **叶节点防嵌套**：内置预设默认 `leaf: true`，写入 `TEAM_COLLAB_DISPATCH_LEAF=1`，在 `agent.open.before` 剥离嵌套派发工具并拦截 `bot_dispatch_agent` 调用（记录 `bot.dispatch.leaf_blocked`）。`LAZY_TOOL_CONFIG` 仅放行安全相对路径，拒绝 `..`、前导斜杠、控制字符与 shell 元字符。
-- **权限守卫顺序**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。
+- **权限守卫顺序与 `maxToolCalls` 拦截边界**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。当预设配置 `maxToolCalls`（`review` 默认 `25`）时，预算控制由三部分组成：(1) 创建与 `agent.open.before` 注入 `[Tool Call Budget]` system prompt 硬约束；(2) `agent.permission.before` 汇总已拦截次数、宿主快照 `sessionMetrics`（`Tool calls`）与历史回合 timeline 计数并在超限时拦截；(3) `agent.turn.after` 从 timeline 累计本回合真实 `tool_call` 数并在超限时记录 `bot.dispatch.readonly_blocked` 告警。由于 `@getpaseo/plugin` 宿主 SDK 不提供逐工具 `agent.tool.before` 事件，对 `full-access` 或免审批只读工具（不触发 `agent.permission.before`），插件无法在单回合中途强行中断，依赖 prompt 约束与回合结束后累计计数审计/拦截后续回合。
 
 ### 9.6 11 类路由与派发守卫审计事件
 

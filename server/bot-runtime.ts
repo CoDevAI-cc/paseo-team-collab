@@ -47,6 +47,10 @@ import {
 import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import {
+  appendToolCallBudgetSystemPrompt,
+  clearDispatchToolCallBudget,
+} from "./dispatch-guards.js";
+import {
   applySameProviderModelSwitch,
   type ModelRouter,
   type ProviderParamAdaptResult,
@@ -117,6 +121,7 @@ import {
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
+  resolveDefaultFirstByteTimeoutSec,
   resolveEffectiveTaskAutoArchiveHours,
   resolveEvolutionProposalRelPath,
   resolveEvolutionRiskTier,
@@ -1279,34 +1284,53 @@ export class BotRuntime {
       let handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null = null;
       let appliedMode: string | undefined;
       let lastModeErr: unknown;
-      for (let i = 0; i < modeCandidates.length; i += 1) {
-        const candidateMode = modeCandidates[i];
-        const attemptDecision: AgentRoutingMetadata = { ...decision };
-        if (candidateMode) {
-          attemptDecision.modeId = candidateMode;
-        } else {
-          delete attemptDecision.modeId;
-        }
-        try {
-          handle = await paseo.agents.create({
-            ...baseRequest,
-            metadata: {
-              ...baseMetadata,
-              [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
-            },
-            config: {
-              provider: decision.actualProvider,
-              ...(candidateMode ? { modeId: candidateMode } : {}),
-              ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
-            },
-          });
-          appliedMode = candidateMode;
-          break;
-        } catch (err) {
-          if (!candidateMode || !isUnsupportedModeError(err) || i === modeCandidates.length - 1) {
-            throw err;
+      const reservationKey = this.routingFailover
+        ? `pending:managed:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+        : null;
+      if (reservationKey && this.routingFailover) {
+        this.routingFailover.acquireConcurrencySlot(reservationKey, decision.actualProvider, {
+          enforceLimit: false,
+        });
+      }
+      try {
+        for (let i = 0; i < modeCandidates.length; i += 1) {
+          const candidateMode = modeCandidates[i];
+          const attemptDecision: AgentRoutingMetadata = { ...decision };
+          if (candidateMode) {
+            attemptDecision.modeId = candidateMode;
+          } else {
+            delete attemptDecision.modeId;
           }
-          lastModeErr = err;
+          try {
+            handle = await paseo.agents.create({
+              ...baseRequest,
+              metadata: {
+                ...baseMetadata,
+                [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
+              },
+              config: {
+                provider: decision.actualProvider,
+                ...(candidateMode ? { modeId: candidateMode } : {}),
+                ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
+              },
+            });
+            appliedMode = candidateMode;
+            break;
+          } catch (err) {
+            if (!candidateMode || !isUnsupportedModeError(err) || i === modeCandidates.length - 1) {
+              throw err;
+            }
+            lastModeErr = err;
+          }
+        }
+        if (handle && reservationKey && this.routingFailover) {
+          this.routingFailover.transferConcurrencySlot(reservationKey, handle.id, {
+            snapshot: handle.current?.(),
+          });
+        }
+      } finally {
+        if (!handle && reservationKey && this.routingFailover) {
+          this.routingFailover.releaseConcurrencySlot(reservationKey);
         }
       }
       if (!handle) {
@@ -1346,6 +1370,7 @@ export class BotRuntime {
           bot,
           paseo: paseo as never,
           triggerSource: params.triggerSource ?? "manual",
+          leaf: false,
           fallbackDefaultProvider: normalizedBotSpec,
           ...(triedProviders.length > 0 ? { excludeProviders: triedProviders } : {}),
           ...(plannedProvider ? { plannedProviderOverride: plannedProvider } : {}),
@@ -1381,45 +1406,76 @@ export class BotRuntime {
             ? bot.thinkingOptionId
             : undefined);
 
+        const reservationKey = this.routingFailover
+          ? `pending:managed:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+          : null;
+        if (
+          reservationKey &&
+          this.routingFailover &&
+          !this.routingFailover.acquireConcurrencySlot(reservationKey, providerSpec)
+        ) {
+          triedProviders.push(providerSpec);
+          if (hop === 2) {
+            throw new Error(
+              `Routing concurrency limit reached for all managed thread candidates (${triedProviders.join(", ")}).`,
+            );
+          }
+          continue;
+        }
         let handle: Awaited<ReturnType<NonNullable<PaseoApi["agents"]>["create"]>> | null = null;
         let appliedMode: string | undefined;
         let modeErr: unknown = null;
-        for (let i = 0; i < modeCandidates.length; i += 1) {
-          const candidateMode = modeCandidates[i];
-          const attemptDecision: AgentRoutingMetadata = {
-            ...routeRes.decision,
-            plannedProvider,
-            fallbackUsed: hop > 0 ? true : routeRes.decision.fallbackUsed,
-            failoverHops: hop,
-            relayDepth: routeRes.decision.relayDepth ?? 0,
-            firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
-          };
-          if (candidateMode) {
-            attemptDecision.modeId = candidateMode;
-          } else {
-            delete attemptDecision.modeId;
-          }
-          try {
-            handle = await paseo.agents.create({
-              ...baseRequest,
-              metadata: {
-                ...baseMetadata,
-                [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
-              },
-              config: {
-                provider: providerSpec,
-                ...(candidateMode ? { modeId: candidateMode } : {}),
-                ...(thinkingOptionId ? { thinkingOptionId } : {}),
-              },
-            });
-            appliedMode = candidateMode;
-            break;
-          } catch (err) {
-            if (!candidateMode || !isUnsupportedModeError(err) || i === modeCandidates.length - 1) {
-              modeErr = err;
-              break;
+        try {
+          for (let i = 0; i < modeCandidates.length; i += 1) {
+            const candidateMode = modeCandidates[i];
+            const attemptDecision: AgentRoutingMetadata = {
+              ...routeRes.decision,
+              plannedProvider,
+              fallbackUsed: hop > 0 ? true : routeRes.decision.fallbackUsed,
+              failoverHops: hop,
+              relayDepth: routeRes.decision.relayDepth ?? 0,
+              firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
+            };
+            if (candidateMode) {
+              attemptDecision.modeId = candidateMode;
+            } else {
+              delete attemptDecision.modeId;
             }
-            modeErr = err;
+            try {
+              handle = await paseo.agents.create({
+                ...baseRequest,
+                metadata: {
+                  ...baseMetadata,
+                  [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptDecision),
+                },
+                config: {
+                  provider: providerSpec,
+                  ...(candidateMode ? { modeId: candidateMode } : {}),
+                  ...(thinkingOptionId ? { thinkingOptionId } : {}),
+                },
+              });
+              appliedMode = candidateMode;
+              break;
+            } catch (err) {
+              if (
+                !candidateMode ||
+                !isUnsupportedModeError(err) ||
+                i === modeCandidates.length - 1
+              ) {
+                modeErr = err;
+                break;
+              }
+              modeErr = err;
+            }
+          }
+          if (handle && reservationKey && this.routingFailover) {
+            this.routingFailover.transferConcurrencySlot(reservationKey, handle.id, {
+              snapshot: handle.current?.(),
+            });
+          }
+        } finally {
+          if (!handle && reservationKey && this.routingFailover) {
+            this.routingFailover.releaseConcurrencySlot(reservationKey);
           }
         }
 
@@ -5439,10 +5495,13 @@ export class BotRuntime {
     ) {
       return;
     }
-    const timeoutSec = activeRouting?.firstByteTimeoutSec ?? 60;
+    const timeoutSec =
+      activeRouting?.firstByteTimeoutSec ??
+      resolveDefaultFirstByteTimeoutSec(activeRouting?.presetId);
     this.routingFailover.watchFirstByte({
       agentId: params.thread.agentId,
       timeoutSec,
+      presetId: activeRouting?.presetId ?? null,
       paseo: params.paseo as never,
       onTimeout: async () => {
         this.routingFailover?.getCircuitBreaker().recordFailure(currentProvider, {
@@ -5655,6 +5714,8 @@ export class BotRuntime {
         archivedOldAgent = true;
         await oldRef.archive().catch(() => {});
       }
+      this.routingFailover?.releaseConcurrencySlot(input.sourceAgentId);
+      clearDispatchToolCallBudget(input.sourceAgentId);
       this.modelRouter.forgetActiveRouting(input.sourceAgentId);
 
       const nextRelayDepth = isExplicitSwitch
@@ -6086,6 +6147,8 @@ export class BotRuntime {
         if (typeof oldRef?.archive === "function") {
           await oldRef.archive().catch(() => {});
         }
+        this.routingFailover?.releaseConcurrencySlot(input.agentId);
+        clearDispatchToolCallBudget(input.agentId);
         this.modelRouter?.forgetActiveRouting(input.agentId);
       };
 
@@ -6129,6 +6192,20 @@ export class BotRuntime {
         }
 
         const nextProvider = routeRes.decision.actualProvider;
+        const reservationKey = this.routingFailover
+          ? `pending:relay:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+          : null;
+        if (
+          reservationKey &&
+          this.routingFailover &&
+          !this.routingFailover.acquireConcurrencySlot(reservationKey, nextProvider)
+        ) {
+          triedProviders.push(nextProvider);
+          if (nextHop >= endHop) {
+            return { relayed: false, reason: "create_failed" };
+          }
+          continue;
+        }
         const headline = redactSecrets(
           input.headlineOverride?.trim() ||
             formatRoutingRelayHeadline(plannedProvider, nextProvider, input.reason),
@@ -6143,6 +6220,10 @@ export class BotRuntime {
           recentTurns,
           headlineOverride: headline,
         });
+        const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
+          cleanSystemPrompt || undefined,
+          routeRes.decision.maxToolCalls,
+        );
 
         let created: { id: string } | null = null;
         let appliedMode: string | undefined;
@@ -6184,7 +6265,7 @@ export class BotRuntime {
                   ...(routeRes.adapted.thinkingOptionId
                     ? { thinkingOptionId: routeRes.adapted.thinkingOptionId }
                     : {}),
-                  ...(cleanSystemPrompt ? { systemPrompt: cleanSystemPrompt } : {}),
+                  ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
                 },
                 prompt: relayPrompt,
                 background: false,
@@ -6213,7 +6294,15 @@ export class BotRuntime {
               lastErr = err;
             }
           }
+          if (created && reservationKey && this.routingFailover) {
+            this.routingFailover.transferConcurrencySlot(reservationKey, created.id, {
+              snapshot: (created as { current?: () => unknown }).current?.(),
+            });
+          }
         } finally {
+          if (!created && reservationKey && this.routingFailover) {
+            this.routingFailover.releaseConcurrencySlot(reservationKey);
+          }
           this.botTaskService?.endPluginDispatchCreate(workspaceId);
         }
 
@@ -6559,6 +6648,7 @@ export class BotRuntime {
       tierOverride: input.tier ?? null,
       explicitThinkingOptionId: input.thinkingOptionId ?? null,
       triggerSource: input.triggerSource ?? "manual",
+      excludeAgentId: targetAgentId,
       ...(isManagedBotThread ? { leaf: false } : {}),
       ...preservedMetaOverrides,
       fallbackDefaultProvider: currentProvider || normalizedBotSpec,

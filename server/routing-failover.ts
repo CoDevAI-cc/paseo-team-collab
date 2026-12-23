@@ -1,7 +1,9 @@
 import {
+  DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
   formatAcceptanceCriteriaForPrompt,
   formatRoutingRelayHeadline,
   parseAgentRoutingMetadata,
+  resolveDefaultFirstByteTimeoutSec,
   splitBotProviderSpec,
   type BotTaskAcceptanceCriterionInput,
   type BotTaskDeliverable,
@@ -980,6 +982,7 @@ export interface WatchAgentLike {
 export interface RoutingFailoverManagerOptions {
   readonly circuitBreaker?: ProviderCircuitBreaker;
   readonly getCircuitBreakerSettings?: () => RoutingCircuitBreakerSettings | undefined;
+  readonly getProviderConcurrencyLimits?: () => Readonly<Record<string, number>> | undefined;
   readonly now?: () => number;
   readonly probeTimeoutMs?: number;
 }
@@ -1098,24 +1101,66 @@ function hasTurnProgressEvidence(snapshotRaw: unknown, timelineRaw: unknown): bo
   return false;
 }
 
+const MAX_RECENT_COMPLETED_TURNS = 500;
+
+function hasCompletedFirstTurnSnapshot(snapshotRaw: unknown): boolean {
+  if (!isRecord(snapshotRaw)) {
+    return false;
+  }
+  const snap = isRecord(snapshotRaw.agent) ? snapshotRaw.agent : snapshotRaw;
+  if (snap.archivedAt) {
+    return true;
+  }
+  const status = typeof snap.status === "string" ? snap.status.trim().toLowerCase() : "";
+  if (status === "closed") {
+    return true;
+  }
+  if (status === "initializing" || status === "running") {
+    return false;
+  }
+  if (snap.activeTurn !== undefined && snap.activeTurn !== null) {
+    return false;
+  }
+  if (
+    snap.lastUsage !== undefined &&
+    snap.lastUsage !== null &&
+    typeof snap.lastUsage === "object"
+  ) {
+    return true;
+  }
+  if (typeof snap.lastError === "string" && snap.lastError.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
 /** Manages first-byte timeout watchdogs, in-flight relay deduplication, and bounded relayDepth tracking. */
 export class RoutingFailoverManager {
   private readonly circuitBreaker: ProviderCircuitBreaker;
+  private readonly getProviderConcurrencyLimits: () => Readonly<Record<string, number>>;
+  private readonly now: () => number;
   private readonly watches = new Map<string, WatchEntry>();
   private readonly inFlightRelays = new Set<string>();
   private readonly relayDepthByAgentId = new Map<string, number>();
   private readonly relayDepthByThreadId = new Map<string, number>();
+  private readonly activeConcurrencyByAgentId = new Map<string, string>();
+  private readonly concurrencyAcquiredAtByAgentId = new Map<string, number>();
+  private readonly concurrencyCountByProvider = new Map<string, number>();
+  private readonly recentCompletedTurns = new Map<string, number>();
   private readonly probeTimeoutMs: number;
   private nextWatchToken = 1;
   private disposed = false;
 
   constructor(options?: RoutingFailoverManagerOptions) {
+    this.now = options?.now ?? (() => Date.now());
     this.circuitBreaker =
       options?.circuitBreaker ??
       new ProviderCircuitBreaker({
         now: options?.now,
         getSettings: options?.getCircuitBreakerSettings,
       });
+    this.getProviderConcurrencyLimits = () =>
+      options?.getProviderConcurrencyLimits?.() ?? DEFAULT_PROVIDER_CONCURRENCY_LIMITS;
     this.probeTimeoutMs =
       typeof options?.probeTimeoutMs === "number" && Number.isFinite(options.probeTimeoutMs)
         ? Math.max(1, Math.trunc(options.probeTimeoutMs))
@@ -1124,6 +1169,170 @@ export class RoutingFailoverManager {
 
   getCircuitBreaker(): ProviderCircuitBreaker {
     return this.circuitBreaker;
+  }
+
+  getConcurrencyLimit(providerSpec: string | null | undefined): number | null {
+    const key = normalizeCircuitProviderKey(providerSpec);
+    if (!key) {
+      return null;
+    }
+    const limits = this.getProviderConcurrencyLimits();
+    for (const [rawKey, rawLimit] of Object.entries(limits)) {
+      if (
+        rawKey.trim().toLowerCase() === key &&
+        typeof rawLimit === "number" &&
+        Number.isFinite(rawLimit)
+      ) {
+        return Math.max(1, Math.trunc(rawLimit));
+      }
+    }
+    return null;
+  }
+
+  getInFlightCount(providerSpec: string | null | undefined): number {
+    const key = normalizeCircuitProviderKey(providerSpec);
+    if (!key) {
+      return 0;
+    }
+    return this.concurrencyCountByProvider.get(key) ?? 0;
+  }
+
+  hasConcurrencyCapacity(
+    providerSpec: string | null | undefined,
+    excludeAgentId?: string | null,
+  ): boolean {
+    const key = normalizeCircuitProviderKey(providerSpec);
+    if (!key) {
+      return true;
+    }
+    const limit = this.getConcurrencyLimit(key);
+    if (limit === null) {
+      return true;
+    }
+    let active = this.concurrencyCountByProvider.get(key) ?? 0;
+    const cleanExclude = excludeAgentId?.trim();
+    if (cleanExclude && this.activeConcurrencyByAgentId.get(cleanExclude) === key) {
+      active = Math.max(0, active - 1);
+    }
+    return active < limit;
+  }
+
+  private recordCompletedTurnTimestamp(agentId: string, endedAtMs: number): void {
+    const cleanId = agentId.trim();
+    if (!cleanId) return;
+    if (this.recentCompletedTurns.has(cleanId)) {
+      this.recentCompletedTurns.delete(cleanId);
+    } else if (this.recentCompletedTurns.size >= MAX_RECENT_COMPLETED_TURNS) {
+      const oldestKey = this.recentCompletedTurns.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.recentCompletedTurns.delete(oldestKey);
+      }
+    }
+    this.recentCompletedTurns.set(cleanId, endedAtMs);
+  }
+
+  onTurnStart(agentId: string | null | undefined, providerSpec?: string | null): void {
+    const cleanId = agentId?.trim();
+    if (!cleanId || this.disposed) {
+      return;
+    }
+    this.recentCompletedTurns.delete(cleanId);
+    if (providerSpec?.trim()) {
+      this.acquireConcurrencySlot(cleanId, providerSpec, { enforceLimit: false });
+    }
+  }
+
+  onTurnEnd(agentId: string | null | undefined, endedAtMs?: number): boolean {
+    const cleanId = agentId?.trim();
+    if (!cleanId) {
+      return false;
+    }
+    this.markProgress(cleanId);
+    this.recordCompletedTurnTimestamp(
+      cleanId,
+      typeof endedAtMs === "number" && Number.isFinite(endedAtMs) ? endedAtMs : this.now(),
+    );
+    return this.releaseConcurrencySlot(cleanId);
+  }
+
+  acquireConcurrencySlot(
+    agentId: string | null | undefined,
+    providerSpec: string | null | undefined,
+    options?: { enforceLimit?: boolean },
+  ): boolean {
+    const cleanId = agentId?.trim();
+    const key = normalizeCircuitProviderKey(providerSpec);
+    if (!cleanId || !key || this.disposed) {
+      return false;
+    }
+    const prevKey = this.activeConcurrencyByAgentId.get(cleanId);
+    if (prevKey === key) {
+      return true;
+    }
+    if (options?.enforceLimit !== false && !this.hasConcurrencyCapacity(key, cleanId)) {
+      return false;
+    }
+    if (prevKey) {
+      this.releaseConcurrencySlot(cleanId);
+    }
+    this.activeConcurrencyByAgentId.set(cleanId, key);
+    this.concurrencyAcquiredAtByAgentId.set(cleanId, this.now());
+    this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
+    return true;
+  }
+
+  transferConcurrencySlot(
+    fromAgentId: string | null | undefined,
+    toAgentId: string | null | undefined,
+    options?: { snapshot?: unknown },
+  ): boolean {
+    const cleanFrom = fromAgentId?.trim();
+    const cleanTo = toAgentId?.trim();
+    if (!cleanFrom || !cleanTo || this.disposed) {
+      return false;
+    }
+    const key = this.activeConcurrencyByAgentId.get(cleanFrom);
+    if (!key) {
+      return false;
+    }
+    if (cleanFrom === cleanTo) {
+      return true;
+    }
+    const acquiredAtMs = this.concurrencyAcquiredAtByAgentId.get(cleanFrom) ?? 0;
+    const completedAtMs = this.recentCompletedTurns.get(cleanTo);
+    if (
+      (completedAtMs !== undefined && completedAtMs >= acquiredAtMs) ||
+      hasCompletedFirstTurnSnapshot(options?.snapshot)
+    ) {
+      this.releaseConcurrencySlot(cleanFrom);
+      return false;
+    }
+    this.releaseConcurrencySlot(cleanFrom);
+    this.releaseConcurrencySlot(cleanTo);
+    this.activeConcurrencyByAgentId.set(cleanTo, key);
+    this.concurrencyAcquiredAtByAgentId.set(cleanTo, acquiredAtMs || this.now());
+    this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
+    return true;
+  }
+
+  releaseConcurrencySlot(agentId: string | null | undefined): boolean {
+    const cleanId = agentId?.trim();
+    if (!cleanId) {
+      return false;
+    }
+    const key = this.activeConcurrencyByAgentId.get(cleanId);
+    if (!key) {
+      return false;
+    }
+    this.activeConcurrencyByAgentId.delete(cleanId);
+    this.concurrencyAcquiredAtByAgentId.delete(cleanId);
+    const next = (this.concurrencyCountByProvider.get(key) ?? 1) - 1;
+    if (next <= 0) {
+      this.concurrencyCountByProvider.delete(key);
+    } else {
+      this.concurrencyCountByProvider.set(key, next);
+    }
+    return true;
   }
 
   private setBoundedDepth(map: Map<string, number>, key: string, depth: number): void {
@@ -1203,6 +1412,7 @@ export class RoutingFailoverManager {
   watchFirstByte(params: {
     agentId: string;
     timeoutSec?: number | null;
+    presetId?: string | null;
     paseo: WatchAgentLike | null | undefined;
     onTimeout: () => Promise<void> | void;
   }): void {
@@ -1215,7 +1425,7 @@ export class RoutingFailoverManager {
     const effectiveSec =
       typeof params.timeoutSec === "number" && Number.isFinite(params.timeoutSec)
         ? params.timeoutSec
-        : 60;
+        : resolveDefaultFirstByteTimeoutSec(params.presetId);
     const timeoutMs = Math.max(1_000, Math.trunc(effectiveSec * 1000));
     const token = this.nextWatchToken++;
 
@@ -1306,6 +1516,8 @@ export class RoutingFailoverManager {
     if (!cleanId) return;
     this.clearWatch(cleanId);
     this.relayDepthByAgentId.delete(cleanId);
+    this.recordCompletedTurnTimestamp(cleanId, this.now());
+    this.releaseConcurrencySlot(cleanId);
   }
 
   dispose(): void {
@@ -1318,5 +1530,9 @@ export class RoutingFailoverManager {
     this.inFlightRelays.clear();
     this.relayDepthByAgentId.clear();
     this.relayDepthByThreadId.clear();
+    this.activeConcurrencyByAgentId.clear();
+    this.concurrencyAcquiredAtByAgentId.clear();
+    this.concurrencyCountByProvider.clear();
+    this.recentCompletedTurns.clear();
   }
 }

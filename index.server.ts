@@ -22,7 +22,11 @@ import {
 } from "./server/decision-proxy.js";
 import {
   applyDispatchOpenBeforeGuard,
+  beginDispatchToolCallTurn,
+  clearDispatchToolCallBudget,
   evaluateReadonlyDispatchPermissionGuard,
+  extractObservedToolCallCountFromSnapshot,
+  recordObservedTurnToolCalls,
 } from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
@@ -1036,10 +1040,12 @@ export default function contribute(
   const routingFailover = new RoutingFailoverManager({
     circuitBreaker,
     getCircuitBreakerSettings: () => cachedSettings.modelRouting?.circuitBreaker,
+    getProviderConcurrencyLimits: () => cachedSettings.modelRouting?.providerConcurrencyLimits,
   });
   const modelRouter = new ModelRouter({
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     circuitBreaker,
+    routingFailover,
   });
   const routingEscalation = new RoutingEscalationService({
     botStore,
@@ -3573,6 +3579,7 @@ export default function contribute(
         let agentLabels: Readonly<Record<string, string | undefined>> | null =
           (payload.agent as { labels?: Readonly<Record<string, string | undefined>> }).labels ??
           null;
+        let observedToolCallCount: number | undefined;
         if (effectivePaseo?.agents?.ref) {
           try {
             const snap = effectivePaseo.agents.ref(payload.agent.id).current?.() ?? null;
@@ -3582,6 +3589,7 @@ export default function contribute(
             if (!agentLabels && snap?.labels) {
               agentLabels = snap.labels;
             }
+            observedToolCallCount = extractObservedToolCallCountFromSnapshot(snap);
           } catch {
             // Ignore optional cached snapshot read
           }
@@ -3592,6 +3600,7 @@ export default function contribute(
           usageLedger,
           agentMetadata: agentMeta,
           agentLabels,
+          observedToolCallCount,
         });
         if (readonlyDecision) {
           blockedByGuard = true;
@@ -3925,6 +3934,10 @@ export default function contribute(
     if (agent.cwd) {
       usageLedger.registerRepoDirectory(agent.cwd);
     }
+    beginDispatchToolCallTurn(agent.id);
+    const turnRoutingMeta =
+      modelRouter.getActiveRouting(agent.id) ?? parseAgentRoutingMetadata(agent.metadata);
+    routingFailover.onTurnStart(agent.id, turnRoutingMeta?.actualProvider);
 
     let baselineUsage = undefined;
     if (context.paseo?.agents?.ref) {
@@ -3992,7 +4005,7 @@ export default function contribute(
     ) {
       return;
     }
-    routingFailover.markProgress(agent.id);
+    routingFailover.onTurnEnd(agent.id);
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
     if (!isManagedBot && agent.background) {
       if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
@@ -4150,6 +4163,19 @@ export default function contribute(
         effectiveCwd,
         workspaceRemoteUrls.length > 0 ? { workspaceRemoteUrls } : undefined,
       );
+      const effectiveTurnRoutingMeta =
+        parseAgentRoutingMetadata(snapMetadata ?? agent.metadata) ??
+        modelRouter.getActiveRouting(agent.id);
+      if (effectiveTurnRoutingMeta?.maxToolCalls !== undefined) {
+        recordObservedTurnToolCalls({
+          agentId: agent.id,
+          turnId,
+          toolCallCount: artifacts.toolCallCount,
+          maxToolCalls: effectiveTurnRoutingMeta.maxToolCalls,
+          workspaceId: effectiveWorkspaceId ?? null,
+          usageLedger,
+        });
+      }
       const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
       if (timelineMissing) {
         console.warn(
@@ -4633,6 +4659,7 @@ export default function contribute(
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
     routingFailover.forgetAgent(agent.id);
+    clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
     void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
@@ -4653,6 +4680,7 @@ export default function contribute(
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
       routingFailover.forgetAgent(agent.id);
+      clearDispatchToolCallBudget(agent.id);
       modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);

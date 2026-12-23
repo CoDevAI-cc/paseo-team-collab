@@ -62,37 +62,105 @@ export const RoutingFallbackCandidateSchema = z.object({
 });
 export type RoutingFallbackCandidate = z.infer<typeof RoutingFallbackCandidateSchema>;
 
-export const RoutingPresetSchema = z.object({
-  id: z.string().trim().min(1).max(64),
-  tier: RoutingTierSchema.catch("standard").default("standard"),
-  primary: z.string().trim().min(1).max(160).optional().catch(undefined),
-  thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
-  fallbackChain: z
-    .array(RoutingFallbackCandidateSchema)
-    .max(16)
-    .catch(() => [])
-    .default(() => []),
-  escalationTarget: z.string().trim().min(1).max(160).optional().catch(undefined),
-  readonly: z.boolean().catch(false).default(false),
-  leaf: z.boolean().catch(true).default(true),
-  lazyToolConfig: z.string().trim().min(1).max(128).optional().catch(undefined),
-  requiredCaps: z
-    .array(RoutingCapabilityRequirementSchema)
-    .max(8)
-    .catch(() => [])
-    .default(() => []),
-  heterogeneous: z.boolean().catch(false).default(false),
-  firstByteTimeoutSec: z.number().int().min(5).max(600).catch(60).default(60),
-  stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
+export const DEFAULT_PROVIDER_CONCURRENCY_LIMITS: Readonly<Record<string, number>> = Object.freeze({
+  pi: 2,
 });
+
+export function resolveDefaultFirstByteTimeoutSec(presetId?: string | null): number {
+  return presetId?.trim() === "review" ? 45 : 60;
+}
+
+export const RoutingPresetSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    tier: RoutingTierSchema.catch("standard").default("standard"),
+    primary: z.string().trim().min(1).max(160).optional().catch(undefined),
+    preferredModels: z.array(z.string().trim().min(1).max(160)).max(16).optional().catch(undefined),
+    thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
+    fallbackChain: z
+      .array(RoutingFallbackCandidateSchema)
+      .max(16)
+      .catch(() => [])
+      .default(() => []),
+    disallowedFallbacks: z
+      .array(z.string().trim().min(1).max(160))
+      .max(16)
+      .optional()
+      .catch(undefined),
+    escalationTarget: z.string().trim().min(1).max(160).optional().catch(undefined),
+    readonly: z.boolean().catch(false).default(false),
+    leaf: z.boolean().catch(true).default(true),
+    lazyToolConfig: z.string().trim().min(1).max(128).optional().catch(undefined),
+    requiredCaps: z
+      .array(RoutingCapabilityRequirementSchema)
+      .max(8)
+      .catch(() => [])
+      .default(() => []),
+    heterogeneous: z.boolean().catch(false).default(false),
+    firstByteTimeoutSec: z.number().int().min(5).max(600).optional().catch(undefined),
+    maxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+    stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
+  })
+  .overwrite((preset) => normalizeRoutingPresetDefaults(preset));
 export type RoutingPreset = z.infer<typeof RoutingPresetSchema>;
+
+function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
+  const defaultPreset = DEFAULT_ROUTING_PRESETS[preset.id];
+  if (!defaultPreset) {
+    return {
+      ...preset,
+      firstByteTimeoutSec:
+        preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id),
+    };
+  }
+
+  const isUntouchedLegacyReview =
+    preset.id === "review" &&
+    (preset.firstByteTimeoutSec === undefined || preset.firstByteTimeoutSec === 60) &&
+    preset.primary === undefined &&
+    preset.preferredModels === undefined &&
+    preset.maxToolCalls === undefined &&
+    preset.disallowedFallbacks === undefined &&
+    (!preset.fallbackChain || preset.fallbackChain.length === 0);
+
+  const firstByteTimeoutSec = isUntouchedLegacyReview
+    ? defaultPreset.firstByteTimeoutSec
+    : (preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id));
+
+  const fallbackChain = isUntouchedLegacyReview
+    ? defaultPreset.fallbackChain.map((cand) => ({ ...cand }))
+    : preset.fallbackChain;
+
+  let preferredModels = preset.preferredModels;
+  if (preferredModels === undefined && defaultPreset.preferredModels) {
+    preferredModels = [...defaultPreset.preferredModels];
+  }
+
+  const maxToolCalls =
+    preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset.maxToolCalls;
+
+  let disallowedFallbacks = preset.disallowedFallbacks;
+  if (disallowedFallbacks === undefined && defaultPreset.disallowedFallbacks) {
+    disallowedFallbacks = [...defaultPreset.disallowedFallbacks];
+  }
+
+  return {
+    ...preset,
+    ...(preferredModels !== undefined ? { preferredModels } : {}),
+    fallbackChain,
+    ...(disallowedFallbacks !== undefined ? { disallowedFallbacks } : {}),
+    firstByteTimeoutSec,
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+  };
+}
 
 export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
   return {
     plan: {
       id: "plan",
       tier: "plan",
-      fallbackChain: [],
+      preferredModels: ["gemini-4-neon"],
+      fallbackChain: [{ provider: "orchestrator-neon", strategy: "tier_down" }],
       readonly: false,
       leaf: true,
       requiredCaps: [],
@@ -103,7 +171,8 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     architect: {
       id: "architect",
       tier: "plan",
-      fallbackChain: [],
+      preferredModels: ["gemini-4-neon"],
+      fallbackChain: [{ provider: "orchestrator-neon", strategy: "tier_down" }],
       readonly: false,
       leaf: true,
       requiredCaps: [],
@@ -114,16 +183,20 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     review: {
       id: "review",
       tier: "review",
-      fallbackChain: [],
+      preferredModels: ["pi/custom/glm-5.4"],
+      fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+      disallowedFallbacks: ["orchestrator-neon"],
       readonly: true,
       leaf: true,
       requiredCaps: [],
       heterogeneous: true,
-      firstByteTimeoutSec: 60,
+      firstByteTimeoutSec: 45,
+      maxToolCalls: 25,
     },
     impl: {
       id: "impl",
       tier: "standard",
+      preferredModels: ["gemini-4-hydrogen"],
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -230,6 +303,10 @@ export const HostModelRoutingSettingsSchema = z.object({
   })).default(() => ({ ...DEFAULT_ESCALATION_SETTINGS })),
   allowHeterogeneousDegradation: z.boolean().catch(true).default(true),
   autoRolloverPrimaryThreads: z.boolean().catch(true).default(true),
+  providerConcurrencyLimits: z
+    .record(z.string().trim().min(1).max(64), z.number().int().min(1).max(100).catch(2))
+    .catch(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS }))
+    .default(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS })),
 });
 export type HostModelRoutingSettings = z.infer<typeof HostModelRoutingSettingsSchema>;
 
@@ -243,6 +320,7 @@ export function cloneDefaultHostModelRoutingSettings(): HostModelRoutingSettings
     escalation: { ...DEFAULT_ESCALATION_SETTINGS },
     allowHeterogeneousDegradation: true,
     autoRolloverPrimaryThreads: true,
+    providerConcurrencyLimits: { ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS },
   };
 }
 
@@ -252,8 +330,14 @@ export const DEFAULT_HOST_MODEL_ROUTING_SETTINGS: Readonly<HostModelRoutingSetti
 export const BotRoutingPresetOverrideSchema = z.object({
   tier: RoutingTierSchema.optional().catch(undefined),
   primary: z.string().trim().min(1).max(160).optional().catch(undefined),
+  preferredModels: z.array(z.string().trim().min(1).max(160)).max(16).optional().catch(undefined),
   thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
   fallbackChain: z.array(RoutingFallbackCandidateSchema).max(16).optional().catch(undefined),
+  disallowedFallbacks: z
+    .array(z.string().trim().min(1).max(160))
+    .max(16)
+    .optional()
+    .catch(undefined),
   escalationTarget: z.string().trim().min(1).max(160).optional().catch(undefined),
   readonly: z.boolean().optional().catch(undefined),
   leaf: z.boolean().optional().catch(undefined),
@@ -261,6 +345,7 @@ export const BotRoutingPresetOverrideSchema = z.object({
   requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional().catch(undefined),
   heterogeneous: z.boolean().optional().catch(undefined),
   firstByteTimeoutSec: z.number().int().min(5).max(600).optional().catch(undefined),
+  maxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
   stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
 });
 export type BotRoutingPresetOverride = z.infer<typeof BotRoutingPresetOverrideSchema>;
@@ -308,6 +393,7 @@ export const AgentRoutingMetadataSchema = z.object({
   relayFromThreadId: z.string().trim().min(1).max(160).optional(),
   failoverHops: z.number().int().min(0).max(4).optional(),
   firstByteTimeoutSec: z.number().int().min(5).max(600).optional(),
+  maxToolCalls: z.number().int().min(1).max(500).optional(),
   escalationMode: RoutingEscalationModeSchema.optional(),
   escalationSource: z.string().trim().min(1).max(64).optional(),
   switchedFromProvider: z.string().trim().min(1).max(160).optional(),

@@ -12,6 +12,7 @@ import {
   cloneDefaultRoutingPresets,
   DEFAULT_ROUTING_PRESETS,
   HostModelRoutingSettingsSchema,
+  resolveDefaultFirstByteTimeoutSec,
   ROUTING_CAPABILITY_REQUIREMENTS,
   ROUTING_TIERS,
   type HostModelRoutingSettings,
@@ -58,19 +59,26 @@ function clonePreset(id: string, preset: RoutingPreset): RoutingPreset {
     id,
     tier: preset.tier,
     ...(preset.primary !== undefined ? { primary: preset.primary } : {}),
+    ...(preset.preferredModels !== undefined
+      ? { preferredModels: [...preset.preferredModels] }
+      : {}),
     ...(preset.thinkingOptionId !== undefined ? { thinkingOptionId: preset.thinkingOptionId } : {}),
     fallbackChain: (preset.fallbackChain ?? []).map((cand) => ({
       provider: cand.provider,
       strategy: cand.strategy,
       ...(cand.thinkingOptionId !== undefined ? { thinkingOptionId: cand.thinkingOptionId } : {}),
     })),
+    ...(preset.disallowedFallbacks !== undefined
+      ? { disallowedFallbacks: [...preset.disallowedFallbacks] }
+      : {}),
     ...(preset.escalationTarget !== undefined ? { escalationTarget: preset.escalationTarget } : {}),
     readonly: Boolean(preset.readonly),
     leaf: preset.leaf !== false,
     ...(preset.lazyToolConfig !== undefined ? { lazyToolConfig: preset.lazyToolConfig } : {}),
     requiredCaps: [...(preset.requiredCaps ?? [])],
     heterogeneous: Boolean(preset.heterogeneous),
-    firstByteTimeoutSec: preset.firstByteTimeoutSec,
+    firstByteTimeoutSec: preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(id),
+    ...(preset.maxToolCalls !== undefined ? { maxToolCalls: preset.maxToolCalls } : {}),
     ...(preset.stepDownOnPlanApprove !== undefined
       ? { stepDownOnPlanApprove: preset.stepDownOnPlanApprove }
       : {}),
@@ -120,6 +128,7 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
     },
     allowHeterogeneousDegradation: src.allowHeterogeneousDegradation !== false,
     autoRolloverPrimaryThreads: src.autoRolloverPrimaryThreads !== false,
+    providerConcurrencyLimits: { ...(src.providerConcurrencyLimits ?? { pi: 2 }) },
   };
 }
 
@@ -136,7 +145,7 @@ function buildTimeoutTextMap(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   Object.entries(presets).forEach(([id, preset]) => {
-    out[id] = String(preset.firstByteTimeoutSec);
+    out[id] = String(preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(id));
   });
   return out;
 }
@@ -371,7 +380,9 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
         return;
       }
       const preset = draft.presets[id]!;
-      const timeoutRaw = timeoutTextByPreset[id] ?? String(preset.firstByteTimeoutSec);
+      const timeoutRaw =
+        timeoutTextByPreset[id] ??
+        String(preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(id));
       const parsedTimeout = parseBoundedInt(timeoutRaw, 5, 600);
       if (parsedTimeout === null) {
         presetError = t("modelRouting.validationTimeout", { preset: id });
@@ -414,8 +425,14 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
         id,
         tier: preset.tier,
         ...(primary ? { primary } : {}),
+        ...(preset.preferredModels !== undefined
+          ? { preferredModels: [...preset.preferredModels] }
+          : {}),
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
         fallbackChain: normalizedChain,
+        ...(preset.disallowedFallbacks !== undefined
+          ? { disallowedFallbacks: [...preset.disallowedFallbacks] }
+          : {}),
         ...(escalationTarget ? { escalationTarget } : {}),
         readonly: Boolean(preset.readonly),
         leaf: preset.leaf !== false,
@@ -423,6 +440,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
         requiredCaps: [...preset.requiredCaps],
         heterogeneous: Boolean(preset.heterogeneous),
         firstByteTimeoutSec: parsedTimeout,
+        ...(preset.maxToolCalls !== undefined ? { maxToolCalls: preset.maxToolCalls } : {}),
         ...(stepDownOnPlanApprove ? { stepDownOnPlanApprove } : {}),
       };
     });
@@ -450,6 +468,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       },
       allowHeterogeneousDegradation: draft.allowHeterogeneousDegradation,
       autoRolloverPrimaryThreads: draft.autoRolloverPrimaryThreads,
+      providerConcurrencyLimits: draft.providerConcurrencyLimits,
     };
 
     const parsed = HostModelRoutingSettingsSchema.safeParse(candidate);
@@ -498,7 +517,8 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   );
 
   const activeTimeoutText =
-    timeoutTextByPreset[activePresetId] ?? String(activePreset.firstByteTimeoutSec);
+    timeoutTextByPreset[activePresetId] ??
+    String(activePreset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(activePresetId));
 
   return (
     <SettingsSection title={t("modelRouting.sectionTitle")} info={t("modelRouting.sectionInfo")}>
