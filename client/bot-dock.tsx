@@ -32,6 +32,7 @@ import {
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotGraph,
+  openHostBotTasks,
   openHostBotWorkbench,
   publishSharedBotSummaries,
   subscribeOpenBotInbox,
@@ -1424,6 +1425,24 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               </Pressable>
 
               <Pressable
+                testID="bot-dock-menu-open-tasks"
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  openHostBotTasks({
+                    hostId: primaryCapableHost?.hostId ?? capableHosts[0]?.hostId,
+                    ...(actorMemberId ? { actorMemberId } : {}),
+                  });
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon name="ListChecks" size={14} color={theme.colors.foreground} />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {t("bots.openAllTasksAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
                 accessibilityRole="button"
                 onPress={() => {
                   setDockMenuOpen(false);
@@ -2065,6 +2084,23 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           ) : null}
         </View>
         <View style={styles.dockHeaderRight}>
+          {capableHosts.length > 0 ? (
+            <Pressable
+              testID="bot-dock-open-tasks-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.openAllTasksAction")}
+              onPress={() =>
+                openHostBotTasks({
+                  hostId: primaryCapableHost?.hostId ?? capableHosts[0]?.hostId,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                })
+              }
+              hitSlop={4}
+              style={styles.iconActionBtnPlain}
+            >
+              <Icon name="ListChecks" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
           {capableHosts.length > 0 ? (
             <Pressable
               testID="bot-dock-open-graph-btn"

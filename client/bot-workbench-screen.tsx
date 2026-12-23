@@ -54,6 +54,7 @@ import {
   getActiveTeamCollabBot,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
+  openHostBotTasks,
   setActiveTeamCollabBot,
   subscribeBotTasksChanged,
   subscribeFocusBotTask,
@@ -1396,6 +1397,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       mutation.finish();
     }
   };
+
+  const handlePopOutTasksScreen = useCallback(() => {
+    openHostBotTasks({
+      hostId: targetHostId || resolvedHostId,
+      botId,
+      ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+    });
+  }, [botId, effectiveActorMemberId, resolvedHostId, targetHostId]);
 
   if (loading) {
     return (
@@ -2967,6 +2976,28 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             <Icon name="ChevronRight" size={12} color={theme.colors.foreground} />
           </Pressable>
         ) : null}
+        {inspectorTab === "tasks" ? (
+          <Pressable
+            testID="bot-workbench-tasks-popout-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.tasksPopOutA11y")}
+            hitSlop={4}
+            onPress={handlePopOutTasksScreen}
+            style={[
+              styles.inspectorPopOutBtn,
+              webNoOutlineStyle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+            <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
+              {t("bots.tasksPopOutAction")}
+            </Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("bots.inspectorCloseA11y")}
@@ -3292,6 +3323,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onSwitchToThread={handleSwitchToTaskThread}
                 onTasksChanged={emitTeamBotsChanged}
                 onActiveTaskCountChange={handleActiveTaskCountChange}
+                onPopOutTasksScreen={layout.compact ? handlePopOutTasksScreen : undefined}
                 botDraftKey={botCountKey}
                 botDrafts={brainDraftsByBot[botCountKey]}
                 onChangeBotDraft={handleChangeBotDraft}
@@ -4568,6 +4600,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    marginLeft: 2,
+    flexShrink: 0,
+  },
+  inspectorPopOutBtn: {
+    height: 24,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    paddingHorizontal: 6,
     marginLeft: 2,
     flexShrink: 0,
   },

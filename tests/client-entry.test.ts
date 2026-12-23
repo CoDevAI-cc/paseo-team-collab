@@ -67,6 +67,7 @@ import {
 import {
   TEAM_BOT_GRAPH_SCREEN_ID,
   TEAM_BOT_LEARNING_SCREEN_ID,
+  TEAM_BOT_TASKS_SCREEN_ID,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
@@ -159,6 +160,7 @@ const EXPECTED_COMMAND_CENTER_IDS = [
   "team-collab-naming-open-settings",
   "team-collab-open-bots",
   "team-collab-open-bot-graph",
+  "team-collab-open-bot-tasks",
   "team-collab-open-bot-learning",
 ];
 
@@ -602,6 +604,68 @@ describe("index.client.tsx entry wiring", () => {
     }
   });
 
+  it("registers team-collab-bot-tasks screen, openBotTasks param sanitization, and global command", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+    });
+
+    const cleanup = contributeClient(harness.client);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      expect(TEAM_BOT_TASKS_SCREEN_ID).toBe("team-collab-bot-tasks");
+      expect(harness.registered.screens.has(TEAM_BOT_TASKS_SCREEN_ID)).toBe(true);
+
+      const tasksCmd = harness.registered.commandCenterItems.get("team-collab-open-bot-tasks");
+      expect(tasksCmd).toBeDefined();
+      if (!tasksCmd || !("onSelect" in tasksCmd) || tasksCmd.context !== "global") {
+        throw new Error("Expected team-collab-open-bot-tasks to be a global command with onSelect");
+      }
+      expect(tasksCmd.icon).toBe("ListChecks");
+      expect(tasksCmd.keywords).toEqual(
+        expect.arrayContaining(["bot", "tasks", "queue", "drift", "任务", "全部任务"]),
+      );
+
+      const openScreenSpy = vi.fn();
+      tasksCmd.onSelect({ openScreen: openScreenSpy } as unknown as Parameters<
+        typeof tasksCmd.onSelect
+      >[0]);
+      expect(openScreenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_TASKS_SCREEN_ID,
+        params: { hostId: "srv_test" },
+      });
+      const calledParams = openScreenSpy.mock.calls[0]?.[0]?.params as
+        | Record<string, string>
+        | undefined;
+      expect(calledParams?.botId).toBeUndefined();
+
+      harness.client.openScreen = openScreenSpy;
+      const hostEntry = getTeamCollabHostEntry("srv_test");
+      hostEntry?.openBotTasks?.({
+        hostId: "  srv_test  ",
+        botId: "   ",
+        direction: "outbound",
+        focusTaskId: " tsk_9 ",
+        actorMemberId: "",
+      });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_TASKS_SCREEN_ID,
+        params: {
+          hostId: "srv_test",
+          direction: "outbound",
+          focusTaskId: "tsk_9",
+        },
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
   it("registers team-collab-bot-learning screen and command center entry", async () => {
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
@@ -686,6 +750,7 @@ describe("index.client.tsx entry wiring", () => {
         TEAM_LINKS_SCREEN_ID,
         TEAM_BOT_WORKBENCH_SCREEN_ID,
         TEAM_BOT_GRAPH_SCREEN_ID,
+        TEAM_BOT_TASKS_SCREEN_ID,
         TEAM_BOT_LEARNING_SCREEN_ID,
       ]);
       expect([...harness.registered.sidebarFooterItems.keys()]).toEqual([
