@@ -3353,6 +3353,31 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 
+  listDistinctDispatchTaskIdsByTargetAgentId(targetAgentId: string, limit = 100): string[] {
+    if (this.closed || !targetAgentId.trim()) return [];
+    const safeLimit = Number.isFinite(limit) ? limit : 100;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const rows = this.db
+      .prepare(
+        `SELECT task_id
+         FROM bot_dispatches
+         WHERE target_agent_id = ?
+           AND task_id IS NOT NULL
+           AND task_id != ''
+         GROUP BY task_id
+         ORDER BY MAX(created_at) DESC, MAX(rowid) DESC
+         LIMIT ?`,
+      )
+      .all(targetAgentId.trim(), bounded) as Array<{ task_id: unknown }>;
+    const out: string[] = [];
+    for (const row of rows) {
+      if (typeof row.task_id === "string" && row.task_id.trim()) {
+        out.push(row.task_id.trim());
+      }
+    }
+    return out;
+  }
+
   listLatestDispatchesByTargetAgentIds(
     targetAgentIds: readonly string[],
   ): Map<string, BotDispatchRecord> {

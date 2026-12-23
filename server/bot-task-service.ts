@@ -618,7 +618,6 @@ export class BotTaskService {
     >;
     getPaseo?: () => PaseoApi | null | undefined;
     getHostTaskAutoArchiveHours?: () => number;
-    usageLedger?: UsageLedger | null;
     prStateProber?: PrStateProbeFn | null;
     excludeDataDir?: string;
   }) {
@@ -628,7 +627,6 @@ export class BotTaskService {
     this.getRosterMembers = deps.getRosterMembers;
     this.getPaseo = deps.getPaseo;
     this.getHostTaskAutoArchiveHours = deps.getHostTaskAutoArchiveHours;
-    this.usageLedger = deps.usageLedger ?? null;
     this.excludeDataDir = deps.excludeDataDir;
     this.defaultPrStateProber =
       deps.prStateProber ?? createPrStateProber({ excludeDataDir: this.excludeDataDir });
@@ -6304,10 +6302,7 @@ export class BotTaskService {
       ? this.memoryStore.findTaskIdsByLink("agent", parentAgentId)
       : [];
     const parentDispatchTaskIds = parentAgentId
-      ? this.memoryStore
-          .listDispatchesByTargetAgentId(parentAgentId, 20)
-          .map((d) => d.taskId)
-          .filter((id): id is string => Boolean(id))
+      ? this.memoryStore.listDistinctDispatchTaskIdsByTargetAgentId(parentAgentId, 100)
       : [];
     const parentDelegationTaskIds = parentAgentId
       ? this.memoryStore

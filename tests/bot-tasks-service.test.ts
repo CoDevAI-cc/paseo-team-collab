@@ -7655,4 +7655,68 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(memoryStore.getTask(tPermAdded.taskId)?.status).toBe("waiting");
     expect(memoryStore.getTask(tLiveMapFail.taskId)?.status).toBe("waiting");
   });
+
+  it("deduplicates parent dispatch task IDs so >20 repeated dispatches do not shadow another active task", async () => {
+    const baseMs = Date.parse("2026-12-22T15:00:00.000Z");
+    const isoOffset = (sec: number) => new Date(baseMs + sec * 1000).toISOString();
+
+    const taskB = memoryStore.createTask({
+      title: "Active task B",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: isoOffset(0),
+    });
+    const taskA = memoryStore.createTask({
+      title: "Completed task A",
+      status: "done",
+      ownerBotId: teamBot.id,
+      nowIso: isoOffset(1),
+    });
+
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_flood_b",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch_flood",
+      workspaceId: "ws-pa-flood",
+      action: "create",
+      taskId: taskB.taskId,
+      createdAt: isoOffset(0),
+    });
+    for (let i = 1; i <= 25; i += 1) {
+      memoryStore.createBotDispatch({
+        dispatchId: `dsp_flood_a_${i}`,
+        sourceBotId: teamBot.id,
+        targetAgentId: "ag_pa_dispatch_flood",
+        workspaceId: "ws-pa-flood",
+        action: "send",
+        taskId: taskA.taskId,
+        createdAt: isoOffset(i),
+      });
+    }
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_flood_null",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch_flood",
+      workspaceId: "ws-pa-flood",
+      action: "send",
+      taskId: null,
+      createdAt: isoOffset(30),
+    });
+
+    expect(
+      memoryStore.listDistinctDispatchTaskIdsByTargetAgentId("ag_pa_dispatch_flood", 100),
+    ).toEqual([taskA.taskId, taskB.taskId]);
+    expect(
+      memoryStore.listDistinctDispatchTaskIdsByTargetAgentId("ag_pa_dispatch_flood", 1),
+    ).toEqual([taskA.taskId]);
+
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_dispatch_flood_child",
+        title: "Sub-worker",
+        parentAgentId: "ag_pa_dispatch_flood",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: taskB.taskId, autoCreated: false });
+  });
 });
