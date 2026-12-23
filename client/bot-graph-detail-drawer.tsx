@@ -169,6 +169,7 @@ export function BotGraphDetailDrawer({
   const mountedRef = useRef(true);
   const taskDetailSeqRef = useRef(0);
   const prevTaskKeyRef = useRef<string | null>(null);
+  const prevActorMemberIdRef = useRef<string | null>(actorMemberId);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -186,11 +187,15 @@ export function BotGraphDetailDrawer({
   useEffect(() => {
     const seq = ++taskDetailSeqRef.current;
     const isSameTaskKey = prevTaskKeyRef.current === activeTaskKey;
+    const isSameActor = prevActorMemberIdRef.current === actorMemberId;
     prevTaskKeyRef.current = activeTaskKey;
+    prevActorMemberIdRef.current = actorMemberId;
     if (!isSameTaskKey) {
       setTaskDetail(null);
       setTaskCanEdit(false);
       setTaskDetailForKey(null);
+    } else if (!isSameActor) {
+      setTaskCanEdit(false);
     }
     if (!selectedTaskId || !hostId) {
       setLoadingTaskDetail(false);

@@ -2540,7 +2540,7 @@ describe("Decision Proxy PR-2 Confirm, Override Loop, Daily Circuit Breaker & Ha
       domain: "api",
       source: "override",
       weight: 3.0,
-      overrideCount: 1,
+      overrideCount: 0,
       riskFloor: "L2",
       status: "active",
     });
@@ -2986,5 +2986,357 @@ describe("Decision Proxy PR-2 Confirm, Override Loop, Daily Circuit Breaker & Ha
     );
     expect(res3.decision?.status).toBe("shadow");
     expect(res3.decision?.conclusion).toBe("恢复成功");
+  });
+
+  it("HIGH-1 regression: emits circuit-breaker alert strictly once at threshold and never mutates cachedSettings or other bots", async () => {
+    const botA = makeBot("bot-h1-a", "alice");
+    const botB = makeBot("bot-h1-b", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const baseNow = new Date(2026, 11, 23, 11, 0, 0, 0).getTime();
+    for (const [id, offset] of [
+      ["dec_h1_a1", 0],
+      ["dec_h1_a2", 10_000],
+      ["dec_h1_a3", 20_000],
+    ] as const) {
+      memoryStore.insertTaskDecision({
+        decisionId: id,
+        botId: botA.id,
+        ownerMemberId: "alice",
+        riskTier: "L1",
+        proxyMode: "shadow",
+        status: "shadow",
+        decidedBy: "human",
+        topic: id,
+        conclusion: "keep",
+        createdAt: new Date(baseNow + offset).toISOString(),
+      });
+    }
+
+    const sendInAppNotification = vi.fn(async () => true);
+    const makeProxy = (nowOffsetMs: number) =>
+      new DecisionProxyService({
+        botStore,
+        memoryStore,
+        usageLedger,
+        getPolicies: () => ({
+          decisionProxy: {
+            ...cloneDefaultDecisionProxyPolicy(),
+            mode: "auto_l1",
+            dailyOverrideCircuitBreaker: 2,
+          },
+        }),
+        getRosterMembers: () => ROSTER,
+        botNotifier: { sendInAppNotification },
+        getHostId: () => "host-h1",
+        now: () => baseNow + nowOffsetMs,
+      });
+
+    const proxy1 = makeProxy(30_000);
+    await proxy1.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a1",
+      overrideChoice: "c1",
+    });
+    const r2 = await proxy1.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a2",
+      overrideChoice: "c2",
+    });
+    expect(r2.circuitBreakerTripped).toBe(true);
+    expect(r2.dailyOverrideCount).toBe(2);
+    expect(r2.effectiveProxyMode).toBe("shadow");
+    expect(sendInAppNotification).toHaveBeenCalledTimes(1);
+
+    // Override #3 across a fresh DecisionProxyService instance (simulating restart) with policy.mode still "auto_l1".
+    const restartedProxy = makeProxy(60_000);
+    const r3 = await restartedProxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a3",
+      overrideChoice: "c3",
+    });
+    expect(r3.circuitBreakerTripped).toBe(true);
+    expect(r3.dailyOverrideCount).toBe(3);
+    expect(r3.effectiveProxyMode).toBe("shadow");
+    expect(sendInAppNotification).toHaveBeenCalledTimes(1);
+    const cbAudits = usageLedger
+      .queryAuditEvents({ category: "decision_proxy", limit: 50 })
+      .events.filter((e) => e.action === "decision_proxy.circuit_breaker_tripped");
+    expect(cbAudits).toHaveLength(1);
+
+    // Via contribute(): Bot A tripping does not mutate cachedSettings or affect Bot B or emit phantom policy.update audits.
+    const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-h1-srv-"));
+    try {
+      const seedStore = new BotStore({ dataDir: srvDir });
+      seedStore.upsertBot(makeBot("bot-srv-a", "alice"));
+      seedStore.upsertBot(makeBot("bot-srv-b", "alice"));
+      const seedMem = new BotMemoryStore(seedStore);
+      const nowIso = new Date().toISOString();
+      for (const [decId, botId] of [
+        ["dec_srv_a1", "bot-srv-a"],
+        ["dec_srv_a2", "bot-srv-a"],
+        ["dec_srv_b1", "bot-srv-b"],
+      ] as const) {
+        seedMem.insertTaskDecision({
+          decisionId: decId,
+          botId,
+          ownerMemberId: "alice",
+          riskTier: "L1",
+          proxyMode: "shadow",
+          status: "shadow",
+          decidedBy: "human",
+          topic: decId,
+          conclusion: "keep",
+          createdAt: nowIso,
+        });
+      }
+      seedMem.close();
+
+      const serverMock = makeMockPluginServer();
+      const teardown: PluginCleanup = contribute(serverMock.server, { dataDir: srvDir });
+      try {
+        await serverMock.flushInitialReads();
+        const subs = serverMock.settingsSubscribers.get(teamCollabSettings.id) ?? [];
+        const autoSettings = teamCollabSettings.schema.parse({
+          ...DEFAULT_TEAM_COLLAB_SETTINGS,
+          decisionProxy: {
+            ...DEFAULT_DECISION_PROXY_POLICY,
+            mode: "auto_l1",
+            dailyOverrideCircuitBreaker: 2,
+          },
+        }) as Record<string, unknown>;
+        for (const cb of subs) {
+          cb({ status: "ready", revision: "rev_auto", values: autoSettings });
+        }
+
+        const overrideFn = serverMock.registeredRpcs.get(teamCollabBotsDecisionOverrideRpc.name)!;
+        const auditFn = serverMock.registeredRpcs.get(teamCollabAuditQueryRpc.name)!;
+
+        await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_a1", overrideChoice: "o1" },
+          { paseo: {} },
+        );
+        const a2 = (await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_a2", overrideChoice: "o2" },
+          { paseo: {} },
+        )) as { circuitBreakerTripped: boolean; dailyOverrideCount: number };
+        expect(a2.circuitBreakerTripped).toBe(true);
+        expect(a2.dailyOverrideCount).toBe(2);
+
+        // Unrelated settings change with decisionProxy.mode still "auto_l1" must NOT produce a phantom decisionProxy policy.update audit.
+        const unrelatedSettings = teamCollabSettings.schema.parse({
+          ...autoSettings,
+          retentionDays: 60,
+        }) as Record<string, unknown>;
+        for (const cb of subs) {
+          cb({ status: "ready", revision: "rev_ret", values: unrelatedSettings });
+        }
+
+        const b1 = (await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_b1", overrideChoice: "b1" },
+          { paseo: {} },
+        )) as { circuitBreakerTripped: boolean; dailyOverrideCount: number };
+        expect(b1.circuitBreakerTripped).toBe(false);
+        expect(b1.dailyOverrideCount).toBe(1);
+
+        const policyAudits = (await auditFn({ category: "policy_change", limit: 20 }, {})) as {
+          events: Array<{ action: string; summary: string }>;
+        };
+        const retAudit = policyAudits.events.find(
+          (e) => e.action === "policy.update" && e.summary.includes("retentionDays"),
+        );
+        expect(retAudit).toBeTruthy();
+        expect(retAudit?.summary).not.toContain("decisionProxy");
+      } finally {
+        await teardown();
+      }
+    } finally {
+      fs.rmSync(srvDir, { recursive: true, force: true });
+    }
+  });
+
+  it("MEDIUM-1 regression: filters deleted personal bot decisions on read and computes summary across full visible set", () => {
+    const teamBot = makeBot("bot-m1-team", "alice", { scope: "team", teamSlug: "core" });
+    botStore.upsertBot(teamBot);
+
+    // Task owned by a deleted personal bot (no bot record in botStore).
+    const deletedTask = memoryStore.createTask({
+      taskId: "tsk_m1_deleted",
+      title: "Deleted personal bot task",
+      ownerBotId: "bot-m1-deleted-personal",
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_del_only",
+      taskId: deletedTask.taskId,
+      botId: "bot-m1-deleted-personal",
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "私密历史",
+      conclusion: "保留",
+    });
+
+    // Shared team task holding both visible team-bot decisions and a deleted personal bot decision.
+    const teamTask = memoryStore.createTask({
+      taskId: "tsk_m1_team",
+      title: "Shared team task",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_vis_1",
+      taskId: teamTask.taskId,
+      botId: teamBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "proxy",
+      topic: "可见1",
+      conclusion: "OK",
+      createdAt: "2026-12-23T01:00:00.000Z",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_vis_2",
+      taskId: teamTask.taskId,
+      botId: teamBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "可见2",
+      conclusion: "OK",
+      createdAt: "2026-12-23T02:00:00.000Z",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_hidden_del",
+      taskId: teamTask.taskId,
+      botId: "bot-m1-deleted-personal",
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "overridden",
+      decidedBy: "human",
+      topic: "已删个人Bot",
+      conclusion: "隐藏",
+      createdAt: "2026-12-23T03:00:00.000Z",
+    });
+
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+    });
+
+    // Bob cannot read Alice's deleted personal bot task/decision.
+    expect(
+      proxy.listTaskDecisionsForMember({ actorMemberId: "bob", taskId: deletedTask.taskId }),
+    ).toEqual({
+      found: false,
+      canEdit: false,
+      summary: null,
+      decisions: [],
+    });
+    // Alice can still read her deleted personal bot's decision.
+    const aliceDel = proxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: deletedTask.taskId,
+    });
+    expect(aliceDel.found).toBe(true);
+    expect(aliceDel.canEdit).toBe(false);
+    expect(aliceDel.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_del_only"]);
+
+    // On shared team task with limit: 1, Bob sees only dec_m1_vis_2 while summary counts ALL 2 visible (excluding Alice's deleted personal bot decision).
+    const bobTeam = proxy.listTaskDecisionsForMember({
+      actorMemberId: "bob",
+      taskId: teamTask.taskId,
+      limit: 1,
+    });
+    expect(bobTeam.found).toBe(true);
+    expect(bobTeam.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_vis_2"]);
+    expect(bobTeam.summary).toMatchObject({
+      total: 2,
+      pendingReviewCount: 1,
+      shadowCount: 1,
+      overriddenCount: 0,
+      latest: { decisionId: "dec_m1_vis_2" },
+    });
+
+    // Alice sees all 3 in summary (including her deleted personal bot's decision).
+    const aliceTeam = proxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: teamTask.taskId,
+      limit: 1,
+    });
+    expect(aliceTeam.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_hidden_del"]);
+    expect(aliceTeam.summary?.total).toBe(3);
+    expect(aliceTeam.summary?.overriddenCount).toBe(1);
+  });
+
+  it("LOW-4 regression: skips thread correction when fallback task.sourceThreadId belongs to a different bot", async () => {
+    const botA = makeBot("bot-l4-a", "alice");
+    const botB = makeBot("bot-l4-b", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    memoryStore.upsertThread({
+      threadId: "thr_l4_bot_a",
+      botId: botA.id,
+      agentId: "ag_l4_a",
+      title: "Bot A Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-23T01:00:00.000Z",
+      lastActivityAt: "2026-12-23T01:00:00.000Z",
+    });
+    const task = memoryStore.createTask({
+      taskId: "tsk_l4_cross",
+      title: "Cross-bot task",
+      ownerBotId: botA.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_l4_bot_a",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_l4_bot_b",
+      taskId: task.taskId,
+      delegationId: null,
+      botId: botB.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "跨 Bot 线程",
+      conclusion: "保持",
+    });
+
+    const sendThreadCorrection = vi.fn(async () => ({}));
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+      sendThreadCorrection,
+    });
+
+    const res = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_l4_bot_b",
+      overrideChoice: "改判",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.threadCorrectionSent).toBe(false);
+    expect(sendThreadCorrection).not.toHaveBeenCalled();
   });
 });

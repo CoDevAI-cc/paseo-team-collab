@@ -1,5 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type TextStyle,
+  type ViewStyle,
+} from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -169,6 +177,8 @@ export function BotTaskDecisionsSection({
   const toast = useToast();
   const webNoOutlineStyle =
     Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
+  const webTextNoOutlineStyle =
+    Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as TextStyle) : undefined;
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const dangerFg = pickReadableForeground(theme.colors.statusDanger);
 
@@ -378,16 +388,18 @@ export function BotTaskDecisionsSection({
           metaParts.push(
             t("bots.tasksDecisionPrecedentMeta", { count: decision.precedentIds.length }),
           );
-          if (decision.overriddenAt) {
+          const overriddenTime = formatDecisionTime(decision.overriddenAt);
+          const commitAfterTime = formatDecisionTime(decision.commitAfter);
+          if (overriddenTime) {
             metaParts.push(
               t("bots.tasksDecisionMetaOverriddenAt", {
-                time: formatDecisionTime(decision.overriddenAt),
+                time: overriddenTime,
               }),
             );
-          } else if (decision.commitAfter) {
+          } else if (commitAfterTime) {
             metaParts.push(
               t("bots.tasksDecisionMetaCommitAfter", {
-                time: formatDecisionTime(decision.commitAfter),
+                time: commitAfterTime,
               }),
             );
           } else {
@@ -644,10 +656,21 @@ export function BotTaskDecisionsSection({
                         value={choiceById[decision.decisionId] ?? ""}
                         maxLength={200}
                         placeholder={t("bots.tasksDecisionOverrideChoicePlaceholder")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
                         onChangeText={(text: string) => {
                           setChoiceById((prev) => ({ ...prev, [decision.decisionId]: text }));
                         }}
-                        style={styles.textInput}
+                        style={[
+                          styles.textInput,
+                          webTextNoOutlineStyle,
+                          {
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface1,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            borderRadius: 6,
+                          },
+                        ]}
                       />
 
                       <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
@@ -658,10 +681,21 @@ export function BotTaskDecisionsSection({
                         value={noteById[decision.decisionId] ?? ""}
                         maxLength={500}
                         placeholder={t("bots.tasksDecisionOverrideNotePlaceholder")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
                         onChangeText={(text: string) => {
                           setNoteById((prev) => ({ ...prev, [decision.decisionId]: text }));
                         }}
-                        style={styles.textInput}
+                        style={[
+                          styles.textInput,
+                          webTextNoOutlineStyle,
+                          {
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface1,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            borderRadius: 6,
+                          },
+                        ]}
                       />
 
                       <View style={styles.actionsRow}>

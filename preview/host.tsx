@@ -1929,7 +1929,7 @@ export function initShowcaseHostRegistry(): void {
               riskFloor: existing.riskTier,
               source: "override",
               weight: 3.0,
-              overrideCount: 1,
+              overrideCount: 0,
               status: "active",
               updatedAt: now,
             },

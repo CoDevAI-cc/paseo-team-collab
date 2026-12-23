@@ -1167,15 +1167,6 @@ export default function contribute(
         },
         paseo,
       ),
-    onCircuitBreakerDowngrade: () => {
-      cachedSettings = {
-        ...cachedSettings,
-        decisionProxy: {
-          ...cachedSettings.decisionProxy,
-          mode: "shadow",
-        },
-      };
-    },
   });
   const botDelegation = new BotDelegationCoordinator({
     botStore,

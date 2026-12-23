@@ -1399,18 +1399,87 @@ export class DecisionProxyService {
     decisions: BotTaskDecision[];
   } {
     const task = this.memoryStore.getTask(params.taskId.trim());
-    if (!task || !this.isTaskVisibleToMember(task, params.actorMemberId)) {
+    if (!task) {
       return { found: false, canEdit: false, summary: null, decisions: [] };
     }
+    const actor = typeof params.actorMemberId === "string" ? params.actorMemberId.trim() : "";
+    const normalizedActor = actor.toLowerCase();
+    const actorTeams = this.resolveMemberTeams(actor);
     const ownerBot = this.botStore.getBot(task.ownerBotId);
-    const canEdit = ownerBot ? this.canMemberWriteBot(ownerBot, params.actorMemberId) : false;
-    const decisions = this.memoryStore.listTaskDecisions(
-      task.taskId,
-      params.limit ?? DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
+    if (ownerBot && !canMemberViewBot(ownerBot, actor, actorTeams)) {
+      return { found: false, canEdit: false, summary: null, decisions: [] };
+    }
+
+    const allDecisions = this.memoryStore.listAllTaskDecisions(task.taskId);
+    const visibleDecisions = allDecisions.filter((d) => {
+      const decisionBot = this.botStore.getBot(d.botId);
+      if (decisionBot) {
+        return canMemberViewBot(decisionBot, actor, actorTeams);
+      }
+      return Boolean(normalizedActor) && d.ownerMemberId.trim().toLowerCase() === normalizedActor;
+    });
+
+    if (!ownerBot) {
+      const isRequester = Boolean(
+        normalizedActor &&
+        task.requesterId &&
+        task.requesterId.trim().toLowerCase() === normalizedActor,
+      );
+      if (!isRequester && visibleDecisions.length === 0) {
+        return { found: false, canEdit: false, summary: null, decisions: [] };
+      }
+    }
+
+    let summary: BotTaskAutoDecisionSummary | null = null;
+    if (visibleDecisions.length > 0) {
+      let pendingReviewCount = 0;
+      let autoAppliedCount = 0;
+      let shadowCount = 0;
+      let overriddenCount = 0;
+      let escalatedCount = 0;
+      for (let i = 0; i < visibleDecisions.length; i += 1) {
+        const st = visibleDecisions[i]!.status;
+        if (st === "pending_review") pendingReviewCount += 1;
+        else if (st === "auto_applied" || st === "committed") autoAppliedCount += 1;
+        else if (st === "shadow") shadowCount += 1;
+        else if (st === "overridden") overriddenCount += 1;
+        else if (st === "escalated_human") escalatedCount += 1;
+      }
+      const latest = visibleDecisions[0]!;
+      summary = {
+        total: visibleDecisions.length,
+        pendingReviewCount,
+        autoAppliedCount,
+        shadowCount,
+        overriddenCount,
+        escalatedCount,
+        latest: {
+          decisionId: latest.decisionId,
+          riskTier: latest.riskTier,
+          status: latest.status,
+          decidedBy: latest.decidedBy,
+          topic: latest.topic,
+          conclusion: latest.conclusion,
+          commitAfter: latest.commitAfter,
+          createdAt: latest.createdAt,
+        },
+      };
+    }
+
+    const canEdit = ownerBot ? this.canMemberWriteBot(ownerBot, actor) : false;
+    const boundedLimit = Math.max(
+      1,
+      Math.min(
+        100,
+        Math.floor(params.limit ?? DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT),
+      ),
     );
-    const summary =
-      this.memoryStore.getTaskAutoDecisionSummaries([task.taskId]).get(task.taskId) ?? null;
-    return { found: true, canEdit, summary, decisions };
+    return {
+      found: true,
+      canEdit,
+      summary,
+      decisions: visibleDecisions.slice(0, boundedLimit),
+    };
   }
 
   confirmDecision(params: { actorMemberId: string; decisionId: string; note?: string }): {
@@ -1581,6 +1650,7 @@ export class DecisionProxyService {
     const threadLifecycle = (thread as { lifecycleState?: string } | null)?.lifecycleState;
     const threadActive = Boolean(
       thread &&
+      thread.botId === decision.botId &&
       !thread.archivedAt &&
       threadLifecycle !== "archived" &&
       threadLifecycle !== "user_archived",
@@ -1637,7 +1707,7 @@ export class DecisionProxyService {
       } catch {
         // Non-fatal downgrade callback failure
       }
-      if (dailyOverrideCount === threshold || prevPolicyMode !== "shadow") {
+      if (dailyOverrideCount === threshold) {
         try {
           this.usageLedger?.recordAuditEvent({
             timestamp: nowIso,

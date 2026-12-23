@@ -7510,7 +7510,7 @@ export class BotMemoryStore {
         riskFloor: existing.riskTier,
         source: "override",
         weight: 3.0,
-        overrideCount: 1,
+        overrideCount: 0,
         status: "active",
         updatedAt: nowIso,
       });
@@ -7593,6 +7593,18 @@ export class BotMemoryStore {
          LIMIT ?`,
       )
       .all(taskId.trim(), bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapTaskDecisionRow(row));
+  }
+
+  listAllTaskDecisions(taskId: string): BotTaskDecision[] {
+    if (this.closed || !taskId.trim()) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_task_decisions
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(taskId.trim()) as Record<string, unknown>[];
     return rows.map((row) => this.mapTaskDecisionRow(row));
   }
 

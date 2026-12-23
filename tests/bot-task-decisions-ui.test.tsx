@@ -549,17 +549,27 @@ describe("BotTaskDecisionChip & BotTaskDecisionsSection UI", () => {
     });
     expect(toastMocks.error).toHaveBeenCalledWith(expect.stringContaining("RPC failed"));
 
-    // Open override editor, select option pill, type note, submit -> triggers circuit breaker warning toast.
+    // Open override editor, assert dark-mode readable TextInput styling (HIGH-2), select option pill, type note, submit.
     await act(async () => {
       findByTestIdUnique(tree.root, "bot-task-decision-override-dec_flow").props.onPress();
     });
     expect(collectNativeViolations(tree.root)).toEqual([]);
+    const choiceInput = findByTestIdUnique(tree.root, "bot-task-decision-override-choice-dec_flow");
+    const noteInput = findByTestIdUnique(tree.root, "bot-task-decision-override-note-dec_flow");
+    for (const inputNode of [choiceInput, noteInput]) {
+      expect(inputNode.props.placeholderTextColor).toBe(TEST_BOT_THEME.colors.foregroundMuted);
+      expect(StyleSheet.flatten(inputNode.props.style)).toMatchObject({
+        color: TEST_BOT_THEME.colors.foreground,
+        backgroundColor: TEST_BOT_THEME.colors.surface1,
+        borderWidth: 1,
+        borderColor: TEST_BOT_THEME.colors.border,
+        borderRadius: 6,
+      });
+    }
 
     await act(async () => {
       findByTestIdUnique(tree.root, "bot-task-decision-option-dec_flow-1").props.onPress();
-      findByTestIdUnique(tree.root, "bot-task-decision-override-note-dec_flow").props.onChangeText(
-        "Prefer longer cache",
-      );
+      noteInput.props.onChangeText("Prefer longer cache");
     });
     await act(async () => {
       findByTestIdUnique(tree.root, "bot-task-decision-override-submit-dec_flow").props.onPress();
@@ -773,6 +783,119 @@ describe("BotTaskDecisionChip & BotTaskDecisionsSection UI", () => {
     expect(
       findByTestIdUnique(flowTree.root, "bot-task-decisions-section-tsk_checkout_cutover"),
     ).toBeTruthy();
+
+    // LOW-3: switching actorMemberId on the same task synchronously drops canEdit while preserving taskDetail.
+    let resolveNextGet!: (val: {
+      found: boolean;
+      canEdit: boolean;
+      detail: ReturnType<typeof buildShowcaseBotTaskDetail>;
+    }) => void;
+    getBotTask.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNextGet = resolve;
+        }),
+    );
+    await act(async () => {
+      flowTree.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: flowTask }}
+          hostId="mac-studio-01"
+          actorMemberId="bob"
+          topology={topo}
+          flow={flow}
+          wideDesktop
+          theme={TEST_BOT_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await Promise.resolve();
+    });
+    // Still shows the section (no blank flash), and expanding reveals zero action buttons immediately.
+    expect(
+      findByTestIdUnique(flowTree.root, "bot-task-decisions-section-tsk_checkout_cutover"),
+    ).toBeTruthy();
+    await act(async () => {
+      findByTestIdUnique(
+        flowTree.root,
+        "bot-task-decision-row-dec_drw_tsk_checkout_cutover",
+      ).props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(
+        flowTree.root,
+        "bot-task-decision-confirm-dec_drw_tsk_checkout_cutover",
+      ),
+    ).toHaveLength(0);
+    expect(
+      findAllByTestIdUnique(
+        flowTree.root,
+        "bot-task-decision-override-dec_drw_tsk_checkout_cutover",
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      const dummy = makeTask({ taskId: "tsk_checkout_cutover" });
+      resolveNextGet({
+        found: true,
+        canEdit: false,
+        detail: buildShowcaseBotTaskDetail(
+          dummy,
+          [dummy],
+          [],
+          [
+            makeDecision({
+              decisionId: "dec_drw_tsk_checkout_cutover",
+              taskId: "tsk_checkout_cutover",
+              status: "pending_review",
+            }),
+          ],
+        ),
+      });
+      await flush();
+    });
+    expect(
+      findAllByTestIdUnique(
+        flowTree.root,
+        "bot-task-decision-confirm-dec_drw_tsk_checkout_cutover",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("LOW-2 regression: falls back to rollbackCost metadata without orphaned '@' when overriddenAt is unparseable", async () => {
+    const dec = makeDecision({
+      decisionId: "dec_bad_ts",
+      status: "overridden",
+      overrideChoice: "Use 30m TTL",
+      overriddenAt: "not-a-timestamp",
+      commitAfter: null,
+      rollbackCost: "low",
+    });
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotTaskDecisionsSection
+          taskId="tsk_bad_ts"
+          decisions={[dec]}
+          canEdit={false}
+          actorMemberId="alice"
+          hostEntry={makeHostEntry()}
+          theme={TEST_BOT_THEME}
+        />,
+      );
+    });
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-task-decision-row-dec_bad_ts").props.onPress();
+    });
+    const expandedText = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-task-decision-expanded-dec_bad_ts"),
+    ).join(" ");
+    expect(expandedText).toContain("low rollback");
+    expect(expandedText).not.toContain("@ ");
   });
 
   it("renders decision_proxy category in AuditView for both en and zh-CN locales", async () => {
