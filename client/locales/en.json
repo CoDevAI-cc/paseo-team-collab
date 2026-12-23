@@ -10,7 +10,8 @@
     "usageTitle": "Team usage",
     "linksTitle": "PR & Issue links",
     "boardTitle": "Flow board",
-    "handoffPanelTitle": "Workspace handoff"
+    "handoffPanelTitle": "Workspace handoff",
+    "botTasksTitle": "Bot Tasks"
   },
   "settings": {
     "title": "Team Collab",
@@ -327,6 +328,7 @@
     "tasksPopoverDriftGroup": "Drift alerts ({{count}})",
     "tasksPopoverEmpty": "No interventions or drift alerts right now.",
     "tasksPopoverOpenAll": "Open all",
+    "tasksPopoverOpenTasksScreen": "All Tasks",
     "tasksPopoverMore": "+{{count}} more"
   },
   "composer": {
@@ -362,6 +364,7 @@
     "namingSettings": "Open rule-based naming settings",
     "openBots": "Open Team Bot workbench",
     "openBotGraph": "Open Team Bot collaboration graph",
+    "openBotTasks": "Open Team Bot tasks",
     "openBotLearning": "Open learning proposals"
   },
   "popover": {
@@ -2689,6 +2692,19 @@
     "tasksPendingRollupConfirmTitle": "All subtasks finished — confirm rollup",
     "openGraphAction": "Collaboration Graph",
     "tasksOpenFlowAction": "View Task Flow",
+    "openAllTasksAction": "All Bot Tasks",
+    "tasksPopOutAction": "Pop out",
+    "tasksPopOutA11y": "Open tasks in full screen",
+    "tasksFilterAllBots": "All Bots",
+    "tasksFilterAllBotsWithCount": "All Bots ({{count}})",
+    "tasksOpenWorkbenchAction": "Open workbench",
+    "tasksOpenBotWorkbenchA11y": "Open {{name}} workbench",
+    "tasksBackToListAction": "Back to Tasks",
+    "tasksDetailEmptySelection": "Select a task to inspect details, decisions, and progress.",
+    "tasksEmptyActiveAllBots": "No active tasks across bots on this host.",
+    "tasksOutboundEmptyAllBots": "No outbound delegations, dispatches, or handoffs across bots yet.",
+    "tasksScreenRefreshAction": "Refresh",
+    "tasksScreenNoHost": "No connected host with Team Bots available.",
     "hubCardTitle": "Hub Blueprint Sync",
     "hubStatusStandalone": "Standalone",
     "hubStatusDetached": "Detached",

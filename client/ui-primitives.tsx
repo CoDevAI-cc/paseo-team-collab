@@ -253,6 +253,7 @@ export function resolveDateRangeFromPreset(
 export type ActionButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger";
 
 export interface ActionButtonProps {
+  testID?: string;
   label?: string;
   accessibilityLabel?: string;
   icon?: string;
@@ -268,6 +269,7 @@ export interface ActionButtonProps {
 }
 
 export const ActionButton = memo(function ActionButton({
+  testID,
   label,
   accessibilityLabel,
   icon,
@@ -346,6 +348,7 @@ export const ActionButton = memo(function ActionButton({
 
   return (
     <Pressable
+      testID={testID}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label ?? icon ?? "Action"}
       disabled={disabled}

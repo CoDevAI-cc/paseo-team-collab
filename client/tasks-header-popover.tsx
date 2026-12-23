@@ -13,6 +13,7 @@ import { pickReadableForeground } from "./appearance.js";
 import {
   getCachedBotName,
   openHostBotGraph,
+  openHostBotTasks,
   openHostBotWorkbench,
   requestFocusBotTask,
   requestOpenBotInbox,
@@ -368,6 +369,15 @@ export function TasksHeaderPopover({
     [actorMemberId, runAfterClose],
   );
 
+  const openAllTasksScreen = useCallback(() => {
+    runAfterClose(() => {
+      openHostBotTasks({
+        hostId: host.id,
+        ...(actorMemberId ? { actorMemberId } : {}),
+      });
+    });
+  }, [actorMemberId, host.id, runAfterClose]);
+
   const sliced = useMemo(
     () => sliceTasksHeaderPopoverItems(interventions, driftTasks, TASKS_HEADER_POPOVER_MAX_ITEMS),
     [interventions, driftTasks],
@@ -545,6 +555,17 @@ export function TasksHeaderPopover({
 
       <View style={styles.footerRow}>
         <ActionButton
+          testID="tasks-header-open-tasks-screen"
+          label={t("header.tasksPopoverOpenTasksScreen")}
+          icon="ListChecks"
+          variant="secondary"
+          compactSize
+          theme={theme}
+          compactLayout={layout.compact}
+          onPress={openAllTasksScreen}
+          style={styles.footerBtn}
+        />
+        <ActionButton
           label={t("header.tasksPopoverOpenAll")}
           icon="Inbox"
           variant="secondary"
@@ -691,6 +712,7 @@ const styles = StyleSheet.create({
   },
   footerRow: {
     flexDirection: "row",
+    gap: 6,
     paddingTop: 2,
   },
   footerBtn: {

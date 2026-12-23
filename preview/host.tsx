@@ -195,6 +195,28 @@ export function setPreviewBotGraphNavigationHandler(
   previewBotGraphNavigationHandler = handler;
 }
 
+let previewBotTasksNavigationHandler:
+  | ((target: {
+      hostId: string;
+      botId?: string | null;
+      direction?: BotTaskListDirection;
+      focusTaskId?: string | null;
+    }) => void)
+  | null = null;
+
+export function setPreviewBotTasksNavigationHandler(
+  handler:
+    | ((target: {
+        hostId: string;
+        botId?: string | null;
+        direction?: BotTaskListDirection;
+        focusTaskId?: string | null;
+      }) => void)
+    | null,
+): void {
+  previewBotTasksNavigationHandler = handler;
+}
+
 function emit() {
   version += 1;
   for (const listener of listeners) {
@@ -2262,6 +2284,15 @@ export function initShowcaseHostRegistry(): void {
           rootTaskIds: params.rootTaskIds,
           taskId: params.taskId,
           focusBotId: params.focusBotId,
+        });
+      },
+      openBotTasks: (params) => {
+        const targetHost = params?.hostId || hostId;
+        previewBotTasksNavigationHandler?.({
+          hostId: targetHost,
+          botId: params?.botId ?? null,
+          direction: params?.direction,
+          focusTaskId: params?.focusTaskId ?? null,
         });
       },
       listPendingBotEvolutions: async (input) => ({

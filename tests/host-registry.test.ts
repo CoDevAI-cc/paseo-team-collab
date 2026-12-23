@@ -47,6 +47,7 @@ import {
   isHandoffRpcUnsupportedError,
   notifyTeamBotsChanged,
   openHostBotGraph,
+  openHostBotTasks,
   openHostBotWorkbench,
   openHostHandoffPanel,
   placeTeamCollabSidebar,
@@ -3453,6 +3454,9 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       openBotGraph: (params) => {
         openCalls.push({ kind: "graph", ...params });
       },
+      openBotTasks: (params) => {
+        openCalls.push({ kind: "tasks", ...params });
+      },
     });
 
     try {
@@ -3538,9 +3542,37 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         rootTaskIds: ["tsk_r1", "tsk_r2"],
         actorMemberId: "jerry",
       });
+
+      const openedTasks = openHostBotTasks({
+        hostId: "srv_bot_reg",
+        botId: "ops-bot",
+        direction: "outbound",
+        focusTaskId: "tsk_42",
+        actorMemberId: "jerry",
+      });
+      expect(openedTasks).toBe(true);
+      expect(openCalls[3]).toEqual({
+        kind: "tasks",
+        hostId: "srv_bot_reg",
+        botId: "ops-bot",
+        direction: "outbound",
+        focusTaskId: "tsk_42",
+        actorMemberId: "jerry",
+      });
+
+      // Fallback when hostId omitted or target lacks openBotTasks
+      expect(openHostBotTasks()).toBe(true);
+      expect(openCalls[4]).toEqual({ kind: "tasks" });
+      expect(openHostBotTasks({ hostId: "srv_missing", actorMemberId: "alice" })).toBe(true);
+      expect(openCalls[5]).toEqual({
+        kind: "tasks",
+        hostId: "srv_missing",
+        actorMemberId: "alice",
+      });
     } finally {
       reg.dispose();
     }
+    expect(openHostBotTasks({ hostId: "srv_bot_reg" })).toBe(false);
   });
 
   it("caches bot names per host with botId fallback via listBots, getBot, and openHostBotWorkbench", async () => {

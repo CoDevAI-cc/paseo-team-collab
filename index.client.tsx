@@ -149,6 +149,7 @@ import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
+import { BotTasksScreen } from "./client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
 import {
   HandoffFilePanelHost,
@@ -180,6 +181,7 @@ import {
   messages,
   TEAM_BOT_GRAPH_SCREEN_ID,
   TEAM_BOT_LEARNING_SCREEN_ID,
+  TEAM_BOT_TASKS_SCREEN_ID,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
@@ -336,6 +338,33 @@ export default function contribute(client: PluginClientContext) {
             },
           }
         : {}),
+    });
+  };
+
+  const openBotTasks = (params?: {
+    hostId?: string | null;
+    botId?: string | null;
+    direction?: string;
+    focusTaskId?: string | null;
+    actorMemberId?: string | null;
+  }) => {
+    const cleanHostId = typeof params?.hostId === "string" ? params.hostId.trim() : "";
+    const cleanBotId = typeof params?.botId === "string" ? params.botId.trim() : "";
+    const cleanDirection = typeof params?.direction === "string" ? params.direction.trim() : "";
+    const cleanFocusTaskId =
+      typeof params?.focusTaskId === "string" ? params.focusTaskId.trim() : "";
+    const cleanActorMemberId =
+      typeof params?.actorMemberId === "string" ? params.actorMemberId.trim() : "";
+    const nextParams: Record<string, string> = {
+      ...(cleanHostId ? { hostId: cleanHostId } : {}),
+      ...(cleanBotId ? { botId: cleanBotId } : {}),
+      ...(cleanDirection ? { direction: cleanDirection } : {}),
+      ...(cleanFocusTaskId ? { focusTaskId: cleanFocusTaskId } : {}),
+      ...(cleanActorMemberId ? { actorMemberId: cleanActorMemberId } : {}),
+    };
+    client.openScreen?.({
+      screenId: TEAM_BOT_TASKS_SCREEN_ID,
+      ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
     });
   };
 
@@ -749,6 +778,7 @@ export default function contribute(client: PluginClientContext) {
     getBotTaskFlow: (input) => client.rpc(teamCollabBotsTaskFlowRpc, input),
     openBotGraph,
     openBotLearning,
+    openBotTasks,
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
@@ -885,6 +915,13 @@ export default function contribute(client: PluginClientContext) {
         id: TEAM_BOT_GRAPH_SCREEN_ID,
         title: messages.message("botGraph.screenTitle"),
         Component: (props) => <BotGraphScreen {...props} />,
+      }),
+    );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_BOT_TASKS_SCREEN_ID,
+        title: messages.message("screen.botTasksTitle"),
+        Component: (props) => <BotTasksScreen {...props} />,
       }),
     );
     cleanups.push(
@@ -1386,6 +1423,30 @@ export default function contribute(client: PluginClientContext) {
               tab: "topology",
               ...(actorMemberId ? { actorMemberId } : {}),
             },
+          });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-bot-tasks",
+        title: messages.message("command.openBotTasks"),
+        icon: "ListChecks",
+        context: "global",
+        keywords: ["bot", "bots", "task", "tasks", "queue", "drift", "任务", "全部任务"],
+        onSelect({ openScreen }) {
+          const actorMemberId = getDefaultMemberId();
+          const teamHosts = getTeamCollabHosts();
+          const targetHost =
+            teamHosts.find((h) => h.hostId && typeof h.listBots === "function") ??
+            teamHosts.find((h) => h.hostId);
+          const nextParams: Record<string, string> = {
+            ...(targetHost?.hostId ? { hostId: targetHost.hostId } : {}),
+            ...(actorMemberId ? { actorMemberId } : {}),
+          };
+          openScreen({
+            screenId: TEAM_BOT_TASKS_SCREEN_ID,
+            ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
           });
         },
       }),
