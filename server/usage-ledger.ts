@@ -3926,6 +3926,7 @@ export class UsageLedger {
       category?: AuditCategory;
       riskLevel?: AuditRiskLevel;
       memberId?: string;
+      allowedMemberIds?: readonly string[];
       additionalActorIds?: readonly string[];
       workspaceId?: string;
       workspaceIds?: readonly string[];
@@ -3978,6 +3979,29 @@ export class UsageLedger {
         params.push(filter.memberId, filter.memberId);
       }
     }
+    if (filter.allowedMemberIds !== undefined) {
+      const uniqueMembers = Array.from(
+        new Set(filter.allowedMemberIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      const uniqueAdditional = Array.from(
+        new Set(
+          (filter.additionalActorIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        ),
+      );
+      if (uniqueMembers.length > 0) {
+        const actorIds = Array.from(new Set([...uniqueMembers, ...uniqueAdditional]));
+        const actorMarks = actorIds.map(() => "?").join(", ");
+        const targetMarks = uniqueMembers.map(() => "?").join(", ");
+        clauses.push(`(actor_id IN (${actorMarks}) OR target_owner_id IN (${targetMarks}))`);
+        params.push(...actorIds, ...uniqueMembers);
+      } else if (uniqueAdditional.length > 0) {
+        const actorMarks = uniqueAdditional.map(() => "?").join(", ");
+        clauses.push(`actor_id IN (${actorMarks})`);
+        params.push(...uniqueAdditional);
+      } else {
+        clauses.push("1 = 0");
+      }
+    }
     if (filter.workspaceIds !== undefined) {
       const uniqueWs = Array.from(
         new Set(filter.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
@@ -4025,6 +4049,7 @@ export class UsageLedger {
 
   queryAuditEvents(
     input: TeamCollabAuditQueryInput & {
+      allowedMemberIds?: readonly string[];
       additionalActorIds?: readonly string[];
       workspaceIds?: readonly string[];
       nullWorkspaceActorId?: string;
@@ -4046,7 +4071,9 @@ export class UsageLedger {
     const offset = Math.max(0, Math.floor(rawOffset));
 
     const hasDynamicInClause =
-      (input.additionalActorIds?.length ?? 0) > 0 || input.workspaceIds !== undefined;
+      (input.additionalActorIds?.length ?? 0) > 0 ||
+      input.allowedMemberIds !== undefined ||
+      input.workspaceIds !== undefined;
     const prepare = (sql: string) => (hasDynamicInClause ? this.db.prepare(sql) : this.stmt(sql));
 
     const riskScope = this.buildAuditWhereClause(input, { includeRiskFilter: false });
@@ -5499,6 +5526,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
   }): { whereSql: string; params: Array<string | number> } | null {
     const clauses: string[] = ["timestamp >= ?"];
     const sqlParams: Array<string | number> = [params.sinceIso];
@@ -5542,6 +5570,18 @@ export class UsageLedger {
       sqlParams.push(params.allowedBotWorkspaceId);
     }
 
+    if (params.workspaceIds !== undefined && params.workspaceIds !== null) {
+      const uniqueWs = Array.from(
+        new Set(params.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      if (uniqueWs.length === 0) {
+        clauses.push("1 = 0");
+      } else {
+        clauses.push(`workspace_id IN (${uniqueWs.map(() => "?").join(", ")})`);
+        sqlParams.push(...uniqueWs);
+      }
+    }
+
     return { whereSql: clauses.join(" AND "), params: sqlParams };
   }
 
@@ -5551,6 +5591,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
     limit?: number;
   }): WorkDigestRow[] {
     if (!this.db.isOpen) {
@@ -5629,6 +5670,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
   }): number {
     if (!this.db.isOpen) {
       return 0;
@@ -5644,7 +5686,9 @@ export class UsageLedger {
   }
 
   queryUsageTurns(params: {
-    sinceIso: string;
+    sinceIso?: string;
+    fromDate?: string;
+    toDate?: string;
     memberId?: string | null;
     workspaceIds?: readonly string[] | null;
     minCostUsd?: number;
@@ -5654,8 +5698,21 @@ export class UsageLedger {
     if (!this.db.isOpen) {
       return { total: 0, turns: [] };
     }
-    const clauses: string[] = ["timestamp >= ?"];
-    const sqlParams: Array<string | number> = [params.sinceIso];
+    const clauses: string[] = [];
+    const sqlParams: Array<string | number> = [];
+
+    if (params.fromDate) {
+      clauses.push("date >= ?");
+      sqlParams.push(params.fromDate);
+    } else if (params.sinceIso) {
+      clauses.push("timestamp >= ?");
+      sqlParams.push(params.sinceIso);
+    }
+
+    if (params.toDate) {
+      clauses.push("date <= ?");
+      sqlParams.push(params.toDate);
+    }
 
     if (params.memberId) {
       clauses.push("owner_id = ?");
@@ -5682,7 +5739,7 @@ export class UsageLedger {
       sqlParams.push(params.minCostUsd);
     }
 
-    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const countRow = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
       .get(...sqlParams) as { cnt?: number | null } | undefined;
