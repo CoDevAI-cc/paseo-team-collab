@@ -24,6 +24,6 @@
 
 ## PR-4：UI 配置面板、文档与归档
 
-- [ ] 在 `client/` 设置页与 Bot 工作台补充 `modelRouting` / `routingPolicy` 配置界面、只读/降级徽标与 `preview/showcase.ts` 预览验证（`npm run preview:verify`）。
-- [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md` 用户指南及脱敏截图。
-- [ ] 执行 `openspec archive unified-dispatch-model-routing`。
+- [x] 在 `client/` 设置页与 Bot 工作台补充 `modelRouting` / `routingPolicy` 配置界面、只读/降级徽标与 `preview/showcase.ts` 预览验证（`npm run preview:verify`）。
+- [x] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md` 用户指南及脱敏截图。
+- [x] 执行 `openspec archive unified-dispatch-model-routing`。
