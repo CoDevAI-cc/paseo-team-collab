@@ -80,6 +80,17 @@ function sortDocsWithinScope(
   });
 }
 
+function extractPolicyViewState(policyInput: BotDefinition["knowledgePolicy"]) {
+  const policy = policyInput ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
+  return {
+    mode: policy.mode,
+    includeHostShared: policy.includeHostShared,
+    includeTeamKnowledge: policy.includeTeamKnowledge ?? true,
+    includeMemberKnowledge: policy.includeMemberKnowledge ?? true,
+    teamSlugs: normalizeBotKnowledgeTeamSlugs(policy.teamSlugs ?? []),
+  };
+}
+
 export function BotKnowledgePanel({
   theme,
   hostEntry,
@@ -139,19 +150,35 @@ export function BotKnowledgePanel({
   const [busy, setBusy] = useState(false);
   const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
   const prevBotIdRef = useRef(bot.id);
+  const requestSeqRef = useRef(0);
+  const activeBotIdRef = useRef(bot.id);
+  const latestBotPolicyRef = useRef(bot.knowledgePolicy);
+
+  const applyPolicyViewState = (policyInput: BotDefinition["knowledgePolicy"]) => {
+    const next = extractPolicyViewState(policyInput);
+    setKnowledgeMode(next.mode);
+    setIncludeShared(next.includeHostShared);
+    setIncludeTeam(next.includeTeamKnowledge);
+    setIncludeMember(next.includeMemberKnowledge);
+    setTeamSlugs(next.teamSlugs);
+  };
 
   useEffect(() => {
-    const policy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
-    setKnowledgeMode(policy.mode);
-    setIncludeShared(policy.includeHostShared);
-    setIncludeTeam(policy.includeTeamKnowledge ?? true);
-    setIncludeMember(policy.includeMemberKnowledge ?? true);
-    setTeamSlugs(normalizeBotKnowledgeTeamSlugs(policy.teamSlugs ?? []));
+    latestBotPolicyRef.current = bot.knowledgePolicy;
+    const next = extractPolicyViewState(bot.knowledgePolicy);
+    setKnowledgeMode(next.mode);
+    setIncludeShared(next.includeHostShared);
+    setIncludeTeam(next.includeTeamKnowledge);
+    setIncludeMember(next.includeMemberKnowledge);
+    setTeamSlugs(next.teamSlugs);
   }, [bot.id, bot.knowledgePolicy]);
 
   useEffect(() => {
+    activeBotIdRef.current = bot.id;
     if (prevBotIdRef.current !== bot.id) {
       prevBotIdRef.current = bot.id;
+      requestSeqRef.current += 1;
+      setBusy(false);
       const nextDefault = pickDefaultTarget(resolvedWritableTargets, bot.id);
       setDocScope(nextDefault.scope);
       setDocScopeId(nextDefault.scopeId);
@@ -257,13 +284,20 @@ export function BotKnowledgePanel({
     includeMemberKnowledge: boolean;
     teamSlugs: readonly string[];
   }) => {
-    if (!canEdit || !actorMemberId || !hostEntry.saveBotBrain) return;
+    if (!canEdit || !actorMemberId || !hostEntry.saveBotBrain) {
+      applyPolicyViewState(latestBotPolicyRef.current);
+      return;
+    }
+    const reqSeq = ++requestSeqRef.current;
+    const reqBotId = bot.id;
+    const isCurrent = () => requestSeqRef.current === reqSeq && activeBotIdRef.current === reqBotId;
     const normalizedSlugs = normalizeBotKnowledgeTeamSlugs(next.teamSlugs);
     const boundedSlugs =
       bot.scope === "personal" && resolvedOwnerTeams !== undefined
         ? normalizedSlugs.filter((slug) => resolvedOwnerTeams.includes(slug))
         : normalizedSlugs;
     setBusy(true);
+    let brainSaved = false;
     try {
       await hostEntry.saveBotBrain({
         botId: bot.id,
@@ -278,14 +312,22 @@ export function BotKnowledgePanel({
           teamSlugs: boundedSlugs,
         },
       });
+      brainSaved = true;
+      if (!isCurrent()) return;
       toast.show(t("bots.toastBrainSaved"), { variant: "success" });
       await onRefreshBrain();
     } catch (error) {
+      if (!isCurrent()) return;
+      if (!brainSaved) {
+        applyPolicyViewState(latestBotPolicyRef.current);
+      }
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setBusy(false);
+      if (isCurrent()) {
+        setBusy(false);
+      }
     }
   };
 
@@ -349,6 +391,10 @@ export function BotKnowledgePanel({
       }
     };
 
+    const reqSeq = ++requestSeqRef.current;
+    const reqBotId = bot.id;
+    const isCurrent = () => requestSeqRef.current === reqSeq && activeBotIdRef.current === reqBotId;
+
     if (!hostEntry.readBotKnowledge) {
       applyLoadedDoc(doc.scope, normalizedScopeId, doc.relPath, doc.title, doc.snippet ?? "");
       return;
@@ -363,14 +409,18 @@ export function BotKnowledgePanel({
         relPath: doc.relPath,
         actorMemberId: actorMemberId ?? undefined,
       });
+      if (!isCurrent()) return;
       const resScopeId = normalizeTargetScopeId(res.scope, res.scopeId ?? doc.scopeId, bot.id);
       applyLoadedDoc(res.scope, resScopeId, res.relPath, res.title, res.content);
     } catch (error) {
+      if (!isCurrent()) return;
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setBusy(false);
+      if (isCurrent()) {
+        setBusy(false);
+      }
     }
   };
 
@@ -380,6 +430,9 @@ export function BotKnowledgePanel({
     if (!currentTargetWritable || !actorMemberId || !hostEntry.saveBotKnowledge) return;
     const trimmedPath = docPath.trim();
     if (!trimmedPath || !docContent.trim()) return;
+    const reqSeq = ++requestSeqRef.current;
+    const reqBotId = bot.id;
+    const isCurrent = () => requestSeqRef.current === reqSeq && activeBotIdRef.current === reqBotId;
     setBusy(true);
     try {
       await hostEntry.saveBotKnowledge({
@@ -390,23 +443,30 @@ export function BotKnowledgePanel({
         content: docContent,
         actorMemberId,
       });
+      if (!isCurrent()) return;
       toast.show(t("bots.toastKnowledgeSaved"), { variant: "success" });
       setDocPath("");
       setDocContent("");
       setResetNonce((n) => n + 1);
       await onRefreshBrain();
     } catch (error) {
+      if (!isCurrent()) return;
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setBusy(false);
+      if (isCurrent()) {
+        setBusy(false);
+      }
     }
   };
 
   const handleDeleteKnowledgeDoc = async (doc: BotKnowledgeDocSummary) => {
     if (!isDocEditable(doc) || !actorMemberId || !hostEntry.deleteBotKnowledge) return;
     const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
+    const reqSeq = ++requestSeqRef.current;
+    const reqBotId = bot.id;
+    const isCurrent = () => requestSeqRef.current === reqSeq && activeBotIdRef.current === reqBotId;
     setBusy(true);
     try {
       await hostEntry.deleteBotKnowledge({
@@ -416,6 +476,7 @@ export function BotKnowledgePanel({
         relPath: doc.relPath,
         actorMemberId,
       });
+      if (!isCurrent()) return;
       toast.show(t("bots.toastKnowledgeDeleted"), { variant: "success" });
       if (
         docScope === doc.scope &&
@@ -435,11 +496,14 @@ export function BotKnowledgePanel({
       }
       await onRefreshBrain();
     } catch (error) {
+      if (!isCurrent()) return;
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      setBusy(false);
+      if (isCurrent()) {
+        setBusy(false);
+      }
     }
   };
 
@@ -737,6 +801,7 @@ export function BotKnowledgePanel({
                   >
                     <Pressable
                       accessibilityRole="button"
+                      disabled={busy}
                       onPress={() => void handleLoadKnowledgeDoc(doc)}
                       style={styles.docMainBtn}
                     >

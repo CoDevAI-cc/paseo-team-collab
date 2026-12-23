@@ -109,6 +109,7 @@
     "policyHostAdminsHintRestricted": "Restricted: only {{count}} selected enabled admin(s) can write or delete host knowledge",
     "policyHostAdminsPlaceholder": "Member ID (e.g. alice)",
     "validationHostAdminInvalid": "Member ID must start with a lowercase letter or digit and use only a-z, 0-9, ., _, -",
+    "validationHostAdminLimit": "Maximum of 64 host knowledge admins allowed",
     "policyTeamHubGroups": "Team Hub group IDs (optional)",
     "policyTeamHubGroupsHint": "Reserve positive integer Hub group IDs per team for future sync (leave blank to clear; no Hub request is made)",
     "policyTeamHubGroupsEmpty": "Assign functional teams to roster members to reserve optional Hub group IDs",

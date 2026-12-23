@@ -38,36 +38,36 @@ const settingsMockState = vi.hoisted(() => ({
   save: vi.fn(async () => true),
 }));
 
-const rosterRpcMock = vi.hoisted(() =>
-  vi.fn(async () => ({
-    members: [
-      {
-        id: "alice",
-        name: "Alice",
-        email: "alice@acme.example",
-        enabled: true,
-        teams: ["core", "payments"],
-        credentials: { hasToken: false, hasSshKey: false, mode: "author_only" },
-      },
-      {
-        id: "bob",
-        name: "Bob",
-        email: "bob@acme.example",
-        enabled: true,
-        teams: ["core"],
-        credentials: { hasToken: false, hasSshKey: false, mode: "author_only" },
-      },
-    ],
-    policies: {
-      enforceWorktreeOnCreate: true,
-      blockUnclaimedGitCommitPush: true,
-      allowSharedLocalCheckoutCommit: false,
-      retentionDays: 90,
-      hostAdminMemberIds: [],
+const DEFAULT_ROSTER_RESPONSE = vi.hoisted(() => ({
+  members: [
+    {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.example",
+      enabled: true,
+      teams: ["core", "payments"],
+      credentials: { hasToken: false, hasSshKey: false, mode: "author_only" as const },
     },
-    totalModels: 0,
-  })),
-);
+    {
+      id: "bob",
+      name: "Bob",
+      email: "bob@acme.example",
+      enabled: true,
+      teams: ["core"],
+      credentials: { hasToken: false, hasSshKey: false, mode: "author_only" as const },
+    },
+  ],
+  policies: {
+    enforceWorktreeOnCreate: true,
+    blockUnclaimedGitCommitPush: true,
+    allowSharedLocalCheckoutCommit: false,
+    retentionDays: 90,
+    hostAdminMemberIds: [],
+  },
+  totalModels: 0,
+}));
+
+const rosterRpcMock = vi.hoisted(() => vi.fn(async () => DEFAULT_ROSTER_RESPONSE));
 
 const stableTranslateFn = (key: string, params?: Record<string, unknown>) =>
   params ? `${key}:${JSON.stringify(params)}` : key;
@@ -193,6 +193,7 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
     restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
     resetTeamCollabHostRegistry();
     vi.restoreAllMocks();
+    rosterRpcMock.mockImplementation(async () => DEFAULT_ROSTER_RESPONSE);
     settingsMockState.values.hostAdminMemberIds = [];
     settingsMockState.values.teamMetadata = {};
     settingsMockState.save.mockClear();
@@ -715,6 +716,449 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
     expect(settingsMockState.save).toHaveBeenCalledWith(
       expect.objectContaining({
         teamMetadata: {},
+      }),
+      "1",
+    );
+
+    await act(async () => renderer.unmount());
+  });
+
+  it("HIGH-1: discards stale read/write responses on concurrent doc clicks and bot switches", async () => {
+    setPlatformOs("ios");
+    type ReadDocResult = {
+      found: boolean;
+      scope: "host" | "team" | "member" | "bot";
+      scopeId: string | null;
+      relPath: string;
+      title: string;
+      whenToUse: string;
+      content: string;
+      updatedAt: string | null;
+    };
+    let resolveReadA!: (val: ReadDocResult) => void;
+    let resolveReadB!: (val: ReadDocResult) => void;
+    let callIdx = 0;
+    const readBotKnowledgeMock = vi.fn(async (): Promise<ReadDocResult> => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return await new Promise<ReadDocResult>((resolve) => {
+          resolveReadA = resolve;
+        });
+      }
+      return await new Promise<ReadDocResult>((resolve) => {
+        resolveReadB = resolve;
+      });
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      readBotKnowledge: readBotKnowledgeMock,
+    });
+
+    const docsA: BotKnowledgeDocSummary[] = [
+      {
+        scope: "bot",
+        scopeId: "bot-alice-1",
+        relPath: "knowledge/doc-a.md",
+        title: "Doc A",
+        whenToUse: "",
+        bytes: 10,
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        canEdit: true,
+      },
+      {
+        scope: "bot",
+        scopeId: "bot-alice-1",
+        relPath: "knowledge/doc-b.md",
+        title: "Doc B",
+        whenToUse: "",
+        bytes: 10,
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        canEdit: true,
+      },
+    ];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: makePersonalBot({ id: "bot-alice-1" }),
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: docsA,
+          writableKnowledgeTargets: [{ scope: "bot", scopeId: "bot-alice-1" }],
+          ownerTeams: ["core"],
+          mcpTemplates: [],
+          evolutionProposals: [],
+          onRefreshBrain: async () => {},
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+
+    const docABtn = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("Doc A"),
+    )[0]!;
+    const docBBtn = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("Doc B"),
+    )[0]!;
+
+    // Trigger read A (in-flight), verify doc buttons become disabled while busy
+    let promiseA!: Promise<void>;
+    await act(async () => {
+      promiseA = docABtn.props.onPress() as Promise<void>;
+    });
+    const docBBtnWhileBusy = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("Doc B"),
+    )[0]!;
+    expect(docBBtnWhileBusy.props.disabled).toBe(true);
+
+    // Even if a second read is invoked programmatically before A settles, B supersedes A
+    let promiseB!: Promise<void>;
+    await act(async () => {
+      promiseB = docBBtn.props.onPress() as Promise<void>;
+    });
+
+    await act(async () => {
+      resolveReadB({
+        found: true,
+        scope: "bot",
+        scopeId: "bot-alice-1",
+        relPath: "knowledge/doc-b.md",
+        title: "Doc B",
+        whenToUse: "",
+        content: "# Content B",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      });
+      await promiseB;
+    });
+
+    // Now stale read A resolves; must NOT overwrite Doc B's path/content
+    await act(async () => {
+      resolveReadA({
+        found: true,
+        scope: "bot",
+        scopeId: "bot-alice-1",
+        relPath: "knowledge/doc-a.md",
+        title: "Doc A",
+        whenToUse: "",
+        content: "# Stale Content A",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      });
+      await promiseA;
+    });
+
+    const pathInputAfterConcurrent = renderer.root.findAll(
+      (n) =>
+        n.props?.placeholder === "bots.knowledgePathPlaceholder" &&
+        typeof n.props?.value === "string",
+    )[0]!;
+    const contentInputAfterConcurrent = renderer.root.findAll(
+      (n) =>
+        n.props?.placeholder === "bots.knowledgeContentPlaceholder" &&
+        typeof n.props?.value === "string",
+    )[0]!;
+    expect(pathInputAfterConcurrent.props.value).toBe("knowledge/doc-b.md");
+    expect(contentInputAfterConcurrent.props.value).toBe("# Content B");
+
+    // Bot switch race: start read on Bot 1, switch to Bot 2 before it settles
+    let rejectStaleBotRead!: (err: Error) => void;
+    readBotKnowledgeMock.mockImplementationOnce(
+      async (): Promise<ReadDocResult> =>
+        await new Promise<ReadDocResult>((_, reject) => {
+          rejectStaleBotRead = reject;
+        }),
+    );
+
+    let bot1ReadPromise!: Promise<void>;
+    await act(async () => {
+      const btn = renderer.root.findAll(
+        (n) => n.type === Pressable && collectText(n).includes("Doc A"),
+      )[0]!;
+      bot1ReadPromise = btn.props.onPress() as Promise<void>;
+    });
+
+    // Switch to Bot 2 while Bot 1 read is still pending
+    await act(async () => {
+      renderer.update(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: makePersonalBot({ id: "bot-alice-2", name: "Second Bot" }),
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: [],
+          writableKnowledgeTargets: [{ scope: "bot", scopeId: "bot-alice-2" }],
+          ownerTeams: ["core"],
+          mcpTemplates: [],
+          evolutionProposals: [],
+          onRefreshBrain: async () => {},
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+
+    // Busy must be reset on bot switch
+    const hubChipOnBot2 = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("bots.knowledgeModeHub"),
+    )[0]!;
+    expect(hubChipOnBot2.props.disabled).toBe(false);
+
+    // Late rejection from Bot 1 must not trigger error toast on Bot 2
+    await act(async () => {
+      rejectStaleBotRead(new Error("stale bot failure"));
+      await bot1ReadPromise;
+    });
+    expect(toastMocks.error).not.toHaveBeenCalled();
+
+    const pathInputOnBot2 = renderer.root.findAll(
+      (n) =>
+        n.props?.placeholder === "bots.knowledgePathPlaceholder" &&
+        typeof n.props?.value === "string",
+    )[0]!;
+    expect(pathInputOnBot2.props.value).toBe("");
+
+    await act(async () => renderer.unmount());
+  });
+
+  it("MEDIUM-1: rolls back optimistic knowledgePolicy states when saveBotBrain fails", async () => {
+    setPlatformOs("ios");
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      saveBotBrain: async () => {
+        throw new Error("disk full");
+      },
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: makePersonalBot({
+            knowledgePolicy: {
+              ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+              mode: "hybrid",
+              includeHostShared: true,
+              includeTeamKnowledge: true,
+              includeMemberKnowledge: true,
+              teamSlugs: ["core"],
+            },
+          }),
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: [],
+          writableKnowledgeTargets: [{ scope: "bot", scopeId: "bot-alice-1" }],
+          ownerTeams: ["core", "payments"],
+          mcpTemplates: [],
+          evolutionProposals: [],
+          onRefreshBrain: async () => {},
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+
+    // 1. Fail mode switch ("hub") -> rolls back to "hybrid"
+    const hubModeBtn = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("bots.knowledgeModeHub"),
+    )[0]!;
+    await act(async () => {
+      await hubModeBtn.props.onPress();
+    });
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
+    const hybridModeBtn = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("bots.knowledgeModeHybrid"),
+    )[0]!;
+    const hybridTextStyle = hybridModeBtn.findByType((await import("react-native")).Text).props
+      .style;
+    expect(hybridTextStyle.color).toBe(TEST_THEME.colors.foreground);
+
+    // 2. Fail host/team/member toggles -> roll back to true
+    for (const testID of [
+      "knowledge-toggle-host",
+      "knowledge-toggle-team",
+      "knowledge-toggle-member",
+    ]) {
+      const toggle = renderer.root.findAll(
+        (n) => n.props?.testID === testID && typeof n.props?.onValueChange === "function",
+      )[0]!;
+      await act(async () => {
+        await toggle.props.onValueChange(false);
+      });
+      const toggleAfter = renderer.root.findAll(
+        (n) => n.props?.testID === testID && typeof n.props?.value === "boolean",
+      )[0]!;
+      expect(toggleAfter.props.value).toBe(true);
+    }
+
+    // 3. Fail teamSlugs chip toggle ("payments") -> rolls back to unselected
+    const paymentsChip = findPressableByTestId(renderer.root, "knowledge-team-slug-payments")[0]!;
+    await act(async () => {
+      await paymentsChip.props.onPress();
+    });
+    const paymentsChipAfter = findPressableByTestId(
+      renderer.root,
+      "knowledge-team-slug-payments",
+    )[0]!;
+    expect(paymentsChipAfter.props.accessibilityState?.selected).toBe(false);
+    expect(toastMocks.error).toHaveBeenCalledTimes(5);
+
+    await act(async () => renderer.unmount());
+  });
+
+  it("MEDIUM-2 & LOW-1: preserves other team drafts/errors on teamMetadata sync and enforces 64 host admin limit + enabled count", async () => {
+    setPlatformOs("web");
+    rosterRpcMock.mockImplementation(async () => ({
+      ...DEFAULT_ROSTER_RESPONSE,
+      members: [
+        DEFAULT_ROSTER_RESPONSE.members[0]!,
+        {
+          ...DEFAULT_ROSTER_RESPONSE.members[1]!,
+          enabled: false,
+        },
+      ],
+    }));
+    settingsMockState.values.hostAdminMemberIds = ["alice", "bob"];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(TeamCollabSettingsScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "web" },
+          onOpenUsage: () => {},
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    // LOW-1 count: alice is enabled, bob is disabled -> count must be 1 (not 2)
+    expect(collectText(renderer.root)).toContain(
+      'settings.policyHostAdminsHintRestricted:{"count":1}',
+    );
+
+    // MEDIUM-2: edit payments draft to invalid "0" and trigger error, then push core teamMetadata update
+    const paymentsInput = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "team-hub-group-input-payments" &&
+        typeof n.props?.onChangeText === "function",
+    )[0]!;
+    const paymentsSave = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "team-hub-group-save-payments" &&
+        typeof n.props?.onPress === "function",
+    )[0]!;
+    await act(async () => {
+      paymentsInput.props.onChangeText("0");
+    });
+    await act(async () => {
+      paymentsSave.props.onPress();
+    });
+    expect(collectText(renderer.root)).toContain("settings.validationHubGroupIdInvalid");
+
+    // Push persisted update for core only
+    settingsMockState.values.teamMetadata = { core: { hubGroupId: 77 } };
+    await act(async () => {
+      renderer.update(
+        React.createElement(TeamCollabSettingsScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "web" },
+          onOpenUsage: () => {},
+        }),
+      );
+    });
+
+    const coreInputAfter = renderer.root.findAll(
+      (n) => n.props?.testID === "team-hub-group-input-core" && typeof n.props?.value === "string",
+    )[0]!;
+    const paymentsInputAfter = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "team-hub-group-input-payments" && typeof n.props?.value === "string",
+    )[0]!;
+    expect(coreInputAfter.props.value).toBe("77");
+    expect(paymentsInputAfter.props.value).toBe("0");
+    expect(collectText(renderer.root)).toContain("settings.validationHubGroupIdInvalid");
+
+    // LOW-1: 64-member limit blocks handleToggleHostAdmin and handleAddHostAdmin with dedicated limit message
+    settingsMockState.values.hostAdminMemberIds = Array.from(
+      { length: 64 },
+      (_, idx) => `admin-${idx}`,
+    );
+    await act(async () => {
+      renderer.update(
+        React.createElement(TeamCollabSettingsScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "web" },
+          onOpenUsage: () => {},
+        }),
+      );
+    });
+
+    settingsMockState.save.mockClear();
+    toastMocks.error.mockClear();
+    const aliceChipAtLimit = findPressableByTestId(renderer.root, "host-admin-chip-alice")[0]!;
+    await act(async () => {
+      aliceChipAtLimit.props.onPress();
+    });
+    expect(settingsMockState.save).not.toHaveBeenCalled();
+    expect(toastMocks.error).toHaveBeenCalledWith("settings.validationHostAdminLimit");
+    expect(collectText(renderer.root)).toContain("settings.validationHostAdminLimit");
+
+    // handleAddHostAdmin at 64-member limit uses validationHostAdminLimit (not validationHostAdminInvalid)
+    const hostAdminInput = renderer.root.findAll(
+      (n) => n.props?.testID === "host-admin-input" && typeof n.props?.onChangeText === "function",
+    )[0]!;
+    await act(async () => {
+      hostAdminInput.props.onChangeText("charlie");
+    });
+    const hostAdminAddBtn = renderer.root.findAll(
+      (n) => n.props?.testID === "host-admin-add-btn" && typeof n.props?.onPress === "function",
+    )[0]!;
+    await act(async () => {
+      hostAdminAddBtn.props.onPress();
+    });
+    expect(settingsMockState.save).not.toHaveBeenCalled();
+    expect(collectText(renderer.root)).toContain("settings.validationHostAdminLimit");
+    expect(collectText(renderer.root)).not.toContain("settings.validationHostAdminInvalid");
+
+    // Removing an existing selected chip at 64 is still allowed
+    const admin0Chip = findPressableByTestId(renderer.root, "host-admin-chip-admin-0")[0]!;
+    await act(async () => {
+      admin0Chip.props.onPress();
+    });
+    expect(settingsMockState.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hostAdminMemberIds: expect.not.arrayContaining(["admin-0"]),
       }),
       "1",
     );

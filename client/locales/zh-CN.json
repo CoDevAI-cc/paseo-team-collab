@@ -109,6 +109,7 @@
     "policyHostAdminsHintRestricted": "已限定：仅下列 {{count}} 位已启用管理员可写入或删除宿主机知识库",
     "policyHostAdminsPlaceholder": "成员 ID（如 alice）",
     "validationHostAdminInvalid": "成员 ID 须以小写字母或数字开头，仅支持 a-z、0-9、.、_、-",
+    "validationHostAdminLimit": "宿主机知识库管理员最多支持 64 位",
     "policyTeamHubGroups": "团队 Hub 分组 ID（可选）",
     "policyTeamHubGroupsHint": "为各团队预留正整数 Hub 分组 ID 供后续同步使用（留空清除，不发起 Hub 请求）",
     "policyTeamHubGroupsEmpty": "为花名册成员分配职能团队后，可在此预留可选 Hub 分组 ID",

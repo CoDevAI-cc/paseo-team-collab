@@ -99,6 +99,19 @@ const GIT_PROVIDER_ROWS: readonly (readonly [GitProviderKind, GitProviderKind])[
 ];
 const PROVIDER_ADD_ORDER: readonly GitProviderKind[] = ["gitea", "github", "gitlab", "generic"];
 const PRESET_TEAM_SLUGS: readonly string[] = ["fe", "be", "qa", "pm", "ops"] as const;
+const MAX_HOST_ADMIN_MEMBERS = 64;
+
+function extractHubGroupDraftMap(
+  teamMetadata: TeamCollabSettings["teamMetadata"] | undefined,
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  Object.entries(teamMetadata ?? {}).forEach(([slug, entry]) => {
+    if (entry?.hubGroupId !== undefined) {
+      map[slug] = String(entry.hubGroupId);
+    }
+  });
+  return map;
+}
 
 type OptionalErrorText = string | null;
 type OptionalSyncKey = string | null;
@@ -1000,27 +1013,89 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     () => (settingsStatus === "ready" ? (settingsTeamMetadata ?? {}) : {}),
     [settingsStatus, settingsTeamMetadata],
   );
+  const prevPersistedHubGroupsRef = useRef<Record<string, string> | null>(null);
 
   useEffect(() => {
     if (settingsStatus !== "ready") return;
-    const nextDrafts: Record<string, string> = {};
-    Object.entries(settingsTeamMetadata ?? {}).forEach(([slug, entry]) => {
-      if (entry?.hubGroupId !== undefined) {
-        nextDrafts[slug] = String(entry.hubGroupId);
-      }
-    });
+    const prevPersisted = prevPersistedHubGroupsRef.current;
+    const nextPersisted = extractHubGroupDraftMap(settingsTeamMetadata);
+    if (prevPersisted === null) {
+      prevPersistedHubGroupsRef.current = nextPersisted;
+      setHubGroupDrafts((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(nextPersisted);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((key) => prev[key] === nextPersisted[key])
+        ) {
+          return prev;
+        }
+        return nextPersisted;
+      });
+      setHubGroupErrors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+
+    const changedSlugs = new Set<string>();
+    Array.from(new Set([...Object.keys(prevPersisted), ...Object.keys(nextPersisted)])).forEach(
+      (slug) => {
+        if ((prevPersisted[slug] ?? "") !== (nextPersisted[slug] ?? "")) {
+          changedSlugs.add(slug);
+        }
+      },
+    );
+
+    prevPersistedHubGroupsRef.current = nextPersisted;
+    if (changedSlugs.size === 0) {
+      return;
+    }
+
     setHubGroupDrafts((prev) => {
+      const merged: Record<string, string> = {};
+      const allSlugs = new Set([
+        ...Object.keys(prev),
+        ...Object.keys(nextPersisted),
+        ...changedSlugs,
+      ]);
+      allSlugs.forEach((slug) => {
+        const prevPersistedVal = prevPersisted[slug] ?? "";
+        const nextPersistedVal = nextPersisted[slug];
+        const prevDraftVal = prev[slug];
+        const isDirty = prevDraftVal !== undefined && prevDraftVal !== prevPersistedVal;
+        if (changedSlugs.has(slug) || !isDirty) {
+          if (nextPersistedVal !== undefined) {
+            merged[slug] = nextPersistedVal;
+          }
+        } else if (prevDraftVal !== undefined) {
+          merged[slug] = prevDraftVal;
+        }
+      });
       const prevKeys = Object.keys(prev);
-      const nextKeys = Object.keys(nextDrafts);
+      const nextKeys = Object.keys(merged);
       if (
         prevKeys.length === nextKeys.length &&
-        nextKeys.every((key) => prev[key] === nextDrafts[key])
+        nextKeys.every((key) => prev[key] === merged[key])
       ) {
         return prev;
       }
-      return nextDrafts;
+      return merged;
     });
-    setHubGroupErrors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+
+    setHubGroupErrors((prev) => {
+      if (Object.keys(prev).length === 0) return prev;
+      let mutated = false;
+      const nextErrors: Record<string, string | null> = {};
+      Object.entries(prev).forEach(([slug, err]) => {
+        if (changedSlugs.has(slug)) {
+          if (err !== null) {
+            mutated = true;
+          }
+        } else {
+          nextErrors[slug] = err;
+        }
+      });
+      return mutated ? nextErrors : prev;
+    });
   }, [settingsStatus, settingsTeamMetadata]);
 
   useEffect(() => {
@@ -1204,19 +1279,35 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     [effectivePolicies, t, updatePolicy],
   );
 
+  const enabledHostAdminCount = useMemo(() => {
+    if (effectiveHostAdminMemberIds.length === 0) return 0;
+    if (members.length === 0) return effectiveHostAdminMemberIds.length;
+    const enabledSet = new Set(
+      members.filter((m) => m.enabled !== false).map((m) => m.id.trim().toLowerCase()),
+    );
+    return effectiveHostAdminMemberIds.filter((id) => enabledSet.has(id.trim().toLowerCase()))
+      .length;
+  }, [effectiveHostAdminMemberIds, members]);
+
   const handleToggleHostAdmin = useCallback(
     (memberId: string) => {
       if (settings.status !== "ready") return;
       const normalized = memberId.trim().toLowerCase();
       const current = settings.values.hostAdminMemberIds ?? [];
       const exists = current.includes(normalized);
+      if (!exists && current.length >= MAX_HOST_ADMIN_MEMBERS) {
+        const limitMessage = t("settings.validationHostAdminLimit");
+        setHostAdminError(limitMessage);
+        toast.error(limitMessage);
+        return;
+      }
       const nextIds = exists
         ? current.filter((item) => item !== normalized)
-        : [...current, normalized].slice(0, 64);
+        : [...current, normalized];
       setHostAdminError(null);
       void updatePolicy({ hostAdminMemberIds: nextIds });
     },
-    [settings, updatePolicy],
+    [settings, t, toast, updatePolicy],
   );
 
   const handleAddHostAdmin = useCallback(() => {
@@ -1233,8 +1324,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       setHostAdminError(null);
       return;
     }
-    if (current.length >= 64) {
-      setHostAdminError(t("settings.validationHostAdminInvalid"));
+    if (current.length >= MAX_HOST_ADMIN_MEMBERS) {
+      setHostAdminError(t("settings.validationHostAdminLimit"));
       return;
     }
     setHostAdminDraft("");
@@ -3137,7 +3228,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 effectiveHostAdminMemberIds.length === 0
                   ? t("settings.policyHostAdminsHintAll")
                   : t("settings.policyHostAdminsHintRestricted", {
-                      count: effectiveHostAdminMemberIds.length,
+                      count: enabledHostAdminCount,
                     })
               }
               error={hostAdminError}
