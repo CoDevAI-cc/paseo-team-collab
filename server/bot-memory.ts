@@ -6655,6 +6655,31 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
   }
 
+  /** Counts task events whose JSON `detail_json.routingEvent` matches `routingEvent` without truncation. */
+  countTaskRoutingEvents(taskId: string, routingEvent: string): number {
+    const cleanTaskId = taskId.trim();
+    const targetEvent = routingEvent.trim();
+    if (this.closed || !cleanTaskId || !targetEvent) return 0;
+    const rows = this.db
+      .prepare(
+        `SELECT detail_json FROM bot_task_events
+         WHERE task_id = ? AND detail_json IS NOT NULL`,
+      )
+      .all(cleanTaskId) as Array<{ detail_json: string }>;
+    let count = 0;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.detail_json) as { routingEvent?: unknown } | null;
+        if (parsed && typeof parsed === "object" && parsed.routingEvent === targetEvent) {
+          count += 1;
+        }
+      } catch {
+        // Ignore malformed detail JSON rows
+      }
+    }
+    return count;
+  }
+
   listLatestProgressNotesForTasks(
     taskIds: readonly string[],
   ): Map<string, BotTaskProgressLastNote> {
