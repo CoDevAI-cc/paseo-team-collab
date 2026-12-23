@@ -1211,28 +1211,81 @@ export const BOT_CANONICAL_INSPECTOR_TABS = [
   "runtime",
 ] as const;
 export type BotCanonicalInspectorTab = (typeof BOT_CANONICAL_INSPECTOR_TABS)[number];
-export type BotLegacyInspectorTab = "soul" | "mcp" | "skills" | "triggers";
-export type BotWorkbenchInspectorTab = BotCanonicalInspectorTab | BotLegacyInspectorTab;
+
+export const BOT_SETTINGS_SECTIONS = [
+  "general",
+  "setup",
+  "knowledge",
+  "memory",
+  "capabilities",
+  "runtime",
+] as const;
+export type BotSettingsSection = (typeof BOT_SETTINGS_SECTIONS)[number];
+export type BotWorkbenchNormalizedTarget = "tasks" | BotSettingsSection;
+
+export type BotLegacyInspectorTab =
+  | "soul"
+  | "agents"
+  | "profile"
+  | "blueprint"
+  | "mcp"
+  | "skills"
+  | "triggers"
+  | "evolution"
+  | "proposals"
+  | "edit"
+  | "settings";
+export type BotWorkbenchInspectorTab = BotCanonicalInspectorTab | "general" | BotLegacyInspectorTab;
+
+export type BotWorkbenchRouteTarget =
+  | { kind: "tasks" }
+  | { kind: "settings"; section: BotSettingsSection };
+
+export function isBotSettingsSection(
+  value: string | null | undefined,
+): value is BotSettingsSection {
+  if (typeof value !== "string") return false;
+  return (BOT_SETTINGS_SECTIONS as readonly string[]).includes(value);
+}
 
 export function normalizeBotInspectorTab(
   raw: string | null | undefined,
-): BotCanonicalInspectorTab | null {
+): BotWorkbenchNormalizedTarget | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().toLowerCase();
-  if (
-    trimmed === "tasks" ||
-    trimmed === "setup" ||
-    trimmed === "knowledge" ||
-    trimmed === "memory" ||
-    trimmed === "capabilities" ||
-    trimmed === "runtime"
-  ) {
-    return trimmed;
+  if (trimmed === "tasks") return "tasks";
+  if (trimmed === "general" || trimmed === "edit" || trimmed === "settings") {
+    return "general";
   }
-  if (trimmed === "soul") return "setup";
-  if (trimmed === "mcp" || trimmed === "skills") return "capabilities";
-  if (trimmed === "triggers") return "runtime";
+  if (
+    trimmed === "setup" ||
+    trimmed === "soul" ||
+    trimmed === "agents" ||
+    trimmed === "profile" ||
+    trimmed === "blueprint" ||
+    trimmed === "evolution" ||
+    trimmed === "proposals"
+  ) {
+    return "setup";
+  }
+  if (trimmed === "knowledge") return "knowledge";
+  if (trimmed === "memory") return "memory";
+  if (trimmed === "capabilities" || trimmed === "mcp" || trimmed === "skills") {
+    return "capabilities";
+  }
+  if (trimmed === "runtime" || trimmed === "triggers") return "runtime";
   return null;
+}
+
+export function resolveBotWorkbenchRoute(
+  raw: string | null | undefined,
+): BotWorkbenchRouteTarget | null {
+  const normalized = normalizeBotInspectorTab(raw);
+  if (!normalized) return null;
+  if (normalized === "tasks") {
+    return { kind: "tasks" };
+  }
+  return { kind: "settings", section: normalized };
 }
 
 export function resolveEvolutionInspectorTab(
