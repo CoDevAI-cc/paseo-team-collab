@@ -5752,9 +5752,32 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
-  listWaitingTasksForPrReconcile(limit = 50): BotTaskDbRow[] {
+  listWaitingTasksForPrReconcile(
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { updatedAt: string; taskId: string } | null;
+        } = 50,
+  ): BotTaskDbRow[] {
     if (this.closed) return [];
-    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 50);
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.updatedAt &&
+      options.cursor.taskId
+        ? options.cursor
+        : null;
+    const cursorSql = cursor
+      ? `AND (t.updated_at > ? OR (t.updated_at = ? AND t.task_id > ?))`
+      : "";
+    const args: Array<string | number> = cursor
+      ? [cursor.updatedAt, cursor.updatedAt, cursor.taskId, bounded]
+      : [bounded];
     const rows = this.db
       .prepare(
         `SELECT t.*
@@ -5765,10 +5788,11 @@ export class BotMemoryStore {
              FROM bot_task_deliverables d
              WHERE d.task_id = t.task_id AND d.kind = 'pr'
            )
+           ${cursorSql}
          ORDER BY t.updated_at ASC, t.task_id ASC
          LIMIT ?`,
       )
-      .all(bounded) as Record<string, unknown>[];
+      .all(...args) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
