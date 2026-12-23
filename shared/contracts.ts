@@ -3191,6 +3191,7 @@ export * from "./bot-tasks.js";
 export * from "./decision-proxy.js";
 export * from "./bot-graph-model.js";
 export * from "./bot-contracts.js";
+export * from "./progress-report.js";
 export * from "./member-prefs.js";
 
 export {
