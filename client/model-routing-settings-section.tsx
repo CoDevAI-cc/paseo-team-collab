@@ -180,22 +180,22 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
     cloneRoutingSettings(hostModelRoutingSettings),
   );
   const [timeoutTextByPreset, setTimeoutTextByPreset] = useState<Record<string, string>>(() =>
-    buildTimeoutTextMap(cloneRoutingSettings(hostModelRoutingSettings).presets),
+    buildTimeoutTextMap(draft.presets),
   );
   const [cbFailureThresholdText, setCbFailureThresholdText] = useState<string>(() =>
-    String(hostModelRoutingSettings.circuitBreaker.failureThreshold),
+    String(draft.circuitBreaker.failureThreshold),
   );
   const [cbCooldownSecText, setCbCooldownSecText] = useState<string>(() =>
-    String(hostModelRoutingSettings.circuitBreaker.cooldownSec),
+    String(draft.circuitBreaker.cooldownSec),
   );
   const [cbQuotaMaxCooldownSecText, setCbQuotaMaxCooldownSecText] = useState<string>(() =>
-    String(hostModelRoutingSettings.circuitBreaker.quotaMaxCooldownSec),
+    String(draft.circuitBreaker.quotaMaxCooldownSec),
   );
   const [escMaxAutoStepsText, setEscMaxAutoStepsText] = useState<string>(() =>
-    String(hostModelRoutingSettings.escalation.maxAutoStepsPerTask),
+    String(draft.escalation.maxAutoStepsPerTask),
   );
   const [escFailureStreakText, setEscFailureStreakText] = useState<string>(() =>
-    String(hostModelRoutingSettings.escalation.failureStreakThreshold),
+    String(draft.escalation.failureStreakThreshold),
   );
   const [selectedPresetId, setSelectedPresetId] = useState<string>("plan");
   const [isDirty, setIsDirty] = useState<boolean>(false);
@@ -203,7 +203,8 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
 
   const isDirtyRef = useRef<boolean>(isDirty);
   isDirtyRef.current = isDirty;
-  const prevRemoteRef = useRef<string>(JSON.stringify(hostModelRoutingSettings));
+  const prevRemoteObjRef = useRef<HostModelRoutingSettings>(hostModelRoutingSettings);
+  const prevRemoteJsonRef = useRef<string | null>(null);
 
   const applyRemoteToState = useCallback((source: HostModelRoutingSettings) => {
     const cloned = cloneRoutingSettings(source);
@@ -218,11 +219,18 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   }, []);
 
   useEffect(() => {
-    const nextRemoteJson = JSON.stringify(hostModelRoutingSettings);
-    if (nextRemoteJson === prevRemoteRef.current) {
+    if (hostModelRoutingSettings === prevRemoteObjRef.current) {
       return;
     }
-    prevRemoteRef.current = nextRemoteJson;
+    if (prevRemoteJsonRef.current === null) {
+      prevRemoteJsonRef.current = JSON.stringify(prevRemoteObjRef.current);
+    }
+    const nextRemoteJson = JSON.stringify(hostModelRoutingSettings);
+    prevRemoteObjRef.current = hostModelRoutingSettings;
+    if (nextRemoteJson === prevRemoteJsonRef.current) {
+      return;
+    }
+    prevRemoteJsonRef.current = nextRemoteJson;
     if (isDirtyRef.current) {
       return;
     }
@@ -452,7 +460,8 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
 
     const ok = await onSaveHostModelRoutingSettings(parsed.data);
     if (ok) {
-      prevRemoteRef.current = JSON.stringify(parsed.data);
+      prevRemoteObjRef.current = parsed.data;
+      prevRemoteJsonRef.current = JSON.stringify(parsed.data);
       applyRemoteToState(parsed.data);
       isDirtyRef.current = false;
       setIsDirty(false);

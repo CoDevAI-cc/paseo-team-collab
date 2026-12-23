@@ -2646,12 +2646,24 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
 }
 
 let devicePrefsValues: Record<string, unknown> = createInitialDevicePrefsValues();
+const parsedSettingsCache = new Map<string, { version: number; schema: ZodType; value: unknown }>();
 export function useSettings<Schema extends ZodType>(
   definition: SettingsDefinition<Schema>,
 ): SettingsState<Schema> {
-  useSyncExternalStore(subscribe, () => version);
+  const currentVersion = useSyncExternalStore(subscribe, () => version);
   const id = definition.id;
-  const parsed = definition.schema.parse(devicePrefsValues[id] ?? {});
+  const cached = parsedSettingsCache.get(id);
+  let parsed: unknown;
+  if (cached && cached.version === currentVersion && cached.schema === definition.schema) {
+    parsed = cached.value;
+  } else {
+    parsed = definition.schema.parse(devicePrefsValues[id] ?? {});
+    parsedSettingsCache.set(id, {
+      version: currentVersion,
+      schema: definition.schema,
+      value: parsed,
+    });
+  }
   return {
     status: "ready",
     revision: "1",
@@ -2660,11 +2672,17 @@ export function useSettings<Schema extends ZodType>(
     saveError: null,
     save: async (nextValues: unknown) => {
       devicePrefsValues[id] = nextValues;
+      parsedSettingsCache.delete(id);
       emit();
       return true;
     },
     reload: async () => {},
-    reset: async () => true,
+    reset: async () => {
+      delete devicePrefsValues[id];
+      parsedSettingsCache.delete(id);
+      emit();
+      return true;
+    },
   } as SettingsState<Schema>;
 }
 
@@ -2926,6 +2944,7 @@ export function useComposers() {
 
 export function resetPreviewHostState(): void {
   devicePrefsValues = createInitialDevicePrefsValues();
+  parsedSettingsCache.clear();
   hostsInitialized = false;
   previewBotNavigationHandler = null;
   previewBotGraphNavigationHandler = null;
