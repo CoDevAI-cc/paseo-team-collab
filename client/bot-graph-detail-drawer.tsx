@@ -35,6 +35,7 @@ import {
 } from "../shared/contracts.js";
 import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
+import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
   buildMemberLifecycleSegments,
   getGraphThreadKindLabelKey,
@@ -160,11 +161,14 @@ export function BotGraphDetailDrawer({
   const toast = useToast();
 
   const [taskDetail, setTaskDetail] = useState<BotTaskDetail | null>(null);
+  const [taskCanEdit, setTaskCanEdit] = useState(false);
   const [taskDetailForKey, setTaskDetailForKey] = useState<string | null>(null);
   const [loadingTaskDetail, setLoadingTaskDetail] = useState(false);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
 
   const mountedRef = useRef(true);
   const taskDetailSeqRef = useRef(0);
+  const prevTaskKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -181,8 +185,13 @@ export function BotGraphDetailDrawer({
 
   useEffect(() => {
     const seq = ++taskDetailSeqRef.current;
-    setTaskDetail(null);
-    setTaskDetailForKey(null);
+    const isSameTaskKey = prevTaskKeyRef.current === activeTaskKey;
+    prevTaskKeyRef.current = activeTaskKey;
+    if (!isSameTaskKey) {
+      setTaskDetail(null);
+      setTaskCanEdit(false);
+      setTaskDetailForKey(null);
+    }
     if (!selectedTaskId || !hostId) {
       setLoadingTaskDetail(false);
       return;
@@ -201,11 +210,13 @@ export function BotGraphDetailDrawer({
       .then((res) => {
         if (!mountedRef.current || seq !== taskDetailSeqRef.current) return;
         setTaskDetail(res.found && res.detail ? res.detail : null);
+        setTaskCanEdit(Boolean(res.found && res.canEdit));
         setTaskDetailForKey(activeTaskKey);
       })
       .catch(() => {
         if (!mountedRef.current || seq !== taskDetailSeqRef.current) return;
         setTaskDetail(null);
+        setTaskCanEdit(false);
         setTaskDetailForKey(activeTaskKey);
       })
       .finally(() => {
@@ -213,9 +224,12 @@ export function BotGraphDetailDrawer({
           setLoadingTaskDetail(false);
         }
       });
-  }, [activeTaskKey, hostId, selectedTaskId, actorMemberId]);
+  }, [activeTaskKey, hostId, selectedTaskId, actorMemberId, detailRefreshTick]);
 
   const activeDetail = activeTaskKey && taskDetailForKey === activeTaskKey ? taskDetail : null;
+  const activeTaskCanEdit =
+    activeTaskKey && taskDetailForKey === activeTaskKey ? taskCanEdit : false;
+  const activeHostEntry = hostId ? getTeamCollabHostEntry(hostId) : null;
 
   if (!selection) {
     return null;
@@ -1976,6 +1990,18 @@ export function BotGraphDetailDrawer({
             ) : null}
           </View>
 
+          <BotTaskDecisionsSection
+            taskId={task.taskId}
+            decisions={activeDetail?.decisions ?? []}
+            canEdit={activeTaskCanEdit}
+            actorMemberId={actorMemberId}
+            hostEntry={activeHostEntry}
+            theme={theme}
+            onDecisionMutated={() => {
+              setDetailRefreshTick((v) => v + 1);
+            }}
+          />
+
           {renderThreeSectionProgress({
             progress: effectiveProgress,
             isSubtreePendingRollup,
@@ -2620,6 +2646,18 @@ export function BotGraphDetailDrawer({
             </Text>
           </Pressable>
         </View>
+
+        <BotTaskDecisionsSection
+          taskId={task.taskId}
+          decisions={activeDetail?.decisions ?? []}
+          canEdit={activeTaskCanEdit}
+          actorMemberId={actorMemberId}
+          hostEntry={activeHostEntry}
+          theme={theme}
+          onDecisionMutated={() => {
+            setDetailRefreshTick((v) => v + 1);
+          }}
+        />
 
         {renderThreeSectionProgress({
           progress: effectiveProgress,

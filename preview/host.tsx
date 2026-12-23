@@ -41,6 +41,7 @@ import {
   sanitizeAllowedDelegateBotIds,
   type BotGraphViewMode,
   type BotRuntimeSummary,
+  type BotTaskDecision,
   type BotTaskEvent,
   type BotTaskListCounts,
   type BotTaskListDirection,
@@ -69,6 +70,7 @@ import {
   SHOWCASE_BOT_MCP_TEMPLATES,
   SHOWCASE_BOT_SKILLS,
   SHOWCASE_BOT_TASKS,
+  SHOWCASE_BOT_TASK_DECISIONS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
   SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
@@ -76,6 +78,7 @@ import {
   SHOWCASE_PROJECTS,
   SHOWCASE_ROSTER_MEMBERS,
   SHOWCASE_WORKSPACES,
+  summarizeShowcaseTaskDecisions,
 } from "./showcase";
 
 export const theme: PluginTheme = {
@@ -473,6 +476,25 @@ export function initShowcaseHostRegistry(): void {
       hostBotIds.has(t.ownerBotId),
     ).map((t) => ({ ...t }));
     const previewExtraEventsByTask = new Map<string, BotTaskEvent[]>();
+    const previewDecisionsByTask = new Map<string, BotTaskDecision[]>(
+      Object.entries(SHOWCASE_BOT_TASK_DECISIONS).map(([taskId, items]) => [
+        taskId,
+        items.map((d) => ({
+          ...d,
+          options: [...d.options],
+          precedentIds: [...d.precedentIds],
+          ruleHits: [...d.ruleHits],
+        })),
+      ]),
+    );
+    const previewDailyOverridesByBot = new Map<string, number>();
+    const syncPreviewTaskDecisionSummary = (taskId: string) => {
+      const decisions = previewDecisionsByTask.get(taskId) ?? [];
+      const summary = summarizeShowcaseTaskDecisions(decisions);
+      previewTasks = previewTasks.map((t) =>
+        t.taskId === taskId ? { ...t, autoDecisionSummary: summary } : t,
+      );
+    };
     const computePreviewTaskCounts = (botId?: string): BotTaskListCounts => {
       const scoped = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
       const outboundActive = previewTasks.filter((task) => {
@@ -1782,10 +1804,142 @@ export function initShowcaseHostRegistry(): void {
                 found,
                 previewTasks,
                 previewExtraEventsByTask.get(found.taskId) ?? [],
+                previewDecisionsByTask.get(found.taskId) ?? [],
               )
             : null,
           canEdit: Boolean(found && input.actorMemberId),
         };
+      },
+      listBotTaskDecisions: async (input) => {
+        const found = previewTasks.find((t) => t.taskId === input.taskId) ?? null;
+        if (!found) {
+          return { found: false, canEdit: false, summary: null, decisions: [] };
+        }
+        const decisions = (previewDecisionsByTask.get(found.taskId) ?? []).slice(
+          0,
+          input.limit ?? 20,
+        );
+        return {
+          found: true,
+          canEdit: Boolean(input.actorMemberId),
+          summary: summarizeShowcaseTaskDecisions(decisions) ?? null,
+          decisions,
+        };
+      },
+      confirmBotDecision: async (input) => {
+        const now = new Date().toISOString();
+        for (const [taskId, items] of previewDecisionsByTask.entries()) {
+          const idx = items.findIndex((d) => d.decisionId === input.decisionId);
+          if (idx < 0) continue;
+          const existing = items[idx]!;
+          if (existing.status === "committed") {
+            return { ok: true, decision: existing, alreadyConfirmed: true };
+          }
+          if (existing.status === "overridden" || existing.status === "escalated_human") {
+            throw new Error(`Decision '${existing.decisionId}' cannot be confirmed`);
+          }
+          const updated: BotTaskDecision = {
+            ...existing,
+            status: "committed",
+            decidedBy: "human",
+            commitAfter: null,
+          };
+          const nextItems = items.slice();
+          nextItems[idx] = updated;
+          previewDecisionsByTask.set(taskId, nextItems);
+          syncPreviewTaskDecisionSummary(taskId);
+          const prevEvents = previewExtraEventsByTask.get(taskId) ?? [];
+          previewExtraEventsByTask.set(taskId, [
+            {
+              eventId: `ev_dec_confirm_${Date.now().toString(36)}`,
+              taskId,
+              eventKind: "decision_recorded",
+              actorKind: "member",
+              actorId: input.actorMemberId,
+              fromStatus: null,
+              toStatus: null,
+              fromBotId: null,
+              toBotId: null,
+              summary: `[Human Confirmed · ${updated.decisionId}] ${updated.topic} → ${updated.conclusion}`,
+              detailJson: null,
+              createdAt: now,
+            },
+            ...prevEvents,
+          ]);
+          notifyBotTasksChanged();
+          return { ok: true, decision: updated, alreadyConfirmed: false };
+        }
+        throw new Error(`Decision '${input.decisionId}' not found`);
+      },
+      overrideBotDecision: async (input) => {
+        const now = new Date().toISOString();
+        for (const [taskId, items] of previewDecisionsByTask.entries()) {
+          const idx = items.findIndex((d) => d.decisionId === input.decisionId);
+          if (idx < 0) continue;
+          const existing = items[idx]!;
+          if (existing.status === "overridden") {
+            throw new Error(`Decision '${existing.decisionId}' is already overridden`);
+          }
+          const choice = input.overrideChoice.trim();
+          const note = input.overrideNote?.trim() || null;
+          const updated: BotTaskDecision = {
+            ...existing,
+            status: "overridden",
+            decidedBy: "human",
+            overriddenAt: now,
+            overrideChoice: choice,
+            overrideNote: note,
+            commitAfter: null,
+          };
+          const nextItems = items.slice();
+          nextItems[idx] = updated;
+          previewDecisionsByTask.set(taskId, nextItems);
+          syncPreviewTaskDecisionSummary(taskId);
+          const dailyOverrideCount = (previewDailyOverridesByBot.get(existing.botId) ?? 0) + 1;
+          previewDailyOverridesByBot.set(existing.botId, dailyOverrideCount);
+          const prevEvents = previewExtraEventsByTask.get(taskId) ?? [];
+          previewExtraEventsByTask.set(taskId, [
+            {
+              eventId: `ev_dec_ovr_${Date.now().toString(36)}`,
+              taskId,
+              eventKind: "progress_note",
+              actorKind: "member",
+              actorId: input.actorMemberId,
+              fromStatus: null,
+              toStatus: null,
+              fromBotId: null,
+              toBotId: null,
+              summary: `[Human Override · ${updated.decisionId}] ${updated.topic} → ${choice}${note ? ` (${note})` : ""}`,
+              detailJson: null,
+              createdAt: now,
+            },
+            ...prevEvents,
+          ]);
+          notifyBotTasksChanged();
+          return {
+            ok: true,
+            decision: updated,
+            precedent: {
+              precedentId: `prc_prev_${Date.now().toString(36)}`,
+              ownerMemberId: existing.ownerMemberId,
+              domain: "general",
+              scenarioPattern: existing.topic,
+              ruleSummary: note ?? `${existing.topic}: ${choice}`,
+              preferredChoice: choice,
+              riskFloor: existing.riskTier,
+              source: "override",
+              weight: 3.0,
+              overrideCount: 1,
+              status: "active",
+              updatedAt: now,
+            },
+            circuitBreakerTripped: dailyOverrideCount >= 2,
+            dailyOverrideCount,
+            effectiveProxyMode: "shadow",
+            threadCorrectionSent: true,
+          };
+        }
+        throw new Error(`Decision '${input.decisionId}' not found`);
       },
       createBotTask: async (input) => {
         const now = new Date().toISOString();

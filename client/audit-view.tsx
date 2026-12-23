@@ -151,7 +151,8 @@ function resolveCategoryLabelKey(
   | "audit.catPolicyChange"
   | "audit.catWorkspaceLifecycle"
   | "audit.catHandoff"
-  | "audit.catBudgetAlert" {
+  | "audit.catBudgetAlert"
+  | "audit.catDecisionProxy" {
   switch (category) {
     case "permission":
       return "audit.catPermission";
@@ -165,6 +166,8 @@ function resolveCategoryLabelKey(
       return "audit.catHandoff";
     case "budget_alert":
       return "audit.catBudgetAlert";
+    case "decision_proxy":
+      return "audit.catDecisionProxy";
     case "workspace_lifecycle":
     default:
       return "audit.catWorkspaceLifecycle";
@@ -415,6 +418,7 @@ export const AuditView = memo(function AuditView({
       { value: "workspace_lifecycle", label: t("audit.catWorkspaceLifecycle") },
       { value: "handoff", label: t("audit.catHandoff") },
       { value: "budget_alert", label: t("audit.catBudgetAlert") },
+      { value: "decision_proxy", label: t("audit.catDecisionProxy") },
     ],
     [t],
   );

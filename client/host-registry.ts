@@ -93,8 +93,14 @@ import type {
   TeamCollabBotsThreadUpdateOutput,
   TeamCollabBotsTriggerRunInput,
   TeamCollabBotsTriggerRunOutput,
+  TeamCollabBotsDecisionConfirmInput,
+  TeamCollabBotsDecisionConfirmOutput,
+  TeamCollabBotsDecisionOverrideInput,
+  TeamCollabBotsDecisionOverrideOutput,
   TeamCollabBotsTaskCreateInput,
   TeamCollabBotsTaskCreateOutput,
+  TeamCollabBotsTaskDecisionsListInput,
+  TeamCollabBotsTaskDecisionsListOutput,
   TeamCollabBotsTaskDispatchInput,
   TeamCollabBotsTaskDispatchOutput,
   TeamCollabBotsTaskGetInput,
@@ -434,6 +440,15 @@ export interface TeamCollabHostEntry {
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  listBotTaskDecisions?(
+    input: TeamCollabBotsTaskDecisionsListInput,
+  ): Promise<TeamCollabBotsTaskDecisionsListOutput>;
+  confirmBotDecision?(
+    input: TeamCollabBotsDecisionConfirmInput,
+  ): Promise<TeamCollabBotsDecisionConfirmOutput>;
+  overrideBotDecision?(
+    input: TeamCollabBotsDecisionOverrideInput,
+  ): Promise<TeamCollabBotsDecisionOverrideOutput>;
   createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
   updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;
   linkBotTask?(input: TeamCollabBotsTaskLinkInput): Promise<TeamCollabBotsTaskLinkOutput>;
@@ -674,6 +689,15 @@ export interface RegisterTeamCollabHostInput {
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  listBotTaskDecisions?(
+    input: TeamCollabBotsTaskDecisionsListInput,
+  ): Promise<TeamCollabBotsTaskDecisionsListOutput>;
+  confirmBotDecision?(
+    input: TeamCollabBotsDecisionConfirmInput,
+  ): Promise<TeamCollabBotsDecisionConfirmOutput>;
+  overrideBotDecision?(
+    input: TeamCollabBotsDecisionOverrideInput,
+  ): Promise<TeamCollabBotsDecisionOverrideOutput>;
   createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
   updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;
   linkBotTask?(input: TeamCollabBotsTaskLinkInput): Promise<TeamCollabBotsTaskLinkOutput>;
@@ -1066,6 +1090,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
     ...(entry.getBotTask ? { getBotTask: entry.getBotTask } : {}),
+    ...(entry.listBotTaskDecisions ? { listBotTaskDecisions: entry.listBotTaskDecisions } : {}),
+    ...(entry.confirmBotDecision ? { confirmBotDecision: entry.confirmBotDecision } : {}),
+    ...(entry.overrideBotDecision ? { overrideBotDecision: entry.overrideBotDecision } : {}),
     ...(entry.createBotTask ? { createBotTask: entry.createBotTask } : {}),
     ...(entry.updateBotTask ? { updateBotTask: entry.updateBotTask } : {}),
     ...(entry.linkBotTask ? { linkBotTask: entry.linkBotTask } : {}),
@@ -1617,6 +1644,15 @@ export function registerTeamCollabHost(
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
     ...(input.getBotTask ? { getBotTask: (i) => input.getBotTask!(i) } : {}),
+    ...(input.listBotTaskDecisions
+      ? { listBotTaskDecisions: (i) => input.listBotTaskDecisions!(i) }
+      : {}),
+    ...(input.confirmBotDecision
+      ? { confirmBotDecision: (i) => input.confirmBotDecision!(i) }
+      : {}),
+    ...(input.overrideBotDecision
+      ? { overrideBotDecision: (i) => input.overrideBotDecision!(i) }
+      : {}),
     ...(input.createBotTask ? { createBotTask: (i) => input.createBotTask!(i) } : {}),
     ...(input.updateBotTask ? { updateBotTask: (i) => input.updateBotTask!(i) } : {}),
     ...(input.linkBotTask ? { linkBotTask: (i) => input.linkBotTask!(i) } : {}),

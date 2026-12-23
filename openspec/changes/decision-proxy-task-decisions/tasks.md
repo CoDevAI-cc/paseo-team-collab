@@ -10,11 +10,11 @@
 - [x] 在 `server/bot-task-service.ts`、`server/bot-delegation.ts` 与 `index.server.ts` 完成任务投影、Shadow Mode 主挂点、策略差异审计与 8 处内部 agent 钩子守卫。
 - [x] 新增 `tests/decision-proxy.test.ts` 并更新 `tests/settings-schema.test.ts`，通过 `openspec validate`、`npm run format:changed` 与 `npm run check:agent`。
 
-## PR-2：极简任务 UI、人工推翻/确认与熔断（待实施）
+## PR-2：极简任务 UI、人工推翻/确认与熔断
 
-- [ ] 新增决策列表/摘要只读与 Confirm / Override RPC（遵守 `definePermittedRpc` 与 permissions 白名单）。
-- [ ] 在任务板与详情抽屉增加极简自动决策区（遵守 Hermes `.map()` 约束、图标预览白名单、`fontSize >= 10`）。
-- [ ] 接入单日单 Bot 推翻 >= 2 次自动熔断降级回 `shadow`，并补齐 RNW 与视觉回归测试。
+- [x] 新增决策列表/摘要只读与 Confirm / Override RPC（遵守 `definePermittedRpc` 与 permissions 白名单）。
+- [x] 在任务板与详情抽屉增加极简自动决策区（遵守 Hermes `.map()` 约束、图标预览白名单、`fontSize >= 10`）。
+- [x] 接入单日单 Bot 推翻 >= 2 次自动熔断降级回 `shadow`，并补齐 RNW 与视觉回归测试。
 
 ## PR-3：自动生效、延迟提交与演化（待实施）
 
