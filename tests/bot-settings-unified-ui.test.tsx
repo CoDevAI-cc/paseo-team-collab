@@ -577,4 +577,148 @@ describe("Unified 6-section Bot Settings & slimmed Tasks drawer", () => {
     await act(async () => tree.unmount());
     reg.dispose();
   });
+
+  it("resets submitting when switching bots mid-save and ignores stale save resolution/rejection", async () => {
+    const botA: BotRuntimeSummary = {
+      ...structuredClone(SAMPLE_BOT_SUMMARY),
+      bot: {
+        ...structuredClone(SAMPLE_BOT_SUMMARY.bot),
+        id: "bot-a-inflight",
+        name: "Alpha Inflight",
+      },
+    };
+    const botB: BotRuntimeSummary = {
+      ...structuredClone(SAMPLE_BOT_SUMMARY),
+      bot: {
+        ...structuredClone(SAMPLE_BOT_SUMMARY.bot),
+        id: "bot-b-inflight",
+        name: "Beta Fresh",
+      },
+    };
+    const pendingByBot: Record<
+      string,
+      {
+        resolve: (value: { ok: boolean; summary: BotRuntimeSummary }) => void;
+        reject: (err: Error) => void;
+      }
+    > = {};
+    const updateCalls: string[] = [];
+    const onSaved = vi.fn();
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [botA, botB] }),
+      listProviders: async () => [],
+      updateBot: (input) => {
+        updateCalls.push(input.botId);
+        return new Promise((resolve, reject) => {
+          pendingByBot[input.botId] = { resolve, reject };
+        });
+      },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botA}
+          canEdit
+          onSaved={onSaved}
+        />,
+      );
+    });
+    await flushUi();
+
+    // Start saving Bot A (leaves promise unresolved -> button disabled)
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.onPress();
+    });
+    expect(updateCalls).toEqual(["bot-a-inflight"]);
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      true,
+    );
+
+    // Switch to Bot B while Bot A save is still pending -> submitting resets, save button enabled
+    await act(async () => {
+      tree.update(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botB}
+          canEdit
+          onSaved={onSaved}
+        />,
+      );
+    });
+    expect(findByTestIdUnique(tree.root, "bot-editor-name-input").props.value).toBe("Beta Fresh");
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      false,
+    );
+
+    // Stale Bot A rejection does not show error toast or disturb Bot B state
+    await act(async () => {
+      pendingByBot["bot-a-inflight"]!.reject(new Error("stale network error"));
+      await Promise.resolve();
+    });
+    expect(toastMocks.error).not.toHaveBeenCalled();
+    expect(toastMocks.show).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(findByTestIdUnique(tree.root, "bot-editor-name-input").props.value).toBe("Beta Fresh");
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      false,
+    );
+
+    // Start Bot B save and resolve it normally; ensure stale resolve on a third switch is also ignored
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.onPress();
+    });
+    expect(updateCalls).toEqual(["bot-a-inflight", "bot-b-inflight"]);
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      true,
+    );
+
+    await act(async () => {
+      tree.update(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botA}
+          canEdit
+          onSaved={onSaved}
+        />,
+      );
+    });
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      false,
+    );
+
+    await act(async () => {
+      pendingByBot["bot-b-inflight"]!.resolve({ ok: true, summary: botB });
+      await Promise.resolve();
+    });
+    expect(toastMocks.show).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(findByTestIdUnique(tree.root, "bot-editor-name-input").props.value).toBe(
+      "Alpha Inflight",
+    );
+    expect(findByTestIdUnique(tree.root, "bot-general-settings-save-btn").props.disabled).toBe(
+      false,
+    );
+
+    await act(async () => tree.unmount());
+    reg.dispose();
+  });
 });

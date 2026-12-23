@@ -176,6 +176,7 @@ export function BotGeneralSettingsPanel({
     setProviderModelsError(null);
     setProviderCatalogError(null);
     setLoadingProviderModels(null);
+    setSubmitting(false);
 
     const bot = summary.bot;
     const splitSpec = splitBotProviderSpec(bot.provider, bot.model);
