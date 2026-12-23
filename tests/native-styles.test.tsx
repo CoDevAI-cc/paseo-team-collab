@@ -265,6 +265,7 @@ import {
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
@@ -1068,10 +1069,19 @@ describe("native-safe styles across all client UI surfaces", () => {
           theme={previewHost.theme}
           actorMemberId="alice"
           defaultHostId="mac-studio-01"
-          editingSummary={SHOWCASE_BOTS[0]!}
         />,
       );
       assertNativeSafeTree(botEditorTree.root, `BotEditorModal(${platform})`);
+
+      const botGeneralSettingsTree = await renderAndFlush(
+        <BotGeneralSettingsPanel
+          theme={previewHost.theme}
+          actorMemberId="alice"
+          summary={SHOWCASE_BOTS[0]!}
+          canEdit
+        />,
+      );
+      assertNativeSafeTree(botGeneralSettingsTree.root, `BotGeneralSettingsPanel(${platform})`);
 
       updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
       const workbenchTree = await renderAndFlush(
@@ -1137,13 +1147,36 @@ describe("native-safe styles across all client UI surfaces", () => {
           .findAll((n) => typeof n.props?.onOpenChange === "function" && n.props?.open === true)[0]
           ?.props.onOpenChange(false);
         compactWorkbenchTree.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-settings-btn",
+          )
           .props.onPress();
       });
       assertNativeSafeTree(
         compactWorkbenchTree.root,
-        `BotWorkbenchScreen.compact.configTabs(${platform})`,
+        `BotWorkbenchScreen.compact.settingsGeneral(${platform})`,
       );
+      for (const sectionId of [
+        "setup",
+        "knowledge",
+        "memory",
+        "capabilities",
+        "runtime",
+      ] as const) {
+        await act(async () => {
+          compactWorkbenchTree.root
+            .find(
+              (n) =>
+                n.type === Pressable &&
+                n.props?.testID === `bot-workbench-settings-nav-${sectionId}`,
+            )
+            .props.onPress();
+        });
+        assertNativeSafeTree(
+          compactWorkbenchTree.root,
+          `BotWorkbenchScreen.compact.settings.${sectionId}(${platform})`,
+        );
+      }
 
       const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
         const svgs = rootNode.findAll(

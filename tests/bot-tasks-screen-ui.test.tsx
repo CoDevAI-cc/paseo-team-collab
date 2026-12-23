@@ -1030,9 +1030,9 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
       actorMemberId: "alice",
     });
 
-    // Switching desktop inspector to Setup hides pop-out button
+    // Opening Settings hides the Tasks drawer and its pop-out button
     await act(async () => {
-      findByTestIdUnique(desktopTree.root, "bot-workbench-inspector-tab-setup").props.onPress();
+      findByTestIdUnique(desktopTree.root, "bot-workbench-settings-btn").props.onPress();
       await flushUi();
     });
     expect(findAllByTestIdUnique(desktopTree.root, "bot-workbench-tasks-popout-btn")).toHaveLength(

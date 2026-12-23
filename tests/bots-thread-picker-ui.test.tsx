@@ -310,7 +310,7 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
       )[0];
       expect(inspectorBtn).toBeDefined();
-      expect(collectLocalText(inspectorBtn!)).toContain("bots.inspectorToggle");
+      expect(collectLocalText(inspectorBtn!)).toContain("bots.tabTasks");
       expect(
         inspectorBtn!.findAll((n) => n.props?.accessibilityLabel === "icon:PanelRight").length,
       ).toBeGreaterThan(0);
@@ -318,13 +318,17 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
         inspectorBtn!.props.onPress();
       });
       expect(getSidebarPreferences().botWorkbenchInspectorOpen).toBe(true);
-      expect(collectLocalText(wbRenderer!.root)).toContain("bots.tabSetup");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-tasks-drawer-header")
+          .length,
+      ).toBeGreaterThan(0);
+      expect(collectLocalText(wbRenderer!.root)).not.toContain("bots.tabSetup");
       const countCloseBtns = () =>
         wbRenderer!.root.findAll(
           (n) =>
             typeof n.props?.onPress === "function" &&
-            n.props?.accessibilityLabel === "bots.inspectorCloseA11y" &&
-            n.parent?.props?.accessibilityLabel !== "bots.inspectorCloseA11y",
+            n.props?.accessibilityLabel === "bots.tasksDrawerCloseA11y" &&
+            n.parent?.props?.accessibilityLabel !== "bots.tasksDrawerCloseA11y",
         );
       expect(countCloseBtns().length).toBe(1); // Only close button; backdrop not mounted when >= 820px
 

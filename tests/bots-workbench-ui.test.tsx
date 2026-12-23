@@ -14,13 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import {
-  Keyboard,
-  Platform,
-  Pressable,
-  ScrollView as RNScrollView,
-  StyleSheet,
-} from "react-native";
+import { Keyboard, Platform, Pressable, StyleSheet } from "react-native";
 
 const hostsOverrideBox = vi.hoisted(() => ({
   current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
@@ -342,24 +336,29 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       }),
     );
 
-    const moreTabBtn = screenRenderer.root.find(
-      (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more",
+    const settingsBtn = screenRenderer.root.find(
+      (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-settings-btn",
     );
-    expect(collectText(moreTabBtn)).toContain("bots.tabMoreCompact (1)");
+    expect(
+      screenRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-workbench-mobile-settings-evolution-dot",
+      ),
+    ).toHaveLength(1);
+    expect(
+      screenRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-mobile-tab-more"),
+    ).toHaveLength(0);
     await act(async () => {
-      moreTabBtn.props.onPress();
+      settingsBtn.props.onPress();
     });
     expect(
-      screenRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-mobile-sub-tabs")
-        .length,
-    ).toBeGreaterThan(0);
+      screenRenderer.root.findAll((n) => n.props?.testID === "bot-workbench-settings-view").length,
+    ).toBe(1);
 
-    const soulTabBtn = screenRenderer.root
-      .findAll((n) => typeof n.props?.onPress === "function")
-      .find((n) => collectText(n).includes("bots.tabSetup"));
-    expect(soulTabBtn).toBeDefined();
+    const soulTabBtn = screenRenderer.root.find(
+      (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-setup",
+    );
     await act(async () => {
-      soulTabBtn!.props.onPress();
+      soulTabBtn.props.onPress();
     });
     expect(collectNativeViolations(screenRenderer.root)).toEqual([]);
     expect(collectText(screenRenderer.root)).toContain("Run typecheck first");
@@ -1276,13 +1275,18 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         });
       };
 
-      // Open '⋯' menu and verify both sections + mode drift sync action
+      // Open '⋯' menu and verify pure thread actions (no duplicated bot edit/runtime items)
       await openMoreMenu();
       const menuTextBeforeSync = collectText(wbRenderer!.root);
       expect(menuTextBeforeSync).toContain("bots.threadActionsSectionCurrent");
-      expect(menuTextBeforeSync).toContain("bots.threadActionsSectionBot");
-      expect(menuTextBeforeSync).toContain("bots.compactEditBotAction");
-      expect(menuTextBeforeSync).toContain("bots.compactBudgetRuntimeAction");
+      expect(menuTextBeforeSync).not.toContain("bots.compactEditBotAction");
+      expect(menuTextBeforeSync).not.toContain("bots.compactBudgetRuntimeAction");
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-menu-edit-bot-action"),
+      ).toHaveLength(0);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-menu-runtime-action"),
+      ).toHaveLength(0);
       const syncModeBtn = wbRenderer!.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-menu-mode-drift-action",
       );
@@ -1952,16 +1956,24 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         textInput.props.onChangeText("updated draft before close");
       });
-      // C: switch inspector tab to Memory
-      const memoryTab = renderer.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => {
-          const visit = (x: ReactTestInstance | string): string =>
-            typeof x === "string" ? x : x.children.map(visit).join("");
-          return visit(n).includes("bots.tabMemory");
-        });
+      // C: open unified Settings View, select Memory (persists inspectorTabByBot), then return to Chat
+      const settingsBtn = renderer.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-btn",
+      );
       await act(async () => {
-        memoryTab!.props.onPress();
+        settingsBtn.props.onPress();
+      });
+      const memoryNav = renderer.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-memory",
+      );
+      await act(async () => {
+        memoryNav.props.onPress();
+      });
+      const backBtn = renderer.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-back-btn",
+      );
+      await act(async () => {
+        backBtn.props.onPress();
       });
       // D: trigger split layout width persistence
       const splitContainer = renderer.root.findAll(
@@ -4377,27 +4389,21 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       const toggleA = wbRenderer!.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
       );
-      const tabA = wbRenderer!.root.find(
-        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
+      const drawerHeaderA = wbRenderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-tasks-drawer-header",
       );
       expect(collectLocalText(toggleA)).toContain("bots.tabTasks (3)");
-      expect(collectLocalText(tabA)).toContain("bots.tabTasks (3)");
+      expect(collectLocalText(drawerHeaderA)).toContain("bots.tabTasks (3)");
       expect(
         (StyleSheet.flatten(toggleA.props.style) as Record<string, unknown>).outlineStyle,
       ).toBe("none");
-      expect((StyleSheet.flatten(tabA.props.style) as Record<string, unknown>).outlineStyle).toBe(
-        "none",
-      );
-      expect((StyleSheet.flatten(tabA.props.style) as Record<string, unknown>).borderColor).toBe(
-        TEST_THEME.colors.border,
-      );
 
       const countCloseBtns = () =>
         wbRenderer!.root.findAll(
           (n) =>
             typeof n.props?.onPress === "function" &&
-            n.props?.accessibilityLabel === "bots.inspectorCloseA11y" &&
-            n.parent?.props?.accessibilityLabel !== "bots.inspectorCloseA11y",
+            n.props?.accessibilityLabel === "bots.tasksDrawerCloseA11y" &&
+            n.parent?.props?.accessibilityLabel !== "bots.tasksDrawerCloseA11y",
         );
       const splitContainer = wbRenderer!.root.findAll(
         (n) => typeof n.props?.onLayout === "function",
@@ -4411,7 +4417,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       });
       expect(countCloseBtns().length).toBe(2);
 
-      // Switching to bot B resets liveActiveTaskCount and shows Inspector fallback label when count is 0
+      // Switching to bot B resets liveActiveTaskCount and shows pure Tasks label when count is 0
       Object.defineProperty(Platform, "OS", { configurable: true, writable: true, value: "ios" });
       await act(async () => {
         wbRenderer!.update(
@@ -4427,16 +4433,15 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       const toggleB = wbRenderer!.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle",
       );
-      const tabB = wbRenderer!.root.find(
-        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
+      const drawerHeaderB = wbRenderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-tasks-drawer-header",
       );
-      expect(collectLocalText(toggleB)).toContain("bots.inspectorToggle");
-      expect(collectLocalText(tabB)).toBe("bots.tabTasks");
+      expect(collectLocalText(toggleB)).toContain("bots.tabTasks");
+      expect(collectLocalText(toggleB)).not.toContain("bots.tabTasks (");
+      expect(collectLocalText(drawerHeaderB)).toContain("bots.tabTasks");
+      expect(collectLocalText(drawerHeaderB)).not.toContain("bots.tabTasks (");
       expect(
         (StyleSheet.flatten(toggleB.props.style) as Record<string, unknown>).outlineStyle,
-      ).toBeUndefined();
-      expect(
-        (StyleSheet.flatten(tabB.props.style) as Record<string, unknown>).outlineStyle,
       ).toBeUndefined();
     } finally {
       Object.defineProperty(Platform, "OS", { configurable: true, writable: true, value: origOs });
@@ -4586,9 +4591,10 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         notifyBotTasksChanged();
       });
       await flushAsync();
-      expect(getToggleText()).toContain("bots.inspectorToggle");
+      expect(getToggleText()).toContain("bots.tabTasks");
+      expect(getToggleText()).not.toContain("bots.tabTasks (");
 
-      // Reload with activeTaskCount: 3, then re-open Inspector on Tasks tab -> syncs back to Tasks (3)
+      // Reload with activeTaskCount: 3, then re-open Tasks drawer -> syncs back to Tasks (3)
       currentSummaryActiveCount = 3;
       await act(async () => {
         notifyBotTasksChanged();
@@ -4602,41 +4608,55 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await flushAsync();
       expect(getToggleText()).toContain("bots.tabTasks (3)");
 
-      // Switch to Setup tab (BotTasksPanel unmounts); poll with unchanged count=3 keeps Tasks (3)
+      // Open Settings View (BotTasksPanel unmounts), then return to Chat and close Tasks drawer so BotTasksPanel stays unmounted
       await act(async () => {
         wbRenderer!.root
-          .find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-setup",
-          )
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-btn")
           .props.onPress();
       });
       await flushAsync();
       expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(
         0,
       );
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-back-btn",
+          )
+          .props.onPress();
+      });
+      await flushAsync();
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .props.onPress();
+      });
+      await flushAsync();
+      expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(
+        0,
+      );
+
+      // 6s poll with unchanged count=3 keeps Tasks (3)
       await flushAsync(6_000);
       expect(getToggleText()).toContain("bots.tabTasks (3)");
 
-      // Poll with changed count=1 clears stale liveActiveTaskCount -> shows Tasks (1)
+      // 6s poll with changed count=1 clears stale liveActiveTaskCount -> shows Tasks (1)
       currentSummaryActiveCount = 1;
       await flushAsync(6_000);
       expect(getToggleText()).toContain("bots.tabTasks (1)");
 
-      // Re-sync Tasks (3) -> switch back to Setup -> unread poll triggers markBotRead returning count=0
+      // Re-open Tasks drawer to re-sync Tasks (3), then close drawer -> unread poll triggers markBotRead returning count=0
+      currentSummaryActiveCount = 3;
       await act(async () => {
         wbRenderer!.root
-          .find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-tasks",
-          )
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
           .props.onPress();
       });
       await flushAsync();
       expect(getToggleText()).toContain("bots.tabTasks (3)");
       await act(async () => {
         wbRenderer!.root
-          .find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-setup",
-          )
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
           .props.onPress();
       });
       await flushAsync();
@@ -4647,7 +4667,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await flushAsync(6_000);
       await flushAsync();
       expect(markReadCalls.length).toBeGreaterThanOrEqual(1);
-      expect(getToggleText()).toContain("bots.inspectorToggle");
+      expect(getToggleText()).toContain("bots.tabTasks");
+      expect(getToggleText()).not.toContain("bots.tabTasks (");
     } finally {
       if (wbRenderer) await act(async () => wbRenderer!.unmount());
       vi.useRealTimers();
@@ -5034,7 +5055,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(hasTestId("bot-workbench-mobile-primary-tabs")).toBe(true);
       expect(hasTestId("bot-workbench-compact-context-ribbon")).toBe(true);
 
-      // G. Primary 3-tab badges & More sub-tab auto-centering via scrollTo + lastMoreSubTab memory
+      // G. Compact top bar keeps Chat | Tasks (3) + gear icon with pending evolution dot (no More tab)
       expect(
         collectLocalText(
           wbRenderer!.root.find(
@@ -5043,71 +5064,39 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         ),
       ).toContain("bots.tabTasks (3)");
       expect(hasTestId("bot-workbench-mobile-tasks-drift-dot")).toBe(true);
-      expect(
-        collectLocalText(
-          wbRenderer!.root.find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more",
-          ),
-        ),
-      ).toContain("bots.tabMoreCompact (2)");
+      expect(hasTestId("bot-workbench-mobile-tab-more")).toBe(false);
+      expect(hasTestId("bot-workbench-mobile-settings-btn")).toBe(true);
+      expect(hasTestId("bot-workbench-mobile-settings-evolution-dot")).toBe(true);
 
       await act(async () => {
         wbRenderer!.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
-          .props.onPress();
-      });
-      expect(hasTestId("bot-workbench-mobile-sub-tabs")).toBe(true);
-      const subTabsContainer = wbRenderer!.root.find(
-        (n) => n.props?.testID === "bot-workbench-mobile-sub-tabs",
-      );
-      const subScroll = subTabsContainer.find((n) => n.type === RNScrollView);
-      const subScrollInstance = subScroll.findAll(
-        (n) =>
-          n.instance !== null &&
-          typeof (n.instance as { getScrollableNode?: unknown }).getScrollableNode === "function",
-      )[0]?.instance as { getScrollableNode: () => { scrollTo?: unknown } | null } | undefined;
-      const scrollableNode = subScrollInstance?.getScrollableNode() ?? null;
-      expect(scrollableNode).not.toBeNull();
-      const scrollToSpy = vi.fn();
-      scrollableNode!.scrollTo = scrollToSpy;
-      await act(async () => {
-        subTabsContainer.props.onLayout({ nativeEvent: { layout: { width: 320, height: 34 } } });
-        wbRenderer!.root
           .find(
-            (n) =>
-              n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
-          )
-          .props.onLayout({ nativeEvent: { layout: { x: 260, width: 80 } } });
-      });
-      await act(async () => {
-        wbRenderer!.root
-          .find(
-            (n) =>
-              n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-settings-btn",
           )
           .props.onPress();
       });
-      expect(scrollToSpy).toHaveBeenCalledWith({
-        x: Math.max(0, 260 + 80 / 2 - 320 / 2),
-        animated: false,
-      });
-
-      // Returning to Chat then back to More remembers lastMoreSubTab ("runtime")
+      expect(hasTestId("bot-workbench-settings-view")).toBe(true);
+      expect(hasTestId("bot-workbench-settings-mobile-nav")).toBe(true);
       await act(async () => {
         wbRenderer!.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-chat")
-          .props.onPress();
-      });
-      await act(async () => {
-        wbRenderer!.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-more")
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-runtime",
+          )
           .props.onPress();
       });
       expect(
         wbRenderer!.root.find(
-          (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-subtab-runtime",
+          (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-runtime",
         ).props.accessibilityState,
       ).toEqual({ selected: true });
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-back-btn",
+          )
+          .props.onPress();
+      });
+      expect(hasTestId("bot-workbench-mobile-primary-tabs")).toBe(true);
 
       // H. platform: "web" does not subscribe Keyboard.addListener
       addListenerSpy.mockClear();
@@ -5259,7 +5248,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         wbRenderer!.root
           .find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-memory",
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-memory",
           )
           .props.onPress();
       });
@@ -5269,15 +5258,24 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       });
       expect(getSaveBtn("bot-inspector-save-memory").props.disabled).toBe(false);
 
-      // Close and reopen inspector drawer -> MEMORY draft preserved
+      // Return to Chat and reopen Settings View -> MEMORY draft preserved
       await act(async () => {
         wbRenderer!.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-back-btn",
+          )
           .props.onPress();
       });
       await act(async () => {
         wbRenderer!.root
-          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-btn")
+          .props.onPress();
+      });
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-memory",
+          )
           .props.onPress();
       });
       expect(getMultiline().props.value).toBe("# Memory A DIRTY");
@@ -5331,7 +5329,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         wbRenderer!.root
           .find(
-            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-tab-memory",
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-settings-nav-memory",
           )
           .props.onPress();
       });
