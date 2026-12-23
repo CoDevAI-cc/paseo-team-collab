@@ -14,6 +14,7 @@ import {
 } from "../shared/bot-model-picker.js";
 import {
   AuditCategorySchema,
+  AuditRiskLevelSchema,
   BotEvolutionTargetSchema,
   BotHubBindingSchema,
   BotIdSchema,
@@ -110,6 +111,21 @@ export interface BotBuiltinToolsOptions {
   disabledTools?: ReadonlySet<string>;
   modelRouter?: ModelRouter;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+}
+
+export function resolveLocalDateWindow(
+  days: number,
+  nowMs = Date.now(),
+): { fromDate: string; toDate: string } {
+  // UsageLedger buckets turns and audit events by local `date`; derive the window the same way
+  // so today's partial-day entries are included and day boundaries stay aligned across tools.
+  const safeDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : 1;
+  const startDate = new Date(nowMs);
+  startDate.setDate(startDate.getDate() - (safeDays - 1));
+  return {
+    fromDate: formatLocalDate(startDate),
+    toDate: formatLocalDate(nowMs),
+  };
 }
 
 function getWorkspaceDirPath(ws: {
@@ -2595,24 +2611,27 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return true;
         });
         const filteredItems = allFilteredItems.slice(0, maxItems);
-        const filteredHandoffs = snap.handoffs
-          .filter((h) => {
-            if (hasProjectScope) {
-              const candidates = [
-                ...(wsScope.candidatesByWsId.get(h.workspaceId) ?? []),
-                h.workspaceId,
-                h.branch,
-              ];
-              if (!isProjectAllowedByGuardrails(liveBot.guardrails, candidates)) {
-                return false;
-              }
-            }
-            if (isPersonal && h.currentOwnerId && h.currentOwnerId !== liveBot.ownerMemberId) {
+        const allFilteredHandoffs = snap.handoffs.filter((h) => {
+          if (hasProjectScope) {
+            const candidates = [
+              ...(wsScope.candidatesByWsId.get(h.workspaceId) ?? []),
+              h.workspaceId,
+              h.branch,
+            ];
+            if (!isProjectAllowedByGuardrails(liveBot.guardrails, candidates)) {
               return false;
             }
-            return true;
-          })
-          .slice(0, maxItems);
+          }
+          if (isPersonal && h.currentOwnerId && h.currentOwnerId !== liveBot.ownerMemberId) {
+            return false;
+          }
+          return true;
+        });
+        const filteredHandoffs = allFilteredHandoffs.slice(0, maxItems);
+        const totalItems = allFilteredItems.length;
+        const totalHandoffs = allFilteredHandoffs.length;
+        const truncated =
+          totalItems > filteredItems.length || totalHandoffs > filteredHandoffs.length;
 
         const scopedCounts =
           isPersonal || hasProjectScope
@@ -2636,6 +2655,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           text: JSON.stringify(
             {
               counts: scopedCounts,
+              totalItems,
+              totalHandoffs,
+              truncated,
               items: filteredItems,
               handoffs: filteredHandoffs,
             },
@@ -2644,6 +2666,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           ),
           structuredContent: {
             counts: scopedCounts,
+            totalItems,
+            totalHandoffs,
+            truncated,
             items: filteredItems,
             handoffs: filteredHandoffs,
           },
@@ -2680,13 +2705,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
         const effectiveMemberId = liveBot.scope === "personal" ? liveBot.ownerMemberId : memberId;
-        const nowMs = Date.now();
-        // UsageLedger buckets turns by local `date`; derive the window the same way so
-        // today's partial-day turns are not excluded while UTC is still on yesterday.
-        const startDate = new Date(nowMs);
-        startDate.setDate(startDate.getDate() - (days - 1));
-        const fromDate = formatLocalDate(startDate);
-        const toDate = formatLocalDate(nowMs);
+        const { fromDate, toDate } = resolveLocalDateWindow(days);
         const rosterMembers = getRosterMembers?.();
 
         const hasProjectScope = !workspaceId && liveBot.guardrails.allowedProjectKeys.length > 0;
@@ -2958,9 +2977,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           allowedWsIds = Array.from(wsSet);
         }
 
-        const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+        const { fromDate, toDate } = resolveLocalDateWindow(days);
         const res = usageLedger.queryUsageTurns({
-          sinceIso,
+          fromDate,
+          toDate,
           ...(effectiveMemberId ? { memberId: effectiveMemberId } : {}),
           ...(allowedWsIds ? { workspaceIds: allowedWsIds } : {}),
           ...(minCostUsd !== undefined ? { minCostUsd } : {}),
@@ -2969,7 +2989,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         });
         const payload = {
           days,
+          fromDate,
+          toDate,
           total: res.total,
+          truncated: res.total > res.turns.length,
           turns: res.turns,
         };
         return {
@@ -2987,8 +3010,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       input: z.object({
         limit: z.number().int().min(1).max(500).default(20),
         category: AuditCategorySchema.optional(),
+        days: z.number().int().min(1).max(30).optional(),
+        riskLevel: AuditRiskLevelSchema.optional(),
       }),
-      execute: async ({ limit, category }, context) => {
+      execute: async ({ limit, category, days, riskLevel }, context) => {
         if (!usageLedger) {
           return { text: "UsageLedger is unavailable in this runtime.", isError: true };
         }
@@ -3009,6 +3034,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
         }
         const ownBotActorId = `bot:${liveBot.id}`;
+        const dateWindow = days !== undefined ? resolveLocalDateWindow(days) : null;
         const res = usageLedger.queryAuditEvents({
           ...(personalOwnerId
             ? { memberId: personalOwnerId, additionalActorIds: [ownBotActorId] }
@@ -3019,13 +3045,19 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 nullWorkspaceActorId: ownBotActorId,
               }
             : {}),
+          ...(dateWindow ? { fromDate: dateWindow.fromDate, toDate: dateWindow.toDate } : {}),
           limit,
           offset: 0,
           ...(category ? { category } : {}),
+          ...(riskLevel ? { riskLevel } : {}),
         });
+        const windowFields = dateWindow
+          ? { fromDate: dateWindow.fromDate, toDate: dateWindow.toDate }
+          : {};
         return {
           text: JSON.stringify(
             {
+              ...windowFields,
               totalCount: res.totalCount,
               hasMore: res.hasMore,
               countsByRisk: res.countsByRisk,
@@ -3036,6 +3068,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             2,
           ),
           structuredContent: {
+            ...windowFields,
             ...res,
             truncated: res.hasMore,
           },
@@ -3328,7 +3361,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         maxItems: z.number().int().min(1).max(500).default(25),
         includeBotTurns: z.boolean().default(false),
       }),
-      execute: async ({ days, maxItems, includeBotTurns }) => {
+      execute: async ({ days, maxItems, includeBotTurns }, context) => {
         const liveBot = getLiveBot();
         const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
 
@@ -3340,29 +3373,41 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           const teamNeedle = liveBot.teamSlug.trim().toLowerCase();
           allowedOwnerIds = (getRosterMembers?.() ?? [])
             .filter((m) => (m.teams ?? []).some((t) => t.trim().toLowerCase() === teamNeedle))
-            .map((m) => m.id);
+            .map((m) => m.id.trim())
+            .filter((id) => id.length > 0);
         }
 
         const ownBotWorkspaceId = `bot:${liveBot.id}`;
+        const hasProjectScope = liveBot.guardrails.allowedProjectKeys.length > 0;
+        const wsScope = hasProjectScope
+          ? await collectWorkspaceCandidatesById(context?.paseo, liveBot)
+          : null;
+        // Fail closed when allowedProjectKeys cannot be verified against workspaces.list.
+        let allowedWorkspaceIds: string[] | null = null;
+        if (hasProjectScope) {
+          allowedWorkspaceIds = wsScope?.listed
+            ? Array.from(new Set([...wsScope.allowedWorkspaceIds, ownBotWorkspaceId]))
+            : [ownBotWorkspaceId];
+        }
+        const allowedWorkspaceIdSet = allowedWorkspaceIds ? new Set(allowedWorkspaceIds) : null;
+
         const digestScope = {
           sinceIso,
           ...(ownerId ? { ownerId } : {}),
           ...(allowedOwnerIds ? { allowedOwnerIds } : {}),
           includeBotTurns,
           allowedBotWorkspaceId: ownBotWorkspaceId,
+          ...(allowedWorkspaceIds ? { workspaceIds: allowedWorkspaceIds } : {}),
         };
         const rawTurns = usageLedger.queryWorkDigest({ ...digestScope, limit: maxItems * 2 });
         const turnsInWindow = usageLedger.countWorkDigest(digestScope);
 
-        const scopedCandidates = rawTurns.filter(
-          (row) =>
-            row.workspaceId === ownBotWorkspaceId ||
-            isProjectAllowedByGuardrails(liveBot.guardrails, [
-              row.workspaceId,
-              row.branch,
-              ...row.changedFiles.slice(0, 5),
-            ]),
-        );
+        const scopedCandidates = allowedWorkspaceIdSet
+          ? rawTurns.filter((row) => {
+              const wsId = row.workspaceId?.trim() ?? "";
+              return wsId.length > 0 && allowedWorkspaceIdSet.has(wsId);
+            })
+          : rawTurns;
         const truncated = turnsInWindow > maxItems || scopedCandidates.length > maxItems;
         const scopedTurns = scopedCandidates.slice(0, maxItems);
 
@@ -3379,11 +3424,30 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         );
 
         const allowedSet = allowedOwnerIds ? new Set(allowedOwnerIds) : null;
-        // Personal scope is enforced in SQL (owner + this bot's own actor id) so the scan
-        // window is spent on in-scope events instead of the site-wide latest N.
-        const auditScope = ownerId
-          ? { memberId: ownerId, additionalActorIds: [ownBotWorkspaceId], limit: 200 }
-          : { limit: 25 };
+        // Push ownership/team and workspace scoping into SQL so the scan window is spent on
+        // in-scope events instead of being starved by site-wide latest N.
+        const auditActorScope: {
+          memberId?: string;
+          allowedMemberIds?: readonly string[];
+          additionalActorIds?: readonly string[];
+        } = {};
+        if (ownerId) {
+          auditActorScope.memberId = ownerId;
+          auditActorScope.additionalActorIds = [ownBotWorkspaceId];
+        } else if (allowedOwnerIds !== null) {
+          auditActorScope.allowedMemberIds = allowedOwnerIds;
+          auditActorScope.additionalActorIds = [ownBotWorkspaceId];
+        }
+        const auditScope = {
+          ...auditActorScope,
+          ...(allowedWorkspaceIds
+            ? {
+                workspaceIds: allowedWorkspaceIds,
+                nullWorkspaceActorId: ownBotWorkspaceId,
+              }
+            : {}),
+          limit: 200,
+        };
         const permQuery = usageLedger.queryAuditEvents({
           fromTimestamp: sinceIso,
           category: "permission",
@@ -3400,11 +3464,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const permissionAudit = [...permQuery.events, ...guardQuery.events]
           .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
           .filter((ev) => {
-            if (
-              ev.workspaceId !== ownBotWorkspaceId &&
-              !isProjectAllowedByGuardrails(liveBot.guardrails, [ev.workspaceId])
-            ) {
-              return false;
+            if (allowedWorkspaceIdSet) {
+              const wsId = ev.workspaceId?.trim() ?? "";
+              if (
+                wsId.length > 0
+                  ? !allowedWorkspaceIdSet.has(wsId)
+                  : ev.actorId !== ownBotWorkspaceId
+              ) {
+                return false;
+              }
             }
             if (ownerId) {
               return (
@@ -3415,6 +3483,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             }
             if (allowedSet) {
               return (
+                ev.actorId === ownBotWorkspaceId ||
                 (ev.actorId !== null && allowedSet.has(ev.actorId)) ||
                 (ev.targetOwnerId !== null && allowedSet.has(ev.targetOwnerId))
               );
@@ -3429,12 +3498,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             summary: ev.summary,
             detail: ev.detail,
           }));
+        const permissionEventsTruncated = permissionEventsInWindow > permissionAudit.length;
 
         const payload = {
           windowDays: days,
           sinceIso,
           scope: liveBot.scope,
           truncated,
+          permissionEventsTruncated,
           counts: {
             turnsScanned: scopedTurns.length,
             turnsInWindow,
