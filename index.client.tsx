@@ -1436,9 +1436,12 @@ export default function contribute(client: PluginClientContext) {
         keywords: ["bot", "bots", "task", "tasks", "queue", "drift", "任务", "全部任务"],
         onSelect({ openScreen }) {
           const actorMemberId = getDefaultMemberId();
-          const firstHost = getTeamCollabHosts().find((h) => h.hostId);
+          const teamHosts = getTeamCollabHosts();
+          const targetHost =
+            teamHosts.find((h) => h.hostId && typeof h.listBots === "function") ??
+            teamHosts.find((h) => h.hostId);
           const nextParams: Record<string, string> = {
-            ...(firstHost?.hostId ? { hostId: firstHost.hostId } : {}),
+            ...(targetHost?.hostId ? { hostId: targetHost.hostId } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           };
           openScreen({

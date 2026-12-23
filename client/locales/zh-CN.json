@@ -2670,7 +2670,7 @@
     "tasksPopOutA11y": "在独立全屏页中打开任务",
     "tasksFilterAllBots": "全部 Bot",
     "tasksFilterAllBotsWithCount": "全部 Bot ({{count}})",
-    "tasksOpenWorkbenchAction": "打开对话",
+    "tasksOpenWorkbenchAction": "打开工作台",
     "tasksOpenBotWorkbenchA11y": "打开 {{name}} 工作台",
     "tasksBackToListAction": "返回任务列表",
     "tasksDetailEmptySelection": "选择一条任务以查看详情、代理决策与进展。",

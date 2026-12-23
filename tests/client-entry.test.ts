@@ -663,6 +663,37 @@ describe("index.client.tsx entry wiring", () => {
           focusTaskId: "tsk_9",
         },
       });
+
+      // Command prefers a host with listBots over an earlier host without listBots
+      resetTeamCollabHostRegistry();
+      const { registerTeamCollabHost } = await import("../client/host-registry.js");
+      const noBotsReg = registerTeamCollabHost({
+        hostId: "srv_without_bots",
+        assignWorkspace: vi.fn(),
+        fetchSnapshot: vi.fn(),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+      });
+      const capableReg = registerTeamCollabHost({
+        hostId: "srv_with_bots",
+        assignWorkspace: vi.fn(),
+        fetchSnapshot: vi.fn(),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        listBots: async () => ({ hostId: "srv_with_bots", bots: [] }),
+      });
+      try {
+        tasksCmd.onSelect({ openScreen: openScreenSpy } as unknown as Parameters<
+          typeof tasksCmd.onSelect
+        >[0]);
+        expect(openScreenSpy).toHaveBeenLastCalledWith({
+          screenId: TEAM_BOT_TASKS_SCREEN_ID,
+          params: { hostId: "srv_with_bots" },
+        });
+      } finally {
+        capableReg.dispose();
+        noBotsReg.dispose();
+      }
     } finally {
       cleanup();
     }

@@ -74,6 +74,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
   const [bots, setBots] = useState<BotRuntimeSummary[]>([]);
   const [loadingBots, setLoadingBots] = useState(false);
   const [botsError, setBotsError] = useState<string | null>(null);
+  const [botsLoadedHostId, setBotsLoadedHostId] = useState<string | null>(null);
   const [liveAllBotsActiveCount, setLiveAllBotsActiveCount] = useState<number | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(() => {
     const rawW = (layout as { width?: number }).width;
@@ -156,6 +157,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     botsSeqRef.current += 1;
     setBots([]);
     setBotsError(null);
+    setBotsLoadedHostId(null);
     setLiveAllBotsActiveCount(null);
     const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
     setSelectedBotId(matchesParamHost ? paramBotId : null);
@@ -171,6 +173,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
         if (mountedRef.current && seq === botsSeqRef.current) {
           setBots([]);
           setBotsError(null);
+          setBotsLoadedHostId(capturedHostId);
           setLoadingBots(false);
         }
         return;
@@ -191,6 +194,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
         }
         setBots(res.bots ?? []);
         setBotsError(null);
+        setBotsLoadedHostId(capturedHostId);
       } catch (err) {
         if (
           !mountedRef.current ||
@@ -234,6 +238,21 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     () => (selectedBotId ? (bots.find((item) => item.bot.id === selectedBotId) ?? null) : null),
     [bots, selectedBotId],
   );
+
+  // Fall back to All Bots when a requested/selected bot no longer exists on the loaded host.
+  useEffect(() => {
+    if (
+      botsLoadedHostId !== resolvedHostId ||
+      loadingBots ||
+      botsError ||
+      !selectedBotId ||
+      selectedBotSummary
+    ) {
+      return;
+    }
+    setSelectedBotId(null);
+    setLiveAllBotsActiveCount(null);
+  }, [botsError, botsLoadedHostId, loadingBots, resolvedHostId, selectedBotId, selectedBotSummary]);
 
   const chipBots = useMemo(() => {
     const { visible } = partitionBotsByVisibility(bots);
@@ -497,6 +516,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
             hitSlop={layout.compact ? COMPACT_PILL_HIT_SLOP : undefined}
             onPress={() => {
               setSelectedBotId(null);
+              setLiveAllBotsActiveCount(null);
             }}
             style={[
               styles.botChip,
@@ -604,7 +624,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
               </View>
             );
           }
-          if (selectedBotId && !selectedBotSummary && loadingBots) {
+          if (selectedBotId && !selectedBotSummary && !botsError) {
             return (
               <View style={styles.loadingWrap}>
                 <Loading />

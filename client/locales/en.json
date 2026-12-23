@@ -2670,7 +2670,7 @@
     "tasksPopOutA11y": "Open tasks in full screen",
     "tasksFilterAllBots": "All Bots",
     "tasksFilterAllBotsWithCount": "All Bots ({{count}})",
-    "tasksOpenWorkbenchAction": "Open Chat",
+    "tasksOpenWorkbenchAction": "Open workbench",
     "tasksOpenBotWorkbenchA11y": "Open {{name}} workbench",
     "tasksBackToListAction": "Back to Tasks",
     "tasksDetailEmptySelection": "Select a task to inspect details, decisions, and progress.",

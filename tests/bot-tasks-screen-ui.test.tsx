@@ -654,7 +654,8 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
     );
 
     expect(findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-bot-hidden")).toBeTruthy();
-    expect(findByTestIdUnique(tree.root, "bot-tasks-screen-open-workbench-btn")).toBeTruthy();
+    const openWbBtn = findByTestIdUnique(tree.root, "bot-tasks-screen-open-workbench-btn");
+    expect(textOf(openWbBtn)).toContain("Open workbench");
     expect(findAllByTestIdUnique(tree.root, "bot-tasks-new-btn")).toHaveLength(0);
     expect(findAllByTestIdUnique(tree.root, "bot-tasks-empty-new-btn")).toHaveLength(0);
     expect(findByTestIdUnique(tree.root, "bot-tasks-split-detail-empty")).toBeTruthy();
@@ -666,6 +667,90 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
     });
     expect(listBotTasks.mock.calls.at(-1)?.[0]?.botId).toBeUndefined();
     expect(findAllByTestIdUnique(tree.root, "bot-tasks-new-btn")).toHaveLength(0);
+  });
+
+  it("falls back to All Bots when params.botId is missing from listBots and clears stale count on switching back", async () => {
+    const bots = makeBots();
+    const listBotTasks = vi.fn(async (input?: { botId?: string }) => ({
+      hostId: "host-a",
+      tasks: [] as BotTaskRecord[],
+      counts: makeCounts({
+        total: input?.botId ? 1 : 9,
+        active: input?.botId ? 1 : 9,
+        receivedActive: input?.botId ? 1 : 9,
+      }),
+      nextCursor: null,
+    }));
+
+    registerTeamCollabHost(
+      makeBaseHost({
+        listBots: async () => ({ hostId: "host-a", bots }),
+        listBotTasks,
+      }),
+    );
+
+    const tree = await mount(
+      <BotTasksScreen
+        theme={TEST_BOT_THEME}
+        layout={getLayout(false)}
+        host={{ id: "host-a", label: "Host A" }}
+        params={{ hostId: "host-a", botId: "bot-deleted", actorMemberId: "alice" }}
+        navigation={getNav()}
+      />,
+    );
+
+    // Ghost botId falls back cleanly to All Bots once listBots finishes
+    const allChip = findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-all");
+    expect(allChip.props.accessibilityState?.selected).toBe(true);
+    expect(findAllByTestIdUnique(tree.root, "bot-tasks-screen-open-workbench-btn")).toHaveLength(0);
+    expect(listBotTasks.mock.calls.at(-1)?.[0]?.botId).toBeUndefined();
+    expect(textOf(allChip)).toContain("All Bots (9)");
+
+    // Switch to Alpha Bot and back to All Bots: stale count clears before reload resolves
+    let resolveReload!: (val: {
+      hostId: string;
+      tasks: BotTaskRecord[];
+      counts: BotTaskListCounts;
+      nextCursor: null;
+    }) => void;
+    listBotTasks.mockImplementationOnce(async () => ({
+      hostId: "host-a",
+      tasks: [],
+      counts: makeCounts({ total: 2, active: 2, receivedActive: 2 }),
+      nextCursor: null,
+    }));
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-bot-alpha").props.onPress();
+      await flushUi();
+    });
+
+    listBotTasks.mockImplementationOnce(
+      async () =>
+        new Promise((resolve) => {
+          resolveReload = resolve;
+        }),
+    );
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-all").props.onPress();
+      await Promise.resolve();
+    });
+    // Summed bot counts (2 + 1 + 1 = 4) replace stale 9 while new All-Bots fetch is in flight
+    expect(textOf(findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-all"))).toContain(
+      "All Bots (4)",
+    );
+
+    await act(async () => {
+      resolveReload({
+        hostId: "host-a",
+        tasks: [],
+        counts: makeCounts({ total: 5, active: 5, receivedActive: 5 }),
+        nextCursor: null,
+      });
+      await flushUi();
+    });
+    expect(textOf(findByTestIdUnique(tree.root, "bot-tasks-screen-bot-chip-all"))).toContain(
+      "All Bots (5)",
+    );
   });
 
   it("supports mobile drilldown list -> detail -> back while preserving filters and search draft", async () => {
