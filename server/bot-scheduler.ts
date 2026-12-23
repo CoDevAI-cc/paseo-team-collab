@@ -693,7 +693,7 @@ export class BotScheduler {
               currentBot,
               activeSchedule,
               paseo,
-              { triggerSource: "scheduled" },
+              { triggerSource: "scheduled", nowMs },
             );
           } catch (resolveErr) {
             if (useDedicated) {
@@ -1315,8 +1315,10 @@ export class BotScheduler {
         paseo,
         {
           ...(input.threadMode ? { threadMode: input.threadMode } : {}),
+          ...(input.threadRotation ? { threadRotation: input.threadRotation } : {}),
           ...(input.dedicatedTriggerId ? { dedicatedTriggerId: input.dedicatedTriggerId } : {}),
           ...(input.dedicatedTitle ? { dedicatedTitle: input.dedicatedTitle } : {}),
+          nowMs,
         },
       );
     } catch (err) {

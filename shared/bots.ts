@@ -292,6 +292,9 @@ const HHMM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const BotScheduleThreadModeSchema = z.enum(["primary", "dedicated"]);
 export type BotScheduleThreadMode = z.infer<typeof BotScheduleThreadModeSchema>;
 
+export const BotScheduleThreadRotationSchema = z.enum(["none", "per_run", "daily"]);
+export type BotScheduleThreadRotation = z.infer<typeof BotScheduleThreadRotationSchema>;
+
 export const BotScheduleNotifySeveritySchema = z.enum(["info", "warning", "urgent"]);
 export type BotScheduleNotifySeverity = z.infer<typeof BotScheduleNotifySeveritySchema>;
 
@@ -306,6 +309,7 @@ export const BotScheduleSchema = z.object({
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional(),
   quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional(),
   threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
+  threadRotation: BotScheduleThreadRotationSchema.catch("none").optional(),
   notifyMemberIds: z
     .array(z.string().trim().min(1).max(64))
     .max(20)
@@ -3262,6 +3266,52 @@ export function formatIsoWithOffsetInTimeZone(ms: number, timeZone: string): str
   const offsetHh = String(Math.floor(absMinutes / 60)).padStart(2, "0");
   const offsetMm = String(absMinutes % 60).padStart(2, "0");
   return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${offsetHh}:${offsetMm}`;
+}
+
+export function formatScheduleDateKeyInTimeZone(ms: number, timeZone?: string | null): string {
+  const effectiveTz = resolveEffectiveTimeZone(timeZone);
+  try {
+    const parts = getIsoOffsetFormatter(effectiveTz).formatToParts(new Date(ms));
+    let year = "";
+    let month = "";
+    let day = "";
+    for (const part of parts) {
+      if (part.type === "year") year = part.value;
+      else if (part.type === "month") month = part.value;
+      else if (part.type === "day") day = part.value;
+    }
+    if (year && month && day) {
+      return `${year}-${month}-${day}`;
+    }
+  } catch {
+    // Fall back to UTC date key if timeZone is invalid
+  }
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function formatScheduleDateTimeTagInTimeZone(ms: number, timeZone?: string | null): string {
+  const effectiveTz = resolveEffectiveTimeZone(timeZone);
+  try {
+    const parts = getIsoOffsetFormatter(effectiveTz).formatToParts(new Date(ms));
+    let year = "";
+    let month = "";
+    let day = "";
+    let hour = "";
+    let minute = "";
+    for (const part of parts) {
+      if (part.type === "year") year = part.value;
+      else if (part.type === "month") month = part.value;
+      else if (part.type === "day") day = part.value;
+      else if (part.type === "hour") hour = String(Number(part.value) % 24).padStart(2, "0");
+      else if (part.type === "minute") minute = part.value;
+    }
+    if (year && month && day && hour && minute) {
+      return `${year}-${month}-${day} ${hour}:${minute}`;
+    }
+  } catch {
+    // Fall back to UTC timestamp tag if timeZone is invalid
+  }
+  return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
 }
 
 export function matchesSimpleCronParts(expr: string, parts: SimpleCronDateParts): boolean {

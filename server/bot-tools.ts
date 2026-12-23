@@ -915,6 +915,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         quietHoursStart: z.string().trim().min(1).max(10).optional(),
         quietHoursEnd: z.string().trim().min(1).max(10).optional(),
         threadMode: z.enum(["primary", "dedicated"]).optional(),
+        threadRotation: z.enum(["none", "per_run", "daily"]).optional(),
         notifyMemberIds: z.array(z.string().trim().min(1).max(64)).max(20).nullable().optional(),
         notifySeverity: z.enum(["info", "warning", "urgent"]).optional(),
         enabled: z.boolean().optional(),
@@ -1009,6 +1010,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             resolvedNotifyMemberIds,
           );
           const resolvedNotifySeverity = input.notifySeverity ?? existing?.notifySeverity;
+          const resolvedThreadRotation = input.threadRotation ?? existing?.threadRotation;
           if (resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0 && notifyChanged) {
             if (input.notifyMemberIds !== undefined) {
               const liveEnabledGroups = new Set(liveBot.enabledBuiltinToolGroups);
@@ -1061,6 +1063,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ? { quietHoursEnd: input.quietHoursEnd?.trim() || existing?.quietHoursEnd }
               : {}),
             threadMode: input.threadMode ?? existing?.threadMode ?? "dedicated",
+            ...(resolvedThreadRotation ? { threadRotation: resolvedThreadRotation } : {}),
             ...(resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0
               ? { notifyMemberIds: resolvedNotifyMemberIds }
               : {}),

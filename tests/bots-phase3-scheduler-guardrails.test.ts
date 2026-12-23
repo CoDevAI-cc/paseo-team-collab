@@ -6139,4 +6139,163 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     });
     expect(settleLearn.settledRunId).toBe(learnRes.run.runId);
   });
+
+  it("rotates dedicated schedule threads for per_run and daily (with timezone rollover) without blocking on archived threads or notifications", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    let nextAgentSeq = 1;
+
+    const rotPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        create: async (opts: { name?: string }) => ({
+          workspace: {
+            id: `ws_rot_${opts.name ?? "bot"}`,
+            workspaceDirectory: tmpDir,
+          },
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_rot_${nextAgentSeq++}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          id: agentId,
+          current: () => ({ id: agentId, status: "idle", metadata: {} }),
+          refresh: async () => ({ agent: { id: agentId, status: "idle", metadata: {} } }),
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+            return { ok: true };
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as NonNullable<Parameters<BotRuntime["createBot"]>[1]>;
+
+    const created = await runtime.createBot(
+      {
+        name: "Rotator Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        teamSlug: "core",
+        enabledBuiltinToolGroups: ["orchestration", "notify"],
+        schedules: [
+          {
+            id: "sched-per-run",
+            name: "Per Run Check",
+            kind: "interval",
+            intervalMinutes: 10,
+            prompt: "Check per run",
+            threadMode: "dedicated",
+            threadRotation: "per_run",
+            notifyMemberIds: ["jerry"],
+            notifySeverity: "info",
+            enabled: true,
+          },
+          {
+            id: "sched-daily",
+            name: "Daily Check",
+            kind: "interval",
+            intervalMinutes: 10,
+            timezone: "Asia/Shanghai",
+            prompt: "Check daily",
+            threadMode: "dedicated",
+            threadRotation: "daily",
+            notifyMemberIds: ["jerry"],
+            notifySeverity: "info",
+            enabled: true,
+          },
+        ],
+      },
+      rotPaseo,
+    );
+    const botId = created.summary.bot.id;
+
+    // Tick 1: 2026-12-23T15:50:00Z (2026-12-23 23:50 Asia/Shanghai)
+    const t1 = Date.parse("2026-12-23T15:50:00.000Z");
+    const runs1 = await scheduler.tick(rotPaseo, t1);
+    const perRun1 = runs1.find((r) => r.triggerId === "sched-per-run")!;
+    const daily1 = runs1.find((r) => r.triggerId === "sched-daily")!;
+    expect(perRun1.status).toBe("queued");
+    expect(daily1.status).toBe("queued");
+    expect(daily1.threadId).toBeTruthy();
+    expect(memoryStore.getThread(daily1.threadId!)?.title).toBe("Auto · Daily Check (2026-12-23)");
+
+    // Settle Tick 1 runs and verify notifications succeed
+    const perRun1Thr = memoryStore.getThread(perRun1.threadId!)!;
+    const daily1Thr = memoryStore.getThread(daily1.threadId!)!;
+    const s1 = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: perRun1Thr.agentId,
+      threadId: perRun1Thr.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[Scheduled: Per Run Check] Check per run",
+      resultSummary: "Per run #1 ok",
+      nowMs: t1 + 1000,
+    });
+    expect(s1.settledRunId).toBe(perRun1.runId);
+    expect(s1.notified).toBe(true);
+
+    const s2 = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: daily1Thr.agentId,
+      threadId: daily1Thr.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[Scheduled: Daily Check] Check daily",
+      resultSummary: "Daily #1 ok",
+      nowMs: t1 + 2000,
+    });
+    expect(s2.settledRunId).toBe(daily1.runId);
+    expect(s2.notified).toBe(true);
+
+    // Archive the first per_run thread to ensure archived history does not block future runs/notifications
+    await runtime.updateThread(
+      { botId, threadId: perRun1Thr.threadId, archived: true, actorMemberId: "jerry" },
+      rotPaseo,
+    );
+
+    // Tick 2: 2026-12-23T16:05:00Z (2026-12-24 00:05 Asia/Shanghai -> next calendar day)
+    const t2 = Date.parse("2026-12-23T16:05:00.000Z");
+    const runs2 = await scheduler.tick(rotPaseo, t2);
+    const perRun2 = runs2.find((r) => r.triggerId === "sched-per-run")!;
+    const daily2 = runs2.find((r) => r.triggerId === "sched-daily")!;
+    expect(perRun2.threadId).not.toBe(perRun1.threadId);
+    expect(daily2.threadId).not.toBe(daily1.threadId);
+    expect(memoryStore.getThread(daily2.threadId!)?.title).toBe("Auto · Daily Check (2026-12-24)");
+
+    // Tick 3: 2026-12-23T16:20:00Z (2026-12-24 00:20 Asia/Shanghai -> same day as Tick 2)
+    const t3 = Date.parse("2026-12-23T16:20:00.000Z");
+    const runs3 = await scheduler.tick(rotPaseo, t3);
+    const perRun3 = runs3.find((r) => r.triggerId === "sched-per-run")!;
+    const daily3 = runs3.find((r) => r.triggerId === "sched-daily")!;
+    expect(perRun3.threadId).not.toBe(perRun2.threadId);
+    expect(daily3.threadId).toBe(daily2.threadId);
+
+    // Settle Tick 2 per_run even after older per_run thread was archived -> notification still succeeds
+    const perRun2Thr = memoryStore.getThread(perRun2.threadId!)!;
+    const s3 = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: perRun2Thr.agentId,
+      threadId: perRun2Thr.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[Scheduled: Per Run Check] Check per run",
+      resultSummary: "Per run #2 ok",
+      nowMs: t2 + 1000,
+    });
+    expect(s3.settledRunId).toBe(perRun2.runId);
+    expect(s3.notified).toBe(true);
+    expect(notifications.length).toBeGreaterThanOrEqual(3);
+  });
 });

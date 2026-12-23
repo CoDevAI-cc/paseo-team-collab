@@ -941,6 +941,75 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(listedNotifySchedules[0]?.notifyMemberIds).toEqual(["jerry", "alice"]);
     expect(listedNotifySchedules[0]?.notifySeverity).toBe("urgent");
 
+    // 1b-2. bot_manage_schedule supports setting, preserving, and updating threadRotation
+    const perRunUpsert = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "rot-per-run",
+        label: "Per Run Patrol",
+        kind: "interval",
+        intervalMinutes: 30,
+        prompt: "Inspect per run",
+        threadMode: "dedicated",
+        threadRotation: "per_run",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(perRunUpsert.isError).toBeUndefined();
+    expect(
+      botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
+    ).toBe("per_run");
+
+    // Omitting threadRotation on rename preserves existing threadRotation
+    const perRunRename = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "rot-per-run",
+        label: "Per Run Patrol Renamed",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(perRunRename.isError).toBeUndefined();
+    expect(
+      botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
+    ).toBe("per_run");
+
+    // Updating threadRotation to daily then back to none works cleanly
+    const dailyUpdate = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "rot-per-run",
+        threadRotation: "daily",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(dailyUpdate.isError).toBeUndefined();
+    expect(
+      botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
+    ).toBe("daily");
+
+    const noneUpdate = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "rot-per-run",
+        threadRotation: "none",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(noneUpdate.isError).toBeUndefined();
+    expect(
+      botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
+    ).toBe("none");
+
+    await manageNotifySched.execute(
+      { action: "delete", scheduleId: "rot-per-run", confirmed: true },
+      ctx,
+    );
+
     const clearedNotify = await manageNotifySched.execute(
       {
         action: "upsert",
