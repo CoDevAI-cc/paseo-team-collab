@@ -303,6 +303,11 @@ export const AgentRoutingMetadataSchema = z.object({
   risk: RoutingRiskLevelSchema,
   producerProvider: z.string().trim().min(1).max(160).optional(),
   producerFamily: z.string().trim().min(1).max(64).optional(),
+  relayDepth: z.number().int().min(0).max(4).optional(),
+  relayFromAgentId: z.string().trim().min(1).max(160).optional(),
+  relayFromThreadId: z.string().trim().min(1).max(160).optional(),
+  failoverHops: z.number().int().min(0).max(4).optional(),
+  firstByteTimeoutSec: z.number().int().min(5).max(600).optional(),
   decidedAt: z.string().trim().min(1).max(64),
 });
 export type AgentRoutingMetadata = z.infer<typeof AgentRoutingMetadataSchema>;
@@ -421,6 +426,17 @@ export function inferProviderFamily(
     return "zhipu";
   }
   return providerId.toLowerCase() || "unknown";
+}
+
+export function formatRoutingRelayHeadline(
+  plannedProvider: string,
+  actualProvider: string,
+  reason: string,
+): string {
+  const planned = plannedProvider.trim() || "unknown";
+  const actual = actualProvider.trim() || "unknown";
+  const cleanReason = reason.trim() || "fallback";
+  return `[Routing] 原计划 ${planned} -> 实际 ${actual}（${cleanReason}）`;
 }
 
 export function formatRoutingDecisionSummary(
