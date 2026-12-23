@@ -19,7 +19,9 @@ import {
   computeDelayedCommitAfterIso,
   DecisionProxyService,
   evaluateHardRiskRules,
+  getLocalDayStartIso,
   matchDecisionPrecedents,
+  resolveEffectiveDecisionProxyMode,
 } from "../server/decision-proxy.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
@@ -41,6 +43,9 @@ import {
   TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_META_KEY,
   teamCollabAuditQueryRpc,
+  teamCollabBotsDecisionConfirmRpc,
+  teamCollabBotsDecisionOverrideRpc,
+  teamCollabBotsTaskDecisionsListRpc,
   teamCollabSettings,
   type BotDefinition,
   type BotTaskChangeEvent,
@@ -1476,7 +1481,11 @@ describe("Decision Proxy PR-1 Foundation", () => {
           ev.action === "policy.update" && ev.summary.includes("decisionProxy: shadow -> auto_l1"),
       );
       expect(hit).toBeTruthy();
-      expect(hit?.riskLevel).toBe("high");
+      // LOW-B: PR-2 clamps runtime execution to shadow mode, so toggling inactive mode logs "medium".
+      expect(
+        resolveEffectiveDecisionProxyMode({ ...DEFAULT_DECISION_PROXY_POLICY, mode: "auto_l1" }),
+      ).toBe("shadow");
+      expect(hit?.riskLevel).toBe("medium");
       expect(JSON.parse(hit?.detail ?? "{}")).toMatchObject({
         decisionProxy: {
           from: { mode: "shadow" },
@@ -2028,5 +2037,1306 @@ describe("Decision Proxy PR-1 Foundation", () => {
       expect(parsed.proxyMode).toBe("shadow");
       expect(parsed.decidedBy).toBe("human");
     }
+  });
+});
+
+describe("Decision Proxy PR-2 Confirm, Override Loop, Daily Circuit Breaker & Hardening", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let usageLedger: UsageLedger;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-decision-proxy-pr2-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({ dataDir: tmpDir, getRosterMembers: () => ROSTER });
+  });
+
+  afterEach(() => {
+    memoryStore.close();
+    usageLedger.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.useRealTimers();
+  });
+
+  it("enforces atomic auth across list/confirm/override, including deleted personal bot records", async () => {
+    const personalBot = makeBot("bot-alice-priv", "alice", {
+      scope: "personal",
+      teamSlug: null,
+    });
+    const teamBot = makeBot("bot-core-team", "alice", {
+      scope: "team",
+      teamSlug: "core",
+    });
+    const deletedPersonalBotId = "bot-alice-deleted";
+    botStore.upsertBot(personalBot);
+    botStore.upsertBot(teamBot);
+
+    const privTask = memoryStore.createTask({
+      taskId: "tsk_priv_1",
+      title: "Private task",
+      ownerBotId: personalBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    const privDecision = memoryStore.insertTaskDecision({
+      decisionId: "dec_priv_1",
+      taskId: privTask.taskId,
+      botId: personalBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "human",
+      topic: "私密配置项",
+      conclusion: "保持默认",
+      rationale: "先例一致",
+    });
+    const teamDecision = memoryStore.insertTaskDecision({
+      decisionId: "dec_team_1",
+      botId: teamBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "团队接口策略",
+      conclusion: "兼容旧字段",
+      rationale: "降低迁移成本",
+    });
+    const deletedDecision = memoryStore.insertTaskDecision({
+      decisionId: "dec_del_1",
+      botId: deletedPersonalBotId,
+      ownerMemberId: "Alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "已删除个人 Bot 决策",
+      conclusion: "保留日志",
+      rationale: "历史记录",
+    });
+
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+    });
+
+    // Unpermitted viewer gets empty not-found response on list.
+    expect(
+      proxy.listTaskDecisionsForMember({ actorMemberId: "bob", taskId: privTask.taskId }),
+    ).toEqual({
+      found: false,
+      canEdit: false,
+      summary: null,
+      decisions: [],
+    });
+    const aliceList = proxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: privTask.taskId,
+    });
+    expect(aliceList.found).toBe(true);
+    expect(aliceList.canEdit).toBe(true);
+    expect(aliceList.decisions.map((d) => d.decisionId)).toEqual([privDecision.decisionId]);
+    expect(aliceList.summary?.total).toBe(1);
+
+    // Bob cannot confirm or override Alice's personal bot decision or deleted personal bot decision.
+    expect(() =>
+      proxy.confirmDecision({ actorMemberId: "bob", decisionId: privDecision.decisionId }),
+    ).toThrow(/Permission denied/);
+    await expect(
+      proxy.overrideDecision({
+        actorMemberId: "bob",
+        decisionId: privDecision.decisionId,
+        overrideChoice: "改用新方案",
+      }),
+    ).rejects.toThrow(/Permission denied/);
+    expect(() =>
+      proxy.confirmDecision({ actorMemberId: "bob", decisionId: deletedDecision.decisionId }),
+    ).toThrow(/Permission denied/);
+    await expect(
+      proxy.overrideDecision({
+        actorMemberId: "bob",
+        decisionId: deletedDecision.decisionId,
+        overrideChoice: "篡改",
+      }),
+    ).rejects.toThrow(/Permission denied/);
+
+    // Verify zero partial writes occurred before auth rejection.
+    expect(memoryStore.getTaskDecision(privDecision.decisionId)?.status).toBe("pending_review");
+    expect(memoryStore.getTaskDecision(deletedDecision.decisionId)?.status).toBe("shadow");
+    expect(memoryStore.listDecisionPrecedents({ ownerMemberId: "alice" })).toHaveLength(0);
+
+    // Alice (case-insensitive ownerMemberId match) can confirm her deleted personal bot's decision.
+    const ownerConfirm = proxy.confirmDecision({
+      actorMemberId: "alice",
+      decisionId: deletedDecision.decisionId,
+    });
+    expect(ownerConfirm.decision.status).toBe("committed");
+
+    // Team member Bob can confirm a team bot's decision.
+    const teamConfirm = proxy.confirmDecision({
+      actorMemberId: "bob",
+      decisionId: teamDecision.decisionId,
+    });
+    expect(teamConfirm.decision.status).toBe("committed");
+  });
+
+  it("handles confirm idempotency and rejects invalid confirm statuses", () => {
+    const bot = makeBot("bot-confirm", "alice");
+    botStore.upsertBot(bot);
+    const task = memoryStore.createTask({
+      taskId: "tsk_confirm_1",
+      title: "Confirm flow",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+
+    const dPending = memoryStore.insertTaskDecision({
+      decisionId: "dec_cf_pending",
+      taskId: task.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "proxy",
+      topic: "缓存过期时间",
+      conclusion: "设为 15 分钟",
+      commitAfter: "2026-12-23T08:00:00.000Z",
+    });
+    const dShadow = memoryStore.insertTaskDecision({
+      decisionId: "dec_cf_shadow",
+      taskId: task.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "重试次数",
+      conclusion: "3 次退避",
+    });
+    const dAuto = memoryStore.insertTaskDecision({
+      decisionId: "dec_cf_auto",
+      taskId: task.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "auto_applied",
+      decidedBy: "proxy",
+      topic: "日志等级",
+      conclusion: "info",
+    });
+    const dEscalated = memoryStore.insertTaskDecision({
+      decisionId: "dec_cf_esc",
+      taskId: task.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L3",
+      proxyMode: "shadow",
+      status: "escalated_human",
+      decidedBy: "human",
+      topic: "删库迁移",
+      conclusion: "转交人工",
+    });
+    const dOverridden = memoryStore.insertTaskDecision({
+      decisionId: "dec_cf_ovr",
+      taskId: task.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "overridden",
+      decidedBy: "human",
+      topic: "已推翻项",
+      conclusion: "旧结论",
+      overrideChoice: "新结论",
+    });
+
+    const notifyCalls: Array<{ taskId: string; botId: string; eventKind: string }> = [];
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+      notifyDecisionUpdated: (taskId, botId, eventKind) => {
+        notifyCalls.push({ taskId, botId, eventKind });
+      },
+      now: () => Date.parse("2026-12-23T07:00:00.000Z"),
+    });
+
+    const res1 = proxy.confirmDecision({
+      actorMemberId: "alice",
+      decisionId: dPending.decisionId,
+      note: "已核对阈值",
+    });
+    expect(res1.ok).toBe(true);
+    expect(res1.alreadyConfirmed).toBe(false);
+    expect(res1.decision.status).toBe("committed");
+    expect(res1.decision.decidedBy).toBe("human");
+    expect(res1.decision.commitAfter).toBeNull();
+
+    // Idempotent second confirm: no duplicate event or audit.
+    const eventsAfterFirst = memoryStore.listTaskEvents(task.taskId, 50).length;
+    const res2 = proxy.confirmDecision({
+      actorMemberId: "alice",
+      decisionId: dPending.decisionId,
+    });
+    expect(res2.alreadyConfirmed).toBe(true);
+    expect(memoryStore.listTaskEvents(task.taskId, 50)).toHaveLength(eventsAfterFirst);
+    expect(notifyCalls).toHaveLength(1);
+
+    expect(
+      proxy.confirmDecision({ actorMemberId: "alice", decisionId: dShadow.decisionId }).decision
+        .status,
+    ).toBe("committed");
+    expect(
+      proxy.confirmDecision({ actorMemberId: "alice", decisionId: dAuto.decisionId }).decision
+        .status,
+    ).toBe("committed");
+
+    expect(() =>
+      proxy.confirmDecision({ actorMemberId: "alice", decisionId: dEscalated.decisionId }),
+    ).toThrow(/cannot be confirmed/);
+    expect(() =>
+      proxy.confirmDecision({ actorMemberId: "alice", decisionId: dOverridden.decisionId }),
+    ).toThrow(/cannot be confirmed/);
+    expect(() =>
+      proxy.confirmDecision({ actorMemberId: "alice", decisionId: "dec_missing" }),
+    ).toThrow(/not found/);
+
+    const audits = usageLedger.queryAuditEvents({ category: "decision_proxy", limit: 20 });
+    const confirmedAudits = audits.events.filter((e) => e.action === "decision_proxy.confirmed");
+    expect(confirmedAudits).toHaveLength(3);
+    for (const ev of confirmedAudits) {
+      expect(ev.riskLevel).toBe("info");
+      expect(ev.actorSource).toBe("plugin_rpc");
+      expect(codePointLength(ev.detail!)).toBeLessThanOrEqual(480);
+      expect(JSON.parse(ev.detail!)).toMatchObject({
+        decidedBy: "human",
+        taskId: task.taskId,
+        proxyMode: "shadow",
+      });
+    }
+  });
+
+  it("executes full override loop without polluting execution tables and handles thread correction states", async () => {
+    const bot = makeBot("bot-ovr", "alice");
+    botStore.upsertBot(bot);
+
+    const activeThread = {
+      threadId: "thr_ovr_active",
+      agentId: "ag_ovr_active",
+    };
+    memoryStore.upsertThread({
+      threadId: activeThread.threadId,
+      botId: bot.id,
+      agentId: activeThread.agentId,
+      title: "Active Override Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-23T01:00:00.000Z",
+      lastActivityAt: "2026-12-23T01:00:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_ovr_archived",
+      botId: bot.id,
+      agentId: "ag_ovr_arch",
+      title: "Archived Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-23T01:00:00.000Z",
+      lastActivityAt: "2026-12-23T01:00:00.000Z",
+      archivedAt: "2026-12-23T02:00:00.000Z",
+    });
+
+    const alicePrc = memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_alice_match",
+      ownerMemberId: "alice",
+      domain: "api",
+      scenarioPattern: "接口分页",
+      ruleSummary: "默认游标分页",
+      preferredChoice: "cursor",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      overrideCount: 0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+    const bobPrc = memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_bob_other",
+      ownerMemberId: "bob",
+      domain: "api",
+      scenarioPattern: "接口分页",
+      ruleSummary: "其他成员",
+      preferredChoice: "offset",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      overrideCount: 0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    const taskActive = memoryStore.createTask({
+      taskId: "tsk_ovr_active",
+      title: "Override target task",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: activeThread.threadId,
+      nowIso: "2026-12-23T01:00:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_ovr_1",
+      callerAgentId: "ag_caller_ovr",
+      callerWorkspaceId: "ws_ovr",
+      callerTitle: "Caller",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: activeThread.threadId,
+      botAgentId: activeThread.agentId,
+      actorMemberId: "alice",
+      taskSummary: "接口分页策略",
+      intent: "decision",
+      mode: "async",
+      status: "completed",
+      verdict: "escalate_to_user",
+      resultSummary: "游标分页",
+      callbackDelivered: false,
+      taskId: taskActive.taskId,
+      createdAt: "2026-12-23T02:00:00.000Z",
+      updatedAt: "2026-12-23T02:00:00.000Z",
+      completedAt: "2026-12-23T02:00:00.000Z",
+    });
+    const d1 = memoryStore.insertTaskDecision({
+      decisionId: "dec_ovr_1",
+      taskId: taskActive.taskId,
+      delegationId: "del_ovr_1",
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "auto_applied",
+      decidedBy: "proxy",
+      topic: "接口分页方案",
+      conclusion: "使用游标分页",
+      precedentIds: [alicePrc.precedentId, bobPrc.precedentId],
+      ruleHits: ["l2.cross_module_public_api", "domain:api"],
+      commitAfter: "2026-12-23T09:00:00.000Z",
+      createdAt: "2026-12-23T02:00:00.000Z",
+    });
+
+    const taskDone = memoryStore.createTask({
+      taskId: "tsk_ovr_done",
+      title: "Done task",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "done",
+      sourceThreadId: activeThread.threadId,
+    });
+    const dDone = memoryStore.insertTaskDecision({
+      decisionId: "dec_ovr_done",
+      taskId: taskDone.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "已完成任务决策",
+      conclusion: "保持原样",
+      ruleHits: ["domain:general"],
+    });
+
+    const dArchThread = memoryStore.insertTaskDecision({
+      decisionId: "dec_ovr_arch",
+      taskId: memoryStore.createTask({
+        taskId: "tsk_ovr_arch",
+        title: "Archived thread task",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        sourceThreadId: "thr_ovr_archived",
+      }).taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "proxy",
+      topic: "已归档线程决策",
+      conclusion: "保持原样",
+    });
+
+    const sentCorrections: Array<{ botId: string; threadId: string; text: string }> = [];
+    const cardCalls: Array<{ taskId: string; sourceThreadId: string; summaryOverride: string }> =
+      [];
+    const notified: Array<{ taskId: string; eventKind: string }> = [];
+
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({
+        decisionProxy: {
+          ...cloneDefaultDecisionProxyPolicy(),
+          dailyOverrideCircuitBreaker: 5,
+        },
+      }),
+      getRosterMembers: () => ROSTER,
+      notifyDecisionUpdated: (taskId, _botId, eventKind) => {
+        notified.push({ taskId, eventKind });
+      },
+      appendOverrideTimelineCard: async (p) => {
+        cardCalls.push({
+          taskId: p.taskId,
+          sourceThreadId: p.sourceThreadId,
+          summaryOverride: p.summaryOverride,
+        });
+      },
+      sendThreadCorrection: async (p) => {
+        sentCorrections.push({ botId: p.botId, threadId: p.threadId, text: p.text });
+      },
+      now: () => Date.parse("2026-12-23T08:00:00.000Z"),
+    });
+
+    const taskBefore = memoryStore.getTask(taskActive.taskId)!;
+    const linksBefore = memoryStore.listTaskLinks(taskActive.taskId);
+    const delivsBefore = memoryStore.listTaskDeliverables(taskActive.taskId);
+
+    // Reject whitespace-only overrideChoice.
+    await expect(
+      proxy.overrideDecision({
+        actorMemberId: "alice",
+        decisionId: d1.decisionId,
+        overrideChoice: "   ",
+      }),
+    ).rejects.toThrow(/overrideChoice/);
+
+    const res = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: d1.decisionId,
+      overrideChoice: "改用 Offset 分页方便跳页",
+      overrideNote: "后台管理端需要按页码跳转",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.decision.status).toBe("overridden");
+    expect(res.decision.decidedBy).toBe("human");
+    expect(res.decision.commitAfter).toBeNull();
+    expect(res.decision.overriddenAt).toBe("2026-12-23T08:00:00.000Z");
+    expect(res.decision.overrideChoice).toBe("改用 Offset 分页方便跳页");
+    expect(res.precedent).toMatchObject({
+      ownerMemberId: "alice",
+      domain: "api",
+      source: "override",
+      weight: 3.0,
+      overrideCount: 0,
+      riskFloor: "L2",
+      status: "active",
+    });
+    expect(res.threadCorrectionSent).toBe(true);
+    expect(sentCorrections).toHaveLength(1);
+    expect(sentCorrections[0]!.threadId).toBe(activeThread.threadId);
+    expect(sentCorrections[0]!.text).toContain(`[Human Override · ${d1.decisionId}]`);
+
+    // Matched precedent bumped for alice ONLY; bob untouched.
+    expect(memoryStore.getDecisionPrecedent(alicePrc.precedentId)?.overrideCount).toBe(1);
+    expect(memoryStore.getDecisionPrecedent(bobPrc.precedentId)?.overrideCount).toBe(0);
+
+    // Duplicate override rejected to prevent double-counting.
+    await expect(
+      proxy.overrideDecision({
+        actorMemberId: "alice",
+        decisionId: d1.decisionId,
+        overrideChoice: "再次改判",
+      }),
+    ).rejects.toThrow(/already overridden/);
+
+    // Both decision_overridden and progress_note recorded; updated_at bumped; execution tables untouched.
+    const events = memoryStore.listTaskEvents(taskActive.taskId, 50);
+    expect(events.some((e) => e.eventKind === "decision_overridden")).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.eventKind === "progress_note" &&
+          e.summary.startsWith(`[Human Override · ${d1.decisionId}]`),
+      ),
+    ).toBe(true);
+    expect(memoryStore.getTask(taskActive.taskId)!.updatedAt).toBe("2026-12-23T08:00:00.000Z");
+    expect(memoryStore.listTaskLinks(taskActive.taskId)).toEqual(linksBefore);
+    expect(memoryStore.listTaskDeliverables(taskActive.taskId)).toEqual(delivsBefore);
+    expect(
+      deriveBotTaskExecutorKind({ ownerBotId: taskBefore.ownerBotId, links: linksBefore }),
+    ).toEqual(
+      deriveBotTaskExecutorKind({
+        ownerBotId: taskBefore.ownerBotId,
+        links: memoryStore.listTaskLinks(taskActive.taskId),
+      }),
+    );
+    expect(cardCalls).toHaveLength(1);
+    expect(notified).toEqual([{ taskId: taskActive.taskId, eventKind: "decision_overridden" }]);
+
+    // Done task and archived thread skip threadCorrectionSent.
+    const doneRes = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dDone.decisionId,
+      overrideChoice: "仅记录复盘",
+    });
+    expect(doneRes.threadCorrectionSent).toBe(false);
+    const archRes = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dArchThread.decisionId,
+      overrideChoice: "仅记录复盘",
+    });
+    expect(archRes.threadCorrectionSent).toBe(false);
+    expect(sentCorrections).toHaveLength(1);
+
+    // Send failure does NOT roll back persisted override.
+    const dSendFail = memoryStore.insertTaskDecision({
+      decisionId: "dec_ovr_sendfail",
+      taskId: taskActive.taskId,
+      botId: bot.id,
+      ownerMemberId: "alice",
+      riskTier: "L3",
+      proxyMode: "shadow",
+      status: "escalated_human",
+      decidedBy: "human",
+      topic: "发送失败测试",
+      conclusion: "转人工",
+    });
+    const failingProxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({
+        decisionProxy: {
+          ...cloneDefaultDecisionProxyPolicy(),
+          dailyOverrideCircuitBreaker: 10,
+        },
+      }),
+      getRosterMembers: () => ROSTER,
+      sendThreadCorrection: async () => {
+        throw new Error("thread offline");
+      },
+      now: () => Date.parse("2026-12-23T08:05:00.000Z"),
+    });
+    const failRes = await failingProxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dSendFail.decisionId,
+      overrideChoice: "暂缓执行",
+    });
+    expect(failRes.ok).toBe(true);
+    expect(failRes.decision.status).toBe("overridden");
+    expect(failRes.threadCorrectionSent).toBe(false);
+
+    const audits = usageLedger.queryAuditEvents({ category: "decision_proxy", limit: 20 });
+    const byDecision = new Map(
+      audits.events
+        .filter((e) => e.action === "decision_proxy.overridden")
+        .map((e) => [(JSON.parse(e.detail!) as { decisionId: string }).decisionId, e]),
+    );
+    expect(byDecision.get(d1.decisionId)?.riskLevel).toBe("high");
+    expect(byDecision.get(dDone.decisionId)?.riskLevel).toBe("medium");
+    expect(byDecision.get(dSendFail.decisionId)?.riskLevel).toBe("high");
+  });
+
+  it("trips daily circuit breaker per bot/day, persists downgrade across restart, notifies owner, and wires all 3 RPCs", async () => {
+    const botA = makeBot("bot-cb-a", "alice");
+    const botB = makeBot("bot-cb-b", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const baseNow = new Date(2026, 11, 23, 10, 0, 0, 0).getTime();
+    expect(getLocalDayStartIso(baseNow)).toBe(new Date(2026, 11, 23, 0, 0, 0, 0).toISOString());
+
+    const dA1 = memoryStore.insertTaskDecision({
+      decisionId: "dec_cb_a1",
+      botId: botA.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "A-1",
+      conclusion: "C1",
+      createdAt: new Date(baseNow).toISOString(),
+    });
+    const dA2 = memoryStore.insertTaskDecision({
+      decisionId: "dec_cb_a2",
+      botId: botA.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "A-2",
+      conclusion: "C2",
+      createdAt: new Date(baseNow + 60_000).toISOString(),
+    });
+    const dB1 = memoryStore.insertTaskDecision({
+      decisionId: "dec_cb_b1",
+      botId: botB.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "B-1",
+      conclusion: "CB1",
+      createdAt: new Date(baseNow + 60_000).toISOString(),
+    });
+
+    let configuredMode: "shadow" | "auto_l1" = "auto_l1";
+    const sendInAppNotification = vi.fn(async () => true);
+    const downgradeSpy = vi.fn(() => {
+      configuredMode = "shadow";
+    });
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({
+        decisionProxy: {
+          ...cloneDefaultDecisionProxyPolicy(),
+          mode: configuredMode,
+          dailyOverrideCircuitBreaker: 2,
+        },
+      }),
+      getRosterMembers: () => ROSTER,
+      botNotifier: { sendInAppNotification },
+      getHostId: () => "host-pr2",
+      onCircuitBreakerDowngrade: downgradeSpy,
+      now: () => baseNow + 120_000,
+    });
+
+    // 1st override for botA: not tripped yet.
+    const r1 = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dA1.decisionId,
+      overrideChoice: "改1",
+    });
+    expect(r1.circuitBreakerTripped).toBe(false);
+    expect(r1.dailyOverrideCount).toBe(1);
+    expect(downgradeSpy).not.toHaveBeenCalled();
+
+    // Cross-bot override for botB is isolated.
+    const rb1 = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dB1.decisionId,
+      overrideChoice: "改B",
+    });
+    expect(rb1.circuitBreakerTripped).toBe(false);
+    expect(rb1.dailyOverrideCount).toBe(1);
+
+    // 2nd override for botA on same local day trips circuit breaker!
+    const r2 = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: dA2.decisionId,
+      overrideChoice: "改2",
+    });
+    expect(r2.circuitBreakerTripped).toBe(true);
+    expect(r2.dailyOverrideCount).toBe(2);
+    expect(r2.effectiveProxyMode).toBe("shadow");
+    expect(downgradeSpy).toHaveBeenCalledTimes(1);
+    expect(sendInAppNotification).toHaveBeenCalledTimes(1);
+    expect(sendInAppNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hostId: "host-pr2",
+        botId: botA.id,
+        severity: "urgent",
+        targetMemberIds: ["alice"],
+      }),
+    );
+
+    const cbAudit = usageLedger
+      .queryAuditEvents({ category: "decision_proxy", limit: 20 })
+      .events.find((e) => e.action === "decision_proxy.circuit_breaker_tripped");
+    expect(cbAudit).toBeTruthy();
+    expect(cbAudit?.riskLevel).toBe("high");
+    expect(cbAudit?.actorSource).toBe("system");
+    expect(cbAudit?.actorId).toBe(botA.id);
+    expect(JSON.parse(cbAudit!.detail!)).toMatchObject({ proxyMode: "shadow" });
+
+    // Durable SQLite downgrade holds across fresh DecisionProxyService instance; next local day resets count.
+    const restarted = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      getPolicies: () => ({
+        decisionProxy: {
+          ...cloneDefaultDecisionProxyPolicy(),
+          mode: "auto_l1",
+          dailyOverrideCircuitBreaker: 2,
+        },
+      }),
+      now: () => baseNow + 180_000,
+    });
+    expect(restarted.getEffectiveProxyMode(botA.id, baseNow + 180_000)).toBe("shadow");
+    const nextDayMs = new Date(2026, 11, 24, 0, 5, 0, 0).getTime();
+    expect(memoryStore.countDailyOverridesForBot(botA.id, getLocalDayStartIso(nextDayMs))).toBe(0);
+
+    // Wire-level RPC registration check via contribute().
+    const rpcDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-dp-rpc-"));
+    try {
+      const seedStore = new BotStore({ dataDir: rpcDir });
+      seedStore.upsertBot(makeBot("bot-rpc", "alice"));
+      const seedMem = new BotMemoryStore(seedStore);
+      const t = seedMem.createTask({
+        taskId: "tsk_rpc_1",
+        title: "RPC task",
+        ownerBotId: "bot-rpc",
+        requesterKind: "member",
+        requesterId: "alice",
+      });
+      seedMem.insertTaskDecision({
+        decisionId: "dec_rpc_1",
+        taskId: t.taskId,
+        botId: "bot-rpc",
+        ownerMemberId: "alice",
+        riskTier: "L1",
+        proxyMode: "shadow",
+        status: "pending_review",
+        decidedBy: "proxy",
+        topic: "RPC 决策",
+        conclusion: "默认值",
+      });
+      seedMem.close();
+
+      const serverMock = makeMockPluginServer();
+      const teardown: PluginCleanup = contribute(serverMock.server, { dataDir: rpcDir });
+      try {
+        await serverMock.flushInitialReads();
+        const listFn = serverMock.registeredRpcs.get(teamCollabBotsTaskDecisionsListRpc.name)!;
+        const confirmFn = serverMock.registeredRpcs.get(teamCollabBotsDecisionConfirmRpc.name)!;
+        const overrideFn = serverMock.registeredRpcs.get(teamCollabBotsDecisionOverrideRpc.name)!;
+        expect(listFn).toBeTypeOf("function");
+        expect(confirmFn).toBeTypeOf("function");
+        expect(overrideFn).toBeTypeOf("function");
+
+        const listOut = teamCollabBotsTaskDecisionsListRpc.output.parse(
+          await listFn({ actorMemberId: "alice", taskId: t.taskId }, { paseo: {} }),
+        );
+        expect(listOut.found).toBe(true);
+        expect(listOut.canEdit).toBe(true);
+        expect(listOut.decisions).toHaveLength(1);
+
+        const confirmOut = teamCollabBotsDecisionConfirmRpc.output.parse(
+          await confirmFn({ actorMemberId: "alice", decisionId: "dec_rpc_1" }, { paseo: {} }),
+        );
+        expect(confirmOut.ok).toBe(true);
+        expect(confirmOut.decision.status).toBe("committed");
+
+        const overrideOut = teamCollabBotsDecisionOverrideRpc.output.parse(
+          await overrideFn(
+            {
+              actorMemberId: "alice",
+              decisionId: "dec_rpc_1",
+              overrideChoice: "改判方案 B",
+              overrideNote: "RPC 集成校验",
+            },
+            { paseo: {} },
+          ),
+        );
+        expect(overrideOut.ok).toBe(true);
+        expect(overrideOut.decision.status).toBe("overridden");
+        expect(overrideOut.precedent.weight).toBe(3.0);
+      } finally {
+        await teardown();
+      }
+    } finally {
+      fs.rmSync(rpcDir, { recursive: true, force: true });
+    }
+  });
+
+  it("LOW-A regression: releases concurrency slot even when archive() rejects or throws synchronously on normal and timeout paths", async () => {
+    const bot = makeBot("bot-lowa", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_lowa",
+      ownerMemberId: "alice",
+      domain: "general",
+      scenarioPattern: "清理异常测试",
+      ruleSummary: "默认通过",
+      preferredChoice: "ok",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      timeoutMs: 40,
+      maxConcurrent: 1,
+      now: () => Date.parse("2026-12-23T06:00:00.000Z"),
+    });
+
+    const makeDel = (id: string) => ({
+      delegationId: id,
+      callerAgentId: "ag_caller_lowa",
+      callerWorkspaceId: "ws_lowa",
+      callerTitle: "Caller",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: "thr_lowa",
+      botAgentId: "ag_bot_lowa",
+      actorMemberId: "alice",
+      taskSummary: "清理异常测试",
+      intent: "decision" as const,
+      mode: "async" as const,
+      status: "completed" as const,
+      verdict: "escalate_to_user" as const,
+      resultSummary: "清理异常测试",
+      callbackDelivered: false,
+      taskId: null,
+      createdAt: "2026-12-23T06:00:00.000Z",
+      updatedAt: "2026-12-23T06:00:00.000Z",
+      completedAt: "2026-12-23T06:00:00.000Z",
+    });
+
+    // Call 1: synchronous throw in archive() on normal completion.
+    const mock1 = makeMockPaseo({
+      onCreate: () => ({
+        id: "ag_throw_sync",
+        waitForFinish: async () => ({
+          status: "idle",
+          lastMessage: JSON.stringify({
+            riskTier: "L1",
+            chosenOption: "ok",
+            topic: "清理异常测试",
+            conclusion: "通过",
+            rationale: "先例一致",
+            confidence: 0.92,
+            precedentIds: ["prc_lowa"],
+            rollbackCost: "low",
+          }),
+        }),
+        archive: () => {
+          throw new Error("sync archive boom");
+        },
+      }),
+    });
+    const res1 = await proxy.evaluateDelegationEscalation(
+      {
+        delegation: makeDel("del_lowa_1"),
+        bot,
+        summary: "清理异常测试",
+        verdict: "escalate_to_user",
+      },
+      mock1.paseo,
+    );
+    expect(res1.decision?.status).toBe("shadow");
+
+    // Call 2: rejecting archive() on timeout path; slot MUST still release for Call 3.
+    const mock2 = makeMockPaseo({
+      onCreate: () => ({
+        id: "ag_reject_timeout",
+        waitForFinish: () => new Promise(() => {}),
+        archive: async () => {
+          throw new Error("async archive boom");
+        },
+      }),
+    });
+    const res2 = await proxy.evaluateDelegationEscalation(
+      {
+        delegation: makeDel("del_lowa_2"),
+        bot,
+        summary: "清理异常测试",
+        verdict: "escalate_to_user",
+      },
+      mock2.paseo,
+    );
+    expect(res2.decision?.ruleHits).toContain("fallback.eval_timeout");
+
+    // Call 3: succeeds immediately because maxConcurrent=1 slot was released.
+    const mock3 = makeMockPaseo({
+      createResult: {
+        status: "idle",
+        lastMessage: JSON.stringify({
+          riskTier: "L1",
+          chosenOption: "ok",
+          topic: "清理异常测试",
+          conclusion: "恢复成功",
+          rationale: "槽位已释放",
+          confidence: 0.93,
+          precedentIds: ["prc_lowa"],
+          rollbackCost: "low",
+        }),
+      },
+    });
+    const res3 = await proxy.evaluateDelegationEscalation(
+      {
+        delegation: makeDel("del_lowa_3"),
+        bot,
+        summary: "清理异常测试",
+        verdict: "escalate_to_user",
+      },
+      mock3.paseo,
+    );
+    expect(res3.decision?.status).toBe("shadow");
+    expect(res3.decision?.conclusion).toBe("恢复成功");
+  });
+
+  it("HIGH-1 regression: emits circuit-breaker alert strictly once at threshold and never mutates cachedSettings or other bots", async () => {
+    const botA = makeBot("bot-h1-a", "alice");
+    const botB = makeBot("bot-h1-b", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const baseNow = new Date(2026, 11, 23, 11, 0, 0, 0).getTime();
+    for (const [id, offset] of [
+      ["dec_h1_a1", 0],
+      ["dec_h1_a2", 10_000],
+      ["dec_h1_a3", 20_000],
+    ] as const) {
+      memoryStore.insertTaskDecision({
+        decisionId: id,
+        botId: botA.id,
+        ownerMemberId: "alice",
+        riskTier: "L1",
+        proxyMode: "shadow",
+        status: "shadow",
+        decidedBy: "human",
+        topic: id,
+        conclusion: "keep",
+        createdAt: new Date(baseNow + offset).toISOString(),
+      });
+    }
+
+    const sendInAppNotification = vi.fn(async () => true);
+    const makeProxy = (nowOffsetMs: number) =>
+      new DecisionProxyService({
+        botStore,
+        memoryStore,
+        usageLedger,
+        getPolicies: () => ({
+          decisionProxy: {
+            ...cloneDefaultDecisionProxyPolicy(),
+            mode: "auto_l1",
+            dailyOverrideCircuitBreaker: 2,
+          },
+        }),
+        getRosterMembers: () => ROSTER,
+        botNotifier: { sendInAppNotification },
+        getHostId: () => "host-h1",
+        now: () => baseNow + nowOffsetMs,
+      });
+
+    const proxy1 = makeProxy(30_000);
+    await proxy1.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a1",
+      overrideChoice: "c1",
+    });
+    const r2 = await proxy1.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a2",
+      overrideChoice: "c2",
+    });
+    expect(r2.circuitBreakerTripped).toBe(true);
+    expect(r2.dailyOverrideCount).toBe(2);
+    expect(r2.effectiveProxyMode).toBe("shadow");
+    expect(sendInAppNotification).toHaveBeenCalledTimes(1);
+
+    // Override #3 across a fresh DecisionProxyService instance (simulating restart) with policy.mode still "auto_l1".
+    const restartedProxy = makeProxy(60_000);
+    const r3 = await restartedProxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_h1_a3",
+      overrideChoice: "c3",
+    });
+    expect(r3.circuitBreakerTripped).toBe(true);
+    expect(r3.dailyOverrideCount).toBe(3);
+    expect(r3.effectiveProxyMode).toBe("shadow");
+    expect(sendInAppNotification).toHaveBeenCalledTimes(1);
+    const cbAudits = usageLedger
+      .queryAuditEvents({ category: "decision_proxy", limit: 50 })
+      .events.filter((e) => e.action === "decision_proxy.circuit_breaker_tripped");
+    expect(cbAudits).toHaveLength(1);
+
+    // Via contribute(): Bot A tripping does not mutate cachedSettings or affect Bot B or emit phantom policy.update audits.
+    const srvDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-h1-srv-"));
+    try {
+      const seedStore = new BotStore({ dataDir: srvDir });
+      seedStore.upsertBot(makeBot("bot-srv-a", "alice"));
+      seedStore.upsertBot(makeBot("bot-srv-b", "alice"));
+      const seedMem = new BotMemoryStore(seedStore);
+      const nowIso = new Date().toISOString();
+      for (const [decId, botId] of [
+        ["dec_srv_a1", "bot-srv-a"],
+        ["dec_srv_a2", "bot-srv-a"],
+        ["dec_srv_b1", "bot-srv-b"],
+      ] as const) {
+        seedMem.insertTaskDecision({
+          decisionId: decId,
+          botId,
+          ownerMemberId: "alice",
+          riskTier: "L1",
+          proxyMode: "shadow",
+          status: "shadow",
+          decidedBy: "human",
+          topic: decId,
+          conclusion: "keep",
+          createdAt: nowIso,
+        });
+      }
+      seedMem.close();
+
+      const serverMock = makeMockPluginServer();
+      const teardown: PluginCleanup = contribute(serverMock.server, { dataDir: srvDir });
+      try {
+        await serverMock.flushInitialReads();
+        const subs = serverMock.settingsSubscribers.get(teamCollabSettings.id) ?? [];
+        const autoSettings = teamCollabSettings.schema.parse({
+          ...DEFAULT_TEAM_COLLAB_SETTINGS,
+          decisionProxy: {
+            ...DEFAULT_DECISION_PROXY_POLICY,
+            mode: "auto_l1",
+            dailyOverrideCircuitBreaker: 2,
+          },
+        }) as Record<string, unknown>;
+        for (const cb of subs) {
+          cb({ status: "ready", revision: "rev_auto", values: autoSettings });
+        }
+
+        const overrideFn = serverMock.registeredRpcs.get(teamCollabBotsDecisionOverrideRpc.name)!;
+        const auditFn = serverMock.registeredRpcs.get(teamCollabAuditQueryRpc.name)!;
+
+        await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_a1", overrideChoice: "o1" },
+          { paseo: {} },
+        );
+        const a2 = (await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_a2", overrideChoice: "o2" },
+          { paseo: {} },
+        )) as { circuitBreakerTripped: boolean; dailyOverrideCount: number };
+        expect(a2.circuitBreakerTripped).toBe(true);
+        expect(a2.dailyOverrideCount).toBe(2);
+
+        // Unrelated settings change with decisionProxy.mode still "auto_l1" must NOT produce a phantom decisionProxy policy.update audit.
+        const unrelatedSettings = teamCollabSettings.schema.parse({
+          ...autoSettings,
+          retentionDays: 60,
+        }) as Record<string, unknown>;
+        for (const cb of subs) {
+          cb({ status: "ready", revision: "rev_ret", values: unrelatedSettings });
+        }
+
+        const b1 = (await overrideFn(
+          { actorMemberId: "alice", decisionId: "dec_srv_b1", overrideChoice: "b1" },
+          { paseo: {} },
+        )) as { circuitBreakerTripped: boolean; dailyOverrideCount: number };
+        expect(b1.circuitBreakerTripped).toBe(false);
+        expect(b1.dailyOverrideCount).toBe(1);
+
+        const policyAudits = (await auditFn({ category: "policy_change", limit: 20 }, {})) as {
+          events: Array<{ action: string; summary: string }>;
+        };
+        const retAudit = policyAudits.events.find(
+          (e) => e.action === "policy.update" && e.summary.includes("retentionDays"),
+        );
+        expect(retAudit).toBeTruthy();
+        expect(retAudit?.summary).not.toContain("decisionProxy");
+      } finally {
+        await teardown();
+      }
+    } finally {
+      fs.rmSync(srvDir, { recursive: true, force: true });
+    }
+  });
+
+  it("MEDIUM-1 regression: filters deleted personal bot decisions on read and computes summary across full visible set", () => {
+    const teamBot = makeBot("bot-m1-team", "alice", { scope: "team", teamSlug: "core" });
+    botStore.upsertBot(teamBot);
+
+    // Task owned by a deleted personal bot (no bot record in botStore).
+    const deletedTask = memoryStore.createTask({
+      taskId: "tsk_m1_deleted",
+      title: "Deleted personal bot task",
+      ownerBotId: "bot-m1-deleted-personal",
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_del_only",
+      taskId: deletedTask.taskId,
+      botId: "bot-m1-deleted-personal",
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "私密历史",
+      conclusion: "保留",
+    });
+
+    // Shared team task holding both visible team-bot decisions and a deleted personal bot decision.
+    const teamTask = memoryStore.createTask({
+      taskId: "tsk_m1_team",
+      title: "Shared team task",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_vis_1",
+      taskId: teamTask.taskId,
+      botId: teamBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "proxy",
+      topic: "可见1",
+      conclusion: "OK",
+      createdAt: "2026-12-23T01:00:00.000Z",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_vis_2",
+      taskId: teamTask.taskId,
+      botId: teamBot.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "可见2",
+      conclusion: "OK",
+      createdAt: "2026-12-23T02:00:00.000Z",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_m1_hidden_del",
+      taskId: teamTask.taskId,
+      botId: "bot-m1-deleted-personal",
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "overridden",
+      decidedBy: "human",
+      topic: "已删个人Bot",
+      conclusion: "隐藏",
+      createdAt: "2026-12-23T03:00:00.000Z",
+    });
+
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+    });
+
+    // Bob cannot read Alice's deleted personal bot task/decision.
+    expect(
+      proxy.listTaskDecisionsForMember({ actorMemberId: "bob", taskId: deletedTask.taskId }),
+    ).toEqual({
+      found: false,
+      canEdit: false,
+      summary: null,
+      decisions: [],
+    });
+    // Alice can still read her deleted personal bot's decision.
+    const aliceDel = proxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: deletedTask.taskId,
+    });
+    expect(aliceDel.found).toBe(true);
+    expect(aliceDel.canEdit).toBe(false);
+    expect(aliceDel.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_del_only"]);
+
+    // On shared team task with limit: 1, Bob sees only dec_m1_vis_2 while summary counts ALL 2 visible (excluding Alice's deleted personal bot decision).
+    const bobTeam = proxy.listTaskDecisionsForMember({
+      actorMemberId: "bob",
+      taskId: teamTask.taskId,
+      limit: 1,
+    });
+    expect(bobTeam.found).toBe(true);
+    expect(bobTeam.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_vis_2"]);
+    expect(bobTeam.summary).toMatchObject({
+      total: 2,
+      pendingReviewCount: 1,
+      shadowCount: 1,
+      overriddenCount: 0,
+      latest: { decisionId: "dec_m1_vis_2" },
+    });
+
+    // Alice sees all 3 in summary (including her deleted personal bot's decision).
+    const aliceTeam = proxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: teamTask.taskId,
+      limit: 1,
+    });
+    expect(aliceTeam.decisions.map((d) => d.decisionId)).toEqual(["dec_m1_hidden_del"]);
+    expect(aliceTeam.summary?.total).toBe(3);
+    expect(aliceTeam.summary?.overriddenCount).toBe(1);
+  });
+
+  it("LOW-4 regression: skips thread correction when fallback task.sourceThreadId belongs to a different bot", async () => {
+    const botA = makeBot("bot-l4-a", "alice");
+    const botB = makeBot("bot-l4-b", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    memoryStore.upsertThread({
+      threadId: "thr_l4_bot_a",
+      botId: botA.id,
+      agentId: "ag_l4_a",
+      title: "Bot A Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-23T01:00:00.000Z",
+      lastActivityAt: "2026-12-23T01:00:00.000Z",
+    });
+    const task = memoryStore.createTask({
+      taskId: "tsk_l4_cross",
+      title: "Cross-bot task",
+      ownerBotId: botA.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_l4_bot_a",
+    });
+    memoryStore.insertTaskDecision({
+      decisionId: "dec_l4_bot_b",
+      taskId: task.taskId,
+      delegationId: null,
+      botId: botB.id,
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "跨 Bot 线程",
+      conclusion: "保持",
+    });
+
+    const sendThreadCorrection = vi.fn(async () => ({}));
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      getRosterMembers: () => ROSTER,
+      sendThreadCorrection,
+    });
+
+    const res = await proxy.overrideDecision({
+      actorMemberId: "alice",
+      decisionId: "dec_l4_bot_b",
+      overrideChoice: "改判",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.threadCorrectionSent).toBe(false);
+    expect(sendThreadCorrection).not.toHaveBeenCalled();
   });
 });

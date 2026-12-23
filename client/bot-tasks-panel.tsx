@@ -25,6 +25,7 @@ import {
 } from "../shared/contracts.js";
 import { isDarkSurface } from "../shared/identity-palette.js";
 import { pickReadableForeground, withColorAlpha } from "./appearance.js";
+import { BotTaskDecisionChip, BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import { BotTaskEditorModal } from "./bot-task-editor-modal.js";
 import {
   getAnyBotOrTaskStatusLabelKey,
@@ -500,6 +501,7 @@ export function BotTasksPanel({
   const [legacyGroupExpanded, setLegacyGroupExpanded] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [taskDetailById, setTaskDetailById] = useState<Record<string, BotTaskDetail>>({});
+  const [taskCanEditById, setTaskCanEditById] = useState<Record<string, boolean>>({});
   const [detailLoadingTaskId, setDetailLoadingTaskId] = useState<string | null>(null);
   const [detailErrorByTaskId, setDetailErrorByTaskId] = useState<Record<string, string>>({});
   const [progressNoteDraftByTaskId, setProgressNoteDraftByTaskId] = useState<
@@ -567,6 +569,7 @@ export function BotTasksPanel({
       setLegacyGroupExpanded(false);
       setExpandedTaskId(null);
       setTaskDetailById({});
+      setTaskCanEditById({});
       setDetailLoadingTaskId(null);
       setDetailErrorByTaskId({});
       setProgressNoteDraftByTaskId({});
@@ -744,6 +747,10 @@ export function BotTasksPanel({
         }
         if (res.found && res.detail) {
           setTaskDetailById((prev) => ({ ...prev, [taskId]: res.detail! }));
+          setTaskCanEditById((prev) => ({
+            ...prev,
+            [taskId]: typeof res.canEdit === "boolean" ? res.canEdit : canEdit,
+          }));
         } else {
           setDetailErrorByTaskId((prev) => ({
             ...prev,
@@ -774,7 +781,7 @@ export function BotTasksPanel({
         }
       }
     },
-    [actorMemberId, hostEntry, t, taskDetailById],
+    [actorMemberId, canEdit, hostEntry, t, taskDetailById],
   );
 
   const receivedGroups = useMemo<ThreadTaskGroup[]>(() => {
@@ -1763,6 +1770,12 @@ export function BotTasksPanel({
               </Text>
             </View>
           ) : null}
+
+          <BotTaskDecisionChip
+            taskId={task.taskId}
+            summary={task.autoDecisionSummary}
+            theme={theme}
+          />
         </View>
 
         {isMenuOpen ? (
@@ -2593,6 +2606,21 @@ export function BotTasksPanel({
                 ))}
               </View>
             ) : null}
+
+            <BotTaskDecisionsSection
+              taskId={task.taskId}
+              decisions={detail?.decisions ?? []}
+              canEdit={canEdit && (taskCanEditById[task.taskId] ?? true)}
+              actorMemberId={actorMemberId}
+              hostEntry={hostEntry}
+              theme={theme}
+              onDecisionMutated={(id) => {
+                void Promise.all([
+                  loadTaskDetail(id, { force: true }),
+                  loadTasks({ silent: true }),
+                ]);
+              }}
+            />
 
             {/* Section 1: Self Progress */}
             <View

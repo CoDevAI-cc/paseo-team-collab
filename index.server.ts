@@ -16,7 +16,10 @@ import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
-import { DecisionProxyService } from "./server/decision-proxy.js";
+import {
+  DecisionProxyService,
+  resolveEffectiveDecisionProxyMode,
+} from "./server/decision-proxy.js";
 import {
   applyDispatchOpenBeforeGuard,
   evaluateReadonlyDispatchPermissionGuard,
@@ -107,7 +110,10 @@ import {
   teamCollabBotsThreadCreateRpc,
   teamCollabBotsThreadsBatchArchiveRpc,
   teamCollabBotsThreadUpdateRpc,
+  teamCollabBotsDecisionConfirmRpc,
+  teamCollabBotsDecisionOverrideRpc,
   teamCollabBotsTaskCreateRpc,
+  teamCollabBotsTaskDecisionsListRpc,
   teamCollabBotsTaskDispatchRpc,
   teamCollabBotsTaskGetRpc,
   teamCollabBotsTaskLinkRpc,
@@ -536,8 +542,9 @@ export default function contribute(
       return;
     }
 
-    const decisionProxyLeftShadow =
-      decisionProxyChanged && prevDp.mode === "shadow" && nextDp.mode !== "shadow";
+    const prevActiveAuto = prevDp.enabled && resolveEffectiveDecisionProxyMode(prevDp) !== "shadow";
+    const nextActiveAuto = nextDp.enabled && resolveEffectiveDecisionProxyMode(nextDp) !== "shadow";
+    const decisionProxyLeftShadow = decisionProxyChanged && !prevActiveAuto && nextActiveAuto;
     const highRiskWeakened =
       (prev.blockUnclaimedGitCommitPush && !next.blockUnclaimedGitCommitPush) ||
       (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit) ||
@@ -1143,6 +1150,23 @@ export default function contribute(
     memoryStore: botMemoryStore,
     usageLedger,
     getPolicies,
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    botNotifier,
+    getHostId: () => cachedHostId ?? "local",
+    notifyDecisionUpdated: (taskId, botId, eventKind, updatedAt) => {
+      botTaskService.notifyDecisionUpdated(taskId, botId, eventKind, updatedAt);
+    },
+    appendOverrideTimelineCard: (params) =>
+      botTaskService.appendDecisionOverrideTimelineCard(params),
+    sendThreadCorrection: (params, paseo) =>
+      botRuntime.sendMessage(
+        {
+          ...params,
+          strictThreadId: true,
+          allowArchivedFallback: false,
+        },
+        paseo,
+      ),
   });
   const botDelegation = new BotDelegationCoordinator({
     botStore,
@@ -2658,6 +2682,27 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     return botTaskService.dispatchTaskToBot({ ...input, paseo: servicePaseo });
+  });
+  server.handle(teamCollabBotsTaskDecisionsListRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return decisionProxyService.listTaskDecisionsForMember(input);
+  });
+  server.handle(teamCollabBotsDecisionConfirmRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return decisionProxyService.confirmDecision(input);
+  });
+  server.handle(teamCollabBotsDecisionOverrideRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return decisionProxyService.overrideDecision(input, servicePaseo);
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);

@@ -22,7 +22,9 @@ import {
   type BotMcpServerEntry,
   type BotRuntimeSummary,
   type BotSkillSummary,
+  type BotTaskAutoDecisionSummary,
   type BotTaskCompletedItem,
+  type BotTaskDecision,
   type BotTaskDelegationRun,
   type BotTaskDetail,
   type BotTaskEvent,
@@ -1978,6 +1980,34 @@ export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOu
             summary: "Alice Chen reached 84% of daily USD budget ($12.60 / $15.00).",
             detail: null,
           },
+          {
+            auditId: "aud-104",
+            timestamp: agoIso(5),
+            date: TODAY_DATE,
+            category: "decision_proxy" as const,
+            action: "decision_proxy.shadow",
+            riskLevel: "info" as const,
+            actorSource: "system" as const,
+            actorId: "release-conductor",
+            actorName: "Release Conductor",
+            deviceReaderId: null,
+            targetOwnerId: "alice",
+            targetOwnerName: "Alice Chen",
+            workspaceId: "ws-apple-pay",
+            agentId: "ag-pay-notes",
+            requestId: null,
+            isCrossMember: false,
+            isPersistent: false,
+            summary: "[L1/shadow] Retry backoff strategy: Keep 3x exponential backoff",
+            detail: JSON.stringify({
+              decidedBy: "human",
+              decisionId: "dec_checkout_shadow",
+              taskId: "tsk_checkout_cutover",
+              riskTier: "L1",
+              proxyMode: "shadow",
+              status: "shadow",
+            }),
+          },
         ]
       : [
           {
@@ -3164,6 +3194,24 @@ export const SHOWCASE_BOT_TASKS: BotTaskRecord[] = [
         pendingPermissions: 1,
       },
     },
+    autoDecisionSummary: {
+      total: 2,
+      pendingReviewCount: 1,
+      autoAppliedCount: 0,
+      shadowCount: 1,
+      overriddenCount: 0,
+      escalatedCount: 0,
+      latest: {
+        decisionId: "dec_checkout_pending",
+        riskTier: "L2",
+        status: "pending_review",
+        decidedBy: "proxy",
+        topic: "Cutover rollout window",
+        conclusion: "Hold 15m canary gate",
+        commitAfter: new Date(NOW_MS + 15 * 60_000).toISOString(),
+        createdAt: agoIso(5),
+      },
+    },
   },
   // Root 1 subtask (depth 1 -> delegates depth 2)
   {
@@ -3679,6 +3727,24 @@ export const SHOWCASE_BOT_TASKS: BotTaskRecord[] = [
         handoffActive: 0,
         handoffSettled: 1,
         pendingPermissions: 0,
+      },
+    },
+    autoDecisionSummary: {
+      total: 1,
+      pendingReviewCount: 0,
+      autoAppliedCount: 1,
+      shadowCount: 0,
+      overriddenCount: 0,
+      escalatedCount: 0,
+      latest: {
+        decisionId: "dec_notes_auto",
+        riskTier: "L1",
+        status: "auto_applied",
+        decidedBy: "proxy",
+        topic: "Changelog section order",
+        conclusion: "Group breaking items first",
+        commitAfter: null,
+        createdAt: agoIso(11),
       },
     },
   },
@@ -4825,10 +4891,127 @@ function toSiblingSummary(task: BotTaskRecord): BotTaskSiblingSummary {
   };
 }
 
+export function summarizeShowcaseTaskDecisions(
+  decisions: readonly BotTaskDecision[],
+): BotTaskAutoDecisionSummary | undefined {
+  if (decisions.length === 0) return undefined;
+  let pendingReviewCount = 0;
+  let autoAppliedCount = 0;
+  let shadowCount = 0;
+  let overriddenCount = 0;
+  let escalatedCount = 0;
+  for (const d of decisions) {
+    if (d.status === "pending_review") pendingReviewCount += 1;
+    else if (d.status === "auto_applied" || d.status === "committed") autoAppliedCount += 1;
+    else if (d.status === "shadow") shadowCount += 1;
+    else if (d.status === "overridden") overriddenCount += 1;
+    else if (d.status === "escalated_human") escalatedCount += 1;
+  }
+  const latest = decisions[0]!;
+  return {
+    total: decisions.length,
+    pendingReviewCount,
+    autoAppliedCount,
+    shadowCount,
+    overriddenCount,
+    escalatedCount,
+    latest: {
+      decisionId: latest.decisionId,
+      riskTier: latest.riskTier,
+      status: latest.status,
+      decidedBy: latest.decidedBy,
+      topic: latest.topic,
+      conclusion: latest.overrideChoice ?? latest.conclusion,
+      commitAfter: latest.commitAfter,
+      createdAt: latest.createdAt,
+    },
+  };
+}
+
+export const SHOWCASE_BOT_TASK_DECISIONS: Record<string, BotTaskDecision[]> = {
+  tsk_checkout_cutover: [
+    {
+      decisionId: "dec_checkout_pending",
+      taskId: "tsk_checkout_cutover",
+      delegationId: "del_pay_qa_verify",
+      botId: "release-conductor",
+      ownerMemberId: "alice",
+      riskTier: "L2",
+      proxyMode: "shadow",
+      status: "pending_review",
+      decidedBy: "proxy",
+      topic: "Cutover rollout window",
+      conclusion: "Hold 15m canary gate",
+      rationale: "Matches prior staging gate policy",
+      options: ["Hold 15m canary gate", "Roll out immediately", "Pause until morning"],
+      confidence: 0.88,
+      precedentIds: ["prc_acme_canary"],
+      rollbackCost: "low",
+      ruleHits: ["l2.multi_client_ui_redesign", "domain:release"],
+      commitAfter: new Date(NOW_MS + 15 * 60_000).toISOString(),
+      overriddenAt: null,
+      overrideChoice: null,
+      overrideNote: null,
+      createdAt: agoIso(5),
+    },
+    {
+      decisionId: "dec_checkout_shadow",
+      taskId: "tsk_checkout_cutover",
+      delegationId: null,
+      botId: "release-conductor",
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "shadow",
+      decidedBy: "human",
+      topic: "Retry backoff strategy",
+      conclusion: "Keep 3x exponential backoff",
+      rationale: "Aligned with Acme checkout baseline",
+      options: ["Keep 3x exponential backoff", "Cap at 2 retries"],
+      confidence: 0.93,
+      precedentIds: ["prc_acme_retry"],
+      rollbackCost: "trivial",
+      ruleHits: ["l1.default_routine", "domain:api"],
+      commitAfter: null,
+      overriddenAt: null,
+      overrideChoice: null,
+      overrideNote: null,
+      createdAt: agoIso(12),
+    },
+  ],
+  tsk_release_notes_prep: [
+    {
+      decisionId: "dec_notes_auto",
+      taskId: "tsk_release_notes_prep",
+      delegationId: null,
+      botId: "release-conductor",
+      ownerMemberId: "alice",
+      riskTier: "L1",
+      proxyMode: "shadow",
+      status: "auto_applied",
+      decidedBy: "proxy",
+      topic: "Changelog section order",
+      conclusion: "Group breaking items first",
+      rationale: "Follows v2 release note template",
+      options: ["Group breaking items first", "Chronological PR order"],
+      confidence: 0.95,
+      precedentIds: ["prc_acme_notes"],
+      rollbackCost: "trivial",
+      ruleHits: ["l1.default_routine", "domain:release"],
+      commitAfter: null,
+      overriddenAt: null,
+      overrideChoice: null,
+      overrideNote: null,
+      createdAt: agoIso(11),
+    },
+  ],
+};
+
 export function buildShowcaseBotTaskDetail(
   task: BotTaskRecord,
   allTasks: readonly BotTaskRecord[] = SHOWCASE_BOT_TASKS,
   extraEvents: readonly BotTaskEvent[] = [],
+  decisionsOverride?: readonly BotTaskDecision[],
 ): BotTaskDetail {
   const parentTask = task.parentTaskId
     ? (allTasks.find((t) => t.taskId === task.parentTaskId) ?? null)
@@ -4970,6 +5153,7 @@ export function buildShowcaseBotTaskDetail(
     delegations,
     outboundDelegations,
     completedItems,
+    decisions: [...(decisionsOverride ?? SHOWCASE_BOT_TASK_DECISIONS[task.taskId] ?? [])],
   };
 }
 

@@ -7384,6 +7384,229 @@ export class BotMemoryStore {
     return row ? this.mapTaskDecisionRow(row) : null;
   }
 
+  confirmTaskDecision(input: {
+    decisionId: string;
+    actorMemberId: string;
+    note?: string | null;
+    nowIso?: string;
+  }): { decision: BotTaskDecision; alreadyConfirmed: boolean } {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const cleanId = input.decisionId.trim();
+    const cleanActor = input.actorMemberId.trim();
+    if (!cleanId) {
+      throw new Error("decisionId must not be empty");
+    }
+    if (!cleanActor) {
+      throw new Error("actorMemberId must not be empty");
+    }
+    const cleanNote =
+      typeof input.note === "string"
+        ? sanitizeDecisionText(input.note, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : "";
+    const nowIso = input.nowIso?.trim() || new Date().toISOString();
+
+    return this.withImmediateTx(() => {
+      const row = this.db
+        .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+        .get(cleanId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error(`Decision '${cleanId}' not found`);
+      }
+      const existing = this.mapTaskDecisionRow(row);
+      if (existing.status === "overridden" || existing.status === "escalated_human") {
+        throw new Error(
+          `Decision '${cleanId}' with status '${existing.status}' cannot be confirmed`,
+        );
+      }
+      if (existing.status === "committed") {
+        return { decision: existing, alreadyConfirmed: true };
+      }
+
+      this.db
+        .prepare(
+          `UPDATE bot_task_decisions
+           SET status = 'committed',
+               decided_by = 'human',
+               commit_after = NULL
+           WHERE decision_id = ?`,
+        )
+        .run(cleanId);
+
+      if (existing.taskId) {
+        this.insertTaskEventInner({
+          taskId: existing.taskId,
+          eventKind: "decision_recorded",
+          actorKind: "member",
+          actorId: cleanActor,
+          summary: `[Human Confirmed · ${existing.decisionId}] ${existing.topic} → ${existing.conclusion}${cleanNote ? ` (${cleanNote})` : ""}`,
+          detailJson: JSON.stringify({
+            decisionId: existing.decisionId,
+            previousStatus: existing.status,
+            status: "committed",
+            decidedBy: "human",
+            ...(cleanNote ? { note: cleanNote } : {}),
+          }),
+          createdAt: nowIso,
+        });
+        this.db
+          .prepare(`UPDATE bot_tasks SET updated_at = ? WHERE task_id = ?`)
+          .run(nowIso, existing.taskId);
+      }
+
+      const updatedRow = this.db
+        .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+        .get(cleanId) as Record<string, unknown>;
+      return {
+        decision: this.mapTaskDecisionRow(updatedRow),
+        alreadyConfirmed: false,
+      };
+    });
+  }
+
+  overrideTaskDecision(input: {
+    decisionId: string;
+    actorMemberId: string;
+    overrideChoice: string;
+    overrideNote?: string | null;
+    domain?: string | null;
+    nowIso?: string;
+  }): { decision: BotTaskDecision; precedent: DecisionPrecedent; previousStatus: DecisionStatus } {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const cleanId = input.decisionId.trim();
+    const cleanActor = input.actorMemberId.trim();
+    if (!cleanId) {
+      throw new Error("decisionId must not be empty");
+    }
+    if (!cleanActor) {
+      throw new Error("actorMemberId must not be empty");
+    }
+    const sanitizedChoice = sanitizeDecisionText(
+      input.overrideChoice,
+      DECISION_PROXY_LIMITS.OVERRIDE_CHOICE_MAX_CP,
+    );
+    if (!sanitizedChoice) {
+      throw new Error("overrideChoice must not be empty");
+    }
+    const sanitizedNoteRaw =
+      typeof input.overrideNote === "string"
+        ? sanitizeDecisionText(input.overrideNote, DECISION_PROXY_LIMITS.OVERRIDE_NOTE_MAX_CP)
+        : "";
+    const sanitizedNote = sanitizedNoteRaw || null;
+    const nowIso = input.nowIso?.trim() || new Date().toISOString();
+
+    return this.withImmediateTx(() => {
+      const row = this.db
+        .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+        .get(cleanId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error(`Decision '${cleanId}' not found`);
+      }
+      const existing = this.mapTaskDecisionRow(row);
+      if (existing.status === "overridden") {
+        throw new Error(`Decision '${cleanId}' is already overridden`);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE bot_task_decisions
+           SET status = 'overridden',
+               decided_by = 'human',
+               overridden_at = ?,
+               override_choice = ?,
+               override_note = ?,
+               commit_after = NULL
+           WHERE decision_id = ?`,
+        )
+        .run(nowIso, sanitizedChoice, sanitizedNote, cleanId);
+
+      const domainHit = existing.ruleHits.find((h) => h.toLowerCase().startsWith("domain:"));
+      const derivedDomain =
+        domainHit?.slice("domain:".length).trim().toLowerCase() ||
+        input.domain?.trim().toLowerCase() ||
+        "general";
+
+      const precedent = this.upsertDecisionPrecedent({
+        ownerMemberId: existing.ownerMemberId,
+        domain: derivedDomain,
+        scenarioPattern: existing.topic,
+        ruleSummary: sanitizedNote || `${existing.topic}: ${sanitizedChoice}`,
+        preferredChoice: sanitizedChoice,
+        riskFloor: existing.riskTier,
+        source: "override",
+        weight: 3.0,
+        overrideCount: 0,
+        status: "active",
+        updatedAt: nowIso,
+      });
+
+      const matchedIds = Array.from(
+        new Set(existing.precedentIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (matchedIds.length > 0) {
+        const placeholders = matchedIds.map(() => "?").join(", ");
+        this.db
+          .prepare(
+            `UPDATE decision_precedents
+             SET override_count = override_count + 1,
+                 updated_at = ?
+             WHERE owner_member_id = ?
+               AND precedent_id IN (${placeholders})`,
+          )
+          .run(nowIso, existing.ownerMemberId, ...matchedIds);
+      }
+
+      if (existing.taskId) {
+        const overrideSummary = `[Human Override · ${existing.decisionId}] ${existing.topic} → ${sanitizedChoice}${sanitizedNote ? ` (${sanitizedNote})` : ""}`;
+        this.insertTaskEventInner({
+          taskId: existing.taskId,
+          eventKind: "decision_overridden",
+          actorKind: "member",
+          actorId: cleanActor,
+          summary: overrideSummary,
+          detailJson: JSON.stringify({
+            decisionId: existing.decisionId,
+            previousStatus: existing.status,
+            previousConclusion: existing.conclusion,
+            overrideChoice: sanitizedChoice,
+            overrideNote: sanitizedNote,
+            precedentId: precedent.precedentId,
+            riskTier: existing.riskTier,
+          }),
+          createdAt: nowIso,
+        });
+        this.insertTaskEventInner({
+          taskId: existing.taskId,
+          eventKind: "progress_note",
+          actorKind: "member",
+          actorId: cleanActor,
+          summary: overrideSummary,
+          detailJson: JSON.stringify({
+            decisionId: existing.decisionId,
+            kind: "decision_override",
+            overrideChoice: sanitizedChoice,
+          }),
+          createdAt: nowIso,
+        });
+        this.db
+          .prepare(`UPDATE bot_tasks SET updated_at = ? WHERE task_id = ?`)
+          .run(nowIso, existing.taskId);
+      }
+
+      const updatedRow = this.db
+        .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
+        .get(cleanId) as Record<string, unknown>;
+      return {
+        decision: this.mapTaskDecisionRow(updatedRow),
+        precedent,
+        previousStatus: existing.status,
+      };
+    });
+  }
+
   listTaskDecisions(
     taskId: string,
     limit: number = DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
@@ -7398,6 +7621,18 @@ export class BotMemoryStore {
          LIMIT ?`,
       )
       .all(taskId.trim(), bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapTaskDecisionRow(row));
+  }
+
+  listAllTaskDecisions(taskId: string): BotTaskDecision[] {
+    if (this.closed || !taskId.trim()) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_task_decisions
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(taskId.trim()) as Record<string, unknown>[];
     return rows.map((row) => this.mapTaskDecisionRow(row));
   }
 

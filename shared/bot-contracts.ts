@@ -1,3 +1,9 @@
+import {
+  BotTaskAutoDecisionSummarySchema,
+  BotTaskDecisionSchema,
+  DecisionPrecedentSchema,
+  DecisionProxyModeSchema,
+} from "./decision-proxy.js";
 import { BotRoutingPolicySchema } from "./model-routing.js";
 import { definePermittedRpc, definePermittedSubscription } from "./rpc-permissions.js";
 import { z } from "zod";
@@ -1534,4 +1540,73 @@ export type TeamCollabBotsHubPromoteSkillInput = z.infer<
 >;
 export type TeamCollabBotsHubPromoteSkillOutput = z.infer<
   typeof teamCollabBotsHubPromoteSkillRpc.output
+>;
+
+export const teamCollabBotsTaskDecisionsListRpc = definePermittedRpc({
+  name: "team_collab.bots.task_decisions_list.request",
+  permissions: ["workspace.read"],
+  input: z.object({
+    actorMemberId: ActorMemberIdInput,
+    taskId: BotTaskIdSchema,
+    limit: z.number().int().min(1).max(100).optional().default(20),
+  }),
+  output: z.object({
+    found: z.boolean(),
+    canEdit: z.boolean().default(false),
+    summary: BotTaskAutoDecisionSummarySchema.nullable().default(null),
+    decisions: z.array(BotTaskDecisionSchema).default([]),
+  }),
+});
+export type TeamCollabBotsTaskDecisionsListInput = z.input<
+  typeof teamCollabBotsTaskDecisionsListRpc.input
+>;
+export type TeamCollabBotsTaskDecisionsListOutput = z.infer<
+  typeof teamCollabBotsTaskDecisionsListRpc.output
+>;
+
+export const teamCollabBotsDecisionConfirmRpc = definePermittedRpc({
+  name: "team_collab.bots.decision_confirm.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    decisionId: z.string().trim().min(1).max(64),
+    note: z.string().trim().max(240).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    decision: BotTaskDecisionSchema,
+    alreadyConfirmed: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsDecisionConfirmInput = z.infer<
+  typeof teamCollabBotsDecisionConfirmRpc.input
+>;
+export type TeamCollabBotsDecisionConfirmOutput = z.infer<
+  typeof teamCollabBotsDecisionConfirmRpc.output
+>;
+
+export const teamCollabBotsDecisionOverrideRpc = definePermittedRpc({
+  name: "team_collab.bots.decision_override.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    decisionId: z.string().trim().min(1).max(64),
+    overrideChoice: z.string().trim().min(1).max(200),
+    overrideNote: z.string().trim().max(500).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    decision: BotTaskDecisionSchema,
+    precedent: DecisionPrecedentSchema,
+    circuitBreakerTripped: z.boolean().default(false),
+    dailyOverrideCount: z.number().int().nonnegative().default(0),
+    effectiveProxyMode: DecisionProxyModeSchema.default("shadow"),
+    threadCorrectionSent: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsDecisionOverrideInput = z.infer<
+  typeof teamCollabBotsDecisionOverrideRpc.input
+>;
+export type TeamCollabBotsDecisionOverrideOutput = z.infer<
+  typeof teamCollabBotsDecisionOverrideRpc.output
 >;

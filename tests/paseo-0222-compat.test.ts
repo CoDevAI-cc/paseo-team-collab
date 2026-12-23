@@ -14,7 +14,10 @@ import * as Contracts from "../shared/contracts.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
+  teamCollabBotsDecisionConfirmRpc,
+  teamCollabBotsDecisionOverrideRpc,
   teamCollabBotsListRpc,
+  teamCollabBotsTaskDecisionsListRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTriggerRunRpc,
   teamCollabHandoffCrossHostUnlockRpc,
@@ -151,7 +154,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("annotates all 99 RPC and subscription contracts with valid PASEO_DAEMON_PERMISSIONS", () => {
+  it("annotates all 102 RPC and subscription contracts with valid PASEO_DAEMON_PERMISSIONS", () => {
     const allowed = new Set<string>(PASEO_DAEMON_PERMISSIONS);
     expect(PASEO_DAEMON_PERMISSIONS).toHaveLength(9);
 
@@ -179,7 +182,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
 
     expect(coreRpcs).toHaveLength(44);
     expect(coreSubs).toHaveLength(1);
-    expect(botRpcs).toHaveLength(53);
+    expect(botRpcs).toHaveLength(56);
     expect(botSubs).toHaveLength(1);
 
     const allContracts = [...coreContracts, ...botContracts];
@@ -198,13 +201,16 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(99);
+    expect(seenNames.size).toBe(102);
 
     expect(teamCollabRosterStatusRpc.permissions).toEqual(["daemon.read", "workspace.read"]);
     expect(teamCollabHandoffCrossHostUnlockRpc.permissions).toEqual(["workspace.manage"]);
     expect(teamCollabBotsTriggerRunRpc.permissions).toEqual(["automation.manage", "daemon.manage"]);
     expect(teamCollabSoundEventsSubscription.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsTasksEventsSubscription.permissions).toEqual(["workspace.read"]);
+    expect(teamCollabBotsTaskDecisionsListRpc.permissions).toEqual(["workspace.read"]);
+    expect(teamCollabBotsDecisionConfirmRpc.permissions).toEqual(["workspace.write"]);
+    expect(teamCollabBotsDecisionOverrideRpc.permissions).toEqual(["workspace.write"]);
   });
 
   it("keeps server.paseo pinned when short-lived ctx.paseo arrives on Paseo 0.22.2, and still captures ctx.paseo on 0.22.1", async () => {
