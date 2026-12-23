@@ -434,6 +434,13 @@ export interface TeamCollabHostEntry {
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
   }): void;
+  openBotTasks?(params?: {
+    hostId?: string | null;
+    botId?: string | null;
+    direction?: BotTaskListDirection;
+    focusTaskId?: string | null;
+    actorMemberId?: string | null;
+  }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
   listBotTasks?(
@@ -682,6 +689,13 @@ export interface RegisterTeamCollabHostInput {
     hostId?: string | null;
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
+  }): void;
+  openBotTasks?(params?: {
+    hostId?: string | null;
+    botId?: string | null;
+    direction?: BotTaskListDirection;
+    focusTaskId?: string | null;
+    actorMemberId?: string | null;
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
@@ -1086,6 +1100,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.openBotWorkbench ? { openBotWorkbench: entry.openBotWorkbench } : {}),
     ...(entry.openBotGraph ? { openBotGraph: entry.openBotGraph } : {}),
     ...(entry.openBotLearning ? { openBotLearning: entry.openBotLearning } : {}),
+    ...(entry.openBotTasks ? { openBotTasks: entry.openBotTasks } : {}),
     ...(entry.getBotTopology ? { getBotTopology: entry.getBotTopology } : {}),
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
@@ -1640,6 +1655,7 @@ export function registerTeamCollabHost(
     ...(input.openBotWorkbench ? { openBotWorkbench: (p) => input.openBotWorkbench!(p) } : {}),
     ...(input.openBotGraph ? { openBotGraph: (p) => input.openBotGraph!(p) } : {}),
     ...(input.openBotLearning ? { openBotLearning: (p) => input.openBotLearning!(p) } : {}),
+    ...(input.openBotTasks ? { openBotTasks: (p) => input.openBotTasks!(p) } : {}),
     ...(input.getBotTopology ? { getBotTopology: (i) => input.getBotTopology!(i) } : {}),
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
@@ -2579,6 +2595,28 @@ export function openHostBotLearning(params?: {
     return false;
   }
   fallback.openBotLearning(params);
+  return true;
+}
+
+export function openHostBotTasks(params?: {
+  hostId?: string | null;
+  botId?: string | null;
+  direction?: BotTaskListDirection;
+  focusTaskId?: string | null;
+  actorMemberId?: string | null;
+}): boolean {
+  const entry = params?.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
+  if (entry?.openBotTasks) {
+    entry.openBotTasks(params);
+    return true;
+  }
+  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function");
+  if (!fallback?.openBotTasks) {
+    return false;
+  }
+  fallback.openBotTasks(params);
   return true;
 }
 

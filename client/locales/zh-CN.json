@@ -10,7 +10,8 @@
     "usageTitle": "团队用量",
     "linksTitle": "PR 与 Issue 检索",
     "boardTitle": "流转看板",
-    "handoffPanelTitle": "工作区交接"
+    "handoffPanelTitle": "工作区交接",
+    "botTasksTitle": "Bot 任务"
   },
   "settings": {
     "title": "团队协作",
@@ -327,6 +328,7 @@
     "tasksPopoverDriftGroup": "漂移告警 ({{count}})",
     "tasksPopoverEmpty": "当前没有需介入项或漂移告警任务。",
     "tasksPopoverOpenAll": "打开全部",
+    "tasksPopoverOpenTasksScreen": "全部任务",
     "tasksPopoverMore": "+{{count}} 更多"
   },
   "composer": {
@@ -362,6 +364,7 @@
     "namingSettings": "打开按规则命名设置",
     "openBots": "打开 Team Bot 工作台",
     "openBotGraph": "打开 Team Bot 全局协作拓扑图",
+    "openBotTasks": "打开 Team Bot 任务总览",
     "openBotLearning": "打开学习提案"
   },
   "popover": {
@@ -2662,6 +2665,19 @@
     "tasksPendingRollupConfirmTitle": "所有下级子任务已完成，待汇总确认收口",
     "openGraphAction": "协作拓扑图",
     "tasksOpenFlowAction": "查看推进图",
+    "openAllTasksAction": "全部 Bot 任务",
+    "tasksPopOutAction": "单开",
+    "tasksPopOutA11y": "在独立全屏页中打开任务",
+    "tasksFilterAllBots": "全部 Bot",
+    "tasksFilterAllBotsWithCount": "全部 Bot ({{count}})",
+    "tasksOpenWorkbenchAction": "打开对话",
+    "tasksOpenBotWorkbenchA11y": "打开 {{name}} 工作台",
+    "tasksBackToListAction": "返回任务列表",
+    "tasksDetailEmptySelection": "选择一条任务以查看详情、代理决策与进展。",
+    "tasksEmptyActiveAllBots": "当前宿主机各 Bot 暂无进行中的任务。",
+    "tasksOutboundEmptyAllBots": "当前宿主机各 Bot 暂无派出的委派、Agent 或交接任务。",
+    "tasksScreenRefreshAction": "刷新",
+    "tasksScreenNoHost": "当前没有可用的 Team Bots 宿主机。",
     "hubCardTitle": "Hub 蓝图同步",
     "hubStatusStandalone": "独立模式",
     "hubStatusDetached": "已脱离",
