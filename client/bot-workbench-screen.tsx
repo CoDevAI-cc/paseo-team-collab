@@ -1345,6 +1345,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   };
 
+  const knowledgeOwnerTeams = useMemo(() => {
+    const members = hostEntry?.latestSnapshot?.members;
+    const ownerMemberId = brain?.bot?.ownerMemberId;
+    if (!members || members.length === 0 || !ownerMemberId) {
+      return undefined;
+    }
+    const ownerKey = ownerMemberId.trim().toLowerCase();
+    const owner = members.find((m) => m.id.trim().toLowerCase() === ownerKey);
+    return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
+  }, [brain?.bot?.ownerMemberId, hostEntry?.latestSnapshot?.members]);
+
   const handlePopOutTasksScreen = useCallback(() => {
     openHostBotTasks({
       hostId: targetHostId || resolvedHostId,
@@ -2848,6 +2859,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         inheritedProfileId={brain.inheritedProfileId}
         inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
         knowledgeDocs={brain.knowledgeDocs}
+        writableKnowledgeTargets={brain.writableKnowledgeTargets}
+        ownerTeams={knowledgeOwnerTeams}
         coreMemoryMarkdown={brain.coreMemoryMarkdown}
         coreMemoryBytes={brain.coreMemoryBytes}
         memoryDocs={brain.memoryDocs}
@@ -3117,6 +3130,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         inheritedProfileId={brain.inheritedProfileId}
         inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
         knowledgeDocs={brain.knowledgeDocs}
+        writableKnowledgeTargets={brain.writableKnowledgeTargets}
+        ownerTeams={knowledgeOwnerTeams}
         coreMemoryMarkdown={brain.coreMemoryMarkdown}
         coreMemoryBytes={brain.coreMemoryBytes}
         memoryDocs={brain.memoryDocs}
@@ -3298,6 +3313,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     inheritedProfileId={brain.inheritedProfileId}
                     inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
                     knowledgeDocs={brain.knowledgeDocs}
+                    writableKnowledgeTargets={brain.writableKnowledgeTargets}
+                    ownerTeams={knowledgeOwnerTeams}
                     coreMemoryMarkdown={brain.coreMemoryMarkdown}
                     coreMemoryBytes={brain.coreMemoryBytes}
                     memoryDocs={brain.memoryDocs}

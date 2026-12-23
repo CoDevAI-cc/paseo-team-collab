@@ -1527,12 +1527,17 @@ export function initShowcaseHostRegistry(): void {
       }),
       readBotKnowledge: async (input) => {
         const hit = SHOWCASE_BOT_KNOWLEDGE_DOCS.find(
-          (d) => d.scope === input.scope && d.relPath === input.relPath,
+          (d) =>
+            d.scope === input.scope &&
+            d.relPath === input.relPath &&
+            (!input.scopeId ||
+              d.scope === "bot" ||
+              ("scopeId" in d && d.scopeId === input.scopeId)),
         );
         return {
           found: Boolean(hit),
           scope: input.scope,
-          scopeId: input.scopeId ?? null,
+          scopeId: input.scope === "host" ? null : (input.scopeId ?? null),
           relPath: input.relPath,
           title: hit?.title ?? input.relPath,
           whenToUse: hit?.whenToUse ?? "",
@@ -1551,11 +1556,13 @@ export function initShowcaseHostRegistry(): void {
         ok: true,
         doc: {
           scope: input.scope,
+          ...(input.scope !== "host" && input.scopeId ? { scopeId: input.scopeId } : {}),
           relPath: input.relPath,
           title: input.relPath,
           whenToUse: "",
           bytes: input.content.length,
           updatedAt: new Date().toISOString(),
+          canEdit: true,
         },
         knowledgeDocs: SHOWCASE_BOT_KNOWLEDGE_DOCS,
       }),

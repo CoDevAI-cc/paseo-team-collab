@@ -12,6 +12,7 @@ import {
   type BotEvolutionProposal,
   type BotGuardrailStatus,
   type BotKnowledgeDocSummary,
+  type BotKnowledgeTarget,
   type BotMcpBinding,
   type BotMcpRole,
   type BotMcpServerEntry,
@@ -80,6 +81,8 @@ export interface BotInspectorPanelsProps {
   inheritedProfileId?: string | null;
   inheritedProfileMarkdown?: string;
   knowledgeDocs?: readonly BotKnowledgeDocSummary[];
+  writableKnowledgeTargets?: readonly BotKnowledgeTarget[];
+  ownerTeams?: readonly string[];
   coreMemoryMarkdown: string;
   coreMemoryBytes: number;
   memoryDocs: BotMemoryDocSummary[];
@@ -128,6 +131,8 @@ export function BotInspectorPanels({
   inheritedProfileId = null,
   inheritedProfileMarkdown = "",
   knowledgeDocs = [],
+  writableKnowledgeTargets,
+  ownerTeams,
   coreMemoryMarkdown,
   coreMemoryBytes,
   memoryDocs,
@@ -2059,6 +2064,8 @@ export function BotInspectorPanels({
           actorMemberId={actorMemberId}
           canEdit={canEdit}
           knowledgeDocs={knowledgeDocs}
+          writableKnowledgeTargets={writableKnowledgeTargets}
+          ownerTeams={ownerTeams}
           mcpTemplates={mcpTemplates}
           evolutionProposals={evolutionProposals}
           skills={skills}
