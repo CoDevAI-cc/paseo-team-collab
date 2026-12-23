@@ -30,6 +30,7 @@ import {
   isProjectAllowedByGuardrails,
   MAX_BOT_DELEGATION_DEPTH,
   normalizeAttachedBotRoles,
+  parseAgentRoutingMetadata,
   parseAttachedBotIdsMetadata,
   parseAttachedBotRolesMetadata,
   parseAttachedBotsSyncNonce,
@@ -45,6 +46,7 @@ import {
   TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_TASK_ID_META_KEY,
   type AuditActorSource,
   type BotAttachmentRole,
   type BotDefinition,
@@ -57,6 +59,7 @@ import {
   type BotTaskRecord,
   type BotTaskStatus,
   type BotThreadSummary,
+  type HostModelRoutingSettings,
   type TeamCollabAgentBotsGetInput,
   type TeamCollabAgentBotsGetOutput,
   type TeamCollabAgentBotsSetInput,
@@ -78,6 +81,7 @@ import {
   type CallerTaskResolution,
 } from "./bot-task-service.js";
 import type { DecisionProxyService } from "./decision-proxy.js";
+import type { ModelRouter } from "./model-router.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -92,6 +96,8 @@ export interface BotDelegationCoordinatorOptions {
   usageLedger?: UsageLedger;
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
+  modelRouter?: ModelRouter;
+  getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   planGateTimeoutMs?: number;
   daemonStartedAtMs?: number;
   getHostId: () => string;
@@ -206,6 +212,8 @@ export class BotDelegationCoordinator {
   private readonly usageLedger?: UsageLedger;
   private readonly attributionGuard?: AttributionGuard;
   private readonly botNotifier?: BotNotifier;
+  private readonly modelRouter?: ModelRouter;
+  private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
 
@@ -252,6 +260,8 @@ export class BotDelegationCoordinator {
     this.usageLedger = options.usageLedger;
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
+    this.modelRouter = options.modelRouter;
+    this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
     this.planGateTimeoutMs = Math.max(
       20,
       options.planGateTimeoutMs ?? DEFAULT_PLAN_GATE_TIMEOUT_MS,
@@ -4132,11 +4142,13 @@ export class BotDelegationCoordinator {
         }
         this.planGateReviseCountByAgent.delete(params.agent.id);
         this.markPlanGateResponded(requestId);
+        let allowed = false;
         try {
           await agentRef.respondToPermission({
             requestId,
             response: { behavior: "allow" },
           });
+          allowed = true;
           this.usageLedger?.recordAuditEvent({
             category: "permission",
             action: "bot.plan_gate.allow",
@@ -4157,6 +4169,125 @@ export class BotDelegationCoordinator {
           escalateEarly(
             `Failed to submit plan approval response (${err instanceof Error ? err.message : String(err)}); awaiting human review.`,
           );
+        }
+        if (allowed) {
+          try {
+            // Strictly rely on structured routing metadata; never guess phase from text keywords.
+            const routingMeta =
+              this.modelRouter?.getActiveRouting(params.agent.id) ??
+              parseAgentRoutingMetadata(params.agent.metadata);
+            const hostSettings = this.getHostModelRoutingSettings?.();
+            if (routingMeta?.presetId && this.modelRouter && hostSettings?.enabled !== false) {
+              const rawAgentMeta =
+                params.agent.metadata &&
+                typeof params.agent.metadata === "object" &&
+                !Array.isArray(params.agent.metadata)
+                  ? (params.agent.metadata as Record<string, unknown>)
+                  : null;
+              const dispatchedBotId =
+                typeof rawAgentMeta?.[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY] === "string"
+                  ? (rawAgentMeta[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY] as string).trim()
+                  : "";
+              const activeDispatch = this.memoryStore.listActiveDispatchesByTargetAgentId(
+                params.agent.id,
+              )[0];
+              const threadByAgent = this.memoryStore.getThreadByAgentId(params.agent.id);
+              const sourceBot =
+                (dispatchedBotId ? this.botStore.getBot(dispatchedBotId) : null) ??
+                (activeDispatch?.sourceBotId
+                  ? this.botStore.getBot(activeDispatch.sourceBotId)
+                  : null) ??
+                (threadByAgent?.botId ? this.botStore.getBot(threadByAgent.botId) : null);
+              const effectiveBot = sourceBot ?? approverBot;
+              const effectivePreset = this.modelRouter.resolveEffectivePreset(
+                effectiveBot,
+                routingMeta.presetId,
+              );
+              const stepDownPresetId = effectivePreset?.stepDownOnPlanApprove?.trim() || "";
+              if (stepDownPresetId && stepDownPresetId !== routingMeta.presetId) {
+                const taskId =
+                  (typeof rawAgentMeta?.[TEAM_COLLAB_TASK_ID_META_KEY] === "string"
+                    ? (rawAgentMeta[TEAM_COLLAB_TASK_ID_META_KEY] as string).trim()
+                    : "") ||
+                  activeDispatch?.taskId ||
+                  null;
+                const stepRes = await this.botRuntime.switchAgentModelTier({
+                  botId: effectiveBot.id,
+                  targetAgentId: params.agent.id,
+                  profile: stepDownPresetId,
+                  reason: `plan_gate_approve:${routingMeta.presetId}->${stepDownPresetId}`,
+                  taskId,
+                  triggerSource: "delegation",
+                  auditAction: "bot.routing.step_down",
+                  routingEvent: "stepped_down",
+                  allowUnmanagedCrossProviderRelay: false,
+                  paseo: params.paseo,
+                });
+                if (
+                  !stepRes.ok &&
+                  (stepRes.mode === "skipped" ||
+                    stepRes.reason === "relay_disabled" ||
+                    stepRes.reason === "primary_rollover_disabled")
+                ) {
+                  this.usageLedger?.recordAuditEvent({
+                    category: "policy_change",
+                    action: "bot.routing.step_down_skipped",
+                    riskLevel: "info",
+                    actorSource: "system",
+                    actorId: `bot:${effectiveBot.id}`,
+                    actorName: effectiveBot.name,
+                    targetOwnerId: actorMemberId,
+                    workspaceId,
+                    agentId: params.agent.id,
+                    requestId,
+                    isPersistent: false,
+                    summary: `Skipped plan step-down (${routingMeta.presetId} -> ${stepDownPresetId}): ${stepRes.reason ?? "skipped"}`,
+                    detail: stepRes.error ?? null,
+                  });
+                } else if (!stepRes.ok) {
+                  console.warn(
+                    `[TeamCollab] Plan gate step-down failed for '${params.agent.id}': ${stepRes.error ?? stepRes.reason ?? "unknown"}`,
+                  );
+                  this.usageLedger?.recordAuditEvent({
+                    category: "policy_guard",
+                    action: "bot.routing.step_down_failed",
+                    riskLevel: "medium",
+                    actorSource: "system",
+                    actorId: `bot:${effectiveBot.id}`,
+                    actorName: effectiveBot.name,
+                    targetOwnerId: actorMemberId,
+                    workspaceId,
+                    agentId: params.agent.id,
+                    requestId,
+                    isPersistent: false,
+                    summary: `Failed plan step-down (${routingMeta.presetId} -> ${stepDownPresetId}): ${stepRes.reason ?? "failed"}`,
+                    detail: stepRes.error ?? null,
+                  });
+                }
+              }
+            }
+          } catch (stepErr) {
+            const errMsg = stepErr instanceof Error ? stepErr.message : String(stepErr);
+            console.warn(
+              `[TeamCollab] Plan gate step-down threw for '${params.agent.id}':`,
+              errMsg,
+            );
+            this.usageLedger?.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.routing.step_down_failed",
+              riskLevel: "medium",
+              actorSource: "system",
+              actorId: `bot:${approverBot.id}`,
+              actorName: approverBot.name,
+              targetOwnerId: actorMemberId,
+              workspaceId,
+              agentId: params.agent.id,
+              requestId,
+              isPersistent: false,
+              summary: `Plan step-down threw error for agent '${params.agent.id}'`,
+              detail: redactSecrets(errMsg).slice(0, 1000),
+            });
+          }
         }
         return true;
       }

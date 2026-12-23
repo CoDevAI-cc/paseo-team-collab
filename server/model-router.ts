@@ -19,6 +19,7 @@ import {
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
   splitBotProviderSpec,
+  TEAM_COLLAB_ROUTING_META_KEY,
   type AgentRoutingMetadata,
   type BotDefinition,
   type BotRoutingPresetOverride,
@@ -562,6 +563,7 @@ export interface ModelRouteResolveInput {
   readonly allowInteractiveOverride?: boolean;
   readonly profile?: string | null;
   readonly triggerSource?: RoutingTriggerSource;
+  readonly tierOverride?: RoutingTier | null;
   readonly risk?: RoutingRiskLevel;
   readonly targetPaths?: readonly string[];
   readonly producerProvider?: string | null;
@@ -575,6 +577,8 @@ export interface ModelRouteResolveInput {
   readonly excludeProviders?: readonly string[];
   readonly plannedProviderOverride?: string | null;
 }
+
+export type ModelRouterResolveInput = ModelRouteResolveInput;
 
 export type ModelRouteResolveResult =
   | {
@@ -729,6 +733,37 @@ export class ModelRouter {
 
   getCircuitBreaker(): ProviderCircuitBreaker {
     return this.circuitBreaker;
+  }
+
+  getBudgetAdvisor(): BudgetRoutingAdvisor {
+    return this.budgetAdvisor;
+  }
+
+  resolveEffectivePreset(bot: BotDefinition, presetId: string): RoutingPreset | null {
+    const cleanId = presetId.trim();
+    if (!cleanId) {
+      return null;
+    }
+    const hostSettings = this.getHostSettings();
+    const hasHostPreset = Object.prototype.hasOwnProperty.call(hostSettings.presets, cleanId);
+    const botOverride = bot.routingPolicy?.presetOverrides?.[cleanId];
+    if (!hasHostPreset && !botOverride) {
+      return null;
+    }
+    const fallbackBase: RoutingPreset = hostSettings.presets.impl ?? {
+      id: cleanId,
+      tier: "standard",
+      fallbackChain: [],
+      readonly: false,
+      leaf: true,
+      requiredCaps: [],
+      heterogeneous: false,
+      firstByteTimeoutSec: 60,
+    };
+    const basePreset = hasHostPreset
+      ? hostSettings.presets[cleanId]!
+      : { ...fallbackBase, id: cleanId };
+    return mergePresetWithOverride(basePreset, botOverride);
   }
 
   loadRepoConfig(cwd: string | null | undefined): RepoTeamCollabConfig | null {
@@ -904,6 +939,10 @@ export class ModelRouter {
       reasonParts.push(`unknown_profile:${explicitProfile}`);
     }
     let effectiveTier: RoutingTier = mergedPreset.tier;
+    if (input.tierOverride) {
+      effectiveTier = input.tierOverride;
+      reasonParts.push(`tier_override:${effectiveTier}`);
+    }
 
     const matchedHighRiskPaths = matchesHighRiskPaths(input.targetPaths, repoConfig?.highRiskPaths);
     if (
@@ -964,10 +1003,14 @@ export class ModelRouter {
 
     const addTierMatchedCandidates = () => {
       for (const preset of Object.values(hostSettings.presets)) {
-        if (preset.tier === effectiveTier && preset.primary?.trim()) {
+        const effective = mergePresetWithOverride(
+          preset,
+          input.bot.routingPolicy?.presetOverrides?.[preset.id],
+        );
+        if (effective.tier === effectiveTier && effective.primary?.trim()) {
           pushCandidate({
-            provider: preset.primary.trim(),
-            thinkingOptionId: preset.thinkingOptionId,
+            provider: effective.primary.trim(),
+            thinkingOptionId: effective.thinkingOptionId,
             source: "tier_match",
           });
         }
@@ -1208,4 +1251,135 @@ export class ModelRouter {
       firstByteTimeoutSec: mergedPreset.firstByteTimeoutSec,
     };
   }
+}
+
+export interface AgentProviderNoticeLike {
+  readonly type?: string;
+  readonly message?: string;
+}
+
+export interface SameProviderSwitchAgentRefLike {
+  readonly setModel?: (modelId: string | null) => Promise<unknown> | unknown;
+  readonly setThinkingOption?: (
+    thinkingOptionId: string | null,
+  ) => Promise<AgentProviderNoticeLike | null | void> | AgentProviderNoticeLike | null | void;
+  readonly setOptions?: (options: {
+    model?: string | null;
+    thinkingOptionId?: string | null;
+  }) => Promise<AgentProviderNoticeLike | null | void> | AgentProviderNoticeLike | null | void;
+  readonly setMode?: (
+    modeId: string,
+  ) => Promise<AgentProviderNoticeLike | null | void> | AgentProviderNoticeLike | null | void;
+  readonly setMetadata?: (metadata: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export interface ApplySameProviderModelSwitchParams {
+  readonly agentId: string;
+  readonly modelId?: string | null;
+  readonly thinkingOptionId?: string | null;
+  readonly modeId?: string | null;
+  readonly nextDecision: AgentRoutingMetadata;
+  readonly modelRouter?: ModelRouter;
+}
+
+export type ApplySameProviderModelSwitchResult =
+  | { readonly ok: true; readonly via: "setModel" | "setOptions"; readonly metadataSynced: boolean }
+  | { readonly ok: false; readonly error: string };
+
+function extractNoticeError(res: unknown): string | null {
+  if (!res || typeof res !== "object") {
+    return null;
+  }
+  const rec = res as { type?: unknown; message?: unknown };
+  if (rec.type === "error") {
+    return typeof rec.message === "string" && rec.message.trim()
+      ? rec.message.trim()
+      : "Provider rejected model switch option.";
+  }
+  return null;
+}
+
+/** Applies an in-place same-provider switch via Paseo 0.22+ `setModel`/`setThinkingOption` or fallback `setOptions`. */
+export async function applySameProviderModelSwitch(
+  agentRef: SameProviderSwitchAgentRefLike | null | undefined,
+  params: ApplySameProviderModelSwitchParams,
+): Promise<ApplySameProviderModelSwitchResult> {
+  if (!agentRef) {
+    return { ok: false, error: "Agent handle is unavailable." };
+  }
+
+  let via: "setModel" | "setOptions";
+  try {
+    if (typeof agentRef.setModel === "function") {
+      if (typeof params.modelId === "string" && params.modelId.trim()) {
+        const noticeErr = extractNoticeError(await agentRef.setModel(params.modelId.trim()));
+        if (noticeErr) {
+          return { ok: false, error: noticeErr };
+        }
+      } else if (
+        params.modelId === null ||
+        (params.thinkingOptionId === undefined && !params.modeId)
+      ) {
+        const noticeErr = extractNoticeError(await agentRef.setModel(null));
+        if (noticeErr) {
+          return { ok: false, error: noticeErr };
+        }
+      }
+      if (typeof agentRef.setThinkingOption === "function") {
+        const noticeErr = extractNoticeError(
+          await agentRef.setThinkingOption(params.thinkingOptionId ?? null),
+        );
+        if (noticeErr) {
+          return { ok: false, error: noticeErr };
+        }
+      }
+      via = "setModel";
+    } else if (typeof agentRef.setOptions === "function") {
+      const opts: { model?: string | null; thinkingOptionId?: string | null } = {};
+      if (typeof params.modelId === "string" && params.modelId.trim()) {
+        opts.model = params.modelId.trim();
+      } else if (params.modelId === null) {
+        opts.model = null;
+      }
+      if (params.thinkingOptionId !== undefined) {
+        opts.thinkingOptionId = params.thinkingOptionId;
+      }
+      if (Object.keys(opts).length === 0) {
+        opts.model = null;
+      }
+      const noticeErr = extractNoticeError(await agentRef.setOptions(opts));
+      if (noticeErr) {
+        return { ok: false, error: noticeErr };
+      }
+      via = "setOptions";
+    } else {
+      return {
+        ok: false,
+        error: "Host agent handle supports neither setModel nor setOptions.",
+      };
+    }
+
+    if (params.modeId?.trim() && typeof agentRef.setMode === "function") {
+      const noticeErr = extractNoticeError(await agentRef.setMode(params.modeId.trim()));
+      if (noticeErr) {
+        return { ok: false, error: noticeErr };
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  let metadataSynced = false;
+  if (typeof agentRef.setMetadata === "function") {
+    try {
+      await agentRef.setMetadata({
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(params.nextDecision),
+      });
+      metadataSynced = true;
+    } catch {
+      metadataSynced = false;
+    }
+  }
+  params.modelRouter?.registerActiveRouting(params.agentId, params.nextDecision);
+  return { ok: true, via, metadataSynced };
 }
