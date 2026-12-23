@@ -5471,7 +5471,7 @@ export class BotRuntime {
     if (!sourceThread || sourceThread.botId !== bot.id) {
       return { relayed: false, reason: "thread_not_found" };
     }
-    if (!input.bypassRelayDepthLimit && bot.routingPolicy?.allowCrossProviderRelay === false) {
+    if (bot.routingPolicy?.allowCrossProviderRelay === false) {
       return { relayed: false, reason: "relay_disabled" };
     }
     const isPrimary = sourceThread.isPrimary || bot.primaryAgentId === sourceThread.agentId;
@@ -5480,9 +5480,11 @@ export class BotRuntime {
       bot.routingPolicy?.autoRolloverPrimaryThreads ??
       hostSettings?.autoRolloverPrimaryThreads ??
       true;
-    if (!input.bypassRelayDepthLimit && isPrimary && allowPrimaryRollover === false) {
+    if (isPrimary && allowPrimaryRollover === false) {
       return { relayed: false, reason: "primary_rollover_disabled" };
     }
+    const routingEvent = input.routingEvent ?? "relayed";
+    const isExplicitSwitch = routingEvent !== "relayed";
     const currentRelayDepth =
       this.routingFailover?.getRelayDepth({
         agentId: input.sourceAgentId,
@@ -5494,7 +5496,7 @@ export class BotRuntime {
         parseAgentRoutingMetadata(input.sourceMetadata)?.relayDepth ?? 0,
         this.modelRouter.getActiveRouting(input.sourceAgentId)?.relayDepth ?? 0,
       );
-    const maxRelayDepth = input.bypassRelayDepthLimit ? 4 : 1;
+    const maxRelayDepth = isExplicitSwitch || input.bypassRelayDepthLimit ? 4 : 1;
     if (currentRelayDepth >= maxRelayDepth) {
       return { relayed: false, reason: "relay_depth_exceeded" };
     }
@@ -5506,7 +5508,6 @@ export class BotRuntime {
     this.routingFailover?.markProgress(input.sourceAgentId);
 
     const sourceAgentKey = input.sourceAgentId.trim();
-    const routingEvent = input.routingEvent ?? "relayed";
     let archivedOldAgent = false;
     let rolloverCommitted = false;
     try {
@@ -5570,16 +5571,18 @@ export class BotRuntime {
       }
       this.modelRouter.forgetActiveRouting(input.sourceAgentId);
 
-      const nextRelayDepth = Math.min(4, currentRelayDepth + 1);
+      const nextRelayDepth = isExplicitSwitch
+        ? currentRelayDepth
+        : Math.min(4, currentRelayDepth + 1);
       const nextDecision: AgentRoutingMetadata = {
         ...routeRes.decision,
-        plannedProvider,
-        fallbackUsed: routingEvent === "relayed" ? true : routeRes.decision.fallbackUsed,
+        plannedProvider: isExplicitSwitch ? routeRes.decision.actualProvider : plannedProvider,
+        fallbackUsed: isExplicitSwitch ? routeRes.decision.fallbackUsed : true,
         relayDepth: nextRelayDepth,
         relayFromAgentId: input.sourceAgentId,
         relayFromThreadId: sourceThread.threadId,
         firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
-        ...(routingEvent !== "relayed" ? { switchedFromProvider: input.failedProvider } : {}),
+        ...(isExplicitSwitch ? { switchedFromProvider: input.failedProvider } : {}),
       };
       const newThreadId = this.generateUniqueThreadId("thr_relay");
       const newTitle = sourceThread.title.slice(0, 120);
@@ -5830,10 +5833,12 @@ export class BotRuntime {
     if (!bot) {
       return { relayed: false, reason: "bot_not_found" };
     }
-    if (!input.bypassRelayDepthLimit && bot.routingPolicy?.allowCrossProviderRelay === false) {
+    if (bot.routingPolicy?.allowCrossProviderRelay === false) {
       return { relayed: false, reason: "relay_disabled" };
     }
 
+    const routingEvent = input.routingEvent ?? "relayed";
+    const isExplicitSwitch = routingEvent !== "relayed";
     const existingRouting =
       parseAgentRoutingMetadata(input.metadata) ?? this.modelRouter.getActiveRouting(input.agentId);
     const currentRelayDepth =
@@ -5844,12 +5849,12 @@ export class BotRuntime {
       }) ??
       existingRouting?.relayDepth ??
       0;
-    const maxRelayDepth = input.bypassRelayDepthLimit ? 4 : 1;
+    const maxRelayDepth = isExplicitSwitch || input.bypassRelayDepthLimit ? 4 : 1;
     if (currentRelayDepth >= maxRelayDepth) {
       return { relayed: false, reason: "relay_depth_exceeded" };
     }
     const currentHop = existingRouting?.failoverHops ?? 0;
-    if (!input.bypassRelayDepthLimit && currentHop >= 2) {
+    if (!isExplicitSwitch && !input.bypassRelayDepthLimit && currentHop >= 2) {
       return { relayed: false, reason: "max_failover_hops_exceeded" };
     }
 
@@ -5858,7 +5863,6 @@ export class BotRuntime {
       return { relayed: false, reason: "relay_in_flight" };
     }
     this.routingFailover?.clearWatch(input.agentId);
-    const routingEvent = input.routingEvent ?? "relayed";
 
     try {
       const wsRef = input.paseo.workspaces.ref(workspaceId) as {
@@ -5921,7 +5925,9 @@ export class BotRuntime {
           ].filter(Boolean),
         ),
       );
-      const nextRelayDepth = Math.min(4, currentRelayDepth + 1);
+      const nextRelayDepth = isExplicitSwitch
+        ? currentRelayDepth
+        : Math.min(4, currentRelayDepth + 1);
       const nowMs = input.nowMs ?? Date.now();
       const nowIso = new Date(nowMs).toISOString();
       let archivedOld = false;
@@ -6004,8 +6010,9 @@ export class BotRuntime {
         }
       }
 
-      const startHop = input.bypassRelayDepthLimit ? Math.min(4, currentHop) : currentHop + 1;
-      const endHop = input.bypassRelayDepthLimit ? startHop : 2;
+      const startHop =
+        isExplicitSwitch || input.bypassRelayDepthLimit ? Math.min(4, currentHop) : currentHop + 1;
+      const endHop = isExplicitSwitch || input.bypassRelayDepthLimit ? startHop : 2;
       for (let nextHop = startHop; nextHop <= endHop; nextHop += 1) {
         const hasExplicitProfile = Boolean(input.explicitProfile?.trim());
         const routeRes = await this.modelRouter.resolve({
@@ -6070,13 +6077,13 @@ export class BotRuntime {
             const candidateMode = routeRes.adapted.modeCandidates[i];
             const attemptMeta: AgentRoutingMetadata = {
               ...routeRes.decision,
-              plannedProvider,
-              fallbackUsed: routingEvent === "relayed" ? true : routeRes.decision.fallbackUsed,
+              plannedProvider: isExplicitSwitch ? nextProvider : plannedProvider,
+              fallbackUsed: isExplicitSwitch ? routeRes.decision.fallbackUsed : true,
               failoverHops: nextHop,
               relayDepth: nextRelayDepth,
               relayFromAgentId: input.agentId,
               firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
-              ...(routingEvent !== "relayed" ? { switchedFromProvider: input.failedProvider } : {}),
+              ...(isExplicitSwitch ? { switchedFromProvider: input.failedProvider } : {}),
             };
             if (candidateMode) {
               attemptMeta.modeId = candidateMode;
@@ -6145,13 +6152,13 @@ export class BotRuntime {
 
         const finalDecision: AgentRoutingMetadata = {
           ...routeRes.decision,
-          plannedProvider,
-          fallbackUsed: routingEvent === "relayed" ? true : routeRes.decision.fallbackUsed,
+          plannedProvider: isExplicitSwitch ? nextProvider : plannedProvider,
+          fallbackUsed: isExplicitSwitch ? routeRes.decision.fallbackUsed : true,
           failoverHops: nextHop,
           relayDepth: nextRelayDepth,
           relayFromAgentId: input.agentId,
           firstByteTimeoutSec: routeRes.firstByteTimeoutSec,
-          ...(routingEvent !== "relayed" ? { switchedFromProvider: input.failedProvider } : {}),
+          ...(isExplicitSwitch ? { switchedFromProvider: input.failedProvider } : {}),
         };
         if (appliedMode) {
           finalDecision.modeId = appliedMode;
@@ -6633,9 +6640,11 @@ export class BotRuntime {
         nowMs: input.nowMs,
       });
       if (!relayRes.relayed) {
+        const isPolicySkip =
+          relayRes.reason === "relay_disabled" || relayRes.reason === "primary_rollover_disabled";
         return {
           ok: false,
-          mode: "rollover",
+          mode: isPolicySkip ? "skipped" : "rollover",
           reason: relayRes.reason ?? "rollover_failed",
           fromProvider: currentProvider,
           toProvider: targetProvider,
@@ -6678,9 +6687,11 @@ export class BotRuntime {
         nowMs: input.nowMs,
       });
       if (!relayRes.relayed) {
+        const isPolicySkip =
+          relayRes.reason === "relay_disabled" || relayRes.reason === "primary_rollover_disabled";
         return {
           ok: false,
-          mode: "relay",
+          mode: isPolicySkip ? "skipped" : "relay",
           reason: relayRes.reason ?? "relay_failed",
           fromProvider: currentProvider,
           toProvider: targetProvider,

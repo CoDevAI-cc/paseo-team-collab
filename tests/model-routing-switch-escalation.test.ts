@@ -1489,4 +1489,644 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     }
     expect(JSON.stringify(h.botStore.getBot(h.bot.id))).toBe(beforeBotJson);
   });
+
+  it("10. R1 regression: read-only advisor failure logs advisor_failed without blocking or touching streak, and advisor success never clears primary streak", async () => {
+    const h = createHarness(tmpDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const task = h.memoryStore.createTask({
+      title: "Advisor isolation task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_exec_main", workspaceId: "ws_1", targetBotId: h.bot.id },
+        {
+          kind: "agent",
+          targetId: "ag_adv_ro",
+          workspaceId: "ws_1",
+          targetBotId: h.bot.id,
+          relation: "observes",
+        },
+      ],
+    });
+    h.memoryStore.appendTaskEvent({
+      taskId: task.taskId,
+      eventKind: "updated",
+      actorKind: "system",
+      actorId: `bot:${h.bot.id}`,
+      summary: "already escalated once",
+      detailJson: JSON.stringify({ routingEvent: "escalated" }),
+    });
+
+    const advisorMeta = {
+      [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+        makeRoutingMeta({
+          triggerSource: "escalation",
+          escalationMode: "advisor",
+          readonly: true,
+        }),
+      ),
+    };
+    const created: string[] = [];
+    const mockPaseo = {
+      ...makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] }]),
+      agents: { ref: () => ({ archive: async () => {} }) },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              const id = `ag_to_${created.length + 1}`;
+              created.push(id);
+              return { id };
+            },
+          },
+        }),
+      },
+    };
+
+    // Main executor fails once (streak = 1 < threshold 2)
+    await h.routingEscalation.handleOuterTaskTurnOutcome({
+      agentId: "ag_exec_main",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      errorMessage: "exec fail 1",
+      paseo: mockPaseo as never,
+    });
+    expect(h.memoryStore.getTask(task.taskId)?.status).toBe("in_progress");
+
+    // Advisor fails -> MUST NOT block task, notify urgent, or increment streak; MUST audit advisor_failed
+    await h.routingEscalation.handleOuterTaskTurnOutcome({
+      agentId: "ag_adv_ro",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      errorMessage: "advisor error with sk-ant-api03-SECRET999999999999",
+      metadata: advisorMeta,
+      paseo: mockPaseo as never,
+    });
+    expect(h.memoryStore.getTask(task.taskId)?.status).toBe("in_progress");
+    expect(h.sendInAppNotification).not.toHaveBeenCalled();
+    expect(h.memoryStore.countTaskRoutingEvents(task.taskId, "outer_failure")).toBe(1);
+    const advisorFailAudit = h.usageLedger
+      .queryAuditEvents({ limit: 20 })
+      .events.find((e) => e.action === "bot.routing.advisor_failed");
+    expect(advisorFailAudit).toBeDefined();
+    expect(advisorFailAudit?.summary).not.toContain("sk-ant-api03-SECRET999999999999");
+
+    // Advisor completes -> MUST NOT reset main executor's failure streak
+    await h.routingEscalation.handleOuterTaskTurnOutcome({
+      agentId: "ag_adv_ro",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      metadata: advisorMeta,
+      paseo: mockPaseo as never,
+    });
+
+    // Main executor fails a 2nd time -> streak hits threshold 2 (blocked because already at maxAutoSteps=1)
+    await h.routingEscalation.handleOuterTaskTurnOutcome({
+      agentId: "ag_exec_main",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      errorMessage: "exec fail 2",
+      paseo: mockPaseo as never,
+    });
+    expect(h.memoryStore.countTaskRoutingEvents(task.taskId, "outer_failure")).toBe(2);
+    expect(h.memoryStore.getTask(task.taskId)?.status).toBe("blocked");
+    expect(h.memoryStore.countTaskRoutingEvents(task.taskId, "escalation_blocked")).toBe(1);
+  });
+
+  it("11. R1 regression: explicit cross-provider switch respects allowCrossProviderRelay=false and autoRolloverPrimaryThreads=false, and Plan Gate logs step_down_skipped", async () => {
+    const h = createHarness(tmpDir, {
+      botOverrides: {
+        routingPolicy: {
+          allowCrossProviderRelay: false,
+        },
+      },
+    });
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const mockPaseo = {
+      ...makeSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      agents: {
+        create: vi.fn(async () => ({ id: "ag_should_not_create" })),
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_1",
+              cwd: tmpDir,
+              provider: "claude",
+              model: "opus",
+              metadata: {
+                [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: h.bot.id,
+                [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+                  makeRoutingMeta({
+                    presetId: "plan",
+                    tier: "plan",
+                    actualProvider: "claude/opus",
+                  }),
+                ),
+              },
+            },
+          }),
+          current: () => ({ id, workspaceId: "ws_1", cwd: tmpDir, metadata: {} }),
+          archive: vi.fn(async () => {}),
+          respondToPermission: vi.fn(async () => {}),
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "ws_1", projectName: "demo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: "ws_1", projectName: "demo", workspaceDirectory: tmpDir }),
+          agents: { create: vi.fn(async () => ({ id: "ag_ws_nope" })) },
+        }),
+      },
+    };
+
+    // Managed thread with allowCrossProviderRelay: false
+    h.memoryStore.upsertThread({
+      threadId: "thr_no_relay",
+      botId: h.bot.id,
+      agentId: "ag_no_relay",
+      title: "No Relay",
+      isPrimary: true,
+      createdByMemberId: "alex",
+      createdAt: "2026-12-23T04:00:00.000Z",
+      lastActivityAt: "2026-12-23T04:00:00.000Z",
+    });
+    const noRelayRes = await h.botRuntime.switchAgentModelTier({
+      botId: h.bot.id,
+      targetAgentId: "ag_no_relay",
+      provider: "codex/gpt-5",
+      paseo: mockPaseo as never,
+    });
+    expect(noRelayRes).toMatchObject({
+      ok: false,
+      mode: "skipped",
+      reason: "relay_disabled",
+    });
+
+    // Dispatched child with allowCrossProviderRelay: false
+    const noRelayChildRes = await h.botRuntime.switchAgentModelTier({
+      botId: h.bot.id,
+      targetAgentId: "ag_child_no_relay",
+      provider: "codex/gpt-5",
+      paseo: mockPaseo as never,
+    });
+    expect(noRelayChildRes).toMatchObject({
+      ok: false,
+      mode: "skipped",
+      reason: "relay_disabled",
+    });
+
+    // Primary thread with autoRolloverPrimaryThreads: false
+    h.botStore.patchBot(h.bot.id, (current) => ({
+      ...current,
+      routingPolicy: {
+        allowCrossProviderRelay: true,
+        autoRolloverPrimaryThreads: false,
+      },
+    }));
+    const noRolloverRes = await h.botRuntime.switchAgentModelTier({
+      botId: h.bot.id,
+      targetAgentId: "ag_no_relay",
+      provider: "codex/gpt-5",
+      paseo: mockPaseo as never,
+    });
+    expect(noRolloverRes).toMatchObject({
+      ok: false,
+      mode: "skipped",
+      reason: "primary_rollover_disabled",
+    });
+
+    // Plan Gate step-down on that primary thread safely skips and writes step_down_skipped audit
+    const approverBot = makeBotDefinition({
+      id: "approver-skip",
+      name: "Approver Skip",
+      ownerMemberId: "alex",
+      provider: "claude",
+      model: "sonnet",
+      planGateEnabled: true,
+    });
+    h.botStore.upsertBot(approverBot);
+    h.hostSettings.presets.impl = {
+      ...h.hostSettings.presets.impl!,
+      primary: "codex/gpt-5",
+    };
+    const delegation = new BotDelegationCoordinator({
+      botStore: h.botStore,
+      memoryStore: h.memoryStore,
+      botRuntime: h.botRuntime,
+      getScheduler: () => h.botScheduler,
+      usageLedger: h.usageLedger,
+      botNotifier: h.botNotifier,
+      modelRouter: h.modelRouter,
+      getHostModelRoutingSettings: () => h.hostSettings,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [
+        { id: "alex", name: "Alex", email: "alex@example.com", teams: [], enabled: true },
+      ],
+    });
+    h.memoryStore.upsertThread({
+      threadId: "thr_del_pg_skip",
+      botId: approverBot.id,
+      agentId: "ag_del_pg_skip",
+      title: "PG Skip",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: "alex",
+      createdAt: "2026-12-23T04:00:00.000Z",
+      lastActivityAt: "2026-12-23T04:00:00.000Z",
+    });
+    vi.spyOn(h.botRuntime, "ensureDelegationThread").mockResolvedValueOnce(
+      h.memoryStore.getThread("thr_del_pg_skip")!,
+    );
+    vi.spyOn(h.botRuntime, "dispatchDelegatedTurn").mockImplementationOnce(async () => {
+      setTimeout(() => {
+        void delegation.handleBotTurnAfter({
+          botAgentId: "ag_del_pg_skip",
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: "VERDICT: APPROVE",
+          paseo: mockPaseo as never,
+        });
+      }, 5);
+    });
+    const meta: Record<string, unknown> = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        id: "alex",
+        name: "Alex",
+        email: "alex@example.com",
+        kind: "member",
+        assignedAt: "2026-12-23T04:00:00.000Z",
+      },
+      [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [approverBot.id],
+      [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [approverBot.id]: "approver" },
+      [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+        makeRoutingMeta({ presetId: "plan", tier: "plan", actualProvider: "claude/opus" }),
+      ),
+    };
+    const handled = await delegation.handleCallerPermissionBefore({
+      agent: {
+        id: "ag_no_relay",
+        workspaceId: "ws_1",
+        cwd: tmpDir,
+        title: "Plan Skip Test",
+        metadata: meta,
+      },
+      request: { id: "req_pg_skip", kind: "plan", name: "ExitPlanMode", title: "Plan" },
+      paseo: mockPaseo as never,
+      blockedByGuard: false,
+    });
+    expect(handled).toBe(true);
+    expect(
+      h.usageLedger
+        .queryAuditEvents({ limit: 30 })
+        .events.some((e) => e.action === "bot.routing.step_down_skipped"),
+    ).toBe(true);
+    delegation.dispose();
+  });
+
+  it("12. R1 regression: explicit cross-provider switch keeps relayDepth and child failoverHops at 0 so subsequent auto-failover succeeds", async () => {
+    const h = createHarness(tmpDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    let seq = 1;
+    const createdByAgent = new Map<string, Record<string, unknown>>();
+    const mockPaseo = {
+      ...makeSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      agents: {
+        create: async (req: Record<string, unknown>) => {
+          const id = `ag_thr_${seq++}`;
+          createdByAgent.set(id, req);
+          return { id };
+        },
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_1",
+              cwd: tmpDir,
+              provider: "claude",
+              model: "sonnet",
+              metadata: createdByAgent.get(id)?.metadata ?? {
+                [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: h.bot.id,
+                [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+                  makeRoutingMeta({
+                    actualProvider: "claude/sonnet",
+                    relayDepth: 0,
+                    failoverHops: 0,
+                  }),
+                ),
+              },
+            },
+          }),
+          current: () => ({ id, workspaceId: "ws_1", cwd: tmpDir, metadata: {} }),
+          send: async () => {},
+          archive: async () => {},
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "ws_1", projectName: "demo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: "ws_1", projectName: "demo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async (req: Record<string, unknown>) => {
+              const id = `ag_ch_${seq++}`;
+              createdByAgent.set(id, req);
+              return { id };
+            },
+          },
+        }),
+      },
+    };
+
+    // Managed thread explicit switch -> relayDepth remains 0 -> subsequent auto-failover relays to depth 1
+    h.memoryStore.upsertThread({
+      threadId: "thr_depth_0",
+      botId: h.bot.id,
+      agentId: "ag_thr_orig",
+      title: "Depth Test",
+      isPrimary: false,
+      createdByMemberId: "alex",
+      createdAt: "2026-12-23T04:00:00.000Z",
+      lastActivityAt: "2026-12-23T04:00:00.000Z",
+    });
+    const swThr = await h.botRuntime.switchAgentModelTier({
+      botId: h.bot.id,
+      targetAgentId: "ag_thr_orig",
+      provider: "codex/gpt-5",
+      paseo: mockPaseo as never,
+    });
+    expect(swThr.ok).toBe(true);
+    expect(swThr.decision?.relayDepth).toBe(0);
+    expect(swThr.decision?.plannedProvider).toBe("codex/gpt-5");
+
+    const autoThrRelay = await h.botRuntime.rolloverThreadForProviderRelay({
+      botId: h.bot.id,
+      sourceThreadId: swThr.newThreadId!,
+      sourceAgentId: swThr.toAgentId!,
+      failedProvider: "codex/gpt-5",
+      reason: "timeout",
+      sourceMetadata: createdByAgent.get(swThr.toAgentId!)?.metadata,
+      paseo: mockPaseo as never,
+    });
+    expect(autoThrRelay.relayed).toBe(true);
+    expect(autoThrRelay.relayDepth).toBe(1);
+
+    // Dispatched child explicit switch -> relayDepth & failoverHops remain 0 -> auto-failover relays to depth 1
+    h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      sourceThreadId: "thr_depth_0",
+      targetAgentId: "ag_ch_orig",
+      workspaceId: "ws_1",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "work",
+    });
+    const swCh = await h.botRuntime.switchAgentModelTier({
+      botId: h.bot.id,
+      targetAgentId: "ag_ch_orig",
+      provider: "codex/gpt-5",
+      paseo: mockPaseo as never,
+    });
+    expect(swCh.ok).toBe(true);
+    expect(swCh.decision?.relayDepth).toBe(0);
+    expect(swCh.decision?.failoverHops).toBe(0);
+    expect(swCh.decision?.plannedProvider).toBe("codex/gpt-5");
+
+    const autoChRelay = await h.botRuntime.relayDispatchedChildAgent({
+      agentId: swCh.toAgentId!,
+      workspaceId: "ws_1",
+      failedProvider: "codex/gpt-5",
+      reason: "availability",
+      metadata: createdByAgent.get(swCh.toAgentId!)?.metadata,
+      paseo: mockPaseo as never,
+    });
+    expect(autoChRelay.relayed).toBe(true);
+    expect(autoChRelay.relayDepth).toBe(1);
+    expect(autoChRelay.failoverHops).toBe(1);
+  });
+
+  it("13. R1 regression: takeover create_failed after archive blocks task and notifies owner", async () => {
+    const h = createHarness(tmpDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const task = h.memoryStore.createTask({
+      title: "Takeover create failure",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_old_exec", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const archived: string[] = [];
+    const mockPaseo = {
+      ...makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] }]),
+      agents: {
+        ref: (id: string) => ({
+          archive: async () => {
+            archived.push(id);
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              throw new Error("upstream 503 create down");
+            },
+          },
+        }),
+      },
+    };
+
+    const res = await h.routingEscalation.escalateTask({
+      taskId: task.taskId,
+      mode: "takeover",
+      trigger: "outer_failure:2",
+      sourceAgentId: "ag_old_exec",
+      workspaceId: "ws_1",
+      currentBlocker: "stuck",
+      paseo: mockPaseo as never,
+    });
+    expect(archived).toEqual(["ag_old_exec"]);
+    expect(res).toMatchObject({
+      escalated: false,
+      blocked: true,
+      reason: "takeover_create_failed",
+    });
+    expect(h.memoryStore.getTask(task.taskId)?.status).toBe("blocked");
+    expect(h.memoryStore.countTaskRoutingEvents(task.taskId, "escalation_blocked")).toBe(1);
+    expect(
+      h.usageLedger
+        .queryAuditEvents({ limit: 20 })
+        .events.some((e) => e.action === "bot.routing.escalation_blocked"),
+    ).toBe(true);
+    expect(h.sendInAppNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ targetMemberIds: ["alex"], severity: "urgent" }),
+    );
+  });
+
+  it("14. R1 regression: redacts dispatch promptPreview, skips observes/advisor when inferring sourceAgentId, locks concurrent escalations, and fails closed on advisor error", async () => {
+    const h = createHarness(tmpDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const task = h.memoryStore.createTask({
+      title: "Inference & redaction task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_exec_real", workspaceId: "ws_1", targetBotId: h.bot.id },
+        {
+          kind: "agent",
+          targetId: "ag_adv_obs",
+          workspaceId: "ws_1",
+          targetBotId: h.bot.id,
+          relation: "observes",
+        },
+        { kind: "agent", targetId: "ag_adv_active", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    h.modelRouter.registerActiveRouting(
+      "ag_adv_active",
+      makeRoutingMeta({ escalationMode: "advisor", readonly: true, triggerSource: "escalation" }),
+    );
+
+    const archived: string[] = [];
+    let releaseCreate!: () => void;
+    let createStarted = false;
+    const mockPaseo = {
+      ...makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] }]),
+      agents: {
+        ref: (id: string) => ({
+          archive: async () => {
+            archived.push(id);
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              createStarted = true;
+              await new Promise<void>((resolve) => {
+                releaseCreate = resolve;
+              });
+              return { id: "ag_takeover_ok" };
+            },
+          },
+        }),
+      },
+    };
+
+    const p1 = h.routingEscalation.escalateTask({
+      taskId: task.taskId,
+      mode: "takeover",
+      trigger: "manual_tool",
+      workspaceId: "ws_1",
+      currentBlocker: "API crashed with ghp_1234567890abcdefghijklmnop1234567890",
+      paseo: mockPaseo as never,
+    });
+    // Wait until archive completes and create is in-flight
+    for (let i = 0; i < 20 && !createStarted; i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const p2 = await h.routingEscalation.escalateTask({
+      taskId: task.taskId,
+      mode: "advisor",
+      trigger: "loop:repeat:rg:1",
+      workspaceId: "ws_1",
+      currentBlocker: "concurrent call",
+      paseo: mockPaseo as never,
+    });
+    expect(p2).toEqual({ escalated: false, reason: "escalation_in_flight" });
+
+    releaseCreate();
+    const r1 = await p1;
+    expect(r1.escalated).toBe(true);
+    // MUST archive real executor, NOT observes/advisor agents
+    expect(archived).toEqual(["ag_exec_real"]);
+
+    // promptPreview MUST be redacted
+    const dsp = h.memoryStore.listActiveDispatchesByTargetAgentId("ag_takeover_ok")[0]!;
+    expect(dsp.promptPreview).not.toContain("ghp_1234567890abcdefghijklmnop1234567890");
+
+    // BudgetRoutingAdvisor throwing MUST fail closed
+    const advErrDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-adverr-"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const hErr = createHarness(advErrDir, {
+      budgetAdvisor: {
+        evaluate: () => {
+          throw new Error("advisor db down");
+        },
+      },
+    });
+    openCleanups.push(() => {
+      hErr.routingEscalation.dispose();
+      hErr.routingFailover.dispose();
+      hErr.memoryStore.close();
+      hErr.usageLedger.close();
+      fs.rmSync(advErrDir, { recursive: true, force: true });
+    });
+    const tErr = hErr.memoryStore.createTask({
+      title: "Advisor throw fail-closed",
+      ownerBotId: hErr.bot.id,
+      status: "in_progress",
+    });
+    const rErr = await hErr.routingEscalation.escalateTask({
+      taskId: tErr.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      workspaceId: "ws_1",
+      currentBlocker: "test fail-closed",
+      paseo: makeSnapshot([{ provider: "claude", models: [{ id: "opus" }] }]) as never,
+    });
+    expect(rErr).toMatchObject({
+      escalated: false,
+      blocked: true,
+      reason: "budget_exceeded",
+    });
+    expect(hErr.memoryStore.getTask(tErr.taskId)?.status).toBe("blocked");
+    expect(warnSpy).toHaveBeenCalled();
+    const blockEvent = hErr.memoryStore
+      .listTaskEvents(tErr.taskId, 10)
+      .find((e) => e.detailJson?.includes("budget_advisor_error"));
+    expect(blockEvent).toBeDefined();
+  });
 });

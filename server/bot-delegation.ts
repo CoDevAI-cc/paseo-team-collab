@@ -4223,7 +4223,12 @@ export class BotDelegationCoordinator {
                   allowUnmanagedCrossProviderRelay: false,
                   paseo: params.paseo,
                 });
-                if (!stepRes.ok && stepRes.mode === "skipped") {
+                if (
+                  !stepRes.ok &&
+                  (stepRes.mode === "skipped" ||
+                    stepRes.reason === "relay_disabled" ||
+                    stepRes.reason === "primary_rollover_disabled")
+                ) {
                   this.usageLedger?.recordAuditEvent({
                     category: "policy_change",
                     action: "bot.routing.step_down_skipped",

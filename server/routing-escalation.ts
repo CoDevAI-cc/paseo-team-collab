@@ -524,6 +524,16 @@ export class RoutingEscalationService {
           if (link.kind !== "agent" || !isRealWorkspaceId(link.workspaceId)) {
             continue;
           }
+          if (link.relation === "observes") {
+            continue;
+          }
+          const linkRouting = this.modelRouter.getActiveRouting(link.targetId);
+          if (
+            linkRouting &&
+            (linkRouting.escalationMode === "advisor" || linkRouting.readonly === true)
+          ) {
+            continue;
+          }
           if (this.memoryStore.getThreadByAgentId(link.targetId)) {
             continue;
           }
@@ -556,8 +566,12 @@ export class RoutingEscalationService {
           isEscalation: true,
         });
         advisorDecision = { forbidEscalation: res.forbidEscalation, reason: res.reason };
-      } catch {
-        advisorDecision = { forbidEscalation: false, reason: undefined };
+      } catch (err) {
+        console.warn(
+          `[TeamCollab] BudgetRoutingAdvisor.evaluate threw during escalation for bot '${bot.id}':`,
+          err instanceof Error ? err.message : String(err),
+        );
+        advisorDecision = { forbidEscalation: true, reason: "budget_advisor_error" };
       }
       const budgetExceeded =
         budget.pausedByGuardrail ||
@@ -721,6 +735,7 @@ export class RoutingEscalationService {
       });
 
       // takeover MUST stop/archive old session BEFORE creating writable replacement to prevent dual writes.
+      let archivedOldForTakeover = false;
       if (input.mode === "takeover" && sourceAgentId) {
         const activeDispatches =
           this.memoryStore.listActiveDispatchesByTargetAgentId(sourceAgentId);
@@ -741,6 +756,7 @@ export class RoutingEscalationService {
           await oldRef.archive().catch(() => {});
         }
         this.modelRouter.forgetActiveRouting(sourceAgentId);
+        archivedOldForTakeover = true;
       }
 
       const isAdvisor = input.mode === "advisor";
@@ -821,10 +837,33 @@ export class RoutingEscalationService {
       }
 
       if (!created?.id) {
+        const createErrMsg =
+          lastErr instanceof Error ? lastErr.message : String(lastErr ?? "create_failed");
+        if (input.mode === "takeover" && archivedOldForTakeover) {
+          const reasonText = `Takeover archived previous session '${sourceAgentId ?? "unknown"}' but failed to create replacement for task '${taskId}': ${createErrMsg}`;
+          await this.blockTaskOnEscalationDenied({
+            task,
+            bot,
+            reason: "takeover_create_failed",
+            message: reasonText,
+            trigger: input.trigger,
+            mode: input.mode,
+            sourceAgentId,
+            workspaceId: resolvedWorkspaceId,
+            nowIso,
+            extraDetail: { error: redactSecrets(createErrMsg) },
+          });
+          return {
+            escalated: false,
+            blocked: true,
+            reason: "takeover_create_failed",
+            message: reasonText,
+          };
+        }
         return {
           escalated: false,
           reason: "create_failed",
-          message: lastErr instanceof Error ? lastErr.message : String(lastErr ?? "create_failed"),
+          message: createErrMsg,
         };
       }
 
@@ -845,7 +884,7 @@ export class RoutingEscalationService {
           workspaceId: resolvedWorkspaceId,
           action: "create",
           notifyOnComplete: true,
-          promptPreview: input.currentBlocker,
+          promptPreview: redactSecrets(input.currentBlocker),
           taskId,
         });
         newDispatchId = dispatch.dispatchId;
@@ -959,7 +998,63 @@ export class RoutingEscalationService {
       return;
     }
 
+    const routingMeta =
+      this.modelRouter.getActiveRouting(input.agentId) ?? parseAgentRoutingMetadata(input.metadata);
+    const isReadonlyAdvisor =
+      routingMeta?.triggerSource === "escalation" &&
+      (routingMeta.escalationMode === "advisor" || routingMeta.readonly === true);
     const stopKind = input.stopKind ?? "";
+    const nowMs = input.nowMs ?? this.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (isReadonlyAdvisor) {
+      if (input.outcomeKind === "failed" || stopKind === "failed") {
+        if (!input.userInterrupted && stopKind !== "canceled") {
+          for (const taskId of taskIds) {
+            const task = this.memoryStore.getTask(taskId);
+            if (!task || isBotTaskTerminalStatus(task.status)) {
+              continue;
+            }
+            const bot = this.resolveBotForTaskAndAgent(task, input.agentId, input.metadata);
+            if (!bot) {
+              continue;
+            }
+            const summary = redactSecrets(
+              `Read-only escalation advisor '${input.agentId}' failed for task '${taskId}'${input.errorMessage ? `: ${input.errorMessage}` : ""}`,
+            ).slice(0, 400);
+            const detail = redactSecrets(
+              JSON.stringify({
+                routingEvent: "advisor_failed",
+                taskId,
+                agentId: input.agentId,
+                errorMessage: input.errorMessage ?? null,
+                stopKind,
+              }),
+            );
+            try {
+              this.usageLedger?.recordAuditEvent({
+                timestamp: nowIso,
+                category: "policy_guard",
+                action: "bot.routing.advisor_failed",
+                riskLevel: "medium",
+                actorSource: "policy_guard",
+                actorId: `bot:${bot.id}`,
+                actorName: bot.name,
+                targetOwnerId: bot.ownerMemberId,
+                workspaceId: input.workspaceId ?? null,
+                agentId: input.agentId,
+                summary,
+                detail,
+              });
+            } catch {
+              // Ignore audit persistence failure
+            }
+          }
+        }
+      }
+      return;
+    }
+
     if (input.outcomeKind === "completed" && stopKind !== "failed" && stopKind !== "quota") {
       for (const taskId of taskIds) {
         this.failureStreakByTaskId.delete(taskId);
@@ -975,15 +1070,11 @@ export class RoutingEscalationService {
       return;
     }
 
-    const nowMs = input.nowMs ?? this.now();
-    const nowIso = new Date(nowMs).toISOString();
     const escalationSettings = hostSettings.escalation;
     const maxAutoSteps = escalationSettings?.maxAutoStepsPerTask ?? 1;
     const threshold = Math.max(1, escalationSettings?.failureStreakThreshold ?? 2);
     const defaultMode: RoutingEscalationMode =
       escalationSettings?.outerFailureDefaultMode ?? "takeover";
-    const routingMeta =
-      this.modelRouter.getActiveRouting(input.agentId) ?? parseAgentRoutingMetadata(input.metadata);
 
     for (const taskId of taskIds) {
       const task = this.memoryStore.getTask(taskId);
@@ -996,7 +1087,11 @@ export class RoutingEscalationService {
       }
 
       const escalatedCount = this.memoryStore.countTaskRoutingEvents(taskId, "escalated");
-      if (routingMeta?.triggerSource === "escalation" && escalatedCount >= maxAutoSteps) {
+      if (
+        routingMeta?.triggerSource === "escalation" &&
+        !isReadonlyAdvisor &&
+        escalatedCount >= maxAutoSteps
+      ) {
         await this.blockTaskOnEscalationDenied({
           task,
           bot,
