@@ -4111,30 +4111,44 @@ export default function contribute(
                 agent.parentAgentId?.trim() || afterLabelsRelay?.["paseo.parent-agent-id"]?.trim(),
               );
               if (managedBot && !isChildRelay) {
-                const relayRes = await botRuntime.rolloverThreadForProviderRelay({
-                  botId: managedBot.id,
-                  sourceThreadId: threadByAgentAfter?.threadId ?? managedBotMeta?.threadId ?? null,
-                  sourceAgentId: agent.id,
-                  failedProvider: effectiveRoutingProvider,
-                  reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
-                  interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
-                  rawTimeline: timelinePage,
-                  sourceMetadata: snapMetadata ?? agent.metadata,
-                  paseo: servicePaseo,
-                });
+                const relayRes = await botRuntime
+                  .rolloverThreadForProviderRelay({
+                    botId: managedBot.id,
+                    sourceThreadId:
+                      threadByAgentAfter?.threadId ?? managedBotMeta?.threadId ?? null,
+                    sourceAgentId: agent.id,
+                    failedProvider: effectiveRoutingProvider,
+                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
+                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
+                    rawTimeline: timelinePage,
+                    sourceMetadata: snapMetadata ?? agent.metadata,
+                    paseo: servicePaseo,
+                  })
+                  .catch((err) => {
+                    console.warn(`[TeamCollab] Thread relay failed for agent '${agent.id}':`, err);
+                    return { relayed: false as const };
+                  });
                 relayedAfterTurn = relayRes.relayed;
               } else if (!isManagedBotAfter) {
-                const relayRes = await botRuntime.relayDispatchedChildAgent({
-                  agentId: agent.id,
-                  workspaceId: effectiveWorkspaceId ?? null,
-                  failedProvider: effectiveRoutingProvider,
-                  reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
-                  interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
-                  rawTimeline: timelinePage,
-                  metadata: snapMetadata ?? agent.metadata,
-                  labels: afterLabelsRelay ?? null,
-                  paseo: servicePaseo,
-                });
+                const relayRes = await botRuntime
+                  .relayDispatchedChildAgent({
+                    agentId: agent.id,
+                    workspaceId: effectiveWorkspaceId ?? null,
+                    failedProvider: effectiveRoutingProvider,
+                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
+                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
+                    rawTimeline: timelinePage,
+                    metadata: snapMetadata ?? agent.metadata,
+                    labels: afterLabelsRelay ?? null,
+                    paseo: servicePaseo,
+                  })
+                  .catch((err) => {
+                    console.warn(
+                      `[TeamCollab] Dispatched child relay failed for agent '${agent.id}':`,
+                      err,
+                    );
+                    return { relayed: false as const };
+                  });
                 relayedAfterTurn = relayRes.relayed;
               }
             }

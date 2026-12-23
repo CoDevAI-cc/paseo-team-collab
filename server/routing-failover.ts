@@ -1167,7 +1167,6 @@ export class RoutingFailoverManager {
         if (this.watches.get(agentId) !== entry) {
           return;
         }
-        this.watches.delete(agentId);
 
         let progressed = false;
         const ref = params.paseo?.agents?.ref?.(agentId);
@@ -1183,7 +1182,11 @@ export class RoutingFailoverManager {
           progressed = hasTurnProgressEvidence(snapFallback, timeline);
         }
 
-        if (this.disposed || entry.cancelled || entry.progressed || progressed) {
+        const stillActive = this.watches.get(agentId) === entry;
+        if (stillActive) {
+          this.watches.delete(agentId);
+        }
+        if (!stillActive || this.disposed || entry.cancelled || entry.progressed || progressed) {
           return;
         }
         try {

@@ -573,6 +573,34 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     expect(createdAgents.length).toBe(countAfterC);
     expect(archivedIds).not.toContain(resC.structuredContent.agentId);
 
+    // Scenario D: markProgress called while ref.refresh() is still in flight cancels onTimeout
+    let resolveInFlightRefresh!: (val: { agent: { id: string; status: string } }) => void;
+    const inFlightRefresh = new Promise<{ agent: { id: string; status: string } }>((resolve) => {
+      resolveInFlightRefresh = resolve;
+    });
+    const raceOnTimeout = vi.fn();
+    failover.watchFirstByte({
+      agentId: "ag_race",
+      timeoutSec: 5,
+      paseo: {
+        agents: {
+          ref: () => ({
+            refresh: () => inFlightRefresh,
+            current: () => ({ id: "ag_race", status: "running" }),
+            timeline: { refetch: async () => ({ entries: [] }) },
+          }),
+        },
+      },
+      onTimeout: raceOnTimeout,
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    failover.markProgress("ag_race");
+    resolveInFlightRefresh({ agent: { id: "ag_race", status: "running" } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(raceOnTimeout).not.toHaveBeenCalled();
+
     failover.dispose();
   });
 
@@ -1081,6 +1109,48 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     });
     expect(relay2).toEqual({ relayed: false, reason: "relay_depth_exceeded" });
     expect(memoryStore.listThreads(bot.id, { includeArchived: true })).toHaveLength(2);
+
+    // Pure human primary thread rollover (no active scheduled run)
+    const humanBot = makeBotDefinition({
+      id: "human-relay-bot",
+      provider: "claude",
+      model: "sonnet",
+      primaryAgentId: "ag_human_1",
+      schedules: [],
+    });
+    botStore.upsertBot(humanBot);
+    memoryStore.upsertThread({
+      threadId: "thr_human_1",
+      botId: humanBot.id,
+      agentId: "ag_human_1",
+      title: "Human Main",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alex",
+      createdAt: "2026-12-23T00:00:00.000Z",
+      lastActivityAt: "2026-12-23T00:00:00.000Z",
+    });
+    const humanRelay = await runtime.rolloverThreadForProviderRelay({
+      botId: humanBot.id,
+      sourceThreadId: "thr_human_1",
+      sourceAgentId: "ag_human_1",
+      failedProvider: "claude/sonnet",
+      reason: "availability:503",
+      interruptedPrompt: "Fix login check with Bearer humansecret987654321",
+      paseo: paseo as never,
+    });
+    expect(humanRelay.relayed).toBe(true);
+    expect(memoryStore.getThread("thr_human_1")?.archivedAt).toBeTruthy();
+    expect(memoryStore.getThread(humanRelay.newThreadId!)?.isPrimary).toBe(true);
+    expect(botStore.getBot(humanBot.id)?.primaryAgentId).toBe(humanRelay.newAgentId);
+    const humanPrompt = sentPrompts.get(humanRelay.newAgentId!)?.[0] ?? "";
+    expect(
+      humanPrompt.startsWith(
+        "[Routing] 原计划 claude/sonnet -> 实际 codex/gpt-5（availability:503）",
+      ),
+    ).toBe(true);
+    expect(humanPrompt).not.toContain("humansecret987654321");
+    expect(Array.from(humanPrompt).length).toBeLessThanOrEqual(3000);
 
     // Standalone buildCrossProviderRelayPrompt prefers rawTimeline over recentTurns
     const timelinePrompt = buildCrossProviderRelayPrompt({
