@@ -6,8 +6,10 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
+  buildMemberKnowledgeEvolutionTargetPath,
   formatKnowledgeIndexBlock,
   KNOWLEDGE_INDEX_MAX_BYTES,
+  parseKnowledgeEvolutionTargetPath,
 } from "../server/bot-knowledge-access.js";
 import { BotMemoryStore, buildBotPromptInstructions } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
@@ -1862,6 +1864,210 @@ describe("knowledge four-layer scopes (PR-2)", () => {
     expect(botStore.readKnowledgeDoc("member", "knowledge/batch-note.md", "alice")?.content).toBe(
       "# Batch Note",
     );
+
+    memoryStore.close();
+  });
+
+  it("closes review findings: scopeId-only bot visibility, conflicting botId/scopeId, listPending member guard, atomic batchAccept, case/round-trip paths, UTF-8 boundary, and list RPC JSON Schema", () => {
+    let roster: TeamMemberProfile[] = [
+      { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: true },
+      { id: "carol", name: "Carol", email: "carol@acme.example", teams: ["ops"], enabled: true },
+    ];
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => roster,
+    });
+
+    const alicePrivateBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "alice-priv",
+        scope: "personal",
+        ownerMemberId: "alice",
+      }),
+    );
+    const coreTeamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "core-only-bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        maintainerMemberIds: [],
+      }),
+    );
+    botStore.writeKnowledgeDoc("bot", "knowledge/secret.md", "# Alice Private", alicePrivateBot.id);
+    botStore.writeKnowledgeDoc("bot", "knowledge/core-doc.md", "# Core Bot", coreTeamBot.id);
+    botStore.writeKnowledgeDoc("member", "knowledge/bob-secret.md", "# Bob Member Secret", "bob");
+
+    // HIGH #1: scope="bot" + scopeId without botId enforces canMemberViewBot / canMemberEditBot
+    expect(() =>
+      runtime.listKnowledge({ scope: "bot", scopeId: alicePrivateBot.id, actorMemberId: "bob" }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.listKnowledge({ scope: "bot", scopeId: coreTeamBot.id, actorMemberId: "carol" }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.readKnowledge({
+        scope: "bot",
+        scopeId: alicePrivateBot.id,
+        relPath: "knowledge/secret.md",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.saveKnowledge({
+        scope: "bot",
+        scopeId: coreTeamBot.id,
+        relPath: "knowledge/hijack.md",
+        content: "# No",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.deleteKnowledge({
+        scope: "bot",
+        scopeId: coreTeamBot.id,
+        relPath: "knowledge/core-doc.md",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // Owner/viewer succeeds via scopeId without botId
+    expect(
+      runtime.listKnowledge({ scope: "bot", scopeId: alicePrivateBot.id, actorMemberId: "alice" })
+        .knowledgeDocs,
+    ).toHaveLength(1);
+    expect(
+      runtime.listKnowledge({ scope: "bot", scopeId: coreTeamBot.id, actorMemberId: "bob" })
+        .knowledgeDocs[0]?.canEdit,
+    ).toBe(false);
+
+    // LOW #5.2: conflicting botId and scopeId rejected
+    expect(() =>
+      runtime.listKnowledge({
+        scope: "bot",
+        botId: alicePrivateBot.id,
+        scopeId: coreTeamBot.id,
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Conflicting botId/i);
+    expect(() =>
+      runtime.readKnowledge({
+        scope: "bot",
+        botId: alicePrivateBot.id,
+        scopeId: coreTeamBot.id,
+        relPath: "knowledge/secret.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Conflicting botId/i);
+
+    // MEDIUM #2: forged member proposal on team bot does not leak member markdown and forces canEdit=false
+    const forgedOnTeam = memoryStore.createEvolutionProposal({
+      proposalId: "evo_forged_team_member",
+      botId: coreTeamBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/members/bob/bob-secret.md",
+      title: "Forged Member Read",
+      rationale: "test",
+      proposedMarkdown: "# Overwrite",
+      createdAt: "2026-12-23T00:00:00.000Z",
+    });
+    const pendingList = runtime.listPendingEvolutionProposals({ actorMemberId: "alice" });
+    const forgedItem = pendingList.items.find((i) => i.proposalId === forgedOnTeam.proposalId);
+    expect(forgedItem).toBeDefined();
+    expect(forgedItem?.currentMarkdown).toBe("");
+    expect(forgedItem?.canEdit).toBe(false);
+
+    // MEDIUM #3: batchAcceptEvolutionProposals pre-validates disabled roster actor atomically before writing any item
+    const botProp = memoryStore.createEvolutionProposal({
+      proposalId: "evo_batch_bot_1",
+      botId: alicePrivateBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/atomic-bot.md",
+      title: "Atomic Bot",
+      rationale: "test",
+      proposedMarkdown: "# Should Not Write",
+      createdAt: "2026-12-23T00:00:01.000Z",
+    });
+    const memberProp = memoryStore.createEvolutionProposal({
+      proposalId: "evo_batch_mem_1",
+      botId: alicePrivateBot.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/members/alice/atomic-mem.md",
+      title: "Atomic Member",
+      rationale: "test",
+      proposedMarkdown: "# Should Not Write Either",
+      createdAt: "2026-12-23T00:00:02.000Z",
+    });
+    roster = roster.map((m) => (m.id === "alice" ? { ...m, enabled: false } : m));
+    expect(() =>
+      runtime.batchAcceptEvolutionProposals({
+        botId: alicePrivateBot.id,
+        proposalIds: [botProp.proposalId, memberProp.proposalId],
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/disabled roster member/i);
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/atomic-bot.md", alicePrivateBot.id),
+    ).toBeNull();
+    expect(botStore.readKnowledgeDoc("member", "knowledge/atomic-mem.md", "alice")).toBeNull();
+    expect(memoryStore.getEvolutionProposal(botProp.proposalId)?.status).toBe("pending");
+    expect(memoryStore.getEvolutionProposal(memberProp.proposalId)?.status).toBe("pending");
+
+    // MEDIUM #4: uppercase & bare forbidden targetPath rejection + knowledge/knowledge round-trip
+    for (const badPath of [
+      "knowledge/HOST/a.md",
+      "knowledge/SHARED/a.md",
+      "knowledge/TEAMS/core/a.md",
+      "HOST/a.md",
+      "shared/a.md",
+      "teams/core/a.md",
+      "members/alice/a.md",
+    ]) {
+      expect(() => parseKnowledgeEvolutionTargetPath(badPath)).toThrow(/Forbidden/i);
+    }
+    const builtNested = buildMemberKnowledgeEvolutionTargetPath(
+      "alice",
+      "knowledge/knowledge/note.md",
+    );
+    expect(builtNested).toBe("knowledge/members/alice/knowledge/note.md");
+    expect(parseKnowledgeEvolutionTargetPath(builtNested)).toEqual({
+      scope: "member",
+      memberId: "alice",
+      relPath: "knowledge/knowledge/note.md",
+    });
+
+    // LOW #5.1: CJK/emoji UTF-8 code-point truncation produces zero U+FFFD and respects maxBytes
+    const cjkHeaderBlock = formatKnowledgeIndexBlock({
+      bot: alicePrivateBot,
+      externalKnowledgeMcpNames: ["中文知识库索引测试文档".repeat(6)],
+      knowledgeDocs: [],
+      maxBytes: 60,
+    })!;
+    expect(Buffer.byteLength(cjkHeaderBlock, "utf8")).toBeLessThanOrEqual(60);
+    expect(cjkHeaderBlock).not.toContain("\uFFFD");
+
+    const cjkTightBlock = formatKnowledgeIndexBlock({
+      bot: alicePrivateBot,
+      externalKnowledgeMcpNames: ["中文外部知识库名称🔥".repeat(8)],
+      knowledgeDocs: [],
+      maxBytes: 25,
+    })!;
+    expect(Buffer.byteLength(cjkTightBlock, "utf8")).toBeLessThanOrEqual(25);
+    expect(cjkTightBlock).not.toContain("\uFFFD");
+
+    // LOW #5.3: teamCollabBotsKnowledgeListRpc z.toJSONSchema() compatibility
+    expect(() => z.toJSONSchema(teamCollabBotsKnowledgeListRpc.input)).not.toThrow();
+    expect(() => z.toJSONSchema(teamCollabBotsKnowledgeListRpc.output)).not.toThrow();
 
     memoryStore.close();
   });

@@ -3,6 +3,7 @@ import {
   BotIdSchema,
   BotKnowledgeScopeEnumSchema,
   canMemberEditBot,
+  canMemberViewBot,
   normalizeBotKnowledgeScope,
   normalizeBotKnowledgeTeamSlugs,
   TeamMemberIdSchema,
@@ -204,7 +205,13 @@ export function assertKnowledgeRpcScopeAccess(params: {
     return { scope, scopeId: validMemberId, actor };
   }
 
-  const candidateBotId = params.botId?.trim() || trimmedScopeId;
+  const trimmedBotId = typeof params.botId === "string" ? params.botId.trim() : "";
+  if (trimmedBotId && trimmedScopeId && trimmedBotId !== trimmedScopeId) {
+    throw new Error(
+      `Conflicting botId '${trimmedBotId}' and scopeId '${trimmedScopeId}' for bot-scoped knowledge`,
+    );
+  }
+  const candidateBotId = trimmedBotId || trimmedScopeId;
   if (!candidateBotId) {
     throw new Error("botId is required for bot-scoped knowledge");
   }
@@ -512,6 +519,9 @@ export function listKnowledgeForScopeRpc(params: {
   if (!bot) {
     throw new Error(`Bot '${checked.scopeId}' not found`);
   }
+  if (!canMemberViewBot(bot, checked.actor.actorId, checked.actor.actorTeams)) {
+    throw new Error(`Permission denied: member cannot access bot '${bot.id}'`);
+  }
   const canEdit = canMemberEditBot(bot, checked.actor.actorId);
   const docs = params.botStore.listBotKnowledge(bot.id).map((doc) => ({ ...doc, canEdit }));
   return { scope: "bot", scopeId: bot.id, docs };
@@ -546,6 +556,26 @@ export function formatKnowledgeDocLine(doc: BotKnowledgeDocSummary): string {
   return `- [${formatKnowledgeScopeBadge(doc)}] ${doc.relPath}${hint}`;
 }
 
+function sliceUtf8ByCodePoints(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) {
+    return "";
+  }
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  let byteCount = 0;
+  let endIndex = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (byteCount + chBytes > maxBytes) {
+      break;
+    }
+    byteCount += chBytes;
+    endIndex += ch.length;
+  }
+  return text.slice(0, endIndex);
+}
+
 function truncateUtf8Strict(text: string, maxBytes: number): string {
   if (maxBytes <= 0) {
     return "";
@@ -556,11 +586,9 @@ function truncateUtf8Strict(text: string, maxBytes: number): string {
   const suffix = "\n...(truncated)";
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
   if (maxBytes <= suffixBytes) {
-    return Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
+    return sliceUtf8ByCodePoints(text, maxBytes);
   }
-  const sliced = Buffer.from(text, "utf8")
-    .subarray(0, maxBytes - suffixBytes)
-    .toString("utf8");
+  const sliced = sliceUtf8ByCodePoints(text, maxBytes - suffixBytes);
   return `${sliced}${suffix}`;
 }
 
@@ -803,29 +831,52 @@ export function parseKnowledgeEvolutionTargetPath(
 ): KnowledgeEvolutionPathTarget {
   const raw = rawTargetPath?.trim() || "knowledge/evolved-note.md";
   const mapped = raw.replace(/\\/g, "/");
-  if (mapped.startsWith("knowledge/members/")) {
+  const lowerMapped = mapped.toLowerCase();
+  if (lowerMapped.startsWith("knowledge/members/")) {
     const rest = mapped.slice("knowledge/members/".length);
     const slashIdx = rest.indexOf("/");
     if (slashIdx <= 0 || slashIdx === rest.length - 1) {
       throw new Error(`Invalid member knowledge proposal targetPath: ${raw}`);
     }
     const memberId = TeamMemberIdSchema.parse(rest.slice(0, slashIdx).toLowerCase());
-    const relPath = normalizeKnowledgeRelPath(rest.slice(slashIdx + 1));
+    const subRel = rest.slice(slashIdx + 1);
+    if (!subRel || subRel.startsWith("/")) {
+      throw new Error(`Invalid member knowledge proposal targetPath: ${raw}`);
+    }
+    const relPath = normalizeKnowledgeRelPath(`knowledge/${subRel}`);
     return { scope: "member", memberId, relPath };
   }
   if (
-    mapped === "knowledge/host" ||
-    mapped.startsWith("knowledge/host/") ||
-    mapped === "knowledge/shared" ||
-    mapped.startsWith("knowledge/shared/") ||
-    mapped === "knowledge/teams" ||
-    mapped.startsWith("knowledge/teams/") ||
-    mapped === "knowledge/members"
+    lowerMapped === "knowledge/host" ||
+    lowerMapped.startsWith("knowledge/host/") ||
+    lowerMapped === "knowledge/shared" ||
+    lowerMapped.startsWith("knowledge/shared/") ||
+    lowerMapped === "knowledge/teams" ||
+    lowerMapped.startsWith("knowledge/teams/") ||
+    lowerMapped === "knowledge/members" ||
+    lowerMapped === "host" ||
+    lowerMapped.startsWith("host/") ||
+    lowerMapped === "shared" ||
+    lowerMapped.startsWith("shared/") ||
+    lowerMapped === "teams" ||
+    lowerMapped.startsWith("teams/") ||
+    lowerMapped === "members" ||
+    lowerMapped.startsWith("members/")
+  ) {
+    throw new Error(`Forbidden knowledge evolution targetPath: ${raw}`);
+  }
+  const normalizedBotRel = normalizeKnowledgeRelPath(mapped);
+  const lowerNormalized = normalizedBotRel.toLowerCase();
+  if (
+    lowerNormalized.startsWith("knowledge/host/") ||
+    lowerNormalized.startsWith("knowledge/shared/") ||
+    lowerNormalized.startsWith("knowledge/teams/") ||
+    lowerNormalized.startsWith("knowledge/members/")
   ) {
     throw new Error(`Forbidden knowledge evolution targetPath: ${raw}`);
   }
   return {
     scope: "bot",
-    relPath: normalizeKnowledgeRelPath(mapped),
+    relPath: normalizedBotRel,
   };
 }

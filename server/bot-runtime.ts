@@ -3521,10 +3521,47 @@ export class BotRuntime {
     };
   }
 
+  private isMemberKnowledgeEvolutionAuthorized(
+    bot: BotDefinition,
+    memberId: string | undefined,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    if (bot.scope !== "personal") {
+      return false;
+    }
+    const ownerKey = bot.ownerMemberId.trim().toLowerCase();
+    const actorKey = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    return Boolean(actorKey) && memberId === ownerKey && actorKey === ownerKey;
+  }
+
+  private canActorEditEvolutionProposal(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "target" | "targetPath">,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    if (!canMemberEditBot(bot, actorMemberId)) {
+      return false;
+    }
+    if (proposal.target !== "knowledge") {
+      return true;
+    }
+    try {
+      const parsed = parseKnowledgeEvolutionTargetPath(proposal.targetPath);
+      if (parsed.scope !== "member") {
+        return true;
+      }
+      return this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId);
+    } catch {
+      return false;
+    }
+  }
+
   private readCurrentEvolutionMarkdown(
-    botId: string,
+    bot: BotDefinition,
     proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+    actorMemberId: string | null | undefined,
   ): string {
+    const botId = bot.id;
     switch (proposal.target) {
       case "soul":
         return this.botStore.readSoul(botId);
@@ -3540,6 +3577,9 @@ export class BotRuntime {
         try {
           const parsed = parseKnowledgeEvolutionTargetPath(targetPath);
           if (parsed.scope === "member") {
+            if (!this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId)) {
+              return "";
+            }
             return (
               this.botStore.readKnowledgeDoc("member", parsed.relPath, parsed.memberId)?.content ??
               ""
@@ -3609,9 +3649,9 @@ export class BotRuntime {
         rationale: proposal.rationale,
         createdAt: proposal.createdAt,
         riskTier: resolveEvolutionRiskTier(proposal.target),
-        currentMarkdown: this.readCurrentEvolutionMarkdown(proposal.botId, proposal),
+        currentMarkdown: this.readCurrentEvolutionMarkdown(bot, proposal, actorMemberId),
         proposedMarkdown: proposal.proposedMarkdown,
-        canEdit: canMemberEditBot(bot, actorMemberId),
+        canEdit: this.canActorEditEvolutionProposal(bot, proposal, actorMemberId),
       };
     });
     return {
@@ -3664,6 +3704,7 @@ export class BotRuntime {
 
     const uniqueIds = Array.from(new Set(input.proposalIds));
     const validated: Array<{ existing: BotEvolutionProposal; targetPath: string }> = [];
+    let hasMemberKnowledgeProposal = false;
     for (const proposalId of uniqueIds) {
       const existing = this.memoryStore.getEvolutionProposal(proposalId);
       if (!existing || existing.botId !== bot.id) {
@@ -3679,13 +3720,12 @@ export class BotRuntime {
       }
       const parsed = parseKnowledgeEvolutionTargetPath(existing.targetPath);
       if (parsed.scope === "member") {
-        const ownerKey = bot.ownerMemberId.trim().toLowerCase();
-        const actorKey = input.actorMemberId.trim().toLowerCase();
-        if (bot.scope !== "personal" || parsed.memberId !== ownerKey || actorKey !== ownerKey) {
+        if (!this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, input.actorMemberId)) {
           throw new Error(
             `Permission denied: member knowledge proposal '${existing.proposalId}' can only be approved by owner '@${bot.ownerMemberId}'`,
           );
         }
+        hasMemberKnowledgeProposal = true;
       }
       validated.push({
         existing,
@@ -3693,6 +3733,15 @@ export class BotRuntime {
           parsed.scope === "member"
             ? `knowledge/members/${parsed.memberId}/${parsed.relPath.slice("knowledge/".length)}`
             : parsed.relPath,
+      });
+    }
+
+    if (hasMemberKnowledgeProposal) {
+      resolveKnowledgeActor({
+        roster: this.getRosterMembers(),
+        actorMemberId: input.actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+        requireNonEmptyActor: true,
       });
     }
 
