@@ -141,15 +141,10 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotKnowledgePanel } from "../client/bot-knowledge-panel.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
-import {
-  getTeamCollabHostEntry,
-  registerTeamCollabHost,
-  resetTeamCollabHostRegistry,
-} from "../client/host-registry.js";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
 import {
   DEFAULT_BOT_KNOWLEDGE_POLICY,
-  teamCollabBotsKnowledgeListRpc,
   type BotDefinition,
   type BotKnowledgeDocSummary,
 } from "../shared/contracts.js";
@@ -339,7 +334,6 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
     const readCalls: Array<Record<string, unknown>> = [];
     const saveCalls: Array<Record<string, unknown>> = [];
     const deleteCalls: Array<Record<string, unknown>> = [];
-    const listCalls: Array<Record<string, unknown>> = [];
 
     const reg = registerTeamCollabHost({
       hostId: "m4",
@@ -354,10 +348,6 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
       },
       openUsageScreen: () => {},
       openSettingsScreen: () => {},
-      listBotKnowledge: async (input) => {
-        listCalls.push(input as unknown as Record<string, unknown>);
-        return { scope: null, scopeId: null, knowledgeDocs: [] };
-      },
       readBotKnowledge: async (input) => {
         readCalls.push(input as unknown as Record<string, unknown>);
         return {
@@ -553,18 +543,6 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
       }),
     );
 
-    // Verify host-registry preserves listBotKnowledge
-    await expect(
-      getTeamCollabHostEntry("m4")?.listBotKnowledge?.({
-        botId: "team-bot-1",
-        scope: "team",
-        scopeId: "core",
-        actorMemberId: "alice",
-      }),
-    ).resolves.toMatchObject({ knowledgeDocs: [] });
-    expect(listCalls[0]).toEqual(expect.objectContaining({ scope: "team", scopeId: "core" }));
-    expect(teamCollabBotsKnowledgeListRpc.name).toBe("team_collab.bots.knowledge_list.request");
-
     await act(async () => renderer.unmount());
   });
 
@@ -715,8 +693,18 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
       "1",
     );
 
-    // Clearing hubGroupId removes it cleanly
+    // Clearing hubGroupId removes it cleanly (simulate host settings subscription push before clearing)
     settingsMockState.values.teamMetadata = { core: { hubGroupId: 42 } };
+    await act(async () => {
+      renderer.update(
+        React.createElement(TeamCollabSettingsScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "web" },
+          onOpenUsage: () => {},
+        }),
+      );
+    });
     settingsMockState.save.mockClear();
     await act(async () => {
       coreHubInput.props.onChangeText("");

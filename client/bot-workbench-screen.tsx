@@ -1345,6 +1345,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   };
 
+  const knowledgeOwnerTeams = useMemo(() => {
+    const members = hostEntry?.latestSnapshot?.members;
+    const ownerMemberId = brain?.bot?.ownerMemberId;
+    if (!members || members.length === 0 || !ownerMemberId) {
+      return undefined;
+    }
+    const ownerKey = ownerMemberId.trim().toLowerCase();
+    const owner = members.find((m) => m.id.trim().toLowerCase() === ownerKey);
+    return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
+  }, [brain?.bot?.ownerMemberId, hostEntry?.latestSnapshot?.members]);
+
   const handlePopOutTasksScreen = useCallback(() => {
     openHostBotTasks({
       hostId: targetHostId || resolvedHostId,
@@ -2817,16 +2828,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         return { label: t("bots.tabRuntime"), icon: "Clock" as const, badge: 0 };
     }
   };
-
-  const knowledgeOwnerTeams =
-    hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
-      ? (() => {
-          const owner = hostEntry.latestSnapshot.members.find(
-            (m) => m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
-          );
-          return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
-        })()
-      : undefined;
 
   const renderSettingsContent = () => {
     if (settingsSection === "general") {

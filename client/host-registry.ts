@@ -54,8 +54,6 @@ import type {
   BotWorkbenchInspectorTab,
   TeamCollabBotsKnowledgeDeleteInput,
   TeamCollabBotsKnowledgeDeleteOutput,
-  TeamCollabBotsKnowledgeListInput,
-  TeamCollabBotsKnowledgeListOutput,
   TeamCollabBotsKnowledgeReadInput,
   TeamCollabBotsKnowledgeReadOutput,
   TeamCollabBotsKnowledgeSaveInput,
@@ -370,9 +368,6 @@ export interface TeamCollabHostEntry {
   ): Promise<TeamCollabBotsSkillFileDeleteOutput>;
   getBotProfile?(input: TeamCollabBotsProfileGetInput): Promise<TeamCollabBotsProfileGetOutput>;
   saveBotProfile?(input: TeamCollabBotsProfileSaveInput): Promise<TeamCollabBotsProfileSaveOutput>;
-  listBotKnowledge?(
-    input: TeamCollabBotsKnowledgeListInput,
-  ): Promise<TeamCollabBotsKnowledgeListOutput>;
   readBotKnowledge?(
     input: TeamCollabBotsKnowledgeReadInput,
   ): Promise<TeamCollabBotsKnowledgeReadOutput>;
@@ -632,9 +627,6 @@ export interface RegisterTeamCollabHostInput {
   ): Promise<TeamCollabBotsSkillFileDeleteOutput>;
   getBotProfile?(input: TeamCollabBotsProfileGetInput): Promise<TeamCollabBotsProfileGetOutput>;
   saveBotProfile?(input: TeamCollabBotsProfileSaveInput): Promise<TeamCollabBotsProfileSaveOutput>;
-  listBotKnowledge?(
-    input: TeamCollabBotsKnowledgeListInput,
-  ): Promise<TeamCollabBotsKnowledgeListOutput>;
   readBotKnowledge?(
     input: TeamCollabBotsKnowledgeReadInput,
   ): Promise<TeamCollabBotsKnowledgeReadOutput>;
@@ -1087,7 +1079,6 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.deleteBotSkillFile ? { deleteBotSkillFile: entry.deleteBotSkillFile } : {}),
     ...(entry.getBotProfile ? { getBotProfile: entry.getBotProfile } : {}),
     ...(entry.saveBotProfile ? { saveBotProfile: entry.saveBotProfile } : {}),
-    ...(entry.listBotKnowledge ? { listBotKnowledge: entry.listBotKnowledge } : {}),
     ...(entry.readBotKnowledge ? { readBotKnowledge: entry.readBotKnowledge } : {}),
     ...(entry.readBotProgressReport ? { readBotProgressReport: entry.readBotProgressReport } : {}),
     ...(entry.saveBotKnowledge ? { saveBotKnowledge: entry.saveBotKnowledge } : {}),
@@ -1636,7 +1627,6 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.getBotProfile ? { getBotProfile: (i) => input.getBotProfile!(i) } : {}),
     ...(input.saveBotProfile ? { saveBotProfile: (i) => input.saveBotProfile!(i) } : {}),
-    ...(input.listBotKnowledge ? { listBotKnowledge: (i) => input.listBotKnowledge!(i) } : {}),
     ...(input.readBotKnowledge ? { readBotKnowledge: (i) => input.readBotKnowledge!(i) } : {}),
     ...(input.readBotProgressReport
       ? { readBotProgressReport: (i) => input.readBotProgressReport!(i) }

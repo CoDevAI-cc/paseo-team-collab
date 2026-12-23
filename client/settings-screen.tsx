@@ -982,30 +982,46 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     return rpcPolicies;
   }, [rpcPolicies, settings]);
 
+  const settingsStatus = settings.status;
+  const settingsHostAdminMemberIds =
+    settings.status === "ready" ? settings.values.hostAdminMemberIds : undefined;
+  const settingsTeamMetadata =
+    settings.status === "ready" ? settings.values.teamMetadata : undefined;
+
   const effectiveHostAdminMemberIds = useMemo(
     () =>
-      settings.status === "ready"
-        ? (settings.values.hostAdminMemberIds ?? [])
+      settingsStatus === "ready"
+        ? (settingsHostAdminMemberIds ?? [])
         : (rpcPolicies?.hostAdminMemberIds ?? []),
-    [rpcPolicies?.hostAdminMemberIds, settings],
+    [rpcPolicies?.hostAdminMemberIds, settingsHostAdminMemberIds, settingsStatus],
   );
 
   const effectiveTeamMetadata = useMemo(
-    () => (settings.status === "ready" ? (settings.values.teamMetadata ?? {}) : {}),
-    [settings],
+    () => (settingsStatus === "ready" ? (settingsTeamMetadata ?? {}) : {}),
+    [settingsStatus, settingsTeamMetadata],
   );
 
   useEffect(() => {
-    if (settings.status !== "ready") return;
+    if (settingsStatus !== "ready") return;
     const nextDrafts: Record<string, string> = {};
-    Object.entries(settings.values.teamMetadata ?? {}).forEach(([slug, entry]) => {
+    Object.entries(settingsTeamMetadata ?? {}).forEach(([slug, entry]) => {
       if (entry?.hubGroupId !== undefined) {
         nextDrafts[slug] = String(entry.hubGroupId);
       }
     });
-    setHubGroupDrafts(nextDrafts);
-    setHubGroupErrors({});
-  }, [settings]);
+    setHubGroupDrafts((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(nextDrafts);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((key) => prev[key] === nextDrafts[key])
+      ) {
+        return prev;
+      }
+      return nextDrafts;
+    });
+    setHubGroupErrors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [settingsStatus, settingsTeamMetadata]);
 
   useEffect(() => {
     const memberVal = effectivePolicies.dailyMemberBudgetUsd ?? 0;

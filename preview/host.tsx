@@ -1525,15 +1525,6 @@ export function initShowcaseHostRegistry(): void {
         markdown: input.markdown,
         updatedAt: new Date().toISOString(),
       }),
-      listBotKnowledge: async (input) => {
-        const brain = buildShowcaseBotBrain(input.botId ?? "release-conductor");
-        return {
-          scope: input.scope ?? null,
-          scopeId: input.scopeId ?? null,
-          knowledgeDocs: brain.knowledgeDocs ?? SHOWCASE_BOT_KNOWLEDGE_DOCS,
-          writableKnowledgeTargets: brain.writableKnowledgeTargets,
-        };
-      },
       readBotKnowledge: async (input) => {
         const hit = SHOWCASE_BOT_KNOWLEDGE_DOCS.find(
           (d) =>

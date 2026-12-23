@@ -57,6 +57,16 @@ function makeTargetKey(scope: BotKnowledgeScope, scopeId: string | null | undefi
   return `${scope}:${scopeId ?? ""}`;
 }
 
+function pickDefaultTarget(
+  targets: readonly BotKnowledgeTarget[],
+  botId: string,
+): BotKnowledgeTarget {
+  const botTarget = targets.find((item) => item.scope === "bot");
+  if (botTarget) return botTarget;
+  if (targets.length > 0) return targets[0]!;
+  return { scope: "bot", scopeId: botId };
+}
+
 function sortDocsWithinScope(
   scope: BotKnowledgeScope,
   docs: readonly BotKnowledgeDocSummary[],
@@ -113,14 +123,7 @@ export function BotKnowledgePanel({
     return canEdit ? [{ scope: "bot", scopeId: bot.id }] : [];
   }, [bot.id, canEdit, writableKnowledgeTargets]);
 
-  const pickDefaultTarget = (targets: readonly BotKnowledgeTarget[]): BotKnowledgeTarget => {
-    const botTarget = targets.find((item) => item.scope === "bot");
-    if (botTarget) return botTarget;
-    if (targets.length > 0) return targets[0]!;
-    return { scope: "bot", scopeId: bot.id };
-  };
-
-  const defaultTarget = pickDefaultTarget(resolvedWritableTargets);
+  const defaultTarget = pickDefaultTarget(resolvedWritableTargets, bot.id);
   const [docScope, setDocScope] = useState<BotKnowledgeScope>(defaultTarget.scope);
   const [docScopeId, setDocScopeId] = useState<string | null>(defaultTarget.scopeId);
   const [docPath, setDocPath] = useState("");
@@ -144,9 +147,12 @@ export function BotKnowledgePanel({
     setIncludeTeam(policy.includeTeamKnowledge ?? true);
     setIncludeMember(policy.includeMemberKnowledge ?? true);
     setTeamSlugs(normalizeBotKnowledgeTeamSlugs(policy.teamSlugs ?? []));
+  }, [bot.id, bot.knowledgePolicy]);
+
+  useEffect(() => {
     if (prevBotIdRef.current !== bot.id) {
       prevBotIdRef.current = bot.id;
-      const nextDefault = pickDefaultTarget(resolvedWritableTargets);
+      const nextDefault = pickDefaultTarget(resolvedWritableTargets, bot.id);
       setDocScope(nextDefault.scope);
       setDocScopeId(nextDefault.scopeId);
       setDocPath("");
@@ -155,7 +161,7 @@ export function BotKnowledgePanel({
       setPromoteProposal(null);
       setResetNonce((n) => n + 1);
     }
-  }, [bot.id, bot.knowledgePolicy]);
+  }, [bot.id, resolvedWritableTargets]);
 
   useEffect(() => {
     if (resolvedWritableTargets.length === 0) return;
@@ -163,11 +169,11 @@ export function BotKnowledgePanel({
       (target) => target.scope === docScope && (target.scopeId ?? null) === (docScopeId ?? null),
     );
     if (!stillValid) {
-      const nextDefault = pickDefaultTarget(resolvedWritableTargets);
+      const nextDefault = pickDefaultTarget(resolvedWritableTargets, bot.id);
       setDocScope(nextDefault.scope);
       setDocScopeId(nextDefault.scopeId);
     }
-  }, [docScope, docScopeId, resolvedWritableTargets]);
+  }, [bot.id, docScope, docScopeId, resolvedWritableTargets]);
 
   const resolvedOwnerTeams = useMemo(() => {
     if (ownerTeams !== undefined) {
