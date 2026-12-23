@@ -37,6 +37,7 @@ import {
 } from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
+import type { RoutingFailoverManager } from "./routing-failover.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -139,6 +140,7 @@ export interface BotSchedulerOptions {
   botTaskService?: BotTaskService;
   usageLedger?: UsageLedger;
   botNotifier?: BotNotifier;
+  routingFailover?: RoutingFailoverManager;
   getHostId: () => string;
   onTick?: (paseo: PaseoApi | null, nowMs: number) => void | Promise<void>;
 }
@@ -691,6 +693,7 @@ export class BotScheduler {
               currentBot,
               activeSchedule,
               paseo,
+              { triggerSource: "scheduled" },
             );
           } catch (resolveErr) {
             if (useDedicated) {
@@ -729,6 +732,7 @@ export class BotScheduler {
             threadId: resolvedThreadId,
             strictThreadId: true,
             alreadyPersisted: true,
+            triggerSource: "scheduled",
           });
           if (sent.threadId) {
             wokenThreadIds.add(sent.threadId);
@@ -930,6 +934,7 @@ export class BotScheduler {
           await this.botRuntime.sendAutomatedMessage(batch.bot.id, lines.join("\n"), paseo, {
             threadId: batch.targetThreadId,
             strictThreadId: true,
+            triggerSource: "background",
           });
           for (const task of claimed) {
             this.memoryStore.appendTaskEvent({
@@ -1109,7 +1114,9 @@ export class BotScheduler {
             delivery: "dedicated" | "primary";
           };
           try {
-            target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo);
+            target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo, {
+              triggerSource: "background",
+            });
           } catch (resolveErr) {
             if (useDedicated) {
               dedicatedResolveFailed = true;
@@ -1146,6 +1153,7 @@ export class BotScheduler {
             threadId: resolvedThreadId,
             strictThreadId: true,
             alreadyPersisted: true,
+            triggerSource: "background",
           });
           if (sent.agentId !== resolvedAgentId || sent.threadId !== resolvedThreadId) {
             this.memoryStore.patchTriggerRunDispatch(runId, {
