@@ -72,6 +72,7 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_BOT_TASK_DECISIONS,
   SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
   SHOWCASE_HOSTS,
   SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_ONE_LINE_BOT_CREATE,
@@ -1209,6 +1210,7 @@ export function initShowcaseHostRegistry(): void {
               input.allowedDelegateBotIds,
               botId,
             ),
+            ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
             createdAt: now,
             updatedAt: now,
           },
@@ -1242,19 +1244,30 @@ export function initShowcaseHostRegistry(): void {
         const nextGuardrails = input.guardrails
           ? { ...base.bot.guardrails, ...input.guardrails }
           : base.bot.guardrails;
+        let nextRoutingPolicy = base.bot.routingPolicy;
+        if (input.routingPolicy === null) {
+          nextRoutingPolicy = undefined;
+        } else if (input.routingPolicy !== undefined) {
+          nextRoutingPolicy = input.routingPolicy;
+        }
+        const nextBot = {
+          ...base.bot,
+          name: input.name ?? base.bot.name,
+          scope: nextScope,
+          teamSlug: nextTeamSlug,
+          guardrails: nextGuardrails,
+          hidden: nextHidden,
+          isPrimaryPersonalBot: nextPrimary,
+          allowedDelegateBotIds: nextAllowed,
+          ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        if (input.routingPolicy === null) {
+          delete nextBot.routingPolicy;
+        }
         const saved = upsertPreviewBot({
           ...base,
-          bot: {
-            ...base.bot,
-            name: input.name ?? base.bot.name,
-            scope: nextScope,
-            teamSlug: nextTeamSlug,
-            guardrails: nextGuardrails,
-            hidden: nextHidden,
-            isPrimaryPersonalBot: nextPrimary,
-            allowedDelegateBotIds: nextAllowed,
-            updatedAt: new Date().toISOString(),
-          },
+          bot: nextBot,
         });
         if ((nextGuardrails.taskAutoArchiveHours ?? null) !== prevAutoArchiveHours) {
           refreshPreviewThreadSummariesForBot(base.bot.id);
@@ -2584,6 +2597,7 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
         }
       : {}),
     "team-collab": {
+      modelRouting: SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
       soundAlerts: {
         shortTaskMaxMs: 30_000,
         shortTaskMode: "subtle",
