@@ -2098,7 +2098,7 @@ export const SHOWCASE_BOT_SKILLS: BotSkillSummary[] = [
 
 export const SHOWCASE_BOT_KNOWLEDGE_DOCS = [
   {
-    scope: "shared" as const,
+    scope: "host" as const,
     relPath: "knowledge/release-policy.md",
     title: "Acme Release Policy",
     whenToUse: "Before tagging a release or promoting staging builds",

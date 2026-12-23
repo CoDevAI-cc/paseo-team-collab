@@ -83,11 +83,11 @@ import {
   canMemberEditBot,
   canMemberViewBot,
   classifyMemoryRelPath,
+  cloneDefaultBotKnowledgePolicy,
   computeDedicatedEventThreadId,
   computeThreadAutoArchiveAt,
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
-  DEFAULT_BOT_KNOWLEDGE_POLICY,
   DEFAULT_BOT_MEMORY_POLICY,
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   deriveBotTaskThreadLifecycleState,
@@ -106,6 +106,7 @@ import {
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  normalizeBotKnowledgeScope,
   parseAgentRoutingMetadata,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
@@ -142,6 +143,7 @@ import {
   type BotInboxActivityKind,
   type BotInboxNeedsInputItem,
   type BotKnowledgeDocSummary,
+  type BotKnowledgeScopeInput,
   type BotMcpServerEntry,
   type BotProfileScope,
   type BotRuntimeStatus,
@@ -2664,7 +2666,7 @@ export class BotRuntime {
         ? { thinkingOptionId: input.thinkingOptionId.trim() }
         : {}),
       memoryPolicy: input.memoryPolicy ?? { ...DEFAULT_BOT_MEMORY_POLICY },
-      knowledgePolicy: input.knowledgePolicy ?? { ...DEFAULT_BOT_KNOWLEDGE_POLICY },
+      knowledgePolicy: input.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy(),
       mcpBindings: input.mcpBindings ?? [],
       enabledHostSkillIds: input.enabledHostSkillIds ?? [],
       enabledBuiltinToolGroups:
@@ -2873,8 +2875,8 @@ export class BotRuntime {
       ...(nextModel ? { model: nextModel } : {}),
       ...(nextThinkingOptionId ? { thinkingOptionId: nextThinkingOptionId } : {}),
       memoryPolicy: input.memoryPolicy ?? existing.memoryPolicy,
-      knowledgePolicy: input.knowledgePolicy ??
-        existing.knowledgePolicy ?? { ...DEFAULT_BOT_KNOWLEDGE_POLICY },
+      knowledgePolicy:
+        input.knowledgePolicy ?? existing.knowledgePolicy ?? cloneDefaultBotKnowledgePolicy(),
       mcpBindings: input.mcpBindings ?? existing.mcpBindings,
       enabledHostSkillIds: input.enabledHostSkillIds ?? existing.enabledHostSkillIds,
       enabledBuiltinToolGroups: input.enabledBuiltinToolGroups ?? existing.enabledBuiltinToolGroups,
@@ -8351,9 +8353,17 @@ export class BotRuntime {
     };
   }
 
-  readKnowledge(input: TeamCollabBotsKnowledgeReadInput) {
+  readKnowledge(
+    input: Omit<TeamCollabBotsKnowledgeReadInput, "scope"> & { scope: BotKnowledgeScopeInput },
+  ) {
+    const scope = normalizeBotKnowledgeScope(input.scope);
+    if (scope === "team" || scope === "member") {
+      throw new Error(
+        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
+      );
+    }
     let bot: BotDefinition | null = null;
-    if (input.scope === "bot") {
+    if (scope === "bot") {
       if (!input.botId) {
         throw new Error("botId is required for bot-scoped knowledge");
       }
@@ -8370,13 +8380,14 @@ export class BotRuntime {
     }
     const normalized = normalizeKnowledgeRelPath(input.relPath);
     const loaded = this.botStore.readKnowledgeDoc(
-      input.scope,
+      scope,
       normalized,
-      input.scope === "bot" ? bot?.id : undefined,
+      scope === "bot" ? bot?.id : input.scopeId,
     );
     return {
       found: loaded !== null,
-      scope: input.scope,
+      scope,
+      scopeId: loaded?.scopeId ?? (scope === "bot" ? (bot?.id ?? null) : null),
       relPath: normalized,
       title: loaded?.title ?? normalized,
       whenToUse: loaded?.whenToUse ?? "",
@@ -8386,7 +8397,7 @@ export class BotRuntime {
   }
 
   private resolveKnowledgeMutationBot(
-    scope: "shared" | "bot",
+    scope: "host" | "bot",
     botId: string | undefined,
     actorMemberId: string,
   ): BotDefinition | null {
@@ -8422,30 +8433,46 @@ export class BotRuntime {
     return null;
   }
 
-  saveKnowledge(input: TeamCollabBotsKnowledgeSaveInput) {
-    const bot = this.resolveKnowledgeMutationBot(input.scope, input.botId, input.actorMemberId);
+  saveKnowledge(
+    input: Omit<TeamCollabBotsKnowledgeSaveInput, "scope"> & { scope: BotKnowledgeScopeInput },
+  ) {
+    const scope = normalizeBotKnowledgeScope(input.scope);
+    if (scope === "team" || scope === "member") {
+      throw new Error(
+        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
+      );
+    }
+    const bot = this.resolveKnowledgeMutationBot(scope, input.botId, input.actorMemberId);
     const doc = this.botStore.writeKnowledgeDoc(
-      input.scope,
+      scope,
       input.relPath,
       input.content,
-      input.scope === "bot" ? bot?.id : undefined,
+      scope === "bot" ? bot?.id : input.scopeId,
     );
     const knowledgeDocs = bot
       ? this.listAllLocalKnowledgeDocs(bot.id)
-      : this.botStore.listSharedKnowledge();
+      : this.botStore.listHostKnowledge();
     return { ok: true, doc, knowledgeDocs };
   }
 
-  deleteKnowledge(input: TeamCollabBotsKnowledgeDeleteInput) {
-    const bot = this.resolveKnowledgeMutationBot(input.scope, input.botId, input.actorMemberId);
+  deleteKnowledge(
+    input: Omit<TeamCollabBotsKnowledgeDeleteInput, "scope"> & { scope: BotKnowledgeScopeInput },
+  ) {
+    const scope = normalizeBotKnowledgeScope(input.scope);
+    if (scope === "team" || scope === "member") {
+      throw new Error(
+        `Knowledge scope '${scope}' is not enabled in runtime yet (deferred to PR-2)`,
+      );
+    }
+    const bot = this.resolveKnowledgeMutationBot(scope, input.botId, input.actorMemberId);
     const deleted = this.botStore.deleteKnowledgeDoc(
-      input.scope,
+      scope,
       input.relPath,
-      input.scope === "bot" ? bot?.id : undefined,
+      scope === "bot" ? bot?.id : input.scopeId,
     );
     const knowledgeDocs = bot
       ? this.listAllLocalKnowledgeDocs(bot.id)
-      : this.botStore.listSharedKnowledge();
+      : this.botStore.listHostKnowledge();
     return { ok: true, deleted, knowledgeDocs };
   }
 

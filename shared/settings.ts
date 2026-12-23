@@ -341,6 +341,7 @@ import {
   isValidSimpleCronExpr,
   makeBotDockKey,
   MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  MEMBER_ID_PATTERN,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
@@ -349,10 +350,13 @@ import {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  TEAM_SLUG_PATTERN,
   teamBotsSettings,
   TeamBotsSettingsSchema,
   teamMcpRegistrySettings,
   TeamMcpRegistrySettingsSchema,
+  TeamMemberIdSchema,
+  TeamSlugSchema,
   TextOptimizeFieldKindSchema,
   type BotAvatar,
   type BotAvatarPresetId,
@@ -380,6 +384,7 @@ import {
   type ManagedBotMetadata,
   type TeamBotsSettings,
   type TeamMcpRegistrySettings,
+  type TeamSlug,
   type TextOptimizeFieldKind,
 } from "./bots.js";
 import { cloneDefaultDecisionProxyPolicy, DecisionProxyPolicySchema } from "./decision-proxy.js";
@@ -442,6 +447,7 @@ export {
   isValidSimpleCronExpr,
   makeBotDockKey,
   MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  MEMBER_ID_PATTERN,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
@@ -450,10 +456,13 @@ export {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  TEAM_SLUG_PATTERN,
   teamBotsSettings,
   TeamBotsSettingsSchema,
   teamMcpRegistrySettings,
   TeamMcpRegistrySettingsSchema,
+  TeamMemberIdSchema,
+  TeamSlugSchema,
   TextOptimizeFieldKindSchema,
   type BotAvatar,
   type BotAvatarPresetId,
@@ -481,6 +490,7 @@ export {
   type ManagedBotMetadata,
   type TeamBotsSettings,
   type TeamMcpRegistrySettings,
+  type TeamSlug,
   type TextOptimizeFieldKind,
 };
 
@@ -666,20 +676,7 @@ export const SYSTEM_BOT_MEMBER_ID = "system-bot" as const;
 export const SYSTEM_BOT_DEFAULT_NAME = "System Bot" as const;
 export const SYSTEM_BOT_DEFAULT_EMAIL = "system-bot@paseo.local" as const;
 
-export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-export const TEAM_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const LINEAGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-
-export const TeamMemberIdSchema = z
-  .string()
-  .trim()
-  .regex(MEMBER_ID_PATTERN, "Member ID must match /^[a-z0-9][a-z0-9._-]{0,63}$/");
-
-export const TeamSlugSchema = z
-  .string()
-  .trim()
-  .regex(TEAM_SLUG_PATTERN, "Team slug must match /^[a-z0-9][a-z0-9._-]{0,31}$/");
-export type TeamSlug = z.infer<typeof TeamSlugSchema>;
 
 export const WorkspaceOwnerKindSchema = z.enum(["member", "bot"]);
 export type WorkspaceOwnerKind = z.infer<typeof WorkspaceOwnerKindSchema>;
@@ -774,6 +771,13 @@ export type TeamMemberProfile = Omit<z.infer<typeof TeamMemberProfileSchema>, "t
 };
 export type TeamMemberProfileInput = z.input<typeof TeamMemberProfileSchema>;
 
+export const TeamMetadataEntrySchema = z.object({
+  displayName: z.string().trim().min(1).max(80).optional().catch(undefined),
+  description: z.string().trim().max(400).optional().catch(undefined),
+  hubGroupId: z.number().int().positive().optional().catch(undefined),
+});
+export type TeamMetadataEntry = z.infer<typeof TeamMetadataEntrySchema>;
+
 export const TeamCollabPoliciesSchema = z.object({
   enforceWorktreeOnCreate: z.boolean().default(true),
   blockUnclaimedGitCommitPush: z.boolean().default(true),
@@ -789,6 +793,7 @@ export const TeamCollabPoliciesSchema = z.object({
     .min(0)
     .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
     .optional(),
+  hostAdminMemberIds: z.array(TeamMemberIdSchema).max(64).optional(),
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
@@ -850,6 +855,15 @@ export const TeamCollabSettingsSchema = z.object({
   modelRouting: HostModelRoutingSettingsSchema.catch(() =>
     cloneDefaultHostModelRoutingSettings(),
   ).default(() => cloneDefaultHostModelRoutingSettings()),
+  hostAdminMemberIds: z
+    .array(TeamMemberIdSchema)
+    .max(64)
+    .catch(() => [])
+    .default(() => []),
+  teamMetadata: z
+    .record(TeamSlugSchema, TeamMetadataEntrySchema)
+    .catch(() => ({}))
+    .default(() => ({})),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -870,6 +884,8 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   modelsDevPriceOverrides: [],
   botThreadTaskAutoArchiveHours: DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   modelRouting: cloneDefaultHostModelRoutingSettings(),
+  hostAdminMemberIds: [],
+  teamMetadata: {},
 };
 
 export const teamCollabSettings = defineSettings({
