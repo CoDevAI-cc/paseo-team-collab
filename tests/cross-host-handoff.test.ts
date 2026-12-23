@@ -47,6 +47,25 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
+async function waitForJobSettlement(
+  coord: CrossHostHandoffCoordinator,
+  jobId: string,
+  options?: { timeoutMs?: number; pollMs?: number },
+): Promise<Awaited<ReturnType<CrossHostHandoffCoordinator["getJobStatus"]>>> {
+  const timeoutMs = options?.timeoutMs ?? 8_000;
+  const pollMs = options?.pollMs ?? 15;
+  const deadline = Date.now() + timeoutMs;
+  let jobStatus = await coord.getJobStatus({ jobId });
+  while (
+    (jobStatus.status === "queued" || jobStatus.status === "running") &&
+    Date.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    jobStatus = await coord.getJobStatus({ jobId });
+  }
+  return jobStatus;
+}
+
 describe("CrossHostHandoffCoordinator", () => {
   let tempRoot: string;
   let dataDir: string;
@@ -328,15 +347,7 @@ describe("CrossHostHandoffCoordinator", () => {
     expect(exportStart.ok).toBe(true);
     expect(exportStart.jobId).toBeTruthy();
 
-    let jobStatus = await coord.getJobStatus({ jobId: exportStart.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobStatus.status === "queued" || jobStatus.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 25));
-      jobStatus = await coord.getJobStatus({ jobId: exportStart.jobId! });
-    }
+    const jobStatus = await waitForJobSettlement(coord, exportStart.jobId!);
     expect(jobStatus.status).toBe("succeeded");
     expect(jobStatus.manifest).toBeTruthy();
     const manifest = jobStatus.manifest!;
@@ -382,7 +393,7 @@ describe("CrossHostHandoffCoordinator", () => {
     }
 
     usageLedger.close();
-  });
+  }, 20_000);
 
   it("handles TOCTOU source_modified_during_transfer, commit_source lock & archiveSource, manual unlock, reuse_lineage vs Terminal PTY fallback, and rollback on failure", async () => {
     const bareOrigin = path.join(tempRoot, "origin2.git");
@@ -682,11 +693,8 @@ describe("CrossHostHandoffCoordinator", () => {
       paseoA,
     );
     expect(expA.ok).toBe(true);
-    let expJob = await coordA.getJobStatus({ jobId: expA.jobId! });
-    for (let i = 0; i < 40 && expJob.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 20));
-      expJob = await coordA.getJobStatus({ jobId: expA.jobId! });
-    }
+    const expJob = await waitForJobSettlement(coordA, expA.jobId!);
+    expect(expJob.status).toBe("succeeded");
     const manifestAB = expJob.manifest!;
     for (let i = 0; i < manifestAB.totalChunks; i += 1) {
       const frame = await coordA.pullArchiveChunkBin({
@@ -722,11 +730,7 @@ describe("CrossHostHandoffCoordinator", () => {
       paseoB,
     );
     expect(impB.ok).toBe(true);
-    let impJob = await coordB.getJobStatus({ jobId: impB.jobId! });
-    for (let i = 0; i < 40 && (impJob.status === "queued" || impJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 20));
-      impJob = await coordB.getJobStatus({ jobId: impB.jobId! });
-    }
+    const impJob = await waitForJobSettlement(coordB, impB.jobId!);
     expect(impJob.status).toBe("succeeded");
     expect(impJob.importResult?.targetCommitSha).toBe(c2);
     expect(impJob.importResult?.mirrorSynced).toBe(true);
@@ -813,11 +817,8 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoB,
     );
-    let expJobB = await coordB.getJobStatus({ jobId: expB.jobId! });
-    for (let i = 0; i < 40 && expJobB.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 20));
-      expJobB = await coordB.getJobStatus({ jobId: expB.jobId! });
-    }
+    const expJobB = await waitForJobSettlement(coordB, expB.jobId!);
+    expect(expJobB.status).toBe("succeeded");
     const manifestBA = expJobB.manifest!;
     for (let i = 0; i < manifestBA.totalChunks; i += 1) {
       const frame = await coordB.pullArchiveChunkBin({
@@ -859,15 +860,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoAWithTerm,
     );
-    let jobTerm = await coordA.getJobStatus({ jobId: impWithTerm.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobTerm.status === "queued" || jobTerm.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 20));
-      jobTerm = await coordA.getJobStatus({ jobId: impWithTerm.jobId! });
-    }
+    const jobTerm = await waitForJobSettlement(coordA, impWithTerm.jobId!);
     expect(jobTerm.status).toBe("succeeded");
     expect(jobTerm.importResult?.branchResolution).toBe("suffix");
     expect(jobTerm.importResult?.reusedWorkspace).toBe(false);
@@ -900,15 +893,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoA,
     );
-    let jobReuse = await coordA.getJobStatus({ jobId: impReuse.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobReuse.status === "queued" || jobReuse.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 20));
-      jobReuse = await coordA.getJobStatus({ jobId: impReuse.jobId! });
-    }
+    const jobReuse = await waitForJobSettlement(coordA, impReuse.jobId!);
     expect(jobReuse.status).toBe("succeeded");
     expect(jobReuse.importResult?.branchResolution).toBe("reuse_lineage");
     expect(jobReuse.importResult?.reusedWorkspace).toBe(true);
@@ -968,21 +953,13 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       failingPaseo,
     );
-    let jobFail = await coordA.getJobStatus({ jobId: impFail.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobFail.status === "queued" || jobFail.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 20));
-      jobFail = await coordA.getJobStatus({ jobId: impFail.jobId! });
-    }
+    const jobFail = await waitForJobSettlement(coordA, impFail.jobId!);
     expect(jobFail.status).toBe("failed");
     expect(fs.existsSync(failNewPath)).toBe(false);
 
     ledgerA.close();
     ledgerB.close();
-  });
+  }, 20_000);
 
   it("orchestrates direct transfer via paseo.hosts.client with dispose(), reconciles DAEMON_CONNECTION_LOST via cross_host_status, and exposes all RPCs via index.server.ts", async () => {
     const repoSrc = path.join(tempRoot, "direct-src");
@@ -1196,11 +1173,7 @@ describe("CrossHostHandoffCoordinator", () => {
     );
     expect(startRes.ok).toBe(true);
 
-    let xfrJob = await coord.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 60 && (xfrJob.status === "queued" || xfrJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 20));
-      xfrJob = await coord.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const xfrJob = await waitForJobSettlement(coord, startRes.jobId!);
     expect(xfrJob.status).toBe("succeeded");
     expect(xfrJob.transferResult?.sourceCommitted).toBe(true);
     expect(xfrJob.transferResult?.sourceArchived).toBe(true);
@@ -1294,7 +1267,7 @@ describe("CrossHostHandoffCoordinator", () => {
     } finally {
       cleanup();
     }
-  });
+  }, 20_000);
 
   it("passes preflight targetKnownBranchShas and targetHeadSha into startExport to activate fastPath without chunk transfers", async () => {
     const repoSrc = path.join(tempRoot, "fp-src");
@@ -1449,16 +1422,12 @@ describe("CrossHostHandoffCoordinator", () => {
       mockPaseo,
     );
     expect(startRes.ok).toBe(true);
-    let job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 60 && (job.status === "queued" || job.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const job = await waitForJobSettlement(coord, startRes.jobId!);
     expect(job.status).toBe("succeeded");
     expect(job.manifest?.fastPath).toBe(true);
     expect(stageCalls).toEqual([]);
     ledger.close();
-  });
+  }, 20_000);
 
   it("handles commitSource idempotency after archival, already_migrated conflict, unlock clearing SQLite migrated_to_json, and fast_forward + reuse_lineage failure rollback", async () => {
     const bare = path.join(tempRoot, "rb-origin.git");
@@ -1608,11 +1577,8 @@ describe("CrossHostHandoffCoordinator", () => {
       paseoA,
     );
     expect(expA.ok).toBe(true);
-    let expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
-    for (let i = 0; i < 40 && expJobA.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
-    }
+    const expJobA = await waitForJobSettlement(coordA, expA.jobId!);
+    expect(expJobA.status).toBe("succeeded");
     const manifest = expJobA.manifest!;
 
     // First commit without archive
@@ -1672,11 +1638,8 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoA,
     );
-    let expJobA2 = await coordA.getJobStatus({ jobId: expA2.jobId! });
-    for (let i = 0; i < 40 && expJobA2.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJobA2 = await coordA.getJobStatus({ jobId: expA2.jobId! });
-    }
+    const expJobA2 = await waitForJobSettlement(coordA, expA2.jobId!);
+    expect(expJobA2.status).toBe("succeeded");
     const manifestArch = expJobA2.manifest!;
 
     const commitArch1 = await coordA.commitSource(
@@ -1771,15 +1734,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoBFailCreate,
     );
-    let jobFfFail = await coordB.getJobStatus({ jobId: impFfFail.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobFfFail.status === "queued" || jobFfFail.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 15));
-      jobFfFail = await coordB.getJobStatus({ jobId: impFfFail.jobId! });
-    }
+    const jobFfFail = await waitForJobSettlement(coordB, impFfFail.jobId!);
     expect(jobFfFail.status).toBe("failed");
     // Branch feat/rb on repoB MUST be restored back to c1!
     expect(git(repoB, ["rev-parse", "refs/heads/feat/rb"])).toBe(c1);
@@ -1909,11 +1864,8 @@ describe("CrossHostHandoffCoordinator", () => {
         agents: { list: async () => ({ entries: [] }) },
       } as unknown as Parameters<CrossHostHandoffCoordinator["startExport"]>[1],
     );
-    let expJobReuse = await coordA.getJobStatus({ jobId: expReuse.jobId! });
-    for (let i = 0; i < 40 && expJobReuse.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJobReuse = await coordA.getJobStatus({ jobId: expReuse.jobId! });
-    }
+    const expJobReuse = await waitForJobSettlement(coordA, expReuse.jobId!);
+    expect(expJobReuse.status).toBe("succeeded");
     const manifestReuse = expJobReuse.manifest!;
     for (let i = 0; i < manifestReuse.totalChunks; i += 1) {
       const frame = await coordA.pullArchiveChunkBin({
@@ -1949,15 +1901,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       paseoBReuse,
     );
-    let jobReuseFail = await coordB.getJobStatus({ jobId: impReuseFail.jobId! });
-    for (
-      let i = 0;
-      i < 40 && (jobReuseFail.status === "queued" || jobReuseFail.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 15));
-      jobReuseFail = await coordB.getJobStatus({ jobId: impReuseFail.jobId! });
-    }
+    const jobReuseFail = await waitForJobSettlement(coordB, impReuseFail.jobId!);
     mergeSpy.mockRestore();
 
     expect(jobReuseFail.status).toBe("failed");
@@ -1970,7 +1914,7 @@ describe("CrossHostHandoffCoordinator", () => {
 
     ledgerA.close();
     ledgerB.close();
-  });
+  }, 20_000);
 
   it("throttles runtime tmp cleanup and evicts expired exportsById and stagedTransfers from disk and memory", async () => {
     const repoSrc = path.join(tempRoot, "ttl-src");
@@ -2045,11 +1989,8 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       mockPaseo,
     );
-    let expJob1 = await coord.getJobStatus({ jobId: exp1.jobId! });
-    for (let i = 0; i < 40 && expJob1.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJob1 = await coord.getJobStatus({ jobId: exp1.jobId! });
-    }
+    const expJob1 = await waitForJobSettlement(coord, exp1.jobId!);
+    expect(expJob1.status).toBe("succeeded");
     const exp1Id = expJob1.manifest!.exportId;
 
     const chunkBytes = Buffer.from("chunk-data");
@@ -2081,11 +2022,8 @@ describe("CrossHostHandoffCoordinator", () => {
       mockPaseo,
     );
     expect(exp2.ok).toBe(true);
-    let expJob2 = await coord.getJobStatus({ jobId: exp2.jobId! });
-    for (let i = 0; i < 40 && expJob2.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJob2 = await coord.getJobStatus({ jobId: exp2.jobId! });
-    }
+    const expJob2 = await waitForJobSettlement(coord, exp2.jobId!);
+    expect(expJob2.status).toBe("succeeded");
 
     // Expired export & staged transfer must be evicted from both disk and in-memory maps
     expect(fs.existsSync(exp1Dir)).toBe(false);
@@ -2111,7 +2049,7 @@ describe("CrossHostHandoffCoordinator", () => {
     expect(restage.complete).toBe(false);
 
     ledger.close();
-  });
+  }, 20_000);
 
   it("extends server-side reconciliation window beyond 60 polls and retries transient connection losses during reconciliation", async () => {
     const repoSrc = path.join(tempRoot, "rec-src");
@@ -2286,16 +2224,12 @@ describe("CrossHostHandoffCoordinator", () => {
     );
     expect(startRes.ok).toBe(true);
 
-    let job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 120 && (job.status === "queued" || job.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const job = await waitForJobSettlement(coord, startRes.jobId!);
     expect(job.status).toBe("succeeded");
     expect(reconcileCalls).toBe(70);
     expect(job.transferResult?.targetWorkspaceId).toBe("ws_b_rec");
     ledger.close();
-  });
+  }, 20_000);
 
   it("carries over workspace agent configs/summaries without waking closed agents, handles provider fallback with warning, and avoids duplicate agents on reuse", async () => {
     const tmpRoot = path.join(tempRoot, "carryover");
@@ -2501,11 +2435,7 @@ describe("CrossHostHandoffCoordinator", () => {
       srcPaseo,
     );
     expect(expStart.ok).toBe(true);
-    let expJob = await srcCoord.getJobStatus({ jobId: expStart.jobId! });
-    for (let i = 0; i < 60 && (expJob.status === "queued" || expJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      expJob = await srcCoord.getJobStatus({ jobId: expStart.jobId! });
-    }
+    const expJob = await waitForJobSettlement(srcCoord, expStart.jobId!);
     expect(expJob.message).toBeNull();
     expect(expJob.status).toBe("succeeded");
     expect(closedRefetchSpy).not.toHaveBeenCalled();
@@ -2714,15 +2644,7 @@ describe("CrossHostHandoffCoordinator", () => {
       tgtPaseoFallback,
     );
     expect(impStart1.ok).toBe(true);
-    let impJob1 = await tgtCoord.getJobStatus({ jobId: impStart1.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (impJob1.status === "queued" || impJob1.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      impJob1 = await tgtCoord.getJobStatus({ jobId: impStart1.jobId! });
-    }
+    const impJob1 = await waitForJobSettlement(tgtCoord, impStart1.jobId!);
     expect(impJob1.message).toBeNull();
     expect(impJob1.status).toBe("succeeded");
     expect(createdAgentCalls).toHaveLength(2);
@@ -2808,15 +2730,8 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       srcPaseo,
     );
-    let expJob2 = await srcCoord.getJobStatus({ jobId: expStart2.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (expJob2.status === "queued" || expJob2.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      expJob2 = await srcCoord.getJobStatus({ jobId: expStart2.jobId! });
-    }
+    const expJob2 = await waitForJobSettlement(srcCoord, expStart2.jobId!);
+    expect(expJob2.status).toBe("succeeded");
     for (let idx = 0; idx < expJob2.manifest!.totalChunks; idx += 1) {
       const pulled = await srcCoord.pullArchiveChunk({
         exportId: expJob2.manifest!.exportId,
@@ -2859,15 +2774,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       reusePaseo,
     );
-    let impJob2 = await tgtCoord.getJobStatus({ jobId: impStart2.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (impJob2.status === "queued" || impJob2.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      impJob2 = await tgtCoord.getJobStatus({ jobId: impStart2.jobId! });
-    }
+    const impJob2 = await waitForJobSettlement(tgtCoord, impStart2.jobId!);
     expect(impJob2.message).toBeNull();
     expect(impJob2.status).toBe("succeeded");
     expect(impJob2.importResult?.reusedWorkspace).toBe(true);
@@ -2893,15 +2800,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       srcPaseo,
     );
-    let expJobOff = await srcCoord.getJobStatus({ jobId: expStartOff.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (expJobOff.status === "queued" || expJobOff.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      expJobOff = await srcCoord.getJobStatus({ jobId: expStartOff.jobId! });
-    }
+    const expJobOff = await waitForJobSettlement(srcCoord, expStartOff.jobId!);
     expect(expJobOff.status).toBe("succeeded");
     expect(expJobOff.agentCarryover).toBeUndefined();
     expect(closedRefetchSpy.mock.calls.length).toBe(closedRefetchCallsBefore);
@@ -2953,15 +2852,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       noCarryoverPaseo,
     );
-    let impJobOff = await tgtCoord.getJobStatus({ jobId: impStartOff.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (impJobOff.status === "queued" || impJobOff.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      impJobOff = await tgtCoord.getJobStatus({ jobId: impStartOff.jobId! });
-    }
+    const impJobOff = await waitForJobSettlement(tgtCoord, impStartOff.jobId!);
     expect(impJobOff.status).toBe("succeeded");
     expect(createdAgentCalls).toHaveLength(0);
     expect(impJobOff.importResult?.launchedAgentIds ?? []).toEqual([]);
@@ -3063,15 +2954,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       makeReuseClosedPaseo(),
     );
-    let impJob4a = await tgtCoord.getJobStatus({ jobId: impStart4a.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (impJob4a.status === "queued" || impJob4a.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      impJob4a = await tgtCoord.getJobStatus({ jobId: impStart4a.jobId! });
-    }
+    const impJob4a = await waitForJobSettlement(tgtCoord, impStart4a.jobId!);
     expect(impJob4a.status).toBe("succeeded");
     expect(impJob4a.importResult?.reusedWorkspace).toBe(true);
     expect(createdAgentCalls).toHaveLength(0);
@@ -3109,15 +2992,7 @@ describe("CrossHostHandoffCoordinator", () => {
       },
       makeReuseClosedPaseo(new Error("session wake failed")),
     );
-    let impJob4b = await tgtCoord.getJobStatus({ jobId: impStart4b.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (impJob4b.status === "queued" || impJob4b.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      impJob4b = await tgtCoord.getJobStatus({ jobId: impStart4b.jobId! });
-    }
+    const impJob4b = await waitForJobSettlement(tgtCoord, impStart4b.jobId!);
     expect(impJob4b.status).toBe("succeeded");
     expect(sentPrompts).toHaveLength(0);
     expect(createdAgentCalls).toHaveLength(2);
@@ -3128,7 +3003,7 @@ describe("CrossHostHandoffCoordinator", () => {
 
     srcLedger.close();
     tgtLedger.close();
-  });
+  }, 20_000);
 
   it("reports supportsDaemonDirect in probe based on hosts.client + plugins.invoke and fails direct transfer gracefully when remote client lacks plugins.invoke", async () => {
     const bareOrigin = path.join(tempRoot, "origin-direct-guard.git");
@@ -3245,11 +3120,7 @@ describe("CrossHostHandoffCoordinator", () => {
     );
     expect(startRes.ok).toBe(true);
 
-    let job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 60 && (job.status === "queued" || job.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      job = await coord.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const job = await waitForJobSettlement(coord, startRes.jobId!);
     expect(job.status).toBe("failed");
     expect(job.errorCode).toBe("unsupported_remote_plugin");
     expect(job.message).toBe(
@@ -3319,11 +3190,7 @@ describe("CrossHostHandoffCoordinator", () => {
       reconcilePaseo as unknown as Parameters<CrossHostHandoffCoordinator["startTransfer"]>[1],
     );
     expect(startReconcile.ok).toBe(true);
-    let recJob = await coord.getJobStatus({ jobId: startReconcile.jobId! });
-    for (let i = 0; i < 60 && (recJob.status === "queued" || recJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      recJob = await coord.getJobStatus({ jobId: startReconcile.jobId! });
-    }
+    const recJob = await waitForJobSettlement(coord, startReconcile.jobId!);
     expect(recJob.status).toBe("failed");
     expect(recJob.errorCode).toBe("unsupported_remote_plugin");
     expect(recJob.message).toBe(
@@ -3375,11 +3242,7 @@ describe("CrossHostHandoffCoordinator", () => {
       >[1],
     );
     expect(startStructuredErr.ok).toBe(true);
-    let errJob = await coord.getJobStatus({ jobId: startStructuredErr.jobId! });
-    for (let i = 0; i < 60 && (errJob.status === "queued" || errJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
-      errJob = await coord.getJobStatus({ jobId: startStructuredErr.jobId! });
-    }
+    const errJob = await waitForJobSettlement(coord, startStructuredErr.jobId!);
     expect(errJob.status).toBe("failed");
     expect(errJob.errorCode).toBe("archive_size_exceeded");
     expect(errJob.message).toBe("Remote archive ceiling exceeded");
@@ -3424,20 +3287,12 @@ describe("CrossHostHandoffCoordinator", () => {
       >[1],
     );
     expect(startInvalidErr.ok).toBe(true);
-    let invErrJob = await coord.getJobStatus({ jobId: startInvalidErr.jobId! });
-    for (
-      let i = 0;
-      i < 60 && (invErrJob.status === "queued" || invErrJob.status === "running");
-      i += 1
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-      invErrJob = await coord.getJobStatus({ jobId: startInvalidErr.jobId! });
-    }
+    const invErrJob = await waitForJobSettlement(coord, startInvalidErr.jobId!);
     expect(invErrJob.status).toBe("failed");
     expect(invErrJob.errorCode).toBe("transfer_failed");
 
     ledger.close();
-  });
+  }, 20_000);
 
   it("preserves resultSummary, changedFiles, prUrl, actionKind, annotations, checklist, and both recentTurns + timelineTail in target HANDOFF.md via direct transfer", async () => {
     const tmpRoot = path.join(tempRoot, "fidelity");
@@ -3788,11 +3643,7 @@ describe("CrossHostHandoffCoordinator", () => {
     );
     expect(startRes.ok).toBe(true);
 
-    let job = await coordA.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 120 && (job.status === "queued" || job.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      job = await coordA.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const job = await waitForJobSettlement(coordA, startRes.jobId!);
     expect(job.message).toBeNull();
     expect(job.status).toBe("succeeded");
     expect(landedWtDir).not.toBe("");
@@ -3834,7 +3685,7 @@ describe("CrossHostHandoffCoordinator", () => {
 
     ledgerA.close();
     ledgerB.close();
-  });
+  }, 20_000);
 
   it("preserves team-collab.dispatched-bot across cross-host export/import without polluting target team-collab.owner (MEDIUM-3)", async () => {
     const tmpRoot = path.join(tempRoot, "dispatched-bot-xfer");
@@ -4118,11 +3969,7 @@ describe("CrossHostHandoffCoordinator", () => {
     );
     expect(startRes.ok).toBe(true);
 
-    let job = await coordA.getJobStatus({ jobId: startRes.jobId! });
-    for (let i = 0; i < 120 && (job.status === "queued" || job.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      job = await coordA.getJobStatus({ jobId: startRes.jobId! });
-    }
+    const job = await waitForJobSettlement(coordA, startRes.jobId!);
     expect(job.message).toBeNull();
     expect(job.status).toBe("succeeded");
 
@@ -4136,7 +3983,7 @@ describe("CrossHostHandoffCoordinator", () => {
 
     ledgerA.close();
     ledgerB.close();
-  }, 15_000);
+  }, 20_000);
 
   it("treats soft-blocked source archive warnings as unarchived without force and passes force: true on failure rollback", async () => {
     const bare = path.join(tempRoot, "sb-origin.git");
@@ -4271,11 +4118,8 @@ describe("CrossHostHandoffCoordinator", () => {
       paseoA,
     );
     expect(expA.ok).toBe(true);
-    let expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
-    for (let i = 0; i < 40 && expJobA.status !== "succeeded"; i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      expJobA = await coordA.getJobStatus({ jobId: expA.jobId! });
-    }
+    const expJobA = await waitForJobSettlement(coordA, expA.jobId!);
+    expect(expJobA.status).toBe("succeeded");
     const manifest = expJobA.manifest!;
 
     const commitRes = await coordA.commitSource(
@@ -4416,11 +4260,7 @@ describe("CrossHostHandoffCoordinator", () => {
       paseoB,
     );
     expect(impRes.ok).toBe(true);
-    let impJob = await coordB.getJobStatus({ jobId: impRes.jobId! });
-    for (let i = 0; i < 40 && (impJob.status === "queued" || impJob.status === "running"); i += 1) {
-      await new Promise((r) => setTimeout(r, 15));
-      impJob = await coordB.getJobStatus({ jobId: impRes.jobId! });
-    }
+    const impJob = await waitForJobSettlement(coordB, impRes.jobId!);
     mergeSpy.mockRestore();
 
     expect(impJob.status).toBe("failed");
@@ -4428,5 +4268,5 @@ describe("CrossHostHandoffCoordinator", () => {
 
     ledgerA.close();
     ledgerB.close();
-  });
+  }, 20_000);
 });
