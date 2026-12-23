@@ -642,7 +642,10 @@ export class DecisionProxyService {
   private readonly maxConcurrent: number;
   private readonly now: () => number;
   private inFlight = 0;
-  private readonly waitQueue: Array<() => void> = [];
+  private readonly waitQueue: Array<{
+    state: { cancelled: boolean };
+    resolve: (acquired: boolean) => void;
+  }> = [];
 
   constructor(options: DecisionProxyServiceOptions) {
     this.botStore = options.botStore;
@@ -660,22 +663,39 @@ export class DecisionProxyService {
     return dir;
   }
 
-  private async withConcurrencyLimit<T>(task: () => Promise<T>): Promise<T> {
-    if (this.inFlight >= this.maxConcurrent) {
-      await new Promise<void>((resolve) => {
-        this.waitQueue.push(resolve);
-      });
+  private acquireConcurrencySlot(state: { cancelled: boolean }): Promise<boolean> {
+    if (state.cancelled) {
+      return Promise.resolve(false);
     }
-    this.inFlight += 1;
-    try {
-      return await task();
-    } finally {
-      this.inFlight = Math.max(0, this.inFlight - 1);
-      const next = this.waitQueue.shift();
-      if (next) {
-        next();
+    if (this.inFlight < this.maxConcurrent) {
+      this.inFlight += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      this.waitQueue.push({ state, resolve });
+    });
+  }
+
+  private cancelQueuedWaiter(state: { cancelled: boolean }): void {
+    const idx = this.waitQueue.findIndex((entry) => entry.state === state);
+    if (idx >= 0) {
+      const [removed] = this.waitQueue.splice(idx, 1);
+      removed?.resolve(false);
+    }
+  }
+
+  private releaseConcurrencySlot(): void {
+    while (this.waitQueue.length > 0) {
+      const next = this.waitQueue.shift()!;
+      if (next.state.cancelled) {
+        next.resolve(false);
+        continue;
       }
+      // Transfer the slot synchronously without decrementing inFlight to prevent overshoot.
+      next.resolve(true);
+      return;
     }
+    this.inFlight = Math.max(0, this.inFlight - 1);
   }
 
   private async resolveProviderSpec(
@@ -804,16 +824,72 @@ export class DecisionProxyService {
       return { ok: false, hit: "fallback.eval_error" };
     }
 
-    const providerSpec = await this.resolveProviderSpec(params.bot, paseo);
-    const prompt = buildEvaluationPrompt(params);
-    const proxyDir = this.ensureDecisionProxyDir();
+    const createAgent = paseo.agents.create.bind(paseo.agents);
+    const deadlineMs = Date.now() + this.timeoutMs;
+    const state = { cancelled: false };
+    let acquired = false;
+    let slotReleased = false;
+    let activeHandle: EphemeralEvaluatorHandle | null = null;
+    let cleanupPromise: Promise<void> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    return this.withConcurrencyLimit(async () => {
-      let handle: EphemeralEvaluatorHandle | null = null;
-      let timer: ReturnType<typeof setTimeout> | null = null;
+    const releaseSlotOnce = () => {
+      if (!acquired || slotReleased) return;
+      slotReleased = true;
+      this.releaseConcurrencySlot();
+    };
 
+    const cleanupHandleOnce = (target: EphemeralEvaluatorHandle | null): Promise<void> => {
+      if (!target || cleanupPromise) {
+        return cleanupPromise ?? Promise.resolve();
+      }
+      cleanupPromise = (async () => {
+        if (target.archive) {
+          await target.archive().catch(() => {});
+        }
+        if (target.workspaceId) {
+          if (paseo.workspaces?.ref) {
+            await paseo.workspaces
+              .ref(target.workspaceId)
+              .setMetadata({
+                [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
+              })
+              .catch(() => {});
+          }
+          await archiveWorkspaceWithOptions(paseo.workspaces, target.workspaceId, {
+            force: true,
+          }).catch(() => {});
+        }
+      })();
+      return cleanupPromise;
+    };
+
+    type EvalResult =
+      | { ok: true; data: z.infer<typeof DecisionModelOutputSchema> }
+      | {
+          ok: false;
+          hit: "fallback.eval_timeout" | "fallback.eval_parse_error" | "fallback.eval_error";
+        };
+
+    const workPromise: Promise<EvalResult> = (async () => {
       try {
-        handle = (await paseo.agents.create({
+        acquired = await this.acquireConcurrencySlot(state);
+        if (!acquired || state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const providerSpec = await this.resolveProviderSpec(params.bot, paseo);
+        if (state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const prompt = buildEvaluationPrompt(params);
+        const proxyDir = this.ensureDecisionProxyDir();
+        if (state.cancelled || Date.now() >= deadlineMs) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        const created = (await createAgent({
           cwd: proxyDir,
           title: "Team Collab Decision Proxy",
           background: true,
@@ -829,19 +905,22 @@ export class DecisionProxyService {
         } as unknown as Parameters<
           NonNullable<PaseoApi["agents"]>["create"]
         >[0])) as unknown as EphemeralEvaluatorHandle;
+        activeHandle = created;
 
-        if (!handle || typeof handle.waitForFinish !== "function") {
+        if (state.cancelled) {
+          await cleanupHandleOnce(created);
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
+
+        if (!created || typeof created.waitForFinish !== "function") {
           return { ok: false as const, hit: "fallback.eval_error" as const };
         }
 
-        const result = await Promise.race([
-          handle.waitForFinish(this.timeoutMs),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new EvalTimeoutError(this.timeoutMs));
-            }, this.timeoutMs);
-          }),
-        ]);
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        const result = await created.waitForFinish(remainingMs);
+        if (state.cancelled) {
+          return { ok: false as const, hit: "fallback.eval_timeout" as const };
+        }
 
         if (result.status && result.status !== "idle") {
           return { ok: false as const, hit: "fallback.eval_error" as const };
@@ -854,33 +933,41 @@ export class DecisionProxyService {
 
         return { ok: true as const, data: parsed };
       } catch (err) {
-        if (err instanceof EvalTimeoutError) {
+        if (err instanceof EvalTimeoutError || state.cancelled) {
           return { ok: false as const, hit: "fallback.eval_timeout" as const };
         }
         return { ok: false as const, hit: "fallback.eval_error" as const };
       } finally {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (handle?.archive) {
-          await handle.archive().catch(() => {});
-        }
-        if (handle?.workspaceId) {
-          if (paseo.workspaces?.ref) {
-            await paseo.workspaces
-              .ref(handle.workspaceId)
-              .setMetadata({
-                [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE,
-              })
-              .catch(() => {});
-          }
-          await archiveWorkspaceWithOptions(paseo.workspaces, handle.workspaceId, {
-            force: true,
-          }).catch(() => {});
-        }
+        await cleanupHandleOnce(activeHandle);
+        releaseSlotOnce();
       }
+    })();
+
+    // Prevent unhandled rejections if work settles after the timeout race wins.
+    void workPromise.catch(() => {});
+
+    const timeoutPromise = new Promise<EvalResult>((resolve) => {
+      timer = setTimeout(() => {
+        state.cancelled = true;
+        this.cancelQueuedWaiter(state);
+        resolve({ ok: false, hit: "fallback.eval_timeout" });
+      }, this.timeoutMs);
     });
+
+    try {
+      return await Promise.race([workPromise, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (state.cancelled) {
+        if (activeHandle) {
+          await cleanupHandleOnce(activeHandle);
+        }
+        releaseSlotOnce();
+      }
+    }
   }
 
   async evaluateDelegationEscalation(
@@ -896,6 +983,9 @@ export class DecisionProxyService {
         decision: null,
       };
     }
+
+    // PR-1 only executes shadow mode; PR-3 unlocks auto_l1/auto_l2_delayed.
+    const effectiveProxyMode: DecisionProxyMode = "shadow";
 
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -964,7 +1054,7 @@ export class DecisionProxyService {
         delegation: params.delegation,
         ownerMemberId,
         riskTier: "L3",
-        proxyMode: policy.mode,
+        proxyMode: effectiveProxyMode,
         status: "escalated_human",
         decidedBy: "human",
         topic: defaultTopic,
@@ -998,7 +1088,7 @@ export class DecisionProxyService {
         delegation: params.delegation,
         ownerMemberId,
         riskTier: ruleRisk,
-        proxyMode: policy.mode,
+        proxyMode: effectiveProxyMode,
         status: "escalated_human",
         decidedBy: "human",
         topic: defaultTopic,
@@ -1041,7 +1131,7 @@ export class DecisionProxyService {
         delegation: params.delegation,
         ownerMemberId,
         riskTier: ruleRisk,
-        proxyMode: policy.mode,
+        proxyMode: effectiveProxyMode,
         status: "escalated_human",
         decidedBy: "human",
         topic: defaultTopic,
@@ -1118,7 +1208,7 @@ export class DecisionProxyService {
       delegation: params.delegation,
       ownerMemberId,
       riskTier: finalRisk,
-      proxyMode: policy.mode,
+      proxyMode: effectiveProxyMode,
       status,
       decidedBy: "human",
       topic: model.topic || defaultTopic,

@@ -3379,6 +3379,44 @@ export class BotDelegationCoordinator {
     }
   }
 
+  private async runDecisionProxyShadow(params: {
+    delegation: BotDelegationRecord;
+    bot: BotDefinition | null;
+    summary: string | null;
+    verdict: BotReviewVerdict | null;
+    paseo: PaseoApi | null | undefined;
+  }): Promise<void> {
+    if (!this.decisionProxy) return;
+    try {
+      const effectiveTaskId =
+        params.delegation.taskId?.trim() ||
+        this.memoryStore.findTaskIdsByLink("delegation", params.delegation.delegationId)[0] ||
+        null;
+      const proxyRes = await this.decisionProxy.evaluateDelegationEscalation(
+        {
+          delegation: { ...params.delegation, taskId: effectiveTaskId },
+          bot: params.bot,
+          summary: params.summary,
+          verdict: params.verdict,
+        },
+        params.paseo,
+      );
+      if (proxyRes.decision?.taskId) {
+        this.botTaskService?.notifyDecisionUpdated(
+          proxyRes.decision.taskId,
+          params.delegation.botId,
+          "decision_recorded",
+          proxyRes.decision.createdAt,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[TeamCollab] Decision proxy evaluation failed (${params.delegation.delegationId}): ${msg}`,
+      );
+    }
+  }
+
   private async handleBotTurnAfterInner(params: {
     botAgentId: string;
     outcomeKind: string;
@@ -3538,39 +3576,22 @@ export class BotDelegationCoordinator {
     const isManagedByPlanGate = Array.from(this.activePlanGatesByRequestId.values()).some(
       (gate) => gate.delegationId === del.delegationId,
     );
-    if (
+    const shouldRunDecisionProxyShadow = Boolean(
       this.decisionProxy &&
       nextStatus === "completed" &&
       !isManagedByPlanGate &&
-      (verdict === "escalate_to_user" || (del.intent === "decision" && verdict === null))
-    ) {
-      const effectiveTaskId =
-        del.taskId?.trim() ||
-        this.memoryStore.findTaskIdsByLink("delegation", del.delegationId)[0] ||
-        null;
-      try {
-        const proxyRes = await this.decisionProxy.evaluateDelegationEscalation(
-          {
-            delegation: { ...del, taskId: effectiveTaskId },
-            bot,
-            summary,
-            verdict,
-          },
-          params.paseo,
-        );
-        if (proxyRes.decision?.taskId) {
-          this.botTaskService?.notifyDecisionUpdated(
-            proxyRes.decision.taskId,
-            del.botId,
-            "decision_recorded",
-            proxyRes.decision.createdAt,
-          );
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn(`[TeamCollab] Decision proxy evaluation failed (${del.delegationId}): ${msg}`);
-      }
-    }
+      (verdict === "escalate_to_user" || (del.intent === "decision" && verdict === null)),
+    );
+    const triggerDecisionProxyShadow = () => {
+      if (!shouldRunDecisionProxyShadow) return;
+      void this.runDecisionProxyShadow({
+        delegation: del,
+        bot,
+        summary,
+        verdict,
+        paseo: params.paseo,
+      });
+    };
     if (verdict === "escalate_to_user" && !isManagedByPlanGate) {
       void this.botNotifier
         ?.sendInAppNotification({
@@ -3596,17 +3617,22 @@ export class BotDelegationCoordinator {
         verdict,
         resultSummary: summary,
       });
+      triggerDecisionProxyShadow();
       return;
     }
 
-    await this.deliverTerminalDelegationCallback(
-      del,
-      nextStatus,
-      verdict,
-      summary,
-      nowIso,
-      params.paseo,
-    );
+    try {
+      await this.deliverTerminalDelegationCallback(
+        del,
+        nextStatus,
+        verdict,
+        summary,
+        nowIso,
+        params.paseo,
+      );
+    } finally {
+      triggerDecisionProxyShadow();
+    }
   }
 
   async handleCallerTurnAfter(

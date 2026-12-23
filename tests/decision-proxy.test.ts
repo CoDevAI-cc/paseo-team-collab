@@ -1323,9 +1323,21 @@ describe("Decision Proxy PR-1 Foundation", () => {
         resultText: "请确认\nVERDICT: escalate_to_user",
         paseo: mockPaseo.paseo,
       });
+      await vi.waitFor(() => {
+        expect(evalSpy).toHaveBeenCalledTimes(1);
+      });
       evalSpy.mockRestore();
       expect(notifications).toHaveLength(2);
       expect(mockPaseo.sentMessages.some((m) => m.agentId === delThrow.callerAgentId)).toBe(true);
+
+      // Wait for non-blocking background shadow evaluations to finish persisting.
+      await vi.waitFor(() => {
+        expect(memoryStore.listTaskDecisions(taskWithDecision.taskId, 20)).toHaveLength(2);
+        expect(
+          usageLedger.queryAuditEvents({ category: "decision_proxy", limit: 20 }).events,
+        ).toHaveLength(2);
+        expect(pushedEvents.some((e) => e.eventKind === "decision_recorded")).toBe(true);
+      });
 
       // Verify zero pollution in bot_task_links & bot_task_deliverables
       expect(memoryStore.listTaskLinksForTasks([taskWithDecision.taskId]).size).toBe(0);
@@ -1334,9 +1346,6 @@ describe("Decision Proxy PR-1 Foundation", () => {
       // Verify task events preserve decision_recorded
       const taskEvents = memoryStore.listTaskEvents(taskWithDecision.taskId, 20);
       expect(taskEvents.filter((e) => e.eventKind === "decision_recorded")).toHaveLength(2);
-
-      // Verify subscription event emitted
-      expect(pushedEvents.some((e) => e.eventKind === "decision_recorded")).toBe(true);
 
       // Verify task projection & executor/drift invariance
       const listRes = await taskService.listTasksForMember({
@@ -1476,6 +1485,548 @@ describe("Decision Proxy PR-1 Foundation", () => {
       });
     } finally {
       await teardown();
+    }
+  });
+
+  it("H1+L1 regression: delivers notification, syncWaiter, and callback before slow shadow evaluation finishes and catches findTaskIdsByLink errors", async () => {
+    const bot = makeBot("bot-h1", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_h1",
+      ownerMemberId: "alice",
+      domain: "general",
+      scenarioPattern: "异步放行测试",
+      ruleSummary: "默认放行",
+      preferredChoice: "pass_through",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    const task = memoryStore.createTask({
+      taskId: "tsk_h1_1",
+      title: "Non-blocking shadow",
+      ownerBotId: bot.id,
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+
+    const delAsync = memoryStore.createDelegation({
+      delegationId: "del_h1_async",
+      callerAgentId: "ag_caller_h1_async",
+      callerWorkspaceId: "ws_h1",
+      callerTitle: "Main",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: "thr_h1_1",
+      botAgentId: "ag_bot_h1_async",
+      actorMemberId: "alice",
+      taskSummary: "异步放行测试",
+      intent: "review_plan",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      completedAt: null,
+      taskId: task.taskId,
+      createdAt: "2026-12-23T04:00:00.000Z",
+      updatedAt: "2026-12-23T04:00:00.000Z",
+    });
+
+    const delSync = memoryStore.createDelegation({
+      delegationId: "del_h1_sync",
+      callerAgentId: "ag_caller_h1_sync",
+      callerWorkspaceId: "ws_h1",
+      callerTitle: "Main",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: "thr_h1_2",
+      botAgentId: "ag_bot_h1_sync",
+      actorMemberId: "alice",
+      taskSummary: "异步放行测试",
+      intent: "decision",
+      mode: "sync",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      completedAt: null,
+      taskId: task.taskId,
+      createdAt: "2026-12-23T04:01:00.000Z",
+      updatedAt: "2026-12-23T04:01:00.000Z",
+    });
+
+    const delL1 = memoryStore.createDelegation({
+      delegationId: "del_l1_err",
+      callerAgentId: "ag_caller_l1",
+      callerWorkspaceId: "ws_h1",
+      callerTitle: "Main",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: "thr_h1_3",
+      botAgentId: "ag_bot_l1",
+      actorMemberId: "alice",
+      taskSummary: "异步放行测试",
+      intent: "review_plan",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      completedAt: null,
+      taskId: null,
+      createdAt: "2026-12-23T04:02:00.000Z",
+      updatedAt: "2026-12-23T04:02:00.000Z",
+    });
+
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const notifications: Array<Record<string, unknown>> = [];
+    const botNotifier = {
+      sendInAppNotification: vi.fn(async (input: Record<string, unknown>) => {
+        notifications.push(input);
+        return true;
+      }),
+    } as unknown as BotNotifier;
+
+    let scheduler!: BotScheduler;
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getHostId: () => "m4",
+    });
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const pushedEvents: BotTaskChangeEvent[] = [];
+    const abortCtrl = new AbortController();
+    taskService.addSubscriber((ev) => pushedEvents.push(ev), abortCtrl.signal, bot.id);
+
+    const decisionProxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      now: () => Date.parse("2026-12-23T04:05:00.000Z"),
+    });
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      decisionProxy,
+      getScheduler: () => scheduler,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    const deferredResolvers: Array<() => void> = [];
+    const deferredMock = makeMockPaseo({
+      onCreate: () => ({
+        id: "ag_ephemeral_dp_slow",
+        workspaceId: "ws_ephemeral_dp_slow",
+        waitForFinish: () =>
+          new Promise<{ status: string; lastMessage: string }>((resolve) => {
+            deferredResolvers.push(() =>
+              resolve({
+                status: "idle",
+                lastMessage: JSON.stringify({
+                  riskTier: "L1",
+                  chosenOption: "默认放行",
+                  topic: "异步放行",
+                  conclusion: "主路径未阻塞",
+                  rationale: "后台完成评估",
+                  confidence: 0.91,
+                  precedentIds: ["prc_h1"],
+                  rollbackCost: "low",
+                }),
+              }),
+            );
+          }),
+        archive: vi.fn(async () => {}),
+      }),
+    });
+
+    try {
+      // Async escalation returns immediately before deferred evaluator resolves.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: delAsync.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "需要确认\nVERDICT: escalate_to_user",
+        paseo: deferredMock.paseo,
+      });
+      expect(notifications).toHaveLength(1);
+      expect(deferredMock.sentMessages.some((m) => m.agentId === delAsync.callerAgentId)).toBe(
+        true,
+      );
+      expect(memoryStore.listTaskDecisions(task.taskId, 20)).toHaveLength(0);
+
+      // Sync waiter resolves immediately before deferred evaluator resolves.
+      let syncResolved: unknown = null;
+      (
+        coordinator as unknown as {
+          syncWaiters: Map<
+            string,
+            { resolve: (ev: unknown) => void; timer: ReturnType<typeof setTimeout> }
+          >;
+        }
+      ).syncWaiters.set(delSync.delegationId, {
+        resolve: (ev) => {
+          syncResolved = ev;
+        },
+        timer: setTimeout(() => {}, 10_000),
+      });
+      await coordinator.handleBotTurnAfter({
+        botAgentId: delSync.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "建议默认放行",
+        paseo: deferredMock.paseo,
+      });
+      expect(syncResolved).toMatchObject({ kind: "terminal", status: "completed" });
+      expect(memoryStore.listTaskDecisions(task.taskId, 20)).toHaveLength(0);
+
+      // Release both deferred evaluations and verify persistence + audit + notification event.
+      await vi.waitFor(() => {
+        expect(deferredResolvers).toHaveLength(2);
+      });
+      for (const resolveFn of deferredResolvers) {
+        resolveFn();
+      }
+      await vi.waitFor(() => {
+        expect(memoryStore.listTaskDecisions(task.taskId, 20)).toHaveLength(2);
+        expect(
+          usageLedger.queryAuditEvents({ category: "decision_proxy", limit: 20 }).events,
+        ).toHaveLength(2);
+        expect(pushedEvents.filter((e) => e.eventKind === "decision_recorded")).toHaveLength(2);
+      });
+
+      // L1 regression: findTaskIdsByLink("delegation", ...) throwing inside runDecisionProxyShadow
+      // (call #2, after notifyDelegationUpdated call #1) does not block escalation notification or callback.
+      const origFindTaskIdsByLink = memoryStore.findTaskIdsByLink.bind(memoryStore);
+      let delegationLinkLookups = 0;
+      const linkSpy = vi
+        .spyOn(memoryStore, "findTaskIdsByLink")
+        .mockImplementation((kind, targetId) => {
+          if (kind === "delegation" && targetId === delL1.delegationId) {
+            delegationLinkLookups += 1;
+            if (delegationLinkLookups === 2) {
+              throw new Error("sqlite busy");
+            }
+          }
+          return origFindTaskIdsByLink(kind, targetId);
+        });
+      await expect(
+        coordinator.handleBotTurnAfter({
+          botAgentId: delL1.botAgentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: "需要确认\nVERDICT: escalate_to_user",
+          paseo: deferredMock.paseo,
+        }),
+      ).resolves.toBeUndefined();
+      expect(notifications).toHaveLength(2);
+      expect(deferredMock.sentMessages.some((m) => m.agentId === delL1.callerAgentId)).toBe(true);
+      await vi.waitFor(() => {
+        expect(delegationLinkLookups).toBeGreaterThanOrEqual(2);
+      });
+      linkSpy.mockRestore();
+    } finally {
+      abortCtrl.abort();
+      coordinator.dispose();
+      taskService.dispose();
+    }
+  });
+
+  it("M1 regression: enforces end-to-end timeout across agents.create hang and queue wait while archiving late handles and preventing slot overshoot", async () => {
+    const bot = makeBot("bot-m1", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_m1",
+      ownerMemberId: "alice",
+      domain: "general",
+      scenarioPattern: "超时队列测试",
+      ruleSummary: "默认配置",
+      preferredChoice: "default",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    const makeDel = (id: string) => ({
+      delegationId: id,
+      callerAgentId: "ag_caller_m1",
+      callerWorkspaceId: "ws_m1",
+      callerTitle: "Caller",
+      botId: bot.id,
+      botName: bot.name,
+      botThreadId: "thr_m1",
+      botAgentId: "ag_bot_m1",
+      actorMemberId: "alice",
+      taskSummary: "超时队列测试",
+      intent: "decision" as const,
+      mode: "async" as const,
+      status: "completed" as const,
+      verdict: "escalate_to_user" as const,
+      resultSummary: "超时队列测试",
+      callbackDelivered: false,
+      taskId: null,
+      createdAt: "2026-12-23T05:00:00.000Z",
+      updatedAt: "2026-12-23T05:00:00.000Z",
+      completedAt: "2026-12-23T05:00:00.000Z",
+    });
+
+    // Subcase A: agents.create hangs past timeoutMs -> fallback.eval_timeout, late handle archived, waitForFinish never called.
+    const lateArchive = vi.fn(async () => {});
+    const lateWait = vi.fn(async () => ({ status: "idle", lastMessage: "{}" }));
+    let resolveLateCreate!: (handle: unknown) => void;
+    const hangCreateMock = makeMockPaseo({
+      onCreate: () =>
+        new Promise((resolve) => {
+          resolveLateCreate = resolve;
+        }),
+    });
+
+    const proxyCreateTimeout = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      timeoutMs: 40,
+      maxConcurrent: 1,
+    });
+    const resCreateTimeout = await proxyCreateTimeout.evaluateDelegationEscalation(
+      { delegation: makeDel("del_m1_create"), bot, summary: "超时队列测试", verdict: null },
+      hangCreateMock.paseo,
+    );
+    expect(resCreateTimeout.fallbackToHuman).toBe(true);
+    expect(resCreateTimeout.decision?.ruleHits).toContain("fallback.eval_timeout");
+
+    resolveLateCreate({
+      id: "ag_late_handle",
+      workspaceId: "ws_late_handle",
+      waitForFinish: lateWait,
+      archive: lateArchive,
+    });
+    await vi.waitFor(() => {
+      expect(lateArchive).toHaveBeenCalledTimes(1);
+      expect(hangCreateMock.workspaceMetaUpdates).toContainEqual({
+        id: "ws_late_handle",
+        meta: { [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_DECISION_PROXY_VALUE },
+      });
+      expect(hangCreateMock.archivedWorkspaces).toContainEqual({
+        id: "ws_late_handle",
+        force: true,
+      });
+    });
+    expect(lateWait).not.toHaveBeenCalled();
+
+    // Subcase B: Queue wait exceeds timeoutMs -> queued request times out without invoking agents.create, and slot stays usable afterward.
+    const queueMock = makeMockPaseo();
+    const proxyQueue = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      timeoutMs: 50,
+      maxConcurrent: 1,
+    });
+    const queueInternals = proxyQueue as unknown as {
+      acquireConcurrencySlot: (state: { cancelled: boolean }) => Promise<boolean>;
+      releaseConcurrencySlot: () => void;
+    };
+    expect(await queueInternals.acquireConcurrencySlot({ cancelled: false })).toBe(true);
+    const queuedRes = await proxyQueue.evaluateDelegationEscalation(
+      { delegation: makeDel("del_m1_q_timeout"), bot, summary: "超时队列测试", verdict: null },
+      queueMock.paseo,
+    );
+    expect(queuedRes.fallbackToHuman).toBe(true);
+    expect(queuedRes.decision?.ruleHits).toContain("fallback.eval_timeout");
+    expect(queueMock.createCalls).toHaveLength(0);
+    queueInternals.releaseConcurrencySlot();
+
+    // Subcase C: Synchronous slot transfer keeps active agents.create calls <= maxConcurrent.
+    let activeCreates = 0;
+    let maxActiveCreates = 0;
+    const slotMock = makeMockPaseo({
+      onCreate: () => {
+        activeCreates += 1;
+        maxActiveCreates = Math.max(maxActiveCreates, activeCreates);
+        return {
+          id: "ag_q_serial",
+          workspaceId: "ws_q_serial",
+          waitForFinish: () =>
+            new Promise<{ status: string; lastMessage: string }>((resolve) => {
+              setTimeout(() => {
+                resolve({
+                  status: "idle",
+                  lastMessage: JSON.stringify({
+                    riskTier: "L1",
+                    chosenOption: "default",
+                    topic: "串行槽位",
+                    conclusion: "完成评估",
+                    rationale: "正常完成",
+                    confidence: 0.92,
+                    precedentIds: ["prc_m1"],
+                    rollbackCost: "low",
+                  }),
+                });
+              }, 20);
+            }),
+          archive: vi.fn(async () => {
+            activeCreates -= 1;
+          }),
+        };
+      },
+    });
+    const proxySerial = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({ decisionProxy: cloneDefaultDecisionProxyPolicy() }),
+      timeoutMs: 500,
+      maxConcurrent: 1,
+    });
+    const [serialA, serialB] = await Promise.all([
+      proxySerial.evaluateDelegationEscalation(
+        { delegation: makeDel("del_m1_s1"), bot, summary: "超时队列测试", verdict: null },
+        slotMock.paseo,
+      ),
+      proxySerial.evaluateDelegationEscalation(
+        { delegation: makeDel("del_m1_s2"), bot, summary: "超时队列测试", verdict: null },
+        slotMock.paseo,
+      ),
+    ]);
+    expect(serialA.decision?.status).toBe("shadow");
+    expect(serialB.decision?.status).toBe("shadow");
+    expect(maxActiveCreates).toBe(1);
+  });
+
+  it("M3 regression: clamps persisted and audited proxyMode to shadow even when policy.mode is auto_l1 or auto_l2_delayed", async () => {
+    const bot = makeBot("bot-m3", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_m3",
+      ownerMemberId: "alice",
+      domain: "general",
+      scenarioPattern: "模式钳制测试",
+      ruleSummary: "默认通过",
+      preferredChoice: "default_ok",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1.0,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+
+    let mode: "auto_l1" | "auto_l2_delayed" = "auto_l1";
+    const proxy = new DecisionProxyService({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getPolicies: () => ({
+        decisionProxy: {
+          ...cloneDefaultDecisionProxyPolicy(),
+          mode,
+        },
+      }),
+      now: () => Date.parse("2026-12-23T06:00:00.000Z"),
+    });
+
+    const mock = makeMockPaseo();
+    const resAutoL1 = await proxy.evaluateDelegationEscalation(
+      {
+        delegation: {
+          delegationId: "del_m3_l1",
+          callerAgentId: "ag_caller_m3",
+          callerWorkspaceId: "ws_m3",
+          callerTitle: "Caller",
+          botId: bot.id,
+          botName: bot.name,
+          botThreadId: "thr_m3",
+          botAgentId: "ag_bot_m3",
+          actorMemberId: "alice",
+          taskSummary: "模式钳制测试",
+          intent: "decision",
+          mode: "async",
+          status: "completed",
+          verdict: "escalate_to_user",
+          resultSummary: "模式钳制测试",
+          callbackDelivered: false,
+          taskId: null,
+          createdAt: "2026-12-23T06:00:00.000Z",
+          updatedAt: "2026-12-23T06:00:00.000Z",
+          completedAt: "2026-12-23T06:00:00.000Z",
+        },
+        bot,
+        summary: "模式钳制测试",
+        verdict: "escalate_to_user",
+      },
+      mock.paseo,
+    );
+    expect(resAutoL1.passThroughToHuman).toBe(true);
+    expect(resAutoL1.decision?.proxyMode).toBe("shadow");
+    expect(resAutoL1.decision?.status).toBe("shadow");
+    expect(resAutoL1.decision?.decidedBy).toBe("human");
+
+    mode = "auto_l2_delayed";
+    const resL3 = await proxy.evaluateDelegationEscalation(
+      {
+        delegation: {
+          delegationId: "del_m3_l3",
+          callerAgentId: "ag_caller_m3",
+          callerWorkspaceId: "ws_m3",
+          callerTitle: "Caller",
+          botId: bot.id,
+          botName: bot.name,
+          botThreadId: "thr_m3",
+          botAgentId: "ag_bot_m3",
+          actorMemberId: "alice",
+          taskSummary: "git push --force 强推",
+          intent: "decision",
+          mode: "async",
+          status: "completed",
+          verdict: "escalate_to_user",
+          resultSummary: "git push --force",
+          callbackDelivered: false,
+          taskId: null,
+          createdAt: "2026-12-23T06:00:00.000Z",
+          updatedAt: "2026-12-23T06:00:00.000Z",
+          completedAt: "2026-12-23T06:00:00.000Z",
+        },
+        bot,
+        summary: "git push --force",
+        verdict: "escalate_to_user",
+      },
+      mock.paseo,
+    );
+    expect(resL3.decision?.proxyMode).toBe("shadow");
+    expect(resL3.decision?.status).toBe("escalated_human");
+    expect(resL3.decision?.decidedBy).toBe("human");
+
+    const audits = usageLedger.queryAuditEvents({ category: "decision_proxy", limit: 10 });
+    expect(audits.events).toHaveLength(2);
+    for (const ev of audits.events) {
+      const parsed = JSON.parse(ev.detail!) as Record<string, unknown>;
+      expect(parsed.proxyMode).toBe("shadow");
+      expect(parsed.decidedBy).toBe("human");
     }
   });
 });
