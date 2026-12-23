@@ -64,6 +64,7 @@ import type { BotTaskService } from "./bot-task-service.js";
 import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
 import { ModelRouter } from "./model-router.js";
 import {
+  buildChildRelayKey,
   classifyFailoverError,
   type ProviderCircuitBreaker,
   type RoutingFailoverManager,
@@ -507,7 +508,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
     timeoutSec,
     paseo: paseo as never,
     onTimeout: async () => {
-      const relayKey = `agent:${watchedAgentId}`;
+      const relayKey = buildChildRelayKey(watchedAgentId);
       if (!routingFailover.tryBeginRelay(relayKey)) {
         return;
       }
@@ -523,20 +524,20 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
         });
 
         const nextTried = Array.from(new Set([...triedProviders, currentProvider]));
-        let archivedOld = false;
+        let supersededOld = false;
         let lastErr: unknown = null;
 
-        const supersedeOldAgent = async () => {
-          if (archivedOld) return;
-          archivedOld = true;
+        const supersedeOldAgent = async (
+          nextStatus: "aborted" | "failed",
+          resultSummary: string,
+        ) => {
+          if (supersededOld) return;
+          supersededOld = true;
           const nowIso = new Date().toISOString();
           if (dispatchId) {
             memoryStore?.updateBotDispatchStatus(dispatchId, {
-              status: "aborted",
-              resultSummary: redactSecrets(`Superseded by routing failover (${reasonTag})`).slice(
-                0,
-                2000,
-              ),
+              status: nextStatus,
+              resultSummary: redactSecrets(resultSummary).slice(0, 2000),
               completedAt: nowIso,
               updatedAt: nowIso,
             });
@@ -581,6 +582,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
             const failMsg = redactSecrets(
               `First-byte timeout failover exhausted after ${nextTried.join(", ")}: ${routeRes.message}`,
             );
+            await supersedeOldAgent("failed", failMsg);
             recordBotAudit(usageLedger, liveBot, {
               category: "policy_guard",
               action: "bot.routing.fallback",
@@ -617,7 +619,6 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           const headline = redactSecrets(
             formatRoutingRelayHeadline(plannedProvider, nextProvider, reasonTag),
           );
-          await supersedeOldAgent();
 
           let created: { id: string } | null = null;
           let appliedMode: string | undefined;
@@ -693,17 +694,21 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           if (!created) {
             lastErr = lastModeErr;
             const errClass = classifyFailoverError(lastModeErr);
-            activeCircuitBreaker?.recordFailure(nextProvider, {
-              kind: errClass.kind === "non_retryable" ? "availability" : errClass.kind,
-              errorMessage: errClass.errorMessage,
-              quotaResetAt: errClass.quotaResetAt,
-            });
+            if (errClass.retryable && errClass.kind !== "non_retryable") {
+              activeCircuitBreaker?.recordFailure(nextProvider, {
+                kind: errClass.kind,
+                errorMessage: errClass.errorMessage,
+                quotaResetAt: errClass.quotaResetAt,
+              });
+            }
             nextTried.push(nextProvider);
             if (!errClass.retryable || nextHop === MAX_DISPATCH_FAILOVER_HOPS) {
               break;
             }
             continue;
           }
+
+          await supersedeOldAgent("aborted", `Superseded by routing failover (${reasonTag})`);
 
           const finalDecision: AgentRoutingMetadata = {
             ...routeRes.decision,
@@ -804,15 +809,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
         const errText = redactSecrets(
           `First-byte timeout failover failed after exhausting ${nextTried.join(", ")}: ${lastErr instanceof Error ? lastErr.message : String(lastErr ?? "unknown error")}`,
         );
-        if (dispatchId) {
-          const nowIso = new Date().toISOString();
-          memoryStore?.updateBotDispatchStatus(dispatchId, {
-            status: "failed",
-            resultSummary: errText.slice(0, 2000),
-            completedAt: nowIso,
-            updatedAt: nowIso,
-          });
-        }
+        await supersedeOldAgent("failed", errText);
         appendTaskRoutingEvent(memoryStore, {
           taskId,
           botId: liveBot.id,

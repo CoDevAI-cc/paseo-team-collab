@@ -48,6 +48,7 @@ import type { HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import type { ModelRouter, ProviderParamAdaptResult } from "./model-router.js";
 import {
+  buildChildRelayKey,
   buildCrossProviderRelayPrompt,
   classifyFailoverError,
   normalizeCircuitProviderKey,
@@ -61,7 +62,13 @@ import type { UsageLedger } from "./usage-ledger.js";
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { normalizeHubBaseUrl } from "../shared/bots.js";
-import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
+import {
+  extractMessageText,
+  readTimelineEntries,
+  redactSecrets,
+  truncateCodePoints,
+  unwrapTimelineItem,
+} from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
   BOT_LEARNING_PROMPT_VERSION,
@@ -108,6 +115,7 @@ import {
   shouldSyncBotThreadMode,
   sortPendingEvolutionItems,
   splitBotProviderSpec,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
@@ -854,6 +862,7 @@ export class BotRuntime {
   private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
   private readonly activeRunThreadIds = new Set<string>();
   private readonly activeRunAgentIds = new Set<string>();
+  private readonly rolloverArchivingAgentIds = new Set<string>();
   private activeRunTargetsHydrated = false;
   private readonly daemonStartedAtMs: number;
   private orphanDispatchSweepInFlight = false;
@@ -1264,7 +1273,7 @@ export class BotRuntime {
         const routeRes = await this.modelRouter.resolve({
           bot,
           paseo: paseo as never,
-          triggerSource: hop === 0 ? (params.triggerSource ?? "manual") : "relay",
+          triggerSource: params.triggerSource ?? "manual",
           fallbackDefaultProvider: normalizedBotSpec,
           ...(triedProviders.length > 0 ? { excludeProviders: triedProviders } : {}),
           ...(plannedProvider ? { plannedProviderOverride: plannedProvider } : {}),
@@ -3128,6 +3137,9 @@ export class BotRuntime {
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
+    if (this.rolloverArchivingAgentIds.has(agentId.trim())) {
+      return;
+    }
     const existing = this.memoryStore.getThreadByAgentId(agentId);
     if (!existing) return;
     const bot = this.botStore.getBot(existing.botId);
@@ -5431,8 +5443,11 @@ export class BotRuntime {
     if (this.routingFailover && !this.routingFailover.tryBeginRelay(relayKey)) {
       return { relayed: false, reason: "relay_in_flight" };
     }
-    this.routingFailover?.clearWatch(input.sourceAgentId);
+    this.routingFailover?.markProgress(input.sourceAgentId);
 
+    const sourceAgentKey = input.sourceAgentId.trim();
+    let archivedOldAgent = false;
+    let rolloverCommitted = false;
     try {
       const existingMeta =
         parseAgentRoutingMetadata(input.sourceMetadata) ??
@@ -5466,6 +5481,17 @@ export class BotRuntime {
       if (!routeRes.ok) {
         return { relayed: false, reason: routeRes.reason };
       }
+
+      // Stop the old managed agent before spawning the continuation agent to avoid dual runs.
+      this.rolloverArchivingAgentIds.add(sourceAgentKey);
+      const oldRef = input.paseo.agents.ref(input.sourceAgentId) as
+        | { archive?: () => Promise<unknown> }
+        | undefined;
+      if (typeof oldRef?.archive === "function") {
+        archivedOldAgent = true;
+        await oldRef.archive().catch(() => {});
+      }
+      this.modelRouter.forgetActiveRouting(input.sourceAgentId);
 
       const nextRelayDepth = currentRelayDepth + 1;
       const nextDecision: AgentRoutingMetadata = {
@@ -5549,6 +5575,7 @@ export class BotRuntime {
         this.registerActiveRunTarget(newThreadId, newAgentId);
         this.refreshActiveRunTarget(sourceThread.threadId, input.sourceAgentId, nowMs);
       }
+      rolloverCommitted = true;
 
       // Propagate task links and append bot_task_events.
       const taskCtx = this.collectTaskContextForRelay({
@@ -5650,6 +5677,10 @@ export class BotRuntime {
         headline,
       };
     } finally {
+      this.rolloverArchivingAgentIds.delete(sourceAgentKey);
+      if (archivedOldAgent && !rolloverCommitted) {
+        this.handleManagedAgentArchived(input.sourceAgentId);
+      }
       this.routingFailover?.endRelay(relayKey);
     }
   }
@@ -5663,6 +5694,9 @@ export class BotRuntime {
     rawTimeline?: unknown;
     metadata?: unknown;
     labels?: Readonly<Record<string, string | undefined>> | null;
+    title?: string | null;
+    systemPrompt?: string | null;
+    turnId?: string | null;
     excludeProviders?: readonly string[];
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
@@ -5724,7 +5758,7 @@ export class BotRuntime {
       return { relayed: false, reason: "max_failover_hops_exceeded" };
     }
 
-    const relayKey = `child:${input.agentId}`;
+    const relayKey = buildChildRelayKey(input.agentId);
     if (this.routingFailover && !this.routingFailover.tryBeginRelay(relayKey)) {
       return { relayed: false, reason: "relay_in_flight" };
     }
@@ -5734,11 +5768,17 @@ export class BotRuntime {
       const wsRef = input.paseo.workspaces.ref(workspaceId) as {
         agents?: {
           create?: (req: {
-            config: { provider: string; modeId?: string; thinkingOptionId?: string };
+            config: {
+              provider: string;
+              modeId?: string;
+              thinkingOptionId?: string;
+              systemPrompt?: string;
+            };
             prompt: string;
             background: boolean;
             labels?: Record<string, string>;
             metadata?: Record<string, string>;
+            title?: string;
           }) => Promise<{ id: string }>;
         };
       };
@@ -5777,6 +5817,52 @@ export class BotRuntime {
       let archivedOld = false;
       const circuitBreaker =
         this.routingFailover?.getCircuitBreaker() ?? this.modelRouter.getCircuitBreaker();
+
+      const allowInteractiveOverride =
+        rawMeta?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === "true" ||
+        rawMeta?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === true ||
+        input.labels?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY] === "true";
+      const cleanTitle = input.title?.trim()
+        ? truncateCodePoints(redactSecrets(input.title.trim()), 120)
+        : undefined;
+      const cleanSystemPrompt = input.systemPrompt?.trim()
+        ? truncateCodePoints(redactSecrets(input.systemPrompt.trim()), 4000)
+        : undefined;
+
+      // Prefer full user instruction from rawTimeline (matching turnId first, then first user_message).
+      const timelineEntries = readTimelineEntries(input.rawTimeline);
+      let fullInstructionFromTimeline: string | null = null;
+      const cleanTurnId = input.turnId?.trim() || "";
+      if (cleanTurnId) {
+        for (const entry of timelineEntries) {
+          if (entry.turnId !== cleanTurnId) continue;
+          const item = unwrapTimelineItem(entry);
+          if (item.type === "user_message") {
+            const text = extractMessageText(item);
+            if (text && text.trim()) {
+              fullInstructionFromTimeline = text.trim();
+              break;
+            }
+          }
+        }
+      }
+      if (!fullInstructionFromTimeline) {
+        for (const entry of timelineEntries) {
+          const item = unwrapTimelineItem(entry);
+          if (item.type === "user_message") {
+            const text = extractMessageText(item);
+            if (text && text.trim()) {
+              fullInstructionFromTimeline = text.trim();
+              break;
+            }
+          }
+        }
+      }
+      const effectiveInterruptedPrompt =
+        fullInstructionFromTimeline ??
+        input.interruptedPrompt ??
+        primaryDispatch?.promptPreview ??
+        null;
 
       const supersedeOldChild = async () => {
         if (archivedOld) return;
@@ -5820,6 +5906,7 @@ export class BotRuntime {
           readonly: existingRouting?.readonly,
           leaf: existingRouting?.leaf,
           lazyToolConfig: existingRouting?.lazyToolConfig ?? null,
+          allowInteractiveOverride,
           fallbackDefaultProvider: normalizedBotSpec,
           excludeProviders: triedProviders,
           plannedProviderOverride: plannedProvider,
@@ -5836,13 +5923,11 @@ export class BotRuntime {
           plannedProvider,
           actualProvider: nextProvider,
           reason: input.reason,
-          interruptedPrompt: input.interruptedPrompt ?? primaryDispatch?.promptPreview ?? null,
+          interruptedPrompt: effectiveInterruptedPrompt,
           tasks: taskCtx.promptTasks,
           rawTimeline: input.rawTimeline,
           recentTurns,
         });
-
-        await supersedeOldChild();
 
         let created: { id: string } | null = null;
         let appliedMode: string | undefined;
@@ -5880,6 +5965,7 @@ export class BotRuntime {
                   ...(routeRes.adapted.thinkingOptionId
                     ? { thinkingOptionId: routeRes.adapted.thinkingOptionId }
                     : {}),
+                  ...(cleanSystemPrompt ? { systemPrompt: cleanSystemPrompt } : {}),
                 },
                 prompt: relayPrompt,
                 background: false,
@@ -5887,8 +5973,12 @@ export class BotRuntime {
                 metadata: {
                   [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: bot.id,
                   ...(primaryTaskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: primaryTaskId } : {}),
+                  ...(allowInteractiveOverride
+                    ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+                    : {}),
                   [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(attemptMeta),
                 },
+                ...(cleanTitle ? { title: cleanTitle } : {}),
               });
               appliedMode = candidateMode;
               break;
@@ -5910,17 +6000,22 @@ export class BotRuntime {
 
         if (!created) {
           const errClass = classifyFailoverError(lastErr);
-          circuitBreaker.recordFailure(nextProvider, {
-            kind: errClass.kind === "non_retryable" ? "availability" : errClass.kind,
-            errorMessage: errClass.errorMessage,
-            quotaResetAt: errClass.quotaResetAt,
-          });
+          if (errClass.retryable && errClass.kind !== "non_retryable") {
+            circuitBreaker.recordFailure(nextProvider, {
+              kind: errClass.kind,
+              errorMessage: errClass.errorMessage,
+              quotaResetAt: errClass.quotaResetAt,
+            });
+          }
           triedProviders.push(nextProvider);
           if (!errClass.retryable || nextHop === 2) {
             return { relayed: false, reason: "create_failed" };
           }
           continue;
         }
+
+        // Supersede the failed child only AFTER successor creation succeeds.
+        await supersedeOldChild();
 
         const finalDecision: AgentRoutingMetadata = {
           ...routeRes.decision,
@@ -7399,7 +7494,7 @@ export class BotRuntime {
     nowMs: number = Date.now(),
   ): Promise<void> {
     const trimmedAgentId = botAgentId.trim();
-    if (!trimmedAgentId) {
+    if (!trimmedAgentId || this.rolloverArchivingAgentIds.has(trimmedAgentId)) {
       return;
     }
     this.ensureActiveRunTargetsHydrated(nowMs);

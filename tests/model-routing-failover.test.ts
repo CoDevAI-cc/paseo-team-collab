@@ -13,6 +13,7 @@ import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { ModelRouter } from "../server/model-router.js";
 import {
+  buildChildRelayKey,
   buildCrossProviderRelayPrompt,
   classifyFailoverError,
   inspectTurnSideEffects,
@@ -24,6 +25,7 @@ import { UsageLedger } from "../server/usage-ledger.js";
 import {
   cloneDefaultHostModelRoutingSettings,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_ROUTING_META_KEY,
   type AgentRoutingMetadata,
@@ -220,6 +222,19 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     });
     expect(breaker.isOpen("codex")).toBe(true);
     expect(breaker.getState("codex").openUntilMs).toBe(nowMs + 1_800_000);
+
+    // M-4: subsequent shorter availability failures MUST NOT shorten or clear an active quota window
+    const quota25mReset = new Date(nowMs + 1_500_000).toISOString();
+    breaker.recordFailure("gemini/flash", {
+      kind: "quota",
+      errorMessage: `429 quota exceeded, resets at ${quota25mReset}`,
+    });
+    const expected25m = nowMs + 1_500_000;
+    expect(breaker.getState("gemini").openUntilMs).toBe(expected25m);
+    breaker.recordFailure("gemini/flash", { kind: "availability", errorMessage: "HTTP 503" });
+    expect(breaker.getState("gemini").openUntilMs).toBe(expected25m);
+    breaker.recordFailure("gemini/flash", { kind: "availability", errorMessage: "HTTP 502" });
+    expect(breaker.getState("gemini").openUntilMs).toBe(expected25m);
 
     // Quota without reset timestamp uses exponential backoff capped at quotaMaxCooldownSec
     breaker.recordFailure("pi/deepseek", { kind: "quota", errorMessage: "insufficient_quota" });
@@ -601,6 +616,27 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     await vi.advanceTimersByTimeAsync(100);
     expect(raceOnTimeout).not.toHaveBeenCalled();
 
+    // L-4: hung ref.refresh() times out cleanly after probeTimeoutMs and still triggers onTimeout
+    const hungOnTimeout = vi.fn();
+    failover.watchFirstByte({
+      agentId: "ag_hung",
+      timeoutSec: 5,
+      paseo: {
+        agents: {
+          ref: () => ({
+            refresh: () => new Promise(() => {}),
+            current: () => ({ id: "ag_hung", status: "running" }),
+            timeline: { refetch: () => new Promise(() => {}) },
+          }),
+        },
+      },
+      onTimeout: hungOnTimeout,
+    });
+    await vi.advanceTimersByTimeAsync(10_100);
+    await vi.waitFor(() => {
+      expect(hungOnTimeout).toHaveBeenCalledTimes(1);
+    });
+
     failover.dispose();
   });
 
@@ -699,6 +735,24 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       }).safeToRetry,
     ).toBe(false);
 
+    // HIGH-1: missing timeline with toolCallCount=0 and changedFiles=null MUST still fail-closed
+    expect(
+      inspectTurnSideEffects(null, "t_missing", {
+        promptPreview: null,
+        promptExtractText: null,
+        assistantText: null,
+        resultSummary: null,
+        changedFiles: null,
+        toolCallCount: 0,
+        hasAssistantMessage: false,
+        turnMatched: false,
+        prUrl: null,
+        createdPrUrl: null,
+        createdPrKey: null,
+        errorMessage: "429 quota exceeded",
+      }),
+    ).toMatchObject({ safeToRetry: false, reason: "timeline_missing" });
+
     // 4f. E2E through contribute(server) agent.turn.after hook
     const dataDir = path.join(tmpDir, "plugin-data");
     fs.mkdirSync(dataDir, { recursive: true });
@@ -714,12 +768,19 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     if (!turnAfter) {
       throw new Error("Missing agent.turn.after hook");
     }
-    const createdChildren: Array<{ id: string; provider: string; prompt: string }> = [];
+    const createdChildren: Array<{
+      id: string;
+      config: { provider: string; systemPrompt?: string };
+      prompt: string;
+      title?: string;
+      metadata?: Record<string, string>;
+    }> = [];
     const archivedChildren: string[] = [];
     let currentTimeline: { entries: Array<Record<string, unknown>> } = { entries: [] };
 
     const childMeta: Record<string, unknown> = {
       [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: bot.id,
+      [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true",
       [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
         presetId: "impl",
         tier: "standard",
@@ -751,9 +812,20 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
           refresh: async () => ({ id: wsId, workspaceDirectory: tmpDir, projectName: "repo" }),
           current: () => ({ id: wsId, workspaceDirectory: tmpDir, projectName: "repo" }),
           agents: {
-            create: async (req: { config: { provider: string }; prompt: string }) => {
+            create: async (req: {
+              config: { provider: string; systemPrompt?: string };
+              prompt: string;
+              title?: string;
+              metadata?: Record<string, string>;
+            }) => {
               const id = `ag_child_new_${createdChildren.length + 1}`;
-              createdChildren.push({ id, provider: req.config.provider, prompt: req.prompt });
+              createdChildren.push({
+                id,
+                config: req.config,
+                prompt: req.prompt,
+                title: req.title,
+                metadata: req.metadata,
+              });
               return { id };
             },
           },
@@ -767,6 +839,8 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
               workspaceId: "ws_e2e",
               provider: "claude/sonnet",
               cwd: tmpDir,
+              title: "Original Child Title",
+              config: { systemPrompt: "Keep output concise and safe" },
               metadata: childMeta,
               labels: {},
             },
@@ -776,6 +850,8 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
             workspaceId: "ws_e2e",
             provider: "claude/sonnet",
             cwd: tmpDir,
+            title: "Original Child Title",
+            config: { systemPrompt: "Keep output concise and safe" },
             metadata: childMeta,
             labels: {},
           }),
@@ -789,12 +865,13 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       },
     };
 
-    // Case 1: clean quota failure -> automatic relay
+    // Case 1: clean quota failure -> automatic relay preserving full user instruction & metadata (M-3)
+    const longInstruction = `Summarize repository status thoroughly with full details ${"A".repeat(120)} END_MARKER`;
     currentTimeline = {
       entries: [
         {
           turnId: "t_quota",
-          item: { type: "user_message", text: "Summarize status" },
+          item: { type: "user_message", text: longInstruction },
         },
         {
           turnId: "t_quota",
@@ -813,7 +890,7 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
           workspaceId: "ws_e2e",
           provider: "claude/sonnet",
           cwd: tmpDir,
-          title: "Child",
+          title: "Original Child Title",
           background: false,
           metadata: childMeta,
         },
@@ -823,10 +900,14 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       { paseo: e2ePaseo },
     );
     expect(createdChildren).toHaveLength(1);
-    expect(createdChildren[0]!.provider).toBe("codex/gpt-5");
+    expect(createdChildren[0]!.config.provider).toBe("codex/gpt-5");
+    expect(createdChildren[0]!.config.systemPrompt).toBe("Keep output concise and safe");
+    expect(createdChildren[0]!.title).toBe("Original Child Title");
+    expect(createdChildren[0]!.metadata?.[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]).toBe("true");
     expect(createdChildren[0]!.prompt).toMatch(
       /^\[Routing\] 原计划 claude\/sonnet -> 实际 codex\/gpt-5/,
     );
+    expect(createdChildren[0]!.prompt).toContain("END_MARKER");
     expect(archivedChildren).toContain("ag_child_1");
 
     // Case 2: mutating tool_call failure -> MUST NOT relay
@@ -860,6 +941,27 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     );
     expect(createdChildren).toHaveLength(1);
     expect(archivedChildren).not.toContain("ag_child_2");
+
+    // Case 3 (HIGH-1 E2E): missing timeline with non-empty turnId -> MUST NOT relay
+    currentTimeline = { entries: [] };
+    await turnAfter(
+      {
+        agent: {
+          id: "ag_child_3",
+          workspaceId: "ws_e2e",
+          provider: "claude/sonnet",
+          cwd: tmpDir,
+          title: "Child 3",
+          background: false,
+          metadata: childMeta,
+        },
+        turnId: "t_missing_e2e",
+        outcome: { kind: "failed", error: { message: "429 quota exceeded" } },
+      },
+      { paseo: e2ePaseo },
+    );
+    expect(createdChildren).toHaveLength(1);
+    expect(archivedChildren).not.toContain("ag_child_3");
   });
 
   it("5. rolls over human and automated primary threads preserving history, redacting secrets, capping at 3000 chars, and enforcing relayDepth <= 1", async () => {
@@ -1005,6 +1107,7 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     });
 
     const sentPrompts = new Map<string, string[]>();
+    const lifecycleOrder: string[] = [];
     let seq = 2;
     const paseo = {
       ...makeMultiProviderSnapshot([
@@ -1013,12 +1116,22 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
         { provider: "pi", modes: [], models: [{ id: "deepseek" }] },
       ]),
       agents: {
-        create: async () => ({ id: `ag_pri_${seq++}` }),
+        create: async () => {
+          const id = `ag_pri_${seq++}`;
+          lifecycleOrder.push(`create:${id}`);
+          return { id };
+        },
         ref: (id: string) => ({
           send: async (text: string) => {
             const list = sentPrompts.get(id) ?? [];
             list.push(text);
             sentPrompts.set(id, list);
+          },
+          archive: async () => {
+            lifecycleOrder.push(`archive:${id}`);
+            // HIGH-2: simulate archive hook firing synchronously during rollover
+            runtime.handleManagedAgentArchived(id);
+            await runtime.handleScheduledRunAgentClosedOrArchived(id);
           },
           current: () => null,
           refresh: async () => null,
@@ -1026,7 +1139,7 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       },
     };
 
-    // Rollover automated/human primary thread
+    // Rollover automated/human primary thread (HIGH-2 verifies archive runs before create & hooks don't fail active run)
     const relay1 = await runtime.rolloverThreadForProviderRelay({
       botId: bot.id,
       sourceThreadId: "thr_pri_1",
@@ -1037,6 +1150,9 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       paseo: paseo as never,
     });
     expect(relay1.relayed).toBe(true);
+    expect(lifecycleOrder[0]).toBe("archive:ag_pri_1");
+    expect(lifecycleOrder[1]).toBe(`create:${relay1.newAgentId}`);
+    expect(memoryStore.getTriggerRunTracking("run_sched_1")?.settledAt).toBeNull();
     expect(relay1.plannedProvider).toBe("claude/sonnet");
     expect(relay1.actualProvider).toBe("codex/gpt-5");
     expect(relay1.relayDepth).toBe(1);
@@ -1270,7 +1386,191 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     expect(evtRuns.length).toBe(1);
     expect(createdProviders[1]).toBe("codex/gpt-5-mini");
 
+    // L-1: scheduled tick where gemini/flash throws 503 on hop 0 keeps scheduled (fast) preset -> codex/gpt-5-mini
+    const retryCreated: string[] = [];
+    let failFirstFast = true;
+    const retryPaseo = {
+      ...makeMultiProviderSnapshot([
+        { provider: "claude", models: [{ id: "opus" }, { id: "sonnet" }] },
+        { provider: "gemini", models: [{ id: "flash" }] },
+        { provider: "codex", models: [{ id: "gpt-5-mini" }, { id: "gpt-5" }] },
+      ]),
+      agents: {
+        create: async (req: { config: { provider: string } }) => {
+          retryCreated.push(req.config.provider);
+          if (failFirstFast) {
+            failFirstFast = false;
+            throw new Error("HTTP 503 service unavailable");
+          }
+          return { id: "ag_fast_retry_ok" };
+        },
+        ref: () => ({
+          send: async () => {},
+          current: () => null,
+          refresh: async () => null,
+        }),
+      },
+    };
+    const fastRetryBot = makeBotDefinition({
+      id: "sched-retry-fast-bot",
+      provider: "claude",
+      model: "opus",
+      schedules: [
+        {
+          id: "retry_sched",
+          name: "Retry Fast",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Check fast retry",
+          enabled: true,
+          threadMode: "dedicated",
+        },
+      ],
+    });
+    botStore.upsertBot(fastRetryBot);
+    breaker.clear();
+    const fastRetryRuns = await scheduler.tick(retryPaseo as never, Date.now() + 60_000);
+    expect(fastRetryRuns.some((r) => r.botId === fastRetryBot.id && r.status === "queued")).toBe(
+      true,
+    );
+    expect(retryCreated).toEqual(["gemini/flash", "codex/gpt-5-mini"]);
+
     scheduler.dispose();
+    failover.dispose();
+  });
+
+  it("7. unifies child relay dedupe (M-1), preserves old dispatch on create failure (M-2), and ignores non-retryable circuit failures (M-5)", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({ dataDir: tmpDir });
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const bot = makeBotDefinition({
+      id: "child-fix-bot",
+      provider: "claude",
+      model: "sonnet",
+      primaryAgentId: "ag_parent_fix",
+    });
+    botStore.upsertBot(bot);
+    memoryStore.upsertThread({
+      threadId: "thr_parent_fix",
+      botId: bot.id,
+      agentId: "ag_parent_fix",
+      title: "Parent Thread",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alex",
+      createdAt: "2026-12-23T00:00:00.000Z",
+      lastActivityAt: "2026-12-23T00:00:00.000Z",
+    });
+
+    const settings = makeTestRoutingSettings();
+    const breaker = new ProviderCircuitBreaker({ getSettings: () => settings.circuitBreaker });
+    const failover = new RoutingFailoverManager({ circuitBreaker: breaker });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      circuitBreaker: breaker,
+    });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      modelRouter: router,
+      routingFailover: failover,
+      usageLedger,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [],
+    });
+
+    // M-1: concurrent tryBeginRelay with shared buildChildRelayKey allows only 1 winner
+    const sharedKey = buildChildRelayKey("ag_dup_1");
+    expect(failover.tryBeginRelay(sharedKey)).toBe(true);
+    const blockedRelay = await runtime.relayDispatchedChildAgent({
+      agentId: "ag_dup_1",
+      workspaceId: "ws_1",
+      failedProvider: "claude/sonnet",
+      reason: "quota:429",
+      metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: bot.id },
+      paseo: {
+        ...makeMultiProviderSnapshot([
+          { provider: "claude", models: [{ id: "sonnet" }] },
+          { provider: "codex", models: [{ id: "gpt-5" }] },
+        ]),
+        workspaces: {
+          ref: () => ({ agents: { create: async () => ({ id: "should_not_run" }) } }),
+        },
+      } as never,
+    });
+    expect(blockedRelay).toEqual({ relayed: false, reason: "relay_in_flight" });
+    failover.endRelay(sharedKey);
+
+    // M-2 + M-5: non-retryable create error keeps old dispatch running for failure notification & does NOT pollute circuit breaker
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_parent_fix",
+      targetAgentId: "ag_child_fail",
+      workspaceId: "ws_1",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Original task",
+      taskId: null,
+    });
+    const sentToParent: string[] = [];
+    const archivedIds: string[] = [];
+    const failPaseo = {
+      ...makeMultiProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          id: wsId,
+          agents: {
+            create: async () => {
+              throw new Error("validation error: invalid thinkingOptionId");
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          archive: async () => {
+            archivedIds.push(id);
+          },
+          send: async (text: string) => {
+            sentToParent.push(`${id}:${text}`);
+          },
+          current: () => null,
+          refresh: async () => null,
+        }),
+      },
+    };
+    const failedRelay = await runtime.relayDispatchedChildAgent({
+      agentId: "ag_child_fail",
+      workspaceId: "ws_1",
+      failedProvider: "claude/sonnet",
+      reason: "quota:429",
+      metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: bot.id },
+      paseo: failPaseo as never,
+    });
+    expect(failedRelay).toEqual({ relayed: false, reason: "create_failed" });
+    expect(archivedIds).toEqual([]);
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
+    expect(breaker.getState("codex/gpt-5").consecutiveFailures).toBe(0);
+    expect(breaker.isOpen("codex/gpt-5")).toBe(false);
+
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_child_fail",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      asksUser: false,
+      errorMessage: "429 quota exceeded",
+      paseo: failPaseo as never,
+    });
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("failed");
+    expect(sentToParent.some((msg) => msg.includes("ag_parent_fix"))).toBe(true);
+
     failover.dispose();
   });
 });

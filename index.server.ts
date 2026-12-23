@@ -3945,6 +3945,7 @@ export default function contribute(
       let snapLabels: Readonly<Record<string, string>> | null = null;
       let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
       let snapTitle: string | null = agent.title;
+      let snapSystemPrompt: string | null = null;
 
       if (context.paseo?.agents?.ref) {
         try {
@@ -3968,6 +3969,11 @@ export default function contribute(
           }
           if (snap?.title) {
             snapTitle = snap.title;
+          }
+          const rawSysPrompt = (snap as { config?: { systemPrompt?: unknown } } | null)?.config
+            ?.systemPrompt;
+          if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
+            snapSystemPrompt = rawSysPrompt.trim();
           }
           timelinePage = fetchedTimeline;
         } catch {
@@ -4099,7 +4105,10 @@ export default function contribute(
             quotaResetAt: classification.quotaResetAt ?? failoverErr.quotaResetAt,
           });
           if (cachedSettings.modelRouting?.enabled !== false) {
-            const sideEffects = inspectTurnSideEffects(timelinePage, turnId, artifacts);
+            const sideEffects = inspectTurnSideEffects(timelinePage, turnId, artifacts, {
+              turnMatched: artifacts.turnMatched,
+              timelineMissing,
+            });
             if (!sideEffects.safeToRetry) {
               console.info(
                 `[TeamCollab] Skipped automatic failover for agent '${agent.id}' (${failureKind}): side effects guard blocked (${sideEffects.reason ?? "unsafe"}).`,
@@ -4140,6 +4149,9 @@ export default function contribute(
                     rawTimeline: timelinePage,
                     metadata: snapMetadata ?? agent.metadata,
                     labels: afterLabelsRelay ?? null,
+                    title: snapTitle,
+                    systemPrompt: snapSystemPrompt,
+                    turnId: turnId ?? null,
                     paseo: servicePaseo,
                   })
                   .catch((err) => {

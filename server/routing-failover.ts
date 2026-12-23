@@ -86,6 +86,12 @@ export const MUTATING_BOT_OR_MCP_TOOLS: ReadonlySet<string> = new Set([
   "bot_notify_teammates",
 ]);
 
+export const DEFAULT_WATCH_PROBE_TIMEOUT_MS = 5_000;
+
+export function buildChildRelayKey(agentId: string): string {
+  return `child:${agentId.trim()}`;
+}
+
 export function normalizeCircuitProviderKey(
   providerSpec: string | null | undefined,
 ): string | null {
@@ -199,25 +205,35 @@ export class ProviderCircuitBreaker {
       ? truncateCodePoints(redactSecrets(details.errorMessage.trim()), MAX_CIRCUIT_ERROR_CHARS)
       : null;
 
-    let openUntilMs: number | null = existing?.openUntilMs ?? null;
+    let computedOpenUntilMs: number | null = null;
     if (details.kind === "quota") {
       const candidateResetIso =
         details.quotaResetAt?.trim() || parseQuotaResetAt(details.errorMessage, nowMs);
       const parsedResetMs = candidateResetIso ? Date.parse(candidateResetIso) : Number.NaN;
       if (Number.isFinite(parsedResetMs) && parsedResetMs > nowMs) {
         const deltaMs = Math.min(parsedResetMs - nowMs, quotaMaxCooldownMs);
-        openUntilMs = nowMs + deltaMs;
+        computedOpenUntilMs = nowMs + deltaMs;
       } else {
         const backoffMs = Math.min(
           cooldownMs * Math.pow(2, Math.max(0, consecutiveFailures - 1)),
           quotaMaxCooldownMs,
         );
-        openUntilMs = nowMs + backoffMs;
+        computedOpenUntilMs = nowMs + backoffMs;
       }
     } else if (consecutiveFailures >= failureThreshold || wasHalfOpen) {
-      openUntilMs = nowMs + cooldownMs;
-    } else {
-      openUntilMs = null;
+      computedOpenUntilMs = nowMs + cooldownMs;
+    }
+
+    const activeExistingOpenUntil =
+      existing && existing.openUntilMs !== null && existing.openUntilMs > nowMs
+        ? existing.openUntilMs
+        : null;
+    let openUntilMs: number | null = computedOpenUntilMs;
+    if (activeExistingOpenUntil !== null) {
+      openUntilMs =
+        computedOpenUntilMs !== null
+          ? Math.max(activeExistingOpenUntil, computedOpenUntilMs)
+          : activeExistingOpenUntil;
     }
 
     const nextEntry: InternalCircuitEntry = {
@@ -503,6 +519,11 @@ function selectTurnTimelineEntries(
   return lastUserIdx >= 0 ? allEntries.slice(lastUserIdx) : allEntries;
 }
 
+export interface InspectTurnSideEffectsOptions {
+  readonly turnMatched?: boolean;
+  readonly timelineMissing?: boolean;
+}
+
 export interface TurnSideEffectInspection {
   readonly safeToRetry: boolean;
   readonly reason?: string;
@@ -515,12 +536,25 @@ export function inspectTurnSideEffects(
   rawTimeline: unknown,
   turnId: string | null | undefined,
   artifacts: ExtractedTurnArtifacts,
+  options?: InspectTurnSideEffectsOptions,
 ): TurnSideEffectInspection {
   const changed = artifacts.changedFiles;
   if (changed && (changed.files.length > 0 || changed.totalFiles > 0 || changed.editCount > 0)) {
     return {
       safeToRetry: false,
       reason: "changed_files_non_empty",
+      inspectedToolCalls: 0,
+      verifiedReadonlyShellCalls: 0,
+    };
+  }
+  if (
+    options?.timelineMissing === true ||
+    options?.turnMatched === false ||
+    (options?.turnMatched === undefined && artifacts.turnMatched === false)
+  ) {
+    return {
+      safeToRetry: false,
+      reason: "timeline_missing",
       inspectedToolCalls: 0,
       verifiedReadonlyShellCalls: 0,
     };
@@ -943,6 +977,30 @@ export interface RoutingFailoverManagerOptions {
   readonly circuitBreaker?: ProviderCircuitBreaker;
   readonly getCircuitBreakerSettings?: () => RoutingCircuitBreakerSettings | undefined;
   readonly now?: () => number;
+  readonly probeTimeoutMs?: number;
+}
+
+async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  const boundedMs = Math.max(1, Math.trunc(timeoutMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(null);
+        }, boundedMs);
+        const maybeTimer = timer as unknown as { unref?: () => void };
+        if (typeof maybeTimer?.unref === "function") {
+          maybeTimer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 const STREAMING_TEXT_KEYS = [
@@ -1043,6 +1101,7 @@ export class RoutingFailoverManager {
   private readonly inFlightRelays = new Set<string>();
   private readonly relayDepthByAgentId = new Map<string, number>();
   private readonly relayDepthByThreadId = new Map<string, number>();
+  private readonly probeTimeoutMs: number;
   private nextWatchToken = 1;
   private disposed = false;
 
@@ -1053,6 +1112,10 @@ export class RoutingFailoverManager {
         now: options?.now,
         getSettings: options?.getCircuitBreakerSettings,
       });
+    this.probeTimeoutMs =
+      typeof options?.probeTimeoutMs === "number" && Number.isFinite(options.probeTimeoutMs)
+        ? Math.max(1, Math.trunc(options.probeTimeoutMs))
+        : DEFAULT_WATCH_PROBE_TIMEOUT_MS;
   }
 
   getCircuitBreaker(): ProviderCircuitBreaker {
@@ -1172,9 +1235,17 @@ export class RoutingFailoverManager {
         const ref = params.paseo?.agents?.ref?.(agentId);
         if (ref) {
           const [refreshed, timeline] = await Promise.all([
-            typeof ref.refresh === "function" ? ref.refresh().catch(() => null) : null,
+            typeof ref.refresh === "function"
+              ? withBoundedTimeout(
+                  Promise.resolve().then(() => ref.refresh!()),
+                  this.probeTimeoutMs,
+                )
+              : null,
             typeof ref.timeline?.refetch === "function"
-              ? ref.timeline.refetch({ limit: 8 }).catch(() => null)
+              ? withBoundedTimeout(
+                  Promise.resolve().then(() => ref.timeline!.refetch!({ limit: 8 })),
+                  this.probeTimeoutMs,
+                )
               : null,
           ]);
           const snapFallback =
