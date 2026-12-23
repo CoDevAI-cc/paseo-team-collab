@@ -29,6 +29,7 @@ import {
   computeBotDockReorder,
   computeBotDockTogglePin,
   DEFAULT_BOT_KNOWLEDGE_POLICY,
+  deriveConciseDelegationTitle,
   detectBotThreadModeDrift,
   formatAutoThreadTitleFromMessage,
   formatDelegationThreadTitle,
@@ -44,6 +45,7 @@ import {
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  normalizeDelegationTitle,
   parseAgentRoutingMetadata,
   partitionBotsByVisibility,
   pickPrimaryBotThreadId,
@@ -2429,7 +2431,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         "Build Agent",
         "  # Fix   all failing typecheck errors across monorepo packages cleanly now  ",
       ),
-    ).toBe("Delegate · Build Agent · Fix all failing typecheck errors across…");
+    ).toBe("Fix all failing typecheck err…");
     expect(formatDelegationThreadTitle("Build Agent", null)).toBe("Delegate · Build Agent");
 
     let seq = 0;
@@ -2492,7 +2494,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     });
     expect(delThread.kind).toBe("delegation");
     expect(delThread.sourceAgentRef).toBe("m4:ag_caller_stale");
-    expect(delThread.title).toBe("Delegate · Lead Agent · Inspect SQLite index bloat");
+    expect(delThread.title).toBe("Inspect SQLite index bloat");
 
     const schedThread = await runtime.ensureDedicatedScheduleThread(
       bot,
@@ -2615,7 +2617,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(revivedDel.archivedAt).toBeNull();
     expect(revivedDel.archivedReason).toBeNull();
     expect(revivedDel.delegationSettledAt).toBeNull();
-    expect(revivedDel.title).toBe("Delegate · Lead Agent · Verify revived channel");
+    expect(revivedDel.title).toBe("Verify revived channel");
 
     // Batch archive settled skips live-permission thread & human/primary threads
     memoryStore.setThreadDelegationSettled(revivedDel.threadId, oneDayAgo);
@@ -6565,5 +6567,151 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(call.labels?.[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]).toBeUndefined();
     }
     failover.dispose();
+  });
+
+  it("normalizes and derives concise delegation titles while keeping legacy Delegate · compatibility", async () => {
+    // 1. normalizeDelegationTitle
+    expect(normalizeDelegationTitle(null)).toBeNull();
+    expect(normalizeDelegationTitle("   \n\t  ")).toBeNull();
+    expect(normalizeDelegationTitle("  修复\n\t 登录  超时  ", 60)).toBe("修复 登录 超时");
+    expect(normalizeDelegationTitle("🚀✨🔥", 1)).toBe("🚀");
+    expect(normalizeDelegationTitle("🚀✨🔥", 2)).toBe("🚀…");
+    const longExplicit = "🚀".repeat(65);
+    const normLong = normalizeDelegationTitle(longExplicit, 60)!;
+    expect(Array.from(normLong)).toHaveLength(60);
+    expect(normLong.endsWith("…")).toBe(true);
+
+    // 2. deriveConciseDelegationTitle
+    expect(deriveConciseDelegationTitle(null)).toBeNull();
+    expect(deriveConciseDelegationTitle("\n---\n***\n>\n##\n- [ ]\n1. \n")).toBeNull();
+    expect(
+      deriveConciseDelegationTitle(
+        "\r\n---\r\n> ## - [x] **[P0] 修复 `team_bot_delegate` 问题**。补充单测\r\n第二行详细说明",
+        30,
+      ),
+    ).toBe("P0 修复 team_bot_delegate 问题");
+    expect(
+      deriveConciseDelegationTitle(
+        "![](https://example.com/empty.png)\n查看 [设计文档](https://example.com/a_(b).md?x=1) 并检查 _auth_ 与 bot_task_service",
+        40,
+      ),
+    ).toBe("查看 设计文档 并检查 auth 与 bot_task_service");
+    expect(
+      deriveConciseDelegationTitle(
+        "检查 bot-delegation.ts v1.2 和 https://example.com/api?a=1. 同时验证单测",
+        40,
+      ),
+    ).toBe("检查 bot-delegation.ts v1.2 和 https://exa…");
+    expect(
+      deriveConciseDelegationTitle("检查 bot-delegation.ts 和 v1.2 版本。同时验证单测", 40),
+    ).toBe("检查 bot-delegation.ts 和 v1.2 版本");
+    expect(
+      deriveConciseDelegationTitle("Fix *auth* and **foo_bar** in bot_task_service! Next line", 40),
+    ).toBe("Fix auth and foo_bar in bot_task_service");
+    const emojiDerived = deriveConciseDelegationTitle(
+      "🚀✨🔥🎉 修复核心委派链路并发竞态问题排查",
+      10,
+    )!;
+    expect(Array.from(emojiDerived)).toHaveLength(10);
+    expect(emojiDerived.endsWith("…")).toBe(true);
+
+    // 3. formatDelegationThreadTitle precedence & fallback
+    expect(
+      formatDelegationThreadTitle("Lead Agent", "Very long task body", "  短标题\n测试  "),
+    ).toBe("短标题 测试");
+    expect(formatDelegationThreadTitle("Lead Agent", "---\n> ###\n", "   \n  ")).toBe(
+      "Delegate · Lead Agent",
+    );
+    expect(formatDelegationThreadTitle("   ", null, null)).toBe("Delegate · Agent");
+
+    // 4. New prefix-free thr_del_* and legacy Delegate · threads behave identically
+    const prefixFreeThr = {
+      threadId: "thr_del_new123",
+      botId: "b1",
+      agentId: "ag1",
+      title: "修复登录超时",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:01:00.000Z",
+      delegationSettledAt: "2026-12-20T00:01:00.000Z",
+    };
+    const legacyPrefixThr = {
+      threadId: "thr_custom_legacy",
+      botId: "b1",
+      agentId: "ag2",
+      title: "Delegate · Caller · Legacy task",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:02:00.000Z",
+      delegationSettledAt: "2026-12-20T00:02:00.000Z",
+    };
+    expect(resolveBotThreadKind(prefixFreeThr)).toBe("delegation");
+    expect(resolveBotThreadKind(legacyPrefixThr)).toBe("delegation");
+    expect(isBotThreadEligibleForSettledArchive(prefixFreeThr)).toBe(true);
+    expect(isBotThreadEligibleForSettledArchive(legacyPrefixThr)).toBe(true);
+    const grouped = groupAndSortBotThreads([prefixFreeThr, legacyPrefixThr]);
+    expect(grouped.delegation).toHaveLength(2);
+    expect(grouped.settledDelegationCount).toBe(2);
+
+    // 5. ensureDelegationThread honors explicit title, rawTask multiline, and noise fallback
+    let seq = 0;
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_concise_${seq}` };
+        },
+        list: async () => ({ entries: [] }),
+        ref: () => ({
+          send: async () => {},
+          setTitle: async () => {},
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const created = await runtime.createBot(
+      { name: "Concise Bot", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+
+    const explicitThr = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_c1",
+      callerTitle: "Main",
+      taskSummary: "Very long fallback task description",
+      title: "  显式\n短标题  ",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    expect(explicitThr.title).toBe("显式 短标题");
+    expect(explicitThr.kind).toBe("delegation");
+
+    const derivedThr = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_c2",
+      callerTitle: "Main",
+      taskSummary: "--- ## 修复 `bot-delegation.ts` 登录。详情",
+      rawTask: "---\n\n## 修复 `bot-delegation.ts` 登录。详情\n第二行",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    expect(derivedThr.title).toBe("修复 bot-delegation.ts 登录");
+
+    const fallbackThr = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_c3",
+      callerTitle: "Lead Caller",
+      taskSummary: "---",
+      rawTask: "---\n> #\n",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    expect(fallbackThr.title).toBe("Delegate · Lead Caller");
   });
 });

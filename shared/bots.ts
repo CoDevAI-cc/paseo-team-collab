@@ -2777,23 +2777,113 @@ export function isBotThreadPlaceholderTitle(title: string, botName?: string | nu
 }
 
 /**
- * Format a readable delegation thread title, appending up to 40 chars of cleaned task text.
+ * Collapse whitespace/newlines to single spaces and truncate by Unicode code point.
+ */
+export function normalizeDelegationTitle(rawTitle?: string | null, maxChars = 60): string | null {
+  if (typeof rawTitle !== "string") {
+    return null;
+  }
+  const cleaned = rawTitle.replace(/\s+/g, " ").trim();
+  if (!cleaned) {
+    return null;
+  }
+  const limit = Math.max(1, Number.isFinite(maxChars) ? Math.floor(maxChars) : 60);
+  const chars = Array.from(cleaned);
+  if (chars.length <= limit) {
+    return cleaned;
+  }
+  if (limit === 1) {
+    return chars[0] ?? null;
+  }
+  const head = chars
+    .slice(0, limit - 1)
+    .join("")
+    .trimEnd();
+  return head ? `${head}…` : `${chars[0]}…`;
+}
+
+/**
+ * Derive a concise single-line title from raw delegation text by taking the first
+ * substantive line, stripping Markdown noise, stopping at the first sentence end,
+ * and truncating by Unicode code points.
+ */
+export function deriveConciseDelegationTitle(
+  rawText?: string | null,
+  maxChars = 30,
+): string | null {
+  if (typeof rawText !== "string") {
+    return null;
+  }
+  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+  let chosenLine: string | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    let line = lines[i]!.trim();
+    if (!line) {
+      continue;
+    }
+    let prev = "";
+    while (line !== prev) {
+      prev = line;
+      line = line
+        .replace(/^(?:>\s*)+/, "")
+        .replace(/^#{1,6}(?:\s+|$)/, "")
+        .replace(/^(?:[-*+•]|\d+[.)])(?:\s+|$)/, "")
+        .replace(/^\[[ xX]\](?:\s+|$)/, "")
+        .trim();
+    }
+    if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line)) {
+      continue;
+    }
+    line = line
+      .replace(/!\[([^\]]*)\]\((?:[^()\n]+|\([^()\n]*\))*\)/g, "$1")
+      .replace(/\[([^\]]*)\]\((?:[^()\n]+|\([^()\n]*\))*\)/g, "$1")
+      .replace(/`+/g, "")
+      .replace(/\*\*/g, "")
+      .replace(/(^|[^\p{L}\p{N}_])__([^\s_](?:[^\n]*?[^\s_])?)__(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+      .replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g, "$1")
+      .replace(/(^|[^\p{L}\p{N}_])_([^\s_](?:[^\n]*?[^\s_])?)_(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+      .replace(/[[\]]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!line || /^(?:[-*_~=]\s*){3,}$/.test(line)) {
+      continue;
+    }
+    chosenLine = line;
+    break;
+  }
+
+  if (!chosenLine) {
+    return null;
+  }
+
+  const sentenceEnd = /[。！？；]|[.!?;](?=\s|$)/.exec(chosenLine);
+  if (sentenceEnd && sentenceEnd.index > 0) {
+    const head = chosenLine.slice(0, sentenceEnd.index).trim();
+    if (head) {
+      chosenLine = head;
+    }
+  }
+
+  return normalizeDelegationTitle(chosenLine, maxChars);
+}
+
+/**
+ * Format a concise delegation thread title from an explicit title or task text,
+ * falling back to `Delegate · <cleanCaller>` only when neither yields content.
  */
 export function formatDelegationThreadTitle(
   callerLabel: string,
   taskSummary?: string | null,
+  explicitTitle?: string | null,
 ): string {
-  const cleanCaller = callerLabel.replace(/\s+/g, " ").trim().slice(0, 40) || "Agent";
-  const rawTask = typeof taskSummary === "string" ? taskSummary : "";
-  const cleanTaskBody = rawTask
-    .replace(/\s+/g, " ")
-    .replace(/^[#>\-*•\s]+/, "")
-    .trim();
-  if (!cleanTaskBody) {
-    return `Delegate · ${cleanCaller}`.slice(0, 120);
+  const shortTitle =
+    normalizeDelegationTitle(explicitTitle, 60) ?? deriveConciseDelegationTitle(taskSummary, 30);
+  if (shortTitle) {
+    return shortTitle;
   }
-  const cleanTask = cleanTaskBody.length > 40 ? `${cleanTaskBody.slice(0, 39)}…` : cleanTaskBody;
-  return `Delegate · ${cleanCaller} · ${cleanTask}`.slice(0, 120);
+  const cleanCaller = callerLabel.replace(/\s+/g, " ").trim().slice(0, 40) || "Agent";
+  return `Delegate · ${cleanCaller}`.slice(0, 120);
 }
 
 /**

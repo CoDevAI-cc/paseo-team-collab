@@ -8491,4 +8491,95 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       ledger.close();
     }
   });
+
+  it("derives concise delegation and caller-backfill task titles with explicit title priority and placeholder checks", async () => {
+    const fakePaseo = { agents: { list: async () => ({ entries: [] }) } };
+    // 1. Explicit title (truncated at 60) wins for both downstream and caller-backfill tasks
+    const out1 = await taskService.ensureTaskForDelegation({
+      callerBot: teamBot,
+      callerAgentId: "ag_conductor",
+      targetBot: secBot,
+      targetThreadId: "thr_del_concise_1",
+      targetAgentId: "ag_sec_concise_1",
+      delegationId: "del_concise_1",
+      actorMemberId: "alice",
+      title: `  显式\n${"x".repeat(70)}  `,
+      taskSummary: "Fallback task summary",
+      callerThreadId: "thr_caller_placeholder",
+      callerThread: {
+        threadId: "thr_caller_placeholder",
+        botId: teamBot.id,
+        agentId: "ag_conductor",
+        title: `${teamBot.name} · #1`,
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-23T00:00:00.000Z",
+        lastActivityAt: "2026-12-23T00:00:00.000Z",
+      },
+      backfillCallerTask: true,
+      paseo: fakePaseo as never,
+    });
+    const expected60 = `显式 ${"x".repeat(56)}…`;
+    expect(out1.task.title).toBe(expected60);
+    expect(memoryStore.getTask(out1.callerTaskId!)?.title).toBe(expected60);
+
+    // 2. Derived title (<= 40 code points) when explicit title omitted & caller thread is Delegate · / Auto ·
+    const out2 = await taskService.ensureTaskForDelegation({
+      callerBot: teamBot,
+      callerAgentId: "ag_conductor",
+      targetBot: secBot,
+      targetThreadId: "thr_del_concise_2",
+      targetAgentId: "ag_sec_concise_2",
+      delegationId: "del_concise_2",
+      actorMemberId: "alice",
+      taskSummary: "Fallback summary",
+      rawTask: "---\n## [P1] 排查 `bot-delegation.ts` 超时问题。\n细节",
+      callerThreadId: "thr_caller_del_prefix",
+      callerThread: {
+        threadId: "thr_caller_del_prefix",
+        botId: teamBot.id,
+        agentId: "ag_conductor",
+        title: "Delegate · Lead · Old",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-23T00:00:00.000Z",
+        lastActivityAt: "2026-12-23T00:00:00.000Z",
+      },
+      backfillCallerTask: true,
+      paseo: fakePaseo as never,
+    });
+    expect(out2.task.title).toBe("P1 排查 bot-delegation.ts 超时问题");
+    expect(memoryStore.getTask(out2.callerTaskId!)?.title).toBe(
+      "P1 排查 bot-delegation.ts 超时问题",
+    );
+
+    // 3. Truncates derived task titles at 40 code points and preserves non-placeholder caller thread title
+    const longTaskText = "Fix all failing integration tests across the entire distributed runner";
+    const out3 = await taskService.ensureTaskForDelegation({
+      callerBot: teamBot,
+      callerAgentId: "ag_conductor",
+      targetBot: secBot,
+      targetThreadId: "thr_del_concise_3",
+      targetAgentId: "ag_sec_concise_3",
+      delegationId: "del_concise_3",
+      actorMemberId: "alice",
+      taskSummary: longTaskText,
+      callerThreadId: "thr_caller_named",
+      callerThread: {
+        threadId: "thr_caller_named",
+        botId: teamBot.id,
+        agentId: "ag_conductor",
+        title: "Release Readiness",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-23T00:00:00.000Z",
+        lastActivityAt: "2026-12-23T00:00:00.000Z",
+      },
+      backfillCallerTask: true,
+      paseo: fakePaseo as never,
+    });
+    expect(Array.from(out3.task.title)).toHaveLength(40);
+    expect(out3.task.title.endsWith("…")).toBe(true);
+    expect(memoryStore.getTask(out3.callerTaskId!)?.title).toBe("Release Readiness");
+  });
 });

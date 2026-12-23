@@ -30,6 +30,7 @@ import {
   isProjectAllowedByGuardrails,
   MAX_BOT_DELEGATION_DEPTH,
   normalizeAttachedBotRoles,
+  normalizeDelegationTitle,
   parseAgentRoutingMetadata,
   parseAttachedBotIdsMetadata,
   parseAttachedBotRolesMetadata,
@@ -470,7 +471,7 @@ export class BotDelegationCoordinator {
       "- Use `team_bot_delegate` to assign tasks matching a bot's specialty/MCPs (do not ask a bot to edit files in your workspace directly).",
       "- Default mode waits briefly for short tasks; if a bot needs user approval/reply or runs long, `team_bot_delegate` returns immediately and auto-reports `[Bot Result]` back when finished.",
       "- Use `team_bot_list` to refresh attached bots/MCPs or `team_bot_delegation_status` to check progress.",
-      '- Tool invocation: call `team_bot_delegate`, `team_bot_list`, and `team_bot_delegation_status` directly. When running under an MCP bridge (`paseo` MCP server, e.g. Antigravity), invoke them directly via `call_mcp_tool(ServerName="paseo", ToolName="team_bot_delegate", Arguments={ botId, task, intent, contextSummary, mode })` without searching other servers.',
+      '- Tool invocation: call `team_bot_delegate`, `team_bot_list`, and `team_bot_delegation_status` directly. When running under an MCP bridge (`paseo` MCP server, e.g. Antigravity), invoke them directly via `call_mcp_tool(ServerName="paseo", ToolName="team_bot_delegate", Arguments={ botId, task, title, intent, contextSummary, mode })` without searching other servers (optional `title`: concise 6-24 char summary).',
     ];
     if (isAntigravity) {
       lines.push(
@@ -1305,6 +1306,12 @@ export class BotDelegationCoordinator {
         "Delegate a self-contained task, plan review, change review, or decision request to an attached Team Collab bot. The bot runs in its own isolated thread with its own Soul, Memory, MCPs, and guardrails (Bot->Bot and taskId-bound delegations default to per-task isolated threads; human agents without taskId reuse one caller thread).",
       input: z.object({
         botId: BotIdSchema.describe("ID of an attached bot"),
+        title: z
+          .string()
+          .trim()
+          .max(120)
+          .optional()
+          .describe("Optional concise 6-24 char short title for the delegation thread and task"),
         task: z.string().trim().min(1).max(16000).describe("Clear task instructions for the bot"),
         intent: BotDelegationIntentSchema.optional().describe(
           "task for normal delegation; review_plan, review_changes, or decision for delegated review/approval",
@@ -1549,6 +1556,7 @@ export class BotDelegationCoordinator {
           }
         }
 
+        const explicitTitle = normalizeDelegationTitle(rawInput.title, 60);
         const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
         const normalizedTaskSummary = taskSummary.toLowerCase();
         const plannedIntent: BotDelegationIntent =
@@ -1793,6 +1801,8 @@ export class BotDelegationCoordinator {
               callerAgentId: context.agent.id,
               callerTitle,
               taskSummary,
+              rawTask: rawInput.task,
+              title: explicitTitle,
               actorMemberId,
               threadMode: resolvedThreadMode,
               taskId: threadTaskKey,
@@ -1927,6 +1937,8 @@ export class BotDelegationCoordinator {
               delegationId,
               actorMemberId,
               taskSummary,
+              rawTask: rawInput.task,
+              title: explicitTitle,
               requestedTaskId: rawInput.taskId,
               requestedParentTaskId: spawnsChild
                 ? cleanRequestedParentTaskId

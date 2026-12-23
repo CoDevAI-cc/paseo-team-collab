@@ -3025,4 +3025,159 @@ describe("BotStore and BotMemoryStore", () => {
     ).toEqual(["tsk_elig_approve"]);
     memoryStore.close();
   });
+
+  it("migrates prefix-free thr_del_* and legacy Delegate · threads and derives concise orphan backfill titles", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-concise-mig-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          callback_attempts INTEGER NOT NULL DEFAULT 0,
+          callback_last_error TEXT,
+          last_notified_task_status TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          source_schedule_id TEXT,
+          source_trigger_run_id TEXT,
+          openspec_ref TEXT,
+          blocked_reason TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_reconcile_fingerprint TEXT,
+          last_reconcile_nudged_at TEXT
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          last_terminal_at TEXT,
+          UNIQUE(task_id, kind, target_id)
+        );
+        CREATE TABLE bot_task_events (
+          event_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          event_kind TEXT NOT NULL,
+          actor_kind TEXT NOT NULL,
+          actor_id TEXT,
+          from_status TEXT,
+          to_status TEXT,
+          from_bot_id TEXT,
+          to_bot_id TEXT,
+          summary TEXT NOT NULL,
+          detail_json TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        INSERT INTO bot_threads VALUES
+          ('thr_del_concise_a', 'bot-a', 'ag_a1', '修复登录超时', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T00:01:00.000Z', NULL, NULL, NULL, 0),
+          ('thr_del_caller_prefix', 'bot-a', 'ag_a2', 'Delegate · Old Caller · Audit', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T00:02:00.000Z', NULL, NULL, NULL, 0),
+          ('thr_del_caller_child_fb', 'bot-a', 'ag_a3', 'Delegate · Fallback Caller', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T00:02:30.000Z', NULL, NULL, NULL, 0),
+          ('thr_legacy_prefix_only', 'bot-b', 'ag_b1', 'Delegate · Legacy Bot · Check', 0, 'alice', '2026-12-20T00:00:00.000Z', '2026-12-20T00:03:00.000Z', NULL, NULL, NULL, 0);
+
+        INSERT INTO bot_tasks (task_id, root_task_id, parent_task_id, title, status, owner_bot_id, source_thread_id, created_at, updated_at) VALUES
+          ('tsk_child_md', 'tsk_child_md', NULL, 'Child Task Fallback', 'in_progress', 'bot-b', 'thr_b_md', '2026-12-20T00:10:00.000Z', '2026-12-20T00:10:00.000Z'),
+          ('tsk_child_noise', 'tsk_child_noise', NULL, 'Concise Child Fallback Title', 'in_progress', 'bot-b', 'thr_b_noise', '2026-12-20T00:11:00.000Z', '2026-12-20T00:11:00.000Z'),
+          ('tsk_child_fb', 'tsk_child_fb', NULL, '## Fallback From Child Task', 'in_progress', 'bot-b', 'thr_b_fb', '2026-12-20T00:12:00.000Z', '2026-12-20T00:12:00.000Z');
+
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, caller_bot_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          actor_member_id, task_summary, mode, status, task_id, created_at, updated_at
+        ) VALUES
+          ('del_md', 'ag_a2', 'bot-a', 'bot-b', 'Bot B', 'thr_b_md', 'ag_b_md', 'alice', '## [P0] 修复 \`team_bot_delegate\` 超时。补充单测', 'async', 'running', 'tsk_child_md', '2026-12-20T00:10:00.000Z', '2026-12-20T00:10:00.000Z'),
+          ('del_noise', 'ag_a1', 'bot-a', 'bot-b', 'Bot B', 'thr_b_noise', 'ag_b_noise', 'alice', '---', 'async', 'running', 'tsk_child_noise', '2026-12-20T00:11:00.000Z', '2026-12-20T00:11:00.000Z'),
+          ('del_child_fb', 'ag_a3', 'bot-a', 'bot-b', 'Bot B', 'thr_b_fb', 'ag_b_fb', 'alice', '---', 'async', 'running', 'tsk_child_fb', '2026-12-20T00:12:00.000Z', '2026-12-20T00:12:00.000Z');
+
+        PRAGMA user_version = 11;
+      `);
+      rawDb.close();
+
+      const mem = new BotMemoryStore(s);
+      expect(mem.getThread("thr_del_concise_a")?.kind).toBe("delegation");
+      expect(mem.getThread("thr_del_caller_prefix")?.kind).toBe("delegation");
+      expect(mem.getThread("thr_del_caller_child_fb")?.kind).toBe("delegation");
+      expect(mem.getThread("thr_legacy_prefix_only")?.kind).toBe("delegation");
+
+      // del_md has caller thread titled "Delegate · ..." -> derives concise title from task_summary
+      const delMd = mem.getDelegation("del_md")!;
+      expect(delMd.callerTaskId).toBeTruthy();
+      expect(mem.getTask(delMd.callerTaskId!)?.title).toBe("P0 修复 team_bot_delegate 超时");
+
+      // del_noise has caller thread titled "修复登录超时" (non-default) -> preserves caller thread title
+      const delNoise = mem.getDelegation("del_noise")!;
+      expect(delNoise.callerTaskId).toBeTruthy();
+      expect(mem.getTask(delNoise.callerTaskId!)?.title).toBe("修复登录超时");
+
+      // del_child_fb has caller thread titled "Delegate · ..." & noise task_summary -> falls back to childTask.title
+      const delChildFb = mem.getDelegation("del_child_fb")!;
+      expect(delChildFb.callerTaskId).toBeTruthy();
+      expect(mem.getTask(delChildFb.callerTaskId!)?.title).toBe("Fallback From Child Task");
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
