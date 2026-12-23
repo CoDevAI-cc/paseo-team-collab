@@ -245,6 +245,8 @@ describe("persisted settings schemas & evolution guards", () => {
       modelsDevEndpointUrl: "https://models.dev/api.json",
       modelsDevPriceOverrides: [],
       modelRouting: DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+      hostAdminMemberIds: [],
+      teamMetadata: {},
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({

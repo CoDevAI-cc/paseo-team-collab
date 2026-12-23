@@ -11,6 +11,7 @@ import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-cre
 import { HubLeaseBroker } from "../server/hub-lease-broker.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
+  DEFAULT_BOT_KNOWLEDGE_POLICY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   type BotHubBinding,
@@ -870,7 +871,12 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         ownerMemberId: "alice",
         teamSlug: "core",
         hubBinding: makeBinding(),
-        knowledgePolicy: { mode: "hybrid", externalMcpIds: [], includeHostShared: true },
+        knowledgePolicy: {
+          ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+          mode: "hybrid",
+          externalMcpIds: [],
+          includeHostShared: true,
+        },
         memoryPolicy: {
           mode: "hybrid",
           externalMcpIds: ["hub-memory"],
@@ -958,7 +964,12 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         scope: "personal",
         ownerMemberId: "alice",
         hubBinding: makeBinding(),
-        knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: true },
+        knowledgePolicy: {
+          ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+          mode: "local",
+          externalMcpIds: [],
+          includeHostShared: true,
+        },
         memoryPolicy: {
           mode: "local",
           externalMcpIds: [],
@@ -1115,7 +1126,12 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         id: "deg-open-bot",
         ownerMemberId: "alice",
         hubBinding: makeBinding(),
-        knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+        knowledgePolicy: {
+          ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+          mode: "hub",
+          externalMcpIds: [],
+          includeHostShared: true,
+        },
       }),
     );
 
@@ -1174,7 +1190,12 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         id: "delete-me-bot",
         ownerMemberId: "alice",
         hubBinding: makeBinding(),
-        knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+        knowledgePolicy: {
+          ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+          mode: "hub",
+          externalMcpIds: [],
+          includeHostShared: true,
+        },
       }),
     );
 

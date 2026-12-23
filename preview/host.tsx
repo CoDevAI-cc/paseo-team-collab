@@ -72,6 +72,7 @@ import {
   SHOWCASE_BOT_TASKS,
   SHOWCASE_BOT_TASK_DECISIONS,
   SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
   SHOWCASE_HOSTS,
   SHOWCASE_LEGACY_UNLINKED_DELEGATIONS,
   SHOWCASE_ONE_LINE_BOT_CREATE,
@@ -1231,6 +1232,7 @@ export function initShowcaseHostRegistry(): void {
               input.allowedDelegateBotIds,
               botId,
             ),
+            ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
             createdAt: now,
             updatedAt: now,
           },
@@ -1264,19 +1266,30 @@ export function initShowcaseHostRegistry(): void {
         const nextGuardrails = input.guardrails
           ? { ...base.bot.guardrails, ...input.guardrails }
           : base.bot.guardrails;
+        let nextRoutingPolicy = base.bot.routingPolicy;
+        if (input.routingPolicy === null) {
+          nextRoutingPolicy = undefined;
+        } else if (input.routingPolicy !== undefined) {
+          nextRoutingPolicy = input.routingPolicy;
+        }
+        const nextBot = {
+          ...base.bot,
+          name: input.name ?? base.bot.name,
+          scope: nextScope,
+          teamSlug: nextTeamSlug,
+          guardrails: nextGuardrails,
+          hidden: nextHidden,
+          isPrimaryPersonalBot: nextPrimary,
+          allowedDelegateBotIds: nextAllowed,
+          ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        if (input.routingPolicy === null) {
+          delete nextBot.routingPolicy;
+        }
         const saved = upsertPreviewBot({
           ...base,
-          bot: {
-            ...base.bot,
-            name: input.name ?? base.bot.name,
-            scope: nextScope,
-            teamSlug: nextTeamSlug,
-            guardrails: nextGuardrails,
-            hidden: nextHidden,
-            isPrimaryPersonalBot: nextPrimary,
-            allowedDelegateBotIds: nextAllowed,
-            updatedAt: new Date().toISOString(),
-          },
+          bot: nextBot,
         });
         if ((nextGuardrails.taskAutoArchiveHours ?? null) !== prevAutoArchiveHours) {
           refreshPreviewThreadSummariesForBot(base.bot.id);
@@ -1519,6 +1532,7 @@ export function initShowcaseHostRegistry(): void {
         return {
           found: Boolean(hit),
           scope: input.scope,
+          scopeId: input.scopeId ?? null,
           relPath: input.relPath,
           title: hit?.title ?? input.relPath,
           whenToUse: hit?.whenToUse ?? "",
@@ -2615,6 +2629,7 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
         }
       : {}),
     "team-collab": {
+      modelRouting: SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
       soundAlerts: {
         shortTaskMaxMs: 30_000,
         shortTaskMode: "subtle",
@@ -2663,12 +2678,24 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
 }
 
 let devicePrefsValues: Record<string, unknown> = createInitialDevicePrefsValues();
+const parsedSettingsCache = new Map<string, { version: number; schema: ZodType; value: unknown }>();
 export function useSettings<Schema extends ZodType>(
   definition: SettingsDefinition<Schema>,
 ): SettingsState<Schema> {
-  useSyncExternalStore(subscribe, () => version);
+  const currentVersion = useSyncExternalStore(subscribe, () => version);
   const id = definition.id;
-  const parsed = definition.schema.parse(devicePrefsValues[id] ?? {});
+  const cached = parsedSettingsCache.get(id);
+  let parsed: unknown;
+  if (cached && cached.version === currentVersion && cached.schema === definition.schema) {
+    parsed = cached.value;
+  } else {
+    parsed = definition.schema.parse(devicePrefsValues[id] ?? {});
+    parsedSettingsCache.set(id, {
+      version: currentVersion,
+      schema: definition.schema,
+      value: parsed,
+    });
+  }
   return {
     status: "ready",
     revision: "1",
@@ -2677,11 +2704,17 @@ export function useSettings<Schema extends ZodType>(
     saveError: null,
     save: async (nextValues: unknown) => {
       devicePrefsValues[id] = nextValues;
+      parsedSettingsCache.delete(id);
       emit();
       return true;
     },
     reload: async () => {},
-    reset: async () => true,
+    reset: async () => {
+      delete devicePrefsValues[id];
+      parsedSettingsCache.delete(id);
+      emit();
+      return true;
+    },
   } as SettingsState<Schema>;
 }
 
@@ -2943,6 +2976,7 @@ export function useComposers() {
 
 export function resetPreviewHostState(): void {
   devicePrefsValues = createInitialDevicePrefsValues();
+  parsedSettingsCache.clear();
   hostsInitialized = false;
   previewBotNavigationHandler = null;
   previewBotGraphNavigationHandler = null;

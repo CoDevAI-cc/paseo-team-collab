@@ -7889,4 +7889,719 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("auto-completes delegation wrapper tasks on completed settlement with audit & milestone dedup, and skips on guards/timeout/failures", async () => {
+    const harness = createMockPaseoHarness();
+    const ledger = new UsageLedger({
+      dataDir: path.join(tmpDir, "usage-autocomp"),
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    taskService.setUsageLedger(ledger);
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      usageLedger: ledger,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    taskService.setDelegationTaskTransitionHook(async (params) => {
+      await localCoord.handleDelegatedTaskStatusChanged({
+        ...params,
+        paseo: params.paseo as PluginHookContext["paseo"] | null | undefined,
+      });
+    });
+
+    try {
+      const bot = (
+        await runtime.createBot(
+          {
+            id: "auto-done-bot",
+            name: "Auto Done Bot",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const callerId = "ag_auto_done_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "Auto Done Caller",
+        status: "idle",
+        labels: {},
+        metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+        pendingPermissions: [],
+      });
+
+      const seedWrapperDel = async (
+        id: string,
+        opts?: {
+          autoCreated?: boolean;
+          autoCreateSource?: "delegation" | "delegation_caller_backfill" | null;
+          taskStatus?: "pending" | "in_progress" | "waiting" | "blocked";
+          intent?: "task" | "review_changes";
+          createdAt?: string;
+        },
+      ) => {
+        const thr = await runtime.ensureDelegationThread({
+          bot,
+          callerAgentId: callerId,
+          callerTitle: "Auto Done Caller",
+          taskSummary: `Task ${id}`,
+          actorMemberId: "jerry",
+          threadMode: "new_thread",
+          paseo: harness.paseo,
+        });
+        const task = memoryStore.createTask({
+          title: `Wrapper ${id}`,
+          ownerBotId: bot.id,
+          status: opts?.taskStatus ?? "in_progress",
+          sourceThreadId: thr.threadId,
+          autoCreated: opts?.autoCreated ?? true,
+          autoCreateSource:
+            opts?.autoCreateSource !== undefined ? opts.autoCreateSource : "delegation",
+        });
+        const createdAt = opts?.createdAt ?? "2026-12-23T06:00:00.000Z";
+        const del = memoryStore.createDelegation({
+          delegationId: id,
+          callerAgentId: callerId,
+          callerWorkspaceId: "ws_app",
+          callerTitle: "Auto Done Caller",
+          botId: bot.id,
+          botName: bot.name,
+          botThreadId: thr.threadId,
+          botAgentId: thr.agentId,
+          actorMemberId: "jerry",
+          taskSummary: `Task ${id}`,
+          intent: opts?.intent ?? "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          taskId: task.taskId,
+          createdAt,
+          updatedAt: createdAt,
+          completedAt: null,
+        });
+        return { thr, task, del };
+      };
+
+      // 1. Normal completed (no verdict) -> auto-done, eventActorId='delegation-settlement', audit, stamped 'done', no duplicate [Bot Task Update]
+      const cNull = await seedWrapperDel("del_ad_null");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cNull.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Completed cleanly",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cNull.task.taskId)?.status).toBe("done");
+      expect(memoryStore.getDelegation("del_ad_null")?.lastNotifiedTaskStatus).toBe("done");
+      const nullEvents = memoryStore.listTaskEvents(cNull.task.taskId);
+      expect(
+        nullEvents.some(
+          (e) =>
+            e.eventKind === "status_changed" &&
+            e.actorKind === "system" &&
+            e.actorId === "delegation-settlement" &&
+            e.toStatus === "done",
+        ),
+      ).toBe(true);
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === callerId && m.text.includes("[Bot Task Update"),
+        ),
+      ).toHaveLength(0);
+
+      // 2. APPROVE verdict -> auto-done
+      const cApprove = await seedWrapperDel("del_ad_approve", { intent: "review_changes" });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cApprove.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Looks good.\nVERDICT: APPROVE",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cApprove.task.taskId)?.status).toBe("done");
+      const audits = ledger.queryAuditEvents({ limit: 50 }).events;
+      expect(audits.filter((a) => a.action === "bot.task.delegation_auto_done")).toHaveLength(2);
+
+      // 3. REVISE and ESCALATE_TO_USER stay in_progress
+      const cRevise = await seedWrapperDel("del_ad_revise", { intent: "review_changes" });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cRevise.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Fix race.\nVERDICT: REVISE",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cRevise.task.taskId)?.status).toBe("in_progress");
+
+      const cEsc = await seedWrapperDel("del_ad_escalate", { intent: "review_changes" });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cEsc.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Need owner call.\nVERDICT: ESCALATE_TO_USER",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cEsc.task.taskId)?.status).toBe("in_progress");
+
+      // 4. Bot-changed statuses (waiting/blocked/pending) preserved
+      for (const st of ["waiting", "blocked", "pending"] as const) {
+        const cSt = await seedWrapperDel(`del_ad_st_${st}`, { taskStatus: st });
+        await localCoord.handleBotTurnAfter({
+          botAgentId: cSt.thr.agentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: "Done turn",
+          paseo: harness.paseo,
+        });
+        expect(memoryStore.getTask(cSt.task.taskId)?.status).toBe(st);
+      }
+
+      // 5. Manual task & delegation_caller_backfill stay in_progress
+      const cManual = await seedWrapperDel("del_ad_manual", {
+        autoCreated: false,
+        autoCreateSource: null,
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cManual.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done turn",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cManual.task.taskId)?.status).toBe("in_progress");
+
+      const cBackfill = await seedWrapperDel("del_ad_backfill", {
+        autoCreated: true,
+        autoCreateSource: "delegation_caller_backfill",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cBackfill.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done turn",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cBackfill.task.taskId)?.status).toBe("in_progress");
+
+      // 6. Active child task, active sibling delegation, running dispatch, active exec link, fail-closed liveMap
+      const cChild = await seedWrapperDel("del_ad_child");
+      memoryStore.createTask({
+        title: "Active child",
+        parentTaskId: cChild.task.taskId,
+        ownerBotId: bot.id,
+        status: "in_progress",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cChild.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cChild.task.taskId)?.status).toBe("in_progress");
+
+      const cSib = await seedWrapperDel("del_ad_sib");
+      memoryStore.createDelegation({
+        ...cSib.del,
+        delegationId: "del_ad_sib_active",
+        status: "running",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cSib.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cSib.task.taskId)?.status).toBe("in_progress");
+
+      const cDsp = await seedWrapperDel("del_ad_dsp");
+      memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: cDsp.thr.threadId,
+        targetAgentId: "ag_dsp_running_non_notify",
+        workspaceId: "ws_app",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "Background worker",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cDsp.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cDsp.task.taskId)?.status).toBe("in_progress");
+
+      // Fail-closed when agents.list fails (liveMap === null)
+      const cFailList = await seedWrapperDel("del_ad_live_fail");
+      const failingListPaseo = {
+        ...harness.paseo,
+        agents: {
+          ...harness.paseo.agents,
+          list: async () => {
+            throw new Error("agents.list down");
+          },
+        },
+      };
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cFailList.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: failingListPaseo as never,
+      });
+      expect(memoryStore.getTask(cFailList.task.taskId)?.status).toBe("in_progress");
+
+      // Fail-closed when executes agent link exists and paseo has no agents.list
+      const cExecNoList = await seedWrapperDel("del_ad_exec_nolist");
+      memoryStore.addTaskLink({
+        taskId: cExecNoList.task.taskId,
+        kind: "agent",
+        targetId: "ag_exec_unknown",
+        relation: "executes",
+      });
+      const noListPaseo = {
+        agents: { ref: harness.paseo.agents.ref },
+      };
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cExecNoList.thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done",
+        paseo: noListPaseo as never,
+      });
+      expect(memoryStore.getTask(cExecNoList.task.taskId)?.status).toBe("in_progress");
+
+      // 7. Failed, canceled, and 2h timeout sweep do NOT auto-complete
+      const cFail = await seedWrapperDel("del_ad_failed");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cFail.thr.agentId,
+        outcomeKind: "failed",
+        stopKind: "error",
+        asksUser: false,
+        resultText: "Boom",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cFail.task.taskId)?.status).toBe("in_progress");
+
+      const cCancel = await seedWrapperDel("del_ad_canceled");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: cCancel.thr.agentId,
+        outcomeKind: "canceled",
+        stopKind: "canceled",
+        asksUser: false,
+        resultText: "Stopped",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getTask(cCancel.task.taskId)?.status).toBe("in_progress");
+
+      const cTimeout = await seedWrapperDel("del_ad_timeout", {
+        createdAt: "2026-12-23T01:00:00.000Z",
+      });
+      harness.agents.get(cTimeout.thr.agentId)!.status = "running";
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-23T04:00:00.000Z"),
+      );
+      expect(memoryStore.getDelegation("del_ad_timeout")?.resultSummary).toMatch(
+        /^TIMEOUT: still in progress/,
+      );
+      expect(memoryStore.getTask(cTimeout.task.taskId)?.status).toBe("in_progress");
+    } finally {
+      taskService.setDelegationTaskTransitionHook(null);
+      localCoord.dispose();
+      ledger.close();
+    }
+  });
+
+  it("supports trackTask=false notifications without creating wrapper/backfill tasks, rejects conflicting options, and excludes del_nt_* orphans", async () => {
+    const harness = createMockPaseoHarness();
+    const ledger = new UsageLedger({
+      dataDir: path.join(tmpDir, "usage-trackfalse"),
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      usageLedger: ledger,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      const botA = (
+        await runtime.createBot(
+          {
+            id: "nt-bot-a",
+            name: "Notice Caller",
+            templateId: "conductor",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+            allowedDelegateBotIds: ["nt-bot-b"],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const botB = (
+        await runtime.createBot(
+          {
+            id: "nt-bot-b",
+            name: "Notice Target",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const thrA = memoryStore.listThreads(botA.id)[0]!;
+      const agentA = harness.agents.get(thrA.agentId)!;
+      const openedA = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: agentA.id,
+            workspaceId: null,
+            cwd: agentA.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: agentA.title,
+            background: false,
+            labels: agentA.labels,
+            metadata: agentA.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const delegateTool = openedA!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const ctx = makeToolContext(agentA, harness.paseo) as never;
+      const tasksBefore = memoryStore.listTasks({ includeClosed: true, limit: 50 }).totalCount;
+
+      // Conflicting taskId / parentTaskId / threadMode="per_task" rejected before creating threads
+      const threadsBefore = memoryStore.listThreads(botB.id).length;
+      const errTaskId = (await delegateTool.execute(
+        { botId: botB.id, task: "Ping", taskId: "tsk_conflict_1", trackTask: false, mode: "async" },
+        ctx,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(errTaskId.isError).toBe(true);
+      expect(errTaskId.structuredContent?.errorCode).toBe("invalid_arguments");
+
+      const errParent = (await delegateTool.execute(
+        {
+          botId: botB.id,
+          task: "Ping",
+          parentTaskId: "tsk_conflict_2",
+          trackTask: false,
+          mode: "async",
+        },
+        ctx,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(errParent.isError).toBe(true);
+      expect(errParent.structuredContent?.errorCode).toBe("invalid_arguments");
+
+      const errPerTask = (await delegateTool.execute(
+        {
+          botId: botB.id,
+          task: "Ping",
+          threadMode: "per_task",
+          trackTask: false,
+          mode: "async",
+        },
+        ctx,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(errPerTask.isError).toBe(true);
+      expect(errPerTask.structuredContent?.errorCode).toBe("invalid_arguments");
+      expect(memoryStore.listThreads(botB.id)).toHaveLength(threadsBefore);
+
+      // Valid trackTask=false with Bot->Bot threadMode="auto" resolves to reuse_caller, del_nt_* prefix, zero tasks created
+      const okRes = (await delegateTool.execute(
+        { botId: botB.id, task: "Batch close notice", trackTask: false, mode: "async" },
+        ctx,
+      )) as {
+        isError?: boolean;
+        structuredContent: Record<string, unknown>;
+      };
+      expect(okRes.isError).not.toBe(true);
+      expect(okRes.structuredContent.trackTask).toBe(false);
+      expect(okRes.structuredContent.threadMode).toBe("reuse_caller");
+      expect(okRes.structuredContent.taskId).toBeUndefined();
+      expect(okRes.structuredContent.taskAutoCreated).toBeUndefined();
+      expect(String(okRes.structuredContent.delegationId)).toMatch(/^del_nt_/);
+      expect(memoryStore.listTasks({ includeClosed: true, limit: 50 }).totalCount).toBe(
+        tasksBefore,
+      );
+      expect(memoryStore.listOrphanDelegationsByCallerBotId(botA.id)).toEqual([]);
+
+      const dispatchAudit = ledger
+        .queryAuditEvents({ limit: 20 })
+        .events.find((e) => e.action === "bot.delegation.dispatch");
+      expect(JSON.parse(dispatchAudit?.detail ?? "{}")).toMatchObject({ trackTask: false });
+
+      // Complete notification delegation -> callback delivers cleanly without auto-complete issues
+      const del = memoryStore.getDelegation(String(okRes.structuredContent.delegationId))!;
+      await localCoord.handleBotTurnAfter({
+        botAgentId: del.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Acknowledged",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(del.delegationId)?.status).toBe("completed");
+      expect(memoryStore.listTasks({ includeClosed: true, limit: 50 }).totalCount).toBe(
+        tasksBefore,
+      );
+    } finally {
+      localCoord.dispose();
+      ledger.close();
+    }
+  });
+
+  it("backfills canonical GitHub/Gitea PR links on delegation completion and appends a 1-line bot_task_update reminder for missing callerTaskId PRs", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      const callerBot = (
+        await runtime.createBot(
+          {
+            id: "pr-caller-bot",
+            name: "PR Caller",
+            templateId: "conductor",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+            allowedDelegateBotIds: ["pr-worker-bot"],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const workerBot = (
+        await runtime.createBot(
+          {
+            id: "pr-worker-bot",
+            name: "PR Worker",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const callerThr = memoryStore.listThreads(callerBot.id)[0]!;
+      const callerAgent = harness.agents.get(callerThr.agentId)!;
+      const callerTask = memoryStore.createTask({
+        title: "Umbrella PR Task",
+        ownerBotId: callerBot.id,
+        sourceThreadId: callerThr.threadId,
+        status: "waiting",
+      });
+
+      const openedCaller = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: callerAgent.id,
+            workspaceId: null,
+            cwd: callerAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: callerAgent.title,
+            background: false,
+            labels: callerAgent.labels,
+            metadata: callerAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const delegateTool = openedCaller!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const callerCtx = makeToolContext(callerAgent, harness.paseo) as never;
+
+      // 1. Async path: backfills valid GitHub/Gitea PR URLs (ignoring placeholders & GitLab), reminds caller in [Bot Result] only
+      const asyncRes = (await delegateTool.execute(
+        {
+          botId: workerBot.id,
+          task: "Open PRs",
+          parentTaskId: callerTask.taskId,
+          mode: "async",
+        },
+        callerCtx,
+      )) as { structuredContent: { delegationId: string; taskId: string } };
+      const asyncDel = memoryStore.getDelegation(asyncRes.structuredContent.delegationId)!;
+      const resultText = [
+        "Opened https://github.com/acme/web/pull/91.",
+        "Also https://gitea.corp.io/team/api/pulls/42，",
+        "Duplicate https://github.com/acme/web/pull/91",
+        "Ignore https://example.com/acme/web/pull/1",
+        "Ignore https://github.com/your-org/my-repo/pull/2",
+        "Ignore https://github.com/owner/repo/pull/3",
+        "Ignore https://gitlab.com/acme/svc/-/merge_requests/4",
+      ].join("\n");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: asyncDel.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText,
+        paseo: harness.paseo,
+      });
+
+      const targetPrs = memoryStore.listTaskDeliverables(asyncRes.structuredContent.taskId);
+      expect(targetPrs.map((d) => d.ref)).toEqual([
+        "https://github.com/acme/web/pull/91",
+        "https://gitea.corp.io/team/api/pulls/42",
+      ]);
+      expect(targetPrs.every((d) => d.createdBy === `delegation:${asyncDel.delegationId}`)).toBe(
+        true,
+      );
+      expect(memoryStore.getDelegation(asyncDel.delegationId)?.resultSummary).not.toContain(
+        "PR Link Reminder:",
+      );
+      const asyncCb = harness.sentMessages.find(
+        (m) => m.agentId === callerAgent.id && m.text.includes(asyncDel.delegationId),
+      );
+      expect(asyncCb?.text).toContain("PR Link Reminder:");
+      expect(asyncCb?.text).toContain(`bot_task_update(taskId="${callerTask.taskId}"`);
+
+      // 2. Sync path: returns PR Link Reminder inline, keeps structuredContent.resultSummary clean
+      const syncPromise = delegateTool.execute(
+        {
+          botId: workerBot.id,
+          task: "Open PR #92",
+          parentTaskId: callerTask.taskId,
+          mode: "sync",
+          timeoutSec: 10,
+        },
+        callerCtx,
+      ) as Promise<{
+        text: string;
+        structuredContent: { delegationId: string; resultSummary: string; prLinkReminder?: string };
+      }>;
+      await vi.waitFor(() => {
+        expect(
+          memoryStore
+            .listDelegationsForCaller(callerAgent.id, 10)
+            .some((d) => d.status === "running"),
+        ).toBe(true);
+      });
+      const syncDel = memoryStore
+        .listDelegationsForCaller(callerAgent.id, 10)
+        .find((d) => d.status === "running")!;
+      await localCoord.handleBotTurnAfter({
+        botAgentId: syncDel.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Ready at https://github.com/acme/web/pull/92",
+        paseo: harness.paseo,
+      });
+      const syncRes = await syncPromise;
+      expect(syncRes.text).toContain("PR Link Reminder:");
+      expect(syncRes.text).toContain(`bot_task_update(taskId="${callerTask.taskId}"`);
+      expect(syncRes.structuredContent.resultSummary).toBe(
+        "Ready at https://github.com/acme/web/pull/92",
+      );
+      expect(syncRes.structuredContent.prLinkReminder).toContain("bot_task_update");
+
+      // 3. When callerTask already has the PR deliverable, NO reminder is appended
+      memoryStore.addTaskDeliverable(callerTask.taskId, {
+        kind: "pr",
+        label: "acme/web#93",
+        ref: "https://github.com/acme/web/pull/93",
+        createdBy: "bot:pr-caller-bot",
+      });
+      const alreadyRes = (await delegateTool.execute(
+        {
+          botId: workerBot.id,
+          task: "Verify PR #93",
+          parentTaskId: callerTask.taskId,
+          mode: "async",
+        },
+        callerCtx,
+      )) as { structuredContent: { delegationId: string } };
+      const alreadyDel = memoryStore.getDelegation(alreadyRes.structuredContent.delegationId)!;
+      await localCoord.handleBotTurnAfter({
+        botAgentId: alreadyDel.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Checked https://github.com/acme/web/pull/93",
+        paseo: harness.paseo,
+      });
+      const alreadyCb = harness.sentMessages.find(
+        (m) => m.agentId === callerAgent.id && m.text.includes(alreadyDel.delegationId),
+      );
+      expect(alreadyCb?.text).not.toContain("PR Link Reminder:");
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

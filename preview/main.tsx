@@ -71,6 +71,8 @@ const sidebarWidth =
   Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
 const activeBotParam = search.get("activeBot")?.trim() || null;
 const botIdParam = search.get("botId")?.trim() || null;
+const editBotIdParam = search.get("editBotId")?.trim() || null;
+const expandRoutingParam = search.get("expandRouting") === "1";
 const threadIdParam = search.get("threadId")?.trim() || null;
 const compactParam = search.get("compact") === "1";
 const rawPlatformParam = search.get("platform")?.trim() || "";
@@ -223,6 +225,9 @@ function SingleView({
   };
 }) {
   if (activeView === "bot-editor") {
+    const matchedEditBot = editBotIdParam
+      ? (SHOWCASE_BOTS.find((item) => item.bot.id === editBotIdParam) ?? null)
+      : null;
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <BotEditorModal
@@ -230,8 +235,9 @@ function SingleView({
           onOpenChange={() => {}}
           theme={activeTheme}
           actorMemberId="alice"
-          defaultHostId="mac-studio-01"
+          defaultHostId={matchedEditBot?.hostId ?? "mac-studio-01"}
           initialTemplateId="custom"
+          editingSummary={matchedEditBot}
         />
       </View>
     );
@@ -475,6 +481,7 @@ function SingleView({
           layout={desktopLayout}
           host={macHost}
           navigation={hostNavigation}
+          defaultExpandRouting={expandRoutingParam}
           onOpenUsage={() => {}}
         />
       </View>

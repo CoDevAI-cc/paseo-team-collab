@@ -26,6 +26,7 @@ import {
   computeBotDockDragDrop,
   computeBotDockReorder,
   computeBotDockTogglePin,
+  DEFAULT_BOT_KNOWLEDGE_POLICY,
   detectBotThreadModeDrift,
   formatAutoThreadTitleFromMessage,
   formatDelegationThreadTitle,
@@ -3114,7 +3115,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     runtime.saveBrain({
       botId: teamBot.id,
       actorMemberId: "jerry",
-      knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: false },
+      knowledgePolicy: {
+        ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+        mode: "local",
+        externalMcpIds: [],
+        includeHostShared: false,
+      },
     });
     const noSharedOpen = await runtime.handleAgentOpenBefore(
       {
@@ -3148,7 +3154,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     runtime.saveBrain({
       botId: teamBot.id,
       actorMemberId: "jerry",
-      knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+      knowledgePolicy: {
+        ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+        mode: "hub",
+        externalMcpIds: [],
+        includeHostShared: true,
+      },
     });
     const hubOpen = await runtime.handleAgentOpenBefore(
       {
@@ -3183,7 +3194,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     runtime.saveBrain({
       botId: teamBot.id,
       actorMemberId: "jerry",
-      knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: true },
+      knowledgePolicy: {
+        ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+        mode: "local",
+        externalMcpIds: [],
+        includeHostShared: true,
+      },
     });
     const delKnowledgeRes = runtime.deleteKnowledge({
       scope: "shared",
