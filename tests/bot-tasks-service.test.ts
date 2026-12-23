@@ -8,6 +8,7 @@ import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import {
+  BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS,
   BotTaskService,
   DelegationTaskRefError,
   pickTaskIdFromMetaAndLabels,
@@ -7718,5 +7719,470 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
         background: true,
       }),
     ).toEqual({ captured: true, taskId: taskB.taskId, autoCreated: false });
+  });
+
+  it("reconciles orphaned delegation wrapper tasks older than 1h with fail-closed liveMap and TOCTOU re-checks", async () => {
+    const nowMs = Date.parse("2026-12-23T10:00:00.000Z");
+    const over1hIso = new Date(
+      nowMs - BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS - 60_000,
+    ).toISOString();
+    const under1hIso = new Date(
+      nowMs - BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS + 60_000,
+    ).toISOString();
+    const ledger = new UsageLedger({
+      dataDir: path.join(tmpDir, "usage-orphan"),
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    taskService.setUsageLedger(ledger);
+    const appendedCards: unknown[] = [];
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    let listCallCount = 0;
+    let onListCall: (() => void) | null = null;
+    const mockPaseo = {
+      agents: {
+        list: async () => {
+          listCallCount += 1;
+          onListCall?.();
+          return { entries: Array.from(liveAgents.values()) };
+        },
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: {
+            append: async (item: unknown) => {
+              appendedCards.push(item);
+            },
+          },
+        }),
+      },
+    };
+
+    try {
+      const seedCandidate = (
+        key: string,
+        opts?: {
+          completedAt?: string | null;
+          verdict?: "approve" | "revise" | "escalate_to_user" | null;
+          resultSummary?: string | null;
+          taskStatus?: "in_progress" | "waiting" | "blocked";
+          autoCreated?: boolean;
+          autoCreateSource?: "delegation" | "delegation_caller_backfill" | null;
+          agentStatus?: string;
+          waitingOn?: number;
+          localWaitingOn?: number;
+          pendingPermissions?: Array<Record<string, unknown>>;
+        },
+      ) => {
+        const thrId = `thr_orp_${key}`;
+        const agId = `ag_orp_${key}`;
+        memoryStore.upsertThread({
+          threadId: thrId,
+          botId: teamBot.id,
+          agentId: agId,
+          title: `Orphan ${key}`,
+          isPrimary: false,
+          createdByMemberId: "alice",
+          kind: "delegation",
+          createdAt: over1hIso,
+          lastActivityAt: over1hIso,
+        });
+        liveAgents.set(agId, {
+          id: agId,
+          status: opts?.agentStatus ?? "idle",
+          waitingOn: opts?.waitingOn ?? 0,
+          localWaitingOn: opts?.localWaitingOn ?? 0,
+          pendingPermissions: opts?.pendingPermissions ?? [],
+        });
+        const task = memoryStore.createTask({
+          title: `Orphan Task ${key}`,
+          ownerBotId: teamBot.id,
+          sourceThreadId: thrId,
+          status: opts?.taskStatus ?? "in_progress",
+          autoCreated: opts?.autoCreated ?? true,
+          autoCreateSource:
+            opts?.autoCreateSource !== undefined ? opts.autoCreateSource : "delegation",
+          nowIso: over1hIso,
+        });
+        const del = memoryStore.createDelegation({
+          delegationId: `del_orp_${key}`,
+          callerAgentId: "ag_caller_orp",
+          callerWorkspaceId: "ws_1",
+          callerTitle: "Caller",
+          botId: teamBot.id,
+          botName: teamBot.name,
+          botThreadId: thrId,
+          botAgentId: agId,
+          actorMemberId: "alice",
+          taskSummary: `Work ${key}`,
+          intent: "task",
+          mode: "async",
+          status: "completed",
+          verdict: opts?.verdict ?? null,
+          resultSummary: opts?.resultSummary ?? "done",
+          callbackDelivered: true,
+          taskId: task.taskId,
+          createdAt: over1hIso,
+          updatedAt: over1hIso,
+          completedAt: opts?.completedAt !== undefined ? opts.completedAt : over1hIso,
+        });
+        return { task, del, thrId, agId };
+      };
+
+      const tOk = seedCandidate("ok");
+      const tRecent = seedCandidate("recent", { completedAt: under1hIso });
+      const tNullCompleted = seedCandidate("nullcomp", { completedAt: null });
+      const tRevise = seedCandidate("revise", { verdict: "revise" });
+      const tTimeout = seedCandidate("timeout", { resultSummary: "TIMEOUT: still in progress" });
+      const tBotRunning = seedCandidate("running", { agentStatus: "running" });
+      const tBotWaitingOn = seedCandidate("waitingon", { waitingOn: 1 });
+      const tBotLocalWaiting = seedCandidate("localwait", { localWaitingOn: 1 });
+      const tBotPerm = seedCandidate("perm", {
+        pendingPermissions: [{ id: "p1", kind: "tool", name: "bash" }],
+      });
+      const tWaiting = seedCandidate("waiting", { taskStatus: "waiting" });
+      const tManual = seedCandidate("manual", { autoCreated: false, autoCreateSource: null });
+
+      // Fail-closed when liveMap unavailable (paseo null)
+      const failClosed = await taskService.reconcileOrphanDelegationTasks({
+        paseo: null,
+        nowMs,
+      });
+      expect(failClosed.completedTaskIds).toEqual([]);
+      expect(memoryStore.getTask(tOk.task.taskId)?.status).toBe("in_progress");
+
+      // Normal run: 1 initial list + 1 TOCTOU fresh list ONLY for tOk (skipped candidates trigger 0 extra calls)
+      listCallCount = 0;
+      const res = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+      });
+      expect(res.completedTaskIds).toEqual([tOk.task.taskId]);
+      expect(new Set(res.skippedTaskIds)).toEqual(
+        new Set([
+          tBotRunning.task.taskId,
+          tBotWaitingOn.task.taskId,
+          tBotLocalWaiting.task.taskId,
+          tBotPerm.task.taskId,
+        ]),
+      );
+      expect(listCallCount).toBe(2);
+      expect(memoryStore.getTask(tOk.task.taskId)?.status).toBe("done");
+      expect(
+        memoryStore
+          .listTaskEvents(tOk.task.taskId)
+          .some((e) => e.actorId === "delegation-orphan-reconciler" && e.toStatus === "done"),
+      ).toBe(true);
+      expect(
+        ledger
+          .queryAuditEvents({ limit: 20 })
+          .events.some((e) => e.action === "bot.task.delegation_orphan_auto_done"),
+      ).toBe(true);
+      expect(appendedCards).toHaveLength(1);
+
+      for (const stay of [
+        tRecent,
+        tNullCompleted,
+        tRevise,
+        tTimeout,
+        tBotRunning,
+        tBotWaitingOn,
+        tBotLocalWaiting,
+        tBotPerm,
+        tManual,
+      ]) {
+        expect(memoryStore.getTask(stay.task.taskId)?.status).toBe("in_progress");
+      }
+      expect(memoryStore.getTask(tWaiting.task.taskId)?.status).toBe("waiting");
+
+      // TOCTOU race: status changes to waiting between preload and fresh list -> skip
+      const tToctou = seedCandidate("toctou");
+      let seenInitial = false;
+      onListCall = () => {
+        if (!seenInitial) {
+          seenInitial = true;
+          return;
+        }
+        memoryStore.updateTask(tToctou.task.taskId, { status: "waiting" });
+      };
+      const toctouRes = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+      });
+      onListCall = null;
+      expect(toctouRes.completedTaskIds).toEqual([]);
+      expect(toctouRes.skippedTaskIds).toContain(tToctou.task.taskId);
+      expect(memoryStore.getTask(tToctou.task.taskId)?.status).toBe("waiting");
+    } finally {
+      onListCall = null;
+      taskService.setUsageLedger(null);
+      ledger.close();
+    }
+  });
+
+  it("keeps terminal bot_task_update idempotent without creating tasks or reopening archived threads", async () => {
+    for (const archivedReason of ["tasks_completed", "user"] as const) {
+      const thrId = `thr_term_${archivedReason}`;
+      memoryStore.upsertThread({
+        threadId: thrId,
+        botId: teamBot.id,
+        agentId: `ag_term_${archivedReason}`,
+        title: `Archived ${archivedReason}`,
+        isPrimary: false,
+        createdByMemberId: "alice",
+        kind: "human",
+        archivedAt: "2026-12-22T00:00:00.000Z",
+        archivedReason,
+        createdAt: "2026-12-21T00:00:00.000Z",
+        lastActivityAt: "2026-12-21T01:00:00.000Z",
+      });
+      const status = archivedReason === "tasks_completed" ? "done" : "cancelled";
+      const task = memoryStore.createTask({
+        title: `Terminal ${status}`,
+        ownerBotId: teamBot.id,
+        sourceThreadId: thrId,
+        status,
+        nowIso: "2026-12-21T02:00:00.000Z",
+      });
+      const originalCompletedAt = memoryStore.getTask(task.taskId)?.completedAt;
+      const countBefore = memoryStore.listTasks({ includeClosed: true, limit: 100 }).totalCount;
+
+      const updated = await taskService.updateTaskForBotTool({
+        callerBot: teamBot,
+        taskId: task.taskId,
+        status,
+        progressNote: "Late follow-up note",
+        deliverablesAdd: [{ kind: "note", label: "Summary", ref: "note:late-summary" }],
+      });
+      expect(updated.task.taskId).toBe(task.taskId);
+      expect(updated.task.status).toBe(status);
+      expect(memoryStore.getTask(task.taskId)?.completedAt).toBe(originalCompletedAt);
+      expect(memoryStore.listTasks({ includeClosed: true, limit: 100 }).totalCount).toBe(
+        countBefore,
+      );
+      expect(memoryStore.getThread(thrId)?.archivedAt).toBe("2026-12-22T00:00:00.000Z");
+      expect(memoryStore.getThread(thrId)?.archivedReason).toBe(archivedReason);
+    }
+  });
+
+  it("returns prLinkHint from updateTaskForBotTool and bot_task_update when waiting task lacks PR deliverable", async () => {
+    const tools = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+    });
+    const updateTool = tools.find((t) => t.name === "bot_task_update")!;
+    const toolCtx = { agent: { id: "ag_hint_test" }, paseo: undefined } as never;
+
+    // 1. PR URL found in blockedReason
+    const tBlocked = memoryStore.createTask({
+      title: "Waiting on blockedReason PR",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+    });
+    const rBlocked = (await updateTool.execute(
+      {
+        taskId: tBlocked.taskId,
+        status: "waiting",
+        blockedReason: "Waiting CI on https://github.com/acme/web/pull/301.",
+      },
+      toolCtx,
+    )) as { text: string; structuredContent: { prLinkHint?: string } };
+    expect(rBlocked.text).toContain("bot_task_update");
+    expect(rBlocked.structuredContent.prLinkHint).toContain("https://github.com/acme/web/pull/301");
+
+    // 2. PR URL found in progressNote & direct child PR deliverable
+    const tChild = memoryStore.createTask({
+      title: "Waiting on child PR",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+    });
+    const child = memoryStore.createTask({
+      title: "Child PR task",
+      parentTaskId: tChild.taskId,
+      ownerBotId: teamBot.id,
+      status: "done",
+    });
+    memoryStore.addTaskDeliverable(child.taskId, {
+      kind: "pr",
+      label: "team/api#44",
+      ref: "https://gitea.corp.io/team/api/pulls/44",
+      createdBy: "bot:test",
+    });
+    const rChild = await taskService.updateTaskForBotTool({
+      callerBot: teamBot,
+      taskId: tChild.taskId,
+      status: "waiting",
+      progressNote: "Also ignore placeholder https://example.com/acme/web/pull/9",
+    });
+    expect(rChild.prLinkHint).toContain("https://gitea.corp.io/team/api/pulls/44");
+    expect(rChild.prLinkHint).not.toContain("example.com");
+
+    // 3. No hint when task already owns a canonical PR deliverable
+    const tHasPr = memoryStore.createTask({
+      title: "Already linked PR",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+    });
+    memoryStore.addTaskDeliverable(tHasPr.taskId, {
+      kind: "pr",
+      label: "acme/web#302",
+      ref: "https://github.com/acme/web/pull/302",
+      createdBy: "bot:test",
+    });
+    const rHasPr = await taskService.updateTaskForBotTool({
+      callerBot: teamBot,
+      taskId: tHasPr.taskId,
+      status: "waiting",
+      summary: "Waiting https://github.com/acme/web/pull/302",
+    });
+    expect(rHasPr.prLinkHint).toBeUndefined();
+  });
+
+  it("notifies waiting ancestors missing PR deliverables during reconcileWaitingPrTasks with depth cap, cycle guard, and zero auto-close", async () => {
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const ledger = new UsageLedger({
+      dataDir: path.join(tmpDir, "usage-anc"),
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    taskService.setUsageLedger(ledger);
+    const mockPaseo = {
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: { append: async () => {} },
+        }),
+      },
+    };
+    const sendSpy = vi.fn(async () => ({ ok: true, threadId: "thr_x", agentId: "ag_x" }));
+    taskService.setDispatchSender(sendSpy);
+
+    try {
+      // Chain of depth > BOT_TASK_MAX_TREE_DEPTH (extra hops wired in SQLite to bypass createTask depth cap):
+      // leaf -> anc_6 -> anc_5 (waiting, HAS PR) -> anc_4 -> ... -> root_0 (beyond depth cap)
+      const chain: string[] = [];
+      for (let i = 0; i <= BOT_TASK_MAX_TREE_DEPTH + 1; i += 1) {
+        const row = memoryStore.createTask({
+          title: `Chain ${i}`,
+          ownerBotId: teamBot.id,
+          status: "waiting",
+          nowIso: "2026-12-23T01:00:00.000Z",
+        });
+        chain.push(row.taskId);
+      }
+      const chainDb = new DatabaseSync(memoryStore.dbPath);
+      const setParent = chainDb.prepare(
+        `UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`,
+      );
+      for (let i = 1; i < chain.length; i += 1) {
+        setParent.run(chain[i - 1]!, chain[i]!);
+      }
+      chainDb.close();
+      const rootMostId = chain[0]!;
+      const ancWithPrId = chain[chain.length - 3]!;
+      const immediateParentId = chain[chain.length - 2]!;
+      const leafId = chain[chain.length - 1]!;
+      memoryStore.addTaskDeliverable(ancWithPrId, {
+        kind: "pr",
+        label: "Parent PR",
+        ref: "https://github.com/acme/web/pull/500",
+        createdBy: "bot:test",
+      });
+      memoryStore.addTaskDeliverable(leafId, {
+        kind: "pr",
+        label: "Leaf PR",
+        ref: "https://github.com/acme/web/pull/501",
+        createdBy: "bot:test",
+      });
+
+      const res = await taskService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: async (pr) =>
+          pr.number === 501
+            ? { state: "merged", mergedAt: nowIso, canonicalWebUrl: pr.canonicalWebUrl }
+            : { state: "open", canonicalWebUrl: pr.canonicalWebUrl },
+      });
+
+      expect(res.completedTaskIds).toEqual([leafId]);
+      expect(res.notifiedAncestorTaskIds).toContain(immediateParentId);
+      expect(res.notifiedAncestorTaskIds).not.toContain(ancWithPrId);
+      // Root beyond BOT_TASK_MAX_TREE_DEPTH is not visited
+      expect(res.notifiedAncestorTaskIds).not.toContain(rootMostId);
+      // Ancestor stays waiting (never auto-closed) and zero LLM wakeups fired
+      expect(memoryStore.getTask(immediateParentId)?.status).toBe("waiting");
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(
+        memoryStore
+          .listTaskEvents(immediateParentId)
+          .some((e) => e.actorId === "pr-reconciler" && e.eventKind === "updated"),
+      ).toBe(true);
+      expect(
+        ledger
+          .queryAuditEvents({ limit: 50 })
+          .events.some(
+            (e) =>
+              e.action === "bot.task.waiting_ancestor_missing_pr_link" &&
+              e.detail?.includes(immediateParentId),
+          ),
+      ).toBe(true);
+
+      // Cycle guard via direct SQLite parent_task_id cycle
+      const cycA = memoryStore.createTask({
+        title: "Cyc A",
+        ownerBotId: teamBot.id,
+        status: "waiting",
+        nowIso: "2026-12-23T02:00:00.000Z",
+      });
+      const cycB = memoryStore.createTask({
+        title: "Cyc B",
+        parentTaskId: cycA.taskId,
+        ownerBotId: teamBot.id,
+        status: "waiting",
+        nowIso: "2026-12-23T02:01:00.000Z",
+      });
+      const cycLeaf = memoryStore.createTask({
+        title: "Cyc Leaf",
+        parentTaskId: cycA.taskId,
+        ownerBotId: teamBot.id,
+        status: "waiting",
+        nowIso: "2026-12-23T02:02:00.000Z",
+      });
+      const db = new DatabaseSync(memoryStore.dbPath);
+      db.prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`).run(
+        cycB.taskId,
+        cycA.taskId,
+      );
+      db.close();
+      memoryStore.addTaskDeliverable(cycB.taskId, {
+        kind: "pr",
+        label: "Cycle PR",
+        ref: "https://github.com/acme/web/pull/502",
+        createdBy: "bot:test",
+      });
+      memoryStore.addTaskDeliverable(cycLeaf.taskId, {
+        kind: "pr",
+        label: "Leaf Cyc PR",
+        ref: "https://github.com/acme/web/pull/503",
+        createdBy: "bot:test",
+      });
+      const cycRes = await taskService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: async (pr) =>
+          pr.number === 503
+            ? { state: "merged", mergedAt: nowIso, canonicalWebUrl: pr.canonicalWebUrl }
+            : { state: "open", canonicalWebUrl: pr.canonicalWebUrl },
+      });
+      expect(cycRes.completedTaskIds).toEqual([cycLeaf.taskId]);
+      expect(cycRes.notifiedAncestorTaskIds).toEqual([cycA.taskId]);
+      expect(memoryStore.getTask(cycA.taskId)?.status).toBe("waiting");
+      expect(memoryStore.getTask(cycB.taskId)?.status).toBe("waiting");
+    } finally {
+      taskService.setUsageLedger(null);
+      ledger.close();
+    }
   });
 });

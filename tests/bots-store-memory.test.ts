@@ -2851,4 +2851,166 @@ describe("BotStore and BotMemoryStore", () => {
     db.close();
     expect(indexes).toContain("idx_bot_threads_agent_id");
   });
+
+  it("excludes del_nt_* delegations from listOrphanDelegationsByCallerBotId", () => {
+    const store = new BotStore({ dataDir: path.join(tmpDir, "nt-orphan") });
+    const memoryStore = new BotMemoryStore(store);
+    const nowIso = "2026-12-23T06:00:00.000Z";
+    const base = {
+      callerAgentId: "ag_caller_nt",
+      callerWorkspaceId: "ws_1",
+      callerTitle: "Caller",
+      callerBotId: "bot-a",
+      botId: "bot-b",
+      botName: "Bot B",
+      botThreadId: "thr_b",
+      botAgentId: "ag_b",
+      actorMemberId: "jerry",
+      taskSummary: "Notice",
+      intent: "task" as const,
+      mode: "async" as const,
+      status: "completed" as const,
+      verdict: null,
+      resultSummary: "ok",
+      callbackDelivered: true,
+      taskId: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: nowIso,
+    };
+    memoryStore.createDelegation({ ...base, delegationId: "del_legacy_orphan" });
+    memoryStore.createDelegation({ ...base, delegationId: "del_nt_notice_1" });
+
+    expect(
+      memoryStore.listOrphanDelegationsByCallerBotId("bot-a").map((d) => d.delegationId),
+    ).toEqual(["del_legacy_orphan"]);
+    memoryStore.close();
+  });
+
+  it("filters listOrphanDelegationWrapperTasks by latest settled delegation, completed_at cutoff, verdict, timeout, and active status", () => {
+    const store = new BotStore({ dataDir: path.join(tmpDir, "orp-wrapper") });
+    const memoryStore = new BotMemoryStore(store);
+    const cutoffIso = "2026-12-23T05:00:00.000Z";
+    const oldIso = "2026-12-23T04:00:00.000Z";
+    const exactIso = "2026-12-23T05:00:00.000Z";
+    const recentIso = "2026-12-23T05:30:00.000Z";
+
+    const makeWrapper = (
+      taskId: string,
+      overrides?: Partial<Parameters<typeof memoryStore.createTask>[0]>,
+    ) =>
+      memoryStore.createTask({
+        taskId,
+        title: `Task ${taskId}`,
+        ownerBotId: "bot-b",
+        status: "in_progress",
+        autoCreated: true,
+        autoCreateSource: "delegation",
+        nowIso: oldIso,
+        ...overrides,
+      });
+
+    const addDel = (
+      delegationId: string,
+      taskId: string,
+      overrides?: Partial<Parameters<typeof memoryStore.createDelegation>[0]>,
+    ) =>
+      memoryStore.createDelegation({
+        delegationId,
+        callerAgentId: "ag_caller",
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        callerBotId: "bot-a",
+        botId: "bot-b",
+        botName: "Bot B",
+        botThreadId: "thr_b",
+        botAgentId: "ag_b",
+        actorMemberId: "jerry",
+        taskSummary: "Work",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "done",
+        callbackDelivered: true,
+        taskId,
+        createdAt: oldIso,
+        updatedAt: oldIso,
+        completedAt: oldIso,
+        ...overrides,
+      });
+
+    // Eligible: old completed (null verdict) & exact cutoff (approve verdict)
+    makeWrapper("tsk_elig_null");
+    addDel("del_elig_null", "tsk_elig_null", { completedAt: oldIso });
+    makeWrapper("tsk_elig_approve");
+    addDel("del_elig_approve", "tsk_elig_approve", { completedAt: exactIso, verdict: "approve" });
+
+    // Excluded: recent completed (> cutoff)
+    makeWrapper("tsk_recent");
+    addDel("del_recent", "tsk_recent", { completedAt: recentIso });
+
+    // Excluded: null or empty completed_at (must NOT fall back to created_at)
+    makeWrapper("tsk_null_comp");
+    addDel("del_null_comp", "tsk_null_comp", {
+      completedAt: null,
+      updatedAt: oldIso,
+      createdAt: oldIso,
+    });
+    makeWrapper("tsk_empty_comp");
+    addDel("del_empty_comp", "tsk_empty_comp", {
+      completedAt: "   ",
+      updatedAt: oldIso,
+      createdAt: oldIso,
+    });
+
+    // Excluded: blocking verdicts & 2h timeout summary
+    makeWrapper("tsk_revise");
+    addDel("del_revise", "tsk_revise", { verdict: "revise" });
+    makeWrapper("tsk_escalate");
+    addDel("del_escalate", "tsk_escalate", { verdict: "escalate_to_user" });
+    makeWrapper("tsk_timeout");
+    addDel("del_timeout", "tsk_timeout", {
+      resultSummary: "TIMEOUT: still in progress\nTask ID: tsk_timeout",
+    });
+
+    // Excluded: older completed shadowed by newer failed/canceled settled row
+    makeWrapper("tsk_newer_failed");
+    addDel("del_old_ok_1", "tsk_newer_failed", { completedAt: "2026-12-23T03:00:00.000Z" });
+    addDel("del_new_fail", "tsk_newer_failed", { status: "failed", completedAt: oldIso });
+
+    makeWrapper("tsk_newer_canceled");
+    addDel("del_old_ok_2", "tsk_newer_canceled", { completedAt: "2026-12-23T03:00:00.000Z" });
+    addDel("del_new_cancel", "tsk_newer_canceled", { status: "canceled", completedAt: oldIso });
+
+    // Excluded: active delegation exists
+    makeWrapper("tsk_active_del");
+    addDel("del_settled_ok", "tsk_active_del", { completedAt: oldIso });
+    addDel("del_still_running", "tsk_active_del", { status: "running", completedAt: null });
+
+    // Excluded: non-wrapper / wrong source / non-in_progress status
+    makeWrapper("tsk_manual", { autoCreated: false });
+    addDel("del_manual", "tsk_manual", { completedAt: oldIso });
+    makeWrapper("tsk_backfill", { autoCreateSource: "delegation_caller_backfill" });
+    addDel("del_backfill", "tsk_backfill", { completedAt: oldIso });
+    makeWrapper("tsk_waiting", { status: "waiting" });
+    addDel("del_waiting", "tsk_waiting", { completedAt: oldIso });
+
+    const hits = memoryStore.listOrphanDelegationWrapperTasks({
+      cutoffCompletedAtIso: cutoffIso,
+      limit: 50,
+    });
+    expect(hits.map((h) => h.task.taskId)).toEqual(["tsk_elig_null", "tsk_elig_approve"]);
+    expect(hits.map((h) => h.delegation.delegationId)).toEqual([
+      "del_elig_null",
+      "del_elig_approve",
+    ]);
+    expect(memoryStore.listOrphanDelegationWrapperTasks({ cutoffCompletedAtIso: "   " })).toEqual(
+      [],
+    );
+    expect(
+      memoryStore.listOrphanDelegationWrapperTasks({ cutoffCompletedAtIso: cutoffIso, limit: 1 }),
+    ).toHaveLength(1);
+    memoryStore.close();
+  });
 });
