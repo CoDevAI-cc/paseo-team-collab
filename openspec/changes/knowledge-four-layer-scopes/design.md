@@ -19,10 +19,12 @@
    - 提供 `cloneDefaultBotKnowledgePolicy()` 避免共享可变数组引用，并提供 Hermes 安全的 `normalizeBotKnowledgeTeamSlugs()`（去空格、转小写、校验、保序去重、截断 16）。
    - `BotKnowledgeDocSummarySchema` 新增可选 `scopeId` 与 `canEdit`。
 4. **宿主机设置（`shared/settings.ts`，保持 `version: 1`）**：
+   - 新增 `HostAdminMemberIdsSchema = z.array(TeamMemberIdSchema).max(64)` 共享定义；`TeamCollabSettingsSchema.hostAdminMemberIds`（使用防御性 `.catch().default()`）与 `cachedSettings.hostAdminMemberIds` 为宿主机管理员配置的唯一事实源（Single Source of Truth），并通过 `getPolicies().hostAdminMemberIds`（`TeamCollabPoliciesSchema.hostAdminMemberIds`）向客户端与运行时透传。
    - 新增 `TeamMetadataEntrySchema`（`displayName?`、`description?`、`hubGroupId?` 正整数且 `.catch(undefined)`）。
-   - `TeamCollabSettingsSchema` 新增 `hostAdminMemberIds`（上限 64）和 `teamMetadata`（`z.record(TeamSlugSchema, TeamMetadataEntrySchema)`），均带防御性 `.catch().default()`。
-   - `TeamCollabPoliciesSchema` 新增可选 `hostAdminMemberIds`。
+   - `TeamCollabSettingsSchema` 新增 `teamMetadata`（`z.record(TeamSlugSchema, TeamMetadataEntrySchema)`），带防御性 `.catch().default()`。
 5. **RPC 契约（`shared/bot-contracts.ts`）**：
+   - `teamCollabBotsBrainReadRpc` 输出补充 `writableKnowledgeTargets`（`BotKnowledgeTargetSchema[]`），配合 `BotKnowledgeDocSummarySchema.canEdit` 下发文档级与目标级可写权限。
+   - 新增 `teamCollabBotsKnowledgeListRpc`（`team_collab.bots.knowledge_list.request`）用于按 Bot 或单层作用域列出知识文档与可写目标。
    - `teamCollabBotsKnowledgeReadRpc`、`SaveRpc`、`DeleteRpc` 输入新增可选 `scopeId`。
    - `teamCollabBotsKnowledgeReadRpc` 输出新增 `scopeId: z.string().nullable().default(null)`。
 6. **Hermes 与宿主约束**：`shared/` 不导入 `node:*`，且不在 `for` / `for..of` 循环体内创建延迟闭包。
@@ -50,5 +52,5 @@
 - PR-1 中 `BotRuntime` 仅规范化 `"shared" -> "host"`、对 `team` / `member` 显式 fail-closed（报错说明延后至 PR-2），并保留 `host` / `shared` / `bot` 现有行为。
 - `bot_knowledge_read` 对输入 `scope` 做 `"shared" -> "host"` 预处理并保持 `includeHostShared === false` 拦截。
 - `client/bot-knowledge-panel.tsx` 仅做最小兼容改动（展开现有 `knowledgePolicy` 字段及 `"shared" -> "host"` 字面量），零 UI 功能/文案/样式改动。
-- **PR-2 计划**：落地 `hostAdminMemberIds` / `team` / `member` 完整 ACL、`teamSlugs ∩ owner.teams` 运行时交集、Personal Bot `member` 知识演进提案所有者审批及 `host`/`team` 提案禁令、4 层 `[Knowledge Index]` 提示词分组。
+- **PR-2 已落地**：统一权限/列表/索引 helper（`server/bot-knowledge-access.ts`），串联 `BotRuntime` / `bot-tools` / `bot-text-optimizer` / `buildBotPromptInstructions`；`BotStore` 构造函数对已存在 `dataDir` 先做 `realpathSync` 目录归一化同时保留内部逐段 `lstatSync` symlink 拦截；落地 5 处硬隔离校验、`hostAdminMemberIds` 写删控制、`teamSlugs ∩ owner.teams` 运行时交集、Personal Bot `scope="member"` 演进提案所有者审批（通过 `knowledge/members/<ownerId>/...` 路径编码免改 SQLite DDL）、`bot_knowledge_list`/`bot_knowledge_read` 四层优先级与多组候选提示、`6144B` 自底向上保底与顺延 `[Knowledge Index]`。
 - **Hub Phase 2 最小边界**：仅预留 `teamMetadata[slug].hubGroupId?: number`；未来晋升仅允许脱敏后的 `host`/`team` 走 PR-only 流程，`member`/`bot` 私有知识禁止直接晋升至 Hub。

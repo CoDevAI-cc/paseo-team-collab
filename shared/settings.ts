@@ -778,6 +778,9 @@ export const TeamMetadataEntrySchema = z.object({
 });
 export type TeamMetadataEntry = z.infer<typeof TeamMetadataEntrySchema>;
 
+export const HostAdminMemberIdsSchema = z.array(TeamMemberIdSchema).max(64);
+export type HostAdminMemberIds = z.infer<typeof HostAdminMemberIdsSchema>;
+
 export const TeamCollabPoliciesSchema = z.object({
   enforceWorktreeOnCreate: z.boolean().default(true),
   blockUnclaimedGitCommitPush: z.boolean().default(true),
@@ -793,7 +796,7 @@ export const TeamCollabPoliciesSchema = z.object({
     .min(0)
     .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
     .optional(),
-  hostAdminMemberIds: z.array(TeamMemberIdSchema).max(64).optional(),
+  hostAdminMemberIds: HostAdminMemberIdsSchema.optional(),
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
@@ -855,11 +858,7 @@ export const TeamCollabSettingsSchema = z.object({
   modelRouting: HostModelRoutingSettingsSchema.catch(() =>
     cloneDefaultHostModelRoutingSettings(),
   ).default(() => cloneDefaultHostModelRoutingSettings()),
-  hostAdminMemberIds: z
-    .array(TeamMemberIdSchema)
-    .max(64)
-    .catch(() => [])
-    .default(() => []),
+  hostAdminMemberIds: HostAdminMemberIdsSchema.catch(() => []).default(() => []),
   teamMetadata: z
     .record(TeamSlugSchema, TeamMetadataEntrySchema)
     .catch(() => ({}))

@@ -391,6 +391,36 @@ export function parseKnowledgeFrontmatter(
   };
 }
 
+function normalizeBotStoreDataDir(customDataDir?: string): string {
+  const resolved = resolveTeamCollabDataDir(customDataDir);
+  try {
+    const real = fs.realpathSync(resolved);
+    const st = fs.lstatSync(real);
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing non-directory dataDir: ${resolved}`);
+    }
+    return real;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+    try {
+      const linkStat = fs.lstatSync(resolved);
+      if (linkStat.isSymbolicLink()) {
+        throw new Error(`Refusing dangling symlink dataDir: ${resolved}`);
+      }
+      if (!linkStat.isDirectory()) {
+        throw new Error(`Refusing non-directory dataDir: ${resolved}`);
+      }
+    } catch (lerr) {
+      if ((lerr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw lerr;
+      }
+    }
+    return resolved;
+  }
+}
+
 export class BotStore {
   readonly dataDir: string;
   readonly botsRootDir: string;
@@ -404,7 +434,7 @@ export class BotStore {
   private registryCache: CachedRegistry | null = null;
 
   constructor(options?: { dataDir?: string }) {
-    this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
+    this.dataDir = normalizeBotStoreDataDir(options?.dataDir);
     this.botsRootDir = path.join(this.dataDir, "bots");
     this.profilesRootDir = path.join(this.dataDir, "profiles");
     this.knowledgeRootDir = path.join(this.dataDir, "knowledge");
