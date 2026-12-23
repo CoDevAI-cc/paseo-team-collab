@@ -172,13 +172,28 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(giteaCredOut).toContain("username=token");
     expect(giteaCredOut).toContain("password=gta_secret_alice_9999");
 
-    const githubCredOut = git(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=github.com\n\n",
-    );
-    expect(githubCredOut).toContain("username=token");
-    expect(githubCredOut).toContain("password=ghp_secret_alice_8888");
+    // GitHub must NOT be served by cred-alice.sh or configured in worktree credential.helper / pushInsteadOf
+    const githubHelperOut = execFileSync(wtResult.credentialScriptPath!, ["get"], {
+      input: "protocol=https\nhost=github.com\n\n",
+      encoding: "utf8",
+    });
+    expect(githubHelperOut).toBe("");
+    const githubSubdomainHelperOut = execFileSync(wtResult.credentialScriptPath!, ["get"], {
+      input: "protocol=https\nhost=gist.github.com\n\n",
+      encoding: "utf8",
+    });
+    expect(githubSubdomainHelperOut).toBe("");
+    expect(() =>
+      git(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get-all",
+        "credential.https://github.com.helper",
+      ]),
+    ).toThrow();
+    expect(
+      git(worktreeDir, ["config", "--worktree", "--get-regexp", "^url\\..*\\.pushinsteadof$"]),
+    ).not.toContain("github.com");
 
     // Rotating token in SecretStore takes effect immediately without rewriting .git
     store.upsertMember(aliceProfile, { giteaToken: "gta_rotated_alice_7777" });
@@ -742,13 +757,22 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       "https://git.corp.example.com/team/demo.git",
     );
 
-    // GitHub host now uses @jerry's bound goodideal token (overriding host default)
+    // GitHub host preserves host's gh auth git-credential (cred-jerry.sh is NOT injected for github.com)
     const boundGhOut = gitWithHome(
       worktreeDir,
       ["credential", "fill"],
       "protocol=https\nhost=github.com\n\n",
     );
-    expect(boundGhOut).toContain("password=gho_goodideal_member_2222");
+    expect(boundGhOut).toContain("username=goodideal");
+    expect(boundGhOut).toContain("password=gho_host_default_9999");
+    expect(() =>
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get-all",
+        "credential.https://github.com.helper",
+      ]),
+    ).toThrow();
 
     // GitLab host uses @jerry's GitLab token + username
     const boundGlOut = gitWithHome(
@@ -1195,5 +1219,206 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       "git@git.corp.example.com:team/demo.git",
       "https://github.com/CoDevAI-cc/demo.git",
     ]);
+  });
+
+  it("never injects cred-<memberId>.sh or pushInsteadOf for github.com/.github.com, preserves native SSH and host gh helper, and clears legacy github.com pushInsteadOf rules", async () => {
+    const fakeHome = path.join(tempRoot, "gh-isolated-home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const fakeGhHelper = path.join(tempRoot, "gh-auth-helper.sh");
+    fs.writeFileSync(
+      fakeGhHelper,
+      "#!/bin/sh\necho username=goodideal\necho password=gho_native_gh_cli_4444\n",
+      { mode: 0o700 },
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".gitconfig"),
+      ['[credential "https://github.com"]', "\thelper =", `\thelper = ${fakeGhHelper}`, ""].join(
+        "\n",
+      ),
+      "utf8",
+    );
+
+    const gitWithHome = (cwd: string, args: string[], input?: string): string =>
+      execFileSync("git", args, {
+        cwd,
+        input,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      }).trim();
+
+    const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
+
+    // Switch origin to GitHub SSH remote
+    gitWithHome(mainRepoDir, ["remote", "set-url", "origin", "git@github.com:goodideal/demo.git"]);
+
+    // Seed legacy github.com pushInsteadOf, credential.helper, and stale cred-ghonly.sh on disk
+    gitWithHome(worktreeDir, ["config", "extensions.worktreeConfig", "true"]);
+    gitWithHome(worktreeDir, [
+      "config",
+      "--worktree",
+      "--replace-all",
+      "url.https://github.com/.pushInsteadOf",
+      "git@github.com:",
+    ]);
+    gitWithHome(worktreeDir, [
+      "config",
+      "--worktree",
+      "--add",
+      "url.https://github.com/.pushInsteadOf",
+      "ssh://git@github.com/",
+    ]);
+    gitWithHome(worktreeDir, [
+      "config",
+      "--worktree",
+      "--replace-all",
+      "url.https://gist.github.com/.pushInsteadOf",
+      "git@gist.github.com:",
+    ]);
+    const staleCredScript = path.join(dataDir, "bin", "cred-ghonly.sh");
+    fs.mkdirSync(path.dirname(staleCredScript), { recursive: true });
+    fs.writeFileSync(staleCredScript, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    gitWithHome(worktreeDir, [
+      "config",
+      "--worktree",
+      "--replace-all",
+      "credential.https://github.com.helper",
+      staleCredScript,
+    ]);
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
+      "https://github.com/goodideal/demo.git",
+    );
+
+    // 1. GitHub-only token member (no SSH key, no Gitea token)
+    const ghOnly = store.upsertMember(
+      {
+        id: "ghonly",
+        name: "GitHub Only",
+        email: "ghonly@example.com",
+        githubUsername: "goodideal",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "goodideal",
+            token: "ghp_member_token_1234",
+          },
+        ],
+      },
+    );
+
+    const ghOnlyApply = await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      ghOnly,
+      store.getMemberSecrets("ghonly"),
+    );
+    expect(ghOnlyApply.applied).toBe(true);
+    // No non-GitHub token -> cred-ghonly.sh is removed and not referenced
+    expect(ghOnlyApply.credentialScriptPath).toBeNull();
+    expect(fs.existsSync(staleCredScript)).toBe(false);
+
+    // Legacy github.com & gist.github.com pushInsteadOf rules and credential.helper are cleared
+    expect(() =>
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get-regexp",
+        "^url\\..*\\.pushinsteadof$",
+      ]),
+    ).toThrow();
+    expect(() =>
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get-all",
+        "credential.https://github.com.helper",
+      ]),
+    ).toThrow();
+
+    // Native SSH push URL is restored, and HTTPS credential fill preserves host gh auth helper
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
+      "git@github.com:goodideal/demo.git",
+    );
+    const ghFillOut = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=github.com\n\n",
+    );
+    expect(ghFillOut).toContain("username=goodideal");
+    expect(ghFillOut).toContain("password=gho_native_gh_cli_4444");
+
+    // 2. Dual Gitea (git.ezcloud.cc) + GitHub member: Gitea keeps cred-*.sh + pushInsteadOf, GitHub does not
+    const dualMember = store.upsertMember(
+      {
+        id: "dual",
+        name: "Dual Forge",
+        email: "dual@ezcloud.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "dual",
+            token: "gta_ezcloud_token_5678",
+          },
+          {
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "goodideal",
+            token: "ghp_member_token_9999",
+          },
+        ],
+      },
+    );
+
+    // Even if someone passes an explicit github.com remote with dual member, no github pushInsteadOf is written
+    const dualOnGithub = await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      dualMember,
+      store.getMemberSecrets("dual"),
+    );
+    expect(dualOnGithub.applied).toBe(true);
+    expect(dualOnGithub.credentialScriptPath).toBe(path.join(dataDir, "bin", "cred-dual.sh"));
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
+      "git@github.com:goodideal/demo.git",
+    );
+    expect(
+      execFileSync(dualOnGithub.credentialScriptPath!, ["get"], {
+        input: "protocol=https\nhost=github.com\n\n",
+        encoding: "utf8",
+      }),
+    ).toBe("");
+    expect(
+      execFileSync(dualOnGithub.credentialScriptPath!, ["get"], {
+        input: "protocol=https\nhost=api.github.com\n\n",
+        encoding: "utf8",
+      }),
+    ).toBe("");
+
+    // Switch origin to Gitea SSH remote -> Gitea gets cred-dual.sh + pushInsteadOf
+    gitWithHome(mainRepoDir, ["remote", "set-url", "origin", "git@git.ezcloud.cc:team/demo.git"]);
+    await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      dualMember,
+      store.getMemberSecrets("dual"),
+    );
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
+      "https://git.ezcloud.cc/team/demo.git",
+    );
+    const ezcloudFill = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=git.ezcloud.cc\n\n",
+    );
+    expect(ezcloudFill).toContain("password=gta_ezcloud_token_5678");
   });
 });
