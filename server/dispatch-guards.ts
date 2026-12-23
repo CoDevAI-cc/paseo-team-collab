@@ -251,6 +251,7 @@ const MAX_TRACKED_TURN_IDS_PER_AGENT = 100;
 interface ToolCallTrackerEntry {
   count: number;
   permissionCallsInCurrentTurn: number;
+  unpromptedObservedJumpInCurrentTurn: number;
   seenRequestIds: Set<string>;
   seenTurnCounts: Map<string, number>;
   overBudgetAudited: boolean;
@@ -271,6 +272,7 @@ function getOrCreateToolCallTracker(agentId: string): ToolCallTrackerEntry {
     tracker = {
       count: 0,
       permissionCallsInCurrentTurn: 0,
+      unpromptedObservedJumpInCurrentTurn: 0,
       seenRequestIds: new Set<string>(),
       seenTurnCounts: new Map<string, number>(),
       overBudgetAudited: false,
@@ -288,13 +290,14 @@ export function clearDispatchToolCallBudget(agentId?: string | null): void {
   toolCallTrackerByAgentId.delete(agentId.trim());
 }
 
-/** Resets per-turn permission-call delta before a new turn starts for `agentId`. */
+/** Resets per-turn permission-call and observed-jump deltas before a new turn starts for `agentId`. */
 export function beginDispatchToolCallTurn(agentId?: string | null): void {
   const cleanAgentId = agentId?.trim();
   if (!cleanAgentId) return;
   const tracker = toolCallTrackerByAgentId.get(cleanAgentId);
   if (tracker) {
     tracker.permissionCallsInCurrentTurn = 0;
+    tracker.unpromptedObservedJumpInCurrentTurn = 0;
   }
 }
 
@@ -353,14 +356,18 @@ export function recordObservedTurnToolCalls(params: {
   }
   const tracker = getOrCreateToolCallTracker(cleanAgentId);
   const cleanTurnId = params.turnId?.trim() || "";
+  const alreadyAccounted =
+    tracker.permissionCallsInCurrentTurn + tracker.unpromptedObservedJumpInCurrentTurn;
   if (cleanTurnId && tracker.seenTurnCounts.has(cleanTurnId)) {
     const prevCount = tracker.seenTurnCounts.get(cleanTurnId) ?? 0;
-    if (observedTurnCount > prevCount) {
-      tracker.count += observedTurnCount - prevCount;
-      tracker.seenTurnCounts.set(cleanTurnId, observedTurnCount);
+    const incrementalDelta = Math.max(0, observedTurnCount - prevCount - alreadyAccounted);
+    tracker.count += incrementalDelta;
+    const nextSeenCount = Math.max(observedTurnCount, prevCount + alreadyAccounted);
+    if (nextSeenCount > prevCount) {
+      tracker.seenTurnCounts.set(cleanTurnId, nextSeenCount);
     }
   } else {
-    const unpromptedDelta = Math.max(0, observedTurnCount - tracker.permissionCallsInCurrentTurn);
+    const unpromptedDelta = Math.max(0, observedTurnCount - alreadyAccounted);
     tracker.count += unpromptedDelta;
     if (cleanTurnId) {
       if (tracker.seenTurnCounts.size >= MAX_TRACKED_TURN_IDS_PER_AGENT) {
@@ -369,13 +376,11 @@ export function recordObservedTurnToolCalls(params: {
           tracker.seenTurnCounts.delete(oldestTurn);
         }
       }
-      tracker.seenTurnCounts.set(
-        cleanTurnId,
-        Math.max(observedTurnCount, tracker.permissionCallsInCurrentTurn),
-      );
+      tracker.seenTurnCounts.set(cleanTurnId, Math.max(observedTurnCount, alreadyAccounted));
     }
   }
   tracker.permissionCallsInCurrentTurn = 0;
+  tracker.unpromptedObservedJumpInCurrentTurn = 0;
 
   const cap =
     typeof params.maxToolCalls === "number" &&
@@ -1043,6 +1048,8 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
           JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap }),
         );
       }
+      const jump = Math.max(0, baselineCount - tracker.count);
+      tracker.unpromptedObservedJumpInCurrentTurn += jump;
       tracker.count = baselineCount + 1;
       tracker.permissionCallsInCurrentTurn += 1;
       if (reqId) {

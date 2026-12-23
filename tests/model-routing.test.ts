@@ -18,11 +18,13 @@ import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import {
   applyDispatchOpenBeforeGuard,
+  beginDispatchToolCallTurn,
   clearDispatchToolCallBudget,
   DISPATCH_LEAF_STRIPPED_TOOLS,
   evaluateReadonlyDispatchPermissionGuard,
   extractObservedToolCallCountFromSnapshot,
   isStrictlyReadonlyShellCommand,
+  recordObservedTurnToolCalls,
 } from "../server/dispatch-guards.js";
 import {
   adaptProviderParams,
@@ -1520,5 +1522,144 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       );
     expect(overBudgetAudits.length).toBeGreaterThanOrEqual(1);
     clearDispatchToolCallBudget("ag_timeline_cap");
+  });
+
+  it("11. avoids double-counting when sessionMetrics jump in permission.before and turn.after reconciles the same turn", () => {
+    const router = new ModelRouter();
+    const routing = makeRoutingMetadata({
+      presetId: "review",
+      tier: "review",
+      readonly: true,
+      leaf: true,
+      maxToolCalls: 25,
+    });
+
+    // (a) Turn 1: 10 unprompted reads (sessionMetrics=10) + 11th permission request -> turn.after toolCallCount=11
+    // Must stay at 11 (not 21); Turn 2 executes 14 more calls to 25 and blocks only on the 26th call.
+    const mixedAgentId = "ag_mixed_budget";
+    clearDispatchToolCallBudget(mixedAgentId);
+    router.registerActiveRouting(mixedAgentId, routing);
+    try {
+      beginDispatchToolCallTurn(mixedAgentId);
+      const turn1Perm11 = evaluateReadonlyDispatchPermissionGuard({
+        payload: makePermissionPayload({
+          id: "perm_t1_11",
+          agentId: mixedAgentId,
+          name: "read_file",
+        }),
+        modelRouter: router,
+        observedToolCallCount: 10,
+      });
+      expect(turn1Perm11).toBeUndefined();
+
+      const turn1After = recordObservedTurnToolCalls({
+        agentId: mixedAgentId,
+        turnId: "turn_1",
+        toolCallCount: 11,
+        maxToolCalls: 25,
+      });
+      expect(turn1After).toEqual({ count: 11, exceeded: false });
+
+      // Duplicate turn.after for the same turnId and count is idempotent
+      expect(
+        recordObservedTurnToolCalls({
+          agentId: mixedAgentId,
+          turnId: "turn_1",
+          toolCallCount: 11,
+          maxToolCalls: 25,
+        }),
+      ).toEqual({ count: 11, exceeded: false });
+
+      // Turn 2: 14 more unprompted calls bring total from 11 to 25 (still allowed)
+      beginDispatchToolCallTurn(mixedAgentId);
+      const turn2After = recordObservedTurnToolCalls({
+        agentId: mixedAgentId,
+        turnId: "turn_2",
+        toolCallCount: 14,
+        maxToolCalls: 25,
+      });
+      expect(turn2After).toEqual({ count: 25, exceeded: false });
+
+      // 26th call in Turn 3 is blocked at 25/25
+      beginDispatchToolCallTurn(mixedAgentId);
+      const turn3Blocked = evaluateReadonlyDispatchPermissionGuard({
+        payload: makePermissionPayload({
+          id: "perm_t3_26",
+          agentId: mixedAgentId,
+          name: "read_file",
+        }),
+        modelRouter: router,
+        observedToolCallCount: 25,
+      });
+      expect(turn3Blocked?.type).toBe("deny");
+      expect(turn3Blocked?.message).toContain("25/25");
+    } finally {
+      clearDispatchToolCallBudget(mixedAgentId);
+    }
+
+    // (b) Multiple permission requests with interleaved unprompted calls in one turn + cumulative cross-turn metrics
+    const multiPermAgentId = "ag_multi_perm_mixed";
+    clearDispatchToolCallBudget(multiPermAgentId);
+    router.registerActiveRouting(multiPermAgentId, routing);
+    try {
+      beginDispatchToolCallTurn(multiPermAgentId);
+      // 3 unprompted -> permission #4 (observed=3 -> count=4, jump=3, perm=1)
+      expect(
+        evaluateReadonlyDispatchPermissionGuard({
+          payload: makePermissionPayload({
+            id: "perm_m1",
+            agentId: multiPermAgentId,
+            name: "read_file",
+          }),
+          modelRouter: router,
+          observedToolCallCount: 3,
+        }),
+      ).toBeUndefined();
+      // 2 more unprompted (sessionMetrics=6) -> permission #7 (observed=6 -> count=7, jump=3+2=5, perm=2)
+      expect(
+        evaluateReadonlyDispatchPermissionGuard({
+          payload: makePermissionPayload({
+            id: "perm_m2",
+            agentId: multiPermAgentId,
+            name: "read_file",
+          }),
+          modelRouter: router,
+          observedToolCallCount: 6,
+        }),
+      ).toBeUndefined();
+      // turn.after reports 7 total calls in turn_1 -> count remains 7
+      expect(
+        recordObservedTurnToolCalls({
+          agentId: multiPermAgentId,
+          turnId: "turn_1",
+          toolCallCount: 7,
+          maxToolCalls: 25,
+        }),
+      ).toEqual({ count: 7, exceeded: false });
+
+      // Turn 2 with cross-turn cumulative sessionMetrics (still 7 from Turn 1, then +1 permission = 8)
+      beginDispatchToolCallTurn(multiPermAgentId);
+      expect(
+        evaluateReadonlyDispatchPermissionGuard({
+          payload: makePermissionPayload({
+            id: "perm_m3",
+            agentId: multiPermAgentId,
+            name: "read_file",
+          }),
+          modelRouter: router,
+          observedToolCallCount: 7,
+        }),
+      ).toBeUndefined();
+      expect(
+        recordObservedTurnToolCalls({
+          agentId: multiPermAgentId,
+          turnId: "turn_2",
+          toolCallCount: 1,
+          maxToolCalls: 25,
+        }),
+      ).toEqual({ count: 8, exceeded: false });
+    } finally {
+      clearDispatchToolCallBudget(multiPermAgentId);
+    }
   });
 });
