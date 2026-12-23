@@ -460,6 +460,26 @@ const UNLINKED_THREAD_GROUP_KEY = "__unlinked__";
 const EMPTY_AVAILABLE_BOTS: readonly BotRuntimeSummary[] = [];
 const EMPTY_THREADS: readonly BotThreadSummary[] = [];
 
+interface CachedThreadTaskCounts {
+  active: number;
+  urgentReview: number;
+  totalReview: number;
+}
+
+function isTaskUrgentReview(task: BotTaskRecord): boolean {
+  if (task.status === "done" || task.status === "cancelled") return false;
+  return task.driftState === "needs_review" || countBotTaskPendingPermissions(task) > 0;
+}
+
+function isTaskAnyReview(task: BotTaskRecord): boolean {
+  if (task.status === "done" || task.status === "cancelled") return false;
+  return (
+    task.driftState === "needs_review" ||
+    task.driftState === "pending_confirm" ||
+    countBotTaskPendingPermissions(task) > 0
+  );
+}
+
 export function BotTasksPanel({
   theme,
   hostEntry,
@@ -539,6 +559,9 @@ export function BotTasksPanel({
     BotTaskDelegationRun[]
   >([]);
   const [counts, setCounts] = useState<BotTaskListCounts>(EMPTY_COUNTS);
+  const [threadCountsCache, setThreadCountsCache] = useState<
+    Record<string, CachedThreadTaskCounts>
+  >({});
   const [loading, setLoading] = useState(false);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -622,6 +645,7 @@ export function BotTasksPanel({
       setTasks([]);
       setLegacyUnlinkedDelegations([]);
       setCounts(EMPTY_COUNTS);
+      setThreadCountsCache({});
       setHasLoadedOnce(false);
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
@@ -934,6 +958,55 @@ export function BotTasksPanel({
         : legacyUnlinkedDelegations,
     [cleanSourceThreadId, isThreadFiltered, legacyUnlinkedDelegations],
   );
+  const threadScopeCacheKey = cleanSourceThreadId
+    ? `${activeTargetKey}:${direction}:${cleanSourceThreadId}:${searchQuery}`
+    : "";
+
+  useEffect(() => {
+    if (!hasLoadedOnce || loading || !threadScopeCacheKey) return;
+    if (filter === "active") {
+      const nextEntry: CachedThreadTaskCounts = {
+        active: threadScopedTasks.length,
+        urgentReview: threadScopedTasks.filter(isTaskUrgentReview).length,
+        totalReview: threadScopedTasks.filter(isTaskAnyReview).length,
+      };
+      setThreadCountsCache((prev) => {
+        const cur = prev[threadScopeCacheKey];
+        if (
+          cur &&
+          cur.active === nextEntry.active &&
+          cur.urgentReview === nextEntry.urgentReview &&
+          cur.totalReview === nextEntry.totalReview
+        ) {
+          return prev;
+        }
+        return { ...prev, [threadScopeCacheKey]: nextEntry };
+      });
+    } else if (filter === "drift") {
+      const nextUrgent = threadScopedTasks.filter(isTaskUrgentReview).length;
+      const nextTotalReview = threadScopedTasks.length;
+      setThreadCountsCache((prev) => {
+        const cur = prev[threadScopeCacheKey];
+        const nextActive = Math.max(cur?.active ?? 0, threadScopedTasks.length);
+        if (
+          cur &&
+          cur.active === nextActive &&
+          cur.urgentReview === nextUrgent &&
+          cur.totalReview === nextTotalReview
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [threadScopeCacheKey]: {
+            active: nextActive,
+            urgentReview: nextUrgent,
+            totalReview: nextTotalReview,
+          },
+        };
+      });
+    }
+  }, [filter, hasLoadedOnce, loading, threadScopeCacheKey, threadScopedTasks]);
 
   useEffect(() => {
     setOpenMenuTaskId(null);
@@ -1567,12 +1640,36 @@ export function BotTasksPanel({
     [expandedTaskId, layoutMode, loadTaskDetail],
   );
 
-  const urgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
-  const totalReviewCount = urgentReviewCount + (counts.pendingConfirm ?? 0);
-  const receivedActiveCount = counts.receivedActive ?? counts.active;
-  const outboundActiveCount = counts.outboundActive ?? 0;
-  const currentDirectionActiveCount =
-    direction === "outbound" ? outboundActiveCount : receivedActiveCount;
+  const botUrgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
+  const botTotalReviewCount = botUrgentReviewCount + (counts.pendingConfirm ?? 0);
+  const botReceivedActiveCount = counts.receivedActive ?? counts.active;
+  const botOutboundActiveCount = counts.outboundActive ?? 0;
+  const botDirectionActiveCount =
+    direction === "outbound" ? botOutboundActiveCount : botReceivedActiveCount;
+
+  const cachedThreadCounts = threadScopeCacheKey
+    ? threadCountsCache[threadScopeCacheKey]
+    : undefined;
+  let threadActiveCount = cachedThreadCounts?.active ?? 0;
+  let threadUrgentReviewCount = cachedThreadCounts?.urgentReview ?? 0;
+  let threadTotalReviewCount = cachedThreadCounts?.totalReview ?? 0;
+  if (isThreadFiltered) {
+    if (filter === "active") {
+      threadActiveCount = threadScopedTasks.length;
+      threadUrgentReviewCount = threadScopedTasks.filter(isTaskUrgentReview).length;
+      threadTotalReviewCount = threadScopedTasks.filter(isTaskAnyReview).length;
+    } else if (filter === "drift") {
+      threadUrgentReviewCount = threadScopedTasks.filter(isTaskUrgentReview).length;
+      threadTotalReviewCount = threadScopedTasks.length;
+      threadActiveCount = Math.max(cachedThreadCounts?.active ?? 0, threadScopedTasks.length);
+    }
+  }
+
+  const urgentReviewCount = isThreadFiltered ? threadUrgentReviewCount : botUrgentReviewCount;
+  const totalReviewCount = isThreadFiltered ? threadTotalReviewCount : botTotalReviewCount;
+  const currentDirectionActiveCount = isThreadFiltered
+    ? threadActiveCount
+    : botDirectionActiveCount;
 
   const filterChips = useMemo(
     () => [

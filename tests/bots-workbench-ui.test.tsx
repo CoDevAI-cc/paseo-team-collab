@@ -1946,6 +1946,26 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(
         renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1").length,
       ).toBeGreaterThan(0);
+      expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_2")).toHaveLength(
+        0,
+      );
+      const fallbackComposer = renderer.root.find(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
+      );
+      expect(fallbackComposer.props.value).toBe("");
+      const fallbackPicker = renderer.root.find(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+      );
+      const visitText = (x: ReactTestInstance | string): string =>
+        typeof x === "string" ? x : x.children.map(visitText).join("");
+      expect(visitText(fallbackPicker)).toContain("Primary");
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_primary",
+      );
       await act(async () => renderer!.unmount());
       renderer = null;
 

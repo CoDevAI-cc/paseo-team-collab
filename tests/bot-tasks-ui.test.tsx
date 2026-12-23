@@ -57,6 +57,7 @@ import {
 import {
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  filterBotTasksForThread,
   type BotTaskRecord,
 } from "../shared/contracts.js";
 import {
@@ -5103,30 +5104,44 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       rootTaskId: "tsk_thr_b",
       title: "Thread B Task",
       sourceThreadId: "thr_b",
-      status: "pending",
+      status: "in_progress",
+      driftState: "needs_review",
+      driftReason: "execution_failed_or_closed",
     });
     const allTasks = [taskThrA, taskThrAChild, taskThrALinked, taskThrB];
 
     const hostReg = registerTeamCollabHost(
       makeBaseHostInput({
-        listBotTasks: async () => ({
-          hostId: "m4",
-          tasks: allTasks,
-          counts: {
-            total: allTasks.length,
-            active: allTasks.length,
-            pending: 3,
-            inProgress: 1,
-            waiting: 0,
-            blocked: 0,
-            done: 0,
-            cancelled: 0,
-            driftAlert: 0,
-            pendingConfirm: 0,
-            waitingPermission: 0,
-          },
-          nextCursor: null,
-        }),
+        listBotTasks: async (input) => {
+          const isDrift = Boolean(input?.driftStates && input.driftStates.length > 0);
+          const isClosed = input?.includeClosed === true;
+          let returnedTasks = allTasks;
+          if (isDrift) {
+            returnedTasks = [taskThrB];
+          } else if (isClosed) {
+            returnedTasks = [];
+          }
+          return {
+            hostId: "m4",
+            tasks: returnedTasks,
+            counts: {
+              total: allTasks.length,
+              active: allTasks.length,
+              pending: 2,
+              inProgress: 2,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 1,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+              receivedActive: allTasks.length,
+              outboundActive: 0,
+            },
+            nextCursor: null,
+          };
+        },
         getBotTask: async ({ taskId }) => {
           const matched = allTasks.find((t) => t.taskId === taskId);
           return matched
@@ -5192,6 +5207,38 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_thr_b"),
       ).toHaveLength(0);
 
+      // M1: Filter chips reflect current-thread counts (3 active, 0 needs review) rather than whole-bot counts (4 active, 1 needs review)
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-scope-thread")[0]!),
+      ).toContain("(3)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-scope-all")[0]!),
+      ).toContain("(4)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (3)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift");
+
+      // M1: Switching to Closed in thread-filtered mode preserves cached thread Active (3) instead of leaking whole-bot counts (4)
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-closed")[0]!.props.onPress();
+      });
+      await flushUi();
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (3)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift");
+
+      // Restore Active filter before expanding card
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!.props.onPress();
+      });
+      await flushUi();
+
       // 2. De-boxed card + expanded detail hierarchy styles
       const cardNode = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_thr_a")[0]!;
       const cardStyle = StyleSheet.flatten(cardNode.props.style) as Record<string, unknown>;
@@ -5220,13 +5267,19 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       ).toBe(0);
       expect(collectNativeViolations(panelRenderer.root)).toEqual([]);
 
-      // 3. Switching to All Threads reveals thr_b task
+      // 3. Switching to All Threads reveals thr_b task and restores server bot-wide filter chip counts (4 active, 1 needs review)
       await act(async () => {
         findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-scope-all")[0]!.props.onPress();
       });
       expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_thr_b")).toHaveLength(1);
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (4)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift (1)");
 
-      // 4. Switch back to This Thread, then change active sourceThreadId="thr_b" -> list updates to thr_b only
+      // 4. Switch back to This Thread, then change active sourceThreadId="thr_b" -> list updates to thr_b only, counts update to (1), and previously expanded detail collapses (L2)
       await act(async () => {
         findAllByTestIdUnique(
           panelRenderer.root,
@@ -5250,6 +5303,33 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       expect(
         panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_thr_a"),
       ).toHaveLength(0);
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-detail-tsk_thr_a"),
+      ).toHaveLength(0);
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (1)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift (1)");
+
+      // Switching back to thr_a confirms expandedTaskId was cleared (detail remains collapsed)
+      await act(async () => {
+        panelRenderer.update(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={hostReg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+            sourceThreadId="thr_a"
+          />,
+        );
+      });
+      await flushUi();
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-task-detail-tsk_thr_a"),
+      ).toHaveLength(0);
 
       // 5. Thread with 0 tasks shows empty-thread-scope prompt + quick "View All Threads" switch
       await act(async () => {
@@ -5269,7 +5349,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         findAllByTestIdUnique(panelRenderer.root, "bot-tasks-empty-thread-scope"),
       ).toHaveLength(1);
 
-      // 6. Cross-thread focusedTaskId automatically switches to All Threads so target task is not hidden
+      // 6. Cross-thread focusedTaskId automatically switches to All Threads so target task is not hidden (L4)
       await act(async () => {
         panelRenderer.update(
           <BotTasksPanel
@@ -5285,6 +5365,14 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       });
       await flushUi();
       expect(findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_thr_a")).toHaveLength(1);
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-scope-all")[0]!.props
+          .accessibilityState,
+      ).toEqual({ selected: true });
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-thread-scope-thread")[0]!.props
+          .accessibilityState,
+      ).toEqual({ selected: false });
 
       // 7. Global context (no sourceThreadId) hides thread-scope bar and shows all tasks
       await act(async () => {
@@ -5311,5 +5399,88 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       });
       hostReg.dispose();
     }
+  });
+
+  it("filterBotTasksForThread matches links(kind='thread'), parent/child tree boundaries, and blank threadId fallback (L3)", () => {
+    const tRoot = makeTask({
+      taskId: "tsk_tree_root",
+      rootTaskId: "tsk_tree_root",
+      parentTaskId: null,
+      sourceThreadId: null,
+      links: [
+        {
+          linkId: "lnk_thr_only",
+          taskId: "tsk_tree_root",
+          kind: "thread",
+          targetId: "thr_link_only",
+          hostId: null,
+          workspaceId: null,
+          targetBotId: null,
+          relation: "origin",
+          label: null,
+          createdAt: "2026-12-18T08:00:00.000Z",
+        },
+      ],
+    });
+    const tChildSameRoot = makeTask({
+      taskId: "tsk_tree_child",
+      rootTaskId: "tsk_tree_root",
+      parentTaskId: "tsk_tree_root",
+      sourceThreadId: null,
+    });
+    const tParentDirectChild = makeTask({
+      taskId: "tsk_tree_direct_child",
+      rootTaskId: "tsk_detached_root",
+      parentTaskId: "tsk_tree_root",
+      sourceThreadId: null,
+    });
+    const tSiblingRoot = makeTask({
+      taskId: "tsk_other_root",
+      rootTaskId: "tsk_other_root",
+      parentTaskId: null,
+      sourceThreadId: "thr_other",
+    });
+    const tGrandchildViaLink = makeTask({
+      taskId: "tsk_grand_parent",
+      rootTaskId: "tsk_grand_root",
+      parentTaskId: null,
+      sourceThreadId: null,
+    });
+    const tGrandchildLeaf = makeTask({
+      taskId: "tsk_grand_leaf",
+      rootTaskId: "tsk_grand_root",
+      parentTaskId: "tsk_grand_parent",
+      sourceThreadId: "thr_leaf",
+    });
+
+    const corpus = [
+      tRoot,
+      tChildSameRoot,
+      tParentDirectChild,
+      tSiblingRoot,
+      tGrandchildViaLink,
+      tGrandchildLeaf,
+    ];
+
+    // links(kind="thread") pulls in root, same-root child, and direct parentTaskId child, excluding unrelated trees
+    expect(filterBotTasksForThread(corpus, "thr_link_only").map((t) => t.taskId)).toEqual([
+      "tsk_tree_root",
+      "tsk_tree_child",
+      "tsk_tree_direct_child",
+    ]);
+
+    // Child directly matched on thr_leaf pulls in its rootTaskId tree ancestor, excluding unrelated trees
+    expect(filterBotTasksForThread(corpus, "thr_leaf").map((t) => t.taskId)).toEqual([
+      "tsk_grand_parent",
+      "tsk_grand_leaf",
+    ]);
+
+    // Blank/null threadId returns full list unchanged
+    expect(filterBotTasksForThread(corpus, "   ").map((t) => t.taskId)).toEqual(
+      corpus.map((t) => t.taskId),
+    );
+    expect(filterBotTasksForThread(corpus, null).map((t) => t.taskId)).toEqual(
+      corpus.map((t) => t.taskId),
+    );
   });
 });
