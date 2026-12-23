@@ -228,6 +228,24 @@ function SingleView({
     const matchedEditBot = editBotIdParam
       ? (SHOWCASE_BOTS.find((item) => item.bot.id === editBotIdParam) ?? null)
       : null;
+    if (matchedEditBot) {
+      return (
+        <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+          <BotWorkbenchScreen
+            theme={activeTheme}
+            layout={desktopLayout}
+            host={macHost}
+            params={{
+              hostId: matchedEditBot.hostId,
+              botId: matchedEditBot.bot.id,
+              botName: matchedEditBot.bot.name,
+              inspectorTab: "general",
+            }}
+            navigation={hostNavigation}
+          />
+        </View>
+      );
+    }
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <BotEditorModal
@@ -235,9 +253,8 @@ function SingleView({
           onOpenChange={() => {}}
           theme={activeTheme}
           actorMemberId="alice"
-          defaultHostId={matchedEditBot?.hostId ?? "mac-studio-01"}
+          defaultHostId="mac-studio-01"
           initialTemplateId="custom"
-          editingSummary={matchedEditBot}
         />
       </View>
     );
