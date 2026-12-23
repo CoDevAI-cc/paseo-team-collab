@@ -2669,7 +2669,11 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     const confirmCard = panelRenderer.root.find(
       (n) => n.props?.testID === "bot-task-item-tsk_confirm_ui",
     );
-    expect(StyleSheet.flatten(confirmCard.props.style)?.borderColor).toBe(TEST_THEME.colors.border);
+    const confirmCardStyle = StyleSheet.flatten(confirmCard.props.style) as Record<string, unknown>;
+    expect(confirmCardStyle.borderWidth).toBe(0);
+    expect(confirmCardStyle.borderColor).toBeUndefined();
+    expect(confirmCardStyle.borderLeftWidth).toBe(3);
+    expect(confirmCardStyle.borderLeftColor).toBe(TEST_THEME.colors.statusWarning);
 
     await act(async () => {
       panelRenderer.unmount();
@@ -5006,7 +5010,8 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
 
       const card = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_soft_perm")[0]!;
       const cardStyle = StyleSheet.flatten(card.props.style) as Record<string, unknown>;
-      expect(cardStyle.borderColor).toBe(TEST_THEME.colors.border);
+      expect(cardStyle.borderWidth).toBe(0);
+      expect(cardStyle.borderColor).toBeUndefined();
       expect(cardStyle.borderLeftWidth).toBe(3);
       expect(cardStyle.borderLeftColor).toBe(TEST_THEME.colors.statusDanger);
 
@@ -5482,5 +5487,238 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(filterBotTasksForThread(corpus, null).map((t) => t.taskId)).toEqual(
       corpus.map((t) => t.taskId),
     );
+  });
+
+  it("prevents cross-key threadCountsCache pollution on pending active->drift / received->outbound transitions, clamps thread counts by bot totals, and renders empty-thread-scope for outbound legacy delegations", async () => {
+    setPlatformOs("ios");
+    const taskRecvA = makeTask({
+      taskId: "tsk_race_recv_a",
+      rootTaskId: "tsk_race_recv_a",
+      title: "Received A",
+      sourceThreadId: "thr_a",
+      status: "in_progress",
+      driftState: "none",
+    });
+    const taskRecvA2 = makeTask({
+      taskId: "tsk_race_recv_a2",
+      rootTaskId: "tsk_race_recv_a2",
+      title: "Received A2",
+      sourceThreadId: "thr_a",
+      status: "pending",
+      driftState: "none",
+    });
+    const taskRecvBDrift = makeTask({
+      taskId: "tsk_race_recv_b",
+      rootTaskId: "tsk_race_recv_b",
+      title: "Received B Drift",
+      sourceThreadId: "thr_b",
+      status: "in_progress",
+      driftState: "needs_review",
+    });
+
+    let resolvePendingDrift:
+      | ((
+          value: Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>,
+        ) => void)
+      | null = null;
+    let resolvePendingOutbound:
+      | ((
+          value: Awaited<ReturnType<NonNullable<RegisterTeamCollabHostInput["listBotTasks"]>>>,
+        ) => void)
+      | null = null;
+    let serverBotCounts = {
+      total: 3,
+      active: 3,
+      pending: 1,
+      inProgress: 2,
+      waiting: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+      driftAlert: 1,
+      pendingConfirm: 0,
+      waitingPermission: 0,
+      receivedActive: 3,
+      outboundActive: 0,
+    };
+
+    const hostReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          if (input?.direction === "outbound") {
+            return await new Promise((resolve) => {
+              resolvePendingOutbound = resolve;
+            });
+          }
+          if (input?.driftStates && input.driftStates.length > 0) {
+            return await new Promise((resolve) => {
+              resolvePendingDrift = resolve;
+            });
+          }
+          return {
+            hostId: "m4",
+            tasks: [taskRecvA, taskRecvA2, taskRecvBDrift],
+            counts: serverBotCounts,
+            nextCursor: null,
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={hostReg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+            sourceThreadId="thr_a"
+          />,
+        );
+      });
+      await flushUi();
+
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (2)");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift");
+
+      // 1. Transition active -> drift while drift fetch is suspended:
+      //    Must NOT treat stale active tasks (2) as Needs Review (2), nor leak 2 into drift cache.
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!.props.onPress();
+      });
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (2)");
+
+      // Resolve drift fetch where server says bot now has 0 active / 0 drift (e.g. tasks completed remotely):
+      // LOW 1: cached active (2) is clamped down to botDirectionActiveCount (0).
+      serverBotCounts = {
+        ...serverBotCounts,
+        active: 0,
+        receivedActive: 0,
+        driftAlert: 0,
+      };
+      await act(async () => {
+        resolvePendingDrift?.({
+          hostId: "m4",
+          tasks: [],
+          counts: serverBotCounts,
+          nextCursor: null,
+        });
+      });
+      await flushUi();
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive");
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-drift")[0]!),
+      ).toBe("bots.tasksFilterDrift");
+
+      // 2. Transition received -> outbound while outbound fetch is suspended:
+      //    Must NOT display stale received active count (0 or 2) as outbound count, and once resolved with
+      //    only another thread's legacy delegation, renders bot-tasks-empty-thread-scope (LOW 2).
+      serverBotCounts = {
+        ...serverBotCounts,
+        active: 3,
+        receivedActive: 3,
+        outboundActive: 0,
+      };
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!.props.onPress();
+      });
+      await flushUi();
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive (2)");
+
+      await act(async () => {
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-direction-outbound",
+        )[0]!.props.onPress();
+      });
+      expect(
+        collectText(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-filter-active")[0]!),
+      ).toBe("bots.tasksFilterActive");
+
+      await act(async () => {
+        resolvePendingOutbound?.({
+          hostId: "m4",
+          tasks: [],
+          counts: serverBotCounts,
+          legacyUnlinkedDelegations: [
+            {
+              delegationId: "del_other_thread",
+              callerAgentId: "ag_caller_b",
+              callerWorkspaceId: null,
+              callerTitle: "Other Thread",
+              callerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+              callerThreadId: "thr_b",
+              callerTaskId: null,
+              depth: 0,
+              delegationChain: [],
+              botId: "qa-bot",
+              botName: "QA Bot",
+              botThreadId: "thr_qa_1",
+              botAgentId: "ag_qa_1",
+              actorMemberId: "jerry",
+              taskSummary: "Run regression suite on thr_b",
+              intent: "task",
+              mode: "auto",
+              status: "running",
+              verdict: null,
+              resultSummary: null,
+              callbackDelivered: false,
+              createdAt: "2026-12-18T10:00:00.000Z",
+              updatedAt: "2026-12-18T10:05:00.000Z",
+              completedAt: null,
+              attemptIndex: 1,
+              durationMs: null,
+            },
+          ],
+          nextCursor: null,
+        });
+      });
+      await flushUi();
+
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-empty-thread-scope"),
+      ).toHaveLength(1);
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-switch-all-threads-btn"),
+      ).toHaveLength(1);
+
+      // Clicking "View All Threads" reveals the legacy delegation from thr_b
+      await act(async () => {
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-switch-all-threads-btn",
+        )[0]!.props.onPress();
+      });
+      await act(async () => {
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-legacy-group-toggle",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-legacy-delegation-del_other_thread"),
+      ).toHaveLength(1);
+    } finally {
+      await act(async () => {
+        panelRenderer.unmount();
+      });
+      hostReg.dispose();
+    }
   });
 });

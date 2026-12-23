@@ -564,6 +564,7 @@ export function BotTasksPanel({
   >({});
   const [loading, setLoading] = useState(false);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mutatingTaskId, setMutatingTaskId] = useState<string | null>(null);
   const [confirmForceDispatchId, setConfirmForceDispatchId] = useState<string | null>(null);
@@ -612,6 +613,7 @@ export function BotTasksPanel({
   const mutationEpochRef = useRef(0);
   const selfNotifyRef = useRef(false);
   const activeTargetKey = `${hostEntry.hostId}:${bot?.id ?? "__all__"}`;
+  const currentQueryKey = `${activeTargetKey}:${direction}:${filter}:${searchQuery}`;
   const prevTargetKeyRef = useRef(activeTargetKey);
   const prevHasThreadContextRef = useRef(hasThreadContext);
   const pendingFocusTaskIdRef = useRef<string | null>(focusedTaskId?.trim() || null);
@@ -647,6 +649,7 @@ export function BotTasksPanel({
       setCounts(EMPTY_COUNTS);
       setThreadCountsCache({});
       setHasLoadedOnce(false);
+      setLoadedQueryKey("");
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
       setOpenMenuTaskId(null);
@@ -767,6 +770,7 @@ export function BotTasksPanel({
     async (options?: { silent?: boolean }) => {
       const seq = ++loadSeqRef.current;
       const capturedTargetKey = activeTargetKey;
+      const capturedQueryKey = `${capturedTargetKey}:${direction}:${filter}:${searchQuery}`;
       if (!hostEntry.listBotTasks) {
         if (
           mountedRef.current &&
@@ -777,6 +781,7 @@ export function BotTasksPanel({
           setLegacyUnlinkedDelegations([]);
           setCounts(EMPTY_COUNTS);
           setLoadError(null);
+          setLoadedQueryKey(capturedQueryKey);
           setLoading(false);
         }
         return;
@@ -817,6 +822,7 @@ export function BotTasksPanel({
         setLegacyUnlinkedDelegations(res.legacyUnlinkedDelegations ?? []);
         setLoadError(null);
         setHasLoadedOnce(true);
+        setLoadedQueryKey(capturedQueryKey);
         const receivedActiveCount = res.counts.receivedActive ?? res.counts.active;
         onActiveTaskCountChangeRef.current?.(receivedActiveCount);
       } catch (err) {
@@ -962,13 +968,28 @@ export function BotTasksPanel({
     ? `${activeTargetKey}:${direction}:${cleanSourceThreadId}:${searchQuery}`
     : "";
 
+  const botUrgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
+  const botTotalReviewCount = botUrgentReviewCount + (counts.pendingConfirm ?? 0);
+  const botReceivedActiveCount = counts.receivedActive ?? counts.active;
+  const botOutboundActiveCount = counts.outboundActive ?? 0;
+  const botDirectionActiveCount =
+    direction === "outbound" ? botOutboundActiveCount : botReceivedActiveCount;
+
   useEffect(() => {
-    if (!hasLoadedOnce || loading || !threadScopeCacheKey) return;
+    if (!hasLoadedOnce || loading || loadedQueryKey !== currentQueryKey || !threadScopeCacheKey) {
+      return;
+    }
     if (filter === "active") {
       const nextEntry: CachedThreadTaskCounts = {
-        active: threadScopedTasks.length,
-        urgentReview: threadScopedTasks.filter(isTaskUrgentReview).length,
-        totalReview: threadScopedTasks.filter(isTaskAnyReview).length,
+        active: Math.min(threadScopedTasks.length, botDirectionActiveCount),
+        urgentReview: Math.min(
+          threadScopedTasks.filter(isTaskUrgentReview).length,
+          botUrgentReviewCount,
+        ),
+        totalReview: Math.min(
+          threadScopedTasks.filter(isTaskAnyReview).length,
+          botTotalReviewCount,
+        ),
       };
       setThreadCountsCache((prev) => {
         const cur = prev[threadScopeCacheKey];
@@ -983,11 +1004,17 @@ export function BotTasksPanel({
         return { ...prev, [threadScopeCacheKey]: nextEntry };
       });
     } else if (filter === "drift") {
-      const nextUrgent = threadScopedTasks.filter(isTaskUrgentReview).length;
-      const nextTotalReview = threadScopedTasks.length;
+      const nextUrgent = Math.min(
+        threadScopedTasks.filter(isTaskUrgentReview).length,
+        botUrgentReviewCount,
+      );
+      const nextTotalReview = Math.min(threadScopedTasks.length, botTotalReviewCount);
       setThreadCountsCache((prev) => {
         const cur = prev[threadScopeCacheKey];
-        const nextActive = Math.max(cur?.active ?? 0, threadScopedTasks.length);
+        const nextActive = Math.min(
+          Math.max(cur?.active ?? 0, nextTotalReview),
+          botDirectionActiveCount,
+        );
         if (
           cur &&
           cur.active === nextActive &&
@@ -1006,7 +1033,18 @@ export function BotTasksPanel({
         };
       });
     }
-  }, [filter, hasLoadedOnce, loading, threadScopeCacheKey, threadScopedTasks]);
+  }, [
+    botDirectionActiveCount,
+    botTotalReviewCount,
+    botUrgentReviewCount,
+    currentQueryKey,
+    filter,
+    hasLoadedOnce,
+    loadedQueryKey,
+    loading,
+    threadScopeCacheKey,
+    threadScopedTasks,
+  ]);
 
   useEffect(() => {
     setOpenMenuTaskId(null);
@@ -1640,28 +1678,36 @@ export function BotTasksPanel({
     [expandedTaskId, layoutMode, loadTaskDetail],
   );
 
-  const botUrgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
-  const botTotalReviewCount = botUrgentReviewCount + (counts.pendingConfirm ?? 0);
-  const botReceivedActiveCount = counts.receivedActive ?? counts.active;
-  const botOutboundActiveCount = counts.outboundActive ?? 0;
-  const botDirectionActiveCount =
-    direction === "outbound" ? botOutboundActiveCount : botReceivedActiveCount;
-
   const cachedThreadCounts = threadScopeCacheKey
     ? threadCountsCache[threadScopeCacheKey]
     : undefined;
-  let threadActiveCount = cachedThreadCounts?.active ?? 0;
-  let threadUrgentReviewCount = cachedThreadCounts?.urgentReview ?? 0;
-  let threadTotalReviewCount = cachedThreadCounts?.totalReview ?? 0;
-  if (isThreadFiltered) {
+  let threadActiveCount = Math.min(cachedThreadCounts?.active ?? 0, botDirectionActiveCount);
+  let threadUrgentReviewCount = Math.min(
+    cachedThreadCounts?.urgentReview ?? 0,
+    botUrgentReviewCount,
+  );
+  let threadTotalReviewCount = Math.min(cachedThreadCounts?.totalReview ?? 0, botTotalReviewCount);
+  if (isThreadFiltered && loadedQueryKey === currentQueryKey) {
     if (filter === "active") {
-      threadActiveCount = threadScopedTasks.length;
-      threadUrgentReviewCount = threadScopedTasks.filter(isTaskUrgentReview).length;
-      threadTotalReviewCount = threadScopedTasks.filter(isTaskAnyReview).length;
+      threadActiveCount = Math.min(threadScopedTasks.length, botDirectionActiveCount);
+      threadUrgentReviewCount = Math.min(
+        threadScopedTasks.filter(isTaskUrgentReview).length,
+        botUrgentReviewCount,
+      );
+      threadTotalReviewCount = Math.min(
+        threadScopedTasks.filter(isTaskAnyReview).length,
+        botTotalReviewCount,
+      );
     } else if (filter === "drift") {
-      threadUrgentReviewCount = threadScopedTasks.filter(isTaskUrgentReview).length;
-      threadTotalReviewCount = threadScopedTasks.length;
-      threadActiveCount = Math.max(cachedThreadCounts?.active ?? 0, threadScopedTasks.length);
+      threadUrgentReviewCount = Math.min(
+        threadScopedTasks.filter(isTaskUrgentReview).length,
+        botUrgentReviewCount,
+      );
+      threadTotalReviewCount = Math.min(threadScopedTasks.length, botTotalReviewCount);
+      threadActiveCount = Math.min(
+        Math.max(cachedThreadCounts?.active ?? 0, threadTotalReviewCount),
+        botDirectionActiveCount,
+      );
     }
   }
 
@@ -2707,7 +2753,6 @@ export function BotTasksPanel({
       Boolean(actorMemberId) &&
       Boolean(hostEntry.updateBotTask);
 
-    const cardBorderColor = isFocused ? theme.colors.accent : theme.colors.border;
     let cardLeftAccentColor = statusTone;
     if (isDriftAlert || hasPendingPermission) {
       cardLeftAccentColor = theme.colors.statusDanger;
@@ -2781,7 +2826,6 @@ export function BotTasksPanel({
           {
             backgroundColor:
               isFocused || isExpanded ? theme.colors.surface2 : theme.colors.surface1,
-            borderColor: cardBorderColor,
             borderLeftWidth: 3,
             borderLeftColor: cardLeftAccentColor,
           },
@@ -4369,7 +4413,7 @@ export function BotTasksPanel({
       isThreadFiltered &&
       visibleTasks.length === 0 &&
       (direction !== "outbound" || visibleLegacyDelegations.length === 0) &&
-      tasks.length > 0 ? (
+      (tasks.length > 0 || (direction === "outbound" && legacyUnlinkedDelegations.length > 0)) ? (
         <View
           testID="bot-tasks-empty-thread-scope"
           style={[styles.emptyBox, { backgroundColor: theme.colors.surface1 }]}
