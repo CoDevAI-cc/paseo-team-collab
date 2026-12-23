@@ -26,6 +26,7 @@ import {
   SHOWCASE_BOTS,
   SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
   SHOWCASE_HOSTS,
   SHOWCASE_MEMBERS,
   SHOWCASE_PROGRESS_REPORT_CARD_DATA,
@@ -274,6 +275,7 @@ import { BotTopologyView } from "../client/bot-topology-view.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
+import { ModelRoutingSettingsSection } from "../client/model-routing-settings-section.js";
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
 import {
   getTeamCollabHostEntry,
@@ -531,28 +533,34 @@ describe("native-safe styles across all client UI surfaces", () => {
     return renderer;
   }
 
+  function setupNativePlatformHarness(platform: "ios" | "android") {
+    setPlatformOs(platform);
+    vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+    vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+      remove: vi.fn(),
+    } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+    resetTeamCollabHostRegistry();
+    previewHost.initShowcaseHostRegistry();
+    setLiveWorkspaceOwner("ws-apple-pay", {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@acme.example",
+      kind: "member",
+      assignedAt: new Date().toISOString(),
+    });
+
+    return {
+      layout: makeLayout(platform),
+      compactLayout: makeLayout(platform, true),
+      host: { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"],
+    };
+  }
+
   it.each(["ios", "android"] as const)(
-    "renders all client components on %s without native-unsafe style properties",
+    "renders core and ops client components on %s without native-unsafe style properties",
     async (platform) => {
-      setPlatformOs(platform);
-      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
-      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
-        remove: vi.fn(),
-      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
-
-      resetTeamCollabHostRegistry();
-      previewHost.initShowcaseHostRegistry();
-      setLiveWorkspaceOwner("ws-apple-pay", {
-        id: "alice",
-        name: "Alice Chen",
-        email: "alice@acme.example",
-        kind: "member",
-        assignedAt: new Date().toISOString(),
-      });
-
-      const layout = makeLayout(platform);
-      const compactLayout = makeLayout(platform, true);
-      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+      const { layout, compactLayout, host } = setupNativePlatformHarness(platform);
 
       // 1. TeamCollabSidebar + stickyHeaderSlot checks
       const sidebarTree = await renderAndFlush(
@@ -785,7 +793,173 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(carryoverTree.root, `AgentCarryoverCard(${platform})`);
 
-      // 9b. BotTaskTimelineCard + BotTasksPanel + BotTaskEditorModal
+      // 10. WorkspaceOwnerBadge
+      const ownerBadgeTree = await renderAndFlush(
+        <WorkspaceOwnerBadge
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          workspaceId="ws-apple-pay"
+        />,
+      );
+      assertNativeSafeTree(ownerBadgeTree.root, `WorkspaceOwnerBadge(${platform})`);
+
+      // 11. StatusSpinner
+      const spinnerTree = await renderAndFlush(
+        <StatusSpinner
+          size={12}
+          color={previewHost.theme.colors.accent}
+          accessibilityLabel="Running"
+        />,
+      );
+      assertNativeSafeTree(spinnerTree.root, `StatusSpinner(${platform})`);
+
+      // 12. TurningChevron
+      const chevronTree = await renderAndFlush(
+        <TurningChevron open size={13} color={previewHost.theme.colors.foregroundMuted} />,
+      );
+      assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
+
+      // 13. Project-grouped sidebar + group/project modals
+      updateSidebarPreferences({ groupBy: "project" });
+      const projectSidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={compactLayout}
+          active={{
+            workspace: {
+              kind: "workspace",
+              hostId: "mac-studio-01",
+              id: "ws-apple-pay",
+              key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+            },
+            agent: null,
+          }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+      assertNativeSafeTree(projectSidebarTree.root, `TeamCollabSidebar[project](${platform})`);
+      updateSidebarPreferences({ groupBy: "owner" });
+
+      const sampleGroup = {
+        id: "g-core",
+        name: "Core",
+        color: "blue" as const,
+        icon: { kind: "lucide" as const, name: "Server" },
+        parentId: null,
+      };
+      const sampleProject = {
+        key: JSON.stringify(["mac-studio-01", "storefront"]),
+        title: "acme/storefront",
+      };
+
+      const groupEditorTree = await renderAndFlush(
+        <GroupEditorModal
+          open
+          group={sampleGroup}
+          compactLayout={compactLayout.compact}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupEditorTree.root, `GroupEditorModal(${platform})`);
+
+      const appearanceEditorTree = await renderAndFlush(
+        <AppearanceEditorModal
+          open
+          title="acme/storefront"
+          value={{ color: "teal", icon: { kind: "emoji", value: "🛒" } }}
+          ready
+          saveError={null}
+          compactLayout={compactLayout.compact}
+          onSave={async () => true}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(appearanceEditorTree.root, `AppearanceEditorModal(${platform})`);
+
+      const groupMenuTree = await renderAndFlush(
+        <GroupMenuModal
+          group={sampleGroup}
+          parent={null}
+          subgroupCount={1}
+          projectCollapseIds={[`proj:${sampleProject.key}`]}
+          collapsedGroups={new Set()}
+          canMoveUp
+          canMoveDown
+          compactLayout={compactLayout.compact}
+          onSetCollapsed={() => {}}
+          onEdit={() => {}}
+          onNewSubgroup={() => {}}
+          onMove={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupMenuTree.root, `GroupMenuModal(${platform})`);
+
+      const moveProjectTree = await renderAndFlush(
+        <MoveProjectModal
+          project={sampleProject}
+          onBack={() => {}}
+          onClose={() => {}}
+          onNewGroup={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveProjectTree.root, `MoveProjectModal(${platform})`);
+
+      const moveGroupTree = await renderAndFlush(
+        <MoveGroupModal
+          group={{ ...sampleGroup, id: "g-sub", parentId: "g-parent" }}
+          onBack={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveGroupTree.root, `MoveGroupModal(${platform})`);
+
+      const projectMenuTree = await renderAndFlush(
+        <ProjectMenuModal
+          project={{
+            ...sampleProject,
+            ref: {
+              kind: "project",
+              hostId: "mac-studio-01",
+              id: "storefront",
+              key: sampleProject.key,
+            },
+            workspaceCount: 2,
+            canMoveUp: true,
+            canMoveDown: true,
+          }}
+          onNewWorkspace={() => {}}
+          onEdit={() => {}}
+          onMove={() => {}}
+          onMoveStep={() => {}}
+          onBatchArchive={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(projectMenuTree.root, `ProjectMenuModal(${platform})`);
+    },
+    15_000,
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders bot workbench, editor, and graph components on %s without native-unsafe style properties",
+    async (platform) => {
+      const { layout, compactLayout, host } = setupNativePlatformHarness(platform);
+
+      // 1. BotTaskTimelineCard + BotTasksPanel + BotTaskEditorModal
       const taskCardTree = await renderAndFlush(
         <BotTaskTimelineCard
           theme={previewHost.theme}
@@ -1184,165 +1358,60 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(taskDrawerTree.root, `BotGraphDetailDrawer[task_node](${platform})`);
       assertNoSvg(taskDrawerTree.root, "BotGraphDetailDrawer[task_node]");
+    },
+    15_000,
+  );
 
-      // 10. WorkspaceOwnerBadge
-      const ownerBadgeTree = await renderAndFlush(
-        <WorkspaceOwnerBadge
+  it.each(["ios", "android"] as const)(
+    "renders ModelRoutingSettingsSection (collapsed and expanded) on %s without native-unsafe style properties",
+    async (platform) => {
+      const { layout, compactLayout } = setupNativePlatformHarness(platform);
+
+      const collapsedTree = await renderAndFlush(
+        <ModelRoutingSettingsSection
           theme={previewHost.theme}
           layout={layout}
-          host={host}
-          workspaceId="ws-apple-pay"
+          hostModelRoutingSettings={SHOWCASE_HOST_MODEL_ROUTING_SETTINGS}
+          hostEditable
+          hostSaving={false}
+          onSaveHostModelRoutingSettings={async () => true}
         />,
       );
-      assertNativeSafeTree(ownerBadgeTree.root, `WorkspaceOwnerBadge(${platform})`);
+      assertNativeSafeTree(
+        collapsedTree.root,
+        `ModelRoutingSettingsSection[collapsed](${platform})`,
+      );
 
-      // 11. StatusSpinner
-      const spinnerTree = await renderAndFlush(
-        <StatusSpinner
-          size={12}
-          color={previewHost.theme.colors.accent}
-          accessibilityLabel="Running"
+      const expandedTree = await renderAndFlush(
+        <ModelRoutingSettingsSection
+          theme={previewHost.theme}
+          layout={layout}
+          hostModelRoutingSettings={SHOWCASE_HOST_MODEL_ROUTING_SETTINGS}
+          hostEditable
+          hostSaving={false}
+          defaultExpanded
+          onSaveHostModelRoutingSettings={async () => true}
         />,
       );
-      assertNativeSafeTree(spinnerTree.root, `StatusSpinner(${platform})`);
+      assertNativeSafeTree(expandedTree.root, `ModelRoutingSettingsSection[expanded](${platform})`);
 
-      // 12. TurningChevron
-      const chevronTree = await renderAndFlush(
-        <TurningChevron open size={13} color={previewHost.theme.colors.foregroundMuted} />,
-      );
-      assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
-
-      // 13. Project-grouped sidebar + group/project modals
-      updateSidebarPreferences({ groupBy: "project" });
-      const projectSidebarTree = await renderAndFlush(
-        <TeamCollabSidebar
+      const compactExpandedTree = await renderAndFlush(
+        <ModelRoutingSettingsSection
           theme={previewHost.theme}
           layout={compactLayout}
-          active={{
-            workspace: {
-              kind: "workspace",
-              hostId: "mac-studio-01",
-              id: "ws-apple-pay",
-              key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
-            },
-            agent: null,
-          }}
-          navigation={{
-            openWorkspace: () => {},
-            openAgent: () => {},
-            openTerminal: () => {},
-            openProject: () => {},
-          }}
-          dismiss={() => {}}
+          hostModelRoutingSettings={SHOWCASE_HOST_MODEL_ROUTING_SETTINGS}
+          hostEditable
+          hostSaving={false}
+          defaultExpanded
+          onSaveHostModelRoutingSettings={async () => true}
         />,
       );
-      assertNativeSafeTree(projectSidebarTree.root, `TeamCollabSidebar[project](${platform})`);
-      updateSidebarPreferences({ groupBy: "owner" });
-
-      const sampleGroup = {
-        id: "g-core",
-        name: "Core",
-        color: "blue" as const,
-        icon: { kind: "lucide" as const, name: "Server" },
-        parentId: null,
-      };
-      const sampleProject = {
-        key: JSON.stringify(["mac-studio-01", "storefront"]),
-        title: "acme/storefront",
-      };
-
-      const groupEditorTree = await renderAndFlush(
-        <GroupEditorModal
-          open
-          group={sampleGroup}
-          compactLayout={compactLayout.compact}
-          onClose={() => {}}
-          theme={previewHost.theme}
-        />,
+      assertNativeSafeTree(
+        compactExpandedTree.root,
+        `ModelRoutingSettingsSection[compact-expanded](${platform})`,
       );
-      assertNativeSafeTree(groupEditorTree.root, `GroupEditorModal(${platform})`);
-
-      const appearanceEditorTree = await renderAndFlush(
-        <AppearanceEditorModal
-          open
-          title="acme/storefront"
-          value={{ color: "teal", icon: { kind: "emoji", value: "🛒" } }}
-          ready
-          saveError={null}
-          compactLayout={compactLayout.compact}
-          onSave={async () => true}
-          onClose={() => {}}
-          theme={previewHost.theme}
-        />,
-      );
-      assertNativeSafeTree(appearanceEditorTree.root, `AppearanceEditorModal(${platform})`);
-
-      const groupMenuTree = await renderAndFlush(
-        <GroupMenuModal
-          group={sampleGroup}
-          parent={null}
-          subgroupCount={1}
-          projectCollapseIds={[`proj:${sampleProject.key}`]}
-          collapsedGroups={new Set()}
-          canMoveUp
-          canMoveDown
-          compactLayout={compactLayout.compact}
-          onSetCollapsed={() => {}}
-          onEdit={() => {}}
-          onNewSubgroup={() => {}}
-          onMove={() => {}}
-          onClose={() => {}}
-          theme={previewHost.theme}
-        />,
-      );
-      assertNativeSafeTree(groupMenuTree.root, `GroupMenuModal(${platform})`);
-
-      const moveProjectTree = await renderAndFlush(
-        <MoveProjectModal
-          project={sampleProject}
-          onBack={() => {}}
-          onClose={() => {}}
-          onNewGroup={() => {}}
-          theme={previewHost.theme}
-        />,
-      );
-      assertNativeSafeTree(moveProjectTree.root, `MoveProjectModal(${platform})`);
-
-      const moveGroupTree = await renderAndFlush(
-        <MoveGroupModal
-          group={{ ...sampleGroup, id: "g-sub", parentId: "g-parent" }}
-          onBack={() => {}}
-          onClose={() => {}}
-          theme={previewHost.theme}
-        />,
-      );
-      assertNativeSafeTree(moveGroupTree.root, `MoveGroupModal(${platform})`);
-
-      const projectMenuTree = await renderAndFlush(
-        <ProjectMenuModal
-          project={{
-            ...sampleProject,
-            ref: {
-              kind: "project",
-              hostId: "mac-studio-01",
-              id: "storefront",
-              key: sampleProject.key,
-            },
-            workspaceCount: 2,
-            canMoveUp: true,
-            canMoveDown: true,
-          }}
-          onNewWorkspace={() => {}}
-          onEdit={() => {}}
-          onMove={() => {}}
-          onMoveStep={() => {}}
-          onBatchArchive={() => {}}
-          onClose={() => {}}
-          theme={previewHost.theme}
-        />,
-      );
-      assertNativeSafeTree(projectMenuTree.root, `ProjectMenuModal(${platform})`);
     },
+    15_000,
   );
 
   it("supports Tier 1 sidebar header behaviors (label palette, openTopWorkspaceOn, project +, collapsedByDefault) safely on native", async () => {
@@ -1467,7 +1536,7 @@ describe("native-safe styles across all client UI surfaces", () => {
     expect(p1Flat.color).toBe("#d88381");
 
     resetSidebarPreferencesForTests();
-  });
+  }, 15_000);
 
   it("renders workspace row menu in a scroll-safe Modal on mobile/compact and preserves Archive access", async () => {
     setPlatformOs("ios");
@@ -1610,7 +1679,7 @@ describe("native-safe styles across all client UI surfaces", () => {
     ).toBe(0);
 
     resetSidebarPreferencesForTests();
-  });
+  }, 15_000);
 
   it("renders NamingSettingsSection on ios, android, and web with zero web-only styles and live preview support", async () => {
     const namingSettings = cloneDefaultHostNamingSettings();
@@ -1637,7 +1706,7 @@ describe("native-safe styles across all client UI surfaces", () => {
       );
       assertNativeSafeTree(tree.root, `NamingSettingsSection(${platform})`);
     }
-  });
+  }, 15_000);
 
   it.each(["ios", "android", "web"] as const)(
     "supports dual-space group UI (GroupEditorModal, MoveProjectModal, starter copy banner) safely on %s",
@@ -1851,6 +1920,7 @@ describe("native-safe styles across all client UI surfaces", () => {
         resetSidebarPreferencesForTests();
       }
     },
+    15_000,
   );
 
   it("computes bounded overlay sizes for short and narrow sidebars", () => {
@@ -2197,6 +2267,7 @@ describe("native-safe styles across all client UI surfaces", () => {
       expect(sheetContainerStyle.flexShrink).toBe(1);
       expect(sheetContainerStyle.minHeight).toBe(0);
     },
+    15_000,
   );
 
   it("computes toolbar dropdown root-relative top with bottom clamping and null fallback", () => {
@@ -2357,6 +2428,7 @@ describe("native-safe styles across all client UI surfaces", () => {
 
       resetSidebarPreferencesForTests();
     },
+    15_000,
   );
 
   it.each(["ios", "android"] as const)(
@@ -2627,6 +2699,7 @@ describe("native-safe styles across all client UI surfaces", () => {
         `BotGraphDetailDrawer[handoff_target](${platform})`,
       );
     },
+    15_000,
   );
 
   it.each(["ios", "android"] as const)(

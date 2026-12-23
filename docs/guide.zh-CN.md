@@ -7,7 +7,7 @@
 > **两大核心支柱**：
 >
 > 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、工作台状态持久化）。
-> 2. **多人工作区与研发治理（第 1–7 节）**：成员归属、Git Worktree 凭据隔离、交接流转看板、实时分诊、SQLite 用量台账与听声辨人提示音。
+> 2. **多人工作区与研发治理（第 1–7、9 节）**：成员归属、Git Worktree 凭据隔离、交接流转看板、实时分诊、SQLite 用量台账、听声辨人提示音与[模型路由策略与派发护栏](#9-模型路由策略与派发护栏)。
 
 ## 1. 配置团队成员名录与防护策略
 
@@ -175,13 +175,81 @@
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
   - **双端响应式进展卡片与 App 内 Markdown 查看器（`bot_report_progress`）**：Bot 调用 `bot_report_progress` 后，服务端经 `redactSecrets` 脱敏并将不超过 `128KB` 的报告以 `0700`/`0600` 权限原子写入 `<botDir>/reports/progress-<key>.md` 及 `progress-latest.md`，同时向当前时间线发射 `team-collab-progress-report` v1 卡片。窄屏（`< 600px`）渲染单行截断紧凑卡片与琥珀色待拍板徽章（零宽表、零横滚）；宽屏（`>= 600px`）渲染 5 列卡片表（PR 链接仅放行 `http(s)`，支持直达任务板）。点击 **查看 .md 详情** 经 `team_collab.bots.progress_report_read.request`（`workspace.read`、`canMemberViewBot` fail-closed 鉴权、文件名白名单及符号链接/`realpath` 校验）在 App 内直接阅读脱敏 Markdown，PC 端支持一键复制本机路径。
 
-## 9. 数据归属与存储位置
+## 9. 模型路由策略与派发护栏
+
+动态模型路由在不增加 SQLite DDL、且 `teamCollabSettings` 保持 `version: 1` 的前提下，按三层配置决定派发子代理的 provider、model、思考档位与运行守卫。
+
+### 9.1 三层配置说明
+
+| 层级         | 配置位置                          | 作用与行为                                                                                                                                                          |
+| :----------- | :-------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **宿主机层** | `teamCollabSettings.modelRouting` | 总开关（`enabled`、`allowHeterogeneousDegradation`、`autoRolloverPrimaryThreads`）、预设表、`triggerRules`、`circuitBreaker`、`escalation` 与 `catalog`。           |
+| **Bot 层**   | `BotDefinition.routingPolicy`     | 单 Bot 的 `defaultPresetId`、三态策略（`escalationEnabled`、`allowCrossProviderRelay`、`autoRolloverPrimaryThreads`）与 `presetOverrides`（传 `null` 可显式清除）。 |
+| **仓库层**   | `<repo>/.paseo/team-collab.json`  | 只读仓库配置（`highRiskPaths`、`reviewGateMode`、`docsFocus`），按 `cwd + mtimeMs` 缓存（上限 200 条；缺失或损坏时静默返回 `null`）。                               |
+
+可在 **Settings → Plugins → Team Collab & Bots → 模型路由与派发护栏** 展开宿主机配置卡（默认折叠），并在 Bot 编辑弹窗中配置单 Bot 路由策略与查看实时 **只读执行**、**异构 · 允许降级** / **严格异构** 及保留的 `presetOverrides` 徽标。
+
+![宿主机动态模型路由配置卡展开视图：含预设编辑、触发规则、熔断与自动升档参数](../assets/screenshots/model-routing-settings.png)
+
+### 9.2 内置 7 个预设与优先级
+
+预设匹配优先级为：`显式 profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`。当 `risk === "high"` 或 `targetPaths` 命中仓库 `highRiskPaths` 且开启 `triggerRules.highRiskBumpOneTier` 时，路由档位自动上调一级（封顶 `max`）。
+
+| 预设 ID     | 档位       | 只读（RO） | 叶节点隔离（Leaf） | 异构审查（Hetero） | 默认 `stepDownOnPlanApprove` |
+| :---------- | :--------- | :--------- | :----------------- | :----------------- | :--------------------------- |
+| `plan`      | `plan`     | 否         | 是                 | 否                 | `impl`                       |
+| `architect` | `plan`     | 否         | 是                 | 否                 | `impl`                       |
+| `review`    | `review`   | 是         | 是                 | 是                 | —                            |
+| `impl`      | `standard` | 否         | 是                 | 否                 | —                            |
+| `scout`     | `fast`     | 是         | 是                 | 否                 | —                            |
+| `scheduled` | `fast`     | 否         | 是                 | 否                 | —                            |
+| `peak`      | `max`      | 否         | 是                 | 否                 | —                            |
+
+### 9.3 熔断、首字节超时与跨 Provider 延续会话
+
+- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`），触发后进入冷却 `cooldownSec`（默认 `300s`），配额类错误退避上限为 `quotaMaxCooldownSec`（默认 `1800s`）。
+- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
+- 开启 `autoRolloverPrimaryThreads` 后，主线程跨 Provider 故障转移会保留原线程历史，并新建首条消息标注 `[Routing] 原计划 X -> 实际 Y` 的延续会话。
+- 对 `heterogeneous: true` 的预设，路由器优先选择与产出方不同 provider 且不同家族的候选；无可用异构候选时，开启 `allowHeterogeneousDegradation` 会显式降级并标注 `heterogeneous_degraded`，关闭时直接拦截派发（`heterogeneous_unavailable`）。
+
+### 9.4 Plan 审批自动降档与卡死自动升档
+
+- **Plan 审批后降档**：`plan` / `architect` 会话通过 Plan Gate 审批且配置了 `stepDownOnPlanApprove`（默认 `impl`）时，自动切换或派发到执行预设，避免继续占用高档规划模型。
+- **卡死自动升档**：受 `escalation.maxAutoStepsPerTask`（默认 `1`）与 `failureStreakThreshold`（默认 `2`）约束：
+  - `loop:*` 死循环默认走 `loopDefaultMode: "advisor"`，启动只读诊断会话。
+  - 外层连续失败达阈值默认走 `outerFailureDefaultMode: "takeover"`，先停止旧会话再启动可写接管会话。
+
+### 9.5 Scheme B 叶节点防嵌套与只读守卫顺序
+
+- **叶节点防嵌套**：内置预设默认 `leaf: true`，写入 `TEAM_COLLAB_DISPATCH_LEAF=1`，在 `agent.open.before` 剥离嵌套派发工具并拦截 `bot_dispatch_agent` 调用（记录 `bot.dispatch.leaf_blocked`）。`LAZY_TOOL_CONFIG` 仅放行安全相对路径，拒绝 `..`、前导斜杠、控制字符与 shell 元字符。
+- **权限守卫顺序**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。
+
+### 9.6 11 类路由与派发守卫审计事件
+
+| 动作 ID                          | 分类                  | 风险   | 触发说明                                                       |
+| :------------------------------- | :-------------------- | :----- | :------------------------------------------------------------- |
+| `bot.routing.selected`           | `workspace_lifecycle` | info   | 派发子代理完成初始路由选型。                                   |
+| `bot.routing.fallback`           | `policy_guard`        | medium | 命中回退候选、首字节超时转移或 `heterogeneous_degraded` 降级。 |
+| `bot.routing.switched`           | `workspace_lifecycle` | info   | 会话显式切换 `profile` 或 `provider`。                         |
+| `bot.routing.step_down`          | `workspace_lifecycle` | info   | Plan Gate 审批通过后执行自动降档。                             |
+| `bot.routing.step_down_skipped`  | `workspace_lifecycle` | info   | 跳过自动降档（未启用、已处于目标预设或不符合条件）。           |
+| `bot.routing.step_down_failed`   | `policy_guard`        | medium | 自动降档失败，但不阻断 Plan Gate 审批结果。                    |
+| `bot.routing.escalated`          | `policy_guard`        | medium | 触发 `advisor` 或 `takeover` 自动升档。                        |
+| `bot.routing.escalation_blocked` | `policy_guard`        | medium | 自动升档被 `maxAutoStepsPerTask`、Bot 策略或预算护栏拦截。     |
+| `bot.routing.advisor_failed`     | `policy_guard`        | high   | 只读 `advisor` 诊断会话启动或运行失败。                        |
+| `bot.dispatch.leaf_blocked`      | `policy_guard`        | high   | `leaf` 叶节点子代理被剥离或拦截嵌套派发调用。                  |
+| `bot.dispatch.readonly_blocked`  | `policy_guard`        | high   | `readonly` 只读子代理上的写工具或变更命令被拒绝。              |
+
+![审计日志中展示模型路由与派发守卫的中文标签及原始动作 ID](../assets/screenshots/audit-log.png)
+
+## 10. 数据归属与存储位置
 
 | 作用域                   | 存储路径                                                        | 存储内容                                                                                                                                                                                     |
 | :----------------------- | :-------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                                                                                                                                     |
+| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值与 `modelRouting` 预设/阈值配置。                                                                                                      |
 | **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。                                                                                                                     |
-| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。                                                                                                                      |
-| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、结构化任务与关联表、FTS5 记忆、触发记录）及私有目录。                                                                                             |
+| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件（含 `bot.routing.*` 与 `bot.dispatch.*`）。                                                                            |
+| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`（含单 Bot `routingPolicy`）、`bots.sqlite`（线程、结构化任务与关联表、FTS5 记忆、触发记录）及私有目录。                                                                 |
 | **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                                                                                                                                               |
+| **仓库级（可选只读）**   | `<repo>/.paseo/team-collab.json`                                | 可选的仓库级 `highRiskPaths`、`reviewGateMode` 与 `docsFocus` 覆盖规则。                                                                                                                     |
 | **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、`languageOverride`、侧边栏分组/密度/置顶偏好、`showTasksHeaderButton`、`botGraphShowHistory30d`（默认 `false`）、`botGraphLastRootTaskIdsByHost` 以及 Bot Dock 排序/折叠状态。 |

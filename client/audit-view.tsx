@@ -174,6 +174,50 @@ function resolveCategoryLabelKey(
   }
 }
 
+export const AUDIT_ACTION_LABEL_KEYS = {
+  "bot.routing.selected": "audit.actionBotRoutingSelected",
+  "bot.routing.fallback": "audit.actionBotRoutingFallback",
+  "bot.routing.switched": "audit.actionBotRoutingSwitched",
+  "bot.routing.step_down": "audit.actionBotRoutingStepDown",
+  "bot.routing.step_down_skipped": "audit.actionBotRoutingStepDownSkipped",
+  "bot.routing.step_down_failed": "audit.actionBotRoutingStepDownFailed",
+  "bot.routing.escalated": "audit.actionBotRoutingEscalated",
+  "bot.routing.escalation_blocked": "audit.actionBotRoutingEscalationBlocked",
+  "bot.routing.advisor_failed": "audit.actionBotRoutingAdvisorFailed",
+  "bot.dispatch.leaf_blocked": "audit.actionBotDispatchLeafBlocked",
+  "bot.dispatch.readonly_blocked": "audit.actionBotDispatchReadonlyBlocked",
+} as const;
+
+export type AuditActionLabelKey =
+  (typeof AUDIT_ACTION_LABEL_KEYS)[keyof typeof AUDIT_ACTION_LABEL_KEYS];
+
+export function resolveAuditActionLabelKey(action: string): AuditActionLabelKey | null {
+  return Object.prototype.hasOwnProperty.call(AUDIT_ACTION_LABEL_KEYS, action)
+    ? AUDIT_ACTION_LABEL_KEYS[action as keyof typeof AUDIT_ACTION_LABEL_KEYS]
+    : null;
+}
+
+export function resolveAuditActionTone(action: string): StatusTone {
+  switch (action) {
+    case "bot.routing.selected":
+    case "bot.routing.switched":
+    case "bot.routing.step_down":
+      return "accent";
+    case "bot.routing.fallback":
+    case "bot.routing.step_down_skipped":
+    case "bot.routing.escalated":
+    case "bot.routing.escalation_blocked":
+      return "warning";
+    case "bot.routing.step_down_failed":
+    case "bot.routing.advisor_failed":
+    case "bot.dispatch.leaf_blocked":
+    case "bot.dispatch.readonly_blocked":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}
+
 export const AuditView = memo(function AuditView({
   teamHosts,
   hostLabels,
@@ -1078,6 +1122,7 @@ const AuditEventRow = memo(function AuditEventRow({
   const riskDisplay = resolveRiskStyle(event.riskLevel, theme);
   const categoryLabel = t(resolveCategoryLabelKey(event.category));
   const sourceLabel = t(resolveSourceLabelKey(event.actorSource));
+  const actionLabelKey = resolveAuditActionLabelKey(event.action);
   const actorText = event.actorId ? `@${event.actorId}` : t("audit.actorSystem");
 
   return (
@@ -1117,6 +1162,14 @@ const AuditEventRow = memo(function AuditEventRow({
           />
           <StatusTag label={categoryLabel} tone="neutral" platform={platform} theme={theme} />
           <StatusTag label={sourceLabel} tone="neutral" platform={platform} theme={theme} />
+          {actionLabelKey ? (
+            <StatusTag
+              label={t(actionLabelKey)}
+              tone={resolveAuditActionTone(event.action)}
+              platform={platform}
+              theme={theme}
+            />
+          ) : null}
           {event.isPersistent ? (
             <StatusTag
               label={t("audit.persistentTag")}

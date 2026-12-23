@@ -7,7 +7,7 @@ The operational reference for every **Team Collab & Bots** (plugin ID: `team-col
 > **Two Pillars in One Plugin**:
 >
 > 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persisted workbench UI state).
-> 2. **Human Team Workspaces & Governance (§1–§7)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, and per-member voice alerts.
+> 2. **Human Team Workspaces & Governance (§1–§7, §9)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, per-member voice alerts, and [model routing & dispatch guardrails](#9-model-routing-policies-and-dispatch-guardrails).
 
 ## 1. Setting Up Your Team Roster and Policies
 
@@ -178,13 +178,81 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
   - Switch the active thread's model or permission mode directly in embedded native `<AgentChat>` controls, adjust persistent bot defaults from the header model badge or Inspector, and jump to the underlying native agent tab from the `⋯` menu (`+ Bot` attachment remains on human-agent sessions).
   - **Responsive Progress Card & In-App Markdown Viewer (`bot_report_progress`)**: Bots can emit a structured progress report card (`team-collab-progress-report` v1) while atomically writing sanitized Markdown (`<= 128KB`, `0700`/`0600`, `redactSecrets` on both write and read) to `<botDir>/reports/progress-<key>.md` and `progress-latest.md`. Narrow screens (`< 600px`) render compact single-line cards with an amber pending-decision badge and zero wide tables; wide screens (`>= 600px`) render a 5-column table with `http(s)`-only PR links and direct **Tasks** board jumps. **View .md** opens an in-app viewer backed by `team_collab.bots.progress_report_read.request` (`workspace.read`, `canMemberViewBot` fail-closed ACL, filename whitelist, and symlink/`realpath` escape blocking), with desktop local-path copy.
 
-## 9. Where Data Is Stored
+## 9. Model Routing Policies and Dispatch Guardrails
 
-| Scope                  | Location                                                       | Contents                                                                                                                                                                                               |
-| :--------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.                                                                                                                           |
-| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).                                                                                                                                |
-| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs.                                                                                                                           |
-| **Per Host (Bots)**    | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json`, `bots.sqlite` (threads, structured tasks/links/deliverables, FTS5 memory, runs), `<botId>/`.                                                                                     |
-| **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                                                                                                                                                       |
-| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, `languageOverride`, sidebar grouping/density/pins, `showTasksHeaderButton`, `botGraphShowHistory30d` (default `false`), `botGraphLastRootTaskIdsByHost`, and Bot Dock order/collapse. |
+Dynamic model routing resolves provider, model, thinking option, and runtime guardrails for dispatched agents across three configuration layers without adding SQLite DDL or bumping `teamCollabSettings` beyond `version: 1`.
+
+### 9.1 Three-Layer Configuration
+
+| Layer    | Location                          | Scope & behavior                                                                                                                                                       |
+| :------- | :-------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Host** | `teamCollabSettings.modelRouting` | Global switches (`enabled`, `allowHeterogeneousDegradation`, `autoRolloverPrimaryThreads`), presets, `triggerRules`, `circuitBreaker`, `escalation`, and `catalog`.    |
+| **Bot**  | `BotDefinition.routingPolicy`     | Per-bot `defaultPresetId`, tri-state `escalationEnabled` / `allowCrossProviderRelay` / `autoRolloverPrimaryThreads`, and `presetOverrides` (`null` clears explicitly). |
+| **Repo** | `<repo>/.paseo/team-collab.json`  | Read-only repository config (`highRiskPaths`, `reviewGateMode`, `docsFocus`), cached by `cwd + mtimeMs` (<= 200 entries; missing/corrupt JSON returns `null`).         |
+
+Edit host defaults under **Settings → Plugins → Team Collab & Bots → Model routing & dispatch guardrails** (collapsed by default). Edit per-bot overrides and inspect live **Read-only**, **Heterogeneous · Degrade OK** / **Strict Heterogeneous**, and preserved `presetOverrides` badges inside the Bot Editor modal.
+
+![Host model routing settings card expanded with preset editor, trigger rules, circuit breaker, and auto-escalation controls](../assets/screenshots/model-routing-settings.png)
+
+### 9.2 Built-In Presets and Tier Resolution
+
+Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`. When `risk === "high"` or `targetPaths` match repository `highRiskPaths` (with `triggerRules.highRiskBumpOneTier: true`), the resolved tier bumps by one step (capped at `max`).
+
+| Preset      | Tier       | Read-only (`RO`) | Leaf | Heterogeneous | Default `stepDownOnPlanApprove` |
+| :---------- | :--------- | :--------------- | :--- | :------------ | :------------------------------ |
+| `plan`      | `plan`     | No               | Yes  | No            | `impl`                          |
+| `architect` | `plan`     | No               | Yes  | No            | `impl`                          |
+| `review`    | `review`   | Yes              | Yes  | Yes           | —                               |
+| `impl`      | `standard` | No               | Yes  | No            | —                               |
+| `scout`     | `fast`     | Yes              | Yes  | No            | —                               |
+| `scheduled` | `fast`     | No               | Yes  | No            | —                               |
+| `peak`      | `max`      | No               | Yes  | No            | —                               |
+
+### 9.3 Circuit Breaker, First-Byte Timeout, and Cross-Provider Rollover
+
+- Each provider tracks in-memory failure streaks (`circuitBreaker.failureThreshold`, default `2`), normal cooldown (`cooldownSec`, default `300s`), and quota backoff ceiling (`quotaMaxCooldownSec`, default `1800s`).
+- Exceeding a preset's `firstByteTimeoutSec` (default `60s`, range `5–600`) counts as a failure and fails over along `fallbackChain` (`peer_first` before `tier_down`).
+- When a primary thread fails over across providers with `autoRolloverPrimaryThreads` enabled, original thread history stays intact and a continuation session starts with `[Routing] 原计划 X -> 实际 Y`.
+- For `heterogeneous: true` presets, the router prefers a different provider and family from the producer. When none is available, `allowHeterogeneousDegradation: true` falls back explicitly with `heterogeneous_degraded`; `false` blocks dispatch (`heterogeneous_unavailable`).
+
+### 9.4 Plan Step-Down and Stuck Auto-Escalation
+
+- **Plan Approval Step-Down**: When a `plan` or `architect` session passes Plan Gate approval and defines `stepDownOnPlanApprove` (default `impl`), the runtime switches or dispatches down to the execution preset automatically.
+- **Auto-Escalation**: Bounded by `escalation.maxAutoStepsPerTask` (default `1`) and `failureStreakThreshold` (default `2`):
+  - `loop:*` signals default to `loopDefaultMode: "advisor"` (read-only diagnosis session).
+  - Consecutive outer-loop failures default to `outerFailureDefaultMode: "takeover"` (stops the previous session before opening a writable takeover session).
+
+### 9.5 Scheme B Leaf Isolation and Read-Only Guard Order
+
+- **Leaf Anti-Nesting**: Presets default to `leaf: true`, setting `TEAM_COLLAB_DISPATCH_LEAF=1`, stripping nested dispatch tools during `agent.open.before`, and blocking nested `bot_dispatch_agent` calls (`bot.dispatch.leaf_blocked`). `LAZY_TOOL_CONFIG` accepts only safe relative paths without `..`, leading slashes, control chars, or shell metacharacters.
+- **Permission Guard Order**: `agent.permission.before` runs strictly in order **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`**. Requests with `kind === "plan"` always pass `ReadonlyDispatchGuard`; write/edit tools and mutating shell commands on `readonly` children are denied and logged redacted as `bot.dispatch.readonly_blocked` before Plan Gate.
+
+### 9.6 Routing and Dispatch Audit Events
+
+| Action                           | Category              | Risk   | Trigger                                                                   |
+| :------------------------------- | :-------------------- | :----- | :------------------------------------------------------------------------ |
+| `bot.routing.selected`           | `workspace_lifecycle` | info   | Recorded when a dispatched child resolves its initial routing decision.   |
+| `bot.routing.fallback`           | `policy_guard`        | medium | Fallback candidate, timeout failover, or `heterogeneous_degraded` used.   |
+| `bot.routing.switched`           | `workspace_lifecycle` | info   | Explicit `profile` or `provider` switch on an active session.             |
+| `bot.routing.step_down`          | `workspace_lifecycle` | info   | Automatic step-down after Plan Gate approval (`stepDownOnPlanApprove`).   |
+| `bot.routing.step_down_skipped`  | `workspace_lifecycle` | info   | Step-down skipped (disabled, already at target, or ineligible session).   |
+| `bot.routing.step_down_failed`   | `policy_guard`        | medium | Step-down execution failed without blocking Plan Gate approval.           |
+| `bot.routing.escalated`          | `policy_guard`        | medium | Automatic `advisor` or `takeover` escalation started.                     |
+| `bot.routing.escalation_blocked` | `policy_guard`        | medium | Escalation blocked by `maxAutoStepsPerTask`, bot policy, or budget guard. |
+| `bot.routing.advisor_failed`     | `policy_guard`        | high   | Read-only `advisor` diagnosis session failed to start or finish.          |
+| `bot.dispatch.leaf_blocked`      | `policy_guard`        | high   | Nested dispatch tools stripped or call rejected on a `leaf` child.        |
+| `bot.dispatch.readonly_blocked`  | `policy_guard`        | high   | Write/edit tool or mutating shell command denied on a `readonly` child.   |
+
+![Audit log displaying localized model routing and dispatch guard events alongside raw action IDs](../assets/screenshots/audit-log.png)
+
+## 10. Where Data Is Stored
+
+| Scope                   | Location                                                       | Contents                                                                                                                                                                                               |
+| :---------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Per Host (Daemon)**   | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets, and `modelRouting` presets/thresholds.                                                                                    |
+| **Per Host (Secrets)**  | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).                                                                                                                                |
+| **Per Host (SQLite)**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs (including `bot.routing.*` and `bot.dispatch.*`).                                                                          |
+| **Per Host (Bots)**     | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json` (including per-bot `routingPolicy`), `bots.sqlite` (threads, structured tasks/links/deliverables, FTS5 memory, runs), `<botId>/`.                                                 |
+| **Per Host (Views)**    | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                                                                                                                                                       |
+| **Per Repo (Optional)** | `<repo>/.paseo/team-collab.json`                               | Optional read-only `highRiskPaths`, `reviewGateMode`, and `docsFocus` overrides.                                                                                                                       |
+| **Per Device (App)**    | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, `languageOverride`, sidebar grouping/density/pins, `showTasksHeaderButton`, `botGraphShowHistory30d` (default `false`), `botGraphLastRootTaskIdsByHost`, and Bot Dock order/collapse. |
