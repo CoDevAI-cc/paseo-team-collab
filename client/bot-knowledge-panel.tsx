@@ -1,14 +1,16 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_BOT_KNOWLEDGE_POLICY,
+  normalizeBotKnowledgeTeamSlugs,
   type BotDefinition,
   type BotEvolutionProposal,
   type BotKnowledgeDocSummary,
   type BotKnowledgeMode,
   type BotKnowledgeScope,
+  type BotKnowledgeTarget,
   type BotMcpServerEntry,
   type BotSkillSummary,
 } from "../shared/contracts.js";
@@ -30,11 +32,42 @@ export interface BotKnowledgePanelProps {
   actorMemberId: string | null;
   canEdit: boolean;
   knowledgeDocs: readonly BotKnowledgeDocSummary[];
+  writableKnowledgeTargets?: readonly BotKnowledgeTarget[];
+  ownerTeams?: readonly string[];
   mcpTemplates: readonly BotMcpServerEntry[];
   evolutionProposals: readonly BotEvolutionProposal[];
   skills?: readonly BotSkillSummary[];
   onRefreshBrain(): Promise<void>;
   onResolveEvolution(proposal: BotEvolutionProposal, decision: "accept" | "reject"): Promise<void>;
+}
+
+const SCOPE_GROUP_ORDER: readonly BotKnowledgeScope[] = ["host", "team", "member", "bot"];
+
+function normalizeTargetScopeId(
+  scope: BotKnowledgeScope,
+  scopeId: string | null | undefined,
+  botId: string,
+): string | null {
+  if (scope === "host") return null;
+  if (scope === "bot") return scopeId && scopeId.trim() ? scopeId.trim() : botId;
+  return scopeId && scopeId.trim() ? scopeId.trim() : null;
+}
+
+function makeTargetKey(scope: BotKnowledgeScope, scopeId: string | null | undefined): string {
+  return `${scope}:${scopeId ?? ""}`;
+}
+
+function sortDocsWithinScope(
+  scope: BotKnowledgeScope,
+  docs: readonly BotKnowledgeDocSummary[],
+): BotKnowledgeDocSummary[] {
+  return [...docs].sort((a, b) => {
+    if (scope === "team") {
+      const scopeCmp = (a.scopeId ?? "").localeCompare(b.scopeId ?? "");
+      if (scopeCmp !== 0) return scopeCmp;
+    }
+    return a.relPath.localeCompare(b.relPath);
+  });
 }
 
 export function BotKnowledgePanel({
@@ -44,6 +77,8 @@ export function BotKnowledgePanel({
   actorMemberId,
   canEdit,
   knowledgeDocs,
+  writableKnowledgeTargets,
+  ownerTeams,
   mcpTemplates,
   evolutionProposals,
   skills,
@@ -57,9 +92,46 @@ export function BotKnowledgePanel({
   const initialPolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
   const [knowledgeMode, setKnowledgeMode] = useState<BotKnowledgeMode>(initialPolicy.mode);
   const [includeShared, setIncludeShared] = useState<boolean>(initialPolicy.includeHostShared);
-  const [docScope, setDocScope] = useState<BotKnowledgeScope>("bot");
+  const [includeTeam, setIncludeTeam] = useState<boolean>(
+    initialPolicy.includeTeamKnowledge ?? true,
+  );
+  const [includeMember, setIncludeMember] = useState<boolean>(
+    initialPolicy.includeMemberKnowledge ?? true,
+  );
+  const [teamSlugs, setTeamSlugs] = useState<string[]>(
+    normalizeBotKnowledgeTeamSlugs(initialPolicy.teamSlugs ?? []),
+  );
+
+  const resolvedWritableTargets = useMemo<BotKnowledgeTarget[]>(() => {
+    if (writableKnowledgeTargets !== undefined) {
+      return writableKnowledgeTargets.map((target) => ({
+        scope: target.scope,
+        scopeId: normalizeTargetScopeId(target.scope, target.scopeId, bot.id),
+      }));
+    }
+    // Legacy compatibility: bot-level canEdit only covers bot scope, never host/team/member.
+    return canEdit ? [{ scope: "bot", scopeId: bot.id }] : [];
+  }, [bot.id, canEdit, writableKnowledgeTargets]);
+
+  const pickDefaultTarget = (targets: readonly BotKnowledgeTarget[]): BotKnowledgeTarget => {
+    const botTarget = targets.find((item) => item.scope === "bot");
+    if (botTarget) return botTarget;
+    if (targets.length > 0) return targets[0]!;
+    return { scope: "bot", scopeId: bot.id };
+  };
+
+  const defaultTarget = pickDefaultTarget(resolvedWritableTargets);
+  const [docScope, setDocScope] = useState<BotKnowledgeScope>(defaultTarget.scope);
+  const [docScopeId, setDocScopeId] = useState<string | null>(defaultTarget.scopeId);
   const [docPath, setDocPath] = useState("");
   const [docContent, setDocContent] = useState("");
+  const [viewingDoc, setViewingDoc] = useState<{
+    scope: BotKnowledgeScope;
+    scopeId: string | null;
+    relPath: string;
+    title: string;
+    content: string;
+  } | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
@@ -69,15 +141,82 @@ export function BotKnowledgePanel({
     const policy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
     setKnowledgeMode(policy.mode);
     setIncludeShared(policy.includeHostShared);
+    setIncludeTeam(policy.includeTeamKnowledge ?? true);
+    setIncludeMember(policy.includeMemberKnowledge ?? true);
+    setTeamSlugs(normalizeBotKnowledgeTeamSlugs(policy.teamSlugs ?? []));
     if (prevBotIdRef.current !== bot.id) {
       prevBotIdRef.current = bot.id;
-      setDocScope("bot");
+      const nextDefault = pickDefaultTarget(resolvedWritableTargets);
+      setDocScope(nextDefault.scope);
+      setDocScopeId(nextDefault.scopeId);
       setDocPath("");
       setDocContent("");
+      setViewingDoc(null);
       setPromoteProposal(null);
       setResetNonce((n) => n + 1);
     }
   }, [bot.id, bot.knowledgePolicy]);
+
+  useEffect(() => {
+    if (resolvedWritableTargets.length === 0) return;
+    const stillValid = resolvedWritableTargets.some(
+      (target) => target.scope === docScope && (target.scopeId ?? null) === (docScopeId ?? null),
+    );
+    if (!stillValid) {
+      const nextDefault = pickDefaultTarget(resolvedWritableTargets);
+      setDocScope(nextDefault.scope);
+      setDocScopeId(nextDefault.scopeId);
+    }
+  }, [docScope, docScopeId, resolvedWritableTargets]);
+
+  const resolvedOwnerTeams = useMemo(() => {
+    if (ownerTeams !== undefined) {
+      return normalizeBotKnowledgeTeamSlugs(ownerTeams);
+    }
+    const members = hostEntry.latestSnapshot?.members;
+    if (!members || members.length === 0) {
+      return undefined;
+    }
+    const ownerKey = bot.ownerMemberId.trim().toLowerCase();
+    const owner = members.find((m) => m.id.trim().toLowerCase() === ownerKey);
+    if (!owner || owner.enabled === false) {
+      return [];
+    }
+    return normalizeBotKnowledgeTeamSlugs(owner.teams ?? []);
+  }, [bot.ownerMemberId, hostEntry.latestSnapshot?.members, ownerTeams]);
+
+  const writableTargetKeys = useMemo(
+    () =>
+      new Set(
+        resolvedWritableTargets.map((target) =>
+          makeTargetKey(target.scope, target.scopeId ?? null),
+        ),
+      ),
+    [resolvedWritableTargets],
+  );
+
+  const isDocEditable = (doc: BotKnowledgeDocSummary): boolean => {
+    if (typeof doc.canEdit === "boolean") {
+      return doc.canEdit;
+    }
+    if (writableKnowledgeTargets !== undefined) {
+      const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
+      return writableTargetKeys.has(makeTargetKey(doc.scope, normalizedScopeId));
+    }
+    return doc.scope === "bot" && canEdit;
+  };
+
+  const groupedDocs = useMemo(
+    () =>
+      SCOPE_GROUP_ORDER.map((scope) => ({
+        scope,
+        docs: sortDocsWithinScope(
+          scope,
+          knowledgeDocs.filter((doc) => doc.scope === scope),
+        ),
+      })).filter((group) => group.docs.length > 0),
+    [knowledgeDocs],
+  );
 
   const templatesById = new Map(mcpTemplates.map((tpl) => [tpl.id, tpl]));
   const connectedKnowledgeMcpNames: string[] = [];
@@ -105,8 +244,19 @@ export function BotKnowledgePanel({
       )
     : [];
 
-  const persistKnowledgePolicy = async (nextMode: BotKnowledgeMode, nextIncludeShared: boolean) => {
+  const persistKnowledgePolicy = async (next: {
+    mode: BotKnowledgeMode;
+    includeHostShared: boolean;
+    includeTeamKnowledge: boolean;
+    includeMemberKnowledge: boolean;
+    teamSlugs: readonly string[];
+  }) => {
     if (!canEdit || !actorMemberId || !hostEntry.saveBotBrain) return;
+    const normalizedSlugs = normalizeBotKnowledgeTeamSlugs(next.teamSlugs);
+    const boundedSlugs =
+      bot.scope === "personal" && resolvedOwnerTeams !== undefined
+        ? normalizedSlugs.filter((slug) => resolvedOwnerTeams.includes(slug))
+        : normalizedSlugs;
     setBusy(true);
     try {
       await hostEntry.saveBotBrain({
@@ -114,9 +264,12 @@ export function BotKnowledgePanel({
         actorMemberId,
         knowledgePolicy: {
           ...(bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY),
-          mode: nextMode,
+          mode: next.mode,
           externalMcpIds: bot.knowledgePolicy?.externalMcpIds ?? [],
-          includeHostShared: nextIncludeShared,
+          includeHostShared: next.includeHostShared,
+          includeTeamKnowledge: next.includeTeamKnowledge,
+          includeMemberKnowledge: next.includeMemberKnowledge,
+          teamSlugs: boundedSlugs,
         },
       });
       toast.show(t("bots.toastBrainSaved"), { variant: "success" });
@@ -130,25 +283,82 @@ export function BotKnowledgePanel({
     }
   };
 
+  const formatDocScopeBadge = (doc: {
+    scope: BotKnowledgeScope;
+    scopeId?: string | null;
+  }): string => {
+    if (doc.scope === "host") return t("bots.knowledgeScopeHost");
+    if (doc.scope === "team")
+      return doc.scopeId ? `team:${doc.scopeId}` : t("bots.knowledgeScopeTeam");
+    if (doc.scope === "member")
+      return doc.scopeId ? `@${doc.scopeId}` : t("bots.knowledgeScopeMember");
+    return t("bots.knowledgeScopeBot");
+  };
+
+  const formatTargetLabel = (target: BotKnowledgeTarget): string => {
+    if (target.scope === "host") return t("bots.knowledgeScopeHost");
+    if (target.scope === "team") {
+      return t("bots.knowledgeTargetTeam", { slug: target.scopeId ?? "" });
+    }
+    if (target.scope === "member") {
+      return t("bots.knowledgeTargetMember", { id: target.scopeId ?? "" });
+    }
+    return t("bots.knowledgeScopeBot");
+  };
+
+  const formatGroupTitle = (scope: BotKnowledgeScope, count: number): string => {
+    if (scope === "host") return t("bots.knowledgeGroupHost", { count });
+    if (scope === "team") return t("bots.knowledgeGroupTeam", { count });
+    if (scope === "member") return t("bots.knowledgeGroupMember", { count });
+    return t("bots.knowledgeGroupBot", { count });
+  };
+
   const handleLoadKnowledgeDoc = async (doc: BotKnowledgeDocSummary) => {
+    const editable = isDocEditable(doc);
+    const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
+    const targetWritable = writableTargetKeys.has(makeTargetKey(doc.scope, normalizedScopeId));
+
+    const applyLoadedDoc = (
+      loadedScope: BotKnowledgeScope,
+      loadedScopeId: string | null,
+      loadedPath: string,
+      loadedTitle: string,
+      loadedContent: string,
+    ) => {
+      if (editable && targetWritable) {
+        setViewingDoc(null);
+        setDocScope(loadedScope);
+        setDocScopeId(loadedScopeId);
+        setDocPath(loadedPath);
+        setDocContent(loadedContent);
+        setResetNonce((n) => n + 1);
+      } else {
+        setViewingDoc({
+          scope: loadedScope,
+          scopeId: loadedScopeId,
+          relPath: loadedPath,
+          title: loadedTitle,
+          content: loadedContent,
+        });
+      }
+    };
+
     if (!hostEntry.readBotKnowledge) {
-      setDocScope(doc.scope);
-      setDocPath(doc.relPath);
-      setDocContent(doc.snippet ?? "");
+      applyLoadedDoc(doc.scope, normalizedScopeId, doc.relPath, doc.title, doc.snippet ?? "");
       return;
     }
+
     setBusy(true);
     try {
       const res = await hostEntry.readBotKnowledge({
         botId: bot.id,
         scope: doc.scope,
+        ...(doc.scope !== "host" && normalizedScopeId ? { scopeId: normalizedScopeId } : {}),
         relPath: doc.relPath,
         actorMemberId: actorMemberId ?? undefined,
       });
-      setDocScope(res.scope);
-      setDocPath(res.relPath);
-      setDocContent(res.content);
-      setResetNonce((n) => n + 1);
+      const resScopeId = normalizeTargetScopeId(res.scope, res.scopeId ?? doc.scopeId, bot.id);
+      applyLoadedDoc(res.scope, resScopeId, res.relPath, res.title, res.content);
     } catch (error) {
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
@@ -158,8 +368,10 @@ export function BotKnowledgePanel({
     }
   };
 
+  const currentTargetWritable = writableTargetKeys.has(makeTargetKey(docScope, docScopeId));
+
   const handleSaveKnowledgeDoc = async () => {
-    if (!canEdit || !actorMemberId || !hostEntry.saveBotKnowledge) return;
+    if (!currentTargetWritable || !actorMemberId || !hostEntry.saveBotKnowledge) return;
     const trimmedPath = docPath.trim();
     if (!trimmedPath || !docContent.trim()) return;
     setBusy(true);
@@ -167,6 +379,7 @@ export function BotKnowledgePanel({
       await hostEntry.saveBotKnowledge({
         botId: bot.id,
         scope: docScope,
+        ...(docScope !== "host" && docScopeId ? { scopeId: docScopeId } : {}),
         relPath: trimmedPath,
         content: docContent,
         actorMemberId,
@@ -186,19 +399,33 @@ export function BotKnowledgePanel({
   };
 
   const handleDeleteKnowledgeDoc = async (doc: BotKnowledgeDocSummary) => {
-    if (!canEdit || !actorMemberId || !hostEntry.deleteBotKnowledge) return;
+    if (!isDocEditable(doc) || !actorMemberId || !hostEntry.deleteBotKnowledge) return;
+    const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
     setBusy(true);
     try {
       await hostEntry.deleteBotKnowledge({
         botId: bot.id,
         scope: doc.scope,
+        ...(doc.scope !== "host" && normalizedScopeId ? { scopeId: normalizedScopeId } : {}),
         relPath: doc.relPath,
         actorMemberId,
       });
       toast.show(t("bots.toastKnowledgeDeleted"), { variant: "success" });
-      if (docScope === doc.scope && docPath === doc.relPath) {
+      if (
+        docScope === doc.scope &&
+        (docScopeId ?? null) === normalizedScopeId &&
+        docPath === doc.relPath
+      ) {
         setDocPath("");
         setDocContent("");
+      }
+      if (
+        viewingDoc &&
+        viewingDoc.scope === doc.scope &&
+        (viewingDoc.scopeId ?? null) === normalizedScopeId &&
+        viewingDoc.relPath === doc.relPath
+      ) {
+        setViewingDoc(null);
       }
       await onRefreshBrain();
     } catch (error) {
@@ -208,6 +435,24 @@ export function BotKnowledgePanel({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleTogglePersonalTeamSlug = (slug: string) => {
+    if (!canEdit || busy || bot.scope !== "personal") return;
+    const exists = teamSlugs.includes(slug);
+    const nextSlugs = exists ? teamSlugs.filter((item) => item !== slug) : [...teamSlugs, slug];
+    const bounded =
+      resolvedOwnerTeams !== undefined
+        ? nextSlugs.filter((item) => resolvedOwnerTeams.includes(item))
+        : nextSlugs;
+    setTeamSlugs(bounded);
+    void persistKnowledgePolicy({
+      mode: knowledgeMode,
+      includeHostShared: includeShared,
+      includeTeamKnowledge: includeTeam,
+      includeMemberKnowledge: includeMember,
+      teamSlugs: bounded,
+    });
   };
 
   return (
@@ -280,7 +525,13 @@ export function BotKnowledgePanel({
               disabled={!canEdit || busy}
               onPress={() => {
                 setKnowledgeMode(mode);
-                void persistKnowledgePolicy(mode, includeShared);
+                void persistKnowledgePolicy({
+                  mode,
+                  includeHostShared: includeShared,
+                  includeTeamKnowledge: includeTeam,
+                  includeMemberKnowledge: includeMember,
+                  teamSlugs,
+                });
               }}
               style={[
                 styles.chipBtn,
@@ -308,14 +559,133 @@ export function BotKnowledgePanel({
           {t("bots.knowledgeIncludeShared")}
         </Text>
         <Switch
+          testID="knowledge-toggle-host"
           value={includeShared}
           disabled={!canEdit || busy}
           onValueChange={(nextVal) => {
             setIncludeShared(nextVal);
-            void persistKnowledgePolicy(knowledgeMode, nextVal);
+            void persistKnowledgePolicy({
+              mode: knowledgeMode,
+              includeHostShared: nextVal,
+              includeTeamKnowledge: includeTeam,
+              includeMemberKnowledge: includeMember,
+              teamSlugs,
+            });
           }}
         />
       </View>
+
+      <View style={styles.switchRow}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+          {t("bots.knowledgeIncludeTeam")}
+        </Text>
+        <Switch
+          testID="knowledge-toggle-team"
+          value={includeTeam}
+          disabled={!canEdit || busy}
+          onValueChange={(nextVal) => {
+            setIncludeTeam(nextVal);
+            void persistKnowledgePolicy({
+              mode: knowledgeMode,
+              includeHostShared: includeShared,
+              includeTeamKnowledge: nextVal,
+              includeMemberKnowledge: includeMember,
+              teamSlugs,
+            });
+          }}
+        />
+      </View>
+
+      {bot.scope === "personal" ? (
+        <View style={styles.switchRow}>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+            {t("bots.knowledgeIncludeMember")}
+          </Text>
+          <Switch
+            testID="knowledge-toggle-member"
+            value={includeMember}
+            disabled={!canEdit || busy}
+            onValueChange={(nextVal) => {
+              setIncludeMember(nextVal);
+              void persistKnowledgePolicy({
+                mode: knowledgeMode,
+                includeHostShared: includeShared,
+                includeTeamKnowledge: includeTeam,
+                includeMemberKnowledge: nextVal,
+                teamSlugs,
+              });
+            }}
+          />
+        </View>
+      ) : null}
+
+      {bot.scope === "personal" ? (
+        <View
+          testID="knowledge-personal-teams-section"
+          style={[
+            styles.card,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+            {t("bots.knowledgeTeamSlugsTitle")}
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {t("bots.knowledgeTeamSlugsHint")}
+          </Text>
+          {(() => {
+            if (resolvedOwnerTeams === undefined) {
+              return (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.knowledgeTeamSlugsOwnerUnknown")}
+                </Text>
+              );
+            }
+            if (resolvedOwnerTeams.length === 0) {
+              return (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.knowledgeTeamSlugsEmpty")}
+                </Text>
+              );
+            }
+            return (
+              <View style={styles.chipRow}>
+                {resolvedOwnerTeams.map((slug) => {
+                  const active = teamSlugs.includes(slug);
+                  return (
+                    <Pressable
+                      key={slug}
+                      testID={`knowledge-team-slug-${slug}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      disabled={!canEdit || busy}
+                      onPress={() => handleTogglePersonalTeamSlug(slug)}
+                      style={[
+                        styles.chipBtn,
+                        styles.inlineChip,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {active ? <Icon name="Check" size={11} color={theme.colors.accent} /> : null}
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {`team:${slug}`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            );
+          })()}
+        </View>
+      ) : null}
 
       <View
         style={[
@@ -337,69 +707,117 @@ export function BotKnowledgePanel({
         {t("bots.knowledgeDocsTitle")}
       </Text>
 
-      {knowledgeDocs.length === 0 ? (
+      {groupedDocs.length === 0 ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           {t("bots.knowledgeDocsEmpty")}
         </Text>
       ) : (
-        <View style={styles.list}>
-          {knowledgeDocs.map((doc) => (
-            <View
-              key={`${doc.scope}:${doc.relPath}`}
-              style={[
-                styles.docRow,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void handleLoadKnowledgeDoc(doc)}
-                style={styles.docMainBtn}
-              >
-                <View style={styles.inlineHeader}>
-                  <Icon name="FileText" size={12} color={theme.colors.foregroundMuted} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: 12,
-                      fontWeight: "600",
-                      flex: 1,
-                    }}
+        <View style={styles.groupList}>
+          {groupedDocs.map((group) => (
+            <View key={group.scope} testID={`knowledge-group-${group.scope}`} style={styles.list}>
+              <Text style={[styles.groupTitle, { color: theme.colors.foregroundMuted }]}>
+                {formatGroupTitle(group.scope, group.docs.length)}
+              </Text>
+              {group.docs.map((doc) => {
+                const editable = isDocEditable(doc);
+                const docKey = `${doc.scope}:${doc.scopeId ?? ""}:${doc.relPath}`;
+                return (
+                  <View
+                    key={docKey}
+                    style={[
+                      styles.docRow,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                    ]}
                   >
-                    {doc.title}
-                  </Text>
-                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                    {doc.scope === "host"
-                      ? t("bots.knowledgeScopeShared")
-                      : t("bots.knowledgeScopeBot")}
-                  </Text>
-                </View>
-                <Text
-                  numberOfLines={1}
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                >
-                  {doc.relPath}
-                  {doc.whenToUse ? ` · ${doc.whenToUse}` : ""}
-                </Text>
-              </Pressable>
-              {canEdit ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
-                  onPress={() => void handleDeleteKnowledgeDoc(doc)}
-                  style={styles.iconBtn}
-                >
-                  <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-                </Pressable>
-              ) : null}
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void handleLoadKnowledgeDoc(doc)}
+                      style={styles.docMainBtn}
+                    >
+                      <View style={styles.inlineHeader}>
+                        <Icon name="FileText" size={12} color={theme.colors.foregroundMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: 12,
+                            fontWeight: "600",
+                            flex: 1,
+                          }}
+                        >
+                          {doc.title}
+                        </Text>
+                        <Text
+                          style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}
+                        >
+                          {formatDocScopeBadge(doc)}
+                        </Text>
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                      >
+                        {doc.relPath}
+                        {doc.whenToUse ? ` · ${doc.whenToUse}` : ""}
+                      </Text>
+                    </Pressable>
+                    {editable ? (
+                      <Pressable
+                        testID={`knowledge-delete-${docKey}`}
+                        accessibilityRole="button"
+                        disabled={busy}
+                        onPress={() => void handleDeleteKnowledgeDoc(doc)}
+                        style={styles.iconBtn}
+                      >
+                        <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
             </View>
           ))}
         </View>
       )}
 
-      {canEdit ? (
+      {viewingDoc ? (
         <View
+          testID="knowledge-readonly-preview"
+          style={[
+            styles.card,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <View style={styles.inlineHeader}>
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}
+            >
+              {viewingDoc.title}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.knowledgeReadOnlyBadge")}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setViewingDoc(null)}
+              style={styles.iconBtn}
+            >
+              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {`${formatDocScopeBadge(viewingDoc)} · ${viewingDoc.relPath}`}
+          </Text>
+          <Text selectable style={{ color: theme.colors.foreground, fontSize: 12 }}>
+            {viewingDoc.content}
+          </Text>
+        </View>
+      ) : null}
+
+      {resolvedWritableTargets.length > 0 ? (
+        <View
+          testID="knowledge-write-form"
           style={[
             styles.card,
             { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
@@ -409,13 +827,19 @@ export function BotKnowledgePanel({
             {t("bots.knowledgeFormAddTitle")}
           </Text>
           <View style={styles.chipRow}>
-            {(["bot", "host"] as const).map((sc) => {
-              const active = docScope === sc;
+            {resolvedWritableTargets.map((target) => {
+              const targetKey = makeTargetKey(target.scope, target.scopeId);
+              const active = targetKey === makeTargetKey(docScope, docScopeId);
               return (
                 <Pressable
-                  key={sc}
+                  key={targetKey}
+                  testID={`knowledge-target-${targetKey}`}
                   accessibilityRole="button"
-                  onPress={() => setDocScope(sc)}
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    setDocScope(target.scope);
+                    setDocScopeId(target.scopeId ?? null);
+                  }}
                   style={[
                     styles.chipBtn,
                     {
@@ -425,7 +849,7 @@ export function BotKnowledgePanel({
                   ]}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                    {sc === "host" ? t("bots.knowledgeScopeShared") : t("bots.knowledgeScopeBot")}
+                    {formatTargetLabel(target)}
                   </Text>
                 </Pressable>
               );
@@ -455,7 +879,7 @@ export function BotKnowledgePanel({
             actorMemberId={actorMemberId}
             resetKey={resetNonce}
             contextHints={docPath.trim() ? { relPath: docPath.trim() } : undefined}
-            disabled={!canEdit}
+            disabled={!currentTargetWritable}
           />
           <TextInput
             value={docContent}
@@ -474,13 +898,14 @@ export function BotKnowledgePanel({
           />
           <Pressable
             accessibilityRole="button"
-            disabled={busy || !docPath.trim() || !docContent.trim()}
+            disabled={busy || !currentTargetWritable || !docPath.trim() || !docContent.trim()}
             onPress={() => void handleSaveKnowledgeDoc()}
             style={[
               styles.primaryBtn,
               {
                 backgroundColor: theme.colors.accent,
-                opacity: busy || !docPath.trim() || !docContent.trim() ? 0.5 : 1,
+                opacity:
+                  busy || !currentTargetWritable || !docPath.trim() || !docContent.trim() ? 0.5 : 1,
               },
             ]}
           >
@@ -498,12 +923,19 @@ const styles = StyleSheet.create({
   section: { gap: 10 },
   sectionTitle: { fontSize: 13, fontWeight: "600" },
   sectionSubTitle: { fontSize: 12, fontWeight: "600" },
+  groupList: { gap: 10 },
+  groupTitle: { fontSize: 11, fontWeight: "600" },
   chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   chipBtn: {
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: 7,
     borderWidth: 1,
+  },
+  inlineChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
   },
   switchRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   noticeBox: { borderWidth: 1, borderRadius: 8, padding: 8 },

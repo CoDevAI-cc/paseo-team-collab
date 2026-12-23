@@ -18,6 +18,6 @@
 
 ## PR-3：UI、本地化、文档与归档
 
-- [ ] 在 Workbench 与 Settings 中新增 4 层知识库、`hostAdminMemberIds` 与 `teamMetadata` 管理界面。
-- [ ] 更新 `client/locales/*`、`preview/showcase.ts`（运行 `npm run preview:verify`）、`docs/guide.md` 与 `docs/guide.zh-CN.md`。
-- [ ] 执行 `openspec archive knowledge-four-layer-scopes`。
+- [x] 在 Workbench 与 Settings 中新增 4 层知识库、`hostAdminMemberIds` 与 `teamMetadata` 管理界面。
+- [x] 更新 `client/locales/*`、`preview/showcase.ts`（运行 `npm run preview:verify`）、`docs/guide.md` 与 `docs/guide.zh-CN.md`。
+- [x] 执行 `openspec archive knowledge-four-layer-scopes`。

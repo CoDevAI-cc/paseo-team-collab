@@ -64,6 +64,7 @@ import {
   type SidebarTextSize,
   type TeamCollabPolicies,
   type TeamCollabSettings,
+  type TeamMetadataEntry,
 } from "../shared/contracts.js";
 import {
   hashIdentityColor,
@@ -568,7 +569,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     dailyMemberBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyWorkspaceBudgetUsd,
     botThreadTaskAutoArchiveHours: DEFAULT_TEAM_COLLAB_SETTINGS.botThreadTaskAutoArchiveHours,
+    hostAdminMemberIds: [],
   });
+  const [hostAdminDraft, setHostAdminDraft] = useState("");
+  const [hostAdminError, setHostAdminError] = useState<OptionalErrorText>(null);
+  const [hubGroupDrafts, setHubGroupDrafts] = useState<Record<string, string>>({});
+  const [hubGroupErrors, setHubGroupErrors] = useState<Record<string, string | null>>({});
   const [memberBudgetDraft, setMemberBudgetDraft] = useState<string>("");
   const [workspaceBudgetDraft, setWorkspaceBudgetDraft] = useState<string>("");
   const [memberBudgetError, setMemberBudgetError] = useState<OptionalErrorText>(null);
@@ -602,7 +608,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       .then((res) => {
         if (cancelled) return;
         setMembers(res.members);
-        setRpcPolicies(res.policies);
+        if (res.policies) {
+          setRpcPolicies(res.policies);
+        }
         setDiscoveredAccounts(res.discoveredAccounts ?? []);
         setDiscoveredSshKeys(res.discoveredSshKeys ?? []);
         setDetectedServerHint(res.detectedServerHint ?? null);
@@ -968,10 +976,36 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         botThreadTaskAutoArchiveHours:
           settings.values.botThreadTaskAutoArchiveHours ??
           DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+        hostAdminMemberIds: settings.values.hostAdminMemberIds ?? [],
       };
     }
     return rpcPolicies;
   }, [rpcPolicies, settings]);
+
+  const effectiveHostAdminMemberIds = useMemo(
+    () =>
+      settings.status === "ready"
+        ? (settings.values.hostAdminMemberIds ?? [])
+        : (rpcPolicies?.hostAdminMemberIds ?? []),
+    [rpcPolicies?.hostAdminMemberIds, settings],
+  );
+
+  const effectiveTeamMetadata = useMemo(
+    () => (settings.status === "ready" ? (settings.values.teamMetadata ?? {}) : {}),
+    [settings],
+  );
+
+  useEffect(() => {
+    if (settings.status !== "ready") return;
+    const nextDrafts: Record<string, string> = {};
+    Object.entries(settings.values.teamMetadata ?? {}).forEach(([slug, entry]) => {
+      if (entry?.hubGroupId !== undefined) {
+        nextDrafts[slug] = String(entry.hubGroupId);
+      }
+    });
+    setHubGroupDrafts(nextDrafts);
+    setHubGroupErrors({});
+  }, [settings]);
 
   useEffect(() => {
     const memberVal = effectivePolicies.dailyMemberBudgetUsd ?? 0;
@@ -1152,6 +1186,92 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       }
     },
     [effectivePolicies, t, updatePolicy],
+  );
+
+  const handleToggleHostAdmin = useCallback(
+    (memberId: string) => {
+      if (settings.status !== "ready") return;
+      const normalized = memberId.trim().toLowerCase();
+      const current = settings.values.hostAdminMemberIds ?? [];
+      const exists = current.includes(normalized);
+      const nextIds = exists
+        ? current.filter((item) => item !== normalized)
+        : [...current, normalized].slice(0, 64);
+      setHostAdminError(null);
+      void updatePolicy({ hostAdminMemberIds: nextIds });
+    },
+    [settings, updatePolicy],
+  );
+
+  const handleAddHostAdmin = useCallback(() => {
+    if (settings.status !== "ready") return;
+    const normalized = hostAdminDraft.trim().toLowerCase();
+    if (!normalized) return;
+    if (!MEMBER_ID_PATTERN.test(normalized)) {
+      setHostAdminError(t("settings.validationHostAdminInvalid"));
+      return;
+    }
+    const current = settings.values.hostAdminMemberIds ?? [];
+    if (current.includes(normalized)) {
+      setHostAdminDraft("");
+      setHostAdminError(null);
+      return;
+    }
+    if (current.length >= 64) {
+      setHostAdminError(t("settings.validationHostAdminInvalid"));
+      return;
+    }
+    setHostAdminDraft("");
+    setHostAdminError(null);
+    void updatePolicy({ hostAdminMemberIds: [...current, normalized] });
+  }, [hostAdminDraft, settings, t, updatePolicy]);
+
+  const handleSaveTeamHubGroupId = useCallback(
+    (slug: string, rawVal: string) => {
+      if (settings.status !== "ready") return;
+      const trimmed = rawVal.trim();
+      const currentMeta = settings.values.teamMetadata ?? {};
+      const prevEntry = currentMeta[slug];
+      if (!trimmed) {
+        setHubGroupErrors((prev) => ({ ...prev, [slug]: null }));
+        if (prevEntry?.hubGroupId === undefined) return;
+        const nextMeta: Record<string, TeamMetadataEntry> = { ...currentMeta };
+        const { hubGroupId: _removed, ...restEntry } = prevEntry;
+        if (restEntry.displayName !== undefined || restEntry.description !== undefined) {
+          nextMeta[slug] = restEntry;
+        } else {
+          delete nextMeta[slug];
+        }
+        void updatePolicy({ teamMetadata: nextMeta });
+        return;
+      }
+      if (!/^[1-9]\d*$/.test(trimmed)) {
+        setHubGroupErrors((prev) => ({
+          ...prev,
+          [slug]: t("settings.validationHubGroupIdInvalid"),
+        }));
+        return;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        setHubGroupErrors((prev) => ({
+          ...prev,
+          [slug]: t("settings.validationHubGroupIdInvalid"),
+        }));
+        return;
+      }
+      setHubGroupErrors((prev) => ({ ...prev, [slug]: null }));
+      if (prevEntry?.hubGroupId === parsed) return;
+      const nextMeta: Record<string, TeamMetadataEntry> = {
+        ...currentMeta,
+        [slug]: {
+          ...prevEntry,
+          hubGroupId: parsed,
+        },
+      };
+      void updatePolicy({ teamMetadata: nextMeta });
+    },
+    [settings, t, updatePolicy],
   );
 
   const deviceSelectOptions = useMemo(() => {
@@ -2994,6 +3114,205 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   }
                 />
               </View>
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.policyHostAdmins")}
+              hint={
+                effectiveHostAdminMemberIds.length === 0
+                  ? t("settings.policyHostAdminsHintAll")
+                  : t("settings.policyHostAdminsHintRestricted", {
+                      count: effectiveHostAdminMemberIds.length,
+                    })
+              }
+              error={hostAdminError}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={styles.overridesWrap}>
+                {(() => {
+                  const candidateIds = Array.from(
+                    new Set([
+                      ...members.filter((m) => m.enabled !== false).map((m) => m.id),
+                      ...effectiveHostAdminMemberIds,
+                    ]),
+                  );
+                  if (candidateIds.length === 0) return null;
+                  return (
+                    <View style={styles.teamChipsRow}>
+                      {candidateIds.map((memberId) => {
+                        const selected = effectiveHostAdminMemberIds.includes(memberId);
+                        return (
+                          <Pressable
+                            key={memberId}
+                            testID={`host-admin-chip-${memberId}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            disabled={!policiesEditable}
+                            onPress={() => handleToggleHostAdmin(memberId)}
+                            style={[
+                              styles.teamChipBtn,
+                              {
+                                minHeight: layout.compact ? 32 : 26,
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            {selected ? (
+                              <Icon name="Check" size={11} color={theme.colors.accent} />
+                            ) : null}
+                            <Text
+                              style={[
+                                styles.teamChipText,
+                                {
+                                  color: selected
+                                    ? theme.colors.foreground
+                                    : theme.colors.foregroundMuted,
+                                  fontFamily: mono,
+                                },
+                              ]}
+                            >
+                              {`@${memberId}`}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  );
+                })()}
+                <View style={styles.customTeamInputRow}>
+                  <TextInput
+                    testID="host-admin-input"
+                    editable={policiesEditable}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={hostAdminDraft}
+                    onChangeText={(text) => {
+                      setHostAdminDraft(text);
+                      if (hostAdminError) setHostAdminError(null);
+                    }}
+                    placeholder={t("settings.policyHostAdminsPlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    onSubmitEditing={handleAddHostAdmin}
+                    style={[
+                      styles.budgetInput,
+                      styles.customTeamInputFlex,
+                      {
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: hostAdminError
+                          ? theme.colors.statusDanger
+                          : theme.colors.border,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  />
+                  <ActionButton
+                    testID="host-admin-add-btn"
+                    label={t("settings.addTeamAction")}
+                    variant="secondary"
+                    compactSize
+                    disabled={!policiesEditable || !hostAdminDraft.trim()}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={handleAddHostAdmin}
+                  />
+                </View>
+              </View>
+            </ResponsiveSettingsRow>
+            <ResponsiveSettingsRow
+              label={t("settings.policyTeamHubGroups")}
+              hint={t("settings.policyTeamHubGroupsHint")}
+              compact={layout.compact}
+              theme={theme}
+            >
+              {(() => {
+                const knownTeams = Array.from(
+                  new Set([
+                    ...members.flatMap((m) =>
+                      (m.teams ?? [])
+                        .map((s) => normalizeTeamSlug(s))
+                        .filter((s): s is string => typeof s === "string" && s.length > 0),
+                    ),
+                    ...Object.keys(effectiveTeamMetadata)
+                      .map((s) => normalizeTeamSlug(s))
+                      .filter((s): s is string => typeof s === "string" && s.length > 0),
+                  ]),
+                ).sort((a, b) => a.localeCompare(b));
+                if (knownTeams.length === 0) {
+                  return (
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {t("settings.policyTeamHubGroupsEmpty")}
+                    </Text>
+                  );
+                }
+                return (
+                  <View style={styles.overridesList}>
+                    {knownTeams.map((slug) => {
+                      const draftVal = hubGroupDrafts[slug] ?? "";
+                      const errText = hubGroupErrors[slug] ?? null;
+                      return (
+                        <View key={slug} style={styles.overridesWrap}>
+                          <View style={styles.customTeamInputRow}>
+                            <Text
+                              style={[
+                                styles.teamChipText,
+                                { color: theme.colors.foreground, fontFamily: mono, minWidth: 88 },
+                              ]}
+                            >
+                              {formatTeamWorkspaceLabel(slug)}
+                            </Text>
+                            <TextInput
+                              testID={`team-hub-group-input-${slug}`}
+                              editable={policiesEditable}
+                              keyboardType="number-pad"
+                              value={draftVal}
+                              onChangeText={(text) => {
+                                setHubGroupDrafts((prev) => ({ ...prev, [slug]: text }));
+                                if (hubGroupErrors[slug]) {
+                                  setHubGroupErrors((prev) => ({ ...prev, [slug]: null }));
+                                }
+                              }}
+                              placeholder={t("settings.policyTeamHubGroupPlaceholder")}
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              onSubmitEditing={() => handleSaveTeamHubGroupId(slug, draftVal)}
+                              style={[
+                                styles.budgetInput,
+                                styles.customTeamInputFlex,
+                                {
+                                  color: theme.colors.foreground,
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: errText
+                                    ? theme.colors.statusDanger
+                                    : theme.colors.border,
+                                  fontFamily: mono,
+                                },
+                              ]}
+                            />
+                            <ActionButton
+                              testID={`team-hub-group-save-${slug}`}
+                              label={t("settings.saveBudgetAction")}
+                              variant="secondary"
+                              compactSize
+                              disabled={!policiesEditable}
+                              theme={theme}
+                              compactLayout={layout.compact}
+                              onPress={() => handleSaveTeamHubGroupId(slug, draftVal)}
+                            />
+                          </View>
+                          {errText ? (
+                            <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                              {errText}
+                            </Text>
+                          ) : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+                );
+              })()}
             </ResponsiveSettingsRow>
           </SettingsCard>
         </SettingsSection>

@@ -35,6 +35,8 @@
 | `dailyMemberBudgetUsd`           | `0`     | 单成员每日费用告警阈值（USD，`0` 表示关闭）。                                                                                                           |
 | `dailyWorkspaceBudgetUsd`        | `0`     | 单工作区每日费用告警阈值（USD，`0` 表示关闭）。                                                                                                         |
 | `botThreadTaskAutoArchiveHours`  | `24`    | 任务完结的 `human` 线程与无活跃关联任务的已结算 `delegation` 线程在静默多少小时后自动软归档（`0` 关闭，可在 Bot Guardrails 中覆盖；Primary/置顶豁免）。 |
+| `hostAdminMemberIds`             | `[]`    | 可选的宿主机知识库管理员成员 ID 白名单；留空表示所有已启用花名册成员均可写入或删除 `host` 层知识，非空时仅白名单内已启用成员可写删。                    |
+| `teamMetadata`                   | `{}`    | 按团队标识记录的元数据（含可选 `displayName`、`description` 与预留正整数 `hubGroupId`，Phase 1 仅本地持久化，不发起 Hub 请求）。                        |
 
 ## 2. 工作区认领与 Worktree 隔离
 
@@ -113,16 +115,20 @@
 - **七层认知资产分界、双模记忆与 MCP 注册表**：
   - 将 Bot 配置拆分为七层正交资产（共享画像与 `USER.md` 局部补充、分层记忆、`SOUL.md`、`AGENTS.md`、私有技能与只读知识库）：
 
-    | 层                                  | 存储                                                   | 作用域             | 谁能改                                                    | 自动优化 | 存什么（正例）                                         | 反例（不放这里）                                     |
-    | :---------------------------------- | :----------------------------------------------------- | :----------------- | :-------------------------------------------------------- | :------- | :----------------------------------------------------- | :--------------------------------------------------- |
-    | 共享画像（成员/团队）               | `profiles/members/<id>.md`、`profiles/teams/<slug>.md` | 跨 Bot 共享        | 仅本人/团队成员在 UI 手动                                 | 禁止提案 | owner 身份、时区、语言、决策与协作偏好、交付基线       | Bot 人设、操作规程、会话事实                         |
-    | `USER.md`（`user_override`）        | `<bot>/USER.md`                                        | 单 Bot 私有        | 本人手动 + `bot_propose_evolution target='user_override'` | 支持     | 仅本 Bot 对共享画像的私有补充/覆写                     | 重复共享画像已有事实；Bot 自身规程                   |
-    | `MEMORY.md`（+ `daily` / `topics`） | `<bot>/MEMORY.md`、`memory/*.md`                       | 单 Bot             | 本人手动 + `bot_memory_write` 直写（免审批）              | 自动直写 | 活跃上下文、项目快照、偏好去重合并、每日/专题日志      | 静态规则（升 soul/agents）；稳定参考（升 knowledge） |
-    | `SOUL.md`（`soul`）                 | `<bot>/SOUL.md`                                        | 单 Bot             | 手动 + `target='soul'`                                    | 支持     | 角色身份、沟通风格、价值观、判断立场、红线             | 启动例程、工具清单、SOP、会话事实、owner 事实        |
-    | `AGENTS.md`（`agents`）             | `<bot>/AGENTS.md`                                      | 单 Bot             | 手动 + `target='agents'`                                  | 支持     | 启动例程、协作/委派协议、工具约定、验证门禁、输出格式  | 人设、owner 事实、静态参考、单类任务 SOP             |
-    | `private_skill`                     | `<bot>/skills/<id>/SKILL.md` + `references/*.md`       | 单 Bot             | 手动 + `target='private_skill'`                           | 支持     | 可复用多步 SOP / playbook                              | 一次性任务步骤；全局政策；静态事实                   |
-    | `knowledge`                         | `<bot>/knowledge/<slug>.md`                            | 单 Bot（按需加载） | 手动 + `target='knowledge'`                               | 打通触发 | 稳定只读参考：架构事实、运行手册、表结构/命令/路径速查 | 易变日志（`memory/`）；人设/规程                     |
+    | 层                                  | 存储                                                                                                                                          | 作用域             | 谁能改                                                                        | 自动优化                              | 存什么（正例）                                         | 反例（不放这里）                                     |
+    | :---------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- | :----------------- | :---------------------------------------------------------------------------- | :------------------------------------ | :----------------------------------------------------- | :--------------------------------------------------- |
+    | 共享画像（成员/团队）               | `profiles/members/<id>.md`、`profiles/teams/<slug>.md`                                                                                        | 跨 Bot 共享        | 仅本人/团队成员在 UI 手动                                                     | 禁止提案                              | owner 身份、时区、语言、决策与协作偏好、交付基线       | Bot 人设、操作规程、会话事实                         |
+    | `USER.md`（`user_override`）        | `<bot>/USER.md`                                                                                                                               | 单 Bot 私有        | 本人手动 + `bot_propose_evolution target='user_override'`                     | 支持                                  | 仅本 Bot 对共享画像的私有补充/覆写                     | 重复共享画像已有事实；Bot 自身规程                   |
+    | `MEMORY.md`（+ `daily` / `topics`） | `<bot>/MEMORY.md`、`memory/*.md`                                                                                                              | 单 Bot             | 本人手动 + `bot_memory_write` 直写（免审批）                                  | 自动直写                              | 活跃上下文、项目快照、偏好去重合并、每日/专题日志      | 静态规则（升 soul/agents）；稳定参考（升 knowledge） |
+    | `SOUL.md`（`soul`）                 | `<bot>/SOUL.md`                                                                                                                               | 单 Bot             | 手动 + `target='soul'`                                                        | 支持                                  | 角色身份、沟通风格、价值观、判断立场、红线             | 启动例程、工具清单、SOP、会话事实、owner 事实        |
+    | `AGENTS.md`（`agents`）             | `<bot>/AGENTS.md`                                                                                                                             | 单 Bot             | 手动 + `target='agents'`                                                      | 支持                                  | 启动例程、协作/委派协议、工具约定、验证门禁、输出格式  | 人设、owner 事实、静态参考、单类任务 SOP             |
+    | `private_skill`                     | `<bot>/skills/<id>/SKILL.md` + `references/*.md`                                                                                              | 单 Bot             | 手动 + `target='private_skill'`                                               | 支持                                  | 可复用多步 SOP / playbook                              | 一次性任务步骤；全局政策；静态事实                   |
+    | `knowledge`                         | `knowledge/host/**/*.md`（兼容回退 `shared/`）、`knowledge/teams/<slug>/**/*.md`、`knowledge/members/<id>/**/*.md`、`<bot>/knowledge/**/*.md` | 四层只读参考作用域 | `host`（宿主机管理员）、`team`（团队成员）、`member`（本人）、`bot`（维护者） | 仅允许 `bot` 与个人 Bot `member` 提案 | 稳定只读参考：架构事实、运行手册、表结构/命令/路径速查 | 易变日志（`memory/`）；人设/规程                     |
 
+  - **四层只读知识库作用域与 `shared ↔ host` 零迁移兼容**：
+    - 在工作台「知识」Tab 按 `host` → `team`（按团队标识升序）→ `member` → `bot` 四组展示参考文档，并严格依据服务端下发的文档级 `canEdit` 与 `writableKnowledgeTargets` 控制新建目标、编辑与删除权限（`host` 写入受 `hostAdminMemberIds` 约束，不再由 Bot 级 `canEdit` 放大）。
+    - 历史 `knowledge/shared/**/*.md` 无需启动迁移即可自动合并到 `host` 层只读回退；写入时原子落盘至 `knowledge/host/`（`0o600`）并仅清理同路径历史普通文件，API 永久将 `"shared"` 归一化为 `"host"`。
+    - 个人 Bot 可在面板内勾选 `teamSlugs`（运行时动态取 `teamSlugs ∩ owner.teams` 交集），且仅允许向所属成员提交 `member` 或 `bot` 知识演进提案审批（禁止 Bot 向 `host`/`team` 提案，禁止团队 Bot 访问或提案 `member` 知识）。
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
 
 - **一句话建 Bot（MVP）**：

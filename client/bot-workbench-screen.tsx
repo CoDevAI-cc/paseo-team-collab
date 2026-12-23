@@ -3027,6 +3027,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         inheritedProfileId={brain.inheritedProfileId}
         inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
         knowledgeDocs={brain.knowledgeDocs}
+        writableKnowledgeTargets={brain.writableKnowledgeTargets}
+        ownerTeams={
+          hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
+            ? (() => {
+                const owner = hostEntry.latestSnapshot.members.find(
+                  (m) => m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
+                );
+                return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
+              })()
+            : undefined
+        }
         coreMemoryMarkdown={brain.coreMemoryMarkdown}
         coreMemoryBytes={brain.coreMemoryBytes}
         memoryDocs={brain.memoryDocs}
@@ -3300,6 +3311,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 inheritedProfileId={brain.inheritedProfileId}
                 inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
                 knowledgeDocs={brain.knowledgeDocs}
+                writableKnowledgeTargets={brain.writableKnowledgeTargets}
+                ownerTeams={
+                  hostEntry.latestSnapshot?.members && hostEntry.latestSnapshot.members.length > 0
+                    ? (() => {
+                        const owner = hostEntry.latestSnapshot.members.find(
+                          (m) =>
+                            m.id.trim().toLowerCase() === bot.ownerMemberId.trim().toLowerCase(),
+                        );
+                        return owner && owner.enabled !== false ? (owner.teams ?? []) : [];
+                      })()
+                    : undefined
+                }
                 coreMemoryMarkdown={brain.coreMemoryMarkdown}
                 coreMemoryBytes={brain.coreMemoryBytes}
                 memoryDocs={brain.memoryDocs}
