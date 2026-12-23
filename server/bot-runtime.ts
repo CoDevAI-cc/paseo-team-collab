@@ -561,8 +561,6 @@ function isIsoAfter(
 
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
-export const DELEGATION_AUTO_STALE_TTL_MS =
-  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS * 60 * 60 * 1000;
 
 export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
 
@@ -790,6 +788,17 @@ function formatHubLeaseDegradedStatusLine(
   return `[Hub Lease Status] status=${result.status}${code ? ` code=${code}` : ""} (local capabilities remain active)`;
 }
 
+function compareDelegationSweepCursor(
+  a: { delegationSettledAt: string; threadId: string },
+  b: { delegationSettledAt: string; threadId: string },
+): number {
+  if (a.delegationSettledAt !== b.delegationSettledAt) {
+    return a.delegationSettledAt < b.delegationSettledAt ? -1 : 1;
+  }
+  if (a.threadId === b.threadId) return 0;
+  return a.threadId < b.threadId ? -1 : 1;
+}
+
 export class BotRuntime {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -832,6 +841,10 @@ export class BotRuntime {
   private orphanDispatchSweepInFlight = false;
   private lastOrphanSweepMs = 0;
   private orphanSweepCount = 0;
+  private staleDelegationSweepCursor: {
+    delegationSettledAt: string;
+    threadId: string;
+  } | null = null;
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
@@ -4451,6 +4464,7 @@ export class BotRuntime {
   async sweepStaleDelegationThreads(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
+    options?: { maxScanThreads?: number; maxDueArchives?: number },
   ): Promise<{ archivedThreadIds: string[] }> {
     const hostDefaultHours = this.getHostTaskAutoArchiveHours();
     const cooldownByBotId = new Map<string, number>();
@@ -4461,13 +4475,20 @@ export class BotRuntime {
       }
     }
     if (cooldownByBotId.size === 0) {
+      this.staleDelegationSweepCursor = null;
       return { archivedThreadIds: [] };
     }
 
     const enabledBotIds = Array.from(cooldownByBotId.keys());
     const PAGE_SIZE = 200;
-    const MAX_SCAN_THREADS = 1000;
-    const MAX_DUE_ARCHIVES = 200;
+    const maxScanThreads =
+      typeof options?.maxScanThreads === "number" && Number.isFinite(options.maxScanThreads)
+        ? Math.max(1, Math.floor(options.maxScanThreads))
+        : 1000;
+    const maxDueArchives =
+      typeof options?.maxDueArchives === "number" && Number.isFinite(options.maxDueArchives)
+        ? Math.max(1, Math.floor(options.maxDueArchives))
+        : 200;
     const cooldownBaseByThreadId = new Map<string, string>();
     const byBot = new Map<
       string,
@@ -4479,28 +4500,73 @@ export class BotRuntime {
       }>
     >();
     let liveStates: Map<string, LiveAgentState> | null = null;
-    let cursor: { delegationSettledAt: string; threadId: string } | null = null;
+    const startCursor = this.staleDelegationSweepCursor;
+    let cursor: { delegationSettledAt: string; threadId: string } | null = startCursor;
+    let wrapped = false;
+    const seenThreadIds = new Set<string>();
     let scannedCount = 0;
     let selectedCount = 0;
+    let truncated = false;
+    let lastProcessedCursor: { delegationSettledAt: string; threadId: string } | null = null;
 
-    while (scannedCount < MAX_SCAN_THREADS && selectedCount < MAX_DUE_ARCHIVES) {
-      const pageLimit = Math.min(PAGE_SIZE, MAX_SCAN_THREADS - scannedCount);
-      const page = this.memoryStore.findSettledDelegationAutoArchiveCandidateThreads(
+    while (scannedCount < maxScanThreads && selectedCount < maxDueArchives) {
+      const pageLimit = Math.min(PAGE_SIZE, maxScanThreads - scannedCount);
+      const rawPage = this.memoryStore.findSettledDelegationAutoArchiveCandidateThreads(
         enabledBotIds,
         {
           limit: pageLimit,
           cursor,
         },
       );
+      if (rawPage.length === 0) {
+        if (startCursor !== null && !wrapped) {
+          wrapped = true;
+          cursor = null;
+          continue;
+        }
+        break;
+      }
+      const rawPageHitLimit = rawPage.length >= pageLimit;
+      const lastRaw = rawPage[rawPage.length - 1]!;
+      const page: typeof rawPage = [];
+      let reachedStartAfterWrap = false;
+      for (const candidate of rawPage) {
+        if (
+          wrapped &&
+          startCursor &&
+          candidate.delegationSettledAt &&
+          compareDelegationSweepCursor(
+            { delegationSettledAt: candidate.delegationSettledAt, threadId: candidate.threadId },
+            startCursor,
+          ) > 0
+        ) {
+          reachedStartAfterWrap = true;
+          break;
+        }
+        if (seenThreadIds.has(candidate.threadId)) {
+          if (wrapped) {
+            reachedStartAfterWrap = true;
+          }
+          continue;
+        }
+        seenThreadIds.add(candidate.threadId);
+        page.push(candidate);
+        if (
+          wrapped &&
+          startCursor &&
+          candidate.delegationSettledAt &&
+          compareDelegationSweepCursor(
+            { delegationSettledAt: candidate.delegationSettledAt, threadId: candidate.threadId },
+            startCursor,
+          ) === 0
+        ) {
+          reachedStartAfterWrap = true;
+        }
+      }
       if (page.length === 0) {
         break;
       }
       scannedCount += page.length;
-      const last = page[page.length - 1]!;
-      if (!last.delegationSettledAt) {
-        break;
-      }
-      cursor = { delegationSettledAt: last.delegationSettledAt, threadId: last.threadId };
 
       const closures = this.memoryStore.queryThreadTaskClosures(page.map((c) => c.threadId));
       const dueCandidates: typeof page = [];
@@ -4529,6 +4595,7 @@ export class BotRuntime {
         }
       }
 
+      let hitDueArchiveLimit = false;
       if (dueCandidates.length > 0) {
         if (liveStates === null) {
           try {
@@ -4543,9 +4610,6 @@ export class BotRuntime {
         }
 
         for (const candidate of dueCandidates) {
-          if (selectedCount >= MAX_DUE_ARCHIVES) {
-            break;
-          }
           const st = liveStates.get(candidate.agentId);
           if (st?.archivedAt) {
             this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
@@ -4576,13 +4640,50 @@ export class BotRuntime {
             byBot.set(candidate.botId, [entry]);
           }
           selectedCount += 1;
+          if (selectedCount >= maxDueArchives) {
+            hitDueArchiveLimit = true;
+            truncated = true;
+            lastProcessedCursor = {
+              delegationSettledAt: candidate.delegationSettledAt,
+              threadId: candidate.threadId,
+            };
+            break;
+          }
         }
       }
 
-      if (page.length < pageLimit) {
+      if (hitDueArchiveLimit) {
         break;
       }
+      const lastPageCandidate = page[page.length - 1];
+      if (lastPageCandidate?.delegationSettledAt) {
+        lastProcessedCursor = {
+          delegationSettledAt: lastPageCandidate.delegationSettledAt,
+          threadId: lastPageCandidate.threadId,
+        };
+      }
+      if (reachedStartAfterWrap) {
+        break;
+      }
+      if (scannedCount >= maxScanThreads) {
+        truncated = true;
+        break;
+      }
+      if (!rawPageHitLimit) {
+        if (startCursor !== null && !wrapped) {
+          wrapped = true;
+          cursor = null;
+          continue;
+        }
+        break;
+      }
+      if (!lastRaw.delegationSettledAt) {
+        break;
+      }
+      cursor = { delegationSettledAt: lastRaw.delegationSettledAt, threadId: lastRaw.threadId };
     }
+
+    this.staleDelegationSweepCursor = truncated && lastProcessedCursor ? lastProcessedCursor : null;
 
     if (selectedCount === 0) {
       return { archivedThreadIds: [] };

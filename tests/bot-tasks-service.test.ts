@@ -7373,4 +7373,350 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       ledger.close();
     }
   });
+
+  it("rotates waiting PR reconciliation cursor to prevent starvation, preserves cursor on !liveMap, and avoids single-task deadlock", async () => {
+    const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const mockPaseo = {
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: { append: async () => {} },
+        }),
+      },
+    };
+    const addPr = (taskId: string, ref: string, itemNowIso = nowIso) => {
+      memoryStore.addTaskDeliverable(
+        taskId,
+        { kind: "pr", label: "PR", ref, createdBy: "bot:test" },
+        { actorKind: "system", actorId: "bot:test", nowIso: itemNowIso },
+      );
+    };
+    const isoAt = (idx: number) =>
+      `2026-12-20T${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}:00.000Z`;
+
+    // 1. Round-robin anti-starvation + wrap-around (24 open + 1 merged at slot 25)
+    const rrTasks: Array<{ taskId: string; updatedAt: string }> = [];
+    for (let i = 1; i <= 25; i += 1) {
+      const taskIso = isoAt(i);
+      const task = memoryStore.createTask({
+        title: `RR PR ${i}`,
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: taskIso,
+      });
+      addPr(task.taskId, `https://github.com/acme/rr/pull/${i}`, taskIso);
+      rrTasks.push(memoryStore.getTask(task.taskId)!);
+    }
+
+    // Verify listWaitingTasksForPrReconcile legacy numeric limit & cursor options
+    expect(memoryStore.listWaitingTasksForPrReconcile(5)).toHaveLength(5);
+    const after20 = memoryStore.listWaitingTasksForPrReconcile({
+      limit: 10,
+      cursor: { updatedAt: rrTasks[19]!.updatedAt, taskId: rrTasks[19]!.taskId },
+    });
+    expect(after20.map((t) => t.taskId)).toEqual(rrTasks.slice(20).map((t) => t.taskId));
+
+    const mergedPrNumbers = new Set<number>([25]);
+    const tickProbed: number[] = [];
+    const prober = async (pr: { canonicalWebUrl: string; number: number }) => {
+      tickProbed.push(pr.number);
+      if (mergedPrNumbers.has(pr.number)) {
+        return {
+          state: "merged" as const,
+          mergedAt: "2026-12-22T10:00:00Z",
+          canonicalWebUrl: pr.canonicalWebUrl,
+        };
+      }
+      return { state: "open" as const, canonicalWebUrl: pr.canonicalWebUrl };
+    };
+
+    const tick1 = await taskService.reconcileWaitingPrTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+      prStateProber: prober,
+    });
+    expect(tick1.probedPrCount).toBe(20);
+    expect(tick1.completedTaskIds).toEqual([]);
+    expect(tickProbed).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(tickProbed).not.toContain(25);
+
+    // 2. !liveMap must NOT advance cursor
+    tickProbed.length = 0;
+    const failedLiveMap = await taskService.reconcileWaitingPrTasks({
+      paseo: null,
+      nowMs,
+      prStateProber: prober,
+    });
+    expect(failedLiveMap.probedPrCount).toBe(0);
+    expect(failedLiveMap.completedTaskIds).toEqual([]);
+    expect(tickProbed).toEqual([]);
+
+    // Tick 2 resumes at PR 21, completes PR 25, and wraps around to PR 1..15
+    const tick2 = await taskService.reconcileWaitingPrTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+      prStateProber: prober,
+    });
+    expect(tick2.probedPrCount).toBe(20);
+    expect(tick2.completedTaskIds).toEqual([rrTasks[24]!.taskId]);
+    expect(memoryStore.getTask(rrTasks[24]!.taskId)?.status).toBe("done");
+    expect(tickProbed).toEqual([
+      21,
+      22,
+      23,
+      24,
+      25,
+      ...Array.from({ length: 15 }, (_, i) => i + 1),
+    ]);
+
+    // Tick 3 resumes at PR 16, wraps around to PR 1..11, and completes newly merged PR 1
+    mergedPrNumbers.add(1);
+    tickProbed.length = 0;
+    const tick3 = await taskService.reconcileWaitingPrTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+      prStateProber: prober,
+    });
+    expect(tick3.probedPrCount).toBe(20);
+    expect(tick3.completedTaskIds).toEqual([rrTasks[0]!.taskId]);
+    expect(memoryStore.getTask(rrTasks[0]!.taskId)?.status).toBe("done");
+    expect(tickProbed).toEqual([
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      ...Array.from({ length: 11 }, (_, i) => i + 1),
+    ]);
+
+    // 3. Single task with >20 unique PRs must advance past itself to avoid deadlock
+    const isolatedService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => roster,
+    });
+    try {
+      for (const task of rrTasks) {
+        if (memoryStore.getTask(task.taskId)?.status === "waiting") {
+          memoryStore.updateTask(task.taskId, { status: "done" });
+        }
+      }
+      const tMega = memoryStore.createTask({
+        title: "Mega PR task",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T05:00:00.000Z",
+      });
+      for (let i = 1; i <= 22; i += 1) {
+        addPr(tMega.taskId, `https://github.com/acme/mega/pull/${i}`, "2026-12-20T05:00:00.000Z");
+      }
+      const tNext = memoryStore.createTask({
+        title: "Next normal task",
+        status: "waiting",
+        ownerBotId: teamBot.id,
+        nowIso: "2026-12-20T05:01:00.000Z",
+      });
+      addPr(tNext.taskId, "https://github.com/acme/next/pull/1", "2026-12-20T05:01:00.000Z");
+
+      const megaProbed: string[] = [];
+      const megaProber = async (pr: { canonicalKey: string; canonicalWebUrl: string }) => {
+        megaProbed.push(pr.canonicalKey);
+        return {
+          state: "merged" as const,
+          mergedAt: "2026-12-22T11:00:00Z",
+          canonicalWebUrl: pr.canonicalWebUrl,
+        };
+      };
+
+      const megaTick1 = await isolatedService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: megaProber,
+      });
+      expect(megaTick1.probedPrCount).toBe(20);
+      expect(megaTick1.completedTaskIds).toEqual([]);
+      expect(memoryStore.getTask(tMega.taskId)?.status).toBe("waiting");
+      expect(memoryStore.getTask(tNext.taskId)?.status).toBe("waiting");
+
+      megaProbed.length = 0;
+      const megaTick2 = await isolatedService.reconcileWaitingPrTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        prStateProber: megaProber,
+      });
+      expect(megaProbed[0]).toBe("github.com:acme/next#1");
+      expect(megaTick2.completedTaskIds).toEqual([tNext.taskId]);
+      expect(memoryStore.getTask(tNext.taskId)?.status).toBe("done");
+    } finally {
+      isolatedService.dispose();
+    }
+  });
+
+  it("re-checks fresh live execution links, pending permissions, and fail-closed liveMap during PR reconcile TOCTOU", async () => {
+    const nowMs = Date.parse("2026-12-22T14:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    let failAgentsList = false;
+    const liveEntries: Array<Record<string, unknown>> = [
+      { id: "ag_toctou_perm", status: "idle", pendingPermissions: [] },
+    ];
+    const mockPaseo = {
+      agents: {
+        list: async () => {
+          if (failAgentsList) {
+            throw new Error("agents.list unavailable during TOCTOU");
+          }
+          return { entries: liveEntries };
+        },
+        ref: (agentId: string) => ({
+          current: () => ({ id: agentId, status: "idle", archivedAt: null }),
+          timeline: { append: async () => {} },
+        }),
+      },
+    };
+    const addPr = (taskId: string, ref: string, itemIso: string) => {
+      memoryStore.addTaskDeliverable(
+        taskId,
+        { kind: "pr", label: "PR", ref, createdBy: "bot:test" },
+        { actorKind: "system", actorId: "bot:test", nowIso: itemIso },
+      );
+    };
+
+    const tExecAdded = memoryStore.createTask({
+      title: "TOCTOU new running exec",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:00:00.000Z",
+    });
+    addPr(tExecAdded.taskId, "https://github.com/acme/toctou/pull/1", "2026-12-22T01:00:00.000Z");
+
+    const tPermAdded = memoryStore.createTask({
+      title: "TOCTOU new pending permission",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:01:00.000Z",
+    });
+    addPr(tPermAdded.taskId, "https://github.com/acme/toctou/pull/2", "2026-12-22T01:01:00.000Z");
+    memoryStore.addTaskLink({
+      taskId: tPermAdded.taskId,
+      kind: "agent",
+      targetId: "ag_toctou_perm",
+      relation: "executes",
+    });
+
+    const tLiveMapFail = memoryStore.createTask({
+      title: "TOCTOU freshLiveMap failure",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      nowIso: "2026-12-22T01:02:00.000Z",
+    });
+    addPr(tLiveMapFail.taskId, "https://github.com/acme/toctou/pull/3", "2026-12-22T01:02:00.000Z");
+
+    const res = await taskService.reconcileWaitingPrTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+      prStateProber: async (pr) => {
+        if (pr.number === 1) {
+          memoryStore.addTaskLink({
+            taskId: tExecAdded.taskId,
+            kind: "agent",
+            targetId: "ag_toctou_exec",
+            relation: "executes",
+          });
+          liveEntries.push({ id: "ag_toctou_exec", status: "running" });
+        } else if (pr.number === 2) {
+          liveEntries[0] = {
+            id: "ag_toctou_perm",
+            status: "idle",
+            pendingPermissions: [{ id: "perm_toctou_1", kind: "tool", name: "bash" }],
+          };
+        } else if (pr.number === 3) {
+          failAgentsList = true;
+        }
+        return {
+          state: "merged" as const,
+          mergedAt: nowIso,
+          canonicalWebUrl: pr.canonicalWebUrl,
+        };
+      },
+    });
+
+    expect(res.completedTaskIds).toEqual([]);
+    expect(new Set(res.skippedTaskIds)).toEqual(
+      new Set([tExecAdded.taskId, tPermAdded.taskId, tLiveMapFail.taskId]),
+    );
+    expect(memoryStore.getTask(tExecAdded.taskId)?.status).toBe("waiting");
+    expect(memoryStore.getTask(tPermAdded.taskId)?.status).toBe("waiting");
+    expect(memoryStore.getTask(tLiveMapFail.taskId)?.status).toBe("waiting");
+  });
+
+  it("deduplicates parent dispatch task IDs so >20 repeated dispatches do not shadow another active task", async () => {
+    const baseMs = Date.parse("2026-12-22T15:00:00.000Z");
+    const isoOffset = (sec: number) => new Date(baseMs + sec * 1000).toISOString();
+
+    const taskB = memoryStore.createTask({
+      title: "Active task B",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: isoOffset(0),
+    });
+    const taskA = memoryStore.createTask({
+      title: "Completed task A",
+      status: "done",
+      ownerBotId: teamBot.id,
+      nowIso: isoOffset(1),
+    });
+
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_flood_b",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch_flood",
+      workspaceId: "ws-pa-flood",
+      action: "create",
+      taskId: taskB.taskId,
+      createdAt: isoOffset(0),
+    });
+    for (let i = 1; i <= 25; i += 1) {
+      memoryStore.createBotDispatch({
+        dispatchId: `dsp_flood_a_${i}`,
+        sourceBotId: teamBot.id,
+        targetAgentId: "ag_pa_dispatch_flood",
+        workspaceId: "ws-pa-flood",
+        action: "send",
+        taskId: taskA.taskId,
+        createdAt: isoOffset(i),
+      });
+    }
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_flood_null",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_pa_dispatch_flood",
+      workspaceId: "ws-pa-flood",
+      action: "send",
+      taskId: null,
+      createdAt: isoOffset(30),
+    });
+
+    expect(
+      memoryStore.listDistinctDispatchTaskIdsByTargetAgentId("ag_pa_dispatch_flood", 100),
+    ).toEqual([taskA.taskId, taskB.taskId]);
+    expect(
+      memoryStore.listDistinctDispatchTaskIdsByTargetAgentId("ag_pa_dispatch_flood", 1),
+    ).toEqual([taskA.taskId]);
+
+    expect(
+      await taskService.handleNativeCreateAgentAfter({
+        id: "ag_pa_dispatch_flood_child",
+        title: "Sub-worker",
+        parentAgentId: "ag_pa_dispatch_flood",
+        background: true,
+      }),
+    ).toEqual({ captured: true, taskId: taskB.taskId, autoCreated: false });
+  });
 });

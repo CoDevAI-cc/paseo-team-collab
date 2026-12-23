@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import {
   BotRuntime,
-  DELEGATION_AUTO_STALE_TTL_MS,
   computeDelegationThreadId,
   computeTaskDelegationThreadId,
 } from "../server/bot-runtime.js";
@@ -5903,8 +5902,6 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
   });
 
   it("sweeps settled delegation threads using botThreadTaskAutoArchiveHours, task closures, guardrails, fail-closed list, and TOCTOU checks", async () => {
-    expect(DELEGATION_AUTO_STALE_TTL_MS).toBe(24 * 60 * 60 * 1000);
-
     const ledgerDir = path.join(tmpDir, "del-sweep-audit");
     fs.mkdirSync(ledgerDir, { recursive: true });
     const ledger = new UsageLedger({ dataDir: ledgerDir });
@@ -6194,14 +6191,172 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(memoryStore.getThread(delRacePin.threadId)?.archivedAt).toBeNull();
       expect(memoryStore.getThread(delRaceTask.threadId)?.archivedAt).toBeNull();
 
-      // 9. Legacy findStaleSettledDelegationThreads respects pinned_at IS NULL
+      // 9. findSettledDelegationAutoArchiveCandidateThreads respects pinned_at IS NULL
       expect(
         memoryStore
-          .findStaleSettledDelegationThreads(hAgo(1), 50)
+          .findSettledDelegationAutoArchiveCandidateThreads([botA.id], { limit: 50 })
           .some((t) => t.threadId === delPinned.threadId),
       ).toBe(false);
     } finally {
       ledger.close();
     }
+  });
+
+  it("rotates stale delegation sweep cursor across maxScanThreads, maxDueArchives, wrap-around, and agents.list failure", async () => {
+    let agentSeq = 0;
+    let failAgentsList = false;
+    const liveEntries: Array<Record<string, unknown>> = [];
+    const scopedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        botThreadTaskAutoArchiveHours: 24,
+      }),
+    });
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          agentSeq += 1;
+          return { id: `ag_rot_${agentSeq}` };
+        },
+        list: async () => {
+          if (failAgentsList) {
+            throw new Error("agents.list unavailable");
+          }
+          return { entries: liveEntries };
+        },
+        ref: () => ({
+          send: async () => {},
+          setTitle: async () => {},
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const bot = (
+      await scopedRuntime.createBot(
+        {
+          id: "rot-bot",
+          name: "Rot Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const hAgo = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+    const makeSettledDel = async (caller: string, settledIso: string) => {
+      const thr = await scopedRuntime.ensureDelegationThread({
+        bot,
+        callerAgentId: caller,
+        callerTitle: caller,
+        taskSummary: `Task for ${caller}`,
+        actorMemberId: "jerry",
+        threadMode: "reuse_caller",
+        paseo: mockPaseo,
+      });
+      memoryStore.touchThreadActivity(thr.threadId, settledIso);
+      memoryStore.setThreadDelegationSettled(thr.threadId, settledIso);
+      return thr;
+    };
+
+    // 1. maxScanThreads anti-starvation + wrap-around + full-pass reset
+    const b1 = await makeSettledDel("rot_b1", hAgo(60));
+    const b2 = await makeSettledDel("rot_b2", hAgo(59));
+    const b3 = await makeSettledDel("rot_b3", hAgo(58));
+    const a4 = await makeSettledDel("rot_a4", hAgo(57));
+    const b1Task = memoryStore.createTask({
+      title: "Block B1",
+      status: "in_progress",
+      ownerBotId: bot.id,
+      sourceThreadId: b1.threadId,
+      nowIso: hAgo(60),
+    });
+    memoryStore.createTask({
+      title: "Block B2",
+      status: "in_progress",
+      ownerBotId: bot.id,
+      sourceThreadId: b2.threadId,
+      nowIso: hAgo(59),
+    });
+    memoryStore.createTask({
+      title: "Block B3",
+      status: "in_progress",
+      ownerBotId: bot.id,
+      sourceThreadId: b3.threadId,
+      nowIso: hAgo(58),
+    });
+
+    // Sweep 1 scans [B1, B2], archives nothing, saves cursor at B2
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, { maxScanThreads: 2 }),
+    ).toEqual({ archivedThreadIds: [] });
+
+    // Sweep 2 resumes after B2, scans [B3, A4], archives A4, saves cursor at A4
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, { maxScanThreads: 2 }),
+    ).toEqual({ archivedThreadIds: [a4.threadId] });
+
+    // Unblock B1; Sweep 3 wraps around to cursor=null, scans [B1, B2], archives B1
+    memoryStore.updateTask(b1Task.taskId, { status: "done", nowIso: hAgo(30) });
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, { maxScanThreads: 2 }),
+    ).toEqual({ archivedThreadIds: [b1.threadId] });
+
+    // Full pass with maxScanThreads=10 scans remaining [B2, B3] and resets cursor to null
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, { maxScanThreads: 10 }),
+    ).toEqual({ archivedThreadIds: [] });
+
+    // 2. maxDueArchives mid-page truncation & agents.list failure preserves cursor
+    const d1 = await makeSettledDel("rot_d1", hAgo(70));
+    const d2 = await makeSettledDel("rot_d2", hAgo(69));
+    const d3 = await makeSettledDel("rot_d3", hAgo(68));
+
+    // maxScanThreads=1 hits D1 immediately, proving full pass above reset cursor to null
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, {
+        maxScanThreads: 1,
+        maxDueArchives: 1,
+      }),
+    ).toEqual({ archivedThreadIds: [d1.threadId] });
+
+    // Fail agents.list while D2 is next: must return empty without advancing cursor
+    failAgentsList = true;
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, {
+        maxScanThreads: 10,
+        maxDueArchives: 1,
+      }),
+    ).toEqual({ archivedThreadIds: [] });
+    failAgentsList = false;
+
+    // Next sweeps pick up D2, then D3 in order without skipping
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, {
+        maxScanThreads: 10,
+        maxDueArchives: 1,
+      }),
+    ).toEqual({ archivedThreadIds: [d2.threadId] });
+    expect(
+      await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, nowMs, {
+        maxScanThreads: 10,
+        maxDueArchives: 1,
+      }),
+    ).toEqual({ archivedThreadIds: [d3.threadId] });
   });
 });

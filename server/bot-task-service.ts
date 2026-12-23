@@ -561,6 +561,17 @@ function classifyPrDeliverablesForReconcile(deliverables: readonly BotTaskDelive
   };
 }
 
+function comparePrReconcileCursor(
+  a: { updatedAt: string; taskId: string },
+  b: { updatedAt: string; taskId: string },
+): number {
+  if (a.updatedAt !== b.updatedAt) {
+    return a.updatedAt < b.updatedAt ? -1 : 1;
+  }
+  if (a.taskId === b.taskId) return 0;
+  return a.taskId < b.taskId ? -1 : 1;
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -581,6 +592,7 @@ export class BotTaskService {
     fetchedAtMs: number;
     map: Map<string, LiveAgentMeta>;
   } | null = null;
+  private prReconcileCursor: { updatedAt: string; taskId: string } | null = null;
   private readonly terminalAtByTargetId = new Map<string, string>();
   private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
@@ -606,7 +618,6 @@ export class BotTaskService {
     >;
     getPaseo?: () => PaseoApi | null | undefined;
     getHostTaskAutoArchiveHours?: () => number;
-    usageLedger?: UsageLedger | null;
     prStateProber?: PrStateProbeFn | null;
     excludeDataDir?: string;
   }) {
@@ -616,7 +627,6 @@ export class BotTaskService {
     this.getRosterMembers = deps.getRosterMembers;
     this.getPaseo = deps.getPaseo;
     this.getHostTaskAutoArchiveHours = deps.getHostTaskAutoArchiveHours;
-    this.usageLedger = deps.usageLedger ?? null;
     this.excludeDataDir = deps.excludeDataDir;
     this.defaultPrStateProber =
       deps.prStateProber ?? createPrStateProber({ excludeDataDir: this.excludeDataDir });
@@ -6292,10 +6302,7 @@ export class BotTaskService {
       ? this.memoryStore.findTaskIdsByLink("agent", parentAgentId)
       : [];
     const parentDispatchTaskIds = parentAgentId
-      ? this.memoryStore
-          .listDispatchesByTargetAgentId(parentAgentId, 20)
-          .map((d) => d.taskId)
-          .filter((id): id is string => Boolean(id))
+      ? this.memoryStore.listDistinctDispatchTaskIdsByTargetAgentId(parentAgentId, 100)
       : [];
     const parentDelegationTaskIds = parentAgentId
       ? this.memoryStore
@@ -7489,8 +7496,36 @@ export class BotTaskService {
     const nowIso = new Date(nowMs).toISOString();
     const activeProber = params.prStateProber ?? this.defaultPrStateProber;
 
-    const waitingRows = this.memoryStore.listWaitingTasksForPrReconcile(MAX_WAITING_TASKS_PER_TICK);
+    const startCursor = this.prReconcileCursor;
+    const tailRows = this.memoryStore.listWaitingTasksForPrReconcile({
+      limit: MAX_WAITING_TASKS_PER_TICK,
+      cursor: startCursor,
+    });
+    const waitingRows: BotTaskDbRow[] = [...tailRows];
+    const seenTaskIds = new Set(tailRows.map((row) => row.taskId));
+    let coveredFullTable = false;
+    if (startCursor === null) {
+      coveredFullTable = tailRows.length < MAX_WAITING_TASKS_PER_TICK;
+    } else if (tailRows.length < MAX_WAITING_TASKS_PER_TICK) {
+      const remaining = MAX_WAITING_TASKS_PER_TICK - tailRows.length;
+      const headRows = this.memoryStore.listWaitingTasksForPrReconcile({
+        limit: remaining,
+        cursor: null,
+      });
+      let reachedStartCursor = headRows.length < remaining;
+      for (const row of headRows) {
+        if (comparePrReconcileCursor(row, startCursor) >= 0) {
+          reachedStartCursor = true;
+        }
+        if (!seenTaskIds.has(row.taskId)) {
+          seenTaskIds.add(row.taskId);
+          waitingRows.push(row);
+        }
+      }
+      coveredFullTable = reachedStartCursor;
+    }
     if (waitingRows.length === 0) {
+      this.prReconcileCursor = null;
       return {
         scannedTaskCount: 0,
         probedPrCount: 0,
@@ -7504,17 +7539,23 @@ export class BotTaskService {
     const skippedTaskIds: string[] = [];
     let probedPrCount = 0;
     let liveMap: Map<string, LiveAgentMeta> | null | undefined = undefined;
+    let abortedDueToLiveMap = false;
+    let stoppedByPrBudget = false;
+    let lastEvaluatedCursor: { updatedAt: string; taskId: string } | null = null;
 
     for (let idx = 0; idx < waitingRows.length; idx += 1) {
       const task = waitingRows[idx]!;
+      const taskCursor = { updatedAt: task.updatedAt, taskId: task.taskId };
       const classified = classifyPrDeliverablesForReconcile(
         this.memoryStore.listTaskDeliverables(task.taskId),
       );
       if (classified.hasUnverifiable || classified.canonicalPrs.length === 0) {
+        lastEvaluatedCursor = taskCursor;
         skippedTaskIds.push(task.taskId);
         continue;
       }
       if (this.hasActiveDescendantForPrReconcile(task.taskId)) {
+        lastEvaluatedCursor = taskCursor;
         skippedTaskIds.push(task.taskId);
         continue;
       }
@@ -7525,6 +7566,7 @@ export class BotTaskService {
         for (let rem = idx; rem < waitingRows.length; rem += 1) {
           skippedTaskIds.push(waitingRows[rem]!.taskId);
         }
+        abortedDueToLiveMap = true;
         break;
       }
       const [hydratedBefore] = this.hydrateTaskRecords({
@@ -7537,16 +7579,20 @@ export class BotTaskService {
         hydratedBefore.executionSummary.activeCount > 0 ||
         hasBotTaskPendingPermission(hydratedBefore)
       ) {
+        lastEvaluatedCursor = taskCursor;
         skippedTaskIds.push(task.taskId);
         continue;
       }
 
+      const probedBeforeTask = probedPrCount;
       let allMerged = true;
+      let hitPrBudget = false;
       for (const pr of classified.canonicalPrs) {
         let probeResult = probeCache.get(pr.canonicalKey);
         if (!probeResult) {
           if (probedPrCount >= MAX_UNIQUE_PRS_PER_TICK) {
             allMerged = false;
+            hitPrBudget = true;
             break;
           }
           probedPrCount += 1;
@@ -7563,6 +7609,14 @@ export class BotTaskService {
           break;
         }
       }
+      if (hitPrBudget) {
+        skippedTaskIds.push(task.taskId);
+        stoppedByPrBudget = true;
+        this.prReconcileCursor =
+          probedBeforeTask === 0 || !lastEvaluatedCursor ? taskCursor : lastEvaluatedCursor;
+        break;
+      }
+      lastEvaluatedCursor = taskCursor;
       if (!allMerged) {
         skippedTaskIds.push(task.taskId);
         continue;
@@ -7586,6 +7640,27 @@ export class BotTaskService {
         return cached?.state === "merged";
       });
       if (!allLatestMerged || this.hasActiveDescendantForPrReconcile(task.taskId)) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      const freshLiveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, {
+        forceRefresh: true,
+      });
+      if (!freshLiveMap) {
+        skippedTaskIds.push(task.taskId);
+        continue;
+      }
+      liveMap = freshLiveMap;
+      const [hydratedLatest] = this.hydrateTaskRecords({
+        rows: [latest],
+        liveMap: freshLiveMap,
+        nowMs,
+      });
+      if (
+        !hydratedLatest ||
+        hydratedLatest.executionSummary.activeCount > 0 ||
+        hasBotTaskPendingPermission(hydratedLatest)
+      ) {
         skippedTaskIds.push(task.taskId);
         continue;
       }
@@ -7682,8 +7757,16 @@ export class BotTaskService {
       }
     }
 
+    if (!abortedDueToLiveMap && !stoppedByPrBudget) {
+      if (coveredFullTable) {
+        this.prReconcileCursor = null;
+      } else if (lastEvaluatedCursor) {
+        this.prReconcileCursor = lastEvaluatedCursor;
+      }
+    }
+
     return {
-      scannedTaskCount: waitingRows.length,
+      scannedTaskCount: completedTaskIds.length + skippedTaskIds.length,
       probedPrCount,
       completedTaskIds,
       skippedTaskIds,

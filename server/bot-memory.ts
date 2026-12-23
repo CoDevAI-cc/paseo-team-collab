@@ -2207,27 +2207,6 @@ export class BotMemoryStore {
     return rows.map(mapBotThreadRow);
   }
 
-  findStaleSettledDelegationThreads(cutoffIso: string, limit = 200): BotThreadSummary[] {
-    if (this.closed) return [];
-    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT ${THREAD_SELECT_COLS}
-         FROM bot_threads
-         WHERE archived_at IS NULL
-           AND is_primary = 0
-           AND pinned_at IS NULL
-           AND kind = 'delegation'
-           AND delegation_settled_at IS NOT NULL
-           AND delegation_settled_at <= ?
-           AND last_activity_at <= ?
-         ORDER BY delegation_settled_at ASC
-         LIMIT ?`,
-      )
-      .all(cutoffIso, cutoffIso, bounded) as unknown as BotThreadRow[];
-    return rows.map(mapBotThreadRow);
-  }
-
   findSettledDelegationAutoArchiveCandidateThreads(
     botIds: readonly string[],
     options:
@@ -3351,6 +3330,31 @@ export class BotMemoryStore {
       )
       .all(targetAgentId.trim(), bounded) as Record<string, unknown>[];
     return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listDistinctDispatchTaskIdsByTargetAgentId(targetAgentId: string, limit = 100): string[] {
+    if (this.closed || !targetAgentId.trim()) return [];
+    const safeLimit = Number.isFinite(limit) ? limit : 100;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const rows = this.db
+      .prepare(
+        `SELECT task_id
+         FROM bot_dispatches
+         WHERE target_agent_id = ?
+           AND task_id IS NOT NULL
+           AND task_id != ''
+         GROUP BY task_id
+         ORDER BY MAX(created_at) DESC, MAX(rowid) DESC
+         LIMIT ?`,
+      )
+      .all(targetAgentId.trim(), bounded) as Array<{ task_id: unknown }>;
+    const out: string[] = [];
+    for (const row of rows) {
+      if (typeof row.task_id === "string" && row.task_id.trim()) {
+        out.push(row.task_id.trim());
+      }
+    }
+    return out;
   }
 
   listLatestDispatchesByTargetAgentIds(
@@ -5752,9 +5756,32 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
-  listWaitingTasksForPrReconcile(limit = 50): BotTaskDbRow[] {
+  listWaitingTasksForPrReconcile(
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { updatedAt: string; taskId: string } | null;
+        } = 50,
+  ): BotTaskDbRow[] {
     if (this.closed) return [];
-    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 50);
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.updatedAt &&
+      options.cursor.taskId
+        ? options.cursor
+        : null;
+    const cursorSql = cursor
+      ? `AND (t.updated_at > ? OR (t.updated_at = ? AND t.task_id > ?))`
+      : "";
+    const args: Array<string | number> = cursor
+      ? [cursor.updatedAt, cursor.updatedAt, cursor.taskId, bounded]
+      : [bounded];
     const rows = this.db
       .prepare(
         `SELECT t.*
@@ -5765,10 +5792,11 @@ export class BotMemoryStore {
              FROM bot_task_deliverables d
              WHERE d.task_id = t.task_id AND d.kind = 'pr'
            )
+           ${cursorSql}
          ORDER BY t.updated_at ASC, t.task_id ASC
          LIMIT ?`,
       )
-      .all(bounded) as Record<string, unknown>[];
+      .all(...args) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
