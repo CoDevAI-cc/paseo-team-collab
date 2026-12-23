@@ -35,6 +35,7 @@ import {
   normalizeBotKnowledgeScope,
   parseManagedBotMetadata,
   parseWorkspaceOwnerMetadata,
+  resolveDefaultFirstByteTimeoutSec,
   resolveEffectiveTimeZone,
   RoutingCapabilityRequirementSchema,
   RoutingEscalationModeSchema,
@@ -68,7 +69,11 @@ import {
   type BotStore,
 } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
+import {
+  appendToolCallBudgetSystemPrompt,
+  clearDispatchToolCallBudget,
+  isCallerMarkedDispatchLeaf,
+} from "./dispatch-guards.js";
 import { ModelRouter } from "./model-router.js";
 import {
   buildChildRelayKey,
@@ -519,6 +524,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
   routingFailover.watchFirstByte({
     agentId: watchedAgentId,
     timeoutSec,
+    presetId: profile ?? null,
     paseo: paseo as never,
     onTimeout: async () => {
       const relayKey = buildChildRelayKey(watchedAgentId);
@@ -565,6 +571,8 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           } catch {
             // Best-effort archive of stalled child session
           }
+          routingFailover.releaseConcurrencySlot(watchedAgentId);
+          clearDispatchToolCallBudget(watchedAgentId);
           activeModelRouter.forgetActiveRouting(watchedAgentId);
         };
 
@@ -629,8 +637,20 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           }
 
           const nextProvider = routeRes.decision.actualProvider;
+          const reservationKey = `pending:watch:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+          if (!routingFailover.acquireConcurrencySlot(reservationKey, nextProvider)) {
+            nextTried.push(nextProvider);
+            if (nextHop === MAX_DISPATCH_FAILOVER_HOPS) {
+              break;
+            }
+            continue;
+          }
           const headline = redactSecrets(
             formatRoutingRelayHeadline(plannedProvider, nextProvider, reasonTag),
+          );
+          const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
+            systemPrompt,
+            routeRes.decision.maxToolCalls,
           );
 
           let created: { id: string } | null = null;
@@ -678,7 +698,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
                     ...(routeRes.adapted.thinkingOptionId
                       ? { thinkingOptionId: routeRes.adapted.thinkingOptionId }
                       : {}),
-                    ...(systemPrompt ? { systemPrompt } : {}),
+                    ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
                   },
                   prompt: `${headline}\n[dispatched by bot:${liveBot.id}] ${redactSecrets(prompt)}`,
                   background: false,
@@ -701,6 +721,11 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
               }
             }
           } finally {
+            if (created) {
+              routingFailover.transferConcurrencySlot(reservationKey, created.id);
+            } else {
+              routingFailover.releaseConcurrencySlot(reservationKey);
+            }
             botTaskService?.endPluginDispatchCreate(workspaceId);
           }
 
@@ -1990,7 +2015,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           (hasExplicitRoutingParams
             ? new ModelRouter({
                 getHostModelRoutingSettings,
-                ...(routingFailover ? { circuitBreaker: routingFailover.getCircuitBreaker() } : {}),
+                ...(routingFailover ? { routingFailover } : {}),
               })
             : undefined);
         const activeCircuitBreaker =
@@ -2183,6 +2208,32 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           let createdHandle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>> | null =
             null;
           let attemptAppliedMode: string | undefined;
+          const reservationKey = routingFailover
+            ? `pending:dispatch:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+            : null;
+          if (
+            reservationKey &&
+            routingFailover &&
+            activeModelRouter &&
+            !routingFailover.acquireConcurrencySlot(reservationKey, providerSpec)
+          ) {
+            triedProviders.push(providerSpec);
+            failoverReason = "concurrency_limit";
+            if (hop < maxHops) {
+              continue;
+            }
+            const exhaustedMsg = redactSecrets(
+              `Routing concurrency limit reached for all candidates (${triedProviders.join(", ")}).`,
+            );
+            return {
+              text: exhaustedMsg,
+              isError: true,
+            };
+          }
+          const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
+            input.systemPrompt,
+            routingDecision?.maxToolCalls,
+          );
           botTaskService?.beginPluginDispatchCreate(input.workspaceId);
           try {
             let lastModeErr: unknown;
@@ -2244,7 +2295,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                     ...(effectiveThinkingOptionId
                       ? { thinkingOptionId: effectiveThinkingOptionId }
                       : {}),
-                    ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+                    ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
                   },
                   prompt: attemptPrompt,
                   background: false,
@@ -2269,6 +2320,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             if (!createdHandle) {
               createErr = lastModeErr ?? new Error("Failed to create dispatched agent");
             } else {
+              if (reservationKey && routingFailover) {
+                routingFailover.transferConcurrencySlot(reservationKey, createdHandle.id);
+              }
               handle = createdHandle;
               appliedMode = attemptAppliedMode;
               dispatch = memoryStore?.createBotDispatch({
@@ -2283,12 +2337,19 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               });
             }
           } finally {
+            if (!createdHandle && reservationKey && routingFailover) {
+              routingFailover.releaseConcurrencySlot(reservationKey);
+            }
             botTaskService?.endPluginDispatchCreate(input.workspaceId);
           }
 
           if (!createErr) {
             successfulHop = hop;
             break;
+          }
+
+          if (createdHandle?.id) {
+            routingFailover?.releaseConcurrencySlot(createdHandle.id);
           }
 
           const errClass = classifyFailoverError(createErr);
@@ -2487,7 +2548,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             plannedProvider: finalRoutingDecision.plannedProvider,
             triedProviders,
             hop: successfulHop,
-            timeoutSec: finalRoutingDecision.firstByteTimeoutSec ?? 60,
+            timeoutSec:
+              finalRoutingDecision.firstByteTimeoutSec ??
+              resolveDefaultFirstByteTimeoutSec(finalRoutingDecision.presetId),
             dispatchId: dispatch?.dispatchId ?? null,
             taskId: effectiveTaskId,
             workspaceId: input.workspaceId,
