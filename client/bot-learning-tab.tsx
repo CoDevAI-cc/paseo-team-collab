@@ -12,6 +12,7 @@ import {
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  computeProposalLineDiff,
   BotEvolutionTargetSchema,
   type BotEvolutionConflictDetail,
   type BotEvolutionTarget,
@@ -19,19 +20,32 @@ import {
 import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import {
   BotEvolutionDetailPane,
+  EvolutionDiffLinesView,
+  formatShortTimestamp,
   resolveEvolutionRiskColor,
   type EvolutionDetailViewMode,
 } from "./bot-evolution-detail-pane.js";
 import {
+  BotEvolutionHistoryDetailPane,
+  resolveEvolutionHistoryStatusMeta,
+} from "./bot-evolution-history-detail-pane.js";
+import {
+  filterEvolutionHistoryItems,
   filterEvolutionPendingItems,
   groupEvolutionItemsByHost,
   makeEvolutionItemKey,
+  resolveHistoryTimeRangeWindow,
   resolvePendingConflictState,
   summarizeSelectedEvolutions,
+  useCrossHostEvolutionHistory,
   useCrossHostPendingEvolutions,
+  type EvolutionCenterMode,
   type EvolutionConflictFilter,
+  type EvolutionHistoryStatusFilter,
+  type EvolutionHistoryTimeRangeFilter,
   type EvolutionRiskFilter,
   type EvolutionTargetFilter,
+  type HostBotEvolutionHistoryItem,
   type HostBotEvolutionPendingItem,
 } from "./bot-evolution-hooks.js";
 import {
@@ -64,6 +78,24 @@ const CONFLICT_FILTERS: readonly EvolutionConflictFilter[] = [
   "conflicted",
   "unverified",
 ];
+const HISTORY_STATUS_FILTERS: readonly EvolutionHistoryStatusFilter[] = [
+  "all",
+  "accepted",
+  "rejected",
+  "superseded",
+  "rolled_back",
+];
+const HISTORY_TIME_FILTERS: readonly EvolutionHistoryTimeRangeFilter[] = [
+  "all",
+  "24h",
+  "7d",
+  "30d",
+  "custom",
+];
+
+function parseInitialCenterMode(raw: unknown): EvolutionCenterMode {
+  return raw === "history" ? "history" : "pending";
+}
 
 function parseTrimmedString(raw: unknown): string | null {
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
@@ -87,6 +119,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const dangerFg = pickReadableForeground(theme.colors.statusDanger);
+  const warningFg = pickReadableForeground(theme.colors.statusWarning);
   const toast = useToast();
   const [defaultMemberId] = useDefaultMemberId();
 
@@ -98,8 +131,10 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const paramBotId = parseTrimmedString(params.botId);
   const paramProposalId = parseTrimmedString(params.proposalId);
   const paramTarget = parseInitialTargetFilter(params.target);
+  const paramMode = parseInitialCenterMode(params.mode);
   const effectiveActorMemberId = defaultMemberId ?? paramActorMemberId;
 
+  const [centerMode, setCenterMode] = useState<EvolutionCenterMode>(() => paramMode);
   const [scopeHostId, setScopeHostId] = useState<string | null>(() => paramHostId);
   const [scopeBotId, setScopeBotId] = useState<string | null>(() => paramBotId);
   const [targetFilter, setTargetFilter] = useState<EvolutionTargetFilter>(() => paramTarget);
@@ -111,6 +146,19 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [isComposing, setIsComposing] = useState(false);
 
+  const [historyStatusFilter, setHistoryStatusFilter] =
+    useState<EvolutionHistoryStatusFilter>("all");
+  const [historyTargetFilter, setHistoryTargetFilter] = useState<EvolutionTargetFilter>("all");
+  const [historyRiskFilter, setHistoryRiskFilter] = useState<EvolutionRiskFilter>("all");
+  const [historyTimeRange, setHistoryTimeRange] = useState<EvolutionHistoryTimeRangeFilter>("all");
+  const [historyCustomFrom, setHistoryCustomFrom] = useState("");
+  const [historyCustomTo, setHistoryCustomTo] = useState("");
+  const [historyHostFilter, setHistoryHostFilter] = useState<string | null>(null);
+  const [historyBotFilter, setHistoryBotFilter] = useState<string | null>(null);
+  const [historySearchDraft, setHistorySearchDraft] = useState("");
+  const [historySearchQuery, setHistorySearchQuery] = useState("");
+  const [isHistoryComposing, setIsHistoryComposing] = useState(false);
+
   const [containerWidth, setContainerWidth] = useState<number>(() => {
     const rawW = (layout as { width?: number }).width;
     if (typeof rawW === "number" && Number.isFinite(rawW) && rawW > 0) {
@@ -120,7 +168,14 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   });
 
   const [activeKey, setActiveKey] = useState<string | null>(() =>
-    paramHostId && paramProposalId ? makeEvolutionItemKey(paramHostId, paramProposalId) : null,
+    paramHostId && paramProposalId && paramMode === "pending"
+      ? makeEvolutionItemKey(paramHostId, paramProposalId)
+      : null,
+  );
+  const [activeHistoryKey, setActiveHistoryKey] = useState<string | null>(() =>
+    paramHostId && paramProposalId && paramMode === "history"
+      ? makeEvolutionItemKey(paramHostId, paramProposalId)
+      : null,
   );
   const [pendingFocusProposalId, setPendingFocusProposalId] = useState<string | null>(
     () => paramProposalId,
@@ -131,6 +186,9 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const [draftByKey, setDraftByKey] = useState<Record<string, string>>({});
   const [baselineOpenByKey, setBaselineOpenByKey] = useState<Record<string, boolean>>({});
   const [conflictOverrides, setConflictOverrides] = useState<
+    Record<string, BotEvolutionConflictDetail>
+  >({});
+  const [rollbackConflictsByKey, setRollbackConflictsByKey] = useState<
     Record<string, BotEvolutionConflictDetail>
   >({});
 
@@ -144,11 +202,17 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     null,
   );
   const [singleRejectNote, setSingleRejectNote] = useState("");
+  const [rollbackModalItem, setRollbackModalItem] = useState<HostBotEvolutionHistoryItem | null>(
+    null,
+  );
+  const [rollbackNote, setRollbackNote] = useState("");
+  const [rollbackConflictModalDetail, setRollbackConflictModalDetail] =
+    useState<BotEvolutionConflictDetail | null>(null);
 
   const inFlightOpRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const prevParamsSigRef = useRef(
-    `${paramHostId ?? ""}|${paramBotId ?? ""}|${params.target ?? ""}|${paramProposalId ?? ""}`,
+    `${paramHostId ?? ""}|${paramBotId ?? ""}|${params.target ?? ""}|${paramProposalId ?? ""}|${paramMode}`,
   );
   const lastNavSeqRef = useRef<number>(getLatestBotLearningNavigation()?.seq ?? 0);
 
@@ -165,14 +229,21 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       botId?: string | null;
       target?: BotEvolutionTarget;
       proposalId?: string | null;
+      mode?: "pending" | "history";
     }) => {
       const nextHost = parseTrimmedString(nav.hostId);
       const nextBot = parseTrimmedString(nav.botId);
       const nextProposal = parseTrimmedString(nav.proposalId);
+      const nextMode = nav.mode === "history" || nav.mode === "pending" ? nav.mode : null;
+      if (nextMode) {
+        setCenterMode(nextMode);
+      }
       setScopeHostId(nextHost);
       setScopeBotId(nextBot);
       setHostFilter(null);
       setBotFilter(null);
+      setHistoryHostFilter(null);
+      setHistoryBotFilter(null);
       if (nav.target) {
         setTargetFilter(parseInitialTargetFilter(nav.target));
       } else if (!nextProposal) {
@@ -181,10 +252,15 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       if (nextProposal) {
         setPendingFocusProposalId(nextProposal);
         if (nextHost) {
-          setActiveKey(makeEvolutionItemKey(nextHost, nextProposal));
+          if (nextMode === "history") {
+            setActiveHistoryKey(makeEvolutionItemKey(nextHost, nextProposal));
+          } else {
+            setActiveKey(makeEvolutionItemKey(nextHost, nextProposal));
+          }
         }
       } else if (nextBot) {
         setActiveKey(null);
+        setActiveHistoryKey(null);
         setPendingFocusProposalId(null);
       }
     },
@@ -192,7 +268,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   );
 
   useEffect(() => {
-    const sig = `${paramHostId ?? ""}|${paramBotId ?? ""}|${params.target ?? ""}|${paramProposalId ?? ""}`;
+    const sig = `${paramHostId ?? ""}|${paramBotId ?? ""}|${params.target ?? ""}|${paramProposalId ?? ""}|${paramMode}`;
     if (prevParamsSigRef.current === sig) return;
     prevParamsSigRef.current = sig;
     applyLearningNavigation({
@@ -200,8 +276,9 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       botId: paramBotId,
       target: typeof params.target === "string" ? (params.target as BotEvolutionTarget) : undefined,
       proposalId: paramProposalId,
+      mode: paramMode,
     });
-  }, [applyLearningNavigation, paramBotId, paramHostId, paramProposalId, params.target]);
+  }, [applyLearningNavigation, paramBotId, paramHostId, paramMode, paramProposalId, params.target]);
 
   useEffect(() => {
     return subscribeBotLearningNavigation((req: LearningNavigationRequest) => {
@@ -219,6 +296,14 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     return () => clearTimeout(timer);
   }, [isComposing, searchDraft]);
 
+  useEffect(() => {
+    if (isHistoryComposing) return;
+    const timer = setTimeout(() => {
+      setHistorySearchQuery(historySearchDraft.trim());
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [historySearchDraft, isHistoryComposing]);
+
   const {
     items: rawItems,
     loading,
@@ -227,6 +312,32 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     reload,
   } = useCrossHostPendingEvolutions({
     actorMemberId: effectiveActorMemberId,
+  });
+
+  const historyTimeWindow = useMemo(() => {
+    const nowMs = Date.now();
+    return {
+      nowMs,
+      ...resolveHistoryTimeRangeWindow(historyTimeRange, historyCustomFrom, historyCustomTo, nowMs),
+    };
+  }, [historyCustomFrom, historyCustomTo, historyTimeRange]);
+
+  const {
+    items: rawHistoryItems,
+    loading: historyLoading,
+    error: historyError,
+    hostCount: historyHostCount,
+    reload: reloadHistory,
+  } = useCrossHostEvolutionHistory({
+    actorMemberId: effectiveActorMemberId,
+    botId: scopeBotId,
+    status: historyStatusFilter,
+    target: historyTargetFilter,
+    risk: historyRiskFilter,
+    from: historyTimeWindow.from,
+    to: historyTimeWindow.to,
+    limit: 200,
+    enabled: centerMode === "history",
   });
 
   // Merge fresh server items with any live CAS conflict snapshots discovered during an action.
@@ -344,6 +455,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
 
   // Reconcile pending focus proposal or auto-select in split mode
   useEffect(() => {
+    if (centerMode !== "pending") return;
     if (pendingFocusProposalId) {
       const match =
         (scopeHostId
@@ -375,7 +487,154 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         setActiveKey(null);
       }
     }
-  }, [activeKey, allItems, filteredItems, layoutMode, pendingFocusProposalId, scopeHostId]);
+  }, [
+    activeKey,
+    allItems,
+    centerMode,
+    filteredItems,
+    layoutMode,
+    pendingFocusProposalId,
+    scopeHostId,
+  ]);
+
+  // Prune resolved or removed rollbackConflictsByKey entries when rawHistoryItems refresh
+  useEffect(() => {
+    setRollbackConflictsByKey((prev) => {
+      const prevKeys = Object.keys(prev);
+      if (prevKeys.length === 0) return prev;
+      const byKey = new Map(
+        rawHistoryItems.map((item) => [makeEvolutionItemKey(item.hostId, item.proposalId), item]),
+      );
+      let changed = false;
+      const next: Record<string, BotEvolutionConflictDetail> = {};
+      prevKeys.forEach((key) => {
+        const live = byKey.get(key);
+        if (!live || live.status !== "accepted" || !live.canRollback) {
+          changed = true;
+          return;
+        }
+        next[key] = prev[key]!;
+      });
+      return changed ? next : prev;
+    });
+  }, [rawHistoryItems]);
+
+  const scopedHistoryItems = useMemo(
+    () =>
+      rawHistoryItems.filter((item) => {
+        if (scopeBotId && item.botId !== scopeBotId) return false;
+        if (scopeHostId && scopeBotId && item.hostId !== scopeHostId) return false;
+        return true;
+      }),
+    [rawHistoryItems, scopeBotId, scopeHostId],
+  );
+
+  const distinctHistoryHosts = useMemo(() => {
+    const ids = new Set<string>();
+    scopedHistoryItems.forEach((item) => {
+      if (item.hostId) ids.add(item.hostId);
+    });
+    return Array.from(ids).sort();
+  }, [scopedHistoryItems]);
+
+  const distinctHistoryBots = useMemo(() => {
+    const byId = new Map<string, { botId: string; botName: string; count: number }>();
+    scopedHistoryItems.forEach((item) => {
+      const existing = byId.get(item.botId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        byId.set(item.botId, { botId: item.botId, botName: item.botName, count: 1 });
+      }
+    });
+    return Array.from(byId.values()).sort((a, b) => a.botName.localeCompare(b.botName));
+  }, [scopedHistoryItems]);
+
+  const filteredHistoryItems = useMemo(
+    () =>
+      filterEvolutionHistoryItems(scopedHistoryItems, {
+        hostId: historyHostFilter,
+        botId: historyBotFilter,
+        status: historyStatusFilter,
+        target: historyTargetFilter,
+        risk: historyRiskFilter,
+        timeRange: historyTimeRange,
+        customFrom: historyCustomFrom,
+        customTo: historyCustomTo,
+        searchQuery: historySearchQuery,
+        nowMs: historyTimeWindow.nowMs,
+      }),
+    [
+      historyBotFilter,
+      historyCustomFrom,
+      historyCustomTo,
+      historyHostFilter,
+      historyRiskFilter,
+      historySearchQuery,
+      historyStatusFilter,
+      historyTargetFilter,
+      historyTimeRange,
+      historyTimeWindow.nowMs,
+      scopedHistoryItems,
+    ],
+  );
+
+  useEffect(() => {
+    if (centerMode !== "history") return;
+    if (pendingFocusProposalId) {
+      const match =
+        (scopeHostId
+          ? filteredHistoryItems.find(
+              (item) => item.proposalId === pendingFocusProposalId && item.hostId === scopeHostId,
+            )
+          : undefined) ??
+        filteredHistoryItems.find((item) => item.proposalId === pendingFocusProposalId);
+      if (match) {
+        setActiveHistoryKey(makeEvolutionItemKey(match.hostId, match.proposalId));
+        setPendingFocusProposalId(null);
+        return;
+      }
+    }
+    if (layoutMode === "split") {
+      const stillVisible =
+        activeHistoryKey !== null &&
+        filteredHistoryItems.some(
+          (item) => makeEvolutionItemKey(item.hostId, item.proposalId) === activeHistoryKey,
+        );
+      if (!stillVisible) {
+        const first = filteredHistoryItems[0];
+        setActiveHistoryKey(first ? makeEvolutionItemKey(first.hostId, first.proposalId) : null);
+      }
+    } else if (activeHistoryKey !== null) {
+      const stillExists = rawHistoryItems.some(
+        (item) => makeEvolutionItemKey(item.hostId, item.proposalId) === activeHistoryKey,
+      );
+      if (!stillExists) {
+        setActiveHistoryKey(null);
+      }
+    }
+  }, [
+    activeHistoryKey,
+    centerMode,
+    filteredHistoryItems,
+    layoutMode,
+    pendingFocusProposalId,
+    rawHistoryItems,
+    scopeHostId,
+  ]);
+
+  const activeHistoryItem = useMemo(() => {
+    if (!activeHistoryKey) return null;
+    return (
+      filteredHistoryItems.find(
+        (item) => makeEvolutionItemKey(item.hostId, item.proposalId) === activeHistoryKey,
+      ) ??
+      rawHistoryItems.find(
+        (item) => makeEvolutionItemKey(item.hostId, item.proposalId) === activeHistoryKey,
+      ) ??
+      null
+    );
+  }, [activeHistoryKey, filteredHistoryItems, rawHistoryItems]);
 
   const activeItem = useMemo(() => {
     if (!activeKey) return null;
@@ -815,16 +1074,118 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     uninspectedNonKnowledgeItems.length,
   ]);
 
+  const handleOpenRollbackModal = useCallback((item: HostBotEvolutionHistoryItem) => {
+    setRollbackModalItem(item);
+    setRollbackNote("");
+    setRollbackConflictModalDetail(null);
+  }, []);
+
+  const handleCloseRollbackModal = useCallback(() => {
+    setRollbackModalItem(null);
+    setRollbackNote("");
+    setRollbackConflictModalDetail(null);
+  }, []);
+
+  const handleConfirmRollback = useCallback(async () => {
+    const item = rollbackModalItem;
+    if (!item) return;
+    if (!effectiveActorMemberId) {
+      toast.error(t("bots.needActorNotice"));
+      return;
+    }
+    if (!item.canRollback || inFlightOpRef.current !== null) return;
+    const hostEntry = getTeamCollabHostEntry(item.hostId);
+    if (!hostEntry?.rollbackBotEvolution) {
+      toast.error(t("bots.toastError", { error: "Rollback RPC unavailable" }));
+      return;
+    }
+
+    const key = makeEvolutionItemKey(item.hostId, item.proposalId);
+    const opKey = `rollback:${key}`;
+    inFlightOpRef.current = opKey;
+    setBusyKey(opKey);
+    try {
+      const res = await hostEntry.rollbackBotEvolution({
+        botId: item.botId,
+        proposalId: item.proposalId,
+        actorMemberId: effectiveActorMemberId,
+        ...(rollbackNote.trim() ? { decisionNote: rollbackNote.trim() } : {}),
+      });
+
+      if (!res.ok) {
+        if (mountedRef.current && res.conflict) {
+          setRollbackConflictsByKey((prev) => ({
+            ...prev,
+            [key]: res.conflict!,
+          }));
+          setRollbackConflictModalDetail(res.conflict);
+          toast.error(t("bots.learningRollbackConflictToast", { path: res.conflict.relPath }));
+        } else if (mountedRef.current) {
+          toast.error(t("bots.learningRollbackBlockedGeneric"));
+        }
+        await reloadHistory();
+        return;
+      }
+
+      if (mountedRef.current) {
+        setRollbackConflictsByKey((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setRollbackModalItem(null);
+        setRollbackNote("");
+        setRollbackConflictModalDetail(null);
+        toast.show(t("bots.learningRollbackSuccess"), { variant: "success" });
+      }
+      notifyTeamBotsChanged();
+      await Promise.all([reloadHistory(), reload()]);
+    } catch (err) {
+      if (mountedRef.current) {
+        toast.error(
+          t("bots.toastError", { error: err instanceof Error ? err.message : String(err) }),
+        );
+      }
+    } finally {
+      if (inFlightOpRef.current === opKey) {
+        inFlightOpRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBusyKey((curr) => (curr === opKey ? null : curr));
+      }
+    }
+  }, [effectiveActorMemberId, reload, reloadHistory, rollbackModalItem, rollbackNote, t, toast]);
+
   // Web keyboard shortcuts: j/k navigate, Space toggle select, e edit, a accept, r reject
   useEffect(() => {
+    const activeListLength =
+      centerMode === "history" ? filteredHistoryItems.length : filteredItems.length;
     return subscribeEvolutionCenterShortcuts({
       disabled:
         highRiskModalOpen ||
         batchRejectModalOpen ||
         batchSupersedeModalOpen ||
         singleRejectTarget !== null ||
-        filteredItems.length === 0,
+        rollbackModalItem !== null ||
+        activeListLength === 0,
       onNext: () => {
+        if (centerMode === "history") {
+          const currentIdx = activeHistoryItem
+            ? filteredHistoryItems.findIndex(
+                (entry) =>
+                  entry.hostId === activeHistoryItem.hostId &&
+                  entry.proposalId === activeHistoryItem.proposalId,
+              )
+            : -1;
+          const nextIdx =
+            currentIdx < 0 ? 0 : Math.min(filteredHistoryItems.length - 1, currentIdx + 1);
+          const nextItem = filteredHistoryItems[nextIdx];
+          if (nextItem) {
+            setActiveHistoryKey(makeEvolutionItemKey(nextItem.hostId, nextItem.proposalId));
+          }
+          return;
+        }
         const currentIdx = activeItem
           ? filteredItems.findIndex(
               (entry) =>
@@ -836,6 +1197,21 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         if (nextItem) handleOpenItemDetail(nextItem);
       },
       onPrev: () => {
+        if (centerMode === "history") {
+          const currentIdx = activeHistoryItem
+            ? filteredHistoryItems.findIndex(
+                (entry) =>
+                  entry.hostId === activeHistoryItem.hostId &&
+                  entry.proposalId === activeHistoryItem.proposalId,
+              )
+            : -1;
+          const prevIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
+          const prevItem = filteredHistoryItems[prevIdx];
+          if (prevItem) {
+            setActiveHistoryKey(makeEvolutionItemKey(prevItem.hostId, prevItem.proposalId));
+          }
+          return;
+        }
         const currentIdx = activeItem
           ? filteredItems.findIndex(
               (entry) =>
@@ -847,18 +1223,36 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         if (prevItem) handleOpenItemDetail(prevItem);
       },
       onToggleSelect: () => {
-        if (!activeItem || !effectiveActorMemberId || !activeItem.canEdit) return;
+        if (
+          centerMode !== "pending" ||
+          !activeItem ||
+          !effectiveActorMemberId ||
+          !activeItem.canEdit
+        )
+          return;
         toggleSelectKey(makeEvolutionItemKey(activeItem.hostId, activeItem.proposalId));
       },
       onEdit: () => {
-        if (!activeItem || !effectiveActorMemberId || !activeItem.canEdit) return;
+        if (
+          centerMode !== "pending" ||
+          !activeItem ||
+          !effectiveActorMemberId ||
+          !activeItem.canEdit
+        )
+          return;
         setViewModeByKey((prev) => ({
           ...prev,
           [makeEvolutionItemKey(activeItem.hostId, activeItem.proposalId)]: "edit",
         }));
       },
       onAccept: () => {
-        if (!activeItem || !effectiveActorMemberId || !activeItem.canEdit || busyKey !== null) {
+        if (
+          centerMode !== "pending" ||
+          !activeItem ||
+          !effectiveActorMemberId ||
+          !activeItem.canEdit ||
+          busyKey !== null
+        ) {
           return;
         }
         if (resolvePendingConflictState(activeItem) === "conflicted") return;
@@ -874,7 +1268,13 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         });
       },
       onReject: () => {
-        if (!activeItem || !effectiveActorMemberId || !activeItem.canEdit || busyKey !== null) {
+        if (
+          centerMode !== "pending" ||
+          !activeItem ||
+          !effectiveActorMemberId ||
+          !activeItem.canEdit ||
+          busyKey !== null
+        ) {
           return;
         }
         setSingleRejectTarget(activeItem);
@@ -882,16 +1282,20 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       },
     });
   }, [
+    activeHistoryItem,
     activeItem,
     batchRejectModalOpen,
     batchSupersedeModalOpen,
     busyKey,
+    centerMode,
     draftByKey,
     effectiveActorMemberId,
+    filteredHistoryItems,
     filteredItems,
     handleOpenItemDetail,
     handleResolveSingle,
     highRiskModalOpen,
+    rollbackModalItem,
     singleRejectTarget,
     toggleSelectKey,
   ]);
@@ -951,14 +1355,60 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     }
   };
 
-  const showHostTag = hostCount > 1 || distinctHosts.length > 1;
+  const getHistoryStatusLabel = (status: EvolutionHistoryStatusFilter): string => {
+    switch (status) {
+      case "all":
+        return t("bots.learningHistoryFilterStatusAll");
+      case "accepted":
+        return t("bots.learningHistoryStatusAccepted");
+      case "rejected":
+        return t("bots.learningHistoryStatusRejected");
+      case "superseded":
+        return t("bots.learningHistoryStatusSuperseded");
+      case "rolled_back":
+        return t("bots.learningHistoryStatusRolledBack");
+      default: {
+        const _exhaustive: never = status;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const getHistoryTimeLabel = (range: EvolutionHistoryTimeRangeFilter): string => {
+    switch (range) {
+      case "all":
+        return t("bots.learningHistoryTimeAll");
+      case "24h":
+        return t("bots.learningHistoryTime24h");
+      case "7d":
+        return t("bots.learningHistoryTime7d");
+      case "30d":
+        return t("bots.learningHistoryTime30d");
+      case "custom":
+        return t("bots.learningHistoryTimeCustom");
+      default: {
+        const _exhaustive: never = range;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const showHostTag =
+    hostCount > 1 ||
+    historyHostCount > 1 ||
+    distinctHosts.length > 1 ||
+    distinctHistoryHosts.length > 1;
   const scopedBotName = useMemo(() => {
     if (!scopeBotId) return null;
-    const matched = allItems.find(
-      (item) => item.botId === scopeBotId && (!scopeHostId || item.hostId === scopeHostId),
-    );
+    const matched =
+      allItems.find(
+        (item) => item.botId === scopeBotId && (!scopeHostId || item.hostId === scopeHostId),
+      ) ??
+      rawHistoryItems.find(
+        (item) => item.botId === scopeBotId && (!scopeHostId || item.hostId === scopeHostId),
+      );
     return matched?.botName ?? scopeBotId;
-  }, [allItems, scopeBotId, scopeHostId]);
+  }, [allItems, rawHistoryItems, scopeBotId, scopeHostId]);
 
   const renderFilterControls = () => (
     <View style={[styles.controlsWrap, { borderBottomColor: theme.colors.border }]}>
@@ -1587,6 +2037,562 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     );
   };
 
+  const renderHistoryFilterControls = () => (
+    <View style={[styles.controlsWrap, { borderBottomColor: theme.colors.border }]}>
+      <View
+        style={[
+          styles.searchBox,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        ]}
+      >
+        <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+        <TextInput
+          testID="bot-learning-history-search-input"
+          value={historySearchDraft}
+          onChangeText={setHistorySearchDraft}
+          placeholder={t("bots.learningHistorySearchPlaceholder")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          style={[
+            styles.searchInput,
+            { color: theme.colors.foreground },
+            webNoOutlineStyle as never,
+          ]}
+          {...(Platform.OS === "web"
+            ? ({
+                onCompositionStart: () => setIsHistoryComposing(true),
+                onCompositionEnd: (e: { nativeEvent?: { text?: string } }) => {
+                  setIsHistoryComposing(false);
+                  const txt = e?.nativeEvent?.text;
+                  if (typeof txt === "string") setHistorySearchDraft(txt);
+                },
+              } as object)
+            : {})}
+        />
+        {historySearchDraft.length > 0 ? (
+          <Pressable
+            testID="bot-learning-history-search-clear"
+            accessibilityRole="button"
+            onPress={() => {
+              setHistorySearchDraft("");
+              setHistorySearchQuery("");
+            }}
+            hitSlop={4}
+          >
+            <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+
+      <RNScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterChipsScroll}
+      >
+        {HISTORY_STATUS_FILTERS.map((st) => {
+          const active = historyStatusFilter === st;
+          return (
+            <Pressable
+              key={`h-status:${st}`}
+              testID={`bot-learning-history-status-${st}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => setHistoryStatusFilter(st)}
+              style={[
+                styles.filterChip,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                }}
+              >
+                {getHistoryStatusLabel(st)}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </RNScrollView>
+
+      <RNScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterChipsScroll}
+      >
+        {HISTORY_TIME_FILTERS.map((range) => {
+          const active = historyTimeRange === range;
+          return (
+            <Pressable
+              key={`h-time:${range}`}
+              testID={`bot-learning-history-time-${range}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => setHistoryTimeRange(range)}
+              style={[
+                styles.filterChip,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                }}
+              >
+                {getHistoryTimeLabel(range)}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </RNScrollView>
+
+      {historyTimeRange === "custom" ? (
+        <View testID="bot-learning-history-custom-range" style={styles.customRangeRow}>
+          <TextInput
+            testID="bot-learning-history-from-input"
+            value={historyCustomFrom}
+            onChangeText={setHistoryCustomFrom}
+            placeholder={t("bots.learningHistoryFromPlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.customDateInput,
+              webNoOutlineStyle as never,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>→</Text>
+          <TextInput
+            testID="bot-learning-history-to-input"
+            value={historyCustomTo}
+            onChangeText={setHistoryCustomTo}
+            placeholder={t("bots.learningHistoryToPlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.customDateInput,
+              webNoOutlineStyle as never,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          />
+        </View>
+      ) : null}
+
+      <RNScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterChipsScroll}
+      >
+        {TARGET_FILTERS.map((filter) => {
+          const active = historyTargetFilter === filter;
+          return (
+            <Pressable
+              key={`h-target:${filter}`}
+              testID={`bot-learning-history-target-${filter}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => setHistoryTargetFilter(filter)}
+              style={[
+                styles.filterChip,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                }}
+              >
+                {getTargetLabel(filter)}
+              </Text>
+            </Pressable>
+          );
+        })}
+        <View style={[styles.chipDivider, { backgroundColor: theme.colors.border }]} />
+        {RISK_FILTERS.map((risk) => {
+          const active = historyRiskFilter === risk;
+          return (
+            <Pressable
+              key={`h-risk:${risk}`}
+              testID={`bot-learning-history-risk-${risk}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => setHistoryRiskFilter(risk)}
+              style={[
+                styles.filterChip,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: active ? "600" : "400",
+                }}
+              >
+                {getRiskLabel(risk)}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </RNScrollView>
+
+      {(!scopeBotId && distinctHistoryBots.length > 1) || distinctHistoryHosts.length > 1 ? (
+        <RNScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filterChipsScroll}
+        >
+          {distinctHistoryHosts.length > 1
+            ? distinctHistoryHosts.map((hId) => {
+                const active = historyHostFilter === hId;
+                return (
+                  <Pressable
+                    key={`h-host:${hId}`}
+                    testID={`bot-learning-history-host-filter-${hId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setHistoryHostFilter((prev) => (prev === hId ? null : hId))}
+                    style={[
+                      styles.filterChip,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {hId}
+                    </Text>
+                  </Pressable>
+                );
+              })
+            : null}
+          {!scopeBotId && distinctHistoryBots.length > 1
+            ? distinctHistoryBots.map((b) => {
+                const active = historyBotFilter === b.botId;
+                return (
+                  <Pressable
+                    key={`h-bot:${b.botId}`}
+                    testID={`bot-learning-history-bot-filter-${b.botId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() =>
+                      setHistoryBotFilter((prev) => (prev === b.botId ? null : b.botId))
+                    }
+                    style={[
+                      styles.filterChip,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {b.botName} ({b.count})
+                    </Text>
+                  </Pressable>
+                );
+              })
+            : null}
+        </RNScrollView>
+      ) : null}
+
+      <View style={styles.selectionToolbar}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("bots.learningHistoryCountLabel", { count: filteredHistoryItems.length })}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const renderHistoryQueueList = () => {
+    if (!effectiveActorMemberId) {
+      return (
+        <View
+          style={[
+            styles.noticeBox,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderLeftWidth: 3,
+              borderLeftColor: theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+            {t("bots.needActorNotice")}
+          </Text>
+        </View>
+      );
+    }
+
+    if (historyError) {
+      return (
+        <View
+          testID="bot-learning-history-error"
+          style={[
+            styles.noticeBox,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderLeftWidth: 3,
+              borderLeftColor: theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{historyError}</Text>
+        </View>
+      );
+    }
+
+    if (historyLoading && rawHistoryItems.length === 0) {
+      return (
+        <View style={styles.centerBox}>
+          <Loading />
+        </View>
+      );
+    }
+
+    if (!historyLoading && scopedHistoryItems.length === 0) {
+      return (
+        <View
+          testID="bot-learning-history-empty"
+          style={[styles.emptyCard, { backgroundColor: theme.colors.surface1 }]}
+        >
+          <Icon name="Clock" size={20} color={theme.colors.foregroundMuted} />
+          <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
+            {t("bots.learningHistoryEmptyTitle")}
+          </Text>
+          <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.learningHistoryEmptySubtitle")}
+          </Text>
+        </View>
+      );
+    }
+
+    if (!historyLoading && scopedHistoryItems.length > 0 && filteredHistoryItems.length === 0) {
+      return (
+        <View
+          testID="bot-learning-history-empty-filtered"
+          style={[styles.emptyCard, { backgroundColor: theme.colors.surface1 }]}
+        >
+          <Text style={[styles.emptySubtitle, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.learningHistoryEmptyFiltered")}
+          </Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={styles.queueListWrap}>
+        {filteredHistoryItems.map((item) => {
+          const itemKey = makeEvolutionItemKey(item.hostId, item.proposalId);
+          const isActive = activeHistoryKey === itemKey;
+          const riskColor = resolveEvolutionRiskColor(item.riskTier, theme);
+          const statusMeta = resolveEvolutionHistoryStatusMeta(item.status, theme, t);
+          const actorLabel =
+            item.status === "rolled_back"
+              ? (item.rolledBackByMemberId ?? item.decidedByMemberId ?? "—")
+              : (item.decidedByMemberId ?? "—");
+          const timeIso = item.rolledBackAt ?? item.decidedAt ?? item.createdAt;
+          const hasConflict = itemKey in rollbackConflictsByKey;
+
+          return (
+            <Pressable
+              key={`hist:${itemKey}`}
+              testID={`bot-learning-history-open-${item.proposalId}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isActive }}
+              onPress={() => setActiveHistoryKey(itemKey)}
+              style={[
+                styles.queueRow,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: isActive ? theme.colors.surface2 : theme.colors.surface1,
+                  borderLeftWidth: 3,
+                  borderLeftColor: riskColor,
+                  borderBottomColor: theme.colors.border,
+                },
+              ]}
+            >
+              <View style={styles.queueRowMain}>
+                <View style={styles.queueRowTop}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.queueTitle, { color: theme.colors.foreground }]}
+                  >
+                    {item.title}
+                  </Text>
+                  <View
+                    testID={`bot-learning-history-status-pill-${item.proposalId}`}
+                    style={[
+                      styles.statePill,
+                      { backgroundColor: withColorAlpha(statusMeta.color, 0.16) },
+                    ]}
+                  >
+                    <Text style={{ color: statusMeta.color, fontSize: 10, fontWeight: "600" }}>
+                      {statusMeta.label}
+                    </Text>
+                  </View>
+                  {item.canRollback ? (
+                    <View
+                      style={[
+                        styles.statePill,
+                        { backgroundColor: withColorAlpha(theme.colors.accent, 0.14) },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                        {t("bots.learningHistorySnapshotChip")}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {hasConflict ? (
+                    <View
+                      style={[
+                        styles.statePill,
+                        { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.16) },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: theme.colors.statusDanger,
+                          fontSize: 10,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {t("bots.learningConflictConflicted")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <View style={styles.queueRowMeta}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {item.botName}
+                    {showHostTag ? ` · ${item.hostId}` : ""} · {item.relPath}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 10, flexShrink: 0 }}
+                  >
+                    {actorLabel} · {formatShortTimestamp(timeIso)}
+                  </Text>
+                </View>
+
+                {item.decisionNote ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {item.decisionNote}
+                  </Text>
+                ) : null}
+              </View>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
+
+  const renderActiveHistoryDetailPane = () => {
+    if (!activeHistoryItem) {
+      return (
+        <View
+          testID="bot-learning-history-detail-empty"
+          style={[styles.detailEmptyCard, { backgroundColor: theme.colors.surface1 }]}
+        >
+          <Icon name="Clock" size={18} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>
+            {t("bots.learningHistoryDetailEmptySelection")}
+          </Text>
+        </View>
+      );
+    }
+
+    const itemKey = makeEvolutionItemKey(activeHistoryItem.hostId, activeHistoryItem.proposalId);
+    return (
+      <BotEvolutionHistoryDetailPane
+        key={itemKey}
+        theme={theme}
+        item={activeHistoryItem}
+        canMutate={Boolean(effectiveActorMemberId)}
+        busy={busyKey !== null}
+        showHostTag={showHostTag}
+        conflictDetail={rollbackConflictsByKey[itemKey] ?? null}
+        onRequestRollback={handleOpenRollbackModal}
+        onOpenBotWorkbench={(targetItem) =>
+          openHostBotWorkbench({
+            hostId: targetItem.hostId,
+            botId: targetItem.botId,
+            ...(targetItem.botName?.trim() ? { botName: targetItem.botName.trim() } : {}),
+            ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+          })
+        }
+        onOpenSourceThread={(targetItem) => {
+          if (!targetItem.sourceThreadId) return;
+          openHostBotWorkbench({
+            hostId: targetItem.hostId,
+            botId: targetItem.botId,
+            ...(targetItem.botName?.trim() ? { botName: targetItem.botName.trim() } : {}),
+            threadId: targetItem.sourceThreadId,
+            ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+          });
+        }}
+        onOpenSourceTask={(targetItem) => {
+          if (!targetItem.sourceTaskId) return;
+          openHostBotTasks({
+            hostId: targetItem.hostId,
+            botId: targetItem.botId,
+            focusTaskId: targetItem.sourceTaskId,
+            ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+          });
+        }}
+      />
+    );
+  };
+
   const renderActiveDetailPane = () => {
     if (!activeItem) {
       return (
@@ -1984,8 +2990,224 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
           </View>
         </Modal.Content>
       </Modal>
+
+      {/* Rollback Confirmation & CAS Conflict Degradation Modal */}
+      <Modal
+        open={rollbackModalItem !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            handleCloseRollbackModal();
+          }
+        }}
+        title={
+          rollbackConflictModalDetail
+            ? t("bots.learningRollbackConflictTitle")
+            : t("bots.learningRollbackModalTitle")
+        }
+        icon={
+          <Icon
+            name={rollbackConflictModalDetail ? "AlertTriangle" : "RotateCcw"}
+            size={16}
+            color={
+              rollbackConflictModalDetail ? theme.colors.statusDanger : theme.colors.statusWarning
+            }
+          />
+        }
+      >
+        <Modal.Content>
+          {rollbackModalItem && rollbackConflictModalDetail ? (
+            <View testID="bot-learning-rollback-conflict-view" style={styles.modalBody}>
+              <View
+                style={[
+                  styles.conflictAlertBox,
+                  {
+                    backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.1),
+                    borderLeftWidth: 3,
+                    borderLeftColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.statusDanger,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {rollbackConflictModalDetail.relPath}
+                </Text>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17 }}>
+                  {rollbackConflictModalDetail.currentExisted
+                    ? t("bots.learningRollbackConflictModifiedDesc", {
+                        path: rollbackConflictModalDetail.relPath,
+                      })
+                    : t("bots.learningRollbackConflictDeletedDesc", {
+                        path: rollbackConflictModalDetail.relPath,
+                      })}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  reason: {rollbackConflictModalDetail.reason}
+                  {rollbackConflictModalDetail.appliedContentSha256
+                    ? ` · applied: ${rollbackConflictModalDetail.appliedContentSha256.slice(0, 12)}`
+                    : ""}
+                  {" · "}
+                  {rollbackConflictModalDetail.currentExisted
+                    ? `disk: ${rollbackConflictModalDetail.currentSha256.slice(0, 12)}`
+                    : t("bots.learningRollbackDiskMissing")}
+                </Text>
+              </View>
+
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {t("bots.learningRollbackConflictGuidance")}
+              </Text>
+
+              <View style={styles.conflictPreviewSection}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                  {t("bots.learningLatestBaselineHeading")}
+                </Text>
+                <View
+                  testID="bot-learning-rollback-conflict-disk-content"
+                  style={[
+                    styles.conflictDiskBox,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text selectable style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                    {rollbackConflictModalDetail.currentExisted
+                      ? rollbackConflictModalDetail.currentMarkdown
+                      : t("bots.learningRollbackDiskMissing")}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.conflictPreviewSection}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                  {t("bots.learningRollbackConflictDiffHeading")}
+                </Text>
+                <EvolutionDiffLinesView
+                  theme={theme}
+                  testIdPrefix="bot-learning-rollback-modal-diff"
+                  proposalId={rollbackModalItem.proposalId}
+                  diffLines={computeProposalLineDiff(
+                    rollbackModalItem.proposedMarkdown,
+                    rollbackConflictModalDetail.currentMarkdown,
+                  )}
+                />
+              </View>
+
+              <View style={styles.modalActions}>
+                <Pressable
+                  testID="bot-learning-rollback-conflict-open-bot-btn"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    const target = rollbackModalItem;
+                    handleCloseRollbackModal();
+                    openHostBotWorkbench({
+                      hostId: target.hostId,
+                      botId: target.botId,
+                      ...(target.botName?.trim() ? { botName: target.botName.trim() } : {}),
+                      ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+                    });
+                  }}
+                  style={[styles.modalCancelBtn, { backgroundColor: theme.colors.surface1 }]}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "500" }}>
+                    {t("bots.learningOpenBotAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="bot-learning-rollback-conflict-close-btn"
+                  accessibilityRole="button"
+                  onPress={handleCloseRollbackModal}
+                  style={[styles.modalConfirmBtn, { backgroundColor: theme.colors.surface2 }]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    {t("bots.cancelAction")}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+          {rollbackModalItem && !rollbackConflictModalDetail ? (
+            <View testID="bot-learning-rollback-confirm-view" style={styles.modalBody}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                {rollbackModalItem.botName} · {rollbackModalItem.title}
+              </Text>
+              <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                {rollbackModalItem.relPath}
+                {rollbackModalItem.appliedContentSha256
+                  ? ` (sha256: ${rollbackModalItem.appliedContentSha256.slice(0, 12)})`
+                  : ""}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {rollbackModalItem.preApplyExisted === false
+                  ? t("bots.learningRollbackConfirmDeleteDesc", {
+                      path: rollbackModalItem.relPath,
+                    })
+                  : t("bots.learningRollbackConfirmRestoreDesc", {
+                      path: rollbackModalItem.relPath,
+                    })}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.learningRollbackAuditNotice")}
+              </Text>
+              <TextInput
+                testID="bot-learning-rollback-note-input"
+                multiline
+                value={rollbackNote}
+                onChangeText={setRollbackNote}
+                placeholder={t("bots.learningRollbackNotePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.modalNoteInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              />
+              <View style={styles.modalActions}>
+                <Pressable
+                  testID="bot-learning-rollback-cancel-btn"
+                  accessibilityRole="button"
+                  onPress={handleCloseRollbackModal}
+                  style={[styles.modalCancelBtn, { backgroundColor: theme.colors.surface1 }]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {t("bots.cancelAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="bot-learning-rollback-confirm-btn"
+                  accessibilityRole="button"
+                  disabled={busyKey !== null}
+                  onPress={() => void handleConfirmRollback()}
+                  style={[
+                    styles.modalConfirmBtn,
+                    {
+                      backgroundColor: theme.colors.statusWarning,
+                      opacity: busyKey !== null ? 0.55 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: warningFg, fontSize: 12, fontWeight: "600" }}>
+                    {t("bots.learningRollbackConfirmAction")}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
     </>
   );
+
+  const activeLoading = centerMode === "history" ? historyLoading : loading;
+  const activeScopedTotal = centerMode === "history" ? rawHistoryItems.length : allItems.length;
 
   return (
     <View
@@ -2006,25 +3228,91 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
           <Text numberOfLines={1} style={[styles.title, { color: theme.colors.foreground }]}>
             {t("bots.learningTabTitle")}
           </Text>
+
           <View
-            testID="bot-learning-pending-badge"
-            style={[
-              styles.countBadge,
-              {
-                backgroundColor:
-                  scopedItems.length > 0 ? theme.colors.statusDanger : theme.colors.surface0,
-              },
-            ]}
+            testID="bot-learning-mode-switch"
+            style={[styles.modeSwitch, { backgroundColor: theme.colors.surface0 }]}
           >
-            <Text
-              style={{
-                color: scopedItems.length > 0 ? dangerFg : theme.colors.foregroundMuted,
-                fontSize: 11,
-                fontWeight: "600",
-              }}
+            <Pressable
+              testID="bot-learning-tab-pending"
+              accessibilityRole="button"
+              accessibilityState={{ selected: centerMode === "pending" }}
+              onPress={() => setCenterMode("pending")}
+              style={[
+                styles.modeSwitchBtn,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: centerMode === "pending" ? theme.colors.surface2 : "transparent",
+                },
+              ]}
             >
-              {String(scopedItems.length)}
-            </Text>
+              <Text
+                style={{
+                  color:
+                    centerMode === "pending"
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: centerMode === "pending" ? "600" : "400",
+                }}
+              >
+                {t("bots.learningModePending")}
+              </Text>
+              <View
+                testID="bot-learning-pending-badge"
+                style={[
+                  styles.countBadge,
+                  {
+                    backgroundColor:
+                      scopedItems.length > 0 ? theme.colors.statusDanger : theme.colors.surface1,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: scopedItems.length > 0 ? dangerFg : theme.colors.foregroundMuted,
+                    fontSize: 10,
+                    fontWeight: "600",
+                  }}
+                >
+                  {String(scopedItems.length)}
+                </Text>
+              </View>
+            </Pressable>
+
+            <Pressable
+              testID="bot-learning-tab-history"
+              accessibilityRole="button"
+              accessibilityState={{ selected: centerMode === "history" }}
+              onPress={() => setCenterMode("history")}
+              style={[
+                styles.modeSwitchBtn,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: centerMode === "history" ? theme.colors.surface2 : "transparent",
+                },
+              ]}
+            >
+              <Icon
+                name="Clock"
+                size={11}
+                color={
+                  centerMode === "history" ? theme.colors.accent : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={{
+                  color:
+                    centerMode === "history"
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: centerMode === "history" ? "600" : "400",
+                }}
+              >
+                {t("bots.learningModeHistory")}
+              </Text>
+            </Pressable>
           </View>
 
           {scopeBotId ? (
@@ -2046,6 +3334,8 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
                   setScopeHostId(null);
                   setBotFilter(null);
                   setHostFilter(null);
+                  setHistoryBotFilter(null);
+                  setHistoryHostFilter(null);
                 }}
                 style={[
                   styles.scopeAllBtn,
@@ -2054,7 +3344,9 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
                 ]}
               >
                 <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                  {t("bots.learningViewAllBotsAction", { count: allItems.length })}
+                  {centerMode === "history"
+                    ? t("bots.learningHistoryViewAllBotsAction")
+                    : t("bots.learningViewAllBotsAction", { count: activeScopedTotal })}
                 </Text>
               </Pressable>
             </View>
@@ -2065,17 +3357,21 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
           testID="bot-learning-refresh"
           accessibilityRole="button"
           accessibilityLabel={t("bots.learningRefreshAction")}
-          disabled={loading}
+          disabled={activeLoading}
           onPress={() => {
-            if (loading) return;
-            void reload();
+            if (activeLoading) return;
+            if (centerMode === "history") {
+              void reloadHistory();
+            } else {
+              void reload();
+            }
           }}
           style={[
             styles.refreshBtn,
             webNoOutlineStyle,
             {
               backgroundColor: theme.colors.surface0,
-              opacity: loading ? 0.55 : 1,
+              opacity: activeLoading ? 0.55 : 1,
             },
           ]}
         >
@@ -2089,7 +3385,92 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       </View>
 
       {/* Main Split or Drilldown Body */}
-      {layoutMode === "split" ? (
+      {centerMode === "history" && layoutMode === "split" ? (
+        <View testID="bot-learning-history-split-layout" style={styles.splitRoot}>
+          <View
+            testID="bot-learning-history-master-pane"
+            style={[
+              styles.splitMasterPane,
+              {
+                borderRightColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          >
+            {renderHistoryFilterControls()}
+            <ScrollView
+              style={styles.flexScroll}
+              contentContainerStyle={styles.masterScrollContent}
+            >
+              {renderHistoryQueueList()}
+            </ScrollView>
+          </View>
+          <View
+            testID="bot-learning-history-detail-pane"
+            style={[styles.splitDetailPane, { backgroundColor: theme.colors.surface0 }]}
+          >
+            <ScrollView
+              style={styles.flexScroll}
+              contentContainerStyle={styles.detailScrollContent}
+            >
+              {renderActiveHistoryDetailPane()}
+            </ScrollView>
+          </View>
+        </View>
+      ) : null}
+      {centerMode === "history" && layoutMode !== "split" ? (
+        <View testID="bot-learning-history-drilldown-layout" style={styles.drilldownRoot}>
+          {activeHistoryItem ? (
+            <>
+              <View
+                testID="bot-learning-history-drilldown-header"
+                style={[
+                  styles.drilldownHeader,
+                  {
+                    borderBottomColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              >
+                <Pressable
+                  testID="bot-learning-history-drilldown-back-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("bots.learningBackToListAction")}
+                  hitSlop={6}
+                  onPress={() => setActiveHistoryKey(null)}
+                  style={[
+                    styles.drilldownBackBtn,
+                    webNoOutlineStyle,
+                    { backgroundColor: theme.colors.surface0 },
+                  ]}
+                >
+                  <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                    {t("bots.learningBackToListAction")}
+                  </Text>
+                </Pressable>
+              </View>
+              <ScrollView
+                style={styles.flexScroll}
+                contentContainerStyle={styles.detailScrollContent}
+              >
+                {renderActiveHistoryDetailPane()}
+              </ScrollView>
+            </>
+          ) : (
+            <>
+              {renderHistoryFilterControls()}
+              <ScrollView
+                style={styles.flexScroll}
+                contentContainerStyle={styles.masterScrollContent}
+              >
+                {renderHistoryQueueList()}
+              </ScrollView>
+            </>
+          )}
+        </View>
+      ) : null}
+      {centerMode === "pending" && layoutMode === "split" ? (
         <View testID="bot-learning-split-layout" style={styles.splitRoot}>
           <View
             testID="bot-learning-master-pane"
@@ -2122,7 +3503,8 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
             </ScrollView>
           </View>
         </View>
-      ) : (
+      ) : null}
+      {centerMode === "pending" && layoutMode !== "split" ? (
         <View testID="bot-learning-drilldown-layout" style={styles.drilldownRoot}>
           {activeItem ? (
             <>
@@ -2174,7 +3556,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
             </>
           )}
         </View>
-      )}
+      ) : null}
 
       {renderModals()}
     </View>
@@ -2207,10 +3589,53 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "600",
   },
+  modeSwitch: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 6,
+    padding: 2,
+    gap: 2,
+  },
+  modeSwitchBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderRadius: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
   countBadge: {
     borderRadius: 999,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6,
     paddingVertical: 1,
+  },
+  customRangeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  customDateInput: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    fontSize: 11,
+  },
+  conflictAlertBox: {
+    borderRadius: 6,
+    padding: 10,
+    gap: 4,
+  },
+  conflictPreviewSection: {
+    gap: 4,
+  },
+  conflictDiskBox: {
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 8,
+    maxHeight: 160,
   },
   scopeWrap: {
     flexDirection: "row",

@@ -540,6 +540,8 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     await callRpc(teamCollabWorkspaceAssignRpc, {
       workspaceId: "wks_handoff",
       memberId: "bob",
+      handoffFromMemberId: "alice",
+      confirmed: true,
     });
     expect(wsMetadata[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({ id: "bob" });
     expect(reloadCalls).toBe(reloadsBeforeReassign);

@@ -4,7 +4,7 @@ import type {
   PluginHookResult,
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
-import type { AttributionGuard } from "./attribution-guard.js";
+import type { AttributionGuard, ManagedBotPermissionActorInfo } from "./attribution-guard.js";
 import {
   buildBotPromptInstructions,
   BotMemoryStore,
@@ -77,7 +77,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
-import { normalizeHubBaseUrl } from "../shared/bots.js";
+import { isManagedBotDirectory, normalizeHubBaseUrl } from "../shared/bots.js";
 import {
   extractMessageText,
   readTimelineEntries,
@@ -137,6 +137,7 @@ import {
   shouldSyncBotThreadMode,
   sortPendingEvolutionItems,
   splitBotProviderSpec,
+  SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
@@ -9092,6 +9093,106 @@ export class BotRuntime {
     return { settledRunId: matched.runId, notified: res.notified };
   }
 
+  private isScheduledRunContext(
+    sourceThread: BotThreadSummary | null,
+    threadId: string | null,
+    agentId: string | null,
+  ): boolean {
+    if (sourceThread && resolveBotThreadKind(sourceThread) === "schedule") {
+      return true;
+    }
+    if (threadId && (threadId.startsWith("thr_sched") || threadId.startsWith("thr_evt"))) {
+      return true;
+    }
+    if (agentId) {
+      this.ensureActiveRunTargetsHydrated(Date.now());
+      if (this.activeRunAgentIds.has(agentId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private resolveEffectiveTriggeredByMemberId(
+    bot: BotDefinition,
+    sourceThread: BotThreadSummary | null,
+    threadId: string | null,
+    agentId: string | null,
+  ): { triggeredByMemberId: string | null; isScheduledRun: boolean } {
+    const isScheduledRun = this.isScheduledRunContext(sourceThread, threadId, agentId);
+    if (isScheduledRun) {
+      return { triggeredByMemberId: null, isScheduledRun: true };
+    }
+    const threadCreator = sourceThread?.createdByMemberId?.trim() || null;
+    const validThreadCreator =
+      threadCreator && threadCreator !== SYSTEM_BOT_MEMBER_ID ? threadCreator : null;
+    if (bot.scope === "team") {
+      // Option A: team bots ONLY use triggeredByMemberId; NEVER fall back to bot.ownerMemberId.
+      return { triggeredByMemberId: validThreadCreator, isScheduledRun: false };
+    }
+    const ownerId = bot.ownerMemberId?.trim() || null;
+    const validOwner = ownerId && ownerId !== SYSTEM_BOT_MEMBER_ID ? ownerId : null;
+    return { triggeredByMemberId: validThreadCreator ?? validOwner, isScheduledRun: false };
+  }
+
+  resolvePermissionActorInfo(params: {
+    agentId: string;
+    metadata?: Readonly<Record<string, unknown>> | null;
+    cwd?: string | null;
+  }): ManagedBotPermissionActorInfo | null {
+    const botMeta = parseManagedBotMetadata(params.metadata);
+    let botId = botMeta?.botId ?? null;
+    if (!botId && params.cwd && isManagedBotDirectory(params.cwd)) {
+      const normalized = params.cwd.replaceAll("\\", "/").replace(/\/+$/, "");
+      const match = /\/bots\/([^/]+)(?:\/|$)/.exec(normalized);
+      if (match?.[1]) {
+        botId = match[1];
+      }
+    }
+    if (!botId) {
+      return null;
+    }
+    const bot = this.botStore.getBot(botId);
+    const threadId =
+      botMeta?.threadId ??
+      (params.agentId
+        ? (this.memoryStore.getThreadByAgentId(params.agentId)?.threadId ?? null)
+        : null);
+    const sourceThread = threadId ? this.memoryStore.getThread(threadId) : null;
+    if (bot) {
+      const { triggeredByMemberId, isScheduledRun } = this.resolveEffectiveTriggeredByMemberId(
+        bot,
+        sourceThread,
+        threadId,
+        params.agentId || null,
+      );
+      return {
+        botId: bot.id,
+        botScope: bot.scope,
+        ownerMemberId: bot.ownerMemberId?.trim() || null,
+        triggeredByMemberId,
+        isScheduledRun,
+      };
+    }
+    const isScheduledRun = this.isScheduledRunContext(
+      sourceThread,
+      threadId,
+      params.agentId || null,
+    );
+    const threadCreator = sourceThread?.createdByMemberId?.trim() || null;
+    const triggeredByMemberId =
+      !isScheduledRun && threadCreator && threadCreator !== SYSTEM_BOT_MEMBER_ID
+        ? threadCreator
+        : null;
+    return {
+      botId,
+      botScope: botMeta?.scope ?? null,
+      ownerMemberId: null,
+      triggeredByMemberId,
+      isScheduledRun,
+    };
+  }
+
   async handleScheduledRunPermissionRequested(
     botAgentId: string,
     summary?: string | null,
@@ -10068,10 +10169,12 @@ export class BotRuntime {
       : [];
 
     const sourceThread = sourceThreadId ? this.memoryStore.getThread(sourceThreadId) : null;
-    const triggeredByMemberId =
-      bot.scope === "team"
-        ? sourceThread?.createdByMemberId?.trim() || null
-        : bot.ownerMemberId?.trim() || null;
+    const { triggeredByMemberId } = this.resolveEffectiveTriggeredByMemberId(
+      bot,
+      sourceThread,
+      sourceThreadId,
+      reqAgentId,
+    );
 
     const builtinTools = allowTools
       ? createBotBuiltinTools({
@@ -10162,24 +10265,32 @@ export class BotRuntime {
           requestMcpServers: allowMcp ? payload.request.mcpServers : undefined,
         });
         if (requestedScopes.length > 0) {
-          const leaseMemberId = (
-            bot.scope === "team" ? (triggeredByMemberId ?? bot.ownerMemberId) : bot.ownerMemberId
-          ).trim();
+          // Option A: team bots and unattended scheduled runs MUST use triggeredByMemberId only; NEVER fall back to bot.ownerMemberId.
+          const leaseMemberId = (triggeredByMemberId ?? "").trim();
           const maxCostUsd =
             bot.guardrails.dailyBudgetUsd > 0 ? Math.min(1000, bot.guardrails.dailyBudgetUsd) : 5;
           let leaseResult: HubLeaseResult;
-          try {
-            leaseResult = await this.hubLeaseBroker.resolveLease({
-              hubBinding: bot.hubBinding,
-              botId: bot.id,
-              memberId: leaseMemberId,
-              hostId: this.getHostId(),
-              scopes: requestedScopes,
-              maxCostUsd,
-              purpose: "agent.open.before",
-            });
-          } catch {
-            leaseResult = { status: "error", code: "LEASE_RESOLVE_EXCEPTION" };
+          if (!leaseMemberId) {
+            leaseResult = {
+              status: "denied",
+              code: "MISSING_TRIGGERED_BY_MEMBER",
+              message:
+                "Team bot or unattended scheduled run requires an explicit triggering member (triggeredByMemberId); ownerMemberId fallback is disabled.",
+            };
+          } else {
+            try {
+              leaseResult = await this.hubLeaseBroker.resolveLease({
+                hubBinding: bot.hubBinding,
+                botId: bot.id,
+                memberId: leaseMemberId,
+                hostId: this.getHostId(),
+                scopes: requestedScopes,
+                maxCostUsd,
+                purpose: "agent.open.before",
+              });
+            } catch {
+              leaseResult = { status: "error", code: "LEASE_RESOLVE_EXCEPTION" };
+            }
           }
           if (leaseResult.status === "active") {
             if (allowMcp && nextMcpServers) {

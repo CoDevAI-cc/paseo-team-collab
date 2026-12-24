@@ -9,6 +9,11 @@ import type {
   PluginHookResult,
 } from "@getpaseo/plugin/server";
 import {
+  isManagedBotDirectory,
+  isManagedBotMetadata,
+  parseManagedBotMetadata,
+} from "../shared/bots.js";
+import {
   createSystemBotOwnerMetadata,
   formatTeamWorkspaceLabel,
   isInternalBotWorkspaceRecord,
@@ -47,6 +52,8 @@ type PaseoApiType = PluginHandlerContext["paseo"];
 type PermissionRequestType = PluginHookPayload<"agent.permission.before">["request"];
 
 export const MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS = 400;
+export const DEFAULT_GITEA_STRICT_HOST = "git.ezcloud.cc";
+export const TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY = "team-collab.bot-triggered-by" as const;
 
 export interface PermissionHookBlockingDecision {
   type: "deny";
@@ -56,6 +63,72 @@ export interface PermissionHookBlockingDecision {
 export interface HandleAgentPermissionBeforeOptions {
   blockingDecision?: boolean;
   refreshTimeoutMs?: number;
+}
+
+export interface ManagedBotPermissionActorInfo {
+  botId: string;
+  botScope: "personal" | "team" | null;
+  ownerMemberId: string | null;
+  triggeredByMemberId: string | null;
+  isScheduledRun: boolean;
+}
+
+export interface GiteaLeaseVerificationContext {
+  actorMemberId: string;
+  workspaceOwnerId: string;
+  hubUserId: number;
+  workspaceId: string | null;
+  cwd: string | null;
+  targetHost: string;
+  command: string;
+  agentId: string;
+}
+
+export type GiteaLeaseVerificationResult =
+  | { ok: true; leaseId?: string; leaseMemberUserId?: number }
+  | { ok: false; code: string; message: string };
+
+export type GiteaLeaseVerifier = (
+  context: GiteaLeaseVerificationContext,
+) => Promise<GiteaLeaseVerificationResult> | GiteaLeaseVerificationResult;
+
+export type PermissionGuardDenyReason =
+  | "migrated"
+  | "unclaimed"
+  | "shared_main_checkout"
+  | "gitea_missing_trigger"
+  | "gitea_system_bot_forbidden"
+  | "gitea_actor_owner_mismatch"
+  | "gitea_identity_missing"
+  | "gitea_hub_user_unbound"
+  | "gitea_git_identity_mismatch"
+  | "gitea_lease_invalid"
+  | "gitea_lease_user_mismatch";
+
+export interface InlineGitAuthorOverrides {
+  authorName?: string;
+  authorEmail?: string;
+  committerName?: string;
+  committerEmail?: string;
+  configUserName?: string;
+  configUserEmail?: string;
+  authorFlagName?: string;
+  authorFlagEmail?: string;
+  forbiddenConfigEnvVars?: string[];
+  forbiddenConfigOverrides?: string[];
+  mutatedConfigKeys?: string[];
+}
+
+export interface ProtectedGitWriteInspection {
+  isProtected: boolean;
+  hasGitCommit: boolean;
+  hasGitPush: boolean;
+  hasGtWrite: boolean;
+  hasTeaWrite: boolean;
+  hasGhWrite: boolean;
+  targetDirs: string[];
+  explicitHosts: string[];
+  inlineOverrides: InlineGitAuthorOverrides;
 }
 
 interface WorkspaceLookupOptions {
@@ -536,20 +609,438 @@ function unwrapCommandPrefix(
   return { nextIdx: idx, matchedRecursive: false, skipSegment: false };
 }
 
-export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boolean {
+const GT_WRITE_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pr: new Set([
+    "create",
+    "new",
+    "merge",
+    "close",
+    "reopen",
+    "edit",
+    "comment",
+    "review",
+    "approve",
+    "request-changes",
+  ]),
+  issue: new Set(["create", "new", "close", "reopen", "edit", "comment"]),
+  issues: new Set(["create", "new", "close", "reopen", "edit", "comment"]),
+  release: new Set(["create", "delete", "edit"]),
+  releases: new Set(["create", "delete", "edit"]),
+  repo: new Set(["create", "delete", "fork"]),
+  repos: new Set(["create", "delete", "fork"]),
+};
+
+const TEA_WRITE_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pr: new Set([
+    "create",
+    "merge",
+    "close",
+    "reopen",
+    "approve",
+    "reject",
+    "review",
+    "comment",
+    "edit",
+  ]),
+  pull: new Set([
+    "create",
+    "merge",
+    "close",
+    "reopen",
+    "approve",
+    "reject",
+    "review",
+    "comment",
+    "edit",
+  ]),
+  pulls: new Set([
+    "create",
+    "merge",
+    "close",
+    "reopen",
+    "approve",
+    "reject",
+    "review",
+    "comment",
+    "edit",
+  ]),
+  issue: new Set(["create", "close", "reopen", "edit", "comment"]),
+  issues: new Set(["create", "close", "reopen", "edit", "comment"]),
+  release: new Set(["create", "delete", "edit"]),
+  releases: new Set(["create", "delete", "edit"]),
+  repo: new Set(["create", "delete", "fork"]),
+  repos: new Set(["create", "delete", "fork"]),
+  milestone: new Set(["create", "close", "reopen", "delete"]),
+  milestones: new Set(["create", "close", "reopen", "delete"]),
+  label: new Set(["create", "delete", "update"]),
+  labels: new Set(["create", "delete", "update"]),
+};
+
+function normalizeHostnameToken(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsedHttp = parseGiteaEndpoint(trimmed);
+  if (parsedHttp?.hostname) {
+    return parsedHttp.hostname.toLowerCase();
+  }
+  const scpMatch = /^(?:[^@\s/:]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::(\d+))?:[^\s]+$/.exec(
+    trimmed,
+  );
+  if (scpMatch?.[1]) {
+    return scpMatch[1].toLowerCase();
+  }
+  const sshUrlMatch = /^ssh:\/\/(?:[^@\s/]+@)?([A-Za-z0-9.-]+)(?::\d+)?\//i.exec(trimmed);
+  if (sshUrlMatch?.[1]) {
+    return sshUrlMatch[1].toLowerCase();
+  }
+  const hostPathMatch = /^([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?\/[^/\s]+\/[^/\s]+$/.exec(trimmed);
+  if (hostPathMatch?.[1]) {
+    return hostPathMatch[1].toLowerCase();
+  }
+  if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?$/.test(trimmed)) {
+    return trimmed.replace(/:\d+$/, "").toLowerCase();
+  }
+  return null;
+}
+
+function isGitHubHostName(hostname: string | null | undefined): boolean {
+  if (!hostname) return false;
+  const bare = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+  return bare === "github.com" || bare.endsWith(".github.com");
+}
+
+function pushUniqueOverride(list: string[] | undefined, value: string): string[] {
+  const next = list ? [...list] : [];
+  if (!next.includes(value)) {
+    next.push(value);
+  }
+  return next;
+}
+
+const GIT_CONFIG_READONLY_FLAGS = new Set([
+  "--get",
+  "--get-all",
+  "--get-regexp",
+  "--get-urlmatch",
+  "-l",
+  "--list",
+  "--get-color",
+  "--get-colorbool",
+  "-h",
+  "--help",
+]);
+
+const GIT_CONFIG_FLAGS_WITH_VALUE = new Set([
+  "-f",
+  "--file",
+  "--blob",
+  "--type",
+  "--default",
+  "--expiry-date",
+  "--value",
+  "--comment",
+]);
+
+const GIT_CONFIG_WRITE_FLAGS = new Set([
+  "--add",
+  "--replace-all",
+  "--unset",
+  "--unset-all",
+  "--remove-section",
+  "--rename-section",
+  "-e",
+  "--edit",
+]);
+
+function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
+  const key = rawKey.trim().toLowerCase();
+  if (!key) return false;
+  return (
+    key === "user" ||
+    key === "user.name" ||
+    key === "user.email" ||
+    key.startsWith("user.") ||
+    key === "include" ||
+    key.startsWith("include.") ||
+    key.startsWith("includeif.") ||
+    key === "credential" ||
+    key.startsWith("credential.") ||
+    key === "extensions.worktreeconfig" ||
+    key === "core.sshcommand" ||
+    key === "core.hookspath" ||
+    key === "core.editor" ||
+    key === "core.askpass" ||
+    key === "core.gitproxy" ||
+    key === "alias" ||
+    key.startsWith("alias.") ||
+    key === "url" ||
+    key.startsWith("url.") ||
+    key === "remote" ||
+    key.startsWith("remote.") ||
+    key === "http" ||
+    key.startsWith("http.")
+  );
+}
+
+function inspectGitConfigMutation(
+  subArgs: readonly string[],
+  inlineOverrides: InlineGitAuthorOverrides,
+): void {
+  let hasWriteFlag = false;
+  let hasEditFlag = false;
+  let endOfFlags = false;
+  const positional: string[] = [];
+
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const a = subArgs[i];
+    if (!endOfFlags && a === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && a.startsWith("-")) {
+      const flagName = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+      if (GIT_CONFIG_READONLY_FLAGS.has(flagName)) {
+        return;
+      }
+      if (GIT_CONFIG_WRITE_FLAGS.has(flagName)) {
+        hasWriteFlag = true;
+        if (flagName === "-e" || flagName === "--edit") {
+          hasEditFlag = true;
+        }
+      }
+      if (!a.includes("=") && GIT_CONFIG_FLAGS_WITH_VALUE.has(flagName)) {
+        i += 1;
+      }
+      continue;
+    }
+    positional.push(a);
+  }
+
+  if (hasEditFlag) {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+      inlineOverrides.mutatedConfigKeys,
+      "--edit",
+    );
+    return;
+  }
+
+  if (positional.length === 0) {
+    return;
+  }
+
+  let keyIdx = 0;
+  let isModernWriteSubcmd = false;
+  const firstLower = positional[0].toLowerCase();
+  if (firstLower === "get" || firstLower === "list") {
+    return;
+  }
+  if (
+    firstLower === "set" ||
+    firstLower === "unset" ||
+    firstLower === "remove-section" ||
+    firstLower === "rename-section"
+  ) {
+    isModernWriteSubcmd = true;
+    keyIdx = 1;
+  } else if (firstLower === "edit") {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+      inlineOverrides.mutatedConfigKeys,
+      "edit",
+    );
+    return;
+  }
+
+  const remaining = positional.slice(keyIdx);
+  if (remaining.length === 0) {
+    return;
+  }
+  const isWrite = hasWriteFlag || isModernWriteSubcmd || remaining.length >= 2;
+  if (!isWrite) {
+    return;
+  }
+  const key = remaining[0].trim().toLowerCase();
+  if (isSensitiveGitIdentityConfigKey(key)) {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(inlineOverrides.mutatedConfigKeys, key);
+  }
+}
+
+function recordEnvAssignment(
+  token: string,
+  inlineOverrides: InlineGitAuthorOverrides,
+  explicitHosts: string[],
+): void {
+  const eqIdx = token.indexOf("=");
+  if (eqIdx <= 0) return;
+  const key = token.slice(0, eqIdx);
+  const val = token.slice(eqIdx + 1);
+  if (key === "GIT_AUTHOR_NAME") inlineOverrides.authorName = val;
+  else if (key === "GIT_AUTHOR_EMAIL") inlineOverrides.authorEmail = val;
+  else if (key === "GIT_COMMITTER_NAME") inlineOverrides.committerName = val;
+  else if (key === "GIT_COMMITTER_EMAIL") inlineOverrides.committerEmail = val;
+  else if (key === "GIT_CONFIG" || key.startsWith("GIT_CONFIG_")) {
+    inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
+      inlineOverrides.forbiddenConfigEnvVars,
+      key,
+    );
+  } else if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST") {
+    const host = normalizeHostnameToken(val);
+    if (host && !explicitHosts.includes(host)) {
+      explicitHosts.push(host);
+    }
+  }
+}
+
+function parseGitAuthorFlagValue(raw: string, inlineOverrides: InlineGitAuthorOverrides): void {
+  const trimmed = raw.trim();
+  const angleMatch = /^(.*?)<([^>]+)>$/.exec(trimmed);
+  if (angleMatch) {
+    const namePart = angleMatch[1].trim();
+    const emailPart = angleMatch[2].trim();
+    if (namePart) inlineOverrides.authorFlagName = namePart;
+    if (emailPart) inlineOverrides.authorFlagEmail = emailPart;
+    return;
+  }
+  if (trimmed.includes("@")) {
+    inlineOverrides.authorFlagEmail = trimmed;
+  } else if (trimmed) {
+    inlineOverrides.authorFlagName = trimmed;
+  }
+}
+
+function parseGitConfigOverrideArg(raw: string, inlineOverrides: InlineGitAuthorOverrides): void {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  const eqIdx = trimmed.indexOf("=");
+  const key = (eqIdx > 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().toLowerCase();
+  if (eqIdx > 0 && key === "user.name") {
+    inlineOverrides.configUserName = trimmed.slice(eqIdx + 1);
+    return;
+  }
+  if (eqIdx > 0 && key === "user.email") {
+    inlineOverrides.configUserEmail = trimmed.slice(eqIdx + 1);
+    return;
+  }
+  inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+    inlineOverrides.forbiddenConfigOverrides,
+    key || trimmed,
+  );
+}
+
+function mergeProtectedGitWriteInspection(
+  target: ProtectedGitWriteInspection,
+  source: ProtectedGitWriteInspection,
+): void {
+  if (source.isProtected) target.isProtected = true;
+  if (source.hasGitCommit) target.hasGitCommit = true;
+  if (source.hasGitPush) target.hasGitPush = true;
+  if (source.hasGtWrite) target.hasGtWrite = true;
+  if (source.hasTeaWrite) target.hasTeaWrite = true;
+  if (source.hasGhWrite) target.hasGhWrite = true;
+  for (const dir of source.targetDirs) {
+    if (!target.targetDirs.includes(dir)) target.targetDirs.push(dir);
+  }
+  for (const host of source.explicitHosts) {
+    if (!target.explicitHosts.includes(host)) target.explicitHosts.push(host);
+  }
+  const {
+    forbiddenConfigEnvVars: srcEnvVars,
+    forbiddenConfigOverrides: srcOverrides,
+    mutatedConfigKeys: srcMutatedKeys,
+    ...scalarOverrides
+  } = source.inlineOverrides;
+  Object.assign(target.inlineOverrides, scalarOverrides);
+  if (srcEnvVars) {
+    for (const v of srcEnvVars) {
+      target.inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
+        target.inlineOverrides.forbiddenConfigEnvVars,
+        v,
+      );
+    }
+  }
+  if (srcOverrides) {
+    for (const v of srcOverrides) {
+      target.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        target.inlineOverrides.forbiddenConfigOverrides,
+        v,
+      );
+    }
+  }
+  if (srcMutatedKeys) {
+    for (const v of srcMutatedKeys) {
+      target.inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+        target.inlineOverrides.mutatedConfigKeys,
+        v,
+      );
+    }
+  }
+}
+
+function isMutatingGtApiCommand(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--") break;
+    if ((a === "-X" || a === "--method") && i + 1 < args.length) {
+      const method = args[i + 1].trim().toUpperCase();
+      if (method && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--method=")) {
+      const method = a.slice("--method=".length).trim().toUpperCase();
+      if (method && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        return true;
+      }
+      continue;
+    }
+    if (
+      a === "-f" ||
+      a === "-F" ||
+      a === "--field" ||
+      a === "--raw-field" ||
+      a === "--input" ||
+      a.startsWith("--field=") ||
+      a.startsWith("--raw-field=") ||
+      a.startsWith("--input=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inspectProtectedGitWriteCommand(
+  rawCommand: string,
+  baseCwd?: string | null,
+  depth = 0,
+): ProtectedGitWriteInspection {
+  const result: ProtectedGitWriteInspection = {
+    isProtected: false,
+    hasGitCommit: false,
+    hasGitPush: false,
+    hasGtWrite: false,
+    hasTeaWrite: false,
+    hasGhWrite: false,
+    targetDirs: [],
+    explicitHosts: [],
+    inlineOverrides: {},
+  };
   if (!rawCommand || depth > 5) {
-    return false;
+    return result;
   }
   const trimmed = rawCommand.trim();
   if (!trimmed) {
-    return false;
+    return result;
   }
 
   const { tokens, subshells } = tokenizeShell(trimmed);
   for (const sub of subshells) {
-    if (isProtectedGitWriteCommand(sub, depth + 1)) {
-      return true;
-    }
+    mergeProtectedGitWriteInspection(
+      result,
+      inspectProtectedGitWriteCommand(sub, baseCwd, depth + 1),
+    );
   }
 
   const segments: string[][] = [];
@@ -568,10 +1059,54 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
     segments.push(currentSeg);
   }
 
+  let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
+  const pushTargetDir = (candidate: string | null) => {
+    if (!candidate) return;
+    if (!result.targetDirs.includes(candidate)) {
+      result.targetDirs.push(candidate);
+    }
+  };
+  const pushExplicitHost = (rawHost: string | null | undefined) => {
+    const normalized = normalizeHostnameToken(rawHost);
+    if (normalized && !result.explicitHosts.includes(normalized)) {
+      result.explicitHosts.push(normalized);
+    }
+  };
+
   for (const seg of segments) {
+    for (const tok of seg) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        recordEnvAssignment(tok, result.inlineOverrides, result.explicitHosts);
+      }
+    }
+
     const unwrapped = unwrapCommandPrefix(seg, depth);
     if (unwrapped.matchedRecursive) {
-      return true;
+      result.isProtected = true;
+      // Also inspect any recursive split-string payload for details
+      for (let i = 0; i < seg.length; i += 1) {
+        if ((seg[i] === "-S" || seg[i] === "--split-string") && i + 1 < seg.length) {
+          mergeProtectedGitWriteInspection(
+            result,
+            inspectProtectedGitWriteCommand(seg[i + 1], currentDir, depth + 1),
+          );
+        } else if (seg[i].startsWith("--split-string=")) {
+          mergeProtectedGitWriteInspection(
+            result,
+            inspectProtectedGitWriteCommand(
+              seg[i].slice("--split-string=".length),
+              currentDir,
+              depth + 1,
+            ),
+          );
+        } else if (seg[i].startsWith("-S") && seg[i].length > 2) {
+          mergeProtectedGitWriteInspection(
+            result,
+            inspectProtectedGitWriteCommand(seg[i].slice(2), currentDir, depth + 1),
+          );
+        }
+      }
+      continue;
     }
     if (unwrapped.skipSegment || unwrapped.nextIdx >= seg.length) {
       continue;
@@ -581,10 +1116,36 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
     const bin = path.posix.basename(seg[idx].replaceAll("\\", "/")).toLowerCase();
     const args = seg.slice(idx + 1);
 
+    if (bin === "export") {
+      for (const a of args) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+          recordEnvAssignment(a, result.inlineOverrides, result.explicitHosts);
+        }
+      }
+      continue;
+    }
+
+    if (bin === "cd") {
+      const target = args.find((a) => !a.startsWith("-")) ?? null;
+      if (target && target !== "-") {
+        if (path.isAbsolute(target)) {
+          currentDir = path.resolve(target);
+        } else if (currentDir) {
+          currentDir = path.resolve(currentDir, target);
+        } else {
+          currentDir = target;
+        }
+      }
+      continue;
+    }
+
     if (bin === "eval") {
       const innerEval = args.filter((a) => a !== "--").join(" ");
-      if (innerEval && isProtectedGitWriteCommand(innerEval, depth + 1)) {
-        return true;
+      if (innerEval) {
+        mergeProtectedGitWriteInspection(
+          result,
+          inspectProtectedGitWriteCommand(innerEval, currentDir, depth + 1),
+        );
       }
       continue;
     }
@@ -598,9 +1159,10 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
           continue;
         }
         if ((a === "--command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) && i + 1 < args.length) {
-          if (isProtectedGitWriteCommand(args[i + 1], depth + 1)) {
-            return true;
-          }
+          mergeProtectedGitWriteInspection(
+            result,
+            inspectProtectedGitWriteCommand(args[i + 1], currentDir, depth + 1),
+          );
           break;
         }
       }
@@ -609,8 +1171,57 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
 
     if (bin === "git") {
       let subcmd: string | null = null;
+      let subcmdIdx = -1;
+      let gitDirForCmd: string | null = currentDir;
       for (let i = 0; i < args.length; i += 1) {
         const a = args[i];
+        if (a === "-C" && i + 1 < args.length) {
+          const dirArg = args[i + 1];
+          if (path.isAbsolute(dirArg)) {
+            gitDirForCmd = path.resolve(dirArg);
+          } else if (gitDirForCmd) {
+            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
+          } else {
+            gitDirForCmd = dirArg;
+          }
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("-C") && a.length > 2) {
+          const dirArg = a.slice(2);
+          if (path.isAbsolute(dirArg)) {
+            gitDirForCmd = path.resolve(dirArg);
+          } else if (gitDirForCmd) {
+            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
+          } else {
+            gitDirForCmd = dirArg;
+          }
+          continue;
+        }
+        if (a === "-c" && i + 1 < args.length) {
+          parseGitConfigOverrideArg(args[i + 1], result.inlineOverrides);
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("-c") && a.length > 2) {
+          parseGitConfigOverrideArg(a.slice(2), result.inlineOverrides);
+          continue;
+        }
+        if (a === "--config-env" && i + 1 < args.length) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            `--config-env=${args[i + 1]}`,
+          );
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("--config-env=")) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            a,
+          );
+          continue;
+        }
         if (GIT_FLAGS_WITH_VALUE.has(a)) {
           i += 1;
           continue;
@@ -619,10 +1230,36 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
           continue;
         }
         subcmd = a.toLowerCase();
+        subcmdIdx = i;
         break;
       }
-      if (subcmd === "commit" || subcmd === "push") {
-        return true;
+      if (subcmd === "config") {
+        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
+        inspectGitConfigMutation(subArgs, result.inlineOverrides);
+      } else if (subcmd === "commit" || subcmd === "push") {
+        result.isProtected = true;
+        if (subcmd === "commit") result.hasGitCommit = true;
+        if (subcmd === "push") result.hasGitPush = true;
+        pushTargetDir(gitDirForCmd);
+        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
+        if (subcmd === "commit") {
+          for (let j = 0; j < subArgs.length; j += 1) {
+            const sa = subArgs[j];
+            if (sa === "--author" && j + 1 < subArgs.length) {
+              parseGitAuthorFlagValue(subArgs[j + 1], result.inlineOverrides);
+              j += 1;
+            } else if (sa.startsWith("--author=")) {
+              parseGitAuthorFlagValue(sa.slice("--author=".length), result.inlineOverrides);
+            }
+          }
+        } else if (subcmd === "push") {
+          for (const sa of subArgs) {
+            if (sa.startsWith("-")) continue;
+            if (sa.includes("://") || /^[^@\s/:]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}:/.test(sa)) {
+              pushExplicitHost(sa);
+            }
+          }
+        }
       }
       continue;
     }
@@ -645,6 +1282,30 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
           continue;
         }
         if (!endOfFlags) {
+          if (
+            (a === "--host" || a === "--hostname" || a === "-R" || a === "--repo") &&
+            i + 1 < args.length
+          ) {
+            pushExplicitHost(args[i + 1]);
+            i += 1;
+            continue;
+          }
+          if (a.startsWith("--host=")) {
+            pushExplicitHost(a.slice("--host=".length));
+            continue;
+          }
+          if (a.startsWith("--hostname=")) {
+            pushExplicitHost(a.slice("--hostname=".length));
+            continue;
+          }
+          if (a.startsWith("--repo=")) {
+            pushExplicitHost(a.slice("--repo=".length));
+            continue;
+          }
+          if (a.startsWith("-R") && a.length > 2) {
+            pushExplicitHost(a.slice(2).replace(/^=/, ""));
+            continue;
+          }
           if (valueFlags.has(a)) {
             i += 1;
             continue;
@@ -665,31 +1326,40 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
           }
         }
         positional.push(a.toLowerCase());
-        if (positional.length >= 2) break;
       }
       if (bin === "gt") {
-        if (
-          positional.length >= 2 &&
-          positional[0] === "pr" &&
-          (positional[1] === "create" || positional[1] === "new")
-        ) {
-          return true;
+        const sub0 = positional[0] ?? "";
+        const sub1 = positional[1] ?? "";
+        const isWrite =
+          Boolean(GT_WRITE_SUBCOMMANDS[sub0]?.has(sub1)) ||
+          (sub0 === "api" && isMutatingGtApiCommand(args));
+        if (isWrite) {
+          result.isProtected = true;
+          result.hasGtWrite = true;
+          pushTargetDir(currentDir);
         }
       } else if (bin === "tea") {
-        if (
-          positional.length >= 2 &&
-          (positional[0] === "pr" || positional[0] === "pull" || positional[0] === "pulls") &&
-          positional[1] === "create"
-        ) {
-          return true;
+        const sub0 = positional[0] ?? "";
+        const sub1 = positional[1] ?? "";
+        const isWrite = sub0 === "comment" || Boolean(TEA_WRITE_SUBCOMMANDS[sub0]?.has(sub1));
+        if (isWrite) {
+          result.isProtected = true;
+          result.hasTeaWrite = true;
+          pushTargetDir(currentDir);
         }
       } else if (positional.length >= 2 && positional[0] === "pr" && positional[1] === "create") {
-        return true;
+        result.isProtected = true;
+        result.hasGhWrite = true;
+        pushTargetDir(currentDir);
       }
     }
   }
 
-  return false;
+  return result;
+}
+
+export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boolean {
+  return inspectProtectedGitWriteCommand(rawCommand, undefined, depth).isProtected;
 }
 
 export function extractCommandFromPermissionRequest(request: PermissionRequestType): string | null {
@@ -1003,7 +1673,7 @@ export interface PermissionBlockedAuditInfo {
   ownerId: string | null;
   ownerName: string | null;
   command: string;
-  denyReason: "migrated" | "unclaimed" | "shared_main_checkout";
+  denyReason: PermissionGuardDenyReason;
 }
 
 export interface AttributionGuardOptions {
@@ -1013,6 +1683,13 @@ export interface AttributionGuardOptions {
   getSettingsMembers: () => readonly TeamMemberProfile[];
   onKnownRepoDirectory?: (cwd: string) => void;
   onPermissionBlocked?: (info: PermissionBlockedAuditInfo) => void;
+  resolveManagedBotActor?: (params: {
+    agentId: string;
+    metadata?: Readonly<Record<string, unknown>> | null;
+    cwd?: string | null;
+  }) => ManagedBotPermissionActorInfo | null;
+  giteaStrictHosts?: readonly string[];
+  giteaLeaseVerifier?: GiteaLeaseVerifier;
   interruptWaitTimeoutMs?: number;
   interruptPollIntervalMs?: number;
 }
@@ -1027,6 +1704,9 @@ export interface HandoffWorkspaceInput {
   fromOwnerId?: string | null;
   fromOwnerName?: string | null;
   fromTeamId?: string | null;
+  actorMemberId?: string | null;
+  handoffFromMemberId?: string | null;
+  confirmed?: boolean;
   expectedHandoffId?: string | null;
   currentHandoffId?: string | null;
   interruptRunning?: boolean;
@@ -1085,6 +1765,9 @@ export class AttributionGuard {
   private readonly getSettingsMembers: () => readonly TeamMemberProfile[];
   private readonly onKnownRepoDirectory?: (cwd: string) => void;
   private readonly onPermissionBlocked?: (info: PermissionBlockedAuditInfo) => void;
+  private readonly resolveManagedBotActor?: AttributionGuardOptions["resolveManagedBotActor"];
+  private readonly giteaStrictHosts: ReadonlySet<string>;
+  private readonly giteaLeaseVerifier?: GiteaLeaseVerifier;
   private readonly interruptWaitTimeoutMs: number;
   private readonly interruptPollIntervalMs: number;
 
@@ -1116,6 +1799,14 @@ export class AttributionGuard {
     this.getSettingsMembers = options.getSettingsMembers;
     this.onKnownRepoDirectory = options.onKnownRepoDirectory;
     this.onPermissionBlocked = options.onPermissionBlocked;
+    this.resolveManagedBotActor = options.resolveManagedBotActor;
+    const strictHosts = (options.giteaStrictHosts ?? [DEFAULT_GITEA_STRICT_HOST])
+      .map((h) => h.trim().toLowerCase().replace(/:\d+$/, ""))
+      .filter(Boolean);
+    this.giteaStrictHosts = new Set(
+      strictHosts.length > 0 ? strictHosts : [DEFAULT_GITEA_STRICT_HOST],
+    );
+    this.giteaLeaseVerifier = options.giteaLeaseVerifier;
     this.interruptWaitTimeoutMs =
       options.interruptWaitTimeoutMs ?? DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS;
     this.interruptPollIntervalMs =
@@ -1984,7 +2675,13 @@ export class AttributionGuard {
   }
 
   async assignWorkspaceOwner(
-    input: { workspaceId: string; memberId: string | null },
+    input: {
+      workspaceId: string;
+      memberId: string | null;
+      actorMemberId?: string | null;
+      handoffFromMemberId?: string | null;
+      confirmed?: boolean;
+    },
     paseo: PaseoApiType,
   ): Promise<{
     workspaceId: string;
@@ -2004,6 +2701,20 @@ export class AttributionGuard {
         throw new Error(
           `Workspace has been migrated to ${migratedTo.targetHostLabel}; unlock locally before reassigning owner.`,
         );
+      }
+      const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
+      if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
+        const actorMemberId = input.actorMemberId?.trim() || null;
+        const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
+        const isOwnerActor = actorMemberId === previousOwner.id;
+        const isConfirmedHandoff =
+          handoffFromMemberId === previousOwner.id && input.confirmed === true;
+        if (!isOwnerActor && !isConfirmedHandoff) {
+          const actionLabel = input.memberId ? `reassign to @${input.memberId}` : "release";
+          throw new Error(
+            `Workspace '${input.workspaceId}' is already owned by @${previousOwner.id}; refusing cross-member ${actionLabel}. Only @${previousOwner.id} can release or transfer it, or pass handoffFromMemberId="${previousOwner.id}" with confirmed=true (or use /handoff).`,
+          );
+        }
       }
       const nowIso = new Date().toISOString();
 
@@ -2154,6 +2865,18 @@ export class AttributionGuard {
       if (!targetId) {
         throw new Error("targetMemberId is required when targetKind is 'member'");
       }
+      if (previousOwner?.kind === "member" && targetId !== previousOwner.id) {
+        const actorMemberId = input.actorMemberId?.trim() || null;
+        const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
+        const isOwnerActor = actorMemberId === previousOwner.id;
+        const isConfirmedHandoff =
+          handoffFromMemberId === previousOwner.id && input.confirmed === true;
+        if (!isOwnerActor && !isConfirmedHandoff) {
+          throw new Error(
+            `Workspace '${input.workspaceId}' is already owned by @${previousOwner.id}; refusing cross-member handoff to @${targetId}. Only @${previousOwner.id} can hand it off to another member, or pass handoffFromMemberId="${previousOwner.id}" with confirmed=true.`,
+          );
+        }
+      }
       if (targetId === SYSTEM_BOT_MEMBER_ID) {
         nextOwner = createSystemBotOwnerMetadata(assignedAt);
       } else {
@@ -2174,6 +2897,18 @@ export class AttributionGuard {
       const normalizedTeam = normalizeTeamSlug(input.targetTeamId);
       if (!normalizedTeam) {
         throw new Error("Valid targetTeamId is required when targetKind is 'team'");
+      }
+      if (previousOwner?.kind === "member") {
+        const actorMemberId = input.actorMemberId?.trim() || null;
+        const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
+        const isOwnerActor = actorMemberId === previousOwner.id;
+        const isConfirmedHandoff =
+          handoffFromMemberId === previousOwner.id && input.confirmed === true;
+        if (!isOwnerActor && !isConfirmedHandoff) {
+          throw new Error(
+            `Workspace '${input.workspaceId}' is already owned by @${previousOwner.id}; refusing cross-member handoff to @team:${normalizedTeam}. Only @${previousOwner.id} can move it into a team pool, or pass handoffFromMemberId="${previousOwner.id}" with confirmed=true.`,
+          );
+        }
       }
       nextOwner = null;
       nextPendingTeam = {
@@ -3164,13 +3899,146 @@ export class AttributionGuard {
     };
   }
 
+  private async emitPermissionDeny(params: {
+    requestId: string;
+    agentId: string;
+    workspaceId: string | null;
+    ownerId: string | null;
+    ownerName: string | null;
+    command: string;
+    denyReason: PermissionGuardDenyReason;
+    denyMessage: string;
+    blockingDecision: boolean;
+    paseo: PaseoApiType | null | undefined;
+  }): Promise<PermissionHookBlockingDecision | undefined> {
+    if (params.blockingDecision) {
+      this.onPermissionBlocked?.({
+        requestId: params.requestId,
+        agentId: params.agentId,
+        workspaceId: params.workspaceId,
+        ownerId: params.ownerId,
+        ownerName: params.ownerName,
+        command: params.command,
+        denyReason: params.denyReason,
+      });
+      return {
+        type: "deny",
+        message: params.denyMessage.slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS),
+      };
+    }
+
+    if (!params.paseo?.agents?.ref) {
+      return undefined;
+    }
+
+    try {
+      await params.paseo.agents.ref(params.agentId).respondToPermission({
+        requestId: params.requestId,
+        response: {
+          behavior: "deny",
+          message: params.denyMessage,
+        },
+      });
+      this.onPermissionBlocked?.({
+        requestId: params.requestId,
+        agentId: params.agentId,
+        workspaceId: params.workspaceId,
+        ownerId: params.ownerId,
+        ownerName: params.ownerName,
+        command: params.command,
+        denyReason: params.denyReason,
+      });
+    } catch {
+      // Ignore permission race if already resolved
+    }
+    return undefined;
+  }
+
+  private fallbackManagedBotActorFromMetadata(
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    labels: Readonly<Record<string, string>> | null | undefined,
+    cwd: string | null | undefined,
+  ): ManagedBotPermissionActorInfo | null {
+    const botMeta = parseManagedBotMetadata(metadata);
+    const isBotDir = isManagedBotDirectory(cwd);
+    if (!botMeta && !isBotDir) {
+      return null;
+    }
+    const metaRec = metadataRecord(metadata);
+    const rawTrigger = asNonEmptyString(metaRec?.[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY]);
+    const validTrigger = rawTrigger && rawTrigger !== SYSTEM_BOT_MEMBER_ID ? rawTrigger : null;
+    const isScheduledRun =
+      Boolean(
+        botMeta?.threadId &&
+        (botMeta.threadId.startsWith("thr_sched") || botMeta.threadId.startsWith("thr_evt")),
+      ) || isUnattendedWorkflowSignal({ metadata, labels });
+    return {
+      botId: botMeta?.botId ?? "managed-bot",
+      botScope: botMeta?.scope ?? null,
+      ownerMemberId: null,
+      triggeredByMemberId: isScheduledRun ? null : validTrigger,
+      isScheduledRun,
+    };
+  }
+
+  private isMatchingGiteaStrictHost(host: string | null | undefined): boolean {
+    if (!host) return false;
+    const bare = host.trim().toLowerCase().replace(/:\d+$/, "");
+    return this.giteaStrictHosts.has(bare);
+  }
+
+  private checkInlineGitIdentityOverrides(
+    overrides: InlineGitAuthorOverrides,
+    member: TeamMemberProfile,
+  ): string | null {
+    if (overrides.forbiddenConfigEnvVars && overrides.forbiddenConfigEnvVars.length > 0) {
+      return `forbidden Git config env var(s): ${overrides.forbiddenConfigEnvVars.join(", ")}`;
+    }
+    if (overrides.forbiddenConfigOverrides && overrides.forbiddenConfigOverrides.length > 0) {
+      return `forbidden Git -c/--config-env override(s): ${overrides.forbiddenConfigOverrides.join(", ")}`;
+    }
+    if (overrides.mutatedConfigKeys && overrides.mutatedConfigKeys.length > 0) {
+      return `compound git config mutation with write: ${overrides.mutatedConfigKeys.join(", ")}`;
+    }
+    const expectedName = member.name.trim();
+    const expectedEmail = member.email.trim().toLowerCase();
+    const namePairs: Array<[string, string | undefined]> = [
+      ["GIT_AUTHOR_NAME", overrides.authorName],
+      ["GIT_COMMITTER_NAME", overrides.committerName],
+      ["git -c user.name", overrides.configUserName],
+      ["git commit --author", overrides.authorFlagName],
+    ];
+    for (const [label, value] of namePairs) {
+      if (value !== undefined && value.trim() !== expectedName) {
+        return `${label}="${value}" != "${expectedName}"`;
+      }
+    }
+    const emailPairs: Array<[string, string | undefined]> = [
+      ["GIT_AUTHOR_EMAIL", overrides.authorEmail],
+      ["GIT_COMMITTER_EMAIL", overrides.committerEmail],
+      ["git -c user.email", overrides.configUserEmail],
+      ["git commit --author", overrides.authorFlagEmail],
+    ];
+    for (const [label, value] of emailPairs) {
+      if (value !== undefined && value.trim().toLowerCase() !== expectedEmail) {
+        return `${label}="${value}" != "${member.email.trim()}"`;
+      }
+    }
+    return null;
+  }
+
   async handleAgentPermissionBefore(
     payload: PluginHookPayload<"agent.permission.before">,
     context: PluginHookContext,
     options?: HandleAgentPermissionBeforeOptions,
   ): Promise<PermissionHookBlockingDecision | undefined> {
     const command = extractCommandFromPermissionRequest(payload.request);
-    if (!command || !isProtectedGitWriteCommand(command)) {
+    if (!command) {
+      return undefined;
+    }
+    const agent: PluginHookAgent = payload.agent;
+    const inspection = inspectProtectedGitWriteCommand(command, agent.cwd);
+    if (!inspection.isProtected) {
       return undefined;
     }
 
@@ -3184,7 +4052,6 @@ export class AttributionGuard {
         }
       : undefined;
 
-    const agent: PluginHookAgent = payload.agent;
     let labels = this.agentLabelsById.get(agent.id);
     let metadata: Readonly<Record<string, unknown>> | null = agent.metadata;
 
@@ -3220,6 +4087,8 @@ export class AttributionGuard {
       }
     }
 
+    const isManagedBot = isManagedBotMetadata(metadata) || isManagedBotDirectory(agent.cwd);
+
     const { owner, workspaceId, cwd } = await this.resolveAgentEffectiveOwner(
       {
         id: agent.id,
@@ -3234,68 +4103,442 @@ export class AttributionGuard {
       lookupOptions,
     );
 
+    // Resolve target repo directory (supporting `git -C <dir>` and `cd <dir>`)
+    const candidateDirs: string[] = [];
+    for (const dir of [...inspection.targetDirs, cwd, agent.cwd]) {
+      if (dir && !candidateDirs.includes(dir)) {
+        candidateDirs.push(dir);
+      }
+    }
+    let effectiveRepoCwd: string | null = null;
+    for (const dir of candidateDirs) {
+      const info = await this.gitConfigurator.inspectGitDirectory(dir);
+      if (info.isGitRepo) {
+        effectiveRepoCwd = dir;
+        break;
+      }
+    }
+    if (!effectiveRepoCwd) {
+      effectiveRepoCwd = inspection.targetDirs[0] ?? cwd ?? agent.cwd ?? null;
+    }
+
+    // Resolve target workspace entry (if command targets a specific directory via cd / git -C, look up THAT workspace)
+    let targetWsEntry: CachedWorkspaceEntry | null = null;
+    if (effectiveRepoCwd) {
+      targetWsEntry = await this.lookupWorkspaceByCwd(
+        effectiveRepoCwd,
+        context.paseo,
+        lookupOptions,
+      );
+    }
+    if (!targetWsEntry && (workspaceId ?? agent.workspaceId)) {
+      targetWsEntry = await this.lookupWorkspaceById(
+        (workspaceId ?? agent.workspaceId)!,
+        context.paseo,
+        lookupOptions,
+      );
+    }
+
+    const effectiveWorkspaceId = targetWsEntry?.workspaceId ?? workspaceId ?? agent.workspaceId;
+    const isCrossWorkspaceTarget = Boolean(
+      targetWsEntry && targetWsEntry.workspaceId !== workspaceId,
+    );
+    const effectiveOwnerForTarget = isCrossWorkspaceTarget
+      ? (targetWsEntry?.owner ?? null)
+      : (owner ?? targetWsEntry?.owner ?? null);
+
     const migratedTo = await this.resolveWorkspaceMigratedTo(
-      workspaceId ?? agent.workspaceId,
-      cwd ?? agent.cwd,
+      effectiveWorkspaceId,
+      effectiveRepoCwd ?? cwd ?? agent.cwd,
       context.paseo,
       lookupOptions,
     );
     if (migratedTo) {
-      const denyMessage = buildMigratedPermissionDenyMessage(migratedTo);
-      if (blockingDecision) {
-        this.onPermissionBlocked?.({
-          requestId: payload.request.id,
-          agentId: agent.id,
-          workspaceId: workspaceId ?? agent.workspaceId,
-          ownerId: owner?.id ?? null,
-          ownerName: owner?.name ?? null,
-          command,
-          denyReason: "migrated",
-        });
-        return {
-          type: "deny",
-          message: denyMessage.slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS),
-        };
-      }
-      if (context.paseo?.agents?.ref) {
-        try {
-          await context.paseo.agents.ref(agent.id).respondToPermission({
-            requestId: payload.request.id,
-            response: {
-              behavior: "deny",
-              message: denyMessage,
-            },
-          });
-          this.onPermissionBlocked?.({
-            requestId: payload.request.id,
-            agentId: agent.id,
-            workspaceId: workspaceId ?? agent.workspaceId,
-            ownerId: owner?.id ?? null,
-            ownerName: owner?.name ?? null,
-            command,
-            denyReason: "migrated",
-          });
-        } catch {
-          // Ignore permission race if already resolved
+      return this.emitPermissionDeny({
+        requestId: payload.request.id,
+        agentId: agent.id,
+        workspaceId: effectiveWorkspaceId,
+        ownerId: effectiveOwnerForTarget?.id ?? null,
+        ownerName: effectiveOwnerForTarget?.name ?? null,
+        command,
+        denyReason: "migrated",
+        denyMessage: buildMigratedPermissionDenyMessage(migratedTo),
+        blockingDecision,
+        paseo: context.paseo,
+      });
+    }
+
+    // Determine whether this command targets strict Gitea (git.ezcloud.cc)
+    const hasGiteaCandidateCommand =
+      inspection.hasGitCommit ||
+      inspection.hasGitPush ||
+      inspection.hasGtWrite ||
+      inspection.hasTeaWrite;
+    const remoteUrls = effectiveRepoCwd
+      ? await this.gitConfigurator.listRemoteUrls(effectiveRepoCwd)
+      : [];
+    const remoteHosts = remoteUrls
+      .map((u) => this.gitConfigurator.extractHostnameFromRemoteUrl(u))
+      .filter((h): h is string => Boolean(h));
+    const matchedExplicitHost =
+      inspection.explicitHosts.find((h) => this.isMatchingGiteaStrictHost(h)) ?? null;
+    const matchedRemoteHost = remoteHosts.find((h) => this.isMatchingGiteaStrictHost(h)) ?? null;
+
+    let giteaStrictTargetHost: string | null = null;
+    if (hasGiteaCandidateCommand) {
+      if (matchedExplicitHost) {
+        giteaStrictTargetHost = matchedExplicitHost;
+      } else if (matchedRemoteHost) {
+        giteaStrictTargetHost = matchedRemoteHost;
+      } else if (inspection.hasGtWrite || inspection.hasTeaWrite) {
+        const hasExplicitAlternateHost = inspection.explicitHosts.length > 0;
+        const hasAlternateGiteaRemote = remoteHosts.some((h) => !isGitHubHostName(h));
+        if (!hasExplicitAlternateHost && !hasAlternateGiteaRemote) {
+          giteaStrictTargetHost = DEFAULT_GITEA_STRICT_HOST;
         }
       }
-      return undefined;
     }
 
     const policies = this.getPolicies();
+
+    // Strict fail-closed L1 (+ optional PR-4 lease seam) enforcement for Gitea (git.ezcloud.cc)
+    if (giteaStrictTargetHost) {
+      const managedBotActor = isManagedBot
+        ? (this.resolveManagedBotActor?.({
+            agentId: agent.id,
+            metadata,
+            cwd: agent.cwd,
+          }) ?? this.fallbackManagedBotActorFromMetadata(metadata, labels, agent.cwd))
+        : null;
+
+      if (isManagedBot) {
+        if (
+          !managedBotActor ||
+          managedBotActor.isScheduledRun ||
+          !managedBotActor.triggeredByMemberId
+        ) {
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: targetWsEntry?.owner?.id ?? null,
+            ownerName: targetWsEntry?.owner?.name ?? null,
+            command,
+            denyReason: "gitea_missing_trigger",
+            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：team Bot 或无人值守定时任务缺少触发成员授权（triggeredByMemberId），严禁回落 ownerMemberId 代提。请由具体成员发起会话并授权后重试。`,
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+      }
+
+      const isUnattendedNonBot =
+        !isManagedBot &&
+        isUnattendedWorkflowSignal({
+          metadata,
+          labels,
+          title: agent.title,
+        });
+      const metaOwner = parseWorkspaceOwnerMetadata(metadata);
+      const cachedAgentOwner = this.agentOwnerById.get(agent.id) ?? null;
+
+      if (
+        isUnattendedNonBot ||
+        targetWsEntry?.owner?.kind === "bot" ||
+        metaOwner?.kind === "bot" ||
+        (!isManagedBot && owner?.kind === "bot")
+      ) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: SYSTEM_BOT_MEMBER_ID,
+          ownerName: "System Bot",
+          command,
+          denyReason: "gitea_system_bot_forbidden",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：禁止 SYSTEM_BOT 或无人值守流程代提代码或创建 PR。请切换至已认领真实成员的 Worktree 工作区后重试。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      const workspaceOwner = targetWsEntry?.owner ?? null;
+      if (!workspaceOwner || workspaceOwner.kind !== "member") {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: null,
+          ownerName: null,
+          command,
+          denyReason: "unclaimed",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：目标工作区尚未认领真实成员身份。请先使用 /iam @<memberId> 认领工作区归属人。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      if (!policies.allowSharedLocalCheckoutCommit && effectiveRepoCwd) {
+        const gitInfo = await this.gitConfigurator.inspectGitDirectory(effectiveRepoCwd);
+        if (gitInfo.isGitRepo && !gitInfo.isWorktree) {
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: workspaceOwner.id,
+            ownerName: workspaceOwner.name,
+            command,
+            denyReason: "shared_main_checkout",
+            denyMessage: buildPermissionDenyMessage("shared_main_checkout"),
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+      }
+
+      let actorMemberId: string | null = null;
+      if (isManagedBot) {
+        actorMemberId = managedBotActor?.triggeredByMemberId?.trim() || null;
+      } else {
+        const explicitTrigger = asNonEmptyString(
+          metadataRecord(metadata)?.[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY],
+        );
+        if (explicitTrigger) {
+          actorMemberId = explicitTrigger;
+        } else if (metaOwner?.kind === "member") {
+          actorMemberId = metaOwner.id;
+        } else if (
+          owner?.kind === "member" &&
+          targetWsEntry &&
+          workspaceId &&
+          targetWsEntry.workspaceId !== workspaceId
+        ) {
+          // Cross-workspace command (e.g. git -C /other/ws): caller's own workspace owner is the actor
+          actorMemberId = owner.id;
+        } else if (cachedAgentOwner?.kind === "member") {
+          actorMemberId = cachedAgentOwner.id;
+        } else {
+          actorMemberId = workspaceOwner.id;
+        }
+      }
+
+      if (!actorMemberId || actorMemberId === SYSTEM_BOT_MEMBER_ID) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: workspaceOwner.id,
+          ownerName: workspaceOwner.name,
+          command,
+          denyReason: "gitea_identity_missing",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：无法解析有效的执行成员身份（actorMemberId），按 fail-closed 策略拒绝写入。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      if (actorMemberId !== workspaceOwner.id) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: workspaceOwner.id,
+          ownerName: workspaceOwner.name,
+          command,
+          denyReason: "gitea_actor_owner_mismatch",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：当前执行者 @${actorMemberId} 与目标工作区归属人 @${workspaceOwner.id} 不一致。仅允许工作区归属人本人执行 Gitea 写操作。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      const member = this.getRoster().find((m) => m.id === workspaceOwner.id) ?? null;
+      if (!member || member.enabled === false) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: workspaceOwner.id,
+          ownerName: workspaceOwner.name,
+          command,
+          denyReason: "gitea_identity_missing",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：成员 @${workspaceOwner.id} 未在团队成员表启用，按 fail-closed 策略拒绝写入。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      if (
+        typeof member.hubUserId !== "number" ||
+        !Number.isInteger(member.hubUserId) ||
+        member.hubUserId <= 0
+      ) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: member.id,
+          ownerName: member.name,
+          command,
+          denyReason: "gitea_hub_user_unbound",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：成员 @${member.id} 尚未绑定 Hub 用户 ID（hubUserId），默认 fail-closed 拒绝写入。请先在 Team Collab 设置中为 @${member.id} 绑定 hubUserId。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      const inlineMismatch = this.checkInlineGitIdentityOverrides(
+        inspection.inlineOverrides,
+        member,
+      );
+      if (inlineMismatch) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: member.id,
+          ownerName: member.name,
+          command,
+          denyReason: "gitea_git_identity_mismatch",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：命令内联 Git 署名与成员 @${member.id} 不一致（${inlineMismatch}）。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      if (effectiveRepoCwd) {
+        const gitIdentity = await this.gitConfigurator.readWorktreeIdentity(effectiveRepoCwd);
+        if (gitIdentity.isGitRepo) {
+          const expectedName = member.name.trim();
+          const expectedEmail = member.email.trim().toLowerCase();
+          const worktreeOk =
+            gitIdentity.worktreeConfigEnabled &&
+            gitIdentity.worktreeUserName?.trim() === expectedName &&
+            gitIdentity.worktreeUserEmail?.trim().toLowerCase() === expectedEmail &&
+            gitIdentity.effectiveUserName?.trim() === expectedName &&
+            gitIdentity.effectiveUserEmail?.trim().toLowerCase() === expectedEmail;
+          if (!worktreeOk) {
+            return this.emitPermissionDeny({
+              requestId: payload.request.id,
+              agentId: agent.id,
+              workspaceId: effectiveWorkspaceId,
+              ownerId: member.id,
+              ownerName: member.name,
+              command,
+              denyReason: "gitea_git_identity_mismatch",
+              denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Worktree Git 署名（--worktree user.name/user.email）与成员 @${member.id}（${expectedName} <${member.email.trim()}>）不一致或未配置。请重新执行 /iam @${member.id} 刷新配置。`,
+              blockingDecision,
+              paseo: context.paseo,
+            });
+          }
+        } else if (inspection.hasGitCommit || inspection.hasGitPush) {
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: member.id,
+            ownerName: member.name,
+            command,
+            denyReason: "gitea_git_identity_mismatch",
+            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：无法验证目标目录的 --worktree Git 署名配置，按 fail-closed 策略拒绝写入。`,
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+      } else if (inspection.hasGitCommit || inspection.hasGitPush) {
+        return this.emitPermissionDeny({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: effectiveWorkspaceId,
+          ownerId: member.id,
+          ownerName: member.name,
+          command,
+          denyReason: "gitea_git_identity_mismatch",
+          denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：缺少可校验的 Git 工作区目录，按 fail-closed 策略拒绝写入。`,
+          blockingDecision,
+          paseo: context.paseo,
+        });
+      }
+
+      if (this.giteaLeaseVerifier) {
+        let leaseCheck: GiteaLeaseVerificationResult;
+        try {
+          leaseCheck = await this.giteaLeaseVerifier({
+            actorMemberId,
+            workspaceOwnerId: workspaceOwner.id,
+            hubUserId: member.hubUserId,
+            workspaceId: effectiveWorkspaceId,
+            cwd: effectiveRepoCwd,
+            targetHost: giteaStrictTargetHost,
+            command,
+            agentId: agent.id,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: member.id,
+            ownerName: member.name,
+            command,
+            denyReason: "gitea_lease_invalid",
+            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Hub 租约实时校验失败（${msg}），按 fail-closed 策略拒绝写入。`,
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+        if (!leaseCheck.ok) {
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: member.id,
+            ownerName: member.name,
+            command,
+            denyReason: "gitea_lease_invalid",
+            denyMessage:
+              leaseCheck.message ||
+              `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Hub 短期租约无效或已过期（${leaseCheck.code}）。`,
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+        if (leaseCheck.leaseMemberUserId !== member.hubUserId) {
+          return this.emitPermissionDeny({
+            requestId: payload.request.id,
+            agentId: agent.id,
+            workspaceId: effectiveWorkspaceId,
+            ownerId: member.id,
+            ownerName: member.name,
+            command,
+            denyReason: "gitea_lease_user_mismatch",
+            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Hub 租约持有人（${leaseCheck.leaseMemberUserId ?? "missing"}）与成员 @${member.id} 的 hubUserId（${member.hubUserId}）不一致或缺失。`,
+            blockingDecision,
+            paseo: context.paseo,
+          });
+        }
+      }
+
+      return undefined;
+    }
+
+    // Non-Gitea (e.g. GitHub-only or local) repositories preserve existing guard boundary
     if (!policies.blockUnclaimedGitCommitPush) {
       return undefined;
     }
 
-    if (owner?.kind === "bot") {
+    if (effectiveOwnerForTarget?.kind === "bot") {
       return undefined;
     }
 
     let denyReason: "unclaimed" | "shared_main_checkout" | null = null;
-    if (!owner) {
+    if (!effectiveOwnerForTarget) {
       denyReason = "unclaimed";
-    } else if (!policies.allowSharedLocalCheckoutCommit && (cwd || agent.cwd)) {
-      const gitInfo = await this.gitConfigurator.inspectGitDirectory((cwd || agent.cwd)!);
+    } else if (!policies.allowSharedLocalCheckoutCommit && (effectiveRepoCwd || cwd || agent.cwd)) {
+      const gitInfo = await this.gitConfigurator.inspectGitDirectory(
+        (effectiveRepoCwd || cwd || agent.cwd)!,
+      );
       if (gitInfo.isGitRepo && !gitInfo.isWorktree) {
         denyReason = "shared_main_checkout";
       }
@@ -3305,48 +4548,18 @@ export class AttributionGuard {
       return undefined;
     }
 
-    const denyMessage = buildPermissionDenyMessage(denyReason);
-    if (blockingDecision) {
-      this.onPermissionBlocked?.({
-        requestId: payload.request.id,
-        agentId: agent.id,
-        workspaceId: workspaceId ?? agent.workspaceId,
-        ownerId: owner?.id ?? null,
-        ownerName: owner?.name ?? null,
-        command,
-        denyReason,
-      });
-      return {
-        type: "deny",
-        message: denyMessage.slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS),
-      };
-    }
-
-    if (!context.paseo?.agents?.ref) {
-      return undefined;
-    }
-
-    try {
-      await context.paseo.agents.ref(agent.id).respondToPermission({
-        requestId: payload.request.id,
-        response: {
-          behavior: "deny",
-          message: denyMessage,
-        },
-      });
-      this.onPermissionBlocked?.({
-        requestId: payload.request.id,
-        agentId: agent.id,
-        workspaceId: workspaceId ?? agent.workspaceId,
-        ownerId: owner?.id ?? null,
-        ownerName: owner?.name ?? null,
-        command,
-        denyReason,
-      });
-    } catch {
-      // Ignore permission race if already resolved
-    }
-    return undefined;
+    return this.emitPermissionDeny({
+      requestId: payload.request.id,
+      agentId: agent.id,
+      workspaceId: effectiveWorkspaceId,
+      ownerId: effectiveOwnerForTarget?.id ?? null,
+      ownerName: effectiveOwnerForTarget?.name ?? null,
+      command,
+      denyReason,
+      denyMessage: buildPermissionDenyMessage(denyReason),
+      blockingDecision,
+      paseo: context.paseo,
+    });
   }
 
   async evaluateWorkspaceGuardState(

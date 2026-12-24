@@ -45,8 +45,10 @@ import {
   teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionBatchAcceptRpc,
   teamCollabBotsEvolutionBatchDecideRpc,
+  teamCollabBotsEvolutionListHistoryRpc,
   teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
+  teamCollabBotsEvolutionRollbackRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
   teamCollabBotsHubBlueprintApplyRpc,
@@ -346,6 +348,7 @@ export default function contribute(client: PluginClientContext) {
     actorMemberId?: string | null;
     target?: string;
     proposalId?: string | null;
+    mode?: "pending" | "history";
   }) => {
     const cleanHostId = typeof params?.hostId === "string" ? params.hostId.trim() : "";
     const cleanBotId = typeof params?.botId === "string" ? params.botId.trim() : "";
@@ -353,12 +356,14 @@ export default function contribute(client: PluginClientContext) {
       typeof params?.actorMemberId === "string" ? params.actorMemberId.trim() : "";
     const cleanTarget = typeof params?.target === "string" ? params.target.trim() : "";
     const cleanProposalId = typeof params?.proposalId === "string" ? params.proposalId.trim() : "";
+    const cleanMode = params?.mode === "history" || params?.mode === "pending" ? params.mode : "";
     const nextParams: Record<string, string> = {
       ...(cleanHostId ? { hostId: cleanHostId } : {}),
       ...(cleanBotId ? { botId: cleanBotId } : {}),
       ...(cleanActorMemberId ? { actorMemberId: cleanActorMemberId } : {}),
       ...(cleanTarget ? { target: cleanTarget } : {}),
       ...(cleanProposalId ? { proposalId: cleanProposalId } : {}),
+      ...(cleanMode ? { mode: cleanMode } : {}),
     };
     client.openScreen?.({
       screenId: TEAM_BOT_LEARNING_SCREEN_ID,
@@ -781,6 +786,9 @@ export default function contribute(client: PluginClientContext) {
     resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
     listPendingBotEvolutions: (input) =>
       client.rpc(teamCollabBotsEvolutionListPendingRpc, input ?? {}),
+    listBotEvolutionHistory: (input) =>
+      client.rpc(teamCollabBotsEvolutionListHistoryRpc, input ?? {}),
+    rollbackBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionRollbackRpc, input),
     batchAcceptBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchAcceptRpc, input),
     batchDecideBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchDecideRpc, input),
     previewHubBlueprint: (input) => client.rpc(teamCollabBotsHubBlueprintPreviewRpc, input),
@@ -1651,7 +1659,11 @@ export default function contribute(client: PluginClientContext) {
                 null,
               );
             }
-            if (cleaned !== SYSTEM_BOT_MEMBER_ID) {
+            const prevDefaultMember = getDefaultMemberId();
+            if (
+              cleaned !== SYSTEM_BOT_MEMBER_ID &&
+              (!prevDefaultMember || prevDefaultMember === cleaned)
+            ) {
               setDefaultMemberId(cleaned);
             }
             void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});

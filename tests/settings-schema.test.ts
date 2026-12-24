@@ -1191,4 +1191,46 @@ describe("persisted settings schemas & evolution guards", () => {
       "gemini-pro-orchestrator",
     ]);
   });
+
+  it("supports backward-compatible optional hubUserId on TeamMemberProfileSchema at v1", () => {
+    expect(teamCollabSettings.version).toBe(1);
+
+    const legacyMember = TeamMemberProfileSchema.parse({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@example.com",
+    });
+    expect(legacyMember.hubUserId).toBeUndefined();
+
+    const boundMember = TeamMemberProfileSchema.parse({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@example.com",
+      hubUserId: 108,
+    });
+    expect(boundMember.hubUserId).toBe(108);
+
+    for (const invalidHubUserId of [0, -5, 1.5, "42", null, NaN]) {
+      const parsed = TeamMemberProfileSchema.parse({
+        id: "alice",
+        name: "Alice Chen",
+        email: "alice@example.com",
+        hubUserId: invalidHubUserId,
+      });
+      expect(parsed.hubUserId).toBeUndefined();
+    }
+
+    const stored = TeamCollabSettingsSchema.parse({
+      members: [
+        { id: "alice", name: "Alice", email: "alice@example.com", hubUserId: 42 },
+        { id: "bob", name: "Bob", email: "bob@example.com", hubUserId: -1 },
+        { id: "carol", name: "Carol", email: "carol@example.com" },
+      ],
+    });
+    expect(stored.members.map((m) => [m.id, m.hubUserId])).toEqual([
+      ["alice", 42],
+      ["bob", undefined],
+      ["carol", undefined],
+    ]);
+  });
 });
