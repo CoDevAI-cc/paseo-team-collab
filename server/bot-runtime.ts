@@ -112,6 +112,7 @@ import {
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  normalizeBotKnowledgeScope,
   parseAgentRoutingMetadata,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
@@ -188,6 +189,7 @@ import {
   type TeamCollabBotsKnowledgeDeleteInput,
   type TeamCollabBotsKnowledgeListInput,
   type TeamCollabBotsKnowledgeListOutput,
+  type TeamCollabBotsKnowledgeMoveInput,
   type TeamCollabBotsKnowledgeReadInput,
   type TeamCollabBotsKnowledgeSaveInput,
   type TeamCollabBotsMarkReadInput,
@@ -8941,6 +8943,84 @@ export class BotRuntime {
           hostAdminMemberIds,
         }).docs;
     return { ok: true, deleted, knowledgeDocs };
+  }
+
+  moveKnowledge(
+    input: Omit<TeamCollabBotsKnowledgeMoveInput, "fromScope" | "toScope"> & {
+      fromScope: BotKnowledgeScopeInput;
+      toScope: BotKnowledgeScopeInput;
+    },
+  ) {
+    let contextBot: BotDefinition | null = null;
+    if (input.botId) {
+      contextBot = this.botStore.getBot(input.botId);
+      if (!contextBot) {
+        throw new Error(`Bot '${input.botId}' not found`);
+      }
+      this.assertCanView(contextBot, input.actorMemberId);
+    }
+
+    const fromNormalizedScope = normalizeBotKnowledgeScope(input.fromScope);
+    const toNormalizedScope = normalizeBotKnowledgeScope(input.toScope);
+    const crossBotMove =
+      fromNormalizedScope === "bot" &&
+      toNormalizedScope === "bot" &&
+      Boolean(input.fromScopeId?.trim()) &&
+      Boolean(input.toScopeId?.trim());
+
+    const fromCtx = this.resolveKnowledgeMutationContext(
+      "write",
+      input.fromScope,
+      input.fromScopeId,
+      crossBotMove ? undefined : input.botId,
+      input.actorMemberId,
+    );
+    const toCtx = this.resolveKnowledgeMutationContext(
+      "write",
+      input.toScope,
+      input.toScopeId,
+      crossBotMove ? undefined : input.botId,
+      input.actorMemberId,
+    );
+
+    const moved = this.botStore.moveKnowledgeDoc({
+      fromScope: fromCtx.scope,
+      fromScopeId: fromCtx.scopeId ?? undefined,
+      fromRelPath: input.fromRelPath,
+      toScope: toCtx.scope,
+      toScopeId: toCtx.scopeId ?? undefined,
+      toRelPath: input.toRelPath ?? input.fromRelPath,
+      overwrite: input.overwrite === true,
+    });
+
+    const doc = { ...moved.doc, canEdit: toCtx.canEditDoc };
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
+    const listBot = contextBot ?? toCtx.bot ?? fromCtx.bot;
+    const knowledgeDocs = listBot
+      ? listAccessibleKnowledgeForBot({
+          bot: listBot,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+          actorMemberId: input.actorMemberId,
+          includeWriteMetadata: true,
+        }).docs
+      : listKnowledgeForScopeRpc({
+          scopeInput: toCtx.scope,
+          scopeId: toCtx.scopeId,
+          actorMemberId: input.actorMemberId,
+          botStore: this.botStore,
+          roster,
+          hostAdminMemberIds,
+        }).docs;
+
+    return {
+      ok: true,
+      overwritten: moved.overwritten,
+      doc,
+      knowledgeDocs,
+    };
   }
 
   foldDailyMemories(input: TeamCollabBotsMemoryFoldInput) {

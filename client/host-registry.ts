@@ -54,6 +54,8 @@ import type {
   BotWorkbenchInspectorTab,
   TeamCollabBotsKnowledgeDeleteInput,
   TeamCollabBotsKnowledgeDeleteOutput,
+  TeamCollabBotsKnowledgeMoveInput,
+  TeamCollabBotsKnowledgeMoveOutput,
   TeamCollabBotsKnowledgeReadInput,
   TeamCollabBotsKnowledgeReadOutput,
   TeamCollabBotsKnowledgeSaveInput,
@@ -380,6 +382,9 @@ export interface TeamCollabHostEntry {
   deleteBotKnowledge?(
     input: TeamCollabBotsKnowledgeDeleteInput,
   ): Promise<TeamCollabBotsKnowledgeDeleteOutput>;
+  moveBotKnowledge?(
+    input: TeamCollabBotsKnowledgeMoveInput,
+  ): Promise<TeamCollabBotsKnowledgeMoveOutput>;
   foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
   resetBotGuardrail?(
@@ -639,6 +644,9 @@ export interface RegisterTeamCollabHostInput {
   deleteBotKnowledge?(
     input: TeamCollabBotsKnowledgeDeleteInput,
   ): Promise<TeamCollabBotsKnowledgeDeleteOutput>;
+  moveBotKnowledge?(
+    input: TeamCollabBotsKnowledgeMoveInput,
+  ): Promise<TeamCollabBotsKnowledgeMoveOutput>;
   foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
   resetBotGuardrail?(
@@ -1083,6 +1091,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.readBotProgressReport ? { readBotProgressReport: entry.readBotProgressReport } : {}),
     ...(entry.saveBotKnowledge ? { saveBotKnowledge: entry.saveBotKnowledge } : {}),
     ...(entry.deleteBotKnowledge ? { deleteBotKnowledge: entry.deleteBotKnowledge } : {}),
+    ...(entry.moveBotKnowledge ? { moveBotKnowledge: entry.moveBotKnowledge } : {}),
     ...(entry.foldBotMemory ? { foldBotMemory: entry.foldBotMemory } : {}),
     ...(entry.triggerBotRun ? { triggerBotRun: entry.triggerBotRun } : {}),
     ...(entry.resetBotGuardrail ? { resetBotGuardrail: entry.resetBotGuardrail } : {}),
@@ -1635,6 +1644,7 @@ export function registerTeamCollabHost(
     ...(input.deleteBotKnowledge
       ? { deleteBotKnowledge: (i) => input.deleteBotKnowledge!(i) }
       : {}),
+    ...(input.moveBotKnowledge ? { moveBotKnowledge: (i) => input.moveBotKnowledge!(i) } : {}),
     ...(input.foldBotMemory ? { foldBotMemory: (i) => input.foldBotMemory!(i) } : {}),
     ...(input.triggerBotRun ? { triggerBotRun: (i) => input.triggerBotRun!(i) } : {}),
     ...(input.resetBotGuardrail ? { resetBotGuardrail: (i) => input.resetBotGuardrail!(i) } : {}),

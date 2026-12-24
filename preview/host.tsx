@@ -1571,6 +1571,21 @@ export function initShowcaseHostRegistry(): void {
         deleted: true,
         knowledgeDocs: SHOWCASE_BOT_KNOWLEDGE_DOCS,
       }),
+      moveBotKnowledge: async (input) => ({
+        ok: true,
+        overwritten: input.overwrite === true,
+        doc: {
+          scope: input.toScope,
+          ...(input.toScope !== "host" && input.toScopeId ? { scopeId: input.toScopeId } : {}),
+          relPath: input.toRelPath ?? input.fromRelPath,
+          title: input.toRelPath ?? input.fromRelPath,
+          whenToUse: "",
+          bytes: 0,
+          updatedAt: new Date().toISOString(),
+          canEdit: true,
+        },
+        knowledgeDocs: SHOWCASE_BOT_KNOWLEDGE_DOCS,
+      }),
       foldBotMemory: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
         return {

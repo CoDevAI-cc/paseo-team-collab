@@ -1165,4 +1165,223 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
 
     await act(async () => renderer.unmount());
   });
+
+  it("supports moving editable knowledge docs across writable scopes with conflict overwrite confirmation and editor sync", async () => {
+    setPlatformOs("web");
+    const moveCalls: Array<Record<string, unknown>> = [];
+    const onRefreshBrain = vi.fn(async () => {});
+    let shouldConflictOnce = true;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      readBotKnowledge: async (input) => ({
+        found: true,
+        scope: input.scope,
+        scopeId: input.scope === "host" ? null : (input.scopeId ?? null),
+        relPath: input.relPath,
+        title: "Architecture",
+        whenToUse: "",
+        content: "# Architecture\nDetails",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      }),
+      moveBotKnowledge: async (input) => {
+        moveCalls.push(input as unknown as Record<string, unknown>);
+        if (shouldConflictOnce && input.overwrite !== true) {
+          shouldConflictOnce = false;
+          throw new Error("Knowledge target already exists (409 conflict)");
+        }
+        return {
+          ok: true,
+          overwritten: input.overwrite === true,
+          doc: {
+            scope: input.toScope,
+            ...(input.toScope !== "host" && input.toScopeId ? { scopeId: input.toScopeId } : {}),
+            relPath: input.toRelPath ?? input.fromRelPath,
+            title: "Architecture",
+            whenToUse: "",
+            bytes: 24,
+            updatedAt: "2026-12-23T00:00:00.000Z",
+            canEdit: true,
+          },
+          knowledgeDocs: [],
+        };
+      },
+    });
+
+    const docs: BotKnowledgeDocSummary[] = [
+      {
+        scope: "host",
+        relPath: "knowledge/host-ro.md",
+        title: "Host ReadOnly",
+        whenToUse: "",
+        bytes: 12,
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        canEdit: false,
+      },
+      {
+        scope: "bot",
+        scopeId: "bot-alice-1",
+        relPath: "knowledge/arch.md",
+        title: "Architecture",
+        whenToUse: "",
+        bytes: 24,
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        canEdit: true,
+      },
+    ];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: makePersonalBot(),
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: docs,
+          writableKnowledgeTargets: [
+            { scope: "host", scopeId: null },
+            { scope: "team", scopeId: "core" },
+            { scope: "bot", scopeId: "bot-alice-1" },
+          ],
+          ownerTeams: ["core"],
+          mcpTemplates: [],
+          evolutionProposals: [],
+          onRefreshBrain,
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+
+    // Move button hidden for read-only doc, shown for editable doc with other writable targets
+    expect(
+      findPressableByTestId(renderer.root, "knowledge-move-host::knowledge/host-ro.md"),
+    ).toHaveLength(0);
+    const moveBtn = findPressableByTestId(
+      renderer.root,
+      "knowledge-move-bot:bot-alice-1:knowledge/arch.md",
+    );
+    expect(moveBtn).toHaveLength(1);
+
+    // Load the editable doc into the form editor first so we verify editor target sync on move
+    const archRowBtn = renderer.root.findAll(
+      (n) => n.type === Pressable && collectText(n).includes("Architecture"),
+    )[0]!;
+    await act(async () => {
+      await archRowBtn.props.onPress();
+    });
+
+    // Open inline move panel
+    await act(async () => {
+      moveBtn[0]!.props.onPress();
+    });
+    expect(findByTestId(renderer.root, "knowledge-move-panel")).toHaveLength(1);
+
+    // Current scope (bot) is excluded; host and team:core are listed
+    expect(findPressableByTestId(renderer.root, "knowledge-move-target-host:")).toHaveLength(1);
+    expect(findPressableByTestId(renderer.root, "knowledge-move-target-team:core")).toHaveLength(1);
+    expect(
+      findPressableByTestId(renderer.root, "knowledge-move-target-bot:bot-alice-1"),
+    ).toHaveLength(0);
+
+    // Select team:core and change path
+    const teamTargetBtn = findPressableByTestId(
+      renderer.root,
+      "knowledge-move-target-team:core",
+    )[0]!;
+    await act(async () => {
+      teamTargetBtn.props.onPress();
+    });
+    const movePathInput = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "knowledge-move-path-input" &&
+        typeof n.props?.onChangeText === "function",
+    )[0]!;
+    await act(async () => {
+      movePathInput.props.onChangeText("knowledge/core-arch.md");
+    });
+
+    // Confirm move -> hits 409 conflict -> prompts for overwrite without closing panel
+    const confirmBtn = findPressableByTestId(renderer.root, "knowledge-move-confirm")[0]!;
+    await act(async () => {
+      await confirmBtn.props.onPress();
+    });
+    expect(moveCalls).toHaveLength(1);
+    expect(moveCalls[0]).toMatchObject({
+      botId: "bot-alice-1",
+      fromScope: "bot",
+      fromScopeId: "bot-alice-1",
+      fromRelPath: "knowledge/arch.md",
+      toScope: "team",
+      toScopeId: "core",
+      toRelPath: "knowledge/core-arch.md",
+      overwrite: false,
+      actorMemberId: "alice",
+    });
+    expect(findByTestId(renderer.root, "knowledge-move-conflict-notice")).toHaveLength(1);
+    expect(onRefreshBrain).not.toHaveBeenCalled();
+
+    // Confirm overwrite -> retries with overwrite: true, closes panel, refreshes brain, updates editor target/path
+    const overwriteBtn = findPressableByTestId(
+      renderer.root,
+      "knowledge-move-confirm-overwrite",
+    )[0]!;
+    await act(async () => {
+      await overwriteBtn.props.onPress();
+    });
+    expect(moveCalls).toHaveLength(2);
+    expect(moveCalls[1]).toMatchObject({
+      toScope: "team",
+      toScopeId: "core",
+      toRelPath: "knowledge/core-arch.md",
+      overwrite: true,
+    });
+    expect(findByTestId(renderer.root, "knowledge-move-panel")).toHaveLength(0);
+    expect(onRefreshBrain).toHaveBeenCalledTimes(1);
+    expect(toastMocks.show).toHaveBeenCalledWith("bots.toastKnowledgeMovedOverwritten", {
+      variant: "success",
+    });
+    const updatedEditorTeamTarget = findPressableByTestId(
+      renderer.root,
+      "knowledge-target-team:core",
+    )[0]!;
+    expect(updatedEditorTeamTarget.props.accessibilityState?.selected).toBe(true);
+
+    // When only 1 writable target exists (matching doc's own scope), move button is hidden
+    await act(async () => {
+      renderer.update(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: makePersonalBot(),
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: [docs[1]!],
+          writableKnowledgeTargets: [{ scope: "bot", scopeId: "bot-alice-1" }],
+          ownerTeams: ["core"],
+          mcpTemplates: [],
+          evolutionProposals: [],
+          onRefreshBrain,
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+    expect(
+      findPressableByTestId(renderer.root, "knowledge-move-bot:bot-alice-1:knowledge/arch.md"),
+    ).toHaveLength(0);
+
+    await act(async () => renderer.unmount());
+  });
 });

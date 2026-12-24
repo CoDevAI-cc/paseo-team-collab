@@ -149,6 +149,16 @@ export function BotKnowledgePanel({
   const [resetNonce, setResetNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
+  const [movingDoc, setMovingDoc] = useState<{
+    fromScope: BotKnowledgeScope;
+    fromScopeId: string | null;
+    fromRelPath: string;
+    title: string;
+    toScope: BotKnowledgeScope;
+    toScopeId: string | null;
+    toRelPath: string;
+    conflictError: string | null;
+  } | null>(null);
   const prevBotIdRef = useRef(bot.id);
   const requestSeqRef = useRef(0);
   const activeBotIdRef = useRef(bot.id);
@@ -186,6 +196,7 @@ export function BotKnowledgePanel({
       setDocContent("");
       setViewingDoc(null);
       setPromoteProposal(null);
+      setMovingDoc(null);
       setResetNonce((n) => n + 1);
     }
   }, [bot.id, resolvedWritableTargets]);
@@ -494,12 +505,126 @@ export function BotKnowledgePanel({
       ) {
         setViewingDoc(null);
       }
+      if (
+        movingDoc &&
+        movingDoc.fromScope === doc.scope &&
+        (movingDoc.fromScopeId ?? null) === normalizedScopeId &&
+        movingDoc.fromRelPath === doc.relPath
+      ) {
+        setMovingDoc(null);
+      }
       await onRefreshBrain();
     } catch (error) {
       if (!isCurrent()) return;
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
+    } finally {
+      if (isCurrent()) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const getMoveTargetsForDoc = (doc: BotKnowledgeDocSummary): BotKnowledgeTarget[] => {
+    if (!isDocEditable(doc) || !actorMemberId || !hostEntry.moveBotKnowledge) {
+      return [];
+    }
+    const currentScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
+    const currentKey = makeTargetKey(doc.scope, currentScopeId);
+    return resolvedWritableTargets.filter(
+      (target) => makeTargetKey(target.scope, target.scopeId) !== currentKey,
+    );
+  };
+
+  const handleOpenMoveDoc = (doc: BotKnowledgeDocSummary) => {
+    const targets = getMoveTargetsForDoc(doc);
+    if (targets.length === 0) return;
+    const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
+    if (
+      movingDoc &&
+      movingDoc.fromScope === doc.scope &&
+      (movingDoc.fromScopeId ?? null) === normalizedScopeId &&
+      movingDoc.fromRelPath === doc.relPath
+    ) {
+      setMovingDoc(null);
+      return;
+    }
+    setMovingDoc({
+      fromScope: doc.scope,
+      fromScopeId: normalizedScopeId,
+      fromRelPath: doc.relPath,
+      title: doc.title,
+      toScope: targets[0]!.scope,
+      toScopeId: targets[0]!.scopeId ?? null,
+      toRelPath: doc.relPath,
+      conflictError: null,
+    });
+  };
+
+  const handleExecuteMoveDoc = async (overwrite: boolean) => {
+    if (!movingDoc || !actorMemberId || !hostEntry.moveBotKnowledge) return;
+    const trimmedToPath = movingDoc.toRelPath.trim();
+    if (!trimmedToPath) return;
+    const reqSeq = ++requestSeqRef.current;
+    const reqBotId = bot.id;
+    const isCurrent = () => requestSeqRef.current === reqSeq && activeBotIdRef.current === reqBotId;
+    setBusy(true);
+    try {
+      const res = await hostEntry.moveBotKnowledge({
+        botId: bot.id,
+        fromScope: movingDoc.fromScope,
+        ...(movingDoc.fromScope !== "host" && movingDoc.fromScopeId
+          ? { fromScopeId: movingDoc.fromScopeId }
+          : {}),
+        fromRelPath: movingDoc.fromRelPath,
+        toScope: movingDoc.toScope,
+        ...(movingDoc.toScope !== "host" && movingDoc.toScopeId
+          ? { toScopeId: movingDoc.toScopeId }
+          : {}),
+        toRelPath: trimmedToPath,
+        overwrite,
+        actorMemberId,
+      });
+      if (!isCurrent()) return;
+      const nextScopeId = normalizeTargetScopeId(res.doc.scope, res.doc.scopeId, bot.id);
+      if (
+        docScope === movingDoc.fromScope &&
+        (docScopeId ?? null) === (movingDoc.fromScopeId ?? null) &&
+        docPath === movingDoc.fromRelPath
+      ) {
+        setDocScope(res.doc.scope);
+        setDocScopeId(nextScopeId);
+        setDocPath(res.doc.relPath);
+      }
+      if (
+        viewingDoc &&
+        viewingDoc.scope === movingDoc.fromScope &&
+        (viewingDoc.scopeId ?? null) === (movingDoc.fromScopeId ?? null) &&
+        viewingDoc.relPath === movingDoc.fromRelPath
+      ) {
+        setViewingDoc({
+          ...viewingDoc,
+          scope: res.doc.scope,
+          scopeId: nextScopeId,
+          relPath: res.doc.relPath,
+          title: res.doc.title,
+        });
+      }
+      setMovingDoc(null);
+      toast.show(
+        res.overwritten ? t("bots.toastKnowledgeMovedOverwritten") : t("bots.toastKnowledgeMoved"),
+        { variant: "success" },
+      );
+      await onRefreshBrain();
+    } catch (error) {
+      if (!isCurrent()) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!overwrite && /409|already exists|conflict/i.test(msg)) {
+        setMovingDoc((prev) => (prev ? { ...prev, conflictError: msg } : null));
+      } else {
+        toast.error(t("bots.toastError", { error: msg }));
+      }
     } finally {
       if (isCurrent()) {
         setBusy(false);
@@ -790,58 +915,272 @@ export function BotKnowledgePanel({
               </Text>
               {group.docs.map((doc) => {
                 const editable = isDocEditable(doc);
+                const normalizedScopeId = normalizeTargetScopeId(doc.scope, doc.scopeId, bot.id);
                 const docKey = `${doc.scope}:${doc.scopeId ?? ""}:${doc.relPath}`;
+                const moveTargets = getMoveTargetsForDoc(doc);
+                const isMovingThisDoc = Boolean(
+                  movingDoc &&
+                  movingDoc.fromScope === doc.scope &&
+                  (movingDoc.fromScopeId ?? null) === normalizedScopeId &&
+                  movingDoc.fromRelPath === doc.relPath &&
+                  moveTargets.length > 0,
+                );
                 return (
-                  <View
-                    key={docKey}
-                    style={[
-                      styles.docRow,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={busy}
-                      onPress={() => void handleLoadKnowledgeDoc(doc)}
-                      style={styles.docMainBtn}
+                  <View key={docKey} style={styles.docItem}>
+                    <View
+                      style={[
+                        styles.docRow,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
                     >
-                      <View style={styles.inlineHeader}>
-                        <Icon name="FileText" size={12} color={theme.colors.foregroundMuted} />
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: 12,
-                            fontWeight: "600",
-                            flex: 1,
-                          }}
-                        >
-                          {doc.title}
-                        </Text>
-                        <Text
-                          style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}
-                        >
-                          {formatDocScopeBadge(doc)}
-                        </Text>
-                      </View>
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                      >
-                        {doc.relPath}
-                        {doc.whenToUse ? ` · ${doc.whenToUse}` : ""}
-                      </Text>
-                    </Pressable>
-                    {editable ? (
                       <Pressable
-                        testID={`knowledge-delete-${docKey}`}
                         accessibilityRole="button"
                         disabled={busy}
-                        onPress={() => void handleDeleteKnowledgeDoc(doc)}
-                        style={styles.iconBtn}
+                        onPress={() => void handleLoadKnowledgeDoc(doc)}
+                        style={styles.docMainBtn}
                       >
-                        <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                        <View style={styles.inlineHeader}>
+                          <Icon name="FileText" size={12} color={theme.colors.foregroundMuted} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: theme.colors.foreground,
+                              fontSize: 12,
+                              fontWeight: "600",
+                              flex: 1,
+                            }}
+                          >
+                            {doc.title}
+                          </Text>
+                          <Text
+                            style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}
+                          >
+                            {formatDocScopeBadge(doc)}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                        >
+                          {doc.relPath}
+                          {doc.whenToUse ? ` · ${doc.whenToUse}` : ""}
+                        </Text>
                       </Pressable>
+                      {moveTargets.length > 0 ? (
+                        <Pressable
+                          testID={`knowledge-move-${docKey}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.knowledgeMoveAction")}
+                          disabled={busy}
+                          onPress={() => handleOpenMoveDoc(doc)}
+                          style={styles.iconBtn}
+                        >
+                          <Icon
+                            name="ArrowRightLeft"
+                            size={13}
+                            color={
+                              isMovingThisDoc ? theme.colors.accent : theme.colors.foregroundMuted
+                            }
+                          />
+                        </Pressable>
+                      ) : null}
+                      {editable ? (
+                        <Pressable
+                          testID={`knowledge-delete-${docKey}`}
+                          accessibilityRole="button"
+                          disabled={busy}
+                          onPress={() => void handleDeleteKnowledgeDoc(doc)}
+                          style={styles.iconBtn}
+                        >
+                          <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    {isMovingThisDoc && movingDoc ? (
+                      <View
+                        testID="knowledge-move-panel"
+                        style={[
+                          styles.card,
+                          {
+                            borderColor: theme.colors.accent,
+                            backgroundColor: theme.colors.surface0,
+                          },
+                        ]}
+                      >
+                        <View style={styles.inlineHeader}>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: theme.colors.foreground,
+                              fontSize: 12,
+                              fontWeight: "600",
+                              flex: 1,
+                            }}
+                          >
+                            {t("bots.knowledgeMoveTitle", { title: movingDoc.title })}
+                          </Text>
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busy}
+                            onPress={() => setMovingDoc(null)}
+                            style={styles.iconBtn}
+                          >
+                            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                          </Pressable>
+                        </View>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          {t("bots.knowledgeMoveTargetLabel")}
+                        </Text>
+                        <View style={styles.chipRow}>
+                          {moveTargets.map((target) => {
+                            const targetKey = makeTargetKey(target.scope, target.scopeId);
+                            const active =
+                              targetKey === makeTargetKey(movingDoc.toScope, movingDoc.toScopeId);
+                            return (
+                              <Pressable
+                                key={targetKey}
+                                testID={`knowledge-move-target-${targetKey}`}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: active }}
+                                disabled={busy}
+                                onPress={() =>
+                                  setMovingDoc((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          toScope: target.scope,
+                                          toScopeId: target.scopeId ?? null,
+                                          conflictError: null,
+                                        }
+                                      : null,
+                                  )
+                                }
+                                style={[
+                                  styles.chipBtn,
+                                  {
+                                    backgroundColor: active
+                                      ? theme.colors.surface2
+                                      : theme.colors.surface1,
+                                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                                  {formatTargetLabel(target)}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          {t("bots.knowledgeMovePathLabel")}
+                        </Text>
+                        <TextInput
+                          testID="knowledge-move-path-input"
+                          value={movingDoc.toRelPath}
+                          onChangeText={(nextPath) =>
+                            setMovingDoc((prev) =>
+                              prev ? { ...prev, toRelPath: nextPath, conflictError: null } : null,
+                            )
+                          }
+                          placeholder={t("bots.knowledgePathPlaceholder")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={[
+                            styles.input,
+                            {
+                              color: theme.colors.foreground,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                            },
+                          ]}
+                        />
+                        {movingDoc.conflictError ? (
+                          <View
+                            testID="knowledge-move-conflict-notice"
+                            style={[
+                              styles.noticeBox,
+                              {
+                                borderColor: theme.colors.statusWarning,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          >
+                            <View style={styles.inlineHeader}>
+                              <Icon
+                                name="AlertTriangle"
+                                size={13}
+                                color={theme.colors.statusWarning}
+                              />
+                              <Text
+                                style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
+                              >
+                                {t("bots.knowledgeMoveConflictPrompt")}
+                              </Text>
+                            </View>
+                          </View>
+                        ) : null}
+                        <View style={styles.moveActionRow}>
+                          <Pressable
+                            testID="knowledge-move-cancel"
+                            accessibilityRole="button"
+                            disabled={busy}
+                            onPress={() => setMovingDoc(null)}
+                            style={[
+                              styles.chipBtn,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                              {t("bots.knowledgeMoveCancel")}
+                            </Text>
+                          </Pressable>
+                          {movingDoc.conflictError ? (
+                            <Pressable
+                              testID="knowledge-move-confirm-overwrite"
+                              accessibilityRole="button"
+                              disabled={busy || !movingDoc.toRelPath.trim()}
+                              onPress={() => void handleExecuteMoveDoc(true)}
+                              style={[
+                                styles.primaryBtn,
+                                styles.moveConfirmBtn,
+                                {
+                                  backgroundColor: theme.colors.statusWarning,
+                                  opacity: busy || !movingDoc.toRelPath.trim() ? 0.5 : 1,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                                {t("bots.knowledgeMoveOverwriteConfirm")}
+                              </Text>
+                            </Pressable>
+                          ) : (
+                            <Pressable
+                              testID="knowledge-move-confirm"
+                              accessibilityRole="button"
+                              disabled={busy || !movingDoc.toRelPath.trim()}
+                              onPress={() => void handleExecuteMoveDoc(false)}
+                              style={[
+                                styles.primaryBtn,
+                                styles.moveConfirmBtn,
+                                {
+                                  backgroundColor: theme.colors.accent,
+                                  opacity: busy || !movingDoc.toRelPath.trim() ? 0.5 : 1,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.primaryBtnText, { color: accentFg }]}>
+                                {t("bots.knowledgeMoveConfirm")}
+                              </Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      </View>
                     ) : null}
                   </View>
                 );
@@ -1012,6 +1351,7 @@ const styles = StyleSheet.create({
   noticeBox: { borderWidth: 1, borderRadius: 8, padding: 8 },
   inlineHeader: { flexDirection: "row", alignItems: "center", gap: 6 },
   list: { gap: 8 },
+  docItem: { gap: 6 },
   docRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -1022,6 +1362,15 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   docMainBtn: { flex: 1, gap: 2 },
+  moveActionRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 8,
+  },
+  moveConfirmBtn: {
+    paddingVertical: 6,
+  },
   iconBtn: { padding: 4 },
   card: { borderWidth: 1, borderRadius: 8, padding: 10, gap: 6 },
   input: {

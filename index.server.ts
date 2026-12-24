@@ -106,6 +106,7 @@ import {
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
   teamCollabBotsKnowledgeListRpc,
+  teamCollabBotsKnowledgeMoveRpc,
   teamCollabBotsKnowledgeReadRpc,
   teamCollabBotsKnowledgeSaveRpc,
   teamCollabBotsListRpc,
@@ -2652,6 +2653,10 @@ export default function contribute(
   server.handle(teamCollabBotsKnowledgeDeleteRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.deleteKnowledge(input);
+  });
+  server.handle(teamCollabBotsKnowledgeMoveRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.moveKnowledge(input);
   });
   server.handle(teamCollabBotsMemoryFoldRpc, async (input) => {
     await initialSettingsReady;

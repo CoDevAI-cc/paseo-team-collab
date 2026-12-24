@@ -1335,6 +1335,65 @@ export class BotStore {
     return this.unlinkKnowledgeFileInRoot(resolved.rootDir, subRel);
   }
 
+  moveKnowledgeDoc(params: {
+    fromScope: BotKnowledgeScopeInput;
+    fromScopeId?: string;
+    fromRelPath: string;
+    toScope: BotKnowledgeScopeInput;
+    toScopeId?: string;
+    toRelPath?: string;
+    overwrite?: boolean;
+  }): { doc: BotKnowledgeDocSummary; overwritten: boolean } {
+    const fromResolved = this.resolveKnowledgeScope(params.fromScope, params.fromScopeId);
+    const toResolved = this.resolveKnowledgeScope(params.toScope, params.toScopeId);
+    const fromNormalized = normalizeKnowledgeRelPath(params.fromRelPath);
+    const toNormalized = normalizeKnowledgeRelPath(params.toRelPath ?? params.fromRelPath);
+
+    if (
+      fromResolved.scope === toResolved.scope &&
+      (fromResolved.scopeId ?? null) === (toResolved.scopeId ?? null) &&
+      fromNormalized === toNormalized
+    ) {
+      const targetLabel = `${fromResolved.scope}${fromResolved.scopeId ? `:${fromResolved.scopeId}` : ""}/${fromNormalized}`;
+      throw new Error(
+        `Invalid knowledge move (400): source and destination are identical (${targetLabel})`,
+      );
+    }
+
+    const sourceDoc = this.readKnowledgeDoc(
+      fromResolved.scope,
+      fromNormalized,
+      fromResolved.scopeId ?? undefined,
+    );
+    if (sourceDoc === null) {
+      const fromLabel = `${fromResolved.scope}${fromResolved.scopeId ? `:${fromResolved.scopeId}` : ""}/${fromNormalized}`;
+      throw new Error(`Knowledge document not found (404): ${fromLabel}`);
+    }
+
+    const existingTarget = this.readKnowledgeDoc(
+      toResolved.scope,
+      toNormalized,
+      toResolved.scopeId ?? undefined,
+    );
+    if (existingTarget !== null && params.overwrite !== true) {
+      const toLabel = `${toResolved.scope}${toResolved.scopeId ? `:${toResolved.scopeId}` : ""}/${toNormalized}`;
+      throw new Error(`Knowledge target already exists (409 conflict): ${toLabel}`);
+    }
+
+    // Write target atomically (0o600) first; only delete source after write succeeds.
+    const savedDoc = this.writeKnowledgeDoc(
+      toResolved.scope,
+      toNormalized,
+      sourceDoc.content,
+      toResolved.scopeId ?? undefined,
+    );
+    this.deleteKnowledgeDoc(fromResolved.scope, fromNormalized, fromResolved.scopeId ?? undefined);
+    return {
+      doc: savedDoc,
+      overwritten: existingTarget !== null,
+    };
+  }
+
   readArchiveMemory(
     botId: string,
     relPath: string,

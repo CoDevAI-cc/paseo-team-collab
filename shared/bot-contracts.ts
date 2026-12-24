@@ -938,6 +938,32 @@ export type TeamCollabBotsKnowledgeDeleteOutput = z.infer<
   typeof teamCollabBotsKnowledgeDeleteRpc.output
 >;
 
+export const teamCollabBotsKnowledgeMoveRpc = definePermittedRpc({
+  name: "team_collab.bots.knowledge_move.request",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: BotIdSchema.optional(),
+    fromScope: BotKnowledgeScopeSchema,
+    fromScopeId: z.string().trim().min(1).max(64).optional(),
+    fromRelPath: z.string().trim().min(1).max(200),
+    toScope: BotKnowledgeScopeSchema,
+    toScopeId: z.string().trim().min(1).max(64).optional(),
+    toRelPath: z.string().trim().min(1).max(200).optional(),
+    overwrite: z.boolean().optional(),
+    actorMemberId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    overwritten: z.boolean(),
+    doc: BotKnowledgeDocSummarySchema,
+    knowledgeDocs: z.array(BotKnowledgeDocSummarySchema),
+  }),
+});
+export type TeamCollabBotsKnowledgeMoveInput = z.infer<typeof teamCollabBotsKnowledgeMoveRpc.input>;
+export type TeamCollabBotsKnowledgeMoveOutput = z.infer<
+  typeof teamCollabBotsKnowledgeMoveRpc.output
+>;
+
 export const teamCollabBotsSkillFileReadRpc = definePermittedRpc({
   name: "team_collab.bots.skill_file_read.request",
   permissions: ["workspace.read"],
