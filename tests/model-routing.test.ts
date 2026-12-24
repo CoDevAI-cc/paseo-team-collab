@@ -871,11 +871,45 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     });
 
     expect(openResult).toBeDefined();
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("invoke_subagent")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("define_subagent")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("swarm")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("run_workflow")).toBe(true);
     expect(openResult?.env?.[TEAM_COLLAB_DISPATCH_LEAF_ENV]).toBe("1");
     expect(openResult?.env?.LAZY_TOOL_CONFIG).toBe("profiles/review.yaml");
     expect(openResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
-    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Repo Team Collab Guidance]");
-    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Read-Only Dispatch Guard]");
+    const appendedPrompt = openResult?.appendSystemPrompt?.join("\n") ?? "";
+    expect(appendedPrompt).toContain("[Repo Team Collab Guidance]");
+    expect(appendedPrompt).toContain("[Leaf Dispatch Guard]");
+    for (const forbiddenTool of [
+      "bot_dispatch_agent",
+      "create_agent",
+      "invoke_subagent",
+      "define_subagent",
+      "swarm",
+      "run_workflow",
+    ]) {
+      expect(appendedPrompt).toContain(forbiddenTool);
+    }
+    expect(appendedPrompt).toContain("[Read-Only Dispatch Guard]");
+
+    const leafNoPromptResult = applyDispatchOpenBeforeGuard({
+      request: {
+        agentId: "ag_leaf_no_prompt",
+        cwd: repoRoot,
+        workspaceId: "ws_1",
+        purpose: "interactive",
+        metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+        env: {} as Record<string, string>,
+        tools: [{ name: "invoke_subagent" }, { name: "swarm" }, { name: "read_file" }],
+        appendSystemPrompt: [],
+        capabilities: { appendSystemPrompt: false },
+      },
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(leafNoPromptResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
+    expect(leafNoPromptResult?.appendSystemPrompt).toEqual([]);
 
     const leafAudits = usageLedger
       .queryAuditEvents({ category: "policy_guard", limit: 20 })
