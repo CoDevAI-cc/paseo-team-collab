@@ -71,13 +71,14 @@ describe("SecretStore & maskSecret", () => {
     );
 
     expect(created.id).toBe("alice");
+    // H-2: Gitea PAT is refused and never persisted; GitHub token, Gitea URL metadata, and SSH key are preserved
     expect(created.credentials).toEqual({
       gitProvider: "gitea",
       hasHttpToken: true,
-      httpTokenPreview: "••••cdef",
+      httpTokenPreview: "••••3210",
       httpServerUrl: "https://git.example.com",
-      hasGiteaToken: true,
-      giteaTokenPreview: "••••cdef",
+      hasGiteaToken: false,
+      giteaTokenPreview: null,
       giteaUrl: "https://git.example.com",
       hasGithubToken: true,
       githubTokenPreview: "••••3210",
@@ -89,8 +90,8 @@ describe("SecretStore & maskSecret", () => {
           provider: "gitea",
           serverUrl: "https://git.example.com",
           username: "alice",
-          hasToken: true,
-          tokenPreview: "••••cdef",
+          hasToken: false,
+          tokenPreview: null,
           hasSshKey: true,
           sshKeyPathPreview: expect.any(String),
         },
@@ -133,9 +134,11 @@ describe("SecretStore & maskSecret", () => {
         id: "bob",
         name: "Bob Li",
         email: "bob@example.com",
+        gitProvider: "gitlab",
       },
       {
-        giteaToken: "gta_initial_secret_1111",
+        gitProvider: "gitlab",
+        httpToken: "glpat_initial_secret_1111",
         githubToken: "ghp_initial_secret_2222",
         sshKeyPath: "/tmp/id_ed25519_bob",
       },
@@ -146,34 +149,37 @@ describe("SecretStore & maskSecret", () => {
       id: "bob",
       name: "Bob Li Updated",
       email: "bob@example.com",
+      gitProvider: "gitlab",
     });
     expect(afterProfileEdit.name).toBe("Bob Li Updated");
-    expect(afterProfileEdit.credentials.giteaTokenPreview).toBe("••••1111");
+    expect(afterProfileEdit.credentials.httpTokenPreview).toBe("••••1111");
     expect(afterProfileEdit.credentials.githubTokenPreview).toBe("••••2222");
     expect(afterProfileEdit.credentials.hasSshKey).toBe(true);
 
-    // Pass undefined for giteaToken, "" for githubToken, null for sshKeyPath
+    // Pass undefined for httpToken, "" for githubToken, null for sshKeyPath
     const afterPartialClear = store.upsertMember(
       {
         id: "bob",
         name: "Bob Li Updated",
         email: "bob@example.com",
+        gitProvider: "gitlab",
       },
       {
-        giteaToken: undefined,
+        gitProvider: "gitlab",
+        httpToken: undefined,
         githubToken: "",
         sshKeyPath: null,
       },
     );
-    expect(afterPartialClear.credentials.hasGiteaToken).toBe(true);
-    expect(afterPartialClear.credentials.giteaTokenPreview).toBe("••••1111");
+    expect(afterPartialClear.credentials.hasHttpToken).toBe(true);
+    expect(afterPartialClear.credentials.httpTokenPreview).toBe("••••1111");
     expect(afterPartialClear.credentials.hasGithubToken).toBe(false);
     expect(afterPartialClear.credentials.githubTokenPreview).toBeNull();
     expect(afterPartialClear.credentials.hasSshKey).toBe(false);
     expect(afterPartialClear.credentials.sshKeyPathPreview).toBeNull();
 
     expect(store.getMemberSecrets("bob")).toMatchObject({
-      giteaToken: "gta_initial_secret_1111",
+      giteaToken: "glpat_initial_secret_1111",
     });
     expect(store.getMemberSecrets("bob")?.githubToken).toBeUndefined();
     expect(store.getMemberSecrets("bob")?.sshKeyPath).toBeUndefined();
@@ -204,13 +210,13 @@ describe("SecretStore & maskSecret", () => {
         email: "charlie@example.com",
         enabled: true,
       },
-      { giteaToken: "gta_charlie_9999" },
+      { githubToken: "ghp_charlie_9999" },
     );
 
     const merged = store.getRosterStatuses(settingsMembers);
     expect(merged.map((m) => m.id)).toEqual(["charlie", "dana"]);
     expect(merged[0].name).toBe("Charlie Overridden");
-    expect(merged[0].credentials.giteaTokenPreview).toBe("••••9999");
+    expect(merged[0].credentials.githubTokenPreview).toBe("••••9999");
 
     // Removing both a roster-saved member and a settings-supplied member suppresses resurrection
     expect(store.removeMember("charlie")).toBe(true);
@@ -302,7 +308,7 @@ describe("SecretStore & maskSecret", () => {
     expect(MemberCredentialsInputSchema.safeParse({ giteaUrl: null }).success).toBe(true);
   });
 
-  it("extracts DiscoveredHostAccount entries from multi-login tea/config.yml and git config --global with masked token previews", async () => {
+  it("extracts non-sensitive DiscoveredHostAccount entries from multi-login tea/config.yml and git config --global while blocking global Gitea token fallback", async () => {
     const existingSshKey = path.join(tempDir, "id_ed25519_jerry");
     fs.writeFileSync(existingSshKey, "PRIVATE KEY CONTENT", { mode: 0o600 });
     const missingSshKey = path.join(tempDir, "nonexistent_id_rsa");
@@ -356,8 +362,8 @@ describe("SecretStore & maskSecret", () => {
       suggestedEmail: "jerry.chen@corp.example.com",
       giteaUrl: "https://git.corp.example.com:8443/subpath",
       giteaUsername: "Jerry.Chen",
-      hasToken: true,
-      tokenPreview: "••••9876",
+      hasToken: false,
+      tokenPreview: null,
       hasSshKey: true,
       sshKeyPathPreview: expect.any(String),
       isDefault: true,
@@ -374,8 +380,8 @@ describe("SecretStore & maskSecret", () => {
       suggestedEmail: "CI_Bot@10.0.0.15",
       giteaUrl: "http://10.0.0.15:3000",
       giteaUsername: "CI_Bot",
-      hasToken: true,
-      tokenPreview: "••••5432",
+      hasToken: false,
+      tokenPreview: null,
       hasSshKey: false,
       sshKeyPathPreview: null,
       isDefault: false,
@@ -383,23 +389,19 @@ describe("SecretStore & maskSecret", () => {
       boundMemberId: null,
     });
 
-    // When Gitea API fetchUserProfile returns full_name & email, it takes priority over git-global/fallback
+    // Global Gitea token fallback is disabled, so fetchUserProfile is NOT invoked with host tea tokens
+    const fetchProfileSpy = vi.fn(async () => ({
+      login: "ci_bot",
+      full_name: "Lab Automation Bot",
+      email: "ci-bot@lab.example.com",
+    }));
     const apiEnriched = await discoverHostAccounts({
       hostTeaConfigPaths: [teaConfigPath],
       gitGlobalIdentity: {
         name: "Jerry.Chen",
         email: "jerry.chen@corp.example.com",
       },
-      fetchUserProfile: async ({ loginName }) => {
-        if (loginName === "lab-bot") {
-          return {
-            login: "ci_bot",
-            full_name: "Lab Automation Bot",
-            email: "ci-bot@lab.example.com",
-          };
-        }
-        return null;
-      },
+      fetchUserProfile: fetchProfileSpy,
       existingRosterMembers: [
         {
           id: "jerry.chen",
@@ -410,16 +412,19 @@ describe("SecretStore & maskSecret", () => {
       ],
     });
 
+    expect(fetchProfileSpy).not.toHaveBeenCalled();
     expect(apiEnriched[0].alreadyInRoster).toBe(true);
     expect(apiEnriched[1]).toMatchObject({
       suggestedId: "ci_bot",
-      suggestedName: "Lab Automation Bot",
-      suggestedEmail: "ci-bot@lab.example.com",
+      suggestedName: "CI_Bot",
+      suggestedEmail: "CI_Bot@10.0.0.15",
+      hasToken: false,
+      tokenPreview: null,
       alreadyInRoster: false,
     });
   });
 
-  it("auto-seeds tea accounts into 0600 secrets.json on status query, prevents ghost resurrection after removeMember, and re-imports on explicit teamCollabSyncHostAccountsRpc", async () => {
+  it("auto-seeds non-sensitive tea member metadata without importing global Gitea PATs, prevents ghost resurrection after removeMember, and re-imports on explicit teamCollabSyncHostAccountsRpc", async () => {
     const sshKeyFile = path.join(tempDir, "id_ed25519_jerry");
     fs.writeFileSync(sshKeyFile, "PRIVATE KEY", { mode: 0o600 });
 
@@ -493,8 +498,8 @@ describe("SecretStore & maskSecret", () => {
         email: "jerry@internal.example.com",
         giteaUsername: "jerry",
         credentials: {
-          hasGiteaToken: true,
-          giteaTokenPreview: "••••1122",
+          hasGiteaToken: false,
+          giteaTokenPreview: null,
           giteaUrl: "https://gitea.internal.example.com",
           hasSshKey: true,
         },
@@ -517,7 +522,8 @@ describe("SecretStore & maskSecret", () => {
       expect(fs.existsSync(secretsPath)).toBe(true);
       expect(fs.statSync(secretsPath).mode & 0o777).toBe(0o600);
       const rawSecrets = JSON.parse(fs.readFileSync(secretsPath, "utf8"));
-      expect(rawSecrets.secrets.jerry.giteaToken).toBe("gta_jerry_seed_token_1122");
+      expect(rawSecrets.secrets.jerry.giteaToken).toBeUndefined();
+      expect(rawSecrets.secrets.jerry.sshKeyPath).toBe(sshKeyFile);
       expect(rawSecrets.secrets["release-bot"]).toBeUndefined();
 
       // 2. Remove jerry and mark release-bot removed -> must NOT resurrect on subsequent status queries or unlabeled sync
@@ -640,16 +646,16 @@ describe("SecretStore & maskSecret", () => {
         email: "alice@work.example.com",
         giteaUsername: "alice-work",
         credentials: {
-          hasGiteaToken: true,
-          giteaTokenPreview: "••••7890",
+          hasGiteaToken: false,
+          giteaTokenPreview: null,
           giteaUrl: "https://git.work.example.com",
           hasSshKey: true,
         },
       });
 
       const store = new SecretStore({ dataDir, hostTeaConfigPaths: [teaConfigPath] });
+      expect(store.getMemberSecrets("alice")?.giteaToken).toBeUndefined();
       expect(store.getMemberSecrets("alice")).toMatchObject({
-        giteaToken: "gta_work_bound_secret_7890",
         giteaUrl: "https://git.work.example.com",
         sshKeyPath: sshKeyFile,
       });
@@ -790,31 +796,28 @@ describe("SecretStore & maskSecret", () => {
       "utf8",
     );
 
-    let observedSignal: AbortSignal | undefined;
+    const fetchProfileSpy = vi.fn(async () => ({
+      login: "real_gitea_user",
+      full_name: "Real Gitea User",
+      email: "real@corp.example.com",
+    }));
     const discovered = await discoverHostAccounts({
       hostTeaConfigPaths: [teaPath, longThirdPath],
       gitGlobalIdentity: { name: null, email: null },
-      fetchUserProfile: async ({ loginName, signal }) => {
-        observedSignal = signal;
-        if (loginName === "corp-alias") {
-          return {
-            login: "real_gitea_user",
-            full_name: "Real Gitea User",
-            email: "real@corp.example.com",
-          };
-        }
-        throw new Error("Simulated HTTP 502 Bad Gateway");
-      },
+      fetchUserProfile: fetchProfileSpy,
     });
 
-    expect(observedSignal).toBeDefined();
-    // 1. Entry without 'user' uses apiLogin ('real_gitea_user') instead of login alias ('corp-alias')
+    // Global tea tokens are never read, so fetchUserProfile is never invoked
+    expect(fetchProfileSpy).not.toHaveBeenCalled();
+    // 1. Entry without 'user' falls back to login alias ('corp-alias') with zero token exposure
     expect(discovered[0]).toMatchObject({
       loginName: "corp-alias",
-      giteaUsername: "real_gitea_user",
-      suggestedId: "real_gitea_user",
-      suggestedName: "Real Gitea User",
-      suggestedEmail: "real@corp.example.com",
+      giteaUsername: "corp-alias",
+      suggestedId: "corp-alias",
+      suggestedName: "corp-alias",
+      suggestedEmail: "corp-alias@git.corp.example.com",
+      hasToken: false,
+      tokenPreview: null,
     });
 
     // 2. Remaining entries where fetchUserProfile threw degrade offline and get distinct 64-char IDs
@@ -853,7 +856,7 @@ describe("SecretStore & maskSecret", () => {
       "utf8",
     );
 
-    let fetchCalls = 0;
+    let gitGlobalCalls = 0;
     let releaseDiscovery!: () => void;
     const discoveryGate = new Promise<void>((resolve) => {
       releaseDiscovery = resolve;
@@ -863,12 +866,12 @@ describe("SecretStore & maskSecret", () => {
       dataDir: path.join(tempDir, "toctou-store"),
       hostDiscovery: {
         hostTeaConfigPaths: [teaPath],
-        gitGlobalIdentity: { name: null, email: null },
-        fetchUserProfile: async () => {
-          fetchCalls += 1;
+        gitGlobalIdentity: async () => {
+          gitGlobalCalls += 1;
           await discoveryGate;
-          return null;
+          return { name: null, email: null };
         },
+        skipNetworkFetch: true,
       },
     });
 
@@ -882,17 +885,29 @@ describe("SecretStore & maskSecret", () => {
     releaseDiscovery();
     const [res1, res2] = await Promise.all([seedPromise1, seedPromise2]);
 
-    // Coalesced: only 2 logins fetched once (not 4)
-    expect(fetchCalls).toBe(2);
+    // Coalesced: gitGlobalIdentity ran once (not twice)
+    expect(gitGlobalCalls).toBe(1);
     // "shareduser" was removed mid-flight so it must NOT be resurrected; only "lab-instance" is imported
     expect(res1.importedIds).toEqual(["lab-instance"]);
     expect(res2.importedIds).toEqual(["lab-instance"]);
     expect(store.getRosterStatuses().map((m) => m.id)).toEqual(["lab-instance"]);
 
-    // Because "lab-instance" is bound to https://git.lab.example.com, "corp-instance" (https://git.corp.example.com)
-    // must NOT be falsely marked as alreadyInRoster even though both have giteaUsername === "shareduser"
-    const corpDiscovered = res1.discoveredAccounts.find((a) => a.loginName === "corp-instance");
-    const labDiscovered = res1.discoveredAccounts.find((a) => a.loginName === "lab-instance");
+    // Because "lab-instance" is seeded without a global Gitea token, verify URL isolation when bound explicitly
+    store.upsertMember(
+      {
+        id: "lab-instance",
+        name: "shareduser",
+        email: "shareduser@git.lab.example.com",
+        giteaUsername: "shareduser",
+        enabled: true,
+      },
+      {
+        giteaUrl: "https://git.lab.example.com",
+      },
+    );
+    const rechecked = await store.discoverHostAccounts();
+    const corpDiscovered = rechecked.find((a) => a.loginName === "corp-instance");
+    const labDiscovered = rechecked.find((a) => a.loginName === "lab-instance");
     expect(corpDiscovered?.alreadyInRoster).toBe(false);
     expect(labDiscovered?.alreadyInRoster).toBe(true);
   });
@@ -1237,7 +1252,29 @@ describe("SecretStore & maskSecret", () => {
       },
     });
 
-    // 1. Create @jerry with both Gitea (jerry@git.ezcloud.cc) and GitHub (goodideal@github.com)
+    // 1. Create @jerry with explicit Gitea token (manual) and discovered GitHub (gh:github.com)
+    // Global tea:ezcloud login must NOT import a Gitea PAT from host tea/config.yml
+    const createdFromTea = store.upsertMember(
+      {
+        id: "jerry-tea-check",
+        name: "Jerry Tea Check",
+        email: "jerry-check@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "jerry",
+            useDiscoveredLogin: "tea:ezcloud",
+          },
+        ],
+      },
+    );
+    expect(createdFromTea.credentials.hasGiteaToken).toBe(false);
+    store.removeMember("jerry-tea-check");
+
     const created = store.upsertMember(
       {
         id: "jerry",
@@ -1251,7 +1288,7 @@ describe("SecretStore & maskSecret", () => {
             provider: "gitea",
             serverUrl: "https://git.ezcloud.cc",
             username: "jerry",
-            useDiscoveredLogin: "tea:ezcloud",
+            token: "gta_jerry_ezcloud_1111",
           },
           {
             provider: "github",
@@ -1265,7 +1302,8 @@ describe("SecretStore & maskSecret", () => {
 
     expect(created.giteaUsername).toBe("jerry");
     expect(created.githubUsername).toBe("goodideal");
-    expect(created.credentials.hasGiteaToken).toBe(true);
+    // H-2 + L-5: Gitea PAT is refused while metadata-only Gitea platform entry is preserved; GitHub PAT is stored
+    expect(created.credentials.hasGiteaToken).toBe(false);
     expect(created.credentials.hasGithubToken).toBe(true);
     expect(created.credentials.platformCredentials).toEqual([
       {
@@ -1273,8 +1311,8 @@ describe("SecretStore & maskSecret", () => {
         provider: "gitea",
         serverUrl: "https://git.ezcloud.cc",
         username: "jerry",
-        hasToken: true,
-        tokenPreview: "••••1111",
+        hasToken: false,
+        tokenPreview: null,
         hasSshKey: false,
         sshKeyPathPreview: null,
       },
@@ -1290,7 +1328,7 @@ describe("SecretStore & maskSecret", () => {
       },
     ]);
 
-    // 2. Edit @jerry adding a 3rd GitLab credential while omitting token on existing entries -> preserves existing tokens
+    // 2. Edit @jerry adding a 3rd GitLab credential while omitting token on existing entries -> preserves existing tokens & Gitea metadata
     const updated = store.upsertMember(
       {
         id: "jerry",
@@ -1322,7 +1360,7 @@ describe("SecretStore & maskSecret", () => {
       },
     );
     expect(updated.credentials.platformCredentials).toHaveLength(3);
-    expect(updated.credentials.platformCredentials[0].tokenPreview).toBe("••••1111");
+    expect(updated.credentials.platformCredentials[0].tokenPreview).toBeNull();
     expect(updated.credentials.platformCredentials[1].tokenPreview).toBe("••••2222");
     expect(updated.credentials.platformCredentials[2].tokenPreview).toBe("••••3333");
 
@@ -1333,7 +1371,7 @@ describe("SecretStore & maskSecret", () => {
     expect(discovered.find((a) => a.source === "tea")?.alreadyInRoster).toBe(true);
 
     // 3b. Resyncing glab:gitlab.corp.local WITHOUT targetMemberId matches @jerry via platformBindings,
-    // updates only the GitLab token in place, preserves Gitea + GitHub, and creates zero duplicate members!
+    // updates only the GitLab token in place, preserves Gitea metadata + GitHub, and creates zero duplicate members!
     const resyncedGlab = await store.syncHostAccounts({
       loginNames: ["glab:gitlab.corp.local"],
       overwriteExistingCredentials: true,
@@ -1345,7 +1383,7 @@ describe("SecretStore & maskSecret", () => {
     expect(
       jerryAfterResync.credentials.platformCredentials.find((c) => c.provider === "gitea")
         ?.tokenPreview,
-    ).toBe("••••1111");
+    ).toBeNull();
     expect(
       jerryAfterResync.credentials.platformCredentials.find((c) => c.provider === "github")
         ?.tokenPreview,
@@ -1355,7 +1393,7 @@ describe("SecretStore & maskSecret", () => {
         ?.tokenPreview,
     ).toBe("••••9999");
 
-    // 4. Syncing with targetMemberId attaches gh:goodideal directly onto another member without clobbering existing Gitea credentials
+    // 4. Syncing with targetMemberId attaches gh:goodideal directly onto another member without clobbering existing Gitea metadata
     store.upsertMember(
       {
         id: "alice",
@@ -1369,7 +1407,6 @@ describe("SecretStore & maskSecret", () => {
             provider: "gitea",
             serverUrl: "https://git.ezcloud.cc",
             username: "alice",
-            token: "gta_alice_4444",
           },
         ],
       },
@@ -1382,7 +1419,7 @@ describe("SecretStore & maskSecret", () => {
     expect(attached.importedIds).toEqual(["alice"]);
     const aliceStatus = attached.members.find((m) => m.id === "alice");
     expect(aliceStatus?.credentials.platformCredentials).toHaveLength(2);
-    expect(aliceStatus?.credentials.giteaTokenPreview).toBe("••••4444");
+    expect(aliceStatus?.credentials.giteaTokenPreview).toBeNull();
     expect(aliceStatus?.credentials.githubTokenPreview).toBe("••••2222");
   });
 
@@ -1458,12 +1495,13 @@ describe("SecretStore & maskSecret", () => {
     expect(jerry.email).toBe("jerry@codevai.cc");
     expect(jerry.giteaUsername).toBe("jerry");
     expect(jerry.githubUsername).toBe("goodideal");
-    expect(jerry.credentials.platformCredentials).toHaveLength(3);
+    // Only non-Gitea CLI tokens (GitLab + GitHub) are seeded; global Gitea PAT from tea/config.yml is blocked
+    expect(jerry.credentials.platformCredentials).toHaveLength(2);
     expect(
       jerry.credentials.platformCredentials.map(
         (c) => `${c.provider}:${c.username}:${c.tokenPreview}`,
       ),
-    ).toEqual(["gitea:jerry:••••8450", "gitlab:jerry_gl:••••4321", "github:goodideal:••••e09B"]);
+    ).toEqual(["gitlab:jerry_gl:••••4321", "github:goodideal:••••e09B"]);
 
     expect(seeded.discoveredAccounts).toHaveLength(4);
     expect(seeded.discoveredAccounts.find((a) => a.loginName === "ezcloud")).toMatchObject({
@@ -1591,13 +1629,13 @@ describe("SecretStore & maskSecret", () => {
       },
     );
 
-    // Unfiltered sync with overwriteExistingCredentials refreshes @jerry's Gitea token in place
+    // Unfiltered sync with overwriteExistingCredentials does NOT pull global Gitea PAT from tea/config.yml
     // and MUST NOT silently create a duplicate @goodideal member!
     const refreshed = await store.syncHostAccounts({ overwriteExistingCredentials: true });
-    expect(refreshed.importedIds).toEqual(["jerry"]);
+    expect(refreshed.importedIds).toEqual([]);
     expect(refreshed.members.map((m) => m.id)).toEqual(["jerry"]);
     expect(refreshed.members[0].credentials.platformCredentials).toHaveLength(1);
-    expect(refreshed.members[0].credentials.platformCredentials[0].tokenPreview).toBe("••••7777");
+    expect(refreshed.members[0].credentials.platformCredentials[0].tokenPreview).toBeNull();
     expect(refreshed.discoveredAccounts.find((a) => a.loginName === "ezcloud")).toMatchObject({
       alreadyInRoster: true,
       boundMemberId: "jerry",
@@ -1683,41 +1721,28 @@ describe("SecretStore & maskSecret", () => {
       "utf8",
     );
 
-    const readGtTokenAsync = async ({
-      hostUrl,
-      username,
-    }: {
-      configDir: string;
-      hostUrl: string;
-      username: string;
-    }) => {
-      if (hostUrl === primaryHost && username === "bob") {
-        return "gta_gt_keyring_bob_2222";
-      }
-      return null;
-    };
-
     const discovered = await discoverHostAccounts({
       hostGtConfigDirs: [gtConfigDir],
       hostTeaConfigPaths: [teaConfigPath],
-      readGtTokenAsync,
       gitGlobalIdentity: { name: "Alice", email: "alice@ezcloud.cc" },
       skipNetworkFetch: true,
     });
 
-    // UI deduplicates same (baseUrl, username) in favor of gt
+    // UI deduplicates same (baseUrl, username) in favor of gt while blocking both file-store and keyring tokens
     expect(discovered.filter((a) => a.giteaUsername === "alice")).toHaveLength(1);
     expect(discovered.find((a) => a.giteaUsername === "alice")).toMatchObject({
       source: "gt",
       loginName: "alice@git.ezcloud.cc",
       giteaUrl: primaryHost,
-      tokenPreview: "••••9001",
+      hasToken: false,
+      tokenPreview: null,
       isDefault: true,
     });
     expect(discovered.find((a) => a.giteaUsername === "bob")).toMatchObject({
       source: "gt",
       loginName: "bob@git.ezcloud.cc",
-      tokenPreview: "••••2222",
+      hasToken: false,
+      tokenPreview: null,
       isDefault: false,
     });
     expect(discovered.find((a) => a.giteaUsername === "carol")).toMatchObject({
@@ -1728,14 +1753,13 @@ describe("SecretStore & maskSecret", () => {
       hasSshKey: true,
     });
 
-    // CTO Revision 2: un-deduplicated lookup upgrades legacy tea:<alias> to matching gt token
+    // Un-deduplicated lookup upgrades legacy tea:<alias> metadata to gt with zero token leakage
     const upgraded = await findHostTeaLoginByNameAsync("tea:ezcloud-alias", [teaConfigPath], {
       hostGtConfigDirs: [gtConfigDir],
-      readGtTokenAsync,
     });
     expect(upgraded).toMatchObject({
       source: "gt",
-      token: "gta_gt_file_alice_9001",
+      token: null,
       giteaUrl: primaryHost,
       giteaUsername: "alice",
     });
@@ -1745,7 +1769,6 @@ describe("SecretStore & maskSecret", () => {
       hostDiscovery: {
         hostGtConfigDirs: [gtConfigDir],
         hostTeaConfigPaths: [teaConfigPath],
-        readGtTokenAsync,
         skipNetworkFetch: true,
       },
     });
@@ -1759,55 +1782,53 @@ describe("SecretStore & maskSecret", () => {
       },
       { useDiscoveredTeaLogin: "tea:ezcloud-alias" },
     );
-    expect(bound.credentials.giteaTokenPreview).toBe("••••9001");
-    expect(store.getMemberSecrets("alice")?.giteaToken).toBe("gta_gt_file_alice_9001");
+    expect(bound.credentials.hasGiteaToken).toBe(false);
+    expect(bound.credentials.giteaTokenPreview).toBeNull();
+    expect(store.getMemberSecrets("alice")?.giteaToken).toBeUndefined();
 
-    // Legacy tea:<alias> in syncHostAccounts works against gt even when hidden in UI
+    // Legacy tea:<alias> in syncHostAccounts does not leak or import Gitea PATs
     const syncedLegacyAlias = await store.syncHostAccounts({
       loginNames: ["tea:ezcloud-alias"],
       overwriteExistingCredentials: true,
     });
-    expect(syncedLegacyAlias.importedIds).toEqual(["alice"]);
+    expect(syncedLegacyAlias.importedIds).toEqual([]);
     expect(
       syncedLegacyAlias.discoveredAccounts.filter((a) => a.giteaUsername === "alice"),
     ).toHaveLength(1);
 
-    // Deleting tea/config.yml still falls back to gt via fallbackHint or username
+    // Deleting tea/config.yml still falls back to gt non-sensitive metadata via fallbackHint
     fs.rmSync(teaConfigPath);
     const fallbackResolved = await findHostTeaLoginByNameAsync(
       "tea:ezcloud-alias",
       [teaConfigPath],
       {
         hostGtConfigDirs: [gtConfigDir],
-        readGtTokenAsync,
         fallbackHint: { serverUrl: primaryHost, username: "alice" },
       },
     );
     expect(fallbackResolved).toMatchObject({
       source: "gt",
-      token: "gta_gt_file_alice_9001",
+      token: null,
       giteaUsername: "alice",
     });
 
-    // Auto-seeding prioritizes gt default over tea default
+    // Auto-seeding prioritizes gt default metadata without importing Gitea PATs
     const seedStore = new SecretStore({
       dataDir: path.join(tempDir, "gt-seed-priority"),
       hostDiscovery: {
         hostGtConfigDirs: [gtConfigDir],
         hostTeaConfigPaths: [],
-        readGtTokenAsync,
         gitGlobalIdentity: { name: "Alice", email: "alice@ezcloud.cc" },
         skipNetworkFetch: true,
       },
     });
     const seeded = await seedStore.seedHostAccountsIfNeeded();
     expect(seeded.importedIds).toEqual(["alice"]);
-    expect(seedStore.getMemberSecrets("alice")?.platformCredentials?.[0]?.token).toBe(
-      "gta_gt_file_alice_9001",
-    );
+    expect(seedStore.getMemberSecrets("alice")?.giteaToken).toBeUndefined();
+    expect(seedStore.getMemberSecrets("alice")?.platformCredentials).toBeUndefined();
   });
 
-  it("degrades gt keyring lookup asynchronously on timeout/non-zero exit and isolates empty hostTeaConfigPaths", async () => {
+  it("never spawns host gt auth token for keyring fallback, isolates empty hostTeaConfigPaths, and honors AbortSignal", async () => {
     const gtConfigDir = path.join(tempDir, "gt-timeout-cfg");
     fs.mkdirSync(gtConfigDir, { recursive: true });
     fs.writeFileSync(
@@ -1816,9 +1837,9 @@ describe("SecretStore & maskSecret", () => {
         'version: "1"',
         "hosts:",
         "    https://git.timeout.local:",
-        "        user: slowuser",
+        "        user: okuser",
         "        users:",
-        "            slowuser:",
+        "            okuser:",
         "                auth_method: token",
         "                credential_store: keyring",
         "            failuser:",
@@ -1829,92 +1850,34 @@ describe("SecretStore & maskSecret", () => {
       "utf8",
     );
 
+    const markerFile = path.join(tempDir, "gt-was-invoked.marker");
     const fakeGtBin = path.join(tempDir, "fake-gt.sh");
     fs.writeFileSync(
       fakeGtBin,
       [
         "#!/bin/sh",
-        'if [ -n "${GITEA_TOKEN+SET}" ] || [ -n "${GITEA_INSTANCE_URL+SET}" ] || [ -n "${GITEA_CLI_HOST+SET}" ] || [ -n "${GITEA_CLI_USER+SET}" ]; then',
-        '  echo "env_leaked" >&2',
-        "  exit 9",
-        "fi",
-        'if [ "$6" = "okuser" ]; then',
-        '  echo "gta_real_gt_ok_8888"',
-        "  exit 0",
-        "fi",
-        'if [ "$6" = "failuser" ]; then',
-        "  exit 4",
-        "fi",
-        "sleep 5",
+        `echo invoked > "${markerFile}"`,
+        'echo "gta_real_gt_ok_8888"',
+        "exit 0",
         "",
       ].join("\n"),
       { mode: 0o755 },
     );
 
-    const prevToken = process.env.GITEA_TOKEN;
-    const prevHost = process.env.GITEA_INSTANCE_URL;
-    const prevCliHost = process.env.GITEA_CLI_HOST;
-    const prevCliUser = process.env.GITEA_CLI_USER;
-    process.env.GITEA_TOKEN = "should_be_stripped";
-    process.env.GITEA_INSTANCE_URL = "https://wrong.host";
-    process.env.GITEA_CLI_HOST = "https://wrong-cli.host";
-    process.env.GITEA_CLI_USER = "wrong_user";
-    try {
-      const startMs = Date.now();
-      const accounts = await discoverHostAccounts({
-        hostGtConfigDirs: [gtConfigDir],
-        hostTeaConfigPaths: [],
-        realGtBin: fakeGtBin,
-        timeoutMs: 400,
-        skipNetworkFetch: true,
-        gitGlobalIdentity: { name: null, email: null },
-      });
-      expect(Date.now() - startMs).toBeLessThan(2000);
-      expect(accounts).toHaveLength(2);
-      expect(accounts.every((a) => a.hasToken === false)).toBe(true);
+    const accounts = await discoverHostAccountsWithSecrets({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [],
+      realGtBin: fakeGtBin,
+      timeoutMs: 1500,
+      skipNetworkFetch: true,
+      gitGlobalIdentity: { name: null, email: null },
+    });
 
-      // Verify clean env stripping succeeds with real child process execution
-      const okDir = path.join(tempDir, "gt-ok-cfg");
-      fs.mkdirSync(okDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(okDir, "hosts.yml"),
-        [
-          'version: "1"',
-          "hosts:",
-          "    https://git.timeout.local:",
-          "        user: okuser",
-          "        users:",
-          "            okuser:",
-          "                auth_method: token",
-          "                credential_store: keyring",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      const okAccounts = await discoverHostAccounts({
-        hostGtConfigDirs: [okDir],
-        hostTeaConfigPaths: [],
-        realGtBin: fakeGtBin,
-        timeoutMs: 1500,
-        skipNetworkFetch: true,
-        gitGlobalIdentity: { name: null, email: null },
-      });
-      expect(okAccounts).toHaveLength(1);
-      expect(okAccounts[0]).toMatchObject({
-        source: "gt",
-        hasToken: true,
-        tokenPreview: "••••8888",
-      });
-    } finally {
-      if (prevToken === undefined) delete process.env.GITEA_TOKEN;
-      else process.env.GITEA_TOKEN = prevToken;
-      if (prevHost === undefined) delete process.env.GITEA_INSTANCE_URL;
-      else process.env.GITEA_INSTANCE_URL = prevHost;
-      if (prevCliHost === undefined) delete process.env.GITEA_CLI_HOST;
-      else process.env.GITEA_CLI_HOST = prevCliHost;
-      if (prevCliUser === undefined) delete process.env.GITEA_CLI_USER;
-      else process.env.GITEA_CLI_USER = prevCliUser;
-    }
+    expect(accounts).toHaveLength(2);
+    expect(accounts.every((a) => a.rawToken === null && a.publicAccount.hasToken === false)).toBe(
+      true,
+    );
+    expect(fs.existsSync(markerFile)).toBe(false);
 
     // Passing hostTeaConfigPaths: [] with neither homeDir nor hostGtConfigDirs must not scan host gt config
     const prevCfgDir = process.env.GITEA_CLI_CONFIG_DIR;
@@ -1944,120 +1907,8 @@ describe("SecretStore & maskSecret", () => {
     const storeSrc = fs.readFileSync(path.resolve("server/secret-store.ts"), "utf8");
     expect(discoverySrc).not.toContain("execFileSync");
     expect(storeSrc).not.toContain("execFileSync");
-  });
 
-  it("preserves already-resolved gt keyring tokens when another account exceeds the Stage A budget", async () => {
-    const gtConfigDir = path.join(tempDir, "gt-partial-cfg");
-    fs.mkdirSync(gtConfigDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(gtConfigDir, "hosts.yml"),
-      [
-        'version: "1"',
-        "hosts:",
-        "    https://git.partial.local:",
-        "        user: fastuser",
-        "        users:",
-        "            fastuser:",
-        "                auth_method: token",
-        "                credential_store: keyring",
-        "            slowuser:",
-        "                auth_method: token",
-        "                credential_store: keyring",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const accounts = await discoverHostAccountsWithSecrets({
-      hostGtConfigDirs: [gtConfigDir],
-      hostTeaConfigPaths: [],
-      timeoutMs: 120,
-      skipNetworkFetch: true,
-      gitGlobalIdentity: { name: null, email: null },
-      readGtTokenAsync: async ({ username, signal }) => {
-        if (username === "fastuser") {
-          return "gta_fast_partial_1234";
-        }
-        return new Promise<string | null>((resolve) => {
-          const timer = setTimeout(() => resolve("gta_slow_never_9999"), 2000);
-          signal?.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve(null);
-            },
-            { once: true },
-          );
-        });
-      },
-    });
-
-    expect(accounts).toHaveLength(2);
-    const fast = accounts.find((a) => a.publicAccount.giteaUsername === "fastuser");
-    const slow = accounts.find((a) => a.publicAccount.giteaUsername === "slowuser");
-    expect(fast).toBeDefined();
-    expect(fast?.rawToken).toBe("gta_fast_partial_1234");
-    expect(fast?.publicAccount).toMatchObject({
-      hasToken: true,
-      tokenPreview: "••••1234",
-    });
-    expect(slow).toBeDefined();
-    expect(slow?.rawToken).toBeNull();
-    expect(slow?.publicAccount).toMatchObject({
-      hasToken: false,
-      tokenPreview: null,
-    });
-  });
-
-  it("skips Stage B without spawning git config or profile fetches when Stage A exhausts budget, and honors AbortSignal in readHostGitGlobalIdentity", async () => {
-    const gtConfigDir = path.join(tempDir, "gt-exhaust-cfg");
-    fs.mkdirSync(gtConfigDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(gtConfigDir, "hosts.yml"),
-      [
-        'version: "1"',
-        "hosts:",
-        "    https://git.exhaust.local:",
-        "        user: slowuser",
-        "        users:",
-        "            slowuser:",
-        "                auth_method: token",
-        "                credential_store: keyring",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const gitGlobalSpy = vi.fn(async () => ({
-      name: "Should Not Run",
-      email: "nope@example.com",
-    }));
-    const fetchProfileSpy = vi.fn(async () => null);
-
-    const accounts = await discoverHostAccounts({
-      hostGtConfigDirs: [gtConfigDir],
-      hostTeaConfigPaths: [],
-      timeoutMs: 80,
-      gitGlobalIdentity: gitGlobalSpy,
-      fetchUserProfile: fetchProfileSpy,
-      readGtTokenAsync: async ({ signal }) =>
-        new Promise<string | null>((resolve) => {
-          const timer = setTimeout(() => resolve("gta_slow_never_0000"), 2000);
-          signal?.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve(null);
-            },
-            { once: true },
-          );
-        }),
-    });
-
-    expect(accounts).toHaveLength(1);
-    expect(gitGlobalSpy).toHaveBeenCalledTimes(0);
-    expect(fetchProfileSpy).toHaveBeenCalledTimes(0);
-
+    // Honor AbortSignal in readHostGitGlobalIdentity
     const ac = new AbortController();
     ac.abort();
     expect(await readHostGitGlobalIdentity({ signal: ac.signal })).toEqual({

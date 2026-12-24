@@ -119,7 +119,14 @@ export function resolveEffectivePlatformCredentials(
   }
   if (Array.isArray(rec.platformCredentials)) {
     return rec.platformCredentials
-      .filter((entry) => Boolean(entry && (entry.token || entry.sshKeyPath)))
+      .filter((entry) =>
+        Boolean(
+          entry &&
+          (entry.token ||
+            entry.sshKeyPath ||
+            (entry.provider === "gitea" && (entry.serverUrl || entry.username))),
+        ),
+      )
       .map((entry) => ({
         id: entry.id,
         provider: entry.provider,
@@ -131,7 +138,7 @@ export function resolveEffectivePlatformCredentials(
   }
 
   const out: PlatformCredentialRecord[] = [];
-  const hasGiteaSlot = Boolean(rec.giteaToken || (rec.giteaUrl && rec.sshKeyPath));
+  const hasGiteaSlot = Boolean(rec.giteaToken || rec.giteaUrl);
   const hasGithubSlot = Boolean(rec.githubToken);
 
   if (hasGiteaSlot) {
@@ -191,6 +198,17 @@ interface SecretsFilePayload {
   version: 1;
   secrets: Record<string, MemberSecretRecord>;
   botSecrets?: Record<string, string>;
+  giteaMigrationCompletedAt?: string;
+}
+
+export interface GiteaSecretsMigrationResult {
+  alreadyCompleted: boolean;
+  completedAt: string;
+  migratedMemberIds: string[];
+  strippedGiteaTokenCount: number;
+  strippedPlatformEntryCount: number;
+  preservedGithubMembers: string[];
+  detectedGiteaHosts: string[];
 }
 
 const BOT_SECRET_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
@@ -390,6 +408,9 @@ export class SecretStore {
         version: 1,
         secrets: { ...this.secretsCache.payload.secrets },
         botSecrets: { ...this.secretsCache.payload.botSecrets },
+        ...(this.secretsCache.payload.giteaMigrationCompletedAt
+          ? { giteaMigrationCompletedAt: this.secretsCache.payload.giteaMigrationCompletedAt }
+          : {}),
       };
     }
     try {
@@ -398,16 +419,23 @@ export class SecretStore {
       ) as Partial<SecretsFilePayload>;
       if (parsed && typeof parsed.secrets === "object" && parsed.secrets !== null) {
         const botSecrets = sanitizeBotSecretsMap(parsed.botSecrets);
+        const giteaMigrationCompletedAt =
+          typeof parsed.giteaMigrationCompletedAt === "string" &&
+          parsed.giteaMigrationCompletedAt.trim().length > 0
+            ? parsed.giteaMigrationCompletedAt.trim()
+            : undefined;
         const payload: SecretsFilePayload = {
           version: 1,
           secrets: { ...parsed.secrets },
           botSecrets,
+          ...(giteaMigrationCompletedAt ? { giteaMigrationCompletedAt } : {}),
         };
         this.secretsCache = { mtimeMs: stat.mtimeMs, size: stat.size, payload };
         return {
           version: 1,
           secrets: { ...payload.secrets },
           botSecrets: { ...botSecrets },
+          ...(giteaMigrationCompletedAt ? { giteaMigrationCompletedAt } : {}),
         };
       }
     } catch {
@@ -490,7 +518,6 @@ export class SecretStore {
       hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
       excludeDataDir: this.hostDiscoveryOptions?.excludeDataDir ?? this.dataDir,
       realGtBin: this.hostDiscoveryOptions?.realGtBin,
-      readGtTokenAsync: this.hostDiscoveryOptions?.readGtTokenAsync,
       timeoutMs: this.hostDiscoveryOptions?.timeoutMs,
       ...(fallbackHint ? { fallbackHint } : {}),
     };
@@ -612,6 +639,7 @@ export class SecretStore {
           prevById,
           prevEntries,
           usedIds,
+          member.id,
           preResolvedKey && preResolvedDiscovered?.has(preResolvedKey)
             ? preResolvedDiscovered.get(preResolvedKey)
             : undefined,
@@ -643,11 +671,14 @@ export class SecretStore {
         firstGithub ??
         resolvedEntries[0];
 
+      const firstGitea = firstGiteaWithToken ?? resolvedEntries.find((e) => e.provider === "gitea");
       const nextProfile: TeamMemberProfile = {
         ...member,
         ...(primaryEntry ? { gitProvider: primaryEntry.provider } : {}),
       };
-      if (firstNonGithub?.username) {
+      if (firstGitea?.username) {
+        nextProfile.giteaUsername = firstGitea.username;
+      } else if (!member.giteaUsername && firstNonGithub?.username) {
         nextProfile.giteaUsername = firstNonGithub.username;
       } else if (resolvedEntries.length === 0) {
         delete nextProfile.giteaUsername;
@@ -872,6 +903,16 @@ export class SecretStore {
         }
         nextSecret[key] = trimmed;
       };
+      // H-2: Never persist long-lived Gitea PATs in secrets.json.
+      // Retain legacy-primary giteaToken ONLY for non-Gitea providers (gitlab / generic).
+      if (targetProvider === "gitea" || targetProvider === "github") {
+        if (typeof effectiveGiteaToken === "string" && effectiveGiteaToken.trim().length > 0) {
+          console.warn(
+            `[TeamCollab] Ignored attempt to store long-lived Gitea PAT in secrets.json for member "${member.id}". Gitea credentials use Hub 4h ephemeral leases (#/account?tab=git-pats + hubUserId).`,
+          );
+        }
+        effectiveGiteaToken = null;
+      }
       applyField("giteaToken", effectiveGiteaToken);
       applyField("giteaUrl", effectiveGiteaUrl);
       applyField("githubToken", effectiveGithubToken);
@@ -914,6 +955,7 @@ export class SecretStore {
     prevById: ReadonlyMap<string, PlatformCredentialRecord>,
     prevEntries: readonly PlatformCredentialRecord[],
     usedIds: Set<string>,
+    memberId: string,
     preResolvedLogin?: ParsedTeaLogin | null,
   ): PlatformCredentialRecord | null {
     let provider: GitProviderKind = rawEntry.provider;
@@ -958,7 +1000,15 @@ export class SecretStore {
         : undefined);
 
     let token: string | undefined;
-    if (rawEntry.token === undefined) {
+    if (provider === "gitea") {
+      // H-2: Never persist long-lived Gitea PATs in secrets.json; preserve non-sensitive metadata only.
+      if (typeof rawEntry.token === "string" && rawEntry.token.trim() !== "") {
+        console.warn(
+          `[TeamCollab] Ignored attempt to store long-lived Gitea platform PAT in secrets.json for member "${memberId}". Gitea credentials use Hub 4h ephemeral leases (#/account?tab=git-pats + hubUserId).`,
+        );
+      }
+      token = undefined;
+    } else if (rawEntry.token === undefined) {
       token = discoveredToken ?? prevMatch?.token;
     } else if (rawEntry.token !== null && rawEntry.token.trim() !== "") {
       token = rawEntry.token.trim();
@@ -978,7 +1028,8 @@ export class SecretStore {
       username = rawEntry.username.trim();
     }
 
-    if (!token && !sshKeyPath) {
+    const isMetadataOnlyGitea = provider === "gitea" && Boolean(serverUrl || username);
+    if (!token && !sshKeyPath && !isMetadataOnlyGitea) {
       return null;
     }
 
@@ -1268,7 +1319,7 @@ export class SecretStore {
     const shouldApplySsh = Boolean(
       item.rawSshKeyPath && (overwriteExistingCredentials || !existingMatch?.sshKeyPath),
     );
-    if (existingMatch && !overwriteExistingCredentials && !shouldApplyToken && !shouldApplySsh) {
+    if (!shouldApplyToken && !shouldApplySsh) {
       return false;
     }
 
@@ -1539,7 +1590,6 @@ export class SecretStore {
               hostGhConfigPaths: effectiveDiscovery.hostGhConfigPaths,
               excludeDataDir: effectiveDiscovery.excludeDataDir,
               realGtBin: effectiveDiscovery.realGtBin,
-              readGtTokenAsync: effectiveDiscovery.readGtTokenAsync,
               timeoutMs: effectiveDiscovery.timeoutMs,
               fallbackHint: explicitTargetMember
                 ? {
@@ -1707,6 +1757,178 @@ export class SecretStore {
     };
   }
 
+  getGiteaMigrationCompletedAt(): string | null {
+    const data = this.readSecretsFile();
+    return data.giteaMigrationCompletedAt ?? null;
+  }
+
+  /**
+   * Idempotently strips legacy long-lived Gitea PATs from `secrets.json` while preserving
+   * GitHub / GitLab / Generic credentials, SSH key paths, non-sensitive server URL hints,
+   * and `botSecrets`. Records a one-time `giteaMigrationCompletedAt` timestamp so repeated
+   * startups do not emit duplicate migration logs or re-mutate cleaned entries.
+   */
+  migrateStripLegacyGiteaSecrets(options?: {
+    force?: boolean;
+    settingsMembers?: readonly TeamMemberProfile[];
+  }): GiteaSecretsMigrationResult {
+    const secretsData = this.readSecretsFile();
+    const rosterById = new Map(
+      this.getEffectiveRoster(options?.settingsMembers ?? []).map((m) => [m.id, m]),
+    );
+    const detectedGiteaHosts = new Set<string>();
+    const preservedGithubMembers = new Set<string>();
+
+    const collectMemberHints = (memberId: string, rec: MemberSecretRecord) => {
+      const member = rosterById.get(memberId);
+      const effectiveProvider = rec.gitProvider ?? member?.gitProvider ?? "gitea";
+      if (effectiveProvider === "gitea" && rec.giteaUrl) {
+        const parsed = parseGiteaEndpoint(rec.giteaUrl);
+        if (
+          parsed &&
+          parsed.hostname !== "github.com" &&
+          !parsed.hostname.endsWith(".github.com")
+        ) {
+          detectedGiteaHosts.add(parsed.hostname);
+        }
+      }
+      if (rec.githubToken) {
+        preservedGithubMembers.add(memberId);
+      }
+      if (Array.isArray(rec.platformCredentials)) {
+        for (const entry of rec.platformCredentials) {
+          if (!entry) continue;
+          if (entry.provider === "gitea" && entry.serverUrl) {
+            const parsed = parseGiteaEndpoint(entry.serverUrl);
+            if (
+              parsed &&
+              parsed.hostname !== "github.com" &&
+              !parsed.hostname.endsWith(".github.com")
+            ) {
+              detectedGiteaHosts.add(parsed.hostname);
+            }
+          } else if (entry.provider === "github" && (entry.token || entry.sshKeyPath)) {
+            preservedGithubMembers.add(memberId);
+          }
+        }
+      }
+    };
+
+    if (secretsData.giteaMigrationCompletedAt && !options?.force) {
+      for (const [memberId, rec] of Object.entries(secretsData.secrets)) {
+        if (rec) {
+          collectMemberHints(memberId, rec);
+        }
+      }
+      return {
+        alreadyCompleted: true,
+        completedAt: secretsData.giteaMigrationCompletedAt,
+        migratedMemberIds: [],
+        strippedGiteaTokenCount: 0,
+        strippedPlatformEntryCount: 0,
+        preservedGithubMembers: [...preservedGithubMembers].sort(),
+        detectedGiteaHosts: [...detectedGiteaHosts].sort(),
+      };
+    }
+
+    const migratedMemberIds: string[] = [];
+    let strippedGiteaTokenCount = 0;
+    let strippedPlatformEntryCount = 0;
+    const nowIso = new Date().toISOString();
+    const nextSecrets: Record<string, MemberSecretRecord> = {};
+
+    for (const [memberId, rawRec] of Object.entries(secretsData.secrets)) {
+      if (!rawRec || typeof rawRec !== "object") {
+        continue;
+      }
+      collectMemberHints(memberId, rawRec);
+      const member = rosterById.get(memberId);
+      const nextRec: MemberSecretRecord = { ...rawRec };
+      let memberChanged = false;
+
+      if (Array.isArray(rawRec.platformCredentials)) {
+        const cleanedPlatforms: PlatformCredentialRecord[] = [];
+        for (const entry of rawRec.platformCredentials) {
+          if (!entry) continue;
+          if (entry.provider === "gitea") {
+            if (entry.token) {
+              strippedPlatformEntryCount += 1;
+              memberChanged = true;
+            }
+            // L-5: Strip only the Gitea token while preserving non-sensitive metadata (serverUrl/username/sshKeyPath)
+            const { token: _removedToken, ...rest } = entry;
+            if (rest.sshKeyPath || rest.serverUrl || rest.username) {
+              cleanedPlatforms.push(rest);
+            }
+            continue;
+          }
+          cleanedPlatforms.push({ ...entry });
+        }
+        if (cleanedPlatforms.length > 0) {
+          nextRec.platformCredentials = cleanedPlatforms;
+        } else {
+          delete nextRec.platformCredentials;
+        }
+
+        // Reconcile mirrored top-level giteaToken with remaining non-GitHub platform tokens
+        const remainingNonGithubToken = cleanedPlatforms.find(
+          (e) => e.provider !== "github" && Boolean(e.token),
+        )?.token;
+        if (remainingNonGithubToken) {
+          nextRec.giteaToken = remainingNonGithubToken;
+        } else if (nextRec.giteaToken) {
+          delete nextRec.giteaToken;
+          strippedGiteaTokenCount += 1;
+          memberChanged = true;
+        }
+      } else {
+        const effectiveProvider = rawRec.gitProvider ?? member?.gitProvider ?? "gitea";
+        const isLegacyGiteaSlot =
+          effectiveProvider === "gitea" ||
+          (effectiveProvider === "github" && Boolean(rawRec.giteaToken));
+        if (isLegacyGiteaSlot && nextRec.giteaToken) {
+          delete nextRec.giteaToken;
+          strippedGiteaTokenCount += 1;
+          memberChanged = true;
+        }
+      }
+
+      if (memberChanged) {
+        migratedMemberIds.push(memberId);
+        nextRec.updatedAt = nowIso;
+      }
+
+      const hasRemainingContent = Boolean(
+        nextRec.giteaToken ||
+        nextRec.giteaUrl ||
+        nextRec.githubToken ||
+        nextRec.sshKeyPath ||
+        (nextRec.platformCredentials && nextRec.platformCredentials.length > 0),
+      );
+      if (hasRemainingContent) {
+        nextSecrets[memberId] = nextRec;
+      }
+    }
+
+    const nextPayload: SecretsFilePayload = {
+      version: 1,
+      secrets: nextSecrets,
+      botSecrets: secretsData.botSecrets ?? {},
+      giteaMigrationCompletedAt: nowIso,
+    };
+    this.writeSecretsFile(nextPayload);
+
+    return {
+      alreadyCompleted: false,
+      completedAt: nowIso,
+      migratedMemberIds: migratedMemberIds.sort(),
+      strippedGiteaTokenCount,
+      strippedPlatformEntryCount,
+      preservedGithubMembers: [...preservedGithubMembers].sort(),
+      detectedGiteaHosts: [...detectedGiteaHosts].sort(),
+    };
+  }
+
   getBotSecret(secretKey: string): string | null {
     const trimmed = secretKey.trim();
     if (!BOT_SECRET_KEY_PATTERN.test(trimmed)) {
@@ -1733,6 +1955,9 @@ export class SecretStore {
       version: 1,
       secrets: data.secrets,
       botSecrets: nextBotSecrets,
+      ...(data.giteaMigrationCompletedAt
+        ? { giteaMigrationCompletedAt: data.giteaMigrationCompletedAt }
+        : {}),
     });
   }
 
@@ -1751,6 +1976,9 @@ export class SecretStore {
       version: 1,
       secrets: data.secrets,
       botSecrets: nextBotSecrets,
+      ...(data.giteaMigrationCompletedAt
+        ? { giteaMigrationCompletedAt: data.giteaMigrationCompletedAt }
+        : {}),
     });
     return true;
   }
