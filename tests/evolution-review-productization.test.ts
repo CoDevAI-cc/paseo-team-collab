@@ -15,6 +15,7 @@ import {
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  teamCollabBotsEvolutionBatchDecideRpc,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
@@ -351,6 +352,44 @@ describe("evolution review productization (PR-3a)", () => {
     expect(superseded.proposal.status).toBe("superseded");
     expect(botStore.readKnowledgeDoc("bot", "knowledge/new-note.md", bot.id)).toBeNull();
 
+    // Single-item resolve without forceConflicted blocks conflict, while forceConflicted: true allows explicit overwrite
+    botStore.writeAgents(bot.id, "# Agents v1");
+    const agentsProp = memoryStore.createEvolutionProposal({
+      proposalId: "evo_agents_force",
+      botId: bot.id,
+      target: "agents",
+      skillId: null,
+      targetPath: null,
+      title: "Agents v2",
+      rationale: "Update agents",
+      proposedMarkdown: "# Agents v2",
+      createdAt: "2026-12-24T00:10:00.000Z",
+      baseExisted: true,
+      baseContentSha256: computeEvolutionContentSha256("# Agents v1"),
+    });
+    botStore.writeAgents(bot.id, "# Agents v1.5");
+    const blockedNoForce = runtime.resolveEvolutionProposal({
+      botId: bot.id,
+      proposalId: agentsProp.proposalId,
+      actorMemberId: "alice",
+      decision: "accept",
+    });
+    expect(blockedNoForce.ok).toBe(false);
+    expect(blockedNoForce.conflict?.reason).toBe("baseline_mismatch");
+    expect(botStore.readAgents(bot.id).content).toBe("# Agents v1.5");
+
+    const allowedWithForce = runtime.resolveEvolutionProposal({
+      botId: bot.id,
+      proposalId: agentsProp.proposalId,
+      actorMemberId: "alice",
+      decision: "accept",
+      forceConflicted: true,
+      decisionNote: "Explicitly force overwrite",
+    });
+    expect(allowedWithForce.ok).toBe(true);
+    expect(allowedWithForce.proposal.status).toBe("accepted");
+    expect(botStore.readAgents(bot.id).content).toBe("# Agents v2");
+
     memoryStore.close();
     usageLedger.close();
   });
@@ -573,6 +612,72 @@ describe("evolution review productization (PR-3a)", () => {
     expect(supRes.ok).toBe(true);
     expect(supRes.decided[0]?.status).toBe("superseded");
 
+    // Batch decide never bypasses conflicts (no forceConflicted on schema or runtime)
+    const parsedBatchInput = teamCollabBotsEvolutionBatchDecideRpc.input.parse({
+      actorMemberId: "alice",
+      decision: "accept",
+      forceConflicted: true,
+      items: [{ botId: botA.id, proposalId: "evo_any" }],
+    });
+    expect("forceConflicted" in parsedBatchInput).toBe(false);
+
+    botStore.writeKnowledgeDoc("bot", "knowledge/conflict-batch.md", "# Base Batch", botA.id);
+    const conflictBatchProp = memoryStore.createEvolutionProposal({
+      proposalId: "evo_batch_conflict",
+      botId: botA.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/conflict-batch.md",
+      title: "Conflict Batch Doc",
+      rationale: "test",
+      proposedMarkdown: "# Bot Batch Override",
+      createdAt: "2026-12-24T01:08:00.000Z",
+      baseExisted: true,
+      baseContentSha256: computeEvolutionContentSha256("# Base Batch"),
+    });
+    const cleanBatchProp = memoryStore.createEvolutionProposal({
+      proposalId: "evo_batch_clean_pair",
+      botId: botB.id,
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/clean-pair.md",
+      title: "Clean Pair Doc",
+      rationale: "test",
+      proposedMarkdown: "# Clean Pair",
+      createdAt: "2026-12-24T01:09:00.000Z",
+      baseExisted: false,
+      baseContentSha256: "",
+    });
+    // Modify disk file after proposal creation
+    botStore.writeKnowledgeDoc(
+      "bot",
+      "knowledge/conflict-batch.md",
+      "# Human Edited Batch",
+      botA.id,
+    );
+
+    const conflictBatchRes = runtime.batchDecideEvolutionProposals({
+      actorMemberId: "alice",
+      decision: "accept",
+      items: [
+        { botId: botA.id, proposalId: conflictBatchProp.proposalId },
+        { botId: botB.id, proposalId: cleanBatchProp.proposalId },
+      ],
+    });
+    expect(conflictBatchRes.ok).toBe(false);
+    expect(conflictBatchRes.decided).toEqual([]);
+    expect(conflictBatchRes.conflicts).toHaveLength(1);
+    expect(conflictBatchRes.conflicts[0]).toMatchObject({
+      proposalId: conflictBatchProp.proposalId,
+      botId: botA.id,
+      reason: "baseline_mismatch",
+      currentMarkdown: "# Human Edited Batch",
+    });
+    // Atomic abort: clean sibling was not written either
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/clean-pair.md", botB.id)).toBeNull();
+    expect(memoryStore.getEvolutionProposal(cleanBatchProp.proposalId)?.status).toBe("pending");
+    expect(memoryStore.getEvolutionProposal(conflictBatchProp.proposalId)?.status).toBe("pending");
+
     memoryStore.close();
     usageLedger.close();
   });
@@ -762,16 +867,74 @@ describe("evolution review productization (PR-3a)", () => {
       "# Temp Doc Content",
     );
 
-    // History filters: all, botId, risk, status
+    // Also seed medium (private_skill) and high (user_override) accepted history items to test all risk filters
+    const pSkillHist = memoryStore.createEvolutionProposal({
+      proposalId: "evo_hist_skill",
+      botId: bot1.id,
+      target: "private_skill",
+      skillId: "hist-skill",
+      targetPath: "SKILL.md",
+      title: "Skill Hist",
+      rationale: "SOP",
+      proposedMarkdown: "# Skill Hist",
+      createdAt: "2026-12-24T03:06:00.000Z",
+      baseExisted: false,
+      baseContentSha256: "",
+    });
+    runtime.resolveEvolutionProposal({
+      botId: bot1.id,
+      proposalId: pSkillHist.proposalId,
+      actorMemberId: "alice",
+      decision: "accept",
+    });
+    const pUserOverrideHist = memoryStore.createEvolutionProposal({
+      proposalId: "evo_hist_user_override",
+      botId: bot2.id,
+      target: "user_override",
+      skillId: null,
+      targetPath: null,
+      title: "User Override Hist",
+      rationale: "Override",
+      proposedMarkdown: "# User Override Hist",
+      createdAt: "2026-12-24T03:07:00.000Z",
+      baseExisted: false,
+      baseContentSha256: "",
+    });
+    runtime.resolveEvolutionProposal({
+      botId: bot2.id,
+      proposalId: pUserOverrideHist.proposalId,
+      actorMemberId: "alice",
+      decision: "accept",
+    });
+
+    // History filters: all, botId, risk (low/medium/high), status
     const allHist = runtime.listEvolutionHistory({ actorMemberId: "alice" });
-    expect(allHist.items).toHaveLength(2);
+    expect(allHist.items).toHaveLength(4);
     expect(allHist.items.every((i) => i.hasRollbackSnapshot && i.canRollback)).toBe(true);
 
     const lowRiskHist = runtime.listEvolutionHistory({ actorMemberId: "alice", risk: "low" });
     expect(lowRiskHist.items.map((i) => i.proposalId)).toEqual([pNew.proposalId]);
+    expect(lowRiskHist.items.every((i) => i.riskTier === "low")).toBe(true);
+
+    const mediumRiskHist = runtime.listEvolutionHistory({
+      actorMemberId: "alice",
+      risk: "medium",
+    });
+    expect(mediumRiskHist.items.map((i) => i.proposalId)).toEqual([pSkillHist.proposalId]);
+    expect(mediumRiskHist.items.every((i) => i.riskTier === "medium")).toBe(true);
+
+    const highRiskHist = runtime.listEvolutionHistory({ actorMemberId: "alice", risk: "high" });
+    expect(highRiskHist.items.map((i) => i.proposalId).sort()).toEqual([
+      pExisting.proposalId,
+      pUserOverrideHist.proposalId,
+    ]);
+    expect(highRiskHist.items.every((i) => i.riskTier === "high")).toBe(true);
 
     const bot1Hist = runtime.listEvolutionHistory({ actorMemberId: "alice", botId: bot1.id });
-    expect(bot1Hist.items.map((i) => i.proposalId)).toEqual([pExisting.proposalId]);
+    expect(bot1Hist.items.map((i) => i.proposalId).sort()).toEqual([
+      pExisting.proposalId,
+      pSkillHist.proposalId,
+    ]);
 
     // Rollback new file -> safely deletes file and marks rolled_back + writes audit log
     const rbNew = runtime.rollbackEvolutionProposal({

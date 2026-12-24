@@ -739,7 +739,6 @@ export const teamCollabBotsEvolutionBatchDecideRpc = definePermittedRpc({
     actorMemberId: z.string().trim().min(1).max(64),
     decision: z.enum(["accept", "reject", "supersede"]),
     confirmHighRisk: z.boolean().optional(),
-    forceConflicted: z.boolean().optional(),
     decisionNote: z.string().trim().max(500).optional(),
   }),
   output: z.object({

@@ -4126,7 +4126,6 @@ export class BotRuntime {
         }
         const cas = this.checkEvolutionApplyCas(bot, existing, {
           expectedCurrentSha256: item.expectedCurrentSha256,
-          forceConflicted: input.forceConflicted,
         });
         if (!cas.ok) {
           conflicts.push(cas.conflict);

@@ -32,8 +32,8 @@ CREATE INDEX IF NOT EXISTS idx_bot_evolution_status_decided
    - `currentExisted && base_content_sha256 !== currentSha256` → `conflictState: "conflicted"`
    - 其余 → `conflictState: "clean"`
 2. **写入 CAS 拦截**：
-   - 调用 `evolution_resolve`（`decision: "accept"`）或批量同意时，若传入 `expectedCurrentSha256` 与最新磁盘 `currentSha256` 不一致，或 `conflictState === "conflicted"` 且未通过 `forceConflicted: true` / 手动合并（`editedMarkdown` + 匹配的 `expectedCurrentSha256`）显式确认，则服务端拒绝写入磁盘与更新状态，返回 `{ ok: false, conflict: { proposalId, botId, relPath, reason: "baseline_mismatch", ... } }`。
-   - 批量操作采用全量前置校验（atomic pre-flight）：任一项权限失败、风险门禁未确认或存在 CAS 冲突时整批中止，确保零部分落盘。
+   - 调用单条 `evolution_resolve`（`decision: "accept"`）时，若传入 `expectedCurrentSha256` 与最新磁盘 `currentSha256` 不一致，或 `conflictState === "conflicted"` 且未通过 `forceConflicted: true` / 手动合并（`editedMarkdown` + 匹配的 `expectedCurrentSha256`）显式确认，则服务端拒绝写入磁盘与更新状态，返回 `{ ok: false, conflict: { proposalId, botId, relPath, reason: "baseline_mismatch", ... } }`。
+   - 批量操作 `evolution_batch_decide` 采用全量前置校验（atomic pre-flight）且**不提供 `forceConflicted` 旁路**：任一项权限失败、风险门禁未确认或存在 `conflicted` 冲突时整批中止（冲突项计入 `conflicts`），由用户转单条 `evolution_resolve` 手动合并或标为 `superseded`，确保零部分静默覆盖。
 3. **回滚 CAS 拦截**：
    - 仅 `status === "accepted"` 且 `pre_apply_existed !== null && applied_content_sha256 !== null`（若 `pre_apply_existed === 1` 还需 `pre_apply_markdown !== null`）允许回滚。
    - 回滚前校验磁盘最新状态必须满足 `currentExisted === true && currentSha256 === applied_content_sha256`；否则阻断并返回 `{ ok: false, conflict: { reason: "rollback_modified_after_apply", currentExisted, currentSha256, currentMarkdown, appliedContentSha256 } }`。
