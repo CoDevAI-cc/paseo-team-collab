@@ -301,7 +301,7 @@ describe("ModelRoutingSettingsSection", () => {
 
     const summaryText = getAllText(findByTestIdUnique(tree.root, "model-routing-summary-badges"));
     expect(summaryText).toContain("Enabled");
-    expect(summaryText).toContain("7 presets");
+    expect(summaryText).toContain("8 presets");
     expect(summaryText).toContain("Breaker 2 fails / 300s");
     expect(tree.root.findAllByProps({ testID: "model-routing-expanded-body" })).toHaveLength(0);
 

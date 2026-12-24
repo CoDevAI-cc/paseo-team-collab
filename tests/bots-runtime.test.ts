@@ -1414,6 +1414,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     const sentPayloads: string[] = [];
 
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -2265,6 +2272,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     let seq = 0;
     const liveEntries: Array<Record<string, unknown>> = [];
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -2441,6 +2455,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       pendingPermissions?: unknown[];
     }> = [];
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -2766,6 +2787,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     const setTitleCalls: Array<{ agentId: string; title: string }> = [];
     const liveEntries: Array<{ id: string; title?: string; status: string }> = [];
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -2939,6 +2967,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     let seq = 0;
     const reloadCalls: string[] = [];
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -4235,6 +4270,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     const missingOnHost = new Set<string>();
 
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -4632,6 +4674,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     const transientErrorAgents = new Set<string>();
 
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -4866,6 +4915,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     let seq = 0;
     const sentMessages: Array<{ agentId: string; text: string }> = [];
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;
@@ -5170,6 +5226,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     let gatePromise: Promise<void> | null = null;
     let releaseGate: (() => void) | null = null;
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           createCalls += 1;
@@ -5744,7 +5807,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
 
     let seq = 0;
     const mockPaseo = {
-      providers: { snapshot: async () => ({ entries: [] }) },
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => ({ id: `ag_hid_${++seq}` }),
         list: async () => ({
@@ -6311,6 +6380,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         }),
       });
       const mockPaseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+            ],
+          }),
+        },
         agents: {
           create: async () => {
             agentSeq += 1;
@@ -6604,6 +6680,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       }),
     });
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           agentSeq += 1;
@@ -6914,6 +6997,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     // 5. ensureDelegationThread honors explicit title, rawTask multiline, and noise fallback
     let seq = 0;
     const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => {
           seq += 1;

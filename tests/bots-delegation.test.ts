@@ -179,6 +179,13 @@ function createMockPaseoHarness(options?: { failReloadAgentIds?: Set<string> }) 
   });
 
   const paseo = {
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+        ],
+      }),
+    },
     workspaces: {
       list: async () => ({
         records: Array.from(workspaces.values()).map((ws) => ({ workspace: ws })),
