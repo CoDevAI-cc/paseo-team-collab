@@ -280,6 +280,7 @@ export default function contribute(client: PluginClientContext) {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: string;
+    tasksDirection?: string;
     focusTaskId?: string;
   }) => {
     const cacheHostId = params.hostId || resolvedHostId || undefined;
@@ -297,6 +298,7 @@ export default function contribute(client: PluginClientContext) {
         ...(params.threadId ? { threadId: params.threadId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+        ...(params.tasksDirection ? { tasksDirection: params.tasksDirection } : {}),
         ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
       },
     });

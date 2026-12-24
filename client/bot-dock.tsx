@@ -659,13 +659,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         (!matchedItem || matchedItem.threads.some((thr) => thr.threadId === savedThreadId))
           ? savedThreadId
           : undefined;
-      const resolvedThreadId = matchedItem
-        ? resolveDefaultBotThreadId({
-            threads: matchedItem.threads,
-            requestedThreadId: params.threadId,
-            lastThreadId: validSavedThreadId,
-          })
-        : params.threadId;
+      const explicitThreadId = params.threadId?.trim() || "";
+      let resolvedThreadId: string | undefined = explicitThreadId || undefined;
+      if (!resolvedThreadId && matchedItem) {
+        resolvedThreadId = resolveDefaultBotThreadId({
+          threads: matchedItem.threads,
+          lastThreadId: validSavedThreadId,
+        });
+      }
       const resolvedBotName = params.botName?.trim() || matchedItem?.bot.name?.trim() || undefined;
       const target = {
         hostId: params.hostId,
