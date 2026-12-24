@@ -10081,6 +10081,14 @@ export class BotRuntime {
       return undefined;
     }
 
+    const reqAgentId =
+      typeof (payload.request as { agentId?: unknown }).agentId === "string"
+        ? (payload.request as { agentId: string }).agentId
+        : null;
+    if (reqAgentId) {
+      this.giteaUdsServer?.forgetAgent(reqAgentId);
+    }
+
     const bot = this.botStore.getBot(botMeta.botId);
     if (!bot) {
       return undefined;
@@ -10125,10 +10133,6 @@ export class BotRuntime {
       ? resolveBotSkills(bot, this.botStore, this.hostSkillRoots)
       : { promptBlock: null };
 
-    const reqAgentId =
-      typeof (payload.request as { agentId?: unknown }).agentId === "string"
-        ? (payload.request as { agentId: string }).agentId
-        : null;
     const threadMemoryAccess = this.resolveThreadMemoryAccess(bot, botMeta.threadId, reqAgentId);
 
     let writePolicyLine = "AUTO (autonomous workspace/agent orchestration permitted within scope)";
@@ -10360,19 +10364,19 @@ export class BotRuntime {
                 hubUrl: hubUrlFallback,
               }).message,
             );
-          } else if (wsOwnerInfo.found && (!wsOwner || wsOwner.kind !== "member")) {
+          } else if (!wsOwnerInfo.found || !wsOwner || wsOwner.kind !== "member") {
             appendAuthNotice(
               formatGiteaLeaseAuthPrompt({
-                code:
-                  wsOwner?.kind === "bot" ? "SYSTEM_BOT_FORBIDDEN" : "MISSING_TRIGGERED_BY_MEMBER",
+                code: wsOwner?.kind === "bot" ? "SYSTEM_BOT_FORBIDDEN" : "WORKSPACE_UNCLAIMED",
                 memberId: member.id,
                 workspaceOwnerId: wsOwner?.id ?? null,
                 repoSlug: primaryRepoSlug,
                 targetHost: targetHostForPrompt,
                 hubUrl: hubUrlFallback,
+                detail: !wsOwnerInfo.found ? "未匹配到工作区归属记录" : "工作区尚未认领成员身份",
               }).message,
             );
-          } else if (wsOwner && wsOwner.kind === "member" && wsOwner.id !== member.id) {
+          } else if (wsOwner.id !== member.id) {
             appendAuthNotice(
               formatGiteaLeaseAuthPrompt({
                 code: "ACTOR_OWNER_MISMATCH",
@@ -10384,7 +10388,7 @@ export class BotRuntime {
               }).message,
             );
           } else {
-            const effectiveWorkspaceOwnerId = wsOwner?.kind === "member" ? wsOwner.id : member.id;
+            const verifiedWorkspaceOwnerId = wsOwner.id;
             const shims = this.gitConfigurator?.ensureMemberShims(
               member,
               this.secretStore.getMemberSecrets(member.id),
@@ -10404,7 +10408,7 @@ export class BotRuntime {
               const reg = this.giteaUdsServer.registerSession({
                 agentId: reqAgentId,
                 workspaceId: payload.request.workspaceId ?? null,
-                workspaceOwnerId: effectiveWorkspaceOwnerId,
+                workspaceOwnerId: verifiedWorkspaceOwnerId,
                 actorMemberId: member.id,
                 botId: bot.id,
                 botScope: bot.scope,
@@ -10429,7 +10433,7 @@ export class BotRuntime {
                 formatGiteaLeaseAuthPrompt({
                   code: "HUB_USER_UNBOUND",
                   memberId: member.id,
-                  workspaceOwnerId: effectiveWorkspaceOwnerId,
+                  workspaceOwnerId: verifiedWorkspaceOwnerId,
                   repoSlug: primaryRepoSlug,
                   targetHost: targetHostForPrompt,
                   hubUrl: hubUrlFallback,
@@ -10470,7 +10474,7 @@ export class BotRuntime {
                   formatGitLeaseResultAuthPrompt({
                     result: raced.value,
                     memberId: member.id,
-                    workspaceOwnerId: effectiveWorkspaceOwnerId,
+                    workspaceOwnerId: verifiedWorkspaceOwnerId,
                     repoSlug: primaryRepoSlug,
                     targetHost: targetHostForPrompt,
                     hubUrlFallback,
@@ -10491,7 +10495,7 @@ export class BotRuntime {
                     formatGiteaLeaseAuthPrompt({
                       code: mapLatestGitLeaseStatusCode(latest),
                       memberId: member.id,
-                      workspaceOwnerId: effectiveWorkspaceOwnerId,
+                      workspaceOwnerId: verifiedWorkspaceOwnerId,
                       repoSlug: primaryRepoSlug,
                       targetHost: targetHostForPrompt,
                       hubUrl: latest?.hubUrl ?? hubUrlFallback,

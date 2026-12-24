@@ -408,6 +408,15 @@ for (let i = 0; i < cliArgs.length; i += 1) {
     repoArg = arg.slice("--repo=".length);
     continue;
   }
+  if (arg === "--remote" && i + 1 < cliArgs.length) {
+    remoteNameArg = cliArgs[i + 1];
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("--remote=")) {
+    remoteNameArg = arg.slice("--remote=".length);
+    continue;
+  }
   if (cliName === "gt") {
     if (arg === "-R" && i + 1 < cliArgs.length) {
       repoArg = cliArgs[i + 1];
@@ -437,13 +446,9 @@ for (let i = 0; i < cliArgs.length; i += 1) {
       repoArg = arg.slice(2);
       continue;
     }
-    if ((arg === "-R" || arg === "--remote") && i + 1 < cliArgs.length) {
+    if (arg === "-R" && i + 1 < cliArgs.length) {
       remoteNameArg = cliArgs[i + 1];
       i += 1;
-      continue;
-    }
-    if (arg.startsWith("--remote=")) {
-      remoteNameArg = arg.slice("--remote=".length);
       continue;
     }
     if (arg.startsWith("-R=")) {
@@ -459,6 +464,16 @@ for (let i = 0; i < cliArgs.length; i += 1) {
 
 const effectiveCwd = cwdArg ? path.resolve(process.cwd(), cwdArg) : process.cwd();
 
+const normalizeBareHost = (raw) =>
+  (raw || "").trim().toLowerCase().replace(/:\\d+$/, "").replace(/\\.+$/, "");
+
+const strictHostsEnv = (process.env.TEAM_COLLAB_GITEA_STRICT_HOSTS || "")
+  .split(",")
+  .map((s) => normalizeBareHost(s))
+  .filter(Boolean);
+const defaultHost = strictHostsEnv[0] || "git.ezcloud.cc";
+const strictHostSet = new Set(strictHostsEnv.length > 0 ? strictHostsEnv : [defaultHost]);
+
 const readGitRemote = (remoteName) => {
   try {
     const out = execFileSync("git", ["config", "--get", \`remote.\${remoteName}.url\`], {
@@ -473,16 +488,86 @@ const readGitRemote = (remoteName) => {
   }
 };
 
-const parsedHost = hostArg ? parseHostSpec(hostArg) : null;
-const parsedRepo = repoArg ? parseRepoArg(repoArg) : null;
-const remoteUrl = readGitRemote(remoteNameArg || "origin");
-const parsedRemote = remoteUrl ? parseRemoteUrl(remoteUrl) : null;
+const readAllGitRemotes = () => {
+  try {
+    const out = execFileSync(
+      "git",
+      ["config", "--get-regexp", "^remote\\\\.[^.]+\\\\.(url|pushurl)$"],
+      {
+        cwd: effectiveCwd,
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const urls = [];
+    for (const rawLine of out.split(/\\r?\\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const spaceIdx = line.search(/\\s/);
+      if (spaceIdx <= 0) continue;
+      const url = line.slice(spaceIdx + 1).trim();
+      if (url) urls.push(url);
+    }
+    return urls;
+  } catch {
+    return [];
+  }
+};
 
-const strictHostsEnv = (process.env.TEAM_COLLAB_GITEA_STRICT_HOSTS || "")
-  .split(",")
-  .map((s) => s.trim().toLowerCase())
-  .filter(Boolean);
-const defaultHost = strictHostsEnv[0] || "git.ezcloud.cc";
+const parsedHost = hostArg ? parseHostSpec(hostArg) : null;
+const envRepoArg = (process.env.GITEA_CLI_REPO || "").trim();
+const effectiveRepoSpec = repoArg || envRepoArg;
+const parsedRepo = effectiveRepoSpec ? parseRepoArg(effectiveRepoSpec) : null;
+if (effectiveRepoSpec && (!parsedRepo || !parsedRepo.repoSlug)) {
+  failWithPrompt(
+    "INVALID_REPO_SLUG",
+    "传入的 Gitea 仓库参数（--repo / GITEA_CLI_REPO）格式非法，已按 fail-closed 策略拒绝执行。",
+  );
+}
+
+let parsedRemote = null;
+if (remoteNameArg) {
+  const explicitRemoteUrl = readGitRemote(remoteNameArg);
+  parsedRemote = explicitRemoteUrl ? parseRemoteUrl(explicitRemoteUrl) : null;
+  if (!parsedRemote) {
+    failWithPrompt(
+      "INVALID_REMOTE",
+      \`无法解析指定的 Git remote（--remote \${remoteNameArg}），已按 fail-closed 策略拒绝执行。\`,
+    );
+  }
+} else {
+  const originUrl = readGitRemote("origin");
+  const originParsed = originUrl ? parseRemoteUrl(originUrl) : null;
+  const targetBareHost = parsedHost ? normalizeBareHost(parsedHost.host) : null;
+  const matchesTargetStrictHost = (candidate) => {
+    if (!candidate || !candidate.host) return false;
+    const bare = normalizeBareHost(candidate.host);
+    if (!strictHostSet.has(bare)) return false;
+    if (targetBareHost && bare !== targetBareHost) return false;
+    return Boolean(candidate.repoSlug);
+  };
+  if (matchesTargetStrictHost(originParsed)) {
+    parsedRemote = originParsed;
+  } else {
+    const uniqueStrictMatches = new Map();
+    for (const candidateUrl of readAllGitRemotes()) {
+      const candidateParsed = parseRemoteUrl(candidateUrl);
+      if (!matchesTargetStrictHost(candidateParsed)) continue;
+      const dedupeKey = \`\${normalizeBareHost(candidateParsed.host)}|\${candidateParsed.repoSlug}\`;
+      if (!uniqueStrictMatches.has(dedupeKey)) {
+        uniqueStrictMatches.set(dedupeKey, candidateParsed);
+      }
+    }
+    if (uniqueStrictMatches.size === 1) {
+      parsedRemote = uniqueStrictMatches.values().next().value || null;
+    } else if (uniqueStrictMatches.size === 0) {
+      parsedRemote = originParsed;
+    } else {
+      parsedRemote = null;
+    }
+  }
+}
 
 const resolvedHost =
   (parsedHost && parsedHost.host) ||
@@ -621,7 +706,12 @@ const handleResponseLine = (line) => {
     "TEA_CONFIG",
     "XDG_CONFIG_HOME",
     "GITEA_CLI_CONFIG_DIR",
+    "GITEA_CLI_DATA_DIR",
+    "GITEA_CLI_REPO",
     "GITEA_INSTANCE_URL",
+    "GITEA_SERVER_URL",
+    "GITEA_INSTANCE_INSECURE",
+    "GITEA_INSTANCE_SSH_HOST",
     "GITEA_CLI_HOST",
     "GITEA_CLI_USER",
     "TEAM_COLLAB_CRED_IPC_TOKEN",

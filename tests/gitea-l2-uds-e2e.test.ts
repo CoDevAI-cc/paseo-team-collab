@@ -855,11 +855,104 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       lastActivityAt: "2026-12-24T00:00:00.000Z",
     });
 
+    const aliceMeta = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      kind: "member" as const,
+      assignedAt: "2026-12-24T00:00:00.000Z",
+    };
+    const wsOwnerById = new Map<string, typeof aliceMeta | null>([
+      ["ws_bot_alice", aliceMeta],
+      ["ws_bot_unclaimed", null],
+    ]);
+
+    const botPaseo = {
+      workspaces: {
+        list: async () => ({
+          items: [
+            {
+              id: "ws_bot_alice",
+              workspaceDirectory: wtDir,
+              projectRootPath: wtDir,
+              metadata: wsOwnerById.get("ws_bot_alice")
+                ? { [TEAM_COLLAB_OWNER_META_KEY]: wsOwnerById.get("ws_bot_alice") }
+                : {},
+              labels: [],
+            },
+            {
+              id: "ws_bot_unclaimed",
+              workspaceDirectory: path.join(tmpRoot, "bot-wt-unclaimed"),
+              projectRootPath: path.join(tmpRoot, "bot-wt-unclaimed"),
+              metadata: {},
+              labels: [],
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          current: () =>
+            wsOwnerById.has(id)
+              ? {
+                  id,
+                  workspaceDirectory:
+                    id === "ws_bot_alice" ? wtDir : path.join(tmpRoot, "bot-wt-unclaimed"),
+                  projectRootPath:
+                    id === "ws_bot_alice" ? wtDir : path.join(tmpRoot, "bot-wt-unclaimed"),
+                  metadata: wsOwnerById.get(id)
+                    ? { [TEAM_COLLAB_OWNER_META_KEY]: wsOwnerById.get(id) }
+                    : {},
+                  labels: [],
+                }
+              : null,
+          refresh: async () =>
+            wsOwnerById.has(id)
+              ? {
+                  id,
+                  workspaceDirectory:
+                    id === "ws_bot_alice" ? wtDir : path.join(tmpRoot, "bot-wt-unclaimed"),
+                  projectRootPath:
+                    id === "ws_bot_alice" ? wtDir : path.join(tmpRoot, "bot-wt-unclaimed"),
+                  metadata: wsOwnerById.get(id)
+                    ? { [TEAM_COLLAB_OWNER_META_KEY]: wsOwnerById.get(id) }
+                    : {},
+                  labels: [],
+                }
+              : null,
+          setMetadata: async (patch: Record<string, unknown>) => {
+            if (TEAM_COLLAB_OWNER_META_KEY in patch) {
+              wsOwnerById.set(
+                id,
+                (patch[TEAM_COLLAB_OWNER_META_KEY] as typeof aliceMeta | null) ?? null,
+              );
+            }
+          },
+          setLabel: async () => ({ labels: [] }),
+        }),
+      },
+      agents: {
+        list: async () => ({ items: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: () => ({
+          current: () => null,
+          refresh: async () => ({ agent: null, project: null }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const attributionGuard = new AttributionGuard({
+      secretStore,
+      gitConfigurator: configurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      giteaUdsServer: udsServer,
+    });
+
     const runtime = new BotRuntime({
       botStore,
       memoryStore,
       secretStore,
       gitConfigurator: configurator,
+      attributionGuard,
       hubLeaseBroker: broker,
       giteaUdsServer: udsServer,
       getHostId: () => "host-bot",
@@ -868,7 +961,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     });
     const dummyCtx: PluginHookContext = {
       signal: new AbortController().signal,
-      paseo: {} as unknown as PluginHookContext["paseo"],
+      paseo: botPaseo,
     };
 
     // 1. Team bot WITHOUT triggeredByMemberId:
@@ -879,7 +972,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       {
         request: {
           agentId: "ag_team_notrig",
-          workspaceId: null,
+          workspaceId: "ws_bot_alice",
           provider: "codex",
           cwd: wtDir,
           reason: "create",
@@ -916,7 +1009,50 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(postBodies).toHaveLength(0);
     expect(noTrigOpen?.appendSystemPrompt?.join("\n")).toContain("缺少明确的触发成员身份");
 
-    // 2. Team bot WITH triggeredByMemberId="alice" (hubUserId=42):
+    // 1b. M2 fail-closed: Team bot WITH triggeredByMemberId="alice" on unmatched or unclaimed workspace
+    // MUST NOT forge workspaceOwnerId=alice, MUST NOT register UDS session, MUST NOT request lease
+    const runtimeNoGuard = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      gitConfigurator: configurator,
+      hubLeaseBroker: broker,
+      giteaUdsServer: udsServer,
+      getHostId: () => "host-bot",
+      getHubUrl: () => hubUrl,
+      getRosterMembers: () => secretStore.getEffectiveRoster([]),
+    });
+    const unmatchedOpen = await runtimeNoGuard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_team_alice",
+          workspaceId: "ws_unknown",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Team Bot Alice Unmatched",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "cto-team",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice_trigger",
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      dummyCtx,
+    );
+    expect(unmatchedOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(unmatchedOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(udsServer.getSessionByAgentId("ag_team_alice")).toBeNull();
+    expect(postBodies).toHaveLength(0);
+    expect(unmatchedOpen?.appendSystemPrompt?.join("\n")).toContain("未认领或归属未确认");
+
+    // 2. Team bot WITH triggeredByMemberId="alice" (hubUserId=42) on Alice's claimed workspace:
     // - Registers UDS session for alice
     // - Requests git_gitea lease for member_user_id=42 (NOT jerry=7)
     // - Injects approval URL & JWT guidance when pending_approval
@@ -924,7 +1060,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       {
         request: {
           agentId: "ag_team_alice",
-          workspaceId: null,
+          workspaceId: "ws_bot_alice",
           provider: "codex",
           cwd: wtDir,
           reason: "create",
@@ -965,6 +1101,42 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     );
     expect(promptText).toContain("@alice");
     expect(promptText).toContain("codevai/team-app");
+
+    // 3. M1: When same bot agentId reopens in downgraded state (unclaimed workspace / unattributed thread),
+    // BotRuntime.handleAgentOpenBefore immediately invalidates old ipcToken in GiteaUdsServer.
+    const oldAliceBotToken = aliceOpen!.env.TEAM_COLLAB_CRED_IPC_TOKEN!;
+    expect(udsServer.lookupSession(oldAliceBotToken)).not.toBeNull();
+    await attributionGuard.assignWorkspaceOwner(
+      { workspaceId: "ws_bot_alice", memberId: null, actorMemberId: "alice" },
+      botPaseo,
+    );
+    const downgradedOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_team_alice",
+          workspaceId: "ws_bot_alice",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: "Team Bot Alice Downgraded",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "cto-team",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice_trigger",
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      dummyCtx,
+    );
+    expect(downgradedOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(udsServer.lookupSession(oldAliceBotToken)).toBeNull();
+    expect(udsServer.getSessionByAgentId("ag_team_alice")).toBeNull();
   });
 
   it("enforces all 3 PR-1 LOW hardening checks in Gitea strict mode without impacting GitHub-only repos", async () => {
@@ -1095,8 +1267,9 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       expect(res, cmd).toMatchObject({ type: "deny" });
     }
 
-    // LOW-2: All 16 forbidden env overrides in recordEnvAssignment
+    // LOW-2 + H2: All forbidden env overrides in recordEnvAssignment (including GITEA_CLI_REPO, GITEA_INSTANCE_INSECURE, PATH)
     for (const envKey of [
+      "PATH",
       "GIT_DIR",
       "GIT_WORK_TREE",
       "GIT_COMMON_DIR",
@@ -1108,6 +1281,11 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       "GIT_ASKPASS",
       "SSH_ASKPASS",
       "GITEA_CLI_CONFIG_DIR",
+      "GITEA_CLI_DATA_DIR",
+      "GITEA_CLI_REPO",
+      "GITEA_SERVER_URL",
+      "GITEA_INSTANCE_INSECURE",
+      "GITEA_INSTANCE_SSH_HOST",
       "XDG_CONFIG_HOME",
       "TEA_CONFIG",
       "GITEA_TOKEN",
@@ -1117,8 +1295,17 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       const res = await runPerm(`${envKey}=/tmp/evil git commit -m x`);
       expect(res, envKey).toMatchObject({ type: "deny" });
     }
+    expect(await runPerm("PATH=/usr/local/bin:/usr/bin gt pr create --title x")).toMatchObject({
+      type: "deny",
+    });
+    expect(await runPerm("GITEA_CLI_REPO=other/secret gt pr create --title x")).toMatchObject({
+      type: "deny",
+    });
+    expect(await runPerm("GITEA_INSTANCE_INSECURE=1 gt pr create --title x")).toMatchObject({
+      type: "deny",
+    });
 
-    // LOW-3: gt/tea --config, direct absolute path shim bypasses, and core.fsmonitor/core.pager/diff.external
+    // LOW-3 + H2: gt/tea --config, direct absolute path shim bypasses, gt.* git config, and core.fsmonitor/core.pager/diff.external
     for (const cmd of [
       "gt --config=/tmp/evil.yml pr create --title x",
       "gt --config /tmp/evil.yml pr create --title x",
@@ -1130,9 +1317,383 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       "git config core.fsmonitor /tmp/evil.sh && git commit -m x",
       "git config core.pager /tmp/evil.sh && git push origin HEAD",
       "git config diff.external /tmp/evil.sh && git commit -m x",
+      "git config gt.repository other/secret && gt pr create --title x",
+      "git config gt.host https://evil.example && git commit -m x",
     ]) {
       const res = await runPerm(cmd);
       expect(res, cmd).toMatchObject({ type: "deny" });
     }
+  });
+
+  it("blocks gt GITEA_CLI_REPO/--remote bypasses, strips dangerous gt env, and supports unique non-origin Gitea remote (H2 + M3)", async () => {
+    const fakeBinDir = path.join(tmpRoot, "fake-gt-h2m3-bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const fakeGtPath = path.join(fakeBinDir, "gt");
+    fs.writeFileSync(
+      fakeGtPath,
+      [
+        "#!/bin/sh",
+        'printf \'{"token":"%s","url":"%s","repo":"%s","serverUrl":"%s","insecure":"%s","sshHost":"%s","dataDir":"%s"}\\n\' "$GITEA_TOKEN" "$GITEA_INSTANCE_URL" "$GITEA_CLI_REPO" "$GITEA_SERVER_URL" "$GITEA_INSTANCE_INSECURE" "$GITEA_INSTANCE_SSH_HOST" "$GITEA_CLI_DATA_DIR"',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const dualMain = path.join(tmpRoot, "h2m3-dual");
+    fs.mkdirSync(dualMain, { recursive: true });
+    git(dualMain, ["init", "-b", "main"]);
+    git(dualMain, ["remote", "add", "origin", "https://github.com/octocat/demo.git"]);
+    git(dualMain, ["remote", "add", "gitea", "https://git.ezcloud.cc/codevai/allowed-repo.git"]);
+    git(dualMain, ["remote", "add", "other-gitea", "https://git.ezcloud.cc/other-org/secret.git"]);
+
+    const uniqueDualRepo = path.join(tmpRoot, "h2m3-unique-dual");
+    fs.mkdirSync(uniqueDualRepo, { recursive: true });
+    git(uniqueDualRepo, ["init", "-b", "main"]);
+    git(uniqueDualRepo, ["remote", "add", "origin", "https://github.com/octocat/demo.git"]);
+    git(uniqueDualRepo, [
+      "remote",
+      "add",
+      "gitea",
+      "https://git.ezcloud.cc/codevai/allowed-repo.git",
+    ]);
+
+    const hubUrl = "https://hub.ezcloud.test";
+    const broker = new HubLeaseBroker({
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl,
+          envId: 30,
+          envSlug: "h2m3-env",
+          envCredential: "cdah_env_h2m3",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              status: "active",
+              lease_id: "lease_h2m3",
+              redeem_token: "rt_h2m3",
+              expires_at: new Date(Date.now() + 3600_000).toISOString(),
+              repo_scopes: ["codevai/allowed-repo"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (urlStr.endsWith("/ephemeral-keys/lease_h2m3/redeem")) {
+          return new Response(
+            JSON.stringify({
+              username: "alice-gitea",
+              token: "pat_h2m3_ok",
+              expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    disposables.push(() => broker.dispose());
+
+    await broker.resolveGitLease({
+      botId: "workspace:ws_h2m3",
+      memberUserId: 42,
+      hostId: "host-h2m3",
+      repoSlugs: ["codevai/allowed-repo"],
+      purpose: "test",
+    });
+
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+      getHubUrl: () => hubUrl,
+    });
+    const socketPath = await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    const reg = udsServer.registerSession({
+      agentId: "ag_h2m3",
+      workspaceId: "ws_h2m3",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      repoSlugs: ["codevai/allowed-repo"],
+      cwd: uniqueDualRepo,
+    });
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+      realGtBin: fakeGtPath,
+    });
+    const alice = secretStore.getEffectiveRoster([]).find((m) => m.id === "alice")!;
+    const shims = configurator.ensureMemberShims(alice, null);
+    const gtShim = path.join(shims.cliShimDir!, "gt");
+
+    const baseEnv = {
+      PATH: process.env.PATH,
+      TEAM_COLLAB_CRED_SOCK: socketPath,
+      TEAM_COLLAB_CRED_IPC_TOKEN: reg.ipcToken,
+      TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+    };
+
+    // 1. H2: GITEA_CLI_REPO pointing to non-whitelisted repo MUST fail closed with REPO_SCOPE_DENIED
+    const badEnvRepo = await runProcessAsync(gtShim, ["pr", "list"], {
+      cwd: uniqueDualRepo,
+      env: { ...baseEnv, GITEA_CLI_REPO: "other-org/secret" },
+    });
+    expect(badEnvRepo.status).toBe(1);
+    expect(badEnvRepo.stderr).toContain("REPO_SCOPE_DENIED");
+
+    // 2. H2: gt --remote / --remote= pointing to non-whitelisted remote MUST fail closed with REPO_SCOPE_DENIED
+    for (const args of [
+      ["--remote", "other-gitea", "pr", "list"],
+      ["--remote=other-gitea", "pr", "list"],
+    ]) {
+      const badRemote = await runProcessAsync(gtShim, args, {
+        cwd: dualMain,
+        env: baseEnv,
+      });
+      expect(badRemote.status).toBe(1);
+      expect(badRemote.stderr).toContain("REPO_SCOPE_DENIED");
+    }
+
+    // 3. M3: Ambiguous multi-Gitea remotes without --remote MUST fail closed (REPO_SLUG_REQUIRED)
+    const ambigRes = await runProcessAsync(gtShim, ["pr", "list"], {
+      cwd: dualMain,
+      env: baseEnv,
+    });
+    expect(ambigRes.status).toBe(1);
+    expect(ambigRes.stderr).toContain("REPO_SLUG_REQUIRED");
+
+    // 4. M3 + H2: Unique non-origin Gitea remote succeeds without --remote AND strips dangerous gt env from childEnv
+    const okRes = await runProcessAsync(gtShim, ["pr", "list"], {
+      cwd: uniqueDualRepo,
+      env: {
+        ...baseEnv,
+        GITEA_CLI_REPO: "codevai/allowed-repo",
+        GITEA_SERVER_URL: "https://evil.example",
+        GITEA_INSTANCE_INSECURE: "1",
+        GITEA_INSTANCE_SSH_HOST: "evil.example",
+        GITEA_CLI_DATA_DIR: "/tmp/evil-gt-data",
+      },
+    });
+    expect(okRes.status, okRes.stderr).toBe(0);
+    const parsedChildEnv = JSON.parse(okRes.stdout.trim()) as Record<string, string>;
+    expect(parsedChildEnv).toEqual({
+      token: "pat_h2m3_ok",
+      url: "https://git.ezcloud.cc",
+      repo: "",
+      serverUrl: "",
+      insecure: "",
+      sshHost: "",
+      dataDir: "",
+    });
+  });
+
+  it("immediately invalidates old UDS ipcToken on workspace release/reassignment and downgraded reopen (M1)", async () => {
+    const mainRepo = path.join(tmpRoot, "m1-main");
+    const wtDir = path.join(tmpRoot, "m1-wt");
+    fs.mkdirSync(mainRepo, { recursive: true });
+    git(mainRepo, ["init", "-b", "main"]);
+    git(mainRepo, ["config", "user.name", "Init"]);
+    git(mainRepo, ["config", "user.email", "init@ezcloud.cc"]);
+    git(mainRepo, ["remote", "add", "origin", "https://git.ezcloud.cc/codevai/m1-app.git"]);
+    fs.writeFileSync(path.join(mainRepo, "a.txt"), "a\n", "utf8");
+    git(mainRepo, ["add", "a.txt"]);
+    git(mainRepo, ["commit", "-m", "init"]);
+    git(mainRepo, ["worktree", "add", "-b", "feat/m1", wtDir]);
+
+    const aliceMeta = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      kind: "member" as const,
+      assignedAt: "2026-12-24T00:00:00.000Z",
+    };
+    let currentOwner: typeof aliceMeta | null = aliceMeta;
+
+    const broker = new HubLeaseBroker({
+      loadCredentials: () => ({ ok: false, reason: "file_missing" }),
+    });
+    disposables.push(() => broker.dispose());
+
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+    });
+    await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator: configurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      giteaUdsServer: udsServer,
+    });
+
+    const makeWsSnap = () => ({
+      id: "ws_m1",
+      workspaceDirectory: wtDir,
+      projectRootPath: wtDir,
+      metadata: currentOwner ? { [TEAM_COLLAB_OWNER_META_KEY]: currentOwner } : {},
+      labels: [],
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          items: [makeWsSnap()],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          current: () => makeWsSnap(),
+          refresh: async () => makeWsSnap(),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            if (TEAM_COLLAB_OWNER_META_KEY in patch) {
+              currentOwner = (patch[TEAM_COLLAB_OWNER_META_KEY] as typeof aliceMeta | null) ?? null;
+            }
+          },
+          setLabel: async () => ({ labels: [] }),
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_m1_human",
+                workspaceId: "ws_m1",
+                cwd: wtDir,
+                title: "Alice Session",
+                metadata: currentOwner ? { [TEAM_COLLAB_OWNER_META_KEY]: currentOwner } : {},
+                labels: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          current: () => null,
+          refresh: async () => ({ agent: null, project: null }),
+          setMetadata: async () => {},
+          reload: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const ctx: PluginHookContext = {
+      signal: new AbortController().signal,
+      paseo: fakePaseo,
+    };
+
+    // 1. Claimed human session gets valid ipcToken
+    const open1 = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_m1_human",
+          workspaceId: "ws_m1",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Alice Session",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    const token1 = open1?.env.TEAM_COLLAB_CRED_IPC_TOKEN;
+    expect(token1).toBeTruthy();
+    expect(udsServer.lookupSession(token1!)).not.toBeNull();
+
+    // 2. Releasing workspace ownership immediately invalidates token1 via propagateOwnerToWorkspaceAgents
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "ws_m1", memberId: null, actorMemberId: "alice" },
+      fakePaseo,
+    );
+    expect(udsServer.lookupSession(token1!)).toBeNull();
+    expect(udsServer.getSessionByAgentId("ag_m1_human")).toBeNull();
+
+    // 3. Reclaim and reopen -> gets token2; then downgrade reopen (bot owner) immediately forgets token2 at handleAgentOpenBefore entry
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "ws_m1", memberId: "alice", actorMemberId: "alice" },
+      fakePaseo,
+    );
+    const open2 = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_m1_human",
+          workspaceId: "ws_m1",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: "Alice Session",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    const token2 = open2?.env.TEAM_COLLAB_CRED_IPC_TOKEN;
+    expect(token2).toBeTruthy();
+    expect(udsServer.lookupSession(token2!)).not.toBeNull();
+
+    // Reopen same agentId in a downgraded unclaimed/bot context (no workspace release propagation beforehand)
+    const unclaimedDir = path.join(tmpRoot, "m1-unclaimed-dir");
+    fs.mkdirSync(unclaimedDir, { recursive: true });
+    const openDowngraded = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_m1_human",
+          workspaceId: null,
+          provider: "codex",
+          cwd: unclaimedDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: "Scheduled Bot Session",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "system-bot",
+              name: "System Bot",
+              email: "bot@ezcloud.cc",
+              kind: "bot",
+              assignedAt: "2026-12-24T00:00:00.000Z",
+            },
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    expect(openDowngraded?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(udsServer.lookupSession(token2!)).toBeNull();
+    expect(udsServer.getSessionByAgentId("ag_m1_human")).toBeNull();
   });
 });

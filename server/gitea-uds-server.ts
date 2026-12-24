@@ -193,7 +193,40 @@ async function defaultResolveRepoSlugFromCwd(cwd: string, host: string): Promise
       timeout: GIT_REMOTE_LOOKUP_TIMEOUT_MS,
       maxBuffer: 8 * 1024,
     });
-    return parseRepoSlugFromRemoteUrl(stdout.trim(), host);
+    const originSlug = parseRepoSlugFromRemoteUrl(stdout.trim(), host);
+    if (originSlug) {
+      return originSlug;
+    }
+  } catch {
+    // origin missing or inaccessible; fall back to scanning all configured remotes
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["config", "--get-regexp", "^remote\\.[^.]+\\.(url|pushurl)$"],
+      {
+        cwd: cleanCwd,
+        timeout: GIT_REMOTE_LOOKUP_TIMEOUT_MS,
+        maxBuffer: 64 * 1024,
+      },
+    );
+    const matchedSlugs = new Set<string>();
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const spaceIdx = line.search(/\s/);
+      if (spaceIdx <= 0) continue;
+      const remoteUrl = line.slice(spaceIdx + 1).trim();
+      const slug = parseRepoSlugFromRemoteUrl(remoteUrl, host);
+      if (slug) {
+        matchedSlugs.add(slug);
+      }
+    }
+    if (matchedSlugs.size === 1) {
+      return matchedSlugs.values().next().value ?? null;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -259,6 +292,7 @@ function buildStrictHostSet(hosts?: readonly string[]): ReadonlySet<string> {
 function resolveEffectiveBotId(session: {
   botId?: string | null;
   workspaceId?: string | null;
+  agentId?: string | null;
 }): string | undefined {
   const cleanBotId = session.botId?.trim();
   if (cleanBotId) {
@@ -267,6 +301,10 @@ function resolveEffectiveBotId(session: {
   const cleanWsId = session.workspaceId?.trim();
   if (cleanWsId) {
     return `workspace:${cleanWsId}`;
+  }
+  const cleanAgentId = session.agentId?.trim();
+  if (cleanAgentId) {
+    return `agent:${cleanAgentId}`;
   }
   return undefined;
 }
@@ -685,79 +723,85 @@ export class GiteaUdsServer {
     this.activeSockets.add(socket);
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    let settled = false;
+    let requestStarted = false;
+    let responseSent = false;
 
-    const finishWithResponse = (payload: GiteaUdsResponse) => {
-      if (settled) {
+    const finishWithResponse = (payload: GiteaUdsResponse, destroyAfterFlush = false) => {
+      if (responseSent) {
         return;
       }
-      settled = true;
+      responseSent = true;
+      requestStarted = true;
       socket.setTimeout(0);
       if (!socket.destroyed && socket.writable) {
-        socket.end(`${JSON.stringify(payload)}\n`);
+        socket.end(`${JSON.stringify(payload)}\n`, () => {
+          if (destroyAfterFlush && !socket.destroyed) {
+            socket.destroy();
+          }
+        });
+      } else if (destroyAfterFlush && !socket.destroyed) {
+        socket.destroy();
       }
     };
 
     socket.setTimeout(this.requestTimeoutMs);
 
     socket.on("timeout", () => {
-      finishWithResponse({
-        ok: false,
-        code: "REQUEST_TIMEOUT",
-        message: "Gitea UDS credential request timed out",
-      });
-      socket.destroy();
+      finishWithResponse(
+        {
+          ok: false,
+          code: "REQUEST_TIMEOUT",
+          message: "Gitea UDS credential request timed out",
+        },
+        true,
+      );
     });
 
     socket.on("error", () => {
-      settled = true;
+      requestStarted = true;
+      responseSent = true;
       this.activeSockets.delete(socket);
     });
 
     socket.on("close", () => {
-      settled = true;
+      requestStarted = true;
+      responseSent = true;
       this.activeSockets.delete(socket);
     });
 
     const processLine = (line: string) => {
-      if (settled) {
+      if (requestStarted || responseSent) {
         return;
       }
-      settled = true;
+      requestStarted = true;
       socket.pause();
       void this.handleRawRequestLine(line)
         .then((response) => {
-          socket.setTimeout(0);
-          if (!socket.destroyed && socket.writable) {
-            socket.end(`${JSON.stringify(response)}\n`);
-          }
+          finishWithResponse(response);
         })
         .catch(() => {
-          socket.setTimeout(0);
-          if (!socket.destroyed && socket.writable) {
-            socket.end(
-              `${JSON.stringify({
-                ok: false,
-                code: "INTERNAL_ERROR",
-                message: "Unexpected error while verifying Gitea lease",
-              })}\n`,
-            );
-          }
+          finishWithResponse({
+            ok: false,
+            code: "INTERNAL_ERROR",
+            message: "Unexpected error while verifying Gitea lease",
+          });
         });
     };
 
     socket.on("data", (chunk: Buffer) => {
-      if (settled) {
+      if (requestStarted || responseSent) {
         return;
       }
       totalBytes += chunk.length;
       if (totalBytes > this.maxRequestBytes) {
-        finishWithResponse({
-          ok: false,
-          code: "REQUEST_TOO_LARGE",
-          message: `Request exceeds maximum size of ${this.maxRequestBytes} bytes`,
-        });
-        socket.destroy();
+        finishWithResponse(
+          {
+            ok: false,
+            code: "REQUEST_TOO_LARGE",
+            message: `Request exceeds maximum size of ${this.maxRequestBytes} bytes`,
+          },
+          true,
+        );
         return;
       }
 
@@ -772,7 +816,7 @@ export class GiteaUdsServer {
     });
 
     socket.on("end", () => {
-      if (settled) {
+      if (requestStarted || responseSent) {
         return;
       }
       if (chunks.length === 0) {
@@ -1255,12 +1299,12 @@ export function createGiteaLeaseVerifier(
       return { ok: false, code: prompt.code, message: prompt.message };
     }
 
-    let botId: string | undefined;
-    if (session) {
-      botId = resolveEffectiveBotId(session);
-    } else if (context.workspaceId) {
-      botId = `workspace:${context.workspaceId.trim()}`;
-    }
+    const botId = session
+      ? resolveEffectiveBotId(session)
+      : resolveEffectiveBotId({
+          workspaceId: context.workspaceId,
+          agentId: context.agentId,
+        });
 
     const activeLease = options.hubLeaseBroker.getActiveGitLease({
       memberUserId: context.hubUserId,

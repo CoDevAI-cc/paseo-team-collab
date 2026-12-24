@@ -719,7 +719,9 @@ export class HubLeaseBroker {
   private readonly gitPendingApprovals = new Map<string, PendingGitApprovalRecord>();
   private readonly gitInFlight = new Map<string, Promise<GitLeaseResult>>();
   private readonly gitInFlightControllers = new Map<string, AbortController>();
+  private readonly gitInFlightBotIds = new Map<string, string>();
   private readonly gitPollControllers = new Map<string, AbortController>();
+  private readonly gitPollBotIds = new Map<string, string>();
   private readonly gitRevocationVersionByKey = new Map<string, number>();
   private readonly lastGitStatuses = new Map<string, GitLeaseStatusSummaryEntry>();
 
@@ -1068,6 +1070,55 @@ export class HubLeaseBroker {
       }
       this.lastStatuses.delete(key);
     }
+
+    const matchingGitKeys = new Set<string>();
+    for (const [key, rec] of this.gitActiveLeases.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, rec] of this.gitPendingApprovals.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, rec] of this.lastGitStatuses.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, ownerBotId] of this.gitInFlightBotIds.entries()) {
+      if (ownerBotId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, ownerBotId] of this.gitPollBotIds.entries()) {
+      if (ownerBotId === cleanBotId) matchingGitKeys.add(key);
+    }
+
+    for (const key of matchingGitKeys) {
+      this.bumpGitRevocationVersion(key);
+      this.abortGitInFlight(key);
+      this.abortGitPoll(key);
+
+      const active = this.gitActiveLeases.get(key);
+      if (active) {
+        hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
+        if (!seenLeaseIds.has(active.leaseId)) {
+          seenLeaseIds.add(active.leaseId);
+          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+        }
+      }
+      this.gitActiveLeases.delete(key);
+
+      const pending = this.gitPendingApprovals.get(key);
+      if (pending) {
+        hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
+        if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
+          seenLeaseIds.add(pending.leaseId);
+          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+        }
+      }
+      this.gitPendingApprovals.delete(key);
+
+      const lastGitStatus = this.lastGitStatuses.get(key);
+      if (lastGitStatus) {
+        hubEnvKeysToClear.add(buildHubEnvKey(lastGitStatus.hubUrl, lastGitStatus.envId));
+      }
+      this.lastGitStatuses.delete(key);
+    }
     for (const hubEnvKey of hubEnvKeysToClear) {
       this.offlineUntilByHub.delete(hubEnvKey);
     }
@@ -1130,7 +1181,9 @@ export class HubLeaseBroker {
     this.gitPendingApprovals.clear();
     this.gitInFlight.clear();
     this.gitInFlightControllers.clear();
+    this.gitInFlightBotIds.clear();
     this.gitPollControllers.clear();
+    this.gitPollBotIds.clear();
     this.gitRevocationVersionByKey.clear();
     this.lastGitStatuses.clear();
 
@@ -1338,12 +1391,14 @@ export class HubLeaseBroker {
       supersededLeaseId,
     });
     this.gitInFlight.set(cacheKey, promise);
+    this.gitInFlightBotIds.set(cacheKey, botId);
 
     try {
       return await promise;
     } finally {
       if (this.gitInFlight.get(cacheKey) === promise) {
         this.gitInFlight.delete(cacheKey);
+        this.gitInFlightBotIds.delete(cacheKey);
       }
     }
   }
@@ -2521,6 +2576,7 @@ export class HubLeaseBroker {
       controller.abort();
       this.gitPollControllers.delete(cacheKey);
     }
+    this.gitPollBotIds.delete(cacheKey);
   }
 
   private getStillValidGitActive(cacheKey: string): ActiveGitLeaseRecord | null {
@@ -2867,6 +2923,15 @@ export class HubLeaseBroker {
         };
       }
 
+      if (this.isGitStale(meta.cacheKey, startVersion)) {
+        return {
+          status: "revoked",
+          code: "LEASE_REVOKED",
+          message: "Git lease request superseded by revocation or disposal",
+          hubUrl: meta.hubUrl,
+        };
+      }
+
       const code = this.extractSafeGitErrorCode(rawJson, creds.envCredential);
       const message = extractSafeErrorMessage(rawJson, creds.envCredential);
 
@@ -2972,6 +3037,7 @@ export class HubLeaseBroker {
 
     const pollController = new AbortController();
     this.gitPollControllers.set(meta.cacheKey, pollController);
+    this.gitPollBotIds.set(meta.cacheKey, meta.botId);
 
     void (async () => {
       try {
@@ -3269,6 +3335,7 @@ export class HubLeaseBroker {
       } finally {
         if (this.gitPollControllers.get(meta.cacheKey) === pollController) {
           this.gitPollControllers.delete(meta.cacheKey);
+          this.gitPollBotIds.delete(meta.cacheKey);
         }
       }
     })();

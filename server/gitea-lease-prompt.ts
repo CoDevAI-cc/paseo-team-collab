@@ -14,6 +14,7 @@ export type GiteaLeaseErrorCode =
   | "REDEEM_TOKEN_CONSUMED"
   | "INVALID_REDEEM_TOKEN"
   | "ACTOR_OWNER_MISMATCH"
+  | "WORKSPACE_UNCLAIMED"
   | "SYSTEM_BOT_FORBIDDEN"
   | "HOST_NOT_ALLOWED"
   | "INVALID_IPC_TOKEN"
@@ -105,6 +106,11 @@ export function formatGiteaLeaseAuthPrompt(
         ? `@${input.workspaceOwnerId.trim()}`
         : "（未知归属人）";
       body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：执行成员 ${memberLabel} 与工作区归属人 ${ownerLabel} 不一致，仅允许工作区归属人本人使用自己的租约写入 ${repoLabel}。`;
+      break;
+    }
+    case "WORKSPACE_UNCLAIMED": {
+      const detailSuffix = input.detail?.trim() ? `（${input.detail.trim()}）` : "";
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：目标工作区未认领或归属未确认${detailSuffix}，按 fail-closed 策略未注册 UDS 会话与短期租约。请先由成员 ${memberLabel} 使用 /iam @${input.memberId?.trim() || "<memberId>"} 认领工作区归属人后重试。`;
       break;
     }
     case "HUB_USER_UNBOUND": {

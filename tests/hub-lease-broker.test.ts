@@ -2193,5 +2193,160 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       });
       expect(hubAgain).toMatchObject({ status: "active", token: "hub_tok_iso" });
     });
+
+    it("revokeBotLeases simultaneously revokes active and polling git_gitea leases without affecting other bots (H1)", async () => {
+      const deletedIds: string[] = [];
+      let pollAborted = false;
+      let pollStartedResolve: (() => void) | null = null;
+      const pollStarted = new Promise<void>((resolve) => {
+        pollStartedResolve = resolve;
+      });
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          const botId = String(body.bot_id ?? "");
+          const slugs = body.repo_slugs as string[];
+          if (botId === "bot_git_revoke" && slugs[0] === "acme/active") {
+            return jsonResponse({
+              status: "active",
+              lease_id: "lease_git_act_1",
+              redeem_token: "rt_git_act_1",
+              expires_at: "2026-12-24T04:00:00.000Z",
+              repo_scopes: ["acme/active"],
+            });
+          }
+          if (botId === "bot_git_revoke" && slugs[0] === "acme/pending") {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "apr_git_poll_1",
+                lease_id: "lease_git_pend_1",
+                expires_at: "2026-12-24T01:00:00.000Z",
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          return jsonResponse({
+            status: "active",
+            lease_id: "lease_git_other",
+            redeem_token: "rt_git_other",
+            expires_at: "2026-12-24T04:00:00.000Z",
+            repo_scopes: ["acme/other"],
+          });
+        }
+        if (init?.method === "GET" && urlStr.includes("apr_git_poll_1")) {
+          pollStartedResolve?.();
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => {
+              pollAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        if (init?.method === "DELETE") {
+          const match = /\/ephemeral-keys\/([^/?]+)$/.exec(urlStr);
+          if (match?.[1]) {
+            deletedIds.push(decodeURIComponent(match[1]));
+          }
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+        }),
+      );
+
+      expect(
+        (
+          await broker.resolveGitLease({
+            botId: "bot_git_revoke",
+            memberUserId: 101,
+            hostId: "host-m4",
+            repoSlugs: ["acme/active"],
+            purpose: "git push",
+          })
+        ).status,
+      ).toBe("active");
+
+      expect(
+        (
+          await broker.resolveGitLease({
+            botId: "bot_git_revoke",
+            memberUserId: 101,
+            hostId: "host-m4",
+            repoSlugs: ["acme/pending"],
+            purpose: "git push",
+          })
+        ).status,
+      ).toBe("pending_approval");
+
+      expect(
+        (
+          await broker.resolveGitLease({
+            botId: "bot_other",
+            memberUserId: 202,
+            hostId: "host-m4",
+            repoSlugs: ["acme/other"],
+            purpose: "git push",
+          })
+        ).status,
+      ).toBe("active");
+
+      await pollStarted;
+
+      await broker.revokeBotLeases("bot_git_revoke");
+
+      expect(pollAborted).toBe(true);
+      expect(deletedIds.sort()).toEqual(["lease_git_act_1", "lease_git_pend_1"]);
+      expect(broker.getActiveGitLease({ botId: "bot_git_revoke" })).toBeNull();
+      expect(broker.getLatestGitLeaseStatus({ botId: "bot_git_revoke" })).toBeNull();
+      expect(broker.getActiveGitLease({ botId: "bot_other" })?.leaseId).toBe("lease_git_other");
+    });
+
+    it("ignores stale non-2xx git lease responses after concurrent revocation (L2)", async () => {
+      let releasePost!: (resp: Response) => void;
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        return new Promise<Response>((resolve) => {
+          releasePost = resolve;
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+        }),
+      );
+
+      const inFlightPromise = broker.resolveGitLease({
+        botId: "bot_stale_403",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "git push",
+      });
+
+      await Promise.resolve();
+      await broker.revokeBotLeases("bot_stale_403");
+
+      releasePost(jsonResponse({ code: "FORBIDDEN", error: "denied" }, 403));
+      const res = await inFlightPromise;
+      expect(res).toMatchObject({ status: "revoked", code: "LEASE_REVOKED" });
+      expect(broker.getLatestGitLeaseStatus({ botId: "bot_stale_403" })).toBeNull();
+    });
   });
 });

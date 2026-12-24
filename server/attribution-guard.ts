@@ -812,7 +812,9 @@ function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
     key === "remote" ||
     key.startsWith("remote.") ||
     key === "http" ||
-    key.startsWith("http.")
+    key.startsWith("http.") ||
+    key === "gt" ||
+    key.startsWith("gt.")
   );
 }
 
@@ -899,6 +901,7 @@ function inspectGitConfigMutation(
 }
 
 const FORBIDDEN_GITEA_CONFIG_ENV_VARS = new Set([
+  "PATH",
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_COMMON_DIR",
@@ -910,6 +913,11 @@ const FORBIDDEN_GITEA_CONFIG_ENV_VARS = new Set([
   "GIT_ASKPASS",
   "SSH_ASKPASS",
   "GITEA_CLI_CONFIG_DIR",
+  "GITEA_CLI_DATA_DIR",
+  "GITEA_CLI_REPO",
+  "GITEA_SERVER_URL",
+  "GITEA_INSTANCE_INSECURE",
+  "GITEA_INSTANCE_SSH_HOST",
   "XDG_CONFIG_HOME",
   "TEA_CONFIG",
   "GITEA_TOKEN",
@@ -941,7 +949,8 @@ function recordEnvAssignment(
       inlineOverrides.forbiddenConfigEnvVars,
       key,
     );
-  } else if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST") {
+  }
+  if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST" || key === "GITEA_SERVER_URL") {
     const host = normalizeHostnameToken(val);
     if (host && !explicitHosts.includes(host)) {
       explicitHosts.push(host);
@@ -2906,6 +2915,7 @@ export class AttributionGuard {
       );
       await Promise.allSettled(
         matchingAgents.map(async (ag) => {
+          this.giteaUdsServer?.forgetAgent(ag.id);
           if (this.goneAgentIds.has(ag.id)) {
             return;
           }
@@ -3979,6 +3989,7 @@ export class AttributionGuard {
     context: PluginHookContext,
   ): Promise<PluginHookResult<"agent.open.before">> {
     const { request } = payload;
+    this.giteaUdsServer?.forgetAgent(request.agentId);
     if (request.cwd) {
       this.onKnownRepoDirectory?.(request.cwd);
     }
@@ -4243,9 +4254,9 @@ export class AttributionGuard {
             });
             nextAppendPrompt = [...(nextAppendPrompt ?? []), prompt.message];
           } else if (this.hubLeaseBroker && giteaStrictRepoSlugs.length > 0) {
-            const leaseBotId = effectiveWsId
+            const leaseBotId = effectiveWsId?.trim()
               ? `workspace:${effectiveWsId.trim()}`
-              : `agent:${request.agentId}`;
+              : `agent:${request.agentId.trim()}`;
             const resolvePromise = this.hubLeaseBroker
               .resolveGitLease({
                 botId: leaseBotId,
