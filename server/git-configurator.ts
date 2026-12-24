@@ -58,6 +58,81 @@ export interface ApplyWorktreeOwnerResult {
   teaShimDir: string | null;
 }
 
+export interface LegacyDataDirCleanupResult {
+  removedCredScripts: string[];
+  removedGtCredentialFiles: string[];
+  removedGtConfigFiles: string[];
+  removedTeaConfigFiles: string[];
+  totalRemoved: number;
+}
+
+export interface LegacyWorktreeCleanupResult {
+  cwd: string;
+  cleaned: boolean;
+  removedHelperKeys: string[];
+  removedInsteadOfKeys: string[];
+  clearedSshCommand: boolean;
+  skippedReason?: "not_worktree" | "no_worktree_config" | "non_gitea";
+}
+
+function isLegacyCredScriptValue(value: string): boolean {
+  return (
+    /(?:^|[\s/'"\\])cred-[^/\s'"\\]+\.sh(?=$|[\s'"\\])/.test(value) ||
+    /(?:^|[\s/'"\\])cred-helper\.mjs(?=$|[\s'"\\])/.test(value)
+  );
+}
+
+function isUdsCredHelperValue(value: string): boolean {
+  return /(?:^|[\s/'"\\])git-cred-uds\.mjs(?=$|[\s'"\\])/.test(value);
+}
+
+function parseCredentialConfigKey(key: string): {
+  scope: string | null;
+  scopeHost: string | null;
+  prop: "helper" | "usehttppath";
+} | null {
+  const match = /^credential(?:\.(.+))?\.(helper|usehttppath)$/i.exec(key);
+  if (!match) return null;
+  const scope = match[1] ?? null;
+  const prop = match[2].toLowerCase() as "helper" | "usehttppath";
+  let scopeHost: string | null = null;
+  if (scope) {
+    scopeHost =
+      parseGiteaEndpoint(scope)?.hostname ??
+      parseSshOriginRemote(scope)?.host ??
+      (/^[a-z0-9.-]+(?::\d+)?$/i.test(scope) ? scope.toLowerCase().replace(/:\d+$/, "") : null);
+  }
+  return { scope, scopeHost, prop };
+}
+
+function parseUrlInsteadOfConfigKey(key: string): {
+  base: string;
+  host: string | null;
+  prop: "pushinsteadof" | "insteadof";
+} | null {
+  const match = /^url\.(.+)\.(pushinsteadof|insteadof)$/i.exec(key);
+  if (!match) return null;
+  const base = match[1];
+  const prop = match[2].toLowerCase() as "pushinsteadof" | "insteadof";
+  const host = parseGiteaEndpoint(base)?.hostname ?? parseSshOriginRemote(base)?.host ?? null;
+  return { base, host, prop };
+}
+
+function parseGitGetRegexpEntries(stdout: string): Map<string, string[]> {
+  const grouped = new Map<string, string[]>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const spaceIdx = rawLine.indexOf(" ");
+    const key = (spaceIdx >= 0 ? rawLine.slice(0, spaceIdx) : rawLine).trim();
+    const value = spaceIdx >= 0 ? rawLine.slice(spaceIdx + 1) : "";
+    if (!key) continue;
+    const list = grouped.get(key) ?? [];
+    list.push(value);
+    grouped.set(key, list);
+  }
+  return grouped;
+}
+
 export interface MemberShimPaths {
   credentialScriptPath: string | null;
   cliShimDir: string | null;
@@ -1443,54 +1518,401 @@ export class GitConfigurator {
     fs.rmSync(teaShimDir, { recursive: true, force: true });
   }
 
-  private async clearWorktreeCredentialHelpers(cwd: string): Promise<boolean> {
+  /**
+   * Scans plugin `dataDir` and removes legacy plaintext Gitea credential files:
+   * - `bin/cred-*.sh` and `bin/cred-helper.mjs` (never touches `git-cred-uds.mjs` or `gitea-cli-uds.mjs`)
+   * - `xdg/<memberId>/gitea-cli/credentials/*.json`
+   * - `xdg/<memberId>/gitea-cli/{config.yml,hosts.yml}`
+   * - `xdg/<memberId>/tea/config.yml`
+   *
+   * Note: `cred-*.sh` was never used for GitHub (GitHub uses native SSH + `GH_TOKEN`/`gh`),
+   * so removing `bin/cred-*.sh` never affects GitHub credentials.
+   * Returns sanitized relative paths only (zero token/key material).
+   */
+  cleanupLegacyDataDirArtifacts(): LegacyDataDirCleanupResult {
+    const dataRoot = this.secretStore.dataDir;
+    const removedCredScripts: string[] = [];
+    const removedGtCredentialFiles: string[] = [];
+    const removedGtConfigFiles: string[] = [];
+    const removedTeaConfigFiles: string[] = [];
+
+    const binDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "bin"));
+    if (fs.existsSync(binDir)) {
+      try {
+        for (const name of fs.readdirSync(binDir).sort()) {
+          if (/^cred-.+\.sh$/.test(name) || name === "cred-helper.mjs") {
+            const target = assertSubpathInsideDataDir(dataRoot, path.join(binDir, name));
+            if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+              fs.rmSync(target, { force: true });
+              removedCredScripts.push(`bin/${name}`);
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable bin directory
+      }
+    }
+
+    const xdgRoot = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "xdg"));
+    if (fs.existsSync(xdgRoot)) {
+      try {
+        for (const memberEntry of fs.readdirSync(xdgRoot).sort()) {
+          const memberDir = assertSubpathInsideDataDir(dataRoot, path.join(xdgRoot, memberEntry));
+          let isDir = false;
+          try {
+            isDir = fs.statSync(memberDir).isDirectory();
+          } catch {
+            continue;
+          }
+          if (!isDir) continue;
+
+          const gtConfigDir = assertSubpathInsideDataDir(
+            dataRoot,
+            path.join(memberDir, "gitea-cli"),
+          );
+          const gtCredDir = assertSubpathInsideDataDir(
+            dataRoot,
+            path.join(gtConfigDir, "credentials"),
+          );
+          if (fs.existsSync(gtCredDir)) {
+            try {
+              for (const credFile of fs.readdirSync(gtCredDir).sort()) {
+                if (!credFile.endsWith(".json")) continue;
+                const fullPath = assertSubpathInsideDataDir(
+                  dataRoot,
+                  path.join(gtCredDir, credFile),
+                );
+                if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+                  fs.rmSync(fullPath, { force: true });
+                  removedGtCredentialFiles.push(
+                    `xdg/${memberEntry}/gitea-cli/credentials/${credFile}`,
+                  );
+                }
+              }
+            } catch {
+              // Ignore unreadable credentials directory
+            }
+          }
+
+          for (const cfgName of ["config.yml", "hosts.yml"] as const) {
+            const cfgPath = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, cfgName));
+            if (fs.existsSync(cfgPath) && fs.statSync(cfgPath).isFile()) {
+              fs.rmSync(cfgPath, { force: true });
+              removedGtConfigFiles.push(`xdg/${memberEntry}/gitea-cli/${cfgName}`);
+            }
+          }
+
+          const teaConfigPath = assertSubpathInsideDataDir(
+            dataRoot,
+            path.join(memberDir, "tea", "config.yml"),
+          );
+          if (fs.existsSync(teaConfigPath) && fs.statSync(teaConfigPath).isFile()) {
+            fs.rmSync(teaConfigPath, { force: true });
+            removedTeaConfigFiles.push(`xdg/${memberEntry}/tea/config.yml`);
+          }
+        }
+      } catch {
+        // Ignore unreadable xdg directory
+      }
+    }
+
+    return {
+      removedCredScripts,
+      removedGtCredentialFiles,
+      removedGtConfigFiles,
+      removedTeaConfigFiles,
+      totalRemoved:
+        removedCredScripts.length +
+        removedGtCredentialFiles.length +
+        removedGtConfigFiles.length +
+        removedTeaConfigFiles.length,
+    };
+  }
+
+  /**
+   * Startup-safe, idempotent cleanup of legacy Gitea worktree configs (`cred-*.sh`,
+   * `url.<gitea>.*.(pushInsteadOf|insteadOf)`, and residual Gitea `core.sshCommand`).
+   * Strictly ignores GitHub and unrelated repos, and preserves already-migrated PR-4 UDS configs.
+   */
+  async cleanupLegacyGiteaWorktree(
+    cwd: string,
+    options?: { configuredGiteaHosts?: readonly string[] },
+  ): Promise<LegacyWorktreeCleanupResult> {
+    const emptyResult = (
+      skippedReason?: LegacyWorktreeCleanupResult["skippedReason"],
+    ): LegacyWorktreeCleanupResult => ({
+      cwd,
+      cleaned: false,
+      removedHelperKeys: [],
+      removedInsteadOfKeys: [],
+      clearedSshCommand: false,
+      ...(skippedReason ? { skippedReason } : {}),
+    });
+
+    const info = await this.inspectGitDirectory(cwd);
+    if (!info.isGitRepo || !info.isWorktree) {
+      return emptyResult("not_worktree");
+    }
+
+    const extRes = await this.runGit(cwd, [
+      "config",
+      "--bool",
+      "--get",
+      "extensions.worktreeConfig",
+    ]);
+    if (!extRes.ok || extRes.stdout !== "true") {
+      return emptyResult("no_worktree_config");
+    }
+
+    const targetHosts = new Set<string>(this.giteaStrictHosts);
+    for (const rawHost of options?.configuredGiteaHosts ?? []) {
+      const bare = rawHost.trim().toLowerCase().replace(/:\d+$/, "");
+      if (bare && !isGitHubHostname(bare)) {
+        targetHosts.add(bare);
+      }
+    }
+
+    const remoteUrls = await this.listRemoteUrls(cwd);
+    const hasGiteaRemote = remoteUrls.some((remoteUrl) => {
+      const host = this.extractHostnameFromRemoteUrl(remoteUrl);
+      return Boolean(host && !isGitHubHostname(host) && targetHosts.has(host));
+    });
+
+    const removedHelperKeys: string[] = [];
+    const removedInsteadOfKeys: string[] = [];
+    let clearedSshCommand = false;
+
+    const cleanedLegacyHosts = new Set<string>();
+    const udsConfiguredHosts = new Set<string>();
+    const scopesToClearUseHttpPath = new Set<string>();
+
+    const credExisting = await this.runGit(cwd, [
+      "config",
+      "--worktree",
+      "--get-regexp",
+      "^credential(\\..+)?\\.(helper|usehttppath|useHttpPath)$",
+    ]);
+    if (credExisting.ok && credExisting.stdout) {
+      const entries = parseGitGetRegexpEntries(credExisting.stdout);
+      const useHttpPathKeys: Array<{ key: string; scope: string }> = [];
+
+      for (const [key, values] of entries.entries()) {
+        const parsed = parseCredentialConfigKey(key);
+        if (!parsed) continue;
+        if (parsed.scopeHost && isGitHubHostname(parsed.scopeHost)) {
+          continue;
+        }
+        if (parsed.prop === "usehttppath") {
+          if (parsed.scope) {
+            useHttpPathKeys.push({ key, scope: parsed.scope });
+          }
+          continue;
+        }
+
+        const hasLegacy = values.some(isLegacyCredScriptValue);
+        const hasUds = values.some(isUdsCredHelperValue);
+        if (hasUds && !hasLegacy && parsed.scopeHost && targetHosts.has(parsed.scopeHost)) {
+          udsConfiguredHosts.add(parsed.scopeHost);
+          continue;
+        }
+
+        const isTargetGiteaScope = Boolean(parsed.scopeHost && targetHosts.has(parsed.scopeHost));
+        if (hasLegacy && (isTargetGiteaScope || (!parsed.scope && hasGiteaRemote))) {
+          const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", key]);
+          if (isUnsetOk(res)) {
+            removedHelperKeys.push(key);
+            if (parsed.scopeHost) {
+              cleanedLegacyHosts.add(parsed.scopeHost);
+            }
+            if (parsed.scope && !hasUds) {
+              scopesToClearUseHttpPath.add(parsed.scope);
+            }
+          }
+        }
+      }
+
+      for (const item of useHttpPathKeys) {
+        if (scopesToClearUseHttpPath.has(item.scope)) {
+          const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", item.key]);
+          if (isUnsetOk(res)) {
+            removedHelperKeys.push(item.key);
+          }
+        }
+      }
+    }
+
+    const urlExisting = await this.runGit(cwd, [
+      "config",
+      "--worktree",
+      "--get-regexp",
+      "^url\\..*\\.(pushinsteadof|pushInsteadOf|insteadof|insteadOf)$",
+    ]);
+    if (urlExisting.ok && urlExisting.stdout) {
+      const entries = parseGitGetRegexpEntries(urlExisting.stdout);
+      for (const key of entries.keys()) {
+        const parsed = parseUrlInsteadOfConfigKey(key);
+        if (!parsed || !parsed.host || isGitHubHostname(parsed.host)) {
+          continue;
+        }
+        const isTargetGiteaHost =
+          targetHosts.has(parsed.host) || cleanedLegacyHosts.has(parsed.host);
+        if (!isTargetGiteaHost) {
+          continue;
+        }
+        // Always remove legacy pushInsteadOf; remove insteadOf unless active PR-4 UDS helper owns this host
+        if (parsed.prop === "pushinsteadof" || !udsConfiguredHosts.has(parsed.host)) {
+          const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", key]);
+          if (isUnsetOk(res)) {
+            removedInsteadOfKeys.push(key);
+          }
+        }
+      }
+    }
+
+    // Clear residual worktree core.sshCommand ONLY on Gitea worktrees; never touch GitHub or unrelated repos
+    if (hasGiteaRemote) {
+      const sshExisting = await this.runGit(cwd, [
+        "config",
+        "--worktree",
+        "--get",
+        "core.sshCommand",
+      ]);
+      if (sshExisting.ok && sshExisting.stdout) {
+        const unsetRes = await this.runGit(cwd, [
+          "config",
+          "--worktree",
+          "--unset-all",
+          "core.sshCommand",
+        ]);
+        if (isUnsetOk(unsetRes)) {
+          clearedSshCommand = true;
+        }
+      }
+    }
+
+    const cleaned =
+      removedHelperKeys.length > 0 || removedInsteadOfKeys.length > 0 || clearedSshCommand;
+    if (!cleaned && !hasGiteaRemote) {
+      return emptyResult("non_gitea");
+    }
+    return {
+      cwd,
+      cleaned,
+      removedHelperKeys,
+      removedInsteadOfKeys,
+      clearedSshCommand,
+    };
+  }
+
+  private async clearWorktreeCredentialHelpers(
+    cwd: string,
+    options?: { targetGiteaHosts?: ReadonlySet<string> },
+  ): Promise<{ ok: boolean; clearedNonGithubHosts: Set<string> }> {
+    const clearedNonGithubHosts = new Set<string>();
     const existing = await this.runGit(cwd, [
       "config",
       "--worktree",
-      "--name-only",
       "--get-regexp",
       "^credential(\\..+)?\\.(helper|usehttppath|useHttpPath)$",
     ]);
     if (!existing.ok || !existing.stdout) {
-      return true;
+      return { ok: true, clearedNonGithubHosts };
     }
-    const keys = [
-      ...new Set(
-        existing.stdout
-          .split(/\r?\n/)
-          .map((k) => k.trim())
-          .filter(Boolean),
-      ),
-    ];
-    for (const key of keys) {
+    const entries = parseGitGetRegexpEntries(existing.stdout);
+    const targetHosts = options?.targetGiteaHosts ?? this.giteaStrictHosts;
+    const clearedScopes = new Set<string>();
+    const useHttpPathEntries: Array<{
+      key: string;
+      scope: string | null;
+      scopeHost: string | null;
+    }> = [];
+
+    for (const [key, values] of entries.entries()) {
+      const parsed = parseCredentialConfigKey(key);
+      if (!parsed) continue;
+      if (parsed.prop === "usehttppath") {
+        useHttpPathEntries.push({ key, scope: parsed.scope, scopeHost: parsed.scopeHost });
+        continue;
+      }
+
+      const isTargetGiteaScope = Boolean(
+        parsed.scopeHost &&
+        !isGitHubHostname(parsed.scopeHost) &&
+        targetHosts.has(parsed.scopeHost),
+      );
+      const isTeamCollabManaged = values.some(
+        (v) => isLegacyCredScriptValue(v) || isUdsCredHelperValue(v),
+      );
+      const isUnscopedEmptyResetOnly =
+        !parsed.scope &&
+        values.every(
+          (v) => v.trim() === "" || isLegacyCredScriptValue(v) || isUdsCredHelperValue(v),
+        );
+
+      if (!isTargetGiteaScope && !isTeamCollabManaged && !isUnscopedEmptyResetOnly) {
+        continue;
+      }
+
       const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", key]);
       if (!isUnsetOk(res)) {
-        return false;
+        return { ok: false, clearedNonGithubHosts };
+      }
+      if (parsed.scope) {
+        clearedScopes.add(parsed.scope);
+      }
+      if (parsed.scopeHost && !isGitHubHostname(parsed.scopeHost)) {
+        clearedNonGithubHosts.add(parsed.scopeHost);
       }
     }
-    return true;
+
+    for (const item of useHttpPathEntries) {
+      const isTargetGiteaScope = Boolean(
+        item.scopeHost && !isGitHubHostname(item.scopeHost) && targetHosts.has(item.scopeHost),
+      );
+      if (!isTargetGiteaScope && !(item.scope && clearedScopes.has(item.scope))) {
+        continue;
+      }
+      const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", item.key]);
+      if (!isUnsetOk(res)) {
+        return { ok: false, clearedNonGithubHosts };
+      }
+    }
+
+    return { ok: true, clearedNonGithubHosts };
   }
 
-  private async clearWorktreeInsteadOf(cwd: string): Promise<boolean> {
+  private async clearWorktreeInsteadOf(
+    cwd: string,
+    options?: {
+      targetGiteaHosts?: ReadonlySet<string>;
+      clearLegacyGithubPushInsteadOf?: boolean;
+    },
+  ): Promise<boolean> {
     const existing = await this.runGit(cwd, [
       "config",
       "--worktree",
-      "--name-only",
       "--get-regexp",
       "^url\\..*\\.(pushinsteadof|pushInsteadOf|insteadof|insteadOf)$",
     ]);
     if (!existing.ok || !existing.stdout) {
       return true;
     }
-    const keys = [
-      ...new Set(
-        existing.stdout
-          .split(/\r?\n/)
-          .map((k) => k.trim())
-          .filter(Boolean),
-      ),
-    ];
-    for (const key of keys) {
+    const entries = parseGitGetRegexpEntries(existing.stdout);
+    const targetHosts = options?.targetGiteaHosts ?? this.giteaStrictHosts;
+    const clearLegacyGithubPush = options?.clearLegacyGithubPushInsteadOf === true;
+
+    for (const key of entries.keys()) {
+      const parsed = parseUrlInsteadOfConfigKey(key);
+      if (!parsed || !parsed.host) {
+        continue;
+      }
+      const isGithub = isGitHubHostname(parsed.host);
+      const shouldClear = isGithub
+        ? clearLegacyGithubPush && parsed.prop === "pushinsteadof"
+        : targetHosts.has(parsed.host);
+      if (!shouldClear) {
+        continue;
+      }
       const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", key]);
       if (!isUnsetOk(res)) {
         return false;
@@ -1517,10 +1939,17 @@ export class GitConfigurator {
     const r1 = await this.runGit(cwd, ["config", "--worktree", "--unset-all", "user.name"]);
     const r2 = await this.runGit(cwd, ["config", "--worktree", "--unset-all", "user.email"]);
     const r3 = await this.runGit(cwd, ["config", "--worktree", "--unset-all", "core.sshCommand"]);
-    const r4 = await this.clearWorktreeCredentialHelpers(cwd);
-    const r5 = await this.clearWorktreeInsteadOf(cwd);
+    const helperRes = await this.clearWorktreeCredentialHelpers(cwd);
+    const insteadOfHosts = new Set<string>([
+      ...this.giteaStrictHosts,
+      ...helperRes.clearedNonGithubHosts,
+    ]);
+    const r5 = await this.clearWorktreeInsteadOf(cwd, {
+      targetGiteaHosts: insteadOfHosts,
+      clearLegacyGithubPushInsteadOf: true,
+    });
 
-    return isUnsetOk(r1) && isUnsetOk(r2) && isUnsetOk(r3) && r4 && r5;
+    return isUnsetOk(r1) && isUnsetOk(r2) && isUnsetOk(r3) && helperRes.ok && r5;
   }
 
   private resolveConfiguredGiteaEndpointForHost(
@@ -1714,11 +2143,28 @@ export class GitConfigurator {
       if (!isUnsetOk(unsetSshRes)) return failResult();
     }
 
-    // Reset any prior worktree credential helpers, useHttpPath, and insteadOf/pushInsteadOf rules
-    if (!(await this.clearWorktreeCredentialHelpers(cwd))) {
+    // Reset only Gitea and team-collab managed worktree credential helpers, useHttpPath,
+    // and insteadOf/pushInsteadOf rules; never clobber custom user GitHub worktree configs.
+    const managedGiteaHosts = new Set<string>([...this.giteaStrictHosts, ...configuredGiteaHosts]);
+    const legacyGiteaHost = parseGiteaEndpoint(secrets?.giteaUrl)?.hostname;
+    if (legacyGiteaHost && !isGitHubHostname(legacyGiteaHost)) {
+      managedGiteaHosts.add(legacyGiteaHost);
+    }
+    const helperCleanup = await this.clearWorktreeCredentialHelpers(cwd, {
+      targetGiteaHosts: managedGiteaHosts,
+    });
+    if (!helperCleanup.ok) {
       return failResult();
     }
-    if (!(await this.clearWorktreeInsteadOf(cwd))) {
+    for (const h of helperCleanup.clearedNonGithubHosts) {
+      managedGiteaHosts.add(h);
+    }
+    if (
+      !(await this.clearWorktreeInsteadOf(cwd, {
+        targetGiteaHosts: managedGiteaHosts,
+        clearLegacyGithubPushInsteadOf: true,
+      }))
+    ) {
       return failResult();
     }
 

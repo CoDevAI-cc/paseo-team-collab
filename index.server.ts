@@ -29,6 +29,11 @@ import {
   recordObservedTurnToolCalls,
 } from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
+import {
+  cleanupLegacyGiteaWorktrees,
+  runLegacyGiteaLocalCleanup,
+  type LegacyWorktreeSweepEntry,
+} from "./server/gitea-legacy-cleanup.js";
 import { createGiteaLeaseVerifier, GiteaUdsServer } from "./server/gitea-uds-server.js";
 import {
   addWorkspaceHandoffAnnotation,
@@ -1404,14 +1409,61 @@ export default function contribute(
     },
   });
 
+  // Idempotent legacy Gitea PAT migration + dataDir cleanup on startup (runs before host account seeding)
+  const startupGiteaHosts = new Set<string>();
+  const initialLegacyCleanupReady = initialSettingsReady
+    .then(() => {
+      if (serverDisposed) return;
+      const summary = runLegacyGiteaLocalCleanup({
+        secretStore,
+        gitConfigurator,
+        settingsMembers: cachedSettings.members,
+      });
+      for (const host of summary.detectedGiteaHosts) {
+        startupGiteaHosts.add(host);
+      }
+    })
+    .catch((err) => {
+      console.warn("[TeamCollab] Startup legacy Gitea local cleanup failed:", err);
+    });
+
+  let legacyWorktreeSweepStarted = false;
+  const triggerStartupLegacyWorktreeSweepFromList = (
+    listWorkspaces: () => Promise<readonly LegacyWorktreeSweepEntry[]>,
+  ) => {
+    if (legacyWorktreeSweepStarted || serverDisposed) {
+      return;
+    }
+    legacyWorktreeSweepStarted = true;
+    void initialLegacyCleanupReady
+      .then(() => {
+        if (serverDisposed) return;
+        return cleanupLegacyGiteaWorktrees({
+          gitConfigurator,
+          listWorkspaces,
+          configuredGiteaHosts: [...startupGiteaHosts],
+          isDisposed: () => serverDisposed,
+        });
+      })
+      .catch((err) => {
+        console.warn("[TeamCollab] Startup legacy Gitea worktree sweep failed:", err);
+      });
+  };
+  if (hostServicePaseo) {
+    triggerStartupLegacyWorktreeSweepFromList(() => listAllWorkspaces(hostServicePaseo as never));
+  }
+
   // Background auto-seed on startup so host gt / tea / Git accounts are pre-populated before first UI open
-  const initialSeedReady = initialSettingsReady
-    .then(() => secretStore.seedHostAccountsIfNeeded(cachedSettings.members))
+  const initialSeedReady = initialLegacyCleanupReady
+    .then(() => {
+      if (serverDisposed) return;
+      return secretStore.seedHostAccountsIfNeeded(cachedSettings.members);
+    })
     .catch(() => {});
 
   // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
-    await initialSettingsReady;
+    await initialLegacyCleanupReady;
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
       cachedSettings.members,
     );
@@ -1441,7 +1493,7 @@ export default function contribute(
 
   // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
-    await initialSettingsReady;
+    await initialLegacyCleanupReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
     for (const importedId of synced.importedIds) {
       await attributionGuard.refreshMemberWorktrees(importedId, paseo);
@@ -1685,6 +1737,9 @@ export default function contribute(
 
     try {
       const entries = await listAllWorkspaces(paseo);
+      if (!legacyWorktreeSweepStarted) {
+        triggerStartupLegacyWorktreeSweepFromList(async () => entries);
+      }
       for (const ws of entries) {
         if (!ws || typeof ws.id !== "string") continue;
         if (ws.archivingAt) continue;

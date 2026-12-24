@@ -359,21 +359,6 @@ export function parseGtConfigDefaultHost(yamlContent: string): string | null {
   return null;
 }
 
-function readGtFileStoreToken(configDir: string, hostUrl: string, username: string): string | null {
-  const hash = computeGtCredentialFileHash(hostUrl, username);
-  const credPath = path.join(configDir, "credentials", `${hash}.json`);
-  try {
-    if (!fs.existsSync(credPath) || !fs.statSync(credPath).isFile()) {
-      return null;
-    }
-    const parsed = JSON.parse(fs.readFileSync(credPath, "utf8")) as Record<string, unknown>;
-    const raw = typeof parsed?.access_token === "string" ? parsed.access_token.trim() : "";
-    return raw && !CONTROL_CHAR_REGEX.test(raw) ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
 export function parseGtHostsFromYaml(
   yamlContent: string,
   options?: {
@@ -556,10 +541,9 @@ export function parseGtHostsFromYaml(
       }
       const authMethod = (userEntry.auth_method?.trim() || "token").toLowerCase();
       const credentialStore = (userEntry.credential_store?.trim() || "keyring").toLowerCase();
-      const token =
-        authMethod !== "ssh" && credentialStore === "file" && options?.configDir
-          ? readGtFileStoreToken(options.configDir, parsedEndpoint.baseUrl, username)
-          : null;
+      // PR-5: Global host Gitea token fallback (gitea-cli file store / keyring) is disabled;
+      // Gitea authentication uses Hub 4h ephemeral leases over UDS. Preserve non-sensitive metadata only.
+      const token: string | null = null;
       const sshKeyPath = resolveExistingSshKeyPath(
         userEntry.ssh_key ?? hostItem.ssh_key,
         homeDir,
@@ -706,17 +690,7 @@ export function resolveHostRealCliBinary(
   return null;
 }
 
-function resolveHostRealGtBinary(
-  explicitRealGtBin?: string,
-  excludeDataDir?: string,
-): string | null {
-  return resolveHostRealCliBinary("gt", {
-    explicitBin: explicitRealGtBin,
-    excludeDataDir,
-  });
-}
-
-export async function resolveGtKeyringTokenAsync(params: {
+export async function resolveGtKeyringTokenAsync(_params: {
   configDir: string;
   hostUrl: string;
   username: string;
@@ -726,136 +700,9 @@ export async function resolveGtKeyringTokenAsync(params: {
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<string | null> {
-  const timeoutMs = Math.min(1500, Math.max(100, params.timeoutMs ?? 1500));
-  const reqController = new AbortController();
-  const onParentAbort = () => reqController.abort();
-  params.signal?.addEventListener("abort", onParentAbort, { once: true });
-
-  const sanitize = (raw: unknown): string | null => {
-    if (typeof raw !== "string") {
-      return null;
-    }
-    const trimmed = raw.trim();
-    return trimmed && !CONTROL_CHAR_REGEX.test(trimmed) ? trimmed : null;
-  };
-
-  try {
-    if (params.readGtTokenAsync) {
-      const value = await withTimeout(
-        Promise.resolve(
-          params.readGtTokenAsync({
-            configDir: params.configDir,
-            hostUrl: params.hostUrl,
-            username: params.username,
-            signal: reqController.signal,
-          }),
-        ).catch(() => null),
-        timeoutMs,
-        null,
-        () => reqController.abort(),
-      );
-      return sanitize(value);
-    }
-
-    const gtBin = resolveHostRealGtBinary(params.realGtBin, params.excludeDataDir);
-    if (!gtBin) {
-      return null;
-    }
-    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
-    delete cleanEnv.GITEA_TOKEN;
-    delete cleanEnv.GITEA_INSTANCE_URL;
-    delete cleanEnv.GITEA_CLI_HOST;
-    delete cleanEnv.GITEA_CLI_USER;
-    cleanEnv.GITEA_CLI_CONFIG_DIR = params.configDir;
-
-    const { stdout } = await execFileAsync(
-      gtBin,
-      ["auth", "token", "--host", params.hostUrl, "--user", params.username],
-      {
-        env: cleanEnv,
-        timeout: timeoutMs,
-        signal: reqController.signal,
-      },
-    );
-    return sanitize(stdout);
-  } catch {
-    return null;
-  } finally {
-    params.signal?.removeEventListener("abort", onParentAbort);
-  }
-}
-
-async function hydrateGtKeyringTokensAsync(
-  logins: readonly ParsedTeaLogin[],
-  options: {
-    budgetMs: number;
-    realGtBin?: string;
-    excludeDataDir?: string;
-    readGtTokenAsync?: ReadGtTokenAsyncFn;
-    overallSignal?: AbortSignal;
-    onTimeout?: () => void;
-  },
-): Promise<ParsedTeaLogin[]> {
-  const needsLookup = logins.some(
-    (l) =>
-      l.source === "gt" &&
-      !l.token &&
-      l.gtAuthMethod !== "ssh" &&
-      l.gtCredentialStore === "keyring" &&
-      Boolean(l.gtConfigDir && l.giteaUrl && l.giteaUsername),
-  );
-  if (!needsLookup) {
-    return [...logins];
-  }
-
-  const stageController = new AbortController();
-  const onOverallAbort = () => stageController.abort();
-  options.overallSignal?.addEventListener("abort", onOverallAbort, { once: true });
-  const perCallTimeout = Math.min(1500, options.budgetMs);
-  const hydrated: ParsedTeaLogin[] = [...logins];
-
-  try {
-    const resolved = await withTimeout(
-      Promise.all(
-        logins.map(async (login, idx) => {
-          if (
-            login.source !== "gt" ||
-            login.token ||
-            login.gtAuthMethod === "ssh" ||
-            login.gtCredentialStore !== "keyring" ||
-            !login.gtConfigDir ||
-            !login.giteaUrl ||
-            !login.giteaUsername
-          ) {
-            return login;
-          }
-          const token = await resolveGtKeyringTokenAsync({
-            configDir: login.gtConfigDir,
-            hostUrl: login.giteaUrl,
-            username: login.giteaUsername,
-            realGtBin: options.realGtBin,
-            excludeDataDir: options.excludeDataDir,
-            readGtTokenAsync: options.readGtTokenAsync,
-            timeoutMs: perCallTimeout,
-            signal: stageController.signal,
-          });
-          if (token) {
-            hydrated[idx] = { ...login, token };
-          }
-          return hydrated[idx];
-        }),
-      ),
-      options.budgetMs,
-      hydrated,
-      () => {
-        options.onTimeout?.();
-        stageController.abort();
-      },
-    );
-    return [...resolved];
-  } finally {
-    options.overallSignal?.removeEventListener("abort", onOverallAbort);
-  }
+  // PR-5: Disabled global host Gitea keyring token fallback.
+  // Gitea credentials must come exclusively from Hub 4h ephemeral leases via UDS.
+  return null;
 }
 
 function makeGiteaDedupKey(login: ParsedTeaLogin): string | null {
@@ -1003,8 +850,8 @@ export function parseTeaLoginsFromYaml(
       continue;
     }
     const giteaUsername = user || null;
-    const rawToken = raw.token?.trim() || "";
-    const token = rawToken && !CONTROL_CHAR_REGEX.test(rawToken) ? rawToken : null;
+    // PR-5: Never extract plaintext Gitea tokens from global host tea/config.yml.
+    const token: string | null = null;
     const sshKeyPath = resolveExistingSshKeyPath(raw.ssh_key, homeDir, options?.checkSshKeyExists);
     const isDefault = (raw.default?.trim().toLowerCase() ?? "") === "true";
 
@@ -1457,6 +1304,7 @@ function selectLoginFromUnDedupedList(
   const teaLogins = allLogins.filter((l) => (l.source ?? "tea") === "tea");
 
   // CTO Revision 2: search un-deduplicated logins; tea:<name> upgrades/falls back to matching gt account
+  // (PR-5: metadata only; Gitea tokens remain null).
   if (requestedSource === "tea") {
     const teaMatch = matchLoginByName(teaLogins, targetName);
     if (teaMatch) {
@@ -1465,15 +1313,15 @@ function selectLoginFromUnDedupedList(
         teaMatch.giteaUrl,
         teaMatch.giteaUsername,
       );
-      if (gtUpgrade?.token) {
+      if (gtUpgrade) {
         return {
           ...teaMatch,
           source: "gt",
-          token: gtUpgrade.token,
+          token: null,
           sshKeyPath: teaMatch.sshKeyPath ?? gtUpgrade.sshKeyPath,
         };
       }
-      return teaMatch;
+      return { ...teaMatch, token: null };
     }
     return (
       matchGtLoginByEndpointAndUser(gtLogins, fallbackHint?.serverUrl, fallbackHint?.username) ??
@@ -1539,13 +1387,8 @@ export async function findHostTeaLoginByNameAsync(
     hostGhConfigPaths: options?.hostGhConfigPaths,
     homeDir: options?.homeDir,
   });
-  const gtLoginsRaw = readHostGtLoginsFromFiles(gtDirs, options);
-  const gtLogins = await hydrateGtKeyringTokensAsync(gtLoginsRaw, {
-    budgetMs: options?.timeoutMs ?? 2500,
-    realGtBin: options?.realGtBin,
-    excludeDataDir: options?.excludeDataDir,
-    readGtTokenAsync: options?.readGtTokenAsync,
-  });
+  // PR-5: Do NOT hydrate Gitea keyring tokens; keep non-sensitive gt/tea metadata and full glab/gh discovery.
+  const gtLogins = readHostGtLoginsFromFiles(gtDirs, options);
   const allLogins = [
     ...gtLogins,
     ...readHostTeaLogins(teaPaths, options),
@@ -1844,18 +1687,9 @@ export async function discoverHostAccountsWithSecrets(
 
   const overallController = new AbortController();
 
-  // Stage A: hydrate gt keyring tokens asynchronously within total budget (never synchronous)
-  let stageATimedOut = false;
-  const gtLogins = await hydrateGtKeyringTokensAsync(gtLoginsRaw, {
-    budgetMs,
-    realGtBin: options?.realGtBin,
-    excludeDataDir: options?.excludeDataDir,
-    readGtTokenAsync: options?.readGtTokenAsync,
-    overallSignal: overallController.signal,
-    onTimeout: () => {
-      stageATimedOut = true;
-    },
-  });
+  // PR-5: Global host Gitea keyring/file/YAML token fallback is disabled.
+  // Keep non-sensitive gt/tea metadata for display while preserving full glab/gh discovery.
+  const gtLogins = gtLoginsRaw;
 
   // Deduplication applies ONLY to discovery display and auto-seeding
   const allCliLogins = dedupeDiscoveredCliLogins([
@@ -1864,7 +1698,7 @@ export async function discoverHostAccountsWithSecrets(
     ...glabLogins,
     ...ghLogins,
   ]);
-  const remainingBudgetMs = stageATimedOut ? 0 : Math.max(0, budgetMs - (Date.now() - startedAtMs));
+  const remainingBudgetMs = Math.max(0, budgetMs - (Date.now() - startedAtMs));
 
   let gitGlobal: GitGlobalIdentity = { name: null, email: null };
   let apiProfiles: (GiteaUserProfileResponse | null)[] = allCliLogins.map(() => null);
