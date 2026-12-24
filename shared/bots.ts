@@ -4250,6 +4250,7 @@ export function evaluateUnattendedChildModeGuard(params: {
   }
 
   const modes = params.capabilities?.modes;
+  const defaultModeId = params.capabilities?.defaultModeId?.trim() || null;
   let interactive = false;
   let reason = "non_interactive_mode";
   if (requestedModeId) {
@@ -4264,10 +4265,17 @@ export function evaluateUnattendedChildModeGuard(params: {
       requestedModeId: null,
       candidates: [],
     };
-  } else if (params.capabilities?.defaultModeId) {
-    if (isModeInteractive(params.capabilities.defaultModeId, params.capabilities)) {
+  } else if (defaultModeId) {
+    if (isModeInteractive(defaultModeId, params.capabilities)) {
       interactive = true;
       reason = "default_mode_interactive";
+    }
+  } else if (Array.isArray(modes) && modes.length > 0) {
+    const implicitDefaultId =
+      modes.find((m) => m.id.trim().toLowerCase() === "default")?.id ?? modes[0]?.id;
+    if (implicitDefaultId && isModeInteractive(implicitDefaultId, params.capabilities)) {
+      interactive = true;
+      reason = "implicit_default_mode_interactive";
     }
   }
 

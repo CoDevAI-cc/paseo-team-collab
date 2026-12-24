@@ -40,6 +40,7 @@ import {
   cloneDefaultHostModelRoutingSettings,
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  evaluateUnattendedChildModeGuard,
   formatRoutingDecisionSummary,
   NOOP_BUDGET_ROUTING_ADVISOR,
   parseAgentRoutingMetadata,
@@ -1695,5 +1696,108 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     } finally {
       clearDispatchToolCallBudget(multiPermAgentId);
     }
+  });
+
+  it("coerces interactive implicit default mode when defaultModeId and requestedModeId are absent", () => {
+    const modes = [{ id: "default" }, { id: "accept_edits" }, { id: "bypass_permissions" }];
+
+    // Missing defaultModeId with interactive implicit "default" -> coerce to bypass_permissions
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toEqual({
+      outcome: "coerce",
+      reason: "implicit_default_mode_interactive",
+      requestedModeId: null,
+      effectiveModeId: "bypass_permissions",
+      candidates: ["bypass_permissions"],
+    });
+
+    // Whitespace-only defaultModeId behaves the same as missing defaultModeId
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: "   ", modes },
+      }),
+    ).toMatchObject({
+      outcome: "coerce",
+      reason: "implicit_default_mode_interactive",
+      effectiveModeId: "bypass_permissions",
+    });
+
+    // Non-empty modes whose implicit default (modes[0]) is unattended -> pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes: [{ id: "bypass_permissions" }] },
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "non_interactive_mode",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // Empty modes -> pass with provider_has_no_modes
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes: [] },
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "provider_has_no_modes",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // Null capabilities -> pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: null,
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "non_interactive_mode",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // confirm policy still warns only, guardAction off & allowInteractiveOverride still pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "confirm",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toEqual({
+      outcome: "warn",
+      reason: "implicit_default_mode_interactive:confirm_policy_warn_only",
+      requestedModeId: null,
+      candidates: [],
+    });
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "off",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toMatchObject({ outcome: "pass", reason: "guard_off" });
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        allowInteractiveOverride: true,
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toMatchObject({ outcome: "pass", reason: "allow_interactive_override" });
   });
 });
