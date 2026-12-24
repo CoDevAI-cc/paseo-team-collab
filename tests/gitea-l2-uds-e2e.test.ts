@@ -1103,7 +1103,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(promptText).toContain(
       "https://hub.ezcloud.test/#/team-bots/approvals?approvalId=appr_pending_99",
     );
-    expect(promptText).toContain("4h（14400s）");
+    expect(promptText).toContain("4h / 14400s");
     expect(promptText).toContain("@alice");
     expect(promptText).toContain("codevai/team-app");
 
@@ -1776,7 +1776,70 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     stripGiteaAndCredEnv(env, dataDir);
     expect(env.TEAM_COLLAB_SHIM_DIR).toBeUndefined();
     expect(env.TEAM_COLLAB_ORIG_ZDOTDIR).toBeUndefined();
+    expect(env.TEAM_COLLAB_USER_ZDOTDIR).toBeUndefined();
     expect(env.ZDOTDIR).toBe(origZdotdir);
     expect(env.PATH.split(path.delimiter)[0]).not.toBe(path.resolve(shims.cliShimDir!));
+
+    // Additional L5 checks:
+    // (1) ZDOTDIR initially unset (only HOME set)
+    const homeOnlyDir = path.join(tmpRoot, "home-only-zdotdir");
+    const customUserZdotdir = path.join(homeOnlyDir, ".config", "zsh");
+    fs.mkdirSync(customUserZdotdir, { recursive: true });
+    // User's ~/.zshenv switches ZDOTDIR to ~/.config/zsh and prepends fakeBrewBin
+    fs.writeFileSync(
+      path.join(homeOnlyDir, ".zshenv"),
+      [
+        `export ZDOTDIR=${JSON.stringify(customUserZdotdir)}`,
+        `export PATH=${JSON.stringify(`${fakeBrewBin}:/opt/homebrew/bin:$PATH`)}`,
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    // User's ~/.config/zsh/.zprofile sets a marker env var AND prepends fakeBrewBin again
+    fs.writeFileSync(
+      path.join(customUserZdotdir, ".zprofile"),
+      [
+        "export TC_USER_ZPROFILE_SOURCED=1",
+        `export PATH=${JSON.stringify(`${fakeBrewBin}:/opt/homebrew/bin:$PATH`)}`,
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    const homeOnlyEnv: Record<string, string> = {
+      PATH: `/opt/homebrew/bin:${fakeBrewBin}:/usr/bin:/bin`,
+      HOME: homeOnlyDir,
+    };
+    const prevProcZdotdir = process.env.ZDOTDIR;
+    delete process.env.ZDOTDIR;
+    try {
+      applyGiteaShimToEnv(homeOnlyEnv, dataDir, shims.cliShimDir, shims.zdotdir);
+    } finally {
+      if (prevProcZdotdir !== undefined) process.env.ZDOTDIR = prevProcZdotdir;
+    }
+    expect(homeOnlyEnv.TEAM_COLLAB_ORIG_ZDOTDIR).toBeUndefined();
+    expect(homeOnlyEnv.ZDOTDIR).toBe(path.resolve(shims.zdotdir!));
+
+    if (fs.existsSync("/bin/zsh")) {
+      // (2) User ~/.zshenv rewrites ZDOTDIR -> wrapper stays active, sources ~/.config/zsh/.zprofile, AND shim still wins
+      const out = execFileSync(
+        "/bin/zsh",
+        ["-l", "-c", 'printf "%s|%s" "$(command -v gt)" "${TC_USER_ZPROFILE_SOURCED:-0}"'],
+        { env: homeOnlyEnv, encoding: "utf8" },
+      ).trim();
+      expect(out).toBe(`${expectedGt}|1`);
+    }
+
+    // (3) Non-login bash -c keeps shim priority
+    if (fs.existsSync("/bin/bash")) {
+      const bashGt = execFileSync("/bin/bash", ["-c", "command -v gt"], {
+        env: homeOnlyEnv,
+        encoding: "utf8",
+      }).trim();
+      expect(bashGt).toBe(expectedGt);
+    }
+
+    stripGiteaAndCredEnv(homeOnlyEnv, dataDir);
+    expect(homeOnlyEnv.ZDOTDIR).toBeUndefined();
+    expect(homeOnlyEnv.TEAM_COLLAB_USER_ZDOTDIR).toBeUndefined();
   });
 });

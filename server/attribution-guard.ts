@@ -1857,15 +1857,19 @@ function isPathInsideDir(candidate: string, parentDir: string): boolean {
 function restoreZdotdirFromEnv(env: Record<string, string>, dataDir: string): void {
   const wrapperDir = path.resolve(dataDir, "zdotdir");
   const currentZdotdir = env.ZDOTDIR;
+  const userZdotdir = env.TEAM_COLLAB_USER_ZDOTDIR;
   const origZdotdir = env.TEAM_COLLAB_ORIG_ZDOTDIR;
   if (typeof currentZdotdir === "string" && isPathInsideDir(currentZdotdir, wrapperDir)) {
-    if (typeof origZdotdir === "string" && origZdotdir.trim()) {
+    if (typeof userZdotdir === "string" && userZdotdir.trim()) {
+      env.ZDOTDIR = userZdotdir;
+    } else if (typeof origZdotdir === "string" && origZdotdir.trim()) {
       env.ZDOTDIR = origZdotdir;
     } else {
       delete env.ZDOTDIR;
     }
   }
   delete env.TEAM_COLLAB_ORIG_ZDOTDIR;
+  delete env.TEAM_COLLAB_USER_ZDOTDIR;
 }
 
 export function applyGiteaShimToEnv(
@@ -3112,10 +3116,7 @@ export class AttributionGuard {
         );
       }
       const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
-      const explicitHandoffFrom =
-        input.handoffFromMemberId !== undefined && input.handoffFromMemberId !== null
-          ? input.handoffFromMemberId.trim()
-          : null;
+      const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
       if (explicitHandoffFrom !== null) {
         if (previousOwner?.kind === "member" && explicitHandoffFrom !== previousOwner.id) {
           throw new Error(

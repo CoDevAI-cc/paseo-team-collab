@@ -1695,6 +1695,23 @@ describe("Gitea L1 identity binding, anti-tampering, managed bot guard & Option 
     );
     expect(nameBypass?.type).toBe("deny");
     expect(nameBypass?.message).toContain("Evil Actor");
+
+    // Compact -cuser.email=..., --config-env=..., and GIT_CONFIG_* env overrides MUST be denied
+    const compactBypass = await runPerm('git -cuser.email=evil@ezcloud.cc commit -m "bypass"');
+    expect(compactBypass?.type).toBe("deny");
+    expect(compactBypass?.message).toContain("evil@ezcloud.cc");
+
+    const configEnvFlagBypass = await runPerm(
+      'git --config-env=user.email=EVIL_EMAIL commit -m "bypass"',
+    );
+    expect(configEnvFlagBypass?.type).toBe("deny");
+    expect(configEnvFlagBypass?.message).toContain("--config-env");
+
+    const gitConfigEnvBypass = await runPerm(
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=evil@ezcloud.cc git commit -m "bypass"',
+    );
+    expect(gitConfigEnvBypass?.type).toBe("deny");
+    expect(gitConfigEnvBypass?.message).toContain("GIT_CONFIG_COUNT");
   });
 
   it("rejects forged handoffFromMemberId in bot_assign_workspace and assignWorkspaceOwner even when memberId equals current owner", async () => {

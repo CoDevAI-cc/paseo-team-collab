@@ -533,7 +533,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(expiredRes.approvalUrl).toBe(
         `${HUB_URL}/#/team-bots/approvals?approvalId=apr_git_alice`,
       );
-      expect(expiredRes.message).toContain("4h（14400s）");
+      expect(expiredRes.message).toContain("4h / 14400s");
     }
     expect(redeemCalls).toHaveLength(1);
   });
@@ -700,7 +700,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(pendingCheck.message).toContain(
         `${HUB_URL}/#/team-bots/approvals?approvalId=apr_bob_pending`,
       );
-      expect(pendingCheck.message).toContain("4h（14400s）");
+      expect(pendingCheck.message).toContain("4h / 14400s");
     }
 
     // 4. Advance past expiry -> fails with LEASE_EXPIRED and 0 /redeem calls
@@ -1135,7 +1135,8 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
   });
 
   it("emits sanitized redeem/expire audit logs with masked ekl_/eka_ IDs and never leaks PAT or redeem_token", async () => {
-    const auditLogs: Array<Record<string, unknown>> = [];
+    const brokerLogs: Array<Record<string, unknown>> = [];
+    const udsLogs: Array<Record<string, unknown>> = [];
     const secretRedeemToken = "rt_super_secret_do_not_log_987654";
     const secretPat = "gitea_pat_super_secret_do_not_log_123456";
     let nowMs = Date.parse("2026-12-24T10:00:00.000Z");
@@ -1176,6 +1177,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
           },
         }),
         now: () => nowMs,
+        onAuditLog: (entry) => brokerLogs.push({ ...entry }),
       }),
     );
     await broker.resolveGitLease({
@@ -1194,7 +1196,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
         getHubUrl: () => HUB_URL,
         now: () => nowMs,
         pid: 71721,
-        onAuditLog: (entry) => auditLogs.push({ ...entry }),
+        onAuditLog: (entry) => udsLogs.push({ ...entry }),
       }),
     );
     const socketPath = await uds.start();
@@ -1212,7 +1214,9 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       repoSlug: "acme/audit-repo",
     });
     expect(okRes.ok).toBe(true);
-    expect(auditLogs.some((e) => e.event === "redeem" && e.ok === true)).toBe(true);
+    // M4: successful redeem is logged exactly once by HubLeaseBroker, never duplicated by GiteaUdsServer
+    expect(brokerLogs.filter((e) => e.event === "redeem" && e.ok === true)).toHaveLength(1);
+    expect(udsLogs.filter((e) => e.event === "redeem" && e.ok === true)).toHaveLength(0);
 
     nowMs = Date.parse("2026-12-24T14:00:01.000Z");
     const expRes = await sendUdsRequest(socketPath, {
@@ -1222,7 +1226,8 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       repoSlug: "acme/audit-repo",
     });
     expect(expRes.ok).toBe(false);
-    const serialized = JSON.stringify(auditLogs);
+    expect(brokerLogs.some((e) => e.event === "expire" && e.code === "LEASE_EXPIRED")).toBe(true);
+    const serialized = JSON.stringify([...brokerLogs, ...udsLogs]);
     expect(serialized).not.toContain(secretRedeemToken);
     expect(serialized).not.toContain(secretPat);
     expect(serialized).not.toContain("cdah_env_secret_audit");

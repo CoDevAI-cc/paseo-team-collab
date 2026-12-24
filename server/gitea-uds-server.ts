@@ -1176,18 +1176,6 @@ export class GiteaUdsServer {
       return { ok: false, ...prompt };
     }
 
-    this.emitAuditLog({
-      event: "redeem",
-      leaseKind: "git_gitea",
-      leaseId: activeLease.leaseId,
-      ...(activeLease.approvalId ? { approvalId: activeLease.approvalId } : {}),
-      repoSlug: resolvedRepoSlug,
-      operation: req.kind,
-      ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-      ok: true,
-      source: "uds_server",
-    });
-
     return {
       ok: true,
       username: redeemed.username,

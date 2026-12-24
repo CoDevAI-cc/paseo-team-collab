@@ -2230,6 +2230,14 @@ export class HubLeaseBroker {
             ...(data.approval_id ? { approvalId: data.approval_id } : {}),
             code: "LEASE_EXPIRED",
           });
+          this.emitAuditLog({
+            event: "expire",
+            leaseKind: "hub",
+            leaseId: data.lease_id,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            code: "LEASE_EXPIRED",
+            source: "issue_direct",
+          });
           return {
             status: "expired",
             code: "LEASE_EXPIRED",
@@ -2573,6 +2581,14 @@ export class HubLeaseBroker {
                   approvalId: data.approval_id ?? pending.approvalId,
                   code: "LEASE_EXPIRED",
                 });
+                this.emitAuditLog({
+                  event: "expire",
+                  leaseKind: "hub",
+                  leaseId: data.lease_id,
+                  approvalId: data.approval_id ?? pending.approvalId,
+                  code: "LEASE_EXPIRED",
+                  source: "poll_approved",
+                });
                 return;
               }
               const prevActive = this.activeLeases.get(meta.cacheKey);
@@ -2755,16 +2771,12 @@ export class HubLeaseBroker {
     if (!isValidPathId(leaseId)) {
       return;
     }
-    this.emitAuditLog({
-      event: "revoke",
-      leaseKind,
-      leaseId,
-      source,
-    });
     const linked = linkAbortSignals(undefined, this.revokeTimeoutMs);
+    let ok = false;
+    let code: string | undefined;
     try {
       const url = `${normalizedHubUrl}${EPHEMERAL_KEYS_BASE_PATH}/${encodeURIComponent(leaseId.trim())}`;
-      await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         method: "DELETE",
         headers: {
           Authorization: `Bearer ${creds.envCredential}`,
@@ -2773,11 +2785,24 @@ export class HubLeaseBroker {
         redirect: "error",
         signal: linked.signal,
       });
+      ok = response.ok;
+      if (!ok) {
+        code = `HTTP_${response.status}`;
+      }
     } catch {
-      // Best-effort revocation swallows network/timeout failures during refresh or teardown.
+      ok = false;
+      code = linked.isTimedOut() ? "TIMEOUT" : "NETWORK_ERROR";
     } finally {
       linked.cleanup();
     }
+    this.emitAuditLog({
+      event: "revoke",
+      leaseKind,
+      leaseId,
+      ok,
+      ...(code ? { code } : {}),
+      source,
+    });
   }
 
   private getGitRevocationVersion(cacheKey: string): number {
@@ -2985,7 +3010,13 @@ export class HubLeaseBroker {
         }
         const data = parsed.data;
         if (this.isGitStale(meta.cacheKey, startVersion)) {
-          void this.sendBestEffortRevoke(creds, meta.hubUrl, data.lease_id);
+          void this.sendBestEffortRevoke(
+            creds,
+            meta.hubUrl,
+            data.lease_id,
+            "git_gitea",
+            "superseded_stale",
+          );
           return {
             status: "revoked",
             code: "LEASE_REVOKED",
@@ -3039,6 +3070,14 @@ export class HubLeaseBroker {
             ...(data.approval_id ? { approvalId: data.approval_id } : {}),
             expiresAt: data.expires_at,
             code: "LEASE_EXPIRED",
+          });
+          this.emitAuditLog({
+            event: "expire",
+            leaseKind: "git_gitea",
+            leaseId: data.lease_id,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            code: "LEASE_EXPIRED",
+            source: "issue_direct",
           });
           return {
             status: "expired",
@@ -3137,7 +3176,13 @@ export class HubLeaseBroker {
         const data = parsed.data;
         if (this.isGitStale(meta.cacheKey, startVersion)) {
           if (data.lease_id) {
-            void this.sendBestEffortRevoke(creds, meta.hubUrl, data.lease_id);
+            void this.sendBestEffortRevoke(
+              creds,
+              meta.hubUrl,
+              data.lease_id,
+              "git_gitea",
+              "superseded_stale",
+            );
           }
           return {
             status: "revoked",
@@ -3399,6 +3444,8 @@ export class HubLeaseBroker {
                   credResult.hub,
                   meta.hubUrl,
                   maybeActive.data.lease_id,
+                  "git_gitea",
+                  "superseded_stale",
                 );
               }
             }
@@ -3454,6 +3501,14 @@ export class HubLeaseBroker {
                   approvalId: data.approval_id ?? pending.approvalId,
                   expiresAt: data.expires_at,
                   code: "LEASE_EXPIRED",
+                });
+                this.emitAuditLog({
+                  event: "expire",
+                  leaseKind: "git_gitea",
+                  leaseId: data.lease_id,
+                  approvalId: data.approval_id ?? pending.approvalId,
+                  code: "LEASE_EXPIRED",
+                  source: "poll_approved",
                 });
                 return;
               }

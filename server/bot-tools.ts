@@ -3138,10 +3138,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const previousOwner = parseWorkspaceOwnerMetadata(resolvedWs.wsLike.metadata);
         const triggeredBy = options.triggeredByMemberId?.trim() || null;
-        const explicitHandoffFrom =
-          input.handoffFromMemberId !== undefined && input.handoffFromMemberId !== null
-            ? input.handoffFromMemberId.trim()
-            : null;
+        const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
         if (explicitHandoffFrom !== null) {
           if (previousOwner?.kind === "member" && explicitHandoffFrom !== previousOwner.id) {
             return {
