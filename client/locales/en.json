@@ -153,6 +153,9 @@
     "fieldNamePlaceholder": "e.g. Alice Chen",
     "fieldEmail": "Commit author email (user.email)",
     "fieldEmailPlaceholder": "e.g. alice@company.com",
+    "fieldHubUserId": "Hub user ID (optional)",
+    "fieldHubUserIdHint": "Required for Gitea (git.ezcloud.cc) L1/L2 attribution and lease binding",
+    "fieldHubUserIdPlaceholder": "e.g. 42",
     "fieldTeams": "Functional teams",
     "fieldTeamsHint": "Used for @team:<slug> pending pool routing, Mine sidebar filter, and flow board team columns",
     "fieldTeamsPlaceholder": "Custom team slug (e.g. data, ios)",
@@ -211,6 +214,7 @@
     "validationIdReserved": "ID system-bot is reserved for automated workflows",
     "validationNameRequired": "Enter a commit author name",
     "validationEmailInvalid": "Enter a valid commit email address",
+    "validationHubUserIdInvalid": "Hub user ID must be a positive integer",
     "validationServerUrlInvalid": "Enter a valid http:// or https:// Git server URL",
     "toastMemberSaved": "Saved member @{{id}}",
     "toastMemberRemoved": "Removed member @{{id}}",
@@ -347,7 +351,7 @@
     "claimLabel": "Claim"
   },
   "slash": {
-    "iamDescription": "Bind or clear the Git author identity for this workspace",
+    "iamDescription": "Bind or clear the Git author identity for this workspace (when a default member is already set, switch local identity in Settings)",
     "iamHint": "[member-id | clear]",
     "handoffDescription": "Open handoff panel, or hand off this workspace to a member or team",
     "handoffHint": "[@member | @team:<slug>] [note]",

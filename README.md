@@ -141,7 +141,7 @@ For step-by-step operational details, policy defaults, and multi-host data stora
 - **Sidebar View & BotDock**: Select the **Team Collab & Bots** sidebar view (`team-collab-workspaces`) under `Settings → Sidebar → Sidebar view` to access the floating `BotDock` and team workspace organizer.
 - **Workspace Slash Commands**:
   - `/bot [list | <name> [message]]`: List, open, or message foreground Team Bots from any workspace (bots marked as **Background mode (hidden)** stay out of `BotDock`, Composer `+ Bot`, and `/bot`, while schedules, events, delegation, Inbox alerts, evolution proposals, and task counts keep running; toggle **Show hidden bots** in the `BotDock` menu or restore via the Workbench banner **Show in foreground**).
-  - `/iam [@member | clear]`: Claim the current workspace for a member, or pass `clear` / `none` to unassign it.
+  - `/iam [@member | clear]`: Claim an unclaimed workspace for a member, or let the current owner release (`clear` / `none`) or transfer it. Cross-member overwrites are rejected unless performed by the current owner or via an explicit confirmed handoff (`/handoff` or `handoffFromMemberId` + `confirmed: true`).
   - `/handoff [@member | @team:<slug>] [note]`: Hand off the current workspace to a member or team pool; invoke without arguments to open the Handoff Panel.
 - **Workspace and File Panels**: Adds the workspace Handoff Panel (`team-collab-handoff`) and associates `HANDOFF.md` with the file panel (`team-collab-handoff-file`).
 - **Command Center Shortcuts**:

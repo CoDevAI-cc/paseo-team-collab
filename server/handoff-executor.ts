@@ -86,6 +86,8 @@ export interface ExecuteWorkspaceHandoffInput {
   checklist?: readonly HandoffChecklistItem[];
   actorMemberId?: string | null;
   actorTeamId?: string | null;
+  handoffFromMemberId?: string | null;
+  confirmed?: boolean;
   actorBot?: HandoffActorBot | null;
   expectedHandoffId?: string | null;
   interruptRunning?: boolean;
@@ -402,6 +404,9 @@ export async function executeWorkspaceHandoff(
       fromOwnerId: initialAttribution.fromOwnerId,
       fromOwnerName: initialAttribution.fromOwnerName,
       fromTeamId: initialAttribution.fromTeamId,
+      actorMemberId: input.actorMemberId ?? null,
+      handoffFromMemberId: input.handoffFromMemberId ?? null,
+      confirmed: input.confirmed,
       expectedHandoffId: input.expectedHandoffId ?? null,
       currentHandoffId: prePendingTeam?.handoffId ?? latestBefore?.handoffId ?? null,
       interruptRunning: input.interruptRunning ?? false,
@@ -515,11 +520,31 @@ export async function executeWorkspaceHandoff(
     } else if (effectiveActionKind === "return_changes") {
       handoffAuditAction = "handoff.return_changes";
     }
+    const prevMemberOwnerId =
+      (preOwner ?? guardResult.previousOwner)?.kind === "member"
+        ? (preOwner ?? guardResult.previousOwner)!.id
+        : null;
+    const nextMemberOwnerId = guardResult.owner?.kind === "member" ? guardResult.owner.id : null;
+    const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
+    const isExplicitConfirmedHandoff = Boolean(
+      prevMemberOwnerId &&
+      prevMemberOwnerId !== nextMemberOwnerId &&
+      explicitHandoffFrom === prevMemberOwnerId &&
+      input.confirmed === true,
+    );
+    const handoffAuditSuffix = isExplicitConfirmedHandoff
+      ? ` (confirmed handoff from @${explicitHandoffFrom})`
+      : "";
+    const noteText = input.note?.trim() || "";
+    const auditDetail = isExplicitConfirmedHandoff
+      ? [noteText, `handoffFromMemberId=${explicitHandoffFrom}`].filter(Boolean).join(" | ")
+      : noteText || null;
+
     try {
       deps.usageLedger.recordAuditEvent({
         category: "handoff",
         action: handoffAuditAction,
-        riskLevel: input.interruptRunning ? "medium" : "info",
+        riskLevel: input.interruptRunning || isExplicitConfirmedHandoff ? "medium" : "info",
         actorSource: input.auditActorSource ?? (input.actorBot ? "system" : "plugin_rpc"),
         actorId: input.actorBot ? `bot:${input.actorBot.id}` : finalAttribution.fromOwnerId,
         actorName: input.actorBot ? input.actorBot.name : finalAttribution.fromOwnerName,
@@ -527,9 +552,9 @@ export async function executeWorkspaceHandoff(
         targetOwnerName: input.targetKind === "member" ? toMemberName : null,
         workspaceId: input.workspaceId,
         summary: input.actorBot
-          ? `Bot '${input.actorBot.id}' handed off workspace ${input.workspaceId} to ${targetLabel}`
-          : `${effectiveActionKind === "return_changes" ? "Returned" : "Handed off"} workspace ${input.workspaceId} to ${targetLabel}`,
-        detail: input.note?.trim() || null,
+          ? `Bot '${input.actorBot.id}' handed off workspace ${input.workspaceId} to ${targetLabel}${handoffAuditSuffix}`
+          : `${effectiveActionKind === "return_changes" ? "Returned" : "Handed off"} workspace ${input.workspaceId} to ${targetLabel}${handoffAuditSuffix}`,
+        detail: auditDetail,
       });
     } catch {
       // Ignore audit persistence failure

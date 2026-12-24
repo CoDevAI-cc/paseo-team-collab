@@ -768,6 +768,7 @@ export const TeamMemberProfileSchema = z.object({
   gitUsername: z.string().trim().min(1).optional(),
   giteaUsername: z.string().trim().min(1).optional(),
   githubUsername: z.string().trim().min(1).optional(),
+  hubUserId: z.number().int().positive().optional().catch(undefined),
   enabled: z.boolean().default(true),
 });
 export type TeamMemberProfile = Omit<z.infer<typeof TeamMemberProfileSchema>, "teams"> & {

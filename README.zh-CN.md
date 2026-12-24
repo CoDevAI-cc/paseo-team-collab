@@ -141,7 +141,7 @@ paseo plugin ls
 - **侧边栏视图与 BotDock**：在 `Settings → Sidebar → Sidebar view` 中启用 **Team Collab & Bots** 侧边栏视图（`team-collab-workspaces`），即可在顶部使用 `BotDock` 并管理多节点工作区。
 - **工作区斜杠命令**：
   - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒前台 Team Bots（设为 **后台运行（隐藏）** 的 Bot 不出现在 `BotDock`、输入框 `+ Bot` 与 `/bot` 中，但调度、事件订阅、委派、收件箱告警、进化提案与任务统计照常运行；可在 `BotDock` 菜单开启 **显示隐藏 Bot**，或在工作台顶部横幅点击 **在前台显示** 恢复）。
-  - `/iam [@member | clear]`：将当前工作区认领给指定成员，或使用 `clear` / `none` 清除归属。
+  - `/iam [@member | clear]`：认领未归属工作区，或由当前归属本人释放（`clear` / `none`）与移交；默认拒绝跨人覆盖他人已认领工作区（跨人变更须使用 `/handoff` 或显式传入 `handoffFromMemberId` + `confirmed: true`）。
   - `/handoff [@member | @team:<slug>] [note]`：原地将当前工作区交接给成员或团队待领池；不带参数时直接打开交接面板。
 - **工作区与文件面板**：工作区内提供交接面板（`team-collab-handoff`），打开 `HANDOFF.md` 时自动关联文件视图（`team-collab-handoff-file`）。
 - **命令中心快捷入口**：

@@ -42,6 +42,16 @@ export interface GitDirectoryInspection {
   currentBranch: string | null;
 }
 
+export interface WorktreeGitIdentity {
+  isGitRepo: boolean;
+  isWorktree: boolean;
+  worktreeConfigEnabled: boolean;
+  worktreeUserName: string | null;
+  worktreeUserEmail: string | null;
+  effectiveUserName: string | null;
+  effectiveUserEmail: string | null;
+}
+
 export interface ApplyWorktreeOwnerResult {
   applied: boolean;
   isWorktree: boolean;
@@ -607,7 +617,7 @@ export class GitConfigurator {
     return this.extractHostnameFromRemoteUrl(originRes.stdout);
   }
 
-  private extractHostnameFromRemoteUrl(remoteUrl: string): string | null {
+  extractHostnameFromRemoteUrl(remoteUrl: string): string | null {
     const parsedHttp = parseGiteaEndpoint(remoteUrl);
     if (parsedHttp) {
       return parsedHttp.hostname;
@@ -617,6 +627,42 @@ export class GitConfigurator {
       return parsedSsh.host;
     }
     return null;
+  }
+
+  async readWorktreeIdentity(cwd: string): Promise<WorktreeGitIdentity> {
+    const empty: WorktreeGitIdentity = {
+      isGitRepo: false,
+      isWorktree: false,
+      worktreeConfigEnabled: false,
+      worktreeUserName: null,
+      worktreeUserEmail: null,
+      effectiveUserName: null,
+      effectiveUserEmail: null,
+    };
+    if (!cwd) return empty;
+    const info = await this.inspectGitDirectory(cwd);
+    if (!info.isGitRepo) {
+      return empty;
+    }
+    const [extRes, wtNameRes, wtEmailRes, effNameRes, effEmailRes] = await Promise.all([
+      this.runGit(cwd, ["config", "--bool", "--get", "extensions.worktreeConfig"]),
+      this.runGit(cwd, ["config", "--worktree", "--get", "user.name"]),
+      this.runGit(cwd, ["config", "--worktree", "--get", "user.email"]),
+      this.runGit(cwd, ["config", "--get", "user.name"]),
+      this.runGit(cwd, ["config", "--get", "user.email"]),
+    ]);
+    const worktreeConfigEnabled = extRes.ok && extRes.stdout === "true";
+    const trimOrNull = (res: { ok: boolean; stdout: string }): string | null =>
+      res.ok && res.stdout.trim().length > 0 ? res.stdout.trim() : null;
+    return {
+      isGitRepo: true,
+      isWorktree: info.isWorktree,
+      worktreeConfigEnabled,
+      worktreeUserName: worktreeConfigEnabled ? trimOrNull(wtNameRes) : null,
+      worktreeUserEmail: worktreeConfigEnabled ? trimOrNull(wtEmailRes) : null,
+      effectiveUserName: trimOrNull(effNameRes),
+      effectiveUserEmail: trimOrNull(effEmailRes),
+    };
   }
 
   private resolveEntryEndpoint(entry: PlatformCredentialRecord): ParsedGiteaEndpoint | null {
