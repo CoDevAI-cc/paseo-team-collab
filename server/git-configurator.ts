@@ -10,7 +10,6 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
-  computeGtCredentialFileHash,
   getDefaultHostGtConfigDirs,
   getDefaultHostTeaConfigPaths,
   inferServerHintFromRemoteUrl,
@@ -128,10 +127,13 @@ export function extractDefaultGiteaUrlFromTeaYaml(yamlContent: string): string |
   return preferred?.giteaUrl ?? null;
 }
 
-const CREDENTIAL_HELPER_MJS_SOURCE = `import fs from "node:fs";
+export const DEFAULT_GITEA_CRED_STRICT_HOST = "git.ezcloud.cc";
 
-const [, , secretsPath, memberId, fallbackGiteaUrl = "", operation = "get"] = process.argv;
-if (operation && operation !== "get") {
+const GIT_CRED_UDS_MJS_SOURCE = `import fs from "node:fs";
+import net from "node:net";
+
+const operation = process.argv[2];
+if (operation !== "get") {
   process.exit(0);
 }
 
@@ -147,119 +149,618 @@ for (const line of stdinText.split(/\\r?\\n/)) {
   if (!line) break;
   const idx = line.indexOf("=");
   if (idx > 0) {
-    attrs[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    attrs[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
   }
 }
 
-const targetHost = (attrs.host || "").toLowerCase();
-const targetProto = (attrs.protocol || "").toLowerCase();
+const targetHost = (attrs.host || "").trim().toLowerCase();
+const targetProto = (attrs.protocol || "").trim().toLowerCase();
+const targetPath = (attrs.path || "").trim();
+
 const isGitHubHost = (host) => {
   const bare = (host || "").trim().toLowerCase().replace(/:\\d+$/, "");
   return bare === "github.com" || bare.endsWith(".github.com");
 };
-// GitHub uses native SSH or \`gh auth git-credential\`; never serve GitHub tokens via cred-<memberId>.sh
-if (!targetHost || isGitHubHost(targetHost) || !secretsPath || !memberId) {
+
+if (!targetHost || isGitHubHost(targetHost)) {
+  process.exit(0);
+}
+if (targetProto && targetProto !== "http" && targetProto !== "https") {
   process.exit(0);
 }
 
-let record = null;
-try {
-  const payload = JSON.parse(fs.readFileSync(secretsPath, "utf8"));
-  record = payload?.secrets?.[memberId] ?? null;
-} catch {
-  process.exit(0);
-}
+const sockPath = (process.env.TEAM_COLLAB_CRED_SOCK || "").trim();
+const ipcToken = (process.env.TEAM_COLLAB_CRED_IPC_TOKEN || "").trim();
 
-if (!record) {
-  process.exit(0);
-}
-
-const isSafeToken = (val) => typeof val === "string" && val.length > 0 && !/[\\r\\n\\0]/.test(val);
-const isSafeUser = (val) => typeof val === "string" && val.trim().length > 0 && !/[\\r\\n\\0]/.test(val);
-
-const resolveHttpUsername = (provider, rawUser, host) => {
-  const httpUser = isSafeUser(rawUser) ? rawUser.trim() : "";
-  if (provider === "gitlab" || host.includes("gitlab")) {
-    return httpUser || "oauth2";
-  }
-  if (provider === "generic") {
-    return httpUser || "token";
-  }
-  return "token";
+const failWithPrompt = (code, message, approvalUrl) => {
+  const suffix = approvalUrl && !message.includes(approvalUrl) ? \` 审批链接：\${approvalUrl}\` : "";
+  process.stderr.write(\`[team-collab/git-cred-uds] (\${code}) \${message}\${suffix}\\n\`);
+  process.exit(1);
 };
 
-if (Array.isArray(record.platformCredentials) && record.platformCredentials.length > 0) {
-  for (const entry of record.platformCredentials) {
-    if (!entry || !isSafeToken(entry.token)) {
-      continue;
-    }
-    const provider = typeof entry.provider === "string" ? entry.provider.toLowerCase() : "gitea";
-    if (provider === "github") {
-      continue;
-    }
-    let effectiveUrl = typeof entry.serverUrl === "string" ? entry.serverUrl.trim() : "";
-    if (!effectiveUrl) {
-      if (provider === "gitlab") {
-        effectiveUrl = "https://gitlab.com";
-      } else if (provider === "gitea") {
-        effectiveUrl = (fallbackGiteaUrl || "").trim();
-      }
-    }
-    if (!effectiveUrl || /[\\r\\n\\0]/.test(effectiveUrl)) {
-      continue;
-    }
-    let entryHost = "";
-    let entryProto = "";
-    try {
-      const parsed = new URL(effectiveUrl);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        entryHost = parsed.host.toLowerCase();
-        entryProto = parsed.protocol.slice(0, -1).toLowerCase();
-      }
-    } catch {
-      continue;
-    }
-    if (!entryHost || isGitHubHost(entryHost)) {
-      continue;
-    }
-    const hostMatches = targetHost === entryHost;
-    const protoMatches = !targetProto || !entryProto || targetProto === entryProto;
-    if (hostMatches && protoMatches) {
-      const username = resolveHttpUsername(provider, entry.username, entryHost);
-      process.stdout.write(\`username=\${username}\\npassword=\${entry.token}\\n\`);
-      process.exit(0);
-    }
-  }
-  process.exit(0);
+if (!sockPath || !ipcToken) {
+  failWithPrompt(
+    "MISSING_SESSION_IPC",
+    "缺少有效的 Team Collab Gitea UDS 会话令牌（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。请在已认领成员身份并完成本人 Hub JWT 租约授权的会话中重试。",
+  );
 }
 
-if (isSafeToken(record.giteaToken)) {
-  const effectiveUrl = (record.giteaUrl || fallbackGiteaUrl || "").trim();
-  if (!effectiveUrl || /[\\r\\n\\0]/.test(effectiveUrl)) {
-    process.exit(0);
-  }
-  let giteaHost = "";
-  let giteaProto = "";
+const reqPayload = {
+  ipcToken,
+  kind: "git_http",
+  host: targetHost,
+  ...(targetPath ? { path: targetPath } : {}),
+  cwd: process.cwd(),
+};
+
+const socket = net.createConnection(sockPath);
+const chunks = [];
+let settled = false;
+
+const finishError = (code, message, approvalUrl) => {
+  if (settled) return;
+  settled = true;
+  socket.destroy();
+  failWithPrompt(code, message, approvalUrl);
+};
+
+socket.setTimeout(10_000, () => {
+  finishError("REQUEST_TIMEOUT", "连接本地 Team Collab Gitea UDS 凭证服务超时，请稍后重试。");
+});
+
+socket.on("error", (err) => {
+  const detail = err && typeof err.message === "string" ? err.message : "connection failed";
+  finishError(
+    "UDS_CONNECT_ERROR",
+    \`无法连接本地 Team Collab Gitea UDS 凭证服务（\${detail}）。请确认 Paseo Daemon 正在运行并重新打开会话。\`,
+  );
+});
+
+socket.on("connect", () => {
+  socket.write(\`\${JSON.stringify(reqPayload)}\\n\`);
+});
+
+const handleResponseLine = (line) => {
+  if (settled) return;
+  settled = true;
+  socket.end();
+
+  let resp = null;
   try {
-    const parsed = new URL(effectiveUrl);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      giteaHost = parsed.host.toLowerCase();
-      giteaProto = parsed.protocol.slice(0, -1).toLowerCase();
-    }
+    resp = JSON.parse(line);
   } catch {
+    failWithPrompt("INVALID_RESPONSE", "本地 Gitea UDS 凭证服务返回了非法响应。");
+  }
+
+  if (
+    resp &&
+    resp.ok === true &&
+    typeof resp.username === "string" &&
+    typeof resp.token === "string" &&
+    resp.username.length > 0 &&
+    resp.token.length > 0 &&
+    !/[\\r\\n\\0]/.test(resp.username) &&
+    !/[\\r\\n\\0]/.test(resp.token)
+  ) {
+    process.stdout.write(\`username=\${resp.username}\\npassword=\${resp.token}\\n\`);
     process.exit(0);
   }
-  if (!giteaHost || isGitHubHost(giteaHost)) {
-    process.exit(0);
+
+  failWithPrompt(
+    (resp && typeof resp.code === "string" && resp.code) || "LEASE_DENIED",
+    (resp && typeof resp.message === "string" && resp.message) ||
+      "Gitea 短期租约校验失败，请检查本人 Hub 租约状态后重试。",
+    resp && typeof resp.approvalUrl === "string" ? resp.approvalUrl : undefined,
+  );
+};
+
+socket.on("data", (chunk) => {
+  if (settled) return;
+  const nl = chunk.indexOf(0x0a);
+  if (nl >= 0) {
+    chunks.push(chunk.subarray(0, nl));
+    handleResponseLine(Buffer.concat(chunks).toString("utf8").replace(/\\r$/, ""));
+    return;
   }
-  const protoMatches = !targetProto || !giteaProto || targetProto === giteaProto;
-  if (targetHost === giteaHost && protoMatches) {
-    const provider = typeof record.gitProvider === "string" ? record.gitProvider.toLowerCase() : "gitea";
-    const username = resolveHttpUsername(provider, record.httpUsername, giteaHost);
-    process.stdout.write(\`username=\${username}\\npassword=\${record.giteaToken}\\n\`);
-    process.exit(0);
+  chunks.push(chunk);
+});
+
+socket.on("end", () => {
+  if (settled) return;
+  const line = Buffer.concat(chunks).toString("utf8").replace(/\\r$/, "");
+  if (!line) {
+    finishError("EMPTY_RESPONSE", "本地 Gitea UDS 凭证服务提前关闭了连接。");
+    return;
+  }
+  handleResponseLine(line);
+});
+`;
+
+const GITEA_CLI_UDS_MJS_SOURCE = `import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+
+const [, , cliName = "gt", explicitRealBin = "", emptyXdgDir = "", ...cliArgs] = process.argv;
+
+const failWithPrompt = (code, message, approvalUrl) => {
+  const suffix = approvalUrl && !message.includes(approvalUrl) ? \` 审批链接：\${approvalUrl}\` : "";
+  process.stderr.write(\`[team-collab/gitea-cli-uds] (\${code}) \${message}\${suffix}\\n\`);
+  process.exit(1);
+};
+
+const parseRemoteUrl = (raw) => {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes("://")) {
+    const scp = /^[^@\\s]+@([^:/\\s]+):(.+)$/.exec(trimmed);
+    if (!scp) return null;
+    const host = scp[1].toLowerCase();
+    const slug = scp[2].replace(/^\\/+/, "").replace(/\\.git$/i, "").toLowerCase();
+    return { host, instanceUrl: \`https://\${host}\`, repoSlug: slug };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "ssh:") {
+      return null;
+    }
+    const host = parsed.host.toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    const instanceUrl =
+      parsed.protocol === "ssh:" ? \`https://\${hostname}\` : parsed.origin;
+    const slug = parsed.pathname.replace(/^\\/+/, "").replace(/\\.git$/i, "").toLowerCase();
+    return { host: parsed.protocol === "ssh:" ? hostname : host, instanceUrl, repoSlug: slug };
+  } catch {
+    return null;
+  }
+};
+
+const parseHostSpec = (raw) => {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const cleanPath = parsed.pathname.replace(/\\/+$/, "");
+        return {
+          host: parsed.host.toLowerCase(),
+          instanceUrl: \`\${parsed.origin}\${cleanPath}\`,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  const bare = trimmed.replace(/\\/+$/, "").toLowerCase();
+  if (!bare) return null;
+  return { host: bare, instanceUrl: \`https://\${bare}\` };
+};
+
+const parseRepoArg = (raw) => {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("://") || /^[^@\\s]+@[^:/\\s]+:.+$/.test(trimmed)) {
+    return parseRemoteUrl(trimmed);
+  }
+  const cleaned = trimmed.replace(/^\\/+/, "").replace(/\\.git$/i, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length === 2) {
+    return { host: null, instanceUrl: null, repoSlug: \`\${parts[0]}/\${parts[1]}\`.toLowerCase() };
+  }
+  if (parts.length >= 3 && (parts[0].includes(".") || parts[0].includes(":"))) {
+    const host = parts[0].toLowerCase();
+    const slug = \`\${parts[parts.length - 2]}/\${parts[parts.length - 1]}\`.toLowerCase();
+    return { host, instanceUrl: \`https://\${host}\`, repoSlug: slug };
+  }
+  return { host: null, instanceUrl: null, repoSlug: cleaned.toLowerCase() };
+};
+
+let cwdArg = "";
+let hostArg = "";
+let repoArg = "";
+let remoteNameArg = "";
+let endOfFlags = false;
+
+for (let i = 0; i < cliArgs.length; i += 1) {
+  const arg = cliArgs[i];
+  if (!endOfFlags && arg === "--") {
+    endOfFlags = true;
+    continue;
+  }
+  if (endOfFlags) {
+    continue;
+  }
+  if (arg === "--config" || arg.startsWith("--config=")) {
+    failWithPrompt(
+      "FORBIDDEN_CONFIG_FLAG",
+      \`已拦截禁止的 \${cliName} --config 参数：Gitea CLI 必须通过 Team Collab 短期租约与隔离空配置目录执行。\`,
+    );
+  }
+  if (arg === "--cwd" && i + 1 < cliArgs.length) {
+    cwdArg = cliArgs[i + 1];
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("--cwd=")) {
+    cwdArg = arg.slice("--cwd=".length);
+    continue;
+  }
+  if (arg === "--host" && i + 1 < cliArgs.length) {
+    hostArg = cliArgs[i + 1];
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("--host=")) {
+    hostArg = arg.slice("--host=".length);
+    continue;
+  }
+  if (arg === "--repo" && i + 1 < cliArgs.length) {
+    repoArg = cliArgs[i + 1];
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("--repo=")) {
+    repoArg = arg.slice("--repo=".length);
+    continue;
+  }
+  if (arg === "--remote" && i + 1 < cliArgs.length) {
+    remoteNameArg = cliArgs[i + 1];
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("--remote=")) {
+    remoteNameArg = arg.slice("--remote=".length);
+    continue;
+  }
+  if (cliName === "gt") {
+    if (arg === "-R" && i + 1 < cliArgs.length) {
+      repoArg = cliArgs[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-R=")) {
+      repoArg = arg.slice(3);
+      continue;
+    }
+    if (arg.startsWith("-R") && arg.length > 2) {
+      repoArg = arg.slice(2);
+      continue;
+    }
+  }
+  if (cliName === "tea") {
+    if (arg === "-r" && i + 1 < cliArgs.length) {
+      repoArg = cliArgs[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-r=")) {
+      repoArg = arg.slice(3);
+      continue;
+    }
+    if (arg.startsWith("-r") && arg.length > 2) {
+      repoArg = arg.slice(2);
+      continue;
+    }
+    if (arg === "-R" && i + 1 < cliArgs.length) {
+      remoteNameArg = cliArgs[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-R=")) {
+      remoteNameArg = arg.slice(3);
+      continue;
+    }
+    if (arg.startsWith("-R") && arg.length > 2) {
+      remoteNameArg = arg.slice(2);
+      continue;
+    }
   }
 }
+
+const effectiveCwd = cwdArg ? path.resolve(process.cwd(), cwdArg) : process.cwd();
+
+const normalizeBareHost = (raw) =>
+  (raw || "").trim().toLowerCase().replace(/:\\d+$/, "").replace(/\\.+$/, "");
+
+const strictHostsEnv = (process.env.TEAM_COLLAB_GITEA_STRICT_HOSTS || "")
+  .split(",")
+  .map((s) => normalizeBareHost(s))
+  .filter(Boolean);
+const defaultHost = strictHostsEnv[0] || "git.ezcloud.cc";
+const strictHostSet = new Set(strictHostsEnv.length > 0 ? strictHostsEnv : [defaultHost]);
+
+const readGitRemote = (remoteName) => {
+  try {
+    const out = execFileSync("git", ["config", "--get", \`remote.\${remoteName}.url\`], {
+      cwd: effectiveCwd,
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+};
+
+const readAllGitRemotes = () => {
+  try {
+    const out = execFileSync(
+      "git",
+      ["config", "--get-regexp", "^remote\\\\.[^.]+\\\\.(url|pushurl)$"],
+      {
+        cwd: effectiveCwd,
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const urls = [];
+    for (const rawLine of out.split(/\\r?\\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const spaceIdx = line.search(/\\s/);
+      if (spaceIdx <= 0) continue;
+      const url = line.slice(spaceIdx + 1).trim();
+      if (url) urls.push(url);
+    }
+    return urls;
+  } catch {
+    return [];
+  }
+};
+
+const parsedHost = hostArg ? parseHostSpec(hostArg) : null;
+const envRepoArg = (process.env.GITEA_CLI_REPO || "").trim();
+const effectiveRepoSpec = repoArg || envRepoArg;
+const parsedRepo = effectiveRepoSpec ? parseRepoArg(effectiveRepoSpec) : null;
+if (effectiveRepoSpec && (!parsedRepo || !parsedRepo.repoSlug)) {
+  failWithPrompt(
+    "INVALID_REPO_SLUG",
+    "传入的 Gitea 仓库参数（--repo / GITEA_CLI_REPO）格式非法，已按 fail-closed 策略拒绝执行。",
+  );
+}
+
+let parsedRemote = null;
+if (remoteNameArg) {
+  const explicitRemoteUrl = readGitRemote(remoteNameArg);
+  parsedRemote = explicitRemoteUrl ? parseRemoteUrl(explicitRemoteUrl) : null;
+  if (!parsedRemote) {
+    failWithPrompt(
+      "INVALID_REMOTE",
+      \`无法解析指定的 Git remote（--remote \${remoteNameArg}），已按 fail-closed 策略拒绝执行。\`,
+    );
+  }
+} else {
+  const originUrl = readGitRemote("origin");
+  const originParsed = originUrl ? parseRemoteUrl(originUrl) : null;
+  const targetBareHost = parsedHost ? normalizeBareHost(parsedHost.host) : null;
+  const matchesTargetStrictHost = (candidate) => {
+    if (!candidate || !candidate.host) return false;
+    const bare = normalizeBareHost(candidate.host);
+    if (!strictHostSet.has(bare)) return false;
+    if (targetBareHost && bare !== targetBareHost) return false;
+    return Boolean(candidate.repoSlug);
+  };
+  if (matchesTargetStrictHost(originParsed)) {
+    parsedRemote = originParsed;
+  } else {
+    const uniqueStrictMatches = new Map();
+    for (const candidateUrl of readAllGitRemotes()) {
+      const candidateParsed = parseRemoteUrl(candidateUrl);
+      if (!matchesTargetStrictHost(candidateParsed)) continue;
+      const dedupeKey = \`\${normalizeBareHost(candidateParsed.host)}|\${candidateParsed.repoSlug}\`;
+      if (!uniqueStrictMatches.has(dedupeKey)) {
+        uniqueStrictMatches.set(dedupeKey, candidateParsed);
+      }
+    }
+    if (uniqueStrictMatches.size === 1) {
+      parsedRemote = uniqueStrictMatches.values().next().value || null;
+    } else if (uniqueStrictMatches.size === 0) {
+      parsedRemote = originParsed;
+    } else {
+      parsedRemote = null;
+    }
+  }
+}
+
+const resolvedHost =
+  (parsedHost && parsedHost.host) ||
+  (parsedRepo && parsedRepo.host) ||
+  (parsedRemote && parsedRemote.host) ||
+  defaultHost;
+
+const resolvedInstanceUrl =
+  (parsedHost && parsedHost.instanceUrl) ||
+  (parsedRepo && parsedRepo.instanceUrl) ||
+  (parsedRemote && parsedRemote.host === resolvedHost ? parsedRemote.instanceUrl : null) ||
+  \`https://\${resolvedHost}\`;
+
+const resolvedRepoSlug =
+  (parsedRepo && parsedRepo.repoSlug) ||
+  (parsedRemote && parsedRemote.repoSlug) ||
+  "";
+
+const sockPath = (process.env.TEAM_COLLAB_CRED_SOCK || "").trim();
+const ipcToken = (process.env.TEAM_COLLAB_CRED_IPC_TOKEN || "").trim();
+
+if (!sockPath || !ipcToken) {
+  failWithPrompt(
+    "MISSING_SESSION_IPC",
+    "缺少有效的 Team Collab Gitea UDS 会话令牌（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。请在已认领成员身份并完成本人 Hub JWT 租约授权的会话中重试。",
+  );
+}
+
+const resolveRealCliBinary = () => {
+  if (explicitRealBin) {
+    return explicitRealBin;
+  }
+  const pathEntries = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const fallbacks = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+  const selfDir = path.dirname(path.resolve(process.argv[1] || ""));
+  const dataRoot = path.dirname(selfDir);
+  const shimsRoot = path.resolve(dataRoot, "shims");
+  for (const dir of [...pathEntries, ...fallbacks]) {
+    const resolvedDir = path.resolve(dir);
+    if (resolvedDir === shimsRoot || resolvedDir.startsWith(shimsRoot + path.sep)) {
+      continue;
+    }
+    const candidate = path.join(dir, cliName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+  return null;
+};
+
+const reqPayload = {
+  ipcToken,
+  kind: "gitea_cli",
+  host: resolvedHost,
+  ...(resolvedRepoSlug ? { repoSlug: resolvedRepoSlug } : {}),
+  cwd: effectiveCwd,
+};
+
+const socket = net.createConnection(sockPath);
+const chunks = [];
+let settled = false;
+
+const finishError = (code, message, approvalUrl) => {
+  if (settled) return;
+  settled = true;
+  socket.destroy();
+  failWithPrompt(code, message, approvalUrl);
+};
+
+socket.setTimeout(10_000, () => {
+  finishError("REQUEST_TIMEOUT", "连接本地 Team Collab Gitea UDS 凭证服务超时，请稍后重试。");
+});
+
+socket.on("error", (err) => {
+  const detail = err && typeof err.message === "string" ? err.message : "connection failed";
+  finishError(
+    "UDS_CONNECT_ERROR",
+    \`无法连接本地 Team Collab Gitea UDS 凭证服务（\${detail}）。请确认 Paseo Daemon 正在运行并重新打开会话。\`,
+  );
+});
+
+socket.on("connect", () => {
+  socket.write(\`\${JSON.stringify(reqPayload)}\\n\`);
+});
+
+const handleResponseLine = (line) => {
+  if (settled) return;
+  settled = true;
+  socket.end();
+
+  let resp = null;
+  try {
+    resp = JSON.parse(line);
+  } catch {
+    failWithPrompt("INVALID_RESPONSE", "本地 Gitea UDS 凭证服务返回了非法响应。");
+  }
+
+  if (
+    !resp ||
+    resp.ok !== true ||
+    typeof resp.token !== "string" ||
+    resp.token.length === 0 ||
+    /[\\r\\n\\0]/.test(resp.token)
+  ) {
+    failWithPrompt(
+      (resp && typeof resp.code === "string" && resp.code) || "LEASE_DENIED",
+      (resp && typeof resp.message === "string" && resp.message) ||
+        "Gitea 短期租约校验失败，请检查本人 Hub 租约状态后重试。",
+      resp && typeof resp.approvalUrl === "string" ? resp.approvalUrl : undefined,
+    );
+  }
+
+  const realBin = resolveRealCliBinary();
+  if (!realBin) {
+    process.stderr.write(\`\${cliName} CLI binary not found on host\\n\`);
+    process.exit(127);
+  }
+
+  const isolatedDir = emptyXdgDir || path.join(path.dirname(path.dirname(path.resolve(process.argv[1]))), "xdg-empty");
+  try {
+    fs.mkdirSync(isolatedDir, { recursive: true, mode: 0o700 });
+  } catch {
+    // best-effort
+  }
+
+  const childEnv = { ...process.env };
+  for (const key of [
+    "GITEA_TOKEN",
+    "GITEA_CLI_TOKEN",
+    "TEA_TOKEN",
+    "TEA_CONFIG",
+    "XDG_CONFIG_HOME",
+    "GITEA_CLI_CONFIG_DIR",
+    "GITEA_CLI_DATA_DIR",
+    "GITEA_CLI_REPO",
+    "GITEA_INSTANCE_URL",
+    "GITEA_SERVER_URL",
+    "GITEA_INSTANCE_INSECURE",
+    "GITEA_INSTANCE_SSH_HOST",
+    "GITEA_CLI_HOST",
+    "GITEA_CLI_USER",
+    "TEAM_COLLAB_CRED_IPC_TOKEN",
+    "TEAM_COLLAB_CRED_SOCK",
+  ]) {
+    delete childEnv[key];
+  }
+  childEnv.XDG_CONFIG_HOME = isolatedDir;
+  childEnv.GITEA_CLI_CONFIG_DIR = isolatedDir;
+  childEnv.GITEA_TOKEN = resp.token;
+  childEnv.GITEA_INSTANCE_URL = resolvedInstanceUrl;
+
+  const child = spawn(realBin, cliArgs, {
+    env: childEnv,
+    stdio: "inherit",
+  });
+  child.on("error", (err) => {
+    process.stderr.write(\`Failed to execute \${cliName}: \${err.message}\\n\`);
+    process.exit(127);
+  });
+  child.on("exit", (code, signal) => {
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.exit(code ?? 1);
+  });
+};
+
+socket.on("data", (chunk) => {
+  if (settled) return;
+  const nl = chunk.indexOf(0x0a);
+  if (nl >= 0) {
+    chunks.push(chunk.subarray(0, nl));
+    handleResponseLine(Buffer.concat(chunks).toString("utf8").replace(/\\r$/, ""));
+    return;
+  }
+  chunks.push(chunk);
+});
+
+socket.on("end", () => {
+  if (settled) return;
+  const line = Buffer.concat(chunks).toString("utf8").replace(/\\r$/, "");
+  if (!line) {
+    finishError("EMPTY_RESPONSE", "本地 Gitea UDS 凭证服务提前关闭了连接。");
+    return;
+  }
+  handleResponseLine(line);
+});
 `;
 
 export function parseSshOriginRemote(remoteUrl: string): {
@@ -292,6 +793,7 @@ export interface GitConfiguratorOptions {
   hostTeaConfigPaths?: string[];
   realGtBin?: string;
   realTeaBin?: string;
+  giteaStrictHosts?: readonly string[];
 }
 
 interface GitRunResult {
@@ -349,6 +851,7 @@ export class GitConfigurator {
   private readonly hostTeaConfigPaths: string[];
   private readonly explicitRealGtBin?: string;
   private readonly explicitRealTeaBin?: string;
+  private readonly giteaStrictHosts: ReadonlySet<string>;
   private readonly inspectCache = new Map<string, CachedGitInspection>();
   private readonly inFlightInspections = new Map<string, Promise<GitDirectoryInspection>>();
   private readonly remoteUrlsCache = new Map<string, CachedRemoteUrls>();
@@ -372,6 +875,12 @@ export class GitConfigurator {
         : getDefaultHostGtConfigDirs(process.env, os.homedir(), this.secretStore.dataDir));
     this.hostTeaConfigPaths =
       options.hostTeaConfigPaths ?? (isIsolatedGtOnly ? [] : getDefaultHostTeaConfigPaths());
+    const normalizedStrictHosts = (options.giteaStrictHosts ?? [DEFAULT_GITEA_CRED_STRICT_HOST])
+      .map((h) => h.trim().toLowerCase().replace(/:\d+$/, ""))
+      .filter(Boolean);
+    this.giteaStrictHosts = new Set(
+      normalizedStrictHosts.length > 0 ? normalizedStrictHosts : [DEFAULT_GITEA_CRED_STRICT_HOST],
+    );
   }
 
   invalidateInspectCache(cwd?: string): void {
@@ -803,15 +1312,46 @@ export class GitConfigurator {
     return null;
   }
 
+  private isGiteaStrictHost(hostname?: string | null): boolean {
+    if (!hostname) return false;
+    const bare = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+    return this.giteaStrictHosts.has(bare);
+  }
+
+  ensureStaticUdsHelpers(): {
+    gitCredUdsPath: string;
+    giteaCliUdsPath: string;
+    emptyXdgDir: string;
+  } {
+    const dataRoot = this.secretStore.dataDir;
+    const binDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "bin"));
+    const gitCredUdsPath = assertSubpathInsideDataDir(
+      dataRoot,
+      path.join(binDir, "git-cred-uds.mjs"),
+    );
+    const giteaCliUdsPath = assertSubpathInsideDataDir(
+      dataRoot,
+      path.join(binDir, "gitea-cli-uds.mjs"),
+    );
+    const emptyXdgDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "xdg-empty"));
+
+    ensurePrivateDir(binDir);
+    ensurePrivateDir(emptyXdgDir);
+    writeFileAtomicSecure(gitCredUdsPath, GIT_CRED_UDS_MJS_SOURCE, 0o700);
+    writeFileAtomicSecure(giteaCliUdsPath, GITEA_CLI_UDS_MJS_SOURCE, 0o700);
+
+    return { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir };
+  }
+
   ensureMemberShims(
     member: TeamMemberProfile,
-    secrets: MemberSecretRecord | null,
+    _secrets: MemberSecretRecord | null,
   ): MemberShimPaths {
     const memberId = TeamMemberIdSchema.parse(member.id);
     const dataRoot = this.secretStore.dataDir;
 
     const binDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "bin"));
-    const credScriptPath = assertSubpathInsideDataDir(
+    const legacyCredScriptPath = assertSubpathInsideDataDir(
       dataRoot,
       path.join(binDir, `cred-${memberId}.sh`),
     );
@@ -828,242 +1368,64 @@ export class GitConfigurator {
     const gtShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "gt"));
     const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "tea"));
 
-    const platforms = resolveEffectivePlatformCredentials(secrets, member);
-    const hasNonGitHubToken =
-      platforms.some((entry) => Boolean(entry.token) && !this.isGitHubEntry(entry)) ||
-      (!Array.isArray(secrets?.platformCredentials) &&
-        Boolean(secrets?.giteaToken) &&
-        !isGitHubHostname(
-          parseGiteaEndpoint(
-            this.resolveEffectiveGiteaUrl(
-              secrets?.giteaUrl,
-              secrets?.gitProvider ?? member.gitProvider ?? "gitea",
-            ),
-          )?.hostname,
-        ));
-
-    const giteaTokenEntries: Array<{
-      entry: PlatformCredentialRecord;
-      parsed: ParsedGiteaEndpoint;
-    }> = [];
-    for (const entry of platforms) {
-      if (entry.provider !== "gitea" || !entry.token) {
-        continue;
-      }
-      const parsed = this.resolveEntryEndpoint(entry);
-      if (parsed) {
-        giteaTokenEntries.push({ entry, parsed });
+    // Strictly remove any legacy plaintext credential files for this member
+    if (fs.existsSync(legacyCredScriptPath)) {
+      fs.rmSync(legacyCredScriptPath, { force: true });
+    }
+    if (fs.existsSync(gtCredDir)) {
+      try {
+        for (const name of fs.readdirSync(gtCredDir)) {
+          if (name.endsWith(".json")) {
+            fs.rmSync(assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, name)), {
+              force: true,
+            });
+          }
+        }
+      } catch {
+        // Ignore cleanup failure on missing directory
       }
     }
-
-    const fallbackGiteaUrl =
-      giteaTokenEntries[0]?.parsed.baseUrl ??
-      this.resolveEffectiveGiteaUrl(
-        secrets?.giteaUrl,
-        secrets?.gitProvider ?? member.gitProvider ?? "gitea",
-      ) ??
-      "";
-    let activeCredScript: string | null = null;
-    let activeCliShimDir: string | null = null;
-    let activeGtShimBin: string | null = null;
-    let activeGtConfigDir: string | null = null;
-    let activeTeaConfigPath: string | null = null;
-
-    if (hasNonGitHubToken) {
-      ensurePrivateDir(binDir);
-      const helperMjsPath = assertSubpathInsideDataDir(
-        dataRoot,
-        path.join(binDir, "cred-helper.mjs"),
-      );
-      writeFileAtomicSecure(helperMjsPath, CREDENTIAL_HELPER_MJS_SOURCE, 0o700);
-
-      const scriptBody = [
-        "#!/bin/sh",
-        `exec ${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(helperMjsPath)} ${shellQuoteSingle(this.secretStore.secretsPath)} ${shellQuoteSingle(memberId)} ${shellQuoteSingle(fallbackGiteaUrl)} "\${1:-get}"`,
-        "",
-      ].join("\n");
-      writeFileAtomicSecure(credScriptPath, scriptBody, 0o700);
-      activeCredScript = credScriptPath;
-    } else if (fs.existsSync(credScriptPath)) {
-      fs.rmSync(credScriptPath, { force: true });
+    if (fs.existsSync(gtConfigPath)) {
+      fs.rmSync(gtConfigPath, { force: true });
+    }
+    if (fs.existsSync(gtHostsPath)) {
+      fs.rmSync(gtHostsPath, { force: true });
+    }
+    if (fs.existsSync(teaConfigPath)) {
+      fs.rmSync(teaConfigPath, { force: true });
     }
 
-    if (giteaTokenEntries.length > 0) {
-      const yamlLines: string[] = ["logins:"];
-      const gtHostsLines: string[] = ['version: "1"', "hosts:"];
-      const expectedCredFiles = new Set<string>();
-      const primaryBaseUrl = giteaTokenEntries[0].parsed.baseUrl;
-      const gtHostUsers = new Map<
-        string,
-        { activeUser: string; users: Map<string, { token: string }> }
-      >();
+    // Preserve isolated empty XDG directory for this member (zero plaintext tokens)
+    ensurePrivateDir(xdgMemberDir);
 
-      giteaTokenEntries.forEach(({ entry, parsed }, idx) => {
-        const loginName = idx === 0 ? memberId : `${memberId}-${entry.id}`;
-        const giteaUser = entry.username || member.giteaUsername || member.gitUsername || memberId;
-        yamlLines.push(
-          `- name: ${JSON.stringify(loginName)}`,
-          `  url: ${JSON.stringify(parsed.baseUrl)}`,
-          `  token: ${JSON.stringify(entry.token)}`,
-          `  default: ${idx === 0 ? "true" : "false"}`,
-          ...(parsed.hostname ? [`  ssh_host: ${JSON.stringify(parsed.hostname)}`] : []),
-          `  user: ${JSON.stringify(giteaUser)}`,
-        );
+    // Maintain static secret-free UDS helpers and per-member gt/tea shims
+    const { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir } = this.ensureStaticUdsHelpers();
 
-        let hostGroup = gtHostUsers.get(parsed.baseUrl);
-        if (!hostGroup) {
-          hostGroup = { activeUser: giteaUser, users: new Map() };
-          gtHostUsers.set(parsed.baseUrl, hostGroup);
-        }
-        hostGroup.users.set(giteaUser, { token: entry.token! });
-      });
+    ensurePrivateDir(cliShimDir);
+    const realGt = this.resolveRealBinary("gt", cliShimDir, this.explicitRealGtBin) ?? "";
+    const realTea = this.resolveRealBinary("tea", cliShimDir, this.explicitRealTeaBin) ?? "";
 
-      for (const [baseUrl, hostGroup] of gtHostUsers.entries()) {
-        gtHostsLines.push(
-          `  ${JSON.stringify(baseUrl)}:`,
-          `    user: ${JSON.stringify(hostGroup.activeUser)}`,
-          "    users:",
-        );
-        for (const [giteaUser, cred] of hostGroup.users.entries()) {
-          gtHostsLines.push(
-            `      ${JSON.stringify(giteaUser)}:`,
-            "        auth_method: token",
-            "        credential_store: file",
-          );
-          const hash = computeGtCredentialFileHash(baseUrl, giteaUser);
-          const filename = `${hash}.json`;
-          expectedCredFiles.add(filename);
-          const credFilePath = assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, filename));
-          writeFileAtomicSecure(credFilePath, JSON.stringify({ access_token: cred.token }), 0o600);
-        }
-      }
+    const gtShimScript = [
+      "#!/bin/sh",
+      `exec ${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(giteaCliUdsPath)} 'gt' ${shellQuoteSingle(realGt)} ${shellQuoteSingle(emptyXdgDir)} "$@"`,
+      "",
+    ].join("\n");
+    writeFileAtomicSecure(gtShimBin, gtShimScript, 0o700);
 
-      // Prune stale credential JSON files from removed or rotated instances
-      ensurePrivateDir(gtCredDir);
-      for (const name of fs.readdirSync(gtCredDir)) {
-        if (name.endsWith(".json") && !expectedCredFiles.has(name)) {
-          fs.rmSync(assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, name)), {
-            force: true,
-          });
-        }
-      }
-
-      const gtConfigLines = ['version: "1"', `default_host: ${JSON.stringify(primaryBaseUrl)}`, ""];
-      writeFileAtomicSecure(gtConfigPath, gtConfigLines.join("\n"), 0o600);
-      writeFileAtomicSecure(gtHostsPath, `${gtHostsLines.join("\n")}\n`, 0o600);
-      activeGtConfigDir = gtConfigDir;
-
-      yamlLines.push("");
-      writeFileAtomicSecure(teaConfigPath, yamlLines.join("\n"), 0o600);
-      activeTeaConfigPath = teaConfigPath;
-
-      ensurePrivateDir(cliShimDir);
-      const realGt = this.resolveRealBinary("gt", cliShimDir, this.explicitRealGtBin);
-      const multiInstanceUnsetGuard =
-        giteaTokenEntries.length > 1
-          ? [
-              'if [ -n "${GITEA_INSTANCE_URL:-}" ]; then',
-              '  _gt_norm_inst=$(printf "%s" "$GITEA_INSTANCE_URL" | tr "[:upper:]" "[:lower:]" | sed "s:/*$::")',
-              "  _gt_inst_no_scheme=${_gt_norm_inst#http://}",
-              "  _gt_inst_no_scheme=${_gt_inst_no_scheme#https://}",
-              "  _gt_inst_authority=${_gt_inst_no_scheme%%/*}",
-              '  _gt_target_host=""',
-              '  _gt_target_repo=""',
-              '  _gt_expect=""',
-              '  for _gt_arg in "$@"; do',
-              '    if [ -n "$_gt_expect" ]; then',
-              '      if [ "$_gt_expect" = "host" ]; then _gt_target_host=$_gt_arg; else _gt_target_repo=$_gt_arg; fi',
-              '      _gt_expect=""',
-              "      continue",
-              "    fi",
-              "    # TODO: handle --user override when multiple accounts share the same host",
-              '    case "$_gt_arg" in',
-              "      --) break ;;",
-              '      --host) _gt_expect="host" ;;',
-              "      --host=*) _gt_target_host=${_gt_arg#--host=} ;;",
-              '      -R|--repo) _gt_expect="repo" ;;',
-              "      -R=*) _gt_target_repo=${_gt_arg#-R=} ;;",
-              "      -R*) _gt_target_repo=${_gt_arg#-R} ;;",
-              "      --repo=*) _gt_target_repo=${_gt_arg#--repo=} ;;",
-              "    esac",
-              "  done",
-              "  _gt_conflict=0",
-              '  if [ -n "$_gt_target_host" ]; then',
-              '    _gt_norm_target=$(printf "%s" "$_gt_target_host" | tr "[:upper:]" "[:lower:]" | sed "s:/*$::")',
-              '    if [ "$_gt_norm_target" != "$_gt_norm_inst" ]; then',
-              "      _gt_conflict=1",
-              "    fi",
-              "  fi",
-              '  if [ "$_gt_conflict" -eq 0 ] && [ -n "$_gt_target_repo" ]; then',
-              '    _gt_norm_repo=$(printf "%s" "$_gt_target_repo" | tr "[:upper:]" "[:lower:]")',
-              '    case "$_gt_norm_repo" in',
-              "      http://*|https://*)",
-              '        case "$_gt_norm_repo" in',
-              '          "$_gt_norm_inst"|"$_gt_norm_inst"/*) ;;',
-              "          *) _gt_conflict=1 ;;",
-              "        esac",
-              "        ;;",
-              "      */*/*)",
-              "        _gt_repo_host=${_gt_norm_repo%%/*}",
-              '        if [ "$_gt_repo_host" != "$_gt_inst_authority" ]; then',
-              "          _gt_conflict=1",
-              "        fi",
-              "        ;;",
-              "    esac",
-              "  fi",
-              '  if [ "$_gt_conflict" -eq 1 ]; then',
-              "    unset GITEA_TOKEN GITEA_INSTANCE_URL GITEA_CLI_HOST",
-              "  fi",
-              "fi",
-            ]
-          : [];
-      const gtShimScript = realGt
-        ? [
-            "#!/bin/sh",
-            `export GITEA_CLI_CONFIG_DIR=${shellQuoteSingle(gtConfigDir)}`,
-            ...multiInstanceUnsetGuard,
-            `exec ${shellQuoteSingle(realGt)} "$@"`,
-            "",
-          ].join("\n")
-        : [
-            "#!/bin/sh",
-            `export GITEA_CLI_CONFIG_DIR=${shellQuoteSingle(gtConfigDir)}`,
-            'echo "gt CLI binary not found on host" >&2',
-            "exit 127",
-            "",
-          ].join("\n");
-      writeFileAtomicSecure(gtShimBin, gtShimScript, 0o700);
-      activeGtShimBin = gtShimBin;
-
-      const realTea = this.resolveRealBinary("tea", cliShimDir, this.explicitRealTeaBin);
-      const shimScript = realTea
-        ? [
-            "#!/bin/sh",
-            `export XDG_CONFIG_HOME=${shellQuoteSingle(xdgMemberDir)}`,
-            `exec ${shellQuoteSingle(realTea)} "$@"`,
-            "",
-          ].join("\n")
-        : [
-            "#!/bin/sh",
-            `export XDG_CONFIG_HOME=${shellQuoteSingle(xdgMemberDir)}`,
-            'echo "tea CLI binary not found on host" >&2',
-            "exit 127",
-            "",
-          ].join("\n");
-      writeFileAtomicSecure(teaShimBin, shimScript, 0o700);
-      activeCliShimDir = cliShimDir;
-    } else {
-      fs.rmSync(xdgMemberDir, { recursive: true, force: true });
-      fs.rmSync(cliShimDir, { recursive: true, force: true });
-    }
+    const teaShimScript = [
+      "#!/bin/sh",
+      `exec ${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(giteaCliUdsPath)} 'tea' ${shellQuoteSingle(realTea)} ${shellQuoteSingle(emptyXdgDir)} "$@"`,
+      "",
+    ].join("\n");
+    writeFileAtomicSecure(teaShimBin, teaShimScript, 0o700);
 
     return {
-      credentialScriptPath: activeCredScript,
-      cliShimDir: activeCliShimDir,
-      gtShimBin: activeGtShimBin,
-      gtConfigDir: activeGtConfigDir,
-      teaShimDir: activeCliShimDir,
-      teaConfigPath: activeTeaConfigPath,
+      credentialScriptPath: gitCredUdsPath,
+      cliShimDir,
+      gtShimBin,
+      gtConfigDir: null,
+      teaShimDir: cliShimDir,
+      teaConfigPath: null,
     };
   }
 
@@ -1087,7 +1449,7 @@ export class GitConfigurator {
       "--worktree",
       "--name-only",
       "--get-regexp",
-      "^credential(\\..+)?\\.helper$",
+      "^credential(\\..+)?\\.(helper|usehttppath|useHttpPath)$",
     ]);
     if (!existing.ok || !existing.stdout) {
       return true;
@@ -1109,13 +1471,13 @@ export class GitConfigurator {
     return true;
   }
 
-  private async clearWorktreePushInsteadOf(cwd: string): Promise<boolean> {
+  private async clearWorktreeInsteadOf(cwd: string): Promise<boolean> {
     const existing = await this.runGit(cwd, [
       "config",
       "--worktree",
       "--name-only",
       "--get-regexp",
-      "^url\\..*\\.pushinsteadof$",
+      "^url\\..*\\.(pushinsteadof|pushInsteadOf|insteadof|insteadOf)$",
     ]);
     if (!existing.ok || !existing.stdout) {
       return true;
@@ -1156,9 +1518,40 @@ export class GitConfigurator {
     const r2 = await this.runGit(cwd, ["config", "--worktree", "--unset-all", "user.email"]);
     const r3 = await this.runGit(cwd, ["config", "--worktree", "--unset-all", "core.sshCommand"]);
     const r4 = await this.clearWorktreeCredentialHelpers(cwd);
-    const r5 = await this.clearWorktreePushInsteadOf(cwd);
+    const r5 = await this.clearWorktreeInsteadOf(cwd);
 
     return isUnsetOk(r1) && isUnsetOk(r2) && isUnsetOk(r3) && r4 && r5;
+  }
+
+  private resolveConfiguredGiteaEndpointForHost(
+    hostname: string,
+    platforms: readonly PlatformCredentialRecord[],
+    secrets: MemberSecretRecord | null,
+    member: TeamMemberProfile,
+  ): ParsedGiteaEndpoint | null {
+    const bare = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+    for (const entry of platforms) {
+      if (entry.provider !== "gitea" || this.isGitHubEntry(entry)) {
+        continue;
+      }
+      const parsed = this.resolveEntryEndpoint(entry);
+      if (parsed && !isGitHubHostname(parsed.hostname) && parsed.hostname === bare) {
+        return parsed;
+      }
+    }
+    const fallbackUrl = this.resolveEffectiveGiteaUrl(
+      secrets?.giteaUrl,
+      secrets?.gitProvider ?? member.gitProvider ?? "gitea",
+    );
+    const fallbackParsed = parseGiteaEndpoint(fallbackUrl);
+    if (
+      fallbackParsed &&
+      !isGitHubHostname(fallbackParsed.hostname) &&
+      fallbackParsed.hostname === bare
+    ) {
+      return fallbackParsed;
+    }
+    return null;
   }
 
   async applyOwnerToWorktree(
@@ -1189,7 +1582,7 @@ export class GitConfigurator {
     const failResult = (): ApplyWorktreeOwnerResult => ({
       applied: false,
       isWorktree: info.isWorktree,
-      credentialScriptPath: shims.credentialScriptPath,
+      credentialScriptPath: null,
       teaShimDir: shims.teaShimDir,
     });
 
@@ -1206,10 +1599,102 @@ export class GitConfigurator {
     const originRes = await this.runGit(cwd, ["config", "--get", "remote.origin.url"]);
     const originUrl = originRes.ok && originRes.stdout ? originRes.stdout : null;
     const originHostname = originUrl ? this.extractHostnameFromRemoteUrl(originUrl) : null;
-    const platforms = resolveEffectivePlatformCredentials(secrets, member);
+    const listedRemotes = await this.listRemoteUrls(cwd);
+    const allRemoteUrls = originUrl
+      ? [originUrl, ...listedRemotes.filter((u) => u !== originUrl)]
+      : listedRemotes;
 
-    // Configure or clear SSH key command matched to the repo's remote host
-    const matchedSshKeyPath = this.resolveSshKeyForHost(member, secrets, originHostname);
+    const platforms = resolveEffectivePlatformCredentials(secrets, member);
+    const configuredGiteaHosts = new Set<string>();
+    for (const entry of platforms) {
+      if (entry.provider !== "gitea" || this.isGitHubEntry(entry)) {
+        continue;
+      }
+      const parsed = this.resolveEntryEndpoint(entry);
+      if (parsed && !isGitHubHostname(parsed.hostname)) {
+        configuredGiteaHosts.add(parsed.hostname);
+      }
+    }
+
+    // Collect Gitea endpoints (for UDS credential helper + useHttpPath) and Gitea SSH remotes (for url.<base>/.insteadOf).
+    // Strictly never touch GitHub remotes.
+    const giteaCredentialEndpoints = new Map<string, { origin: string; baseUrl: string }>();
+    const giteaInsteadOfRules = new Map<string, Set<string>>();
+    let hasGiteaRemote = false;
+
+    for (const remoteUrl of allRemoteUrls) {
+      const httpParsed = parseGiteaEndpoint(remoteUrl);
+      if (httpParsed && !isGitHubHostname(httpParsed.hostname)) {
+        const isTargetGitea =
+          this.isGiteaStrictHost(httpParsed.hostname) ||
+          configuredGiteaHosts.has(httpParsed.hostname);
+        if (isTargetGitea) {
+          hasGiteaRemote = true;
+          const configuredEndpoint = this.resolveConfiguredGiteaEndpointForHost(
+            httpParsed.hostname,
+            platforms,
+            secrets,
+            member,
+          );
+          const effectiveBaseUrl =
+            configuredEndpoint &&
+            configuredEndpoint.origin === httpParsed.origin &&
+            configuredEndpoint.baseUrl !== configuredEndpoint.origin &&
+            (httpParsed.baseUrl === configuredEndpoint.baseUrl ||
+              httpParsed.baseUrl.startsWith(`${configuredEndpoint.baseUrl}/`))
+              ? configuredEndpoint.baseUrl
+              : httpParsed.origin;
+          giteaCredentialEndpoints.set(effectiveBaseUrl, {
+            origin: httpParsed.origin,
+            baseUrl: effectiveBaseUrl,
+          });
+        }
+        continue;
+      }
+
+      const sshRemote = parseSshOriginRemote(remoteUrl);
+      if (sshRemote && !isGitHubHostname(sshRemote.host)) {
+        const isTargetGitea =
+          this.isGiteaStrictHost(sshRemote.host) || configuredGiteaHosts.has(sshRemote.host);
+        if (isTargetGitea) {
+          hasGiteaRemote = true;
+          const configuredEndpoint = this.resolveConfiguredGiteaEndpointForHost(
+            sshRemote.host,
+            platforms,
+            secrets,
+            member,
+          );
+          const giteaOrigin = configuredEndpoint?.origin ?? `https://${sshRemote.host}`;
+          const giteaBaseUrl = configuredEndpoint?.baseUrl ?? giteaOrigin;
+          giteaCredentialEndpoints.set(giteaBaseUrl, {
+            origin: giteaOrigin,
+            baseUrl: giteaBaseUrl,
+          });
+
+          const httpsBase = `${giteaBaseUrl.replace(/\/+$/, "")}/`;
+          let prefixes = giteaInsteadOfRules.get(httpsBase);
+          if (!prefixes) {
+            prefixes = new Set<string>();
+            giteaInsteadOfRules.set(httpsBase, prefixes);
+          }
+          prefixes.add(`${sshRemote.user}@${sshRemote.host}:`);
+          prefixes.add(`git@${sshRemote.host}:`);
+          prefixes.add(`ssh://${sshRemote.user}@${sshRemote.host}/`);
+          prefixes.add(`ssh://git@${sshRemote.host}/`);
+          if (sshRemote.port) {
+            prefixes.add(`ssh://${sshRemote.user}@${sshRemote.host}:${sshRemote.port}/`);
+            prefixes.add(`ssh://git@${sshRemote.host}:${sshRemote.port}/`);
+          }
+        }
+      }
+    }
+
+    // Configure or clear SSH key command:
+    // - If the repo targets a Gitea remote, ALWAYS unset core.sshCommand (Gitea must authenticate over HTTPS + UDS helper).
+    // - Otherwise (e.g. GitHub-only), preserve SSH key command matched to the repo's remote host.
+    const matchedSshKeyPath = hasGiteaRemote
+      ? null
+      : this.resolveSshKeyForHost(member, secrets, originHostname);
     if (matchedSshKeyPath) {
       const sshCommand = buildSshCommand(matchedSshKeyPath);
       const sshRes = await this.runGit(cwd, [
@@ -1229,91 +1714,68 @@ export class GitConfigurator {
       if (!isUnsetOk(unsetSshRes)) return failResult();
     }
 
-    // Reset any prior worktree credential helpers first
+    // Reset any prior worktree credential helpers, useHttpPath, and insteadOf/pushInsteadOf rules
     if (!(await this.clearWorktreeCredentialHelpers(cwd))) {
       return failResult();
     }
-
-    // Configure host-scoped HTTPS credential helpers ONLY for non-GitHub origins configured on this member.
-    // Never write a wildcard `credential.helper=""` or override GitHub (`gh auth git-credential`).
-    if (shims.credentialScriptPath) {
-      const helperValue = /\s/.test(shims.credentialScriptPath)
-        ? `!${shellQuoteSingle(shims.credentialScriptPath)}`
-        : shims.credentialScriptPath;
-      const helperKeys = new Set<string>();
-      for (const entry of platforms) {
-        if (!entry.token || this.isGitHubEntry(entry)) {
-          continue;
-        }
-        const parsed = this.resolveEntryEndpoint(entry);
-        if (!parsed || isGitHubHostname(parsed.hostname)) {
-          continue;
-        }
-        helperKeys.add(`credential.${parsed.origin}.helper`);
-        if (parsed.baseUrl !== parsed.origin) {
-          helperKeys.add(`credential.${parsed.baseUrl}.helper`);
-        }
-      }
-      for (const key of helperKeys) {
-        const rReset = await this.runGit(cwd, ["config", "--worktree", "--replace-all", key, ""]);
-        const rAdd = await this.runGit(cwd, ["config", "--worktree", "--add", key, helperValue]);
-        if (!rReset.ok || !rAdd.ok) {
-          return failResult();
-        }
-      }
-    }
-
-    // Reset previous pushInsteadOf rules (including legacy github.com rules), then apply ONLY when explicit non-GitHub Forge host matches an HTTPS-only credential
-    if (!(await this.clearWorktreePushInsteadOf(cwd))) {
+    if (!(await this.clearWorktreeInsteadOf(cwd))) {
       return failResult();
     }
 
-    const sshRemote = originUrl ? parseSshOriginRemote(originUrl) : null;
-    if (sshRemote && !matchedSshKeyPath && !isGitHubHostname(sshRemote.host)) {
-      let httpsBase: string | null = null;
-      for (const entry of platforms) {
-        if (!entry.token || entry.sshKeyPath || this.isGitHubEntry(entry)) {
-          continue;
-        }
-        const parsed = this.resolveEntryEndpoint(entry);
-        if (!parsed || isGitHubHostname(parsed.hostname)) {
-          continue;
-        }
-        if (parsed.hostname === sshRemote.host) {
-          httpsBase = `${parsed.baseUrl}/`;
-          break;
+    // Write static secret-free UDS credential helper + useHttpPath ONLY for matched Gitea endpoints
+    const gitCredUdsPath = shims.credentialScriptPath;
+    if (hasGiteaRemote && gitCredUdsPath && giteaCredentialEndpoints.size > 0) {
+      const helperValue = `!${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(gitCredUdsPath)}`;
+      const helperOrigins = new Set<string>();
+      for (const endpoint of giteaCredentialEndpoints.values()) {
+        helperOrigins.add(endpoint.origin);
+        if (endpoint.baseUrl !== endpoint.origin) {
+          helperOrigins.add(endpoint.baseUrl);
         }
       }
-
-      if (httpsBase) {
-        const configKey = `url.${httpsBase}.pushInsteadOf`;
-        const rScp = await this.runGit(cwd, [
+      for (const scopeUrl of helperOrigins) {
+        const helperKey = `credential.${scopeUrl}.helper`;
+        const useHttpPathKey = `credential.${scopeUrl}.useHttpPath`;
+        const rReset = await this.runGit(cwd, [
           "config",
           "--worktree",
           "--replace-all",
-          configKey,
-          `${sshRemote.user}@${sshRemote.host}:`,
+          helperKey,
+          "",
         ]);
-        const sshPrefix = sshRemote.port
-          ? `ssh://${sshRemote.user}@${sshRemote.host}:${sshRemote.port}/`
-          : `ssh://${sshRemote.user}@${sshRemote.host}/`;
-        const rUrl = await this.runGit(cwd, [
+        const rAdd = await this.runGit(cwd, [
           "config",
           "--worktree",
           "--add",
-          configKey,
-          sshPrefix,
+          helperKey,
+          helperValue,
         ]);
-        if (!rScp.ok || !rUrl.ok) {
+        const rPath = await this.runGit(cwd, ["config", "--worktree", useHttpPathKey, "true"]);
+        if (!rReset.ok || !rAdd.ok || !rPath.ok) {
           return failResult();
         }
+      }
+    }
+
+    // Rewrite Gitea SSH remotes to HTTPS via url.<giteaBaseUrl>/.insteadOf
+    for (const [httpsBase, prefixes] of giteaInsteadOfRules.entries()) {
+      const configKey = `url.${httpsBase}.insteadOf`;
+      let first = true;
+      for (const prefix of prefixes) {
+        const res = first
+          ? await this.runGit(cwd, ["config", "--worktree", "--replace-all", configKey, prefix])
+          : await this.runGit(cwd, ["config", "--worktree", "--add", configKey, prefix]);
+        if (!res.ok) {
+          return failResult();
+        }
+        first = false;
       }
     }
 
     return {
       applied: true,
       isWorktree: info.isWorktree,
-      credentialScriptPath: shims.credentialScriptPath,
+      credentialScriptPath: hasGiteaRemote ? gitCredUdsPath : null,
       teaShimDir: shims.teaShimDir,
     };
   }

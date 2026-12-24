@@ -29,6 +29,7 @@ import {
   recordObservedTurnToolCalls,
 } from "./server/dispatch-guards.js";
 import { GitConfigurator } from "./server/git-configurator.js";
+import { createGiteaLeaseVerifier, GiteaUdsServer } from "./server/gitea-uds-server.js";
 import {
   addWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff,
@@ -39,6 +40,7 @@ import {
   syncHandoffFileMirror,
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
+import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
@@ -947,6 +949,25 @@ export default function contribute(
       usageLedger.registerRepoDirectory(cwd);
     }
   };
+  const hubLeaseBroker = new HubLeaseBroker();
+  const resolveHostHubUrl = (): string | null => {
+    const creds = loadHubCredentials();
+    return creds.ok ? creds.hub.hubUrl : null;
+  };
+  const giteaUdsServer = new GiteaUdsServer({
+    dataDir: secretStore.dataDir,
+    hubLeaseBroker,
+    getRoster: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    getHubUrl: resolveHostHubUrl,
+  });
+  void giteaUdsServer.start().catch((err) => {
+    console.warn("[TeamCollab] Failed to start Gitea UDS credential server:", err);
+  });
+  const giteaLeaseVerifier = createGiteaLeaseVerifier({
+    hubLeaseBroker,
+    getSessionByAgentId: (agentId) => giteaUdsServer.getSessionByAgentId(agentId),
+    getHubUrl: resolveHostHubUrl,
+  });
   const attributionGuard: AttributionGuard = new AttributionGuard({
     secretStore,
     gitConfigurator,
@@ -954,6 +975,11 @@ export default function contribute(
     getSettingsMembers: () => cachedSettings.members,
     onKnownRepoDirectory: (cwd) => trackRepoDir(cwd),
     resolveManagedBotActor: (params) => botRuntime.resolvePermissionActorInfo(params),
+    hubLeaseBroker,
+    giteaUdsServer,
+    giteaLeaseVerifier,
+    getHostId: () => cachedHostId ?? "local",
+    getHubUrl: resolveHostHubUrl,
     onPermissionBlocked: (info) => {
       if (info.requestId) {
         if (blockedPermissionRequestIds.size >= 500) {
@@ -1040,7 +1066,6 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
   });
-  const hubLeaseBroker = new HubLeaseBroker();
   const circuitBreaker = new ProviderCircuitBreaker({
     getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
   });
@@ -1070,7 +1095,10 @@ export default function contribute(
     botStore,
     memoryStore: botMemoryStore,
     secretStore,
+    gitConfigurator,
     hubLeaseBroker,
+    giteaUdsServer,
+    getHubUrl: resolveHostHubUrl,
     modelRouter,
     routingFailover,
     routingEscalation,
@@ -4710,6 +4738,7 @@ export default function contribute(
     clearPendingPermissionsForAgent(agent.id);
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
+    giteaUdsServer.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
     routingFailover.forgetAgent(agent.id);
@@ -4731,6 +4760,7 @@ export default function contribute(
       clearPendingPermissionsForAgent(agent.id);
       triageMonitor.markAgentGone(agent.id);
       attributionGuard.markAgentGone(agent.id);
+      giteaUdsServer.forgetAgent(agent.id);
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
       routingFailover.forgetAgent(agent.id);
@@ -4777,6 +4807,7 @@ export default function contribute(
     botDelegation.dispose();
     botScheduler.dispose();
     botTaskService.dispose();
+    void giteaUdsServer.dispose();
     void hubLeaseBroker.dispose();
     botMemoryStore.close();
     usageLedger.close();

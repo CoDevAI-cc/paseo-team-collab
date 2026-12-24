@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "../server/attribution-guard.js";
 import { buildSshCommand, GitConfigurator } from "../server/git-configurator.js";
-import { computeGtCredentialFileHash } from "../server/host-discovery.js";
 import { SecretStore } from "../server/secret-store.js";
 import { DEFAULT_TEAM_COLLAB_SETTINGS, TEAM_COLLAB_OWNER_META_KEY } from "../shared/contracts.js";
 
@@ -114,7 +113,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     );
   });
 
-  it("configures HTTPS credential.helper + pushInsteadOf in worktree without polluting main checkout or leaking raw tokens into .git", async () => {
+  it("configures static secret-free UDS credential.helper + useHttpPath + url.*.insteadOf in worktree without creating cred-*.sh or leaking raw tokens", async () => {
     const aliceProfile = {
       id: "alice",
       name: "Alice Zhang",
@@ -128,6 +127,24 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       giteaUrl: "https://git.corp.example.com",
       githubToken: "ghp_secret_alice_8888",
     });
+
+    // Seed legacy plaintext files to verify cleanup on configure
+    const legacyCredScript = path.join(dataDir, "bin", "cred-alice.sh");
+    const legacyGtCredFile = path.join(
+      dataDir,
+      "xdg",
+      "alice",
+      "gitea-cli",
+      "credentials",
+      "legacy.json",
+    );
+    const legacyTeaConfig = path.join(dataDir, "xdg", "alice", "tea", "config.yml");
+    fs.mkdirSync(path.dirname(legacyCredScript), { recursive: true });
+    fs.mkdirSync(path.dirname(legacyGtCredFile), { recursive: true });
+    fs.mkdirSync(path.dirname(legacyTeaConfig), { recursive: true });
+    fs.writeFileSync(legacyCredScript, "#!/bin/sh\necho secret\n", { mode: 0o700 });
+    fs.writeFileSync(legacyGtCredFile, JSON.stringify({ access_token: "old" }), { mode: 0o600 });
+    fs.writeFileSync(legacyTeaConfig, "logins:\n- token: old\n", { mode: 0o600 });
 
     const configurator = new GitConfigurator({ secretStore: store });
 
@@ -146,8 +163,18 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       store.getMemberSecrets("alice"),
     );
     expect(wtResult.applied).toBe(true);
-    expect(wtResult.credentialScriptPath).toBe(path.join(dataDir, "bin", "cred-alice.sh"));
+    expect(wtResult.credentialScriptPath).toBe(path.join(dataDir, "bin", "git-cred-uds.mjs"));
     expect(fs.statSync(wtResult.credentialScriptPath!).mode & 0o777).toBe(0o700);
+
+    // Legacy plaintext files & cred-alice.sh were cleaned and never recreated
+    expect(fs.existsSync(legacyCredScript)).toBe(false);
+    expect(fs.existsSync(legacyGtCredFile)).toBe(false);
+    expect(fs.existsSync(legacyTeaConfig)).toBe(false);
+
+    // Static git-cred-uds.mjs contains no memberId or tokens
+    const helperContent = fs.readFileSync(wtResult.credentialScriptPath!, "utf8");
+    expect(helperContent).not.toContain("alice");
+    expect(helperContent).not.toContain("gta_secret_alice_9999");
 
     // Worktree sees Alice's identity while main checkout keeps Repo Default
     expect(git(worktreeDir, ["config", "extensions.worktreeConfig"])).toBe("true");
@@ -158,30 +185,52 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(git(mainRepoDir, ["config", "user.name"])).toBe("Repo Default");
     expect(git(mainRepoDir, ["config", "user.email"])).toBe("default@repo.local");
 
+    // Worktree sets host-scoped helper + useHttpPath=true + url.<base>/.insteadOf and clears core.sshCommand
+    const rawHelperOut = execFileSync(
+      "git",
+      ["config", "--worktree", "--get-all", "credential.https://git.corp.example.com.helper"],
+      {
+        cwd: worktreeDir,
+        encoding: "utf8",
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" },
+      },
+    );
+    const helperEntries = rawHelperOut.replace(/\r?\n$/, "").split(/\r?\n/);
+    expect(helperEntries[0]).toBe("");
+    expect(helperEntries[1]).toContain(path.join(dataDir, "bin", "git-cred-uds.mjs"));
+    expect(
+      git(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
+        "credential.https://git.corp.example.com.useHttpPath",
+      ]),
+    ).toBe("true");
+    expect(() => git(worktreeDir, ["config", "--worktree", "--get", "core.sshCommand"])).toThrow();
+
     // Zero plaintext token inside .git directory (main & worktrees metadata)
     const allGitConfigContent = collectAllFilesContent(path.join(mainRepoDir, ".git"));
     expect(allGitConfigContent).not.toContain("gta_secret_alice_9999");
     expect(allGitConfigContent).not.toContain("ghp_secret_alice_8888");
 
-    // Real git credential fill invokes cred-alice.sh and outputs host-matched credentials
-    const giteaCredOut = git(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=git.corp.example.com\n\n",
+    // GitHub must NOT be served by git-cred-uds.mjs or configured in worktree credential.helper / insteadOf
+    const githubHelperOut = execFileSync(
+      process.execPath,
+      [wtResult.credentialScriptPath!, "get"],
+      {
+        input: "protocol=https\nhost=github.com\n\n",
+        encoding: "utf8",
+      },
     );
-    expect(giteaCredOut).toContain("username=token");
-    expect(giteaCredOut).toContain("password=gta_secret_alice_9999");
-
-    // GitHub must NOT be served by cred-alice.sh or configured in worktree credential.helper / pushInsteadOf
-    const githubHelperOut = execFileSync(wtResult.credentialScriptPath!, ["get"], {
-      input: "protocol=https\nhost=github.com\n\n",
-      encoding: "utf8",
-    });
     expect(githubHelperOut).toBe("");
-    const githubSubdomainHelperOut = execFileSync(wtResult.credentialScriptPath!, ["get"], {
-      input: "protocol=https\nhost=gist.github.com\n\n",
-      encoding: "utf8",
-    });
+    const githubSubdomainHelperOut = execFileSync(
+      process.execPath,
+      [wtResult.credentialScriptPath!, "get"],
+      {
+        input: "protocol=https\nhost=gist.github.com\n\n",
+        encoding: "utf8",
+      },
+    );
     expect(githubSubdomainHelperOut).toBe("");
     expect(() =>
       git(worktreeDir, [
@@ -192,25 +241,33 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       ]),
     ).toThrow();
     expect(
-      git(worktreeDir, ["config", "--worktree", "--get-regexp", "^url\\..*\\.pushinsteadof$"]),
+      git(worktreeDir, ["config", "--worktree", "--get-regexp", "^url\\..*\\.insteadof$"]),
     ).not.toContain("github.com");
 
-    // Rotating token in SecretStore takes effect immediately without rewriting .git
-    store.upsertMember(aliceProfile, { giteaToken: "gta_rotated_alice_7777" });
-    const rotatedCredOut = git(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=git.corp.example.com\n\n",
+    // SSH origin remote is rewritten to HTTPS (both fetch & push) via url.*.insteadOf inside worktree, untouched in main checkout
+    expect(git(worktreeDir, ["remote", "get-url", "origin"])).toBe(
+      "https://git.corp.example.com/team/demo.git",
     );
-    expect(rotatedCredOut).toContain("password=gta_rotated_alice_7777");
-
-    // SSH origin remote is rewritten to HTTPS push URL inside worktree, untouched in main checkout
     expect(git(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
       "https://git.corp.example.com/team/demo.git",
     );
     expect(git(mainRepoDir, ["remote", "get-url", "--push", "origin"])).toBe(
       "git@git.corp.example.com:team/demo.git",
     );
+
+    // clearOwnerFromWorktree removes useHttpPath and url.*.insteadOf cleanly
+    expect(await configurator.clearOwnerFromWorktree(worktreeDir)).toBe(true);
+    expect(() =>
+      git(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
+        "credential.https://git.corp.example.com.useHttpPath",
+      ]),
+    ).toThrow();
+    expect(() =>
+      git(worktreeDir, ["config", "--worktree", "--get-regexp", "^url\\..*\\.insteadof$"]),
+    ).toThrow();
   });
 
   it("overwrites worktree config cleanly on member handoff from HTTPS token user to SSH key user", async () => {
@@ -262,7 +319,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     );
   });
 
-  it("generates isolated tea config (0600) and tea shim (0700) using fallback Gitea URL from host tea config", () => {
+  it("generates zero-disk tea/gt UDS shims (0700) without writing tea/config.yml plaintext tokens and still resolves fallback Gitea URL", () => {
     const fakeHostTeaConfig = path.join(tempRoot, "host-tea-config.yml");
     fs.writeFileSync(
       fakeHostTeaConfig,
@@ -301,20 +358,25 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       realTeaBin: fakeRealTea,
     });
 
-    const shims = configurator.ensureMemberShims(eve, store.getMemberSecrets("eve"));
-    expect(shims.teaConfigPath).toBe(path.join(dataDir, "xdg", "eve", "tea", "config.yml"));
-    expect(shims.teaShimDir).toBe(path.join(dataDir, "shims", "eve"));
+    expect(configurator.resolveEffectiveGiteaUrl(null, "gitea")).toBe(
+      "https://primary.gitea.local",
+    );
 
-    expect(fs.statSync(shims.teaConfigPath!).mode & 0o777).toBe(0o600);
+    const shims = configurator.ensureMemberShims(eve, store.getMemberSecrets("eve"));
+    expect(shims.teaConfigPath).toBeNull();
+    expect(shims.gtConfigDir).toBeNull();
+    expect(shims.teaShimDir).toBe(path.join(dataDir, "shims", "eve"));
+    expect(fs.existsSync(path.join(dataDir, "xdg", "eve", "tea", "config.yml"))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, "bin", "cred-eve.sh"))).toBe(false);
+
     const teaShimBin = path.join(shims.teaShimDir!, "tea");
     expect(fs.statSync(teaShimBin).mode & 0o777).toBe(0o700);
+    expect(fs.readFileSync(teaShimBin, "utf8")).not.toContain("gta_eve_token_5555");
 
-    const yamlContent = fs.readFileSync(shims.teaConfigPath!, "utf8");
-    expect(yamlContent).toContain("https://primary.gitea.local");
-    expect(yamlContent).toContain("gta_eve_token_5555");
-
-    const shimExecOutput = execFileSync(teaShimBin, ["pr", "list"], { encoding: "utf8" }).trim();
-    expect(shimExecOutput).toBe(`XDG=${path.join(dataDir, "xdg", "eve")} ARGS=pr list`);
+    // Running tea shim without an active UDS lease fails closed with exit 1
+    expect(() =>
+      execFileSync(teaShimBin, ["pr", "list"], { encoding: "utf8", stdio: "pipe" }),
+    ).toThrow();
   });
 
   it("blocks path traversal in ensureMemberShims and removeMemberShims", () => {
@@ -338,7 +400,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(fs.existsSync(sentinelFile)).toBe(true);
   });
 
-  it("refuses to leak giteaToken to unconfigured hosts when giteaUrl is unknown and enforces exact host:port matching", async () => {
+  it("never creates cred-mallory.sh or leaks giteaToken to unconfigured hosts when giteaUrl is unknown", async () => {
     const configurator = new GitConfigurator({
       secretStore: store,
       hostTeaConfigPaths: [], // No host tea config either
@@ -361,37 +423,30 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       store.getMemberSecrets("mallory"),
     );
 
-    // Must NOT rewrite SSH origin when giteaUrl is unknown
+    // Must NOT rewrite SSH origin when giteaUrl is unknown and host is not in giteaStrictHosts
     expect(git(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
       "git@git.corp.example.com:team/demo.git",
     );
 
-    // Direct execution of cred-mallory.sh against arbitrary host must NOT output password
-    const credScript = path.join(dataDir, "bin", "cred-mallory.sh");
-    const unknownHostOut = execFileSync(credScript, ["get"], {
-      input: "protocol=https\nhost=attacker.invalid\n\n",
-      encoding: "utf8",
-    });
-    expect(unknownHostOut).not.toContain("gta_mallory_secret_9999");
+    // cred-mallory.sh is NEVER created
+    expect(fs.existsSync(path.join(dataDir, "bin", "cred-mallory.sh"))).toBe(false);
 
-    // When configured with explicit custom port https://git.corp.example.com:3443, default port 443 must not match
-    store.upsertMember(mallory, {
-      giteaToken: "gta_mallory_secret_9999",
-      giteaUrl: "https://git.corp.example.com:3443",
-    });
-    configurator.ensureMemberShims(mallory, store.getMemberSecrets("mallory"));
-
-    const wrongPortOut = execFileSync(credScript, ["get"], {
-      input: "protocol=https\nhost=git.corp.example.com\n\n",
-      encoding: "utf8",
-    });
-    expect(wrongPortOut).not.toContain("gta_mallory_secret_9999");
-
-    const exactPortOut = execFileSync(credScript, ["get"], {
-      input: "protocol=https\nhost=git.corp.example.com:3443\n\n",
-      encoding: "utf8",
-    });
-    expect(exactPortOut).toContain("password=gta_mallory_secret_9999");
+    // Static git-cred-uds.mjs fails closed without UDS session IPC and never leaks any token
+    const udsHelper = path.join(dataDir, "bin", "git-cred-uds.mjs");
+    expect(fs.existsSync(udsHelper)).toBe(true);
+    let errOutput = "";
+    try {
+      execFileSync(process.execPath, [udsHelper, "get"], {
+        input: "protocol=https\nhost=attacker.invalid\n\n",
+        encoding: "utf8",
+        stdio: "pipe",
+      });
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string };
+      errOutput = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+    }
+    expect(errOutput).not.toContain("gta_mallory_secret_9999");
+    expect(errOutput).toContain("MISSING_SESSION_IPC");
   });
 
   it("preserves custom SSH user and Gitea subpath in pushInsteadOf, cleans main checkout worktree config, and reports git failures", async () => {
@@ -451,41 +506,11 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     }
   });
 
-  it("outputs oauth2/username for gitlab and gitUsername for generic providers (e.g. Gitee), skips tea shims for non-gitea providers, and injects GITLAB_TOKEN / GITLAB_HOST / GITHUB_TOKEN on session open", async () => {
+  it("preserves GitLab/GitHub session env injection without creating cred-*.sh or plaintext tea/gt config files", async () => {
     const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
 
-    // 1. GitLab member without username -> cred-helper outputs username=oauth2, no tea shim created
-    const gitlabNoUser = store.upsertMember(
-      {
-        id: "gl-anon",
-        name: "GitLab Anon",
-        email: "anon@gitlab.example.com",
-        gitProvider: "gitlab",
-        enabled: true,
-      },
-      {
-        gitProvider: "gitlab",
-        httpServerUrl: "https://gitlab.corp.example.com",
-        httpToken: "glpat_secret_token_1111",
-      },
-    );
-    const glAnonShims = configurator.ensureMemberShims(
-      gitlabNoUser,
-      store.getMemberSecrets("gl-anon"),
-    );
-    expect(glAnonShims.credentialScriptPath).toBeTruthy();
-    expect(glAnonShims.teaShimDir).toBeNull();
-    expect(glAnonShims.teaConfigPath).toBeNull();
-
-    const glAnonCredOut = execFileSync(glAnonShims.credentialScriptPath!, ["get"], {
-      input: "protocol=https\nhost=gitlab.corp.example.com\n\n",
-      encoding: "utf8",
-    });
-    expect(glAnonCredOut).toContain("username=oauth2");
-    expect(glAnonCredOut).toContain("password=glpat_secret_token_1111");
-
-    // 2. GitLab member WITH gitUsername -> cred-helper outputs username=<gitUsername>
-    const gitlabWithUser = store.upsertMember(
+    // 1. GitLab member creates zero plaintext cred-*.sh or tea/config.yml
+    const gitlabUser = store.upsertMember(
       {
         id: "gl-user",
         name: "GitLab User",
@@ -501,45 +526,15 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       },
     );
     const glUserShims = configurator.ensureMemberShims(
-      gitlabWithUser,
+      gitlabUser,
       store.getMemberSecrets("gl-user"),
     );
-    const glUserCredOut = execFileSync(glUserShims.credentialScriptPath!, ["get"], {
-      input: "protocol=https\nhost=gitlab.corp.example.com\n\n",
-      encoding: "utf8",
-    });
-    expect(glUserCredOut).toContain("username=alice_gitlab");
-    expect(glUserCredOut).toContain("password=glpat_secret_token_2222");
+    expect(glUserShims.credentialScriptPath).toBe(path.join(dataDir, "bin", "git-cred-uds.mjs"));
+    expect(glUserShims.teaConfigPath).toBeNull();
+    expect(glUserShims.gtConfigDir).toBeNull();
+    expect(fs.existsSync(path.join(dataDir, "bin", "cred-gl-user.sh"))).toBe(false);
 
-    // 3. Generic Git (Gitee) member WITH gitUsername -> cred-helper outputs username=<gitUsername>, no tea shim
-    const giteeMember = store.upsertMember(
-      {
-        id: "gitee-dev",
-        name: "Gitee Developer",
-        email: "dev@gitee.example.com",
-        gitProvider: "generic",
-        gitUsername: "jerry_gitee",
-        enabled: true,
-      },
-      {
-        gitProvider: "generic",
-        httpServerUrl: "https://gitee.com",
-        httpToken: "gitee_pat_secret_3333",
-      },
-    );
-    const giteeShims = configurator.ensureMemberShims(
-      giteeMember,
-      store.getMemberSecrets("gitee-dev"),
-    );
-    expect(giteeShims.teaShimDir).toBeNull();
-    const giteeCredOut = execFileSync(giteeShims.credentialScriptPath!, ["get"], {
-      input: "protocol=https\nhost=gitee.com\n\n",
-      encoding: "utf8",
-    });
-    expect(giteeCredOut).toContain("username=jerry_gitee");
-    expect(giteeCredOut).toContain("password=gitee_pat_secret_3333");
-
-    // 4. Verify AttributionGuard.handleAgentOpenBefore injects GITLAB_TOKEN / GITLAB_HOST for GitLab
+    // 2. Verify AttributionGuard.handleAgentOpenBefore injects GITLAB_TOKEN / GITLAB_HOST for GitLab
     const guard = new AttributionGuard({
       secretStore: store,
       gitConfigurator: configurator,
@@ -589,8 +584,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(openedGitlab?.env.GITEA_TOKEN).toBeUndefined();
     expect(openedGitlab?.env.PATH).toBe("/usr/bin:/bin");
 
-    // 5. [HIGH-1] GitLab member with httpServerUrl: null falls back to https://gitlab.com for cred-helper and pushInsteadOf
-    git(mainRepoDir, ["remote", "set-url", "origin", "git@gitlab.com:team/cloud-repo.git"]);
+    // 3. GitLab member with httpServerUrl: null resolves default https://gitlab.com
     const gitlabNullUrl = store.upsertMember(
       {
         id: "gl-cloud",
@@ -608,23 +602,6 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     );
     expect(gitlabNullUrl.credentials.httpServerUrl).toBe("https://gitlab.com");
     expect(configurator.resolveEffectiveGiteaUrl(null, "gitlab")).toBe("https://gitlab.com");
-
-    const glCloudApply = await configurator.applyOwnerToWorktree(
-      worktreeDir,
-      gitlabNullUrl,
-      store.getMemberSecrets("gl-cloud"),
-    );
-    expect(glCloudApply.applied).toBe(true);
-    expect(git(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
-      "https://gitlab.com/team/cloud-repo.git",
-    );
-    const glCloudCredOut = git(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=gitlab.com\n\n",
-    );
-    expect(glCloudCredOut).toContain("username=cloud_gl_user");
-    expect(glCloudCredOut).toContain("password=glpat_cloud_null_url_9999");
   });
 
   it("scopes worktree credential helpers strictly to configured hosts without breaking unconfigured host helpers, and supports per-member multi-platform credentials + per-host SSH keys", async () => {
@@ -690,13 +667,23 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       gitWithHome(worktreeDir, ["config", "--worktree", "--get", "credential.helper"]),
     ).toThrow();
 
-    // Gitea host uses jerry's Gitea token
-    const giteaOut = gitWithHome(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=git.corp.example.com\n\n",
-    );
-    expect(giteaOut).toContain("password=gta_jerry_only_1111");
+    // Gitea host points to static UDS helper with useHttpPath=true (zero plaintext token on disk)
+    expect(
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get-all",
+        "credential.https://git.corp.example.com.helper",
+      ]),
+    ).toContain("git-cred-uds.mjs");
+    expect(
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
+        "credential.https://git.corp.example.com.useHttpPath",
+      ]),
+    ).toBe("true");
 
     // Unconfigured GitHub host cleanly preserves host's gh credential helper!
     const hostGhOut = gitWithHome(
@@ -749,7 +736,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       store.getMemberSecrets("jerry"),
     );
 
-    // On Gitea repo: Gitea uses HTTPS token + pushInsteadOf, and does NOT apply GitHub's SSH key
+    // On Gitea repo: Gitea uses HTTPS UDS helper + url.*.insteadOf, and clears core.sshCommand
     expect(() =>
       gitWithHome(worktreeDir, ["config", "--worktree", "--get", "core.sshCommand"]),
     ).toThrow();
@@ -757,7 +744,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       "https://git.corp.example.com/team/demo.git",
     );
 
-    // GitHub host preserves host's gh auth git-credential (cred-jerry.sh is NOT injected for github.com)
+    // GitHub host preserves host's gh auth git-credential (never injected for github.com)
     const boundGhOut = gitWithHome(
       worktreeDir,
       ["credential", "fill"],
@@ -774,15 +761,6 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       ]),
     ).toThrow();
 
-    // GitLab host uses @jerry's GitLab token + username
-    const boundGlOut = gitWithHome(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=gitlab.corp.local\n\n",
-    );
-    expect(boundGlOut).toContain("username=jerry_gl");
-    expect(boundGlOut).toContain("password=glpat_jerry_3333");
-
     // On a GitHub repo worktree: GitHub's SSH key IS applied automatically
     gitWithHome(mainRepoDir, ["remote", "set-url", "origin", "git@github.com:goodideal/paseo.git"]);
     await configurator.applyOwnerToWorktree(
@@ -794,7 +772,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       `ssh -i '${ghSshKey}' -o IdentitiesOnly=yes`,
     );
 
-    // 3. Session open injects ALL configured platform tokens simultaneously + repo-matched GIT_SSH_COMMAND
+    // 3. Session open injects GitHub/GitLab tokens + repo-matched GitHub GIT_SSH_COMMAND, NEVER GITEA_TOKEN
     const guard = new AttributionGuard({
       secretStore: store,
       gitConfigurator: configurator,
@@ -838,13 +816,14 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     const opened = await guard.handleAgentOpenBefore({ request: openReq }, dummyCtx);
     expect(opened?.env).toMatchObject({
       TEAM_COLLAB_OWNER_ID: "jerry",
-      GITEA_TOKEN: "gta_jerry_only_1111",
       GH_TOKEN: "gho_goodideal_member_2222",
       GITHUB_TOKEN: "gho_goodideal_member_2222",
       GITLAB_TOKEN: "glpat_jerry_3333",
       GITLAB_HOST: "https://gitlab.corp.local",
       GIT_SSH_COMMAND: `ssh -i '${ghSshKey}' -o IdentitiesOnly=yes`,
     });
+    expect(opened?.env.GITEA_TOKEN).toBeUndefined();
+    expect(opened?.env.GITEA_INSTANCE_URL).toBeUndefined();
 
     // 4. A Gitea SSH-only credential with omitted serverUrl whose endpoint resolves via host tea/config.yml
     // must NOT leak its SSH key onto an unrelated github.com repository
@@ -1036,150 +1015,36 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     const shims = configurator.ensureMemberShims(frank, store.getMemberSecrets("frank"));
     const expectedGtDir = path.join(dataDir, "xdg", "frank", "gitea-cli");
     const expectedCredDir = path.join(expectedGtDir, "credentials");
-    expect(shims.gtConfigDir).toBe(expectedGtDir);
+    expect(shims.gtConfigDir).toBeNull();
     expect(shims.cliShimDir).toBe(path.join(dataDir, "shims", "frank"));
     expect(shims.gtShimBin).toBe(path.join(dataDir, "shims", "frank", "gt"));
-    expect(fs.statSync(expectedGtDir).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(path.join(expectedGtDir, "config.yml")).mode & 0o777).toBe(0o600);
-    expect(fs.statSync(path.join(expectedGtDir, "hosts.yml")).mode & 0o777).toBe(0o600);
     expect(fs.statSync(shims.gtShimBin!).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(dataDir, "bin", "gitea-cli-uds.mjs")).mode & 0o777).toBe(0o700);
 
-    const primaryHash = computeGtCredentialFileHash("https://primary.gt.local", "frank");
-    const secondaryHash = computeGtCredentialFileHash("https://secondary.gt.local/sub", "frank2");
-    expect(fs.statSync(path.join(expectedCredDir, `${primaryHash}.json`)).mode & 0o777).toBe(0o600);
-    expect(
-      JSON.parse(fs.readFileSync(path.join(expectedCredDir, `${primaryHash}.json`), "utf8")),
-    ).toEqual({ access_token: "gta_frank_primary_1111" });
-    expect(
-      JSON.parse(fs.readFileSync(path.join(expectedCredDir, `${secondaryHash}.json`), "utf8")),
-    ).toEqual({ access_token: "gta_frank_secondary_2222" });
+    // Zero plaintext credentials JSON or config.yml written under xdg/frank/gitea-cli
+    expect(fs.existsSync(path.join(expectedGtDir, "config.yml"))).toBe(false);
+    expect(fs.existsSync(path.join(expectedGtDir, "hosts.yml"))).toBe(false);
+    expect(fs.existsSync(expectedCredDir)).toBe(false);
 
-    // Same host keeps env vars set
-    const sameHostOut = execFileSync(
-      shims.gtShimBin!,
-      ["--host", "https://primary.gt.local", "api", "user"],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          GITEA_TOKEN: "gta_frank_primary_1111",
-          GITEA_INSTANCE_URL: "https://primary.gt.local",
-          GITEA_CLI_HOST: "https://primary.gt.local",
-        },
-      },
-    ).trim();
-    expect(sameHostOut).toBe(
-      `CFG=${expectedGtDir} TOK=SET INST=SET HOST=SET ARGS=--host https://primary.gt.local api user`,
-    );
-
-    // Secondary --host truly UNSETS (not empty string!) conflicting vars
-    const diffHostOut = execFileSync(
-      shims.gtShimBin!,
-      ["--host", "https://secondary.gt.local/sub", "api", "user"],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          GITEA_TOKEN: "gta_frank_primary_1111",
-          GITEA_INSTANCE_URL: "https://primary.gt.local",
-          GITEA_CLI_HOST: "https://primary.gt.local",
-        },
-      },
-    ).trim();
-    expect(diffHostOut).toBe(
-      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=--host https://secondary.gt.local/sub api user`,
-    );
-
-    // Foreign -R host/owner/repo also truly UNSETS conflicting vars
-    const diffRepoOut = execFileSync(
-      shims.gtShimBin!,
-      ["pr", "list", "-R", "secondary.gt.local/sub/org/repo"],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          GITEA_TOKEN: "gta_frank_primary_1111",
-          GITEA_INSTANCE_URL: "https://primary.gt.local",
-          GITEA_CLI_HOST: "https://primary.gt.local",
-        },
-      },
-    ).trim();
-    expect(diffRepoOut).toBe(
-      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -R secondary.gt.local/sub/org/repo`,
-    );
-
-    // Attached no-space -R<host/owner/repo> also unsets foreign host and preserves same host
-    const diffAttachedRepoOut = execFileSync(
-      shims.gtShimBin!,
-      ["pr", "list", "-Rsecondary.gt.local/sub/org/repo"],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          GITEA_TOKEN: "gta_frank_primary_1111",
-          GITEA_INSTANCE_URL: "https://primary.gt.local",
-          GITEA_CLI_HOST: "https://primary.gt.local",
-        },
-      },
-    ).trim();
-    expect(diffAttachedRepoOut).toBe(
-      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -Rsecondary.gt.local/sub/org/repo`,
-    );
-
-    const sameAttachedRepoOut = execFileSync(
-      shims.gtShimBin!,
-      ["pr", "list", "-Rprimary.gt.local/org/repo"],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          GITEA_TOKEN: "gta_frank_primary_1111",
-          GITEA_INSTANCE_URL: "https://primary.gt.local",
-          GITEA_CLI_HOST: "https://primary.gt.local",
-        },
-      },
-    ).trim();
-    expect(sameAttachedRepoOut).toBe(
-      `CFG=${expectedGtDir} TOK=SET INST=SET HOST=SET ARGS=pr list -Rprimary.gt.local/org/repo`,
-    );
-
-    // 2. Removing secondary instance prunes its stale credentials/<hash>.json file
-    store.upsertMember(frank, {
-      platformCredentials: [
-        {
-          id: "gitea-primary",
-          provider: "gitea",
-          serverUrl: "https://primary.gt.local",
-          username: "frank",
-          token: "gta_frank_primary_1111",
-        },
-      ],
+    // Pre-existing legacy plaintext credential files are cleaned when ensureMemberShims runs
+    fs.mkdirSync(expectedCredDir, { recursive: true });
+    fs.writeFileSync(path.join(expectedCredDir, "stale.json"), '{"access_token":"old"}', {
+      mode: 0o600,
     });
     configurator.ensureMemberShims(frank, store.getMemberSecrets("frank"));
-    expect(fs.readdirSync(expectedCredDir)).toEqual([`${primaryHash}.json`]);
+    expect(fs.readdirSync(expectedCredDir)).toEqual([]);
 
-    // 3. Non-Gitea member skips both gt and tea shims
-    const gitlabOnly = {
-      id: "gina",
-      name: "Gina",
-      email: "gina@gitlab.local",
-      gitProvider: "gitlab" as const,
-      enabled: true,
-    };
-    store.upsertMember(gitlabOnly, {
-      platformCredentials: [
-        {
-          provider: "gitlab",
-          serverUrl: "https://gitlab.local",
-          token: "glpat_gina_1234",
-        },
-      ],
-    });
-    const gitlabShims = configurator.ensureMemberShims(gitlabOnly, store.getMemberSecrets("gina"));
-    expect(gitlabShims.gtShimBin).toBeNull();
-    expect(gitlabShims.gtConfigDir).toBeNull();
-    expect(gitlabShims.cliShimDir).toBeNull();
-    expect(gitlabShims.teaShimDir).toBeNull();
+    // --config flag is blocked immediately by gt shim with exit 1
+    let configBlockStderr = "";
+    try {
+      execFileSync(shims.gtShimBin!, ["--config", "/tmp/evil.yml", "pr", "list"], {
+        encoding: "utf8",
+        stdio: "pipe",
+      });
+    } catch (err) {
+      configBlockStderr = String((err as { stderr?: string }).stderr ?? "");
+    }
+    expect(configBlockStderr).toContain("FORBIDDEN_CONFIG_FLAG");
   });
 
   it("lists all configured remote URLs across main checkout and linked worktree with mtime/size-based caching", async () => {
@@ -1380,45 +1245,54 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       },
     );
 
-    // Even if someone passes an explicit github.com remote with dual member, no github pushInsteadOf is written
+    // Even if someone passes an explicit github.com remote with dual member, no github helper/useHttpPath/insteadOf is written
     const dualOnGithub = await configurator.applyOwnerToWorktree(
       worktreeDir,
       dualMember,
       store.getMemberSecrets("dual"),
     );
     expect(dualOnGithub.applied).toBe(true);
-    expect(dualOnGithub.credentialScriptPath).toBe(path.join(dataDir, "bin", "cred-dual.sh"));
+    expect(dualOnGithub.credentialScriptPath).toBeNull();
+    expect(fs.existsSync(path.join(dataDir, "bin", "cred-dual.sh"))).toBe(false);
     expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
       "git@github.com:goodideal/demo.git",
     );
+    const udsHelperPath = path.join(dataDir, "bin", "git-cred-uds.mjs");
     expect(
-      execFileSync(dualOnGithub.credentialScriptPath!, ["get"], {
+      execFileSync(process.execPath, [udsHelperPath, "get"], {
         input: "protocol=https\nhost=github.com\n\n",
         encoding: "utf8",
       }),
     ).toBe("");
     expect(
-      execFileSync(dualOnGithub.credentialScriptPath!, ["get"], {
+      execFileSync(process.execPath, [udsHelperPath, "get"], {
         input: "protocol=https\nhost=api.github.com\n\n",
         encoding: "utf8",
       }),
     ).toBe("");
 
-    // Switch origin to Gitea SSH remote -> Gitea gets cred-dual.sh + pushInsteadOf
+    // Switch origin to Gitea SSH remote -> Gitea gets static git-cred-uds.mjs + useHttpPath + url.*.insteadOf
     gitWithHome(mainRepoDir, ["remote", "set-url", "origin", "git@git.ezcloud.cc:team/demo.git"]);
-    await configurator.applyOwnerToWorktree(
+    const dualOnGitea = await configurator.applyOwnerToWorktree(
       worktreeDir,
       dualMember,
       store.getMemberSecrets("dual"),
     );
+    expect(dualOnGitea.applied).toBe(true);
+    expect(dualOnGitea.credentialScriptPath).toBe(udsHelperPath);
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "origin"])).toBe(
+      "https://git.ezcloud.cc/team/demo.git",
+    );
     expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
       "https://git.ezcloud.cc/team/demo.git",
     );
-    const ezcloudFill = gitWithHome(
-      worktreeDir,
-      ["credential", "fill"],
-      "protocol=https\nhost=git.ezcloud.cc\n\n",
-    );
-    expect(ezcloudFill).toContain("password=gta_ezcloud_token_5678");
+    expect(
+      gitWithHome(worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
+        "credential.https://git.ezcloud.cc.useHttpPath",
+      ]),
+    ).toBe("true");
   });
 });
