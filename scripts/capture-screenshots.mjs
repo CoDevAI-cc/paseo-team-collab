@@ -120,6 +120,27 @@ async function prepareBotLearningConflictShot() {
   await new Promise((resolve) => setTimeout(resolve, 200));
 }
 
+async function prepareBotLearningRollbackConflictShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const openSkill = document.querySelector(
+    '[data-testid="bot-learning-history-open-hist-acme-skill-1"]',
+  );
+  if (openSkill && typeof openSkill.click === "function") {
+    openSkill.click();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const rollbackBtn = document.querySelector('[data-testid="bot-learning-rollback-btn"]');
+  if (rollbackBtn && typeof rollbackBtn.click === "function") {
+    rollbackBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const confirmBtn = document.querySelector('[data-testid="bot-learning-rollback-confirm-btn"]');
+  if (confirmBtn && typeof confirmBtn.click === "function") {
+    confirmBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 async function prepareModelRoutingSettingsShot() {
   await new Promise((resolve) => setTimeout(resolve, 250));
   const toggle = document.querySelector('[data-testid="settings-model-routing-toggle"]');
@@ -269,6 +290,31 @@ const VERIFY_SHOTS = [
   {
     query: "view=bot-learning&compact=1&lang=zh-CN",
     file: "bot-learning-compact-zh.png",
+    width: 390,
+    height: 844,
+  },
+  {
+    query: "view=bot-learning&mode=history",
+    file: "bot-learning-history-dark.png",
+    width: 1080,
+    height: 860,
+  },
+  {
+    query: "view=bot-learning&mode=history&theme=light",
+    file: "bot-learning-history-light.png",
+    width: 1080,
+    height: 860,
+  },
+  {
+    query: "view=bot-learning&mode=history&proposalId=hist-acme-skill-1",
+    file: "bot-learning-rollback-conflict-dark.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningRollbackConflictShot,
+  },
+  {
+    query: "view=bot-learning&mode=history&compact=1&lang=zh-CN",
+    file: "bot-learning-history-compact-zh.png",
     width: 390,
     height: 844,
   },

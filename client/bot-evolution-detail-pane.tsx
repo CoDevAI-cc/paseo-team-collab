@@ -89,7 +89,7 @@ export function resolveEvolutionTargetLabel(
   }
 }
 
-function formatShortTimestamp(iso: string): string {
+export function formatShortTimestamp(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
   const d = new Date(ms);
@@ -98,6 +98,100 @@ function formatShortTimestamp(iso: string): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const min = String(d.getMinutes()).padStart(2, "0");
   return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export interface EvolutionDiffLinesViewProps {
+  theme: PluginTheme;
+  testIdPrefix: string;
+  proposalId: string;
+  diffLines: ReturnType<typeof computeProposalLineDiff>;
+  emptyCurrentHint?: string | null;
+  monoFont?: string;
+}
+
+export function EvolutionDiffLinesView({
+  theme,
+  testIdPrefix,
+  proposalId,
+  diffLines,
+  emptyCurrentHint,
+  monoFont,
+}: EvolutionDiffLinesViewProps) {
+  const { t } = useTeamCollabTranslation();
+  const resolvedMonoFont =
+    monoFont ??
+    Platform.select({
+      ios: "Menlo",
+      android: "monospace",
+      default: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    });
+
+  return (
+    <View
+      testID={`${testIdPrefix}-${proposalId}`}
+      style={[
+        styles.diffContainer,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+        },
+      ]}
+    >
+      {emptyCurrentHint ? (
+        <Text style={[styles.diffHint, { color: theme.colors.foregroundMuted }]}>
+          {emptyCurrentHint}
+        </Text>
+      ) : null}
+      {diffLines.map((line, idx) => {
+        if (line.kind === "ellipsis") {
+          return (
+            <Text
+              key={`el-${idx}`}
+              style={[styles.diffEllipsis, { color: theme.colors.foregroundMuted }]}
+            >
+              {t("bots.learningDiffHiddenLines", { count: line.hiddenCount })}
+            </Text>
+          );
+        }
+        let prefix = " ";
+        let gutterColor = theme.colors.foregroundMuted;
+        let contentColor = theme.colors.foregroundMuted;
+        let bg: string | undefined;
+        if (line.kind === "add") {
+          prefix = "+";
+          gutterColor = theme.colors.statusSuccess;
+          contentColor = theme.colors.foreground;
+          bg = withColorAlpha(theme.colors.statusSuccess, 0.08);
+        } else if (line.kind === "remove") {
+          prefix = "-";
+          gutterColor = theme.colors.statusDanger;
+          contentColor = theme.colors.foreground;
+          bg = withColorAlpha(theme.colors.statusDanger, 0.08);
+        }
+        return (
+          <View
+            key={`${line.kind}-${idx}`}
+            testID={`evolution-diff-line-${proposalId}-${idx}`}
+            style={[styles.diffLineRow, bg ? { backgroundColor: bg } : null]}
+          >
+            <Text
+              testID={`evolution-diff-gutter-${proposalId}-${idx}`}
+              style={[styles.diffGutter, { color: gutterColor, fontFamily: resolvedMonoFont }]}
+            >
+              {prefix}
+            </Text>
+            <Text
+              selectable
+              testID={`evolution-diff-text-${proposalId}-${idx}`}
+              style={[styles.diffContent, { color: contentColor, fontFamily: resolvedMonoFont }]}
+            >
+              {formatProposalDiffLineText(line)}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
 }
 
 export function BotEvolutionDetailPane({
@@ -158,70 +252,14 @@ export function BotEvolutionDetailPane({
   );
 
   const renderDiffLines = (testIdPrefix: string) => (
-    <View
-      testID={`${testIdPrefix}-${item.proposalId}`}
-      style={[
-        styles.diffContainer,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
-    >
-      {item.currentMarkdown.length === 0 ? (
-        <Text style={[styles.diffHint, { color: theme.colors.foregroundMuted }]}>
-          {t("bots.learningNewFileHint")}
-        </Text>
-      ) : null}
-      {diffLines.map((line, idx) => {
-        if (line.kind === "ellipsis") {
-          return (
-            <Text
-              key={`el-${idx}`}
-              style={[styles.diffEllipsis, { color: theme.colors.foregroundMuted }]}
-            >
-              {t("bots.learningDiffHiddenLines", { count: line.hiddenCount })}
-            </Text>
-          );
-        }
-        let prefix = " ";
-        let gutterColor = theme.colors.foregroundMuted;
-        let contentColor = theme.colors.foregroundMuted;
-        let bg: string | undefined;
-        if (line.kind === "add") {
-          prefix = "+";
-          gutterColor = theme.colors.statusSuccess;
-          contentColor = theme.colors.foreground;
-          bg = withColorAlpha(theme.colors.statusSuccess, 0.08);
-        } else if (line.kind === "remove") {
-          prefix = "-";
-          gutterColor = theme.colors.statusDanger;
-          contentColor = theme.colors.foreground;
-          bg = withColorAlpha(theme.colors.statusDanger, 0.08);
-        }
-        return (
-          <View
-            key={`${line.kind}-${idx}`}
-            testID={`evolution-diff-line-${item.proposalId}-${idx}`}
-            style={[styles.diffLineRow, bg ? { backgroundColor: bg } : null]}
-          >
-            <Text
-              testID={`evolution-diff-gutter-${item.proposalId}-${idx}`}
-              style={[styles.diffGutter, { color: gutterColor, fontFamily: monoFont }]}
-            >
-              {prefix}
-            </Text>
-            <Text
-              selectable
-              testID={`evolution-diff-text-${item.proposalId}-${idx}`}
-              style={[styles.diffContent, { color: contentColor, fontFamily: monoFont }]}
-            >
-              {formatProposalDiffLineText(line)}
-            </Text>
-          </View>
-        );
-      })}
-    </View>
+    <EvolutionDiffLinesView
+      theme={theme}
+      testIdPrefix={testIdPrefix}
+      proposalId={item.proposalId}
+      diffLines={diffLines}
+      emptyCurrentHint={item.currentMarkdown.length === 0 ? t("bots.learningNewFileHint") : null}
+      monoFont={monoFont}
+    />
   );
 
   const hasSourceTrace = Boolean(item.sourceThreadId || item.sourceTaskId || item.sourceAgentId);

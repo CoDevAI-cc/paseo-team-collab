@@ -32,10 +32,14 @@ import type {
   TeamCollabBotsEvolutionBatchAcceptOutput,
   TeamCollabBotsEvolutionBatchDecideInput,
   TeamCollabBotsEvolutionBatchDecideOutput,
+  TeamCollabBotsEvolutionListHistoryInput,
+  TeamCollabBotsEvolutionListHistoryOutput,
   TeamCollabBotsEvolutionListPendingInput,
   TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabBotsEvolutionResolveInput,
   TeamCollabBotsEvolutionResolveOutput,
+  TeamCollabBotsEvolutionRollbackInput,
+  TeamCollabBotsEvolutionRollbackOutput,
   TeamCollabBotsHubBlueprintApplyInput,
   TeamCollabBotsHubBlueprintApplyOutput,
   TeamCollabBotsHubBlueprintPreviewInput,
@@ -415,6 +419,12 @@ export interface TeamCollabHostEntry {
   listPendingBotEvolutions?(
     input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
   ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  listBotEvolutionHistory?(
+    input?: Partial<TeamCollabBotsEvolutionListHistoryInput>,
+  ): Promise<TeamCollabBotsEvolutionListHistoryOutput>;
+  rollbackBotEvolution?(
+    input: TeamCollabBotsEvolutionRollbackInput,
+  ): Promise<TeamCollabBotsEvolutionRollbackOutput>;
   batchAcceptBotEvolutions?(
     input: TeamCollabBotsEvolutionBatchAcceptInput,
   ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
@@ -450,6 +460,7 @@ export interface TeamCollabHostEntry {
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
     proposalId?: string | null;
+    mode?: "pending" | "history";
   }): void;
   openBotTasks?(params?: {
     hostId?: string | null;
@@ -682,6 +693,12 @@ export interface RegisterTeamCollabHostInput {
   listPendingBotEvolutions?(
     input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
   ): Promise<TeamCollabBotsEvolutionListPendingOutput>;
+  listBotEvolutionHistory?(
+    input?: Partial<TeamCollabBotsEvolutionListHistoryInput>,
+  ): Promise<TeamCollabBotsEvolutionListHistoryOutput>;
+  rollbackBotEvolution?(
+    input: TeamCollabBotsEvolutionRollbackInput,
+  ): Promise<TeamCollabBotsEvolutionRollbackOutput>;
   batchAcceptBotEvolutions?(
     input: TeamCollabBotsEvolutionBatchAcceptInput,
   ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
@@ -717,6 +734,7 @@ export interface RegisterTeamCollabHostInput {
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
     proposalId?: string | null;
+    mode?: "pending" | "history";
   }): void;
   openBotTasks?(params?: {
     hostId?: string | null;
@@ -837,6 +855,7 @@ export interface LearningNavigationRequest {
   readonly actorMemberId?: string | null;
   readonly target?: BotEvolutionTarget;
   readonly proposalId?: string | null;
+  readonly mode?: "pending" | "history";
   readonly seq: number;
 }
 
@@ -1149,6 +1168,10 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.listPendingBotEvolutions
       ? { listPendingBotEvolutions: entry.listPendingBotEvolutions }
       : {}),
+    ...(entry.listBotEvolutionHistory
+      ? { listBotEvolutionHistory: entry.listBotEvolutionHistory }
+      : {}),
+    ...(entry.rollbackBotEvolution ? { rollbackBotEvolution: entry.rollbackBotEvolution } : {}),
     ...(entry.batchAcceptBotEvolutions
       ? { batchAcceptBotEvolutions: entry.batchAcceptBotEvolutions }
       : {}),
@@ -1708,6 +1731,12 @@ export function registerTeamCollabHost(
     ...(input.promoteHubSkill ? { promoteHubSkill: (i) => input.promoteHubSkill!(i) } : {}),
     ...(input.listPendingBotEvolutions
       ? { listPendingBotEvolutions: (i) => input.listPendingBotEvolutions!(i) }
+      : {}),
+    ...(input.listBotEvolutionHistory
+      ? { listBotEvolutionHistory: (i) => input.listBotEvolutionHistory!(i) }
+      : {}),
+    ...(input.rollbackBotEvolution
+      ? { rollbackBotEvolution: (i) => input.rollbackBotEvolution!(i) }
       : {}),
     ...(input.batchAcceptBotEvolutions
       ? { batchAcceptBotEvolutions: (i) => input.batchAcceptBotEvolutions!(i) }
@@ -2510,6 +2539,7 @@ export function notifyBotLearningNavigation(params?: {
   actorMemberId?: string | null;
   target?: BotEvolutionTarget;
   proposalId?: string | null;
+  mode?: "pending" | "history";
 }): LearningNavigationRequest {
   const state = getRegistryState();
   state.nextSeq += 1;
@@ -2530,6 +2560,7 @@ export function notifyBotLearningNavigation(params?: {
     botId,
     actorMemberId,
     ...(params?.target ? { target: params.target } : {}),
+    ...(params?.mode ? { mode: params.mode } : {}),
     proposalId,
     seq: state.nextSeq,
   });
@@ -2780,6 +2811,7 @@ export function openHostBotLearning(params?: {
   actorMemberId?: string | null;
   target?: BotEvolutionTarget;
   proposalId?: string | null;
+  mode?: "pending" | "history";
 }): boolean {
   notifyBotLearningNavigation(params);
   const entry = params?.hostId
