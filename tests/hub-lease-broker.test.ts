@@ -8,7 +8,13 @@ import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-credentials.js";
-import { HubLeaseBroker } from "../server/hub-lease-broker.js";
+import {
+  DEFAULT_GIT_LEASE_TTL_SEC,
+  HubLeaseBroker,
+  MAX_GIT_LEASE_TTL_SEC,
+  normalizeAndValidateRepoSlug,
+  normalizeAndValidateRepoSlugs,
+} from "../server/hub-lease-broker.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
   DEFAULT_BOT_KNOWLEDGE_POLICY,
@@ -1658,5 +1664,534 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
     expect((schedOpen!.appendSystemPrompt ?? []).join("\n")).toContain(
       "MISSING_TRIGGERED_BY_MEMBER",
     );
+  });
+
+  describe("git_gitea lease state machine & redeem contract", () => {
+    it("strictly validates and normalizes repo slugs (1..16, owner/repo only)", () => {
+      expect(normalizeAndValidateRepoSlug("CoDevAI-cc/Paseo-Team-Collab.git")).toBe(
+        "codevai-cc/paseo-team-collab",
+      );
+      expect(normalizeAndValidateRepoSlug("org_1/repo.v2")).toBe("org_1/repo.v2");
+
+      // Invalid slugs rejected
+      expect(normalizeAndValidateRepoSlug("")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/*")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/repo?x=1")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/../repo")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/repo with space")).toBeNull();
+      expect(normalizeAndValidateRepoSlug(" owner/repo")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/repo\n")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("owner/repo\x00")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("a/b/c")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("/owner/repo")).toBeNull();
+      expect(normalizeAndValidateRepoSlug("single-segment")).toBeNull();
+
+      expect(normalizeAndValidateRepoSlugs([])).toBeNull();
+      expect(normalizeAndValidateRepoSlugs(["org/a", "org/*"])).toBeNull();
+      expect(
+        normalizeAndValidateRepoSlugs(Array.from({ length: 17 }, (_, i) => `org/repo-${i}`)),
+      ).toBeNull();
+      expect(
+        normalizeAndValidateRepoSlugs(Array.from({ length: 16 }, (_, i) => `Org/Repo-${i}.git`)),
+      ).toHaveLength(16);
+    });
+
+    it("supports 202 approval polling -> one-time redeem_token -> single-use redeem with lease_advisory and zero PAT caching/disk writes", async () => {
+      let currentMs = Date.parse("2026-12-24T00:00:00.000Z");
+      const capturedPosts: Array<{ url: string; headers: Record<string, string>; body: unknown }> =
+        [];
+      let pollCount = 0;
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        const headers = Object.fromEntries(new Headers(init?.headers).entries());
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          capturedPosts.push({
+            url: urlStr,
+            headers,
+            body: JSON.parse(String(init.body)),
+          });
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "apr_git_1",
+              lease_id: "lease_git_1",
+              expires_at: "2026-12-24T00:30:00.000Z",
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        if (urlStr.includes("/ephemeral-keys/apr_git_1?wait=") && init?.method === "GET") {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return jsonResponse({ status: "approval_pending" });
+          }
+          return jsonResponse({
+            status: "active",
+            lease_id: "lease_git_1",
+            approval_id: "apr_git_1",
+            redeem_token: "rt_once_secret_xyz",
+            expires_at: "2026-12-24T04:00:00.000Z",
+            repo_scopes: ["Acme/Web.git", "acme/api"],
+            expires_at_scope: "lease_advisory",
+            forge_enforced_expiry: false,
+          });
+        }
+        if (urlStr.endsWith("/ephemeral-keys/lease_git_1/redeem") && init?.method === "POST") {
+          capturedPosts.push({
+            url: urlStr,
+            headers,
+            body: JSON.parse(String(init.body)),
+          });
+          return jsonResponse({
+            username: "alice-forge",
+            token: "pat_ephemeral_never_cache_12345",
+            expires_at: "2026-12-24T04:00:00.000Z",
+            expires_at_scope: "lease_advisory",
+            forge_enforced_expiry: false,
+          });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => currentMs,
+          pollRetryDelayMs: 1,
+        }),
+      );
+
+      const beforeTmp = snapshotDir(tmpDir);
+      const beforeHome = snapshotDir(fakeHomeDir);
+
+      const pending = await broker.resolveGitLease({
+        botId: "workspace:ws_1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["Acme/Web.git", "acme/api"],
+        purpose: "git push",
+      });
+      expect(pending).toEqual({
+        status: "pending_approval",
+        approvalId: "apr_git_1",
+        leaseId: "lease_git_1",
+        expiresAt: "2026-12-24T00:30:00.000Z",
+        provider: "builtin_web",
+        hubUrl: HUB_URL,
+      });
+
+      // Verify POST payload contract (default 4h TTL, stringified member_id, lease_kind)
+      expect(capturedPosts[0]?.body).toEqual({
+        lease_kind: "git_gitea",
+        member_id: "101",
+        bot_id: "workspace:ws_1",
+        host_id: "host-m4",
+        repo_slugs: ["acme/api", "acme/web"],
+        ttl_sec: DEFAULT_GIT_LEASE_TTL_SEC,
+        purpose: "git push",
+      });
+
+      // Wait for background poll to store active git lease
+      await waitForCondition(
+        () => broker.getActiveGitLease({ memberUserId: 101, botId: "workspace:ws_1" }) !== null,
+      );
+
+      const activeInfo = broker.getActiveGitLease({
+        memberUserId: 101,
+        botId: "workspace:ws_1",
+        repoSlug: "acme/web",
+      });
+      expect(activeInfo).not.toBeNull();
+      expect(activeInfo?.leaseId).toBe("lease_git_1");
+      expect(activeInfo?.repoScopes).toEqual(["acme/api", "acme/web"]);
+      expect(activeInfo?.expiresAtScope).toBe("lease_advisory");
+      expect(activeInfo?.forgeEnforcedExpiry).toBe(false);
+      // Never expose redeemToken
+      expect("redeemToken" in (activeInfo as unknown as Record<string, unknown>)).toBe(false);
+      expect(JSON.stringify(activeInfo)).not.toContain("rt_once_secret_xyz");
+
+      // Redeem sends X-Lease-Redeem-Token + Bearer envCredential
+      const redeemed = await broker.redeemGitCredential({
+        leaseId: "lease_git_1",
+        repoSlug: "Acme/Web.git",
+        operation: "git_http",
+      });
+      expect(redeemed).toEqual({
+        ok: true,
+        leaseId: "lease_git_1",
+        username: "alice-forge",
+        token: "pat_ephemeral_never_cache_12345",
+        expiresAt: "2026-12-24T04:00:00.000Z",
+        expiresAtScope: "lease_advisory",
+        forgeEnforcedExpiry: false,
+      });
+
+      const redeemPost = capturedPosts[1];
+      expect(redeemPost?.headers.authorization).toBe(`Bearer ${ENV_CREDENTIAL}`);
+      expect(redeemPost?.headers["x-lease-redeem-token"]).toBe("rt_once_secret_xyz");
+      expect(redeemPost?.body).toEqual({ repo_slug: "acme/web", operation: "git_http" });
+
+      // Never cache PAT or redeemToken in status summaries or hub lease summary
+      expect(broker.getStatusSummary()).toEqual([]);
+      const gitSummaryJson = JSON.stringify(broker.getGitStatusSummary());
+      expect(gitSummaryJson).not.toContain("pat_ephemeral_never_cache_12345");
+      expect(gitSummaryJson).not.toContain("rt_once_secret_xyz");
+      expect(JSON.stringify(broker.getLatestGitLeaseStatus({ memberUserId: 101 }))).not.toContain(
+        "pat_ephemeral_never_cache_12345",
+      );
+
+      // Zero disk writes
+      expect(snapshotDir(tmpDir)).toEqual(beforeTmp);
+      expect(snapshotDir(fakeHomeDir)).toEqual(beforeHome);
+
+      // Advance past expiry -> local fail-closed without hitting Hub
+      currentMs = Date.parse("2026-12-24T04:00:00.000Z");
+      const callsBeforeExpiry = fetchMock.mock.calls.length;
+      const afterExpiry = await broker.redeemGitCredential({
+        leaseId: "lease_git_1",
+        repoSlug: "acme/web",
+        operation: "gitea_cli",
+      });
+      expect(afterExpiry).toMatchObject({
+        ok: false,
+        code: "LEASE_EXPIRED",
+        leaseInvalidated: true,
+      });
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeExpiry);
+      expect(broker.getActiveGitLease({ leaseId: "lease_git_1" })).toBeNull();
+    });
+
+    it("clamps ttlSec to MAX_GIT_LEASE_TTL_SEC (8h) and flags REDEEM_TOKEN_CONSUMED when token_delivered=true without memory token", async () => {
+      let postStep = 0;
+      let capturedTtl = 0;
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          postStep += 1;
+          const body = JSON.parse(String(init.body)) as { ttl_sec: number };
+          capturedTtl = body.ttl_sec;
+          if (postStep === 1) {
+            // Idempotent 200 where redeem_token was already delivered and memory has none
+            return jsonResponse({
+              status: "active",
+              lease_id: "lease_consumed_1",
+              approval_id: "apr_consumed_1",
+              token_delivered: true,
+              expires_at: "2026-12-24T08:00:00.000Z",
+              repo_scopes: ["acme/web"],
+            });
+          }
+          // Poll path returning token_delivered: true without redeem_token
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "apr_consumed_2",
+              lease_id: "lease_consumed_2",
+              expires_at: "2026-12-24T01:00:00.000Z",
+            },
+            202,
+          );
+        }
+        if (urlStr.includes("/ephemeral-keys/apr_consumed_2?wait=") && init?.method === "GET") {
+          return jsonResponse({
+            status: "active",
+            lease_id: "lease_consumed_2",
+            approval_id: "apr_consumed_2",
+            token_delivered: true,
+            expires_at: "2026-12-24T08:00:00.000Z",
+            repo_scopes: ["acme/api"],
+          });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+        }),
+      );
+
+      const consumedPost = await broker.resolveGitLease({
+        botId: "bot_dev",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        ttlSec: 99_999,
+        purpose: "test ttl clamp",
+      });
+      expect(capturedTtl).toBe(MAX_GIT_LEASE_TTL_SEC);
+      expect(consumedPost).toMatchObject({
+        status: "error",
+        code: "REDEEM_TOKEN_CONSUMED",
+      });
+      expect(broker.getActiveGitLease({ leaseId: "lease_consumed_1" })).toBeNull();
+
+      const pending2 = await broker.resolveGitLease({
+        botId: "bot_dev",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/api"],
+        purpose: "poll consumed",
+      });
+      expect(pending2.status).toBe("pending_approval");
+      await waitForCondition(
+        () =>
+          broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/api" })?.code ===
+          "REDEEM_TOKEN_CONSUMED",
+      );
+      expect(broker.getActiveGitLease({ leaseId: "lease_consumed_2" })).toBeNull();
+    });
+
+    it("invalidates local git lease immediately on 401/403 fatal codes, preserves lease on REPO_SCOPE_DENIED, and cleans up on dispose", async () => {
+      const fatalCases: Array<{ status: number; code: string }> = [
+        { status: 401, code: "UNAUTHORIZED" },
+        { status: 401, code: "REDEEM_TOKEN_REQUIRED" },
+        { status: 401, code: "INVALID_REDEEM_TOKEN" },
+        { status: 403, code: "LEASE_REVOKED" },
+        { status: 403, code: "LEASE_EXPIRED" },
+        { status: 403, code: "LEASE_NOT_ACTIVE" },
+        { status: 403, code: "LEASE_ENV_MISMATCH" },
+        { status: 403, code: "MEMBER_INACTIVE" },
+        { status: 403, code: "ENV_MEMBERSHIP_REVOKED" },
+        { status: 403, code: "ENV_OWNER_REQUIRED" },
+        { status: 403, code: "GIT_CREDENTIAL_NOT_CONFIGURED" },
+        { status: 403, code: "GIT_CREDENTIAL_FORBIDDEN" },
+      ];
+
+      for (const [idx, testCase] of fatalCases.entries()) {
+        const leaseId = `lease_fatal_${idx}`;
+        const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+          const urlStr = String(url);
+          if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+            return jsonResponse({
+              status: "active",
+              lease_id: leaseId,
+              redeem_token: `rt_fatal_${idx}`,
+              expires_at: "2026-12-24T04:00:00.000Z",
+              repo_scopes: ["acme/web", "acme/api"],
+            });
+          }
+          if (urlStr.endsWith(`/ephemeral-keys/${leaseId}/redeem`)) {
+            return jsonResponse(
+              {
+                code: testCase.code,
+                error: `Denied with ${testCase.code} and leaked rt_fatal_${idx}`,
+              },
+              testCase.status,
+            );
+          }
+          return jsonResponse({ ok: true });
+        });
+
+        const broker = trackBroker(
+          new HubLeaseBroker({
+            fetchImpl: fetchMock,
+            loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+            now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+          }),
+        );
+
+        const resolved = await broker.resolveGitLease({
+          botId: `workspace:ws_${idx}`,
+          memberUserId: 101,
+          hostId: "host-m4",
+          repoSlugs: ["acme/web", "acme/api"],
+          purpose: "test fatal redeem",
+        });
+        expect(resolved.status).toBe("active");
+
+        const redeemed = await broker.redeemGitCredential({
+          leaseId,
+          repoSlug: "acme/web",
+          operation: "git_http",
+        });
+        expect(redeemed.ok).toBe(false);
+        if (!redeemed.ok) {
+          expect(redeemed.code).toBe(testCase.code);
+          expect(redeemed.leaseInvalidated).toBe(true);
+          expect(redeemed.message).not.toContain(`rt_fatal_${idx}`);
+        }
+        // Removed immediately from gitActiveLeases
+        expect(broker.getActiveGitLease({ leaseId })).toBeNull();
+      }
+
+      // REPO_SCOPE_DENIED must NOT destroy other allowed repo scopes, and dispose() revokes active leases
+      const deletedLeaseIds: string[] = [];
+      let redeemStep = 0;
+      const fetchMock2 = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          return jsonResponse({
+            status: "active",
+            lease_id: "lease_scope_keep",
+            redeem_token: "rt_scope_keep",
+            expires_at: "2026-12-24T04:00:00.000Z",
+            repo_scopes: ["acme/web", "acme/api"],
+          });
+        }
+        if (urlStr.endsWith("/ephemeral-keys/lease_scope_keep/redeem") && init?.method === "POST") {
+          redeemStep += 1;
+          if (redeemStep === 1) {
+            return jsonResponse(
+              { code: "REPO_SCOPE_DENIED", error: "repo not allowed by server policy" },
+              403,
+            );
+          }
+          return jsonResponse({
+            username: "alice-gitea",
+            token: "pat_ok_for_api",
+            expires_at: "2026-12-24T04:00:00.000Z",
+          });
+        }
+        if (init?.method === "DELETE") {
+          const match = /\/ephemeral-keys\/([^/?]+)$/.exec(urlStr);
+          if (match?.[1]) {
+            deletedLeaseIds.push(decodeURIComponent(match[1]));
+          }
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker2 = new HubLeaseBroker({
+        fetchImpl: fetchMock2,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+      });
+
+      await broker2.resolveGitLease({
+        botId: "workspace:ws_keep",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web", "acme/api"],
+        purpose: "scope test",
+      });
+
+      // Local REPO_SCOPE_DENIED does not destroy lease
+      const localDenied = await broker2.redeemGitCredential({
+        leaseId: "lease_scope_keep",
+        repoSlug: "acme/forbidden",
+        operation: "git_http",
+      });
+      expect(localDenied).toMatchObject({
+        ok: false,
+        code: "REPO_SCOPE_DENIED",
+        leaseInvalidated: false,
+      });
+      expect(broker2.getActiveGitLease({ leaseId: "lease_scope_keep" })).not.toBeNull();
+
+      // Server 403 REPO_SCOPE_DENIED also preserves lease for other repos
+      const serverDenied = await broker2.redeemGitCredential({
+        leaseId: "lease_scope_keep",
+        repoSlug: "acme/web",
+        operation: "git_http",
+      });
+      expect(serverDenied).toMatchObject({
+        ok: false,
+        code: "REPO_SCOPE_DENIED",
+        leaseInvalidated: false,
+      });
+      expect(broker2.getActiveGitLease({ leaseId: "lease_scope_keep" })).not.toBeNull();
+
+      const validOtherRepo = await broker2.redeemGitCredential({
+        leaseId: "lease_scope_keep",
+        repoSlug: "acme/api",
+        operation: "gitea_cli",
+      });
+      expect(validOtherRepo).toMatchObject({
+        ok: true,
+        username: "alice-gitea",
+        token: "pat_ok_for_api",
+      });
+
+      // dispose() cleans all git maps and best-effort DELETEs active git lease
+      await broker2.dispose();
+      expect(deletedLeaseIds).toContain("lease_scope_keep");
+      expect(broker2.getActiveGitLease({ leaseId: "lease_scope_keep" })).toBeNull();
+      expect(broker2.getGitStatusSummary()).toEqual([]);
+    });
+
+    it("keeps hub and git_gitea lease state machines isolated and supports explicit revokeGitLease", async () => {
+      const deletedIds: string[] = [];
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if (body.lease_kind === "git_gitea") {
+            return jsonResponse({
+              status: "active",
+              lease_id: "lease_git_iso",
+              redeem_token: "rt_git_iso",
+              expires_at: "2026-12-24T04:00:00.000Z",
+              repo_scopes: ["acme/web"],
+            });
+          }
+          return jsonResponse({
+            status: "issued",
+            lease_id: "lease_hub_iso",
+            ephemeral_token: "hub_tok_iso",
+            expires_at: "2026-12-24T01:00:00.000Z",
+            granted_scopes: ["knowledge:read"],
+          });
+        }
+        if (init?.method === "DELETE") {
+          const match = /\/ephemeral-keys\/([^/?]+)$/.exec(urlStr);
+          if (match?.[1]) {
+            deletedIds.push(decodeURIComponent(match[1]));
+          }
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => Date.parse("2026-12-24T00:00:00.000Z"),
+        }),
+      );
+
+      const hubLease = await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "bot_iso",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge:read"],
+        purpose: "hub mcp",
+      });
+      expect(hubLease.status).toBe("active");
+
+      const gitLease = await broker.resolveGitLease({
+        hubBinding: makeBinding(),
+        botId: "bot_iso",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "git push",
+      });
+      expect(gitLease.status).toBe("active");
+
+      // Revoking git lease does not disturb hub lease
+      await broker.revokeGitLease("lease_git_iso");
+      expect(deletedIds).toEqual(["lease_git_iso"]);
+      expect(broker.getActiveGitLease({ leaseId: "lease_git_iso" })).toBeNull();
+      expect(broker.getLatestGitLeaseStatus({ leaseId: "lease_git_iso" })?.status).toBe("revoked");
+
+      const hubAgain = await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "bot_iso",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge:read"],
+        purpose: "hub mcp",
+      });
+      expect(hubAgain).toMatchObject({ status: "active", token: "hub_tok_iso" });
+    });
   });
 });

@@ -1,0 +1,1296 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { SYSTEM_BOT_MEMBER_ID, type TeamMemberProfile } from "../shared/contracts.js";
+import {
+  DEFAULT_GITEA_STRICT_HOST,
+  type GiteaLeaseVerificationContext,
+  type GiteaLeaseVerificationResult,
+  type GiteaLeaseVerifier,
+} from "./attribution-guard.js";
+import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
+import {
+  normalizeAndValidateRepoSlug,
+  type GitLeaseExpiresAtScope,
+  type HubLeaseBroker,
+} from "./hub-lease-broker.js";
+
+const execFileAsync = promisify(execFile);
+
+export const MAX_GITEA_UDS_REQUEST_BYTES = 16 * 1024;
+export const DEFAULT_GITEA_UDS_REQUEST_TIMEOUT_MS = 10_000;
+const GIT_REMOTE_LOOKUP_TIMEOUT_MS = 2_000;
+
+const GiteaUdsRequestSchema = z.object({
+  ipcToken: z.string().min(1).max(256),
+  kind: z.enum(["git_http", "gitea_cli"]),
+  host: z.string().trim().min(1).max(255),
+  path: z.string().trim().max(512).optional(),
+  repoSlug: z.string().trim().max(256).optional(),
+  cwd: z.string().trim().max(1024).optional(),
+});
+
+export type GiteaUdsRequest = z.infer<typeof GiteaUdsRequestSchema>;
+
+export type GiteaUdsResponse =
+  | {
+      ok: true;
+      username: string;
+      token: string;
+      expiresAt: string;
+      expiresAtScope?: GitLeaseExpiresAtScope;
+      forgeEnforcedExpiry?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      approvalUrl?: string;
+      leaseAdvisoryNote?: string;
+    };
+
+export interface GiteaUdsSessionInput {
+  agentId: string;
+  workspaceId: string | null;
+  workspaceOwnerId: string | null;
+  actorMemberId: string | null;
+  botId?: string | null;
+  botScope?: "personal" | "team" | null;
+  ownerMemberId?: string | null;
+  isScheduledRun?: boolean;
+  repoSlugs?: readonly string[];
+  cwd?: string | null;
+}
+
+export interface GiteaUdsSessionSnapshot {
+  agentId: string;
+  workspaceId: string | null;
+  workspaceOwnerId: string | null;
+  actorMemberId: string | null;
+  botId: string | null;
+  botScope: "personal" | "team" | null;
+  ownerMemberId: string | null;
+  isScheduledRun: boolean;
+  repoSlugs?: readonly string[];
+  cwd: string | null;
+}
+
+interface RegisteredSessionRecord extends GiteaUdsSessionSnapshot {
+  ipcToken: string;
+  ipcTokenBuffer: Buffer;
+}
+
+export interface GiteaUdsServerOptions {
+  dataDir: string;
+  hubLeaseBroker: HubLeaseBroker;
+  getRoster: () => readonly TeamMemberProfile[];
+  giteaStrictHosts?: readonly string[];
+  getHubUrl?: () => string | null;
+  resolveRepoSlugFromCwd?: (cwd: string, host: string) => Promise<string | null> | string | null;
+  requestTimeoutMs?: number;
+  maxRequestBytes?: number;
+  pid?: number;
+  now?: () => number;
+}
+
+export interface CreateGiteaLeaseVerifierOptions {
+  hubLeaseBroker: HubLeaseBroker;
+  getSessionByAgentId?: (agentId: string) => GiteaUdsSessionSnapshot | null;
+  resolveRepoSlug?: (
+    context: GiteaLeaseVerificationContext,
+  ) => Promise<string | null> | string | null;
+  getHubUrl?: () => string | null;
+  giteaStrictHosts?: readonly string[];
+  now?: () => number;
+}
+
+function hasDisallowedHostChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return /[\s/\\@]/.test(raw);
+}
+
+export function normalizeGiteaHost(rawHost: string | null | undefined): string | null {
+  if (typeof rawHost !== "string") {
+    return null;
+  }
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed || hasDisallowedHostChar(trimmed)) {
+    return null;
+  }
+  const bare = trimmed.replace(/:\d+$/, "").replace(/\.+$/, "");
+  return bare.length > 0 ? bare : null;
+}
+
+function stripLeadingSlashes(rawPath: string): string {
+  return rawPath.replace(/^\/+/, "");
+}
+
+export function parseRepoSlugFromRemoteUrl(
+  remoteUrl: string | null | undefined,
+  expectedHost?: string | null,
+): string | null {
+  if (typeof remoteUrl !== "string") {
+    return null;
+  }
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const normalizedExpectedHost = expectedHost ? normalizeGiteaHost(expectedHost) : null;
+
+  if (!trimmed.includes("://")) {
+    const scpMatch = /^[^@\s]+@([^:/\s]+):(.+)$/.exec(trimmed);
+    if (!scpMatch) {
+      return null;
+    }
+    const host = normalizeGiteaHost(scpMatch[1]);
+    if (!host) {
+      return null;
+    }
+    if (normalizedExpectedHost && host !== normalizedExpectedHost) {
+      return null;
+    }
+    return normalizeAndValidateRepoSlug(stripLeadingSlashes(scpMatch[2]));
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== "http:" && proto !== "https:" && proto !== "ssh:") {
+    return null;
+  }
+  const host = normalizeGiteaHost(parsed.hostname);
+  if (!host) {
+    return null;
+  }
+  if (normalizedExpectedHost && host !== normalizedExpectedHost) {
+    return null;
+  }
+  return normalizeAndValidateRepoSlug(stripLeadingSlashes(parsed.pathname));
+}
+
+async function defaultResolveRepoSlugFromCwd(cwd: string, host: string): Promise<string | null> {
+  const cleanCwd = cwd.trim();
+  if (!cleanCwd) {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync("git", ["config", "--get", "remote.origin.url"], {
+      cwd: cleanCwd,
+      timeout: GIT_REMOTE_LOOKUP_TIMEOUT_MS,
+      maxBuffer: 8 * 1024,
+    });
+    return parseRepoSlugFromRemoteUrl(stdout.trim(), host);
+  } catch {
+    return null;
+  }
+}
+
+export function extractRepoSlugFromCommand(command: string, targetHost: string): string | null {
+  const normalizedTargetHost = normalizeGiteaHost(targetHost);
+  if (!normalizedTargetHost) {
+    return null;
+  }
+
+  // Match explicit HTTP(S)/SSH URLs targeting the Gitea host.
+  const urlRe = /(?:https?|ssh):\/\/[^\s"'`]+/gi;
+  for (const match of command.matchAll(urlRe)) {
+    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
+    if (slug) {
+      return slug;
+    }
+  }
+
+  // Match SCP-style SSH URLs (e.g. git@git.ezcloud.cc:owner/repo.git).
+  const scpRe = /\b[^\s"'`@]+@[^\s"'`:]+:[^\s"'`]+/g;
+  for (const match of command.matchAll(scpRe)) {
+    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
+    if (slug) {
+      return slug;
+    }
+  }
+
+  // Match explicit `--repo owner/repo` or `-r owner/repo` flags used by `tea`.
+  const repoFlagRe = /(?:^|\s)(?:--repo|-r)(?:=|\s+)["']?([^\s"'`]+)["']?/g;
+  for (const match of command.matchAll(repoFlagRe)) {
+    const candidate = match[1];
+    if (!candidate) continue;
+    const fromUrl = parseRepoSlugFromRemoteUrl(candidate, normalizedTargetHost);
+    if (fromUrl) {
+      return fromUrl;
+    }
+    const direct = normalizeAndValidateRepoSlug(candidate);
+    if (direct) {
+      return direct;
+    }
+  }
+
+  return null;
+}
+
+function buildStrictHostSet(hosts?: readonly string[]): ReadonlySet<string> {
+  const source = hosts && hosts.length > 0 ? hosts : [DEFAULT_GITEA_STRICT_HOST];
+  const out = new Set<string>();
+  for (const item of source) {
+    const normalized = normalizeGiteaHost(item);
+    if (normalized) {
+      out.add(normalized);
+    }
+  }
+  if (out.size === 0) {
+    out.add(DEFAULT_GITEA_STRICT_HOST);
+  }
+  return out;
+}
+
+function resolveEffectiveBotId(session: {
+  botId?: string | null;
+  workspaceId?: string | null;
+}): string | undefined {
+  const cleanBotId = session.botId?.trim();
+  if (cleanBotId) {
+    return cleanBotId;
+  }
+  const cleanWsId = session.workspaceId?.trim();
+  if (cleanWsId) {
+    return `workspace:${cleanWsId}`;
+  }
+  return undefined;
+}
+
+function ensureSafeRunDirAndSocketPath(
+  dataDir: string,
+  pid: number,
+): {
+  runDir: string;
+  socketPath: string;
+} {
+  const resolvedDataDir = path.resolve(dataDir);
+  if (!fs.existsSync(resolvedDataDir)) {
+    fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
+  }
+  const dataDirLstat = fs.lstatSync(resolvedDataDir);
+  if (dataDirLstat.isSymbolicLink() || !dataDirLstat.isDirectory()) {
+    throw new Error(`Unsafe dataDir for Gitea UDS server: ${resolvedDataDir}`);
+  }
+  const realDataDir = fs.realpathSync(resolvedDataDir);
+
+  const runDir = path.join(realDataDir, "run");
+  let runDirExists = false;
+  try {
+    const runLstat = fs.lstatSync(runDir);
+    if (runLstat.isSymbolicLink() || !runLstat.isDirectory()) {
+      throw new Error(`Unsafe run directory (symlink or non-directory): ${runDir}`);
+    }
+    runDirExists = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  if (!runDirExists) {
+    fs.mkdirSync(runDir, { mode: 0o700 });
+  }
+  fs.chmodSync(runDir, 0o700);
+
+  const realRunDir = fs.realpathSync(runDir);
+  const expectedRunDir = path.join(realDataDir, "run");
+  if (realRunDir !== expectedRunDir) {
+    throw new Error(`Symlink escape detected for Gitea UDS run directory: ${runDir}`);
+  }
+
+  const socketPath = path.join(realRunDir, `git-cred-${pid}.sock`);
+  try {
+    const sockLstat = fs.lstatSync(socketPath);
+    if (sockLstat.isSymbolicLink()) {
+      throw new Error(`Refusing to bind over symlink socket path: ${socketPath}`);
+    }
+    if (!sockLstat.isSocket()) {
+      throw new Error(`Refusing to overwrite non-socket path: ${socketPath}`);
+    }
+    fs.unlinkSync(socketPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  return { runDir: realRunDir, socketPath };
+}
+
+function toSessionSnapshot(record: RegisteredSessionRecord): GiteaUdsSessionSnapshot {
+  return {
+    agentId: record.agentId,
+    workspaceId: record.workspaceId,
+    workspaceOwnerId: record.workspaceOwnerId,
+    actorMemberId: record.actorMemberId,
+    botId: record.botId,
+    botScope: record.botScope,
+    ownerMemberId: record.ownerMemberId,
+    isScheduledRun: record.isScheduledRun,
+    ...(record.repoSlugs !== undefined ? { repoSlugs: [...record.repoSlugs] } : {}),
+    cwd: record.cwd,
+  };
+}
+
+/**
+ * Local Unix Domain Socket server that mediates single-use Gitea credential
+ * redemption for Git credential helpers and `tea` CLI wrappers.
+ *
+ * Security invariants:
+ * - `<dataDir>/run` is 0o700 without symlink escape; socket file is 0o600.
+ * - Sessions use random 256-bit `ipcToken` compared with `crypto.timingSafeEqual`.
+ * - Enforces Option A (no fallback for scheduled runs or team bots without trigger)
+ *   and 3-way identity agreement (`actorMemberId === workspaceOwnerId` + bound `hubUserId`
+ *   === `lease.memberUserId`).
+ * - Never caches redeemed PATs in memory, logs, or disk.
+ */
+export class GiteaUdsServer {
+  private readonly dataDir: string;
+  private readonly hubLeaseBroker: HubLeaseBroker;
+  private readonly getRoster: () => readonly TeamMemberProfile[];
+  private readonly giteaStrictHosts: ReadonlySet<string>;
+  private readonly getHubUrl: () => string | null;
+  private readonly resolveRepoSlugFromCwd: (
+    cwd: string,
+    host: string,
+  ) => Promise<string | null> | string | null;
+  private readonly requestTimeoutMs: number;
+  private readonly maxRequestBytes: number;
+  private readonly pid: number;
+  private readonly now: () => number;
+
+  private readonly sessionsByToken = new Map<string, RegisteredSessionRecord>();
+  private readonly tokenByAgentId = new Map<string, string>();
+  private readonly activeSockets = new Set<net.Socket>();
+
+  private server: net.Server | null = null;
+  private runDirPath: string | null = null;
+  private boundSocketPath: string | null = null;
+  private disposed = false;
+  private exitHandlerAttached = false;
+
+  private readonly onProcessExit = () => {
+    this.cleanupSyncOnExit();
+  };
+
+  constructor(options: GiteaUdsServerOptions) {
+    this.dataDir = options.dataDir;
+    this.hubLeaseBroker = options.hubLeaseBroker;
+    this.getRoster = options.getRoster;
+    this.giteaStrictHosts = buildStrictHostSet(options.giteaStrictHosts);
+    this.getHubUrl = options.getHubUrl ?? (() => null);
+    this.resolveRepoSlugFromCwd = options.resolveRepoSlugFromCwd ?? defaultResolveRepoSlugFromCwd;
+    this.requestTimeoutMs = Math.max(
+      50,
+      options.requestTimeoutMs ?? DEFAULT_GITEA_UDS_REQUEST_TIMEOUT_MS,
+    );
+    this.maxRequestBytes = Math.max(256, options.maxRequestBytes ?? MAX_GITEA_UDS_REQUEST_BYTES);
+    this.pid = options.pid ?? process.pid;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  get socketPath(): string | null {
+    return this.boundSocketPath;
+  }
+
+  get runDir(): string | null {
+    return this.runDirPath;
+  }
+
+  async start(): Promise<string> {
+    if (this.disposed) {
+      throw new Error("GiteaUdsServer has been disposed");
+    }
+    if (this.server && this.boundSocketPath) {
+      return this.boundSocketPath;
+    }
+
+    const { runDir, socketPath } = ensureSafeRunDirAndSocketPath(this.dataDir, this.pid);
+    this.runDirPath = runDir;
+
+    const srv = net.createServer((socket) => {
+      this.handleConnection(socket);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        srv.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        srv.off("error", onError);
+        resolve();
+      };
+      srv.once("error", onError);
+      srv.once("listening", onListening);
+      srv.listen(socketPath);
+    });
+
+    try {
+      fs.chmodSync(socketPath, 0o600);
+    } catch (err) {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      this.safeUnlinkSocket(socketPath);
+      throw err;
+    }
+
+    this.server = srv;
+    this.boundSocketPath = socketPath;
+    if (!this.exitHandlerAttached) {
+      process.on("exit", this.onProcessExit);
+      this.exitHandlerAttached = true;
+    }
+    return socketPath;
+  }
+
+  registerSession(input: GiteaUdsSessionInput): { ipcToken: string; socketPath: string | null } {
+    if (this.disposed) {
+      throw new Error("GiteaUdsServer has been disposed");
+    }
+    const agentId = input.agentId.trim();
+    if (!agentId) {
+      throw new Error("agentId is required to register a Gitea UDS session");
+    }
+
+    let normalizedRepoSlugs: string[] | undefined;
+    if (input.repoSlugs !== undefined) {
+      normalizedRepoSlugs = [];
+      for (const raw of input.repoSlugs) {
+        const valid = normalizeAndValidateRepoSlug(raw);
+        if (!valid) {
+          throw new Error(`Invalid repoSlug in session registration: ${raw}`);
+        }
+        if (!normalizedRepoSlugs.includes(valid)) {
+          normalizedRepoSlugs.push(valid);
+        }
+      }
+      normalizedRepoSlugs.sort((a, b) => a.localeCompare(b));
+    }
+
+    this.forgetAgent(agentId);
+
+    const ipcToken = crypto.randomBytes(32).toString("base64url");
+    const record: RegisteredSessionRecord = {
+      agentId,
+      workspaceId: input.workspaceId?.trim() || null,
+      workspaceOwnerId: input.workspaceOwnerId?.trim() || null,
+      actorMemberId: input.actorMemberId?.trim() || null,
+      botId: input.botId?.trim() || null,
+      botScope: input.botScope ?? null,
+      ownerMemberId: input.ownerMemberId?.trim() || null,
+      isScheduledRun: input.isScheduledRun === true,
+      ...(normalizedRepoSlugs !== undefined ? { repoSlugs: normalizedRepoSlugs } : {}),
+      cwd: input.cwd?.trim() || null,
+      ipcToken,
+      ipcTokenBuffer: Buffer.from(ipcToken, "utf8"),
+    };
+
+    this.sessionsByToken.set(ipcToken, record);
+    this.tokenByAgentId.set(agentId, ipcToken);
+
+    return {
+      ipcToken,
+      socketPath: this.boundSocketPath,
+    };
+  }
+
+  forgetAgent(agentId: string): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return;
+    }
+    const token = this.tokenByAgentId.get(cleanAgentId);
+    if (token !== undefined) {
+      this.sessionsByToken.delete(token);
+      this.tokenByAgentId.delete(cleanAgentId);
+    }
+  }
+
+  lookupSession(rawToken: string): GiteaUdsSessionSnapshot | null {
+    if (typeof rawToken !== "string" || rawToken.length === 0 || this.sessionsByToken.size === 0) {
+      return null;
+    }
+    const candidateBuf = Buffer.from(rawToken, "utf8");
+    let matched: RegisteredSessionRecord | null = null;
+    for (const record of this.sessionsByToken.values()) {
+      if (record.ipcTokenBuffer.length !== candidateBuf.length) {
+        continue;
+      }
+      if (crypto.timingSafeEqual(record.ipcTokenBuffer, candidateBuf)) {
+        matched = record;
+      }
+    }
+    return matched ? toSessionSnapshot(matched) : null;
+  }
+
+  getSessionByAgentId(agentId: string): GiteaUdsSessionSnapshot | null {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      return null;
+    }
+    const token = this.tokenByAgentId.get(cleanAgentId);
+    if (!token) {
+      return null;
+    }
+    const record = this.sessionsByToken.get(token);
+    return record ? toSessionSnapshot(record) : null;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.exitHandlerAttached) {
+      process.off("exit", this.onProcessExit);
+      this.exitHandlerAttached = false;
+    }
+
+    for (const socket of this.activeSockets) {
+      socket.destroy();
+    }
+    this.activeSockets.clear();
+
+    const srv = this.server;
+    this.server = null;
+    if (srv) {
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+      });
+    }
+
+    this.sessionsByToken.clear();
+    this.tokenByAgentId.clear();
+
+    const sockPath = this.boundSocketPath;
+    this.boundSocketPath = null;
+    if (sockPath) {
+      this.safeUnlinkSocket(sockPath);
+    }
+  }
+
+  private cleanupSyncOnExit(): void {
+    this.sessionsByToken.clear();
+    this.tokenByAgentId.clear();
+    for (const socket of this.activeSockets) {
+      socket.destroy();
+    }
+    this.activeSockets.clear();
+    try {
+      this.server?.close();
+    } catch {
+      // Best-effort during process exit.
+    }
+    this.server = null;
+    const sockPath = this.boundSocketPath;
+    this.boundSocketPath = null;
+    if (sockPath) {
+      this.safeUnlinkSocket(sockPath);
+    }
+  }
+
+  private safeUnlinkSocket(socketPath: string): void {
+    try {
+      const stat = fs.lstatSync(socketPath);
+      if (stat.isSocket()) {
+        fs.unlinkSync(socketPath);
+      }
+    } catch {
+      // Ignore ENOENT or already-removed socket.
+    }
+  }
+
+  private handleConnection(socket: net.Socket): void {
+    if (this.disposed) {
+      socket.destroy();
+      return;
+    }
+    this.activeSockets.add(socket);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finishWithResponse = (payload: GiteaUdsResponse) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.setTimeout(0);
+      if (!socket.destroyed && socket.writable) {
+        socket.end(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    socket.setTimeout(this.requestTimeoutMs);
+
+    socket.on("timeout", () => {
+      finishWithResponse({
+        ok: false,
+        code: "REQUEST_TIMEOUT",
+        message: "Gitea UDS credential request timed out",
+      });
+      socket.destroy();
+    });
+
+    socket.on("error", () => {
+      settled = true;
+      this.activeSockets.delete(socket);
+    });
+
+    socket.on("close", () => {
+      settled = true;
+      this.activeSockets.delete(socket);
+    });
+
+    const processLine = (line: string) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.pause();
+      void this.handleRawRequestLine(line)
+        .then((response) => {
+          socket.setTimeout(0);
+          if (!socket.destroyed && socket.writable) {
+            socket.end(`${JSON.stringify(response)}\n`);
+          }
+        })
+        .catch(() => {
+          socket.setTimeout(0);
+          if (!socket.destroyed && socket.writable) {
+            socket.end(
+              `${JSON.stringify({
+                ok: false,
+                code: "INTERNAL_ERROR",
+                message: "Unexpected error while verifying Gitea lease",
+              })}\n`,
+            );
+          }
+        });
+    };
+
+    socket.on("data", (chunk: Buffer) => {
+      if (settled) {
+        return;
+      }
+      totalBytes += chunk.length;
+      if (totalBytes > this.maxRequestBytes) {
+        finishWithResponse({
+          ok: false,
+          code: "REQUEST_TOO_LARGE",
+          message: `Request exceeds maximum size of ${this.maxRequestBytes} bytes`,
+        });
+        socket.destroy();
+        return;
+      }
+
+      const newlineIdx = chunk.indexOf(0x0a);
+      if (newlineIdx >= 0) {
+        chunks.push(chunk.subarray(0, newlineIdx));
+        const line = Buffer.concat(chunks).toString("utf8").replace(/\r$/, "");
+        processLine(line);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    socket.on("end", () => {
+      if (settled) {
+        return;
+      }
+      if (chunks.length === 0) {
+        finishWithResponse({
+          ok: false,
+          code: "INVALID_REQUEST",
+          message: "Empty Gitea UDS request",
+        });
+        return;
+      }
+      const line = Buffer.concat(chunks).toString("utf8").replace(/\r$/, "");
+      processLine(line);
+    });
+  }
+
+  private async handleRawRequestLine(line: string): Promise<GiteaUdsResponse> {
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(line);
+    } catch {
+      return {
+        ok: false,
+        code: "INVALID_JSON",
+        message: "Malformed JSON request",
+      };
+    }
+
+    const parsed = GiteaUdsRequestSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "Invalid Gitea UDS request fields",
+      };
+    }
+
+    return this.handleRequest(parsed.data);
+  }
+
+  async handleRequest(req: GiteaUdsRequest): Promise<GiteaUdsResponse> {
+    const hubUrlFallback = this.getHubUrl();
+
+    // 1. Validate ipcToken via constant-time lookup.
+    const session = this.lookupSession(req.ipcToken);
+    if (!session) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "INVALID_IPC_TOKEN",
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    const actorMemberId = session.actorMemberId?.trim() || null;
+    const workspaceOwnerId = session.workspaceOwnerId?.trim() || null;
+
+    // 2. Option A: scheduled runs or team bots without explicit triggeredByMemberId must fail-closed;
+    // never fall back to workspaceOwnerId or ownerMemberId.
+    if (
+      (session.isScheduledRun || session.botScope === "team") &&
+      (!actorMemberId || actorMemberId === SYSTEM_BOT_MEMBER_ID)
+    ) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "MISSING_TRIGGERED_BY_MEMBER",
+        memberId: null,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (actorMemberId === SYSTEM_BOT_MEMBER_ID || workspaceOwnerId === SYSTEM_BOT_MEMBER_ID) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "SYSTEM_BOT_FORBIDDEN",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    // 3. Enforce 3-way identity agreement: non-empty actorMemberId === workspaceOwnerId + bound hubUserId.
+    if (!actorMemberId || !workspaceOwnerId) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "MISSING_TRIGGERED_BY_MEMBER",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (actorMemberId !== workspaceOwnerId) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "ACTOR_OWNER_MISMATCH",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    const member = this.getRoster().find((m) => m.id === actorMemberId) ?? null;
+    if (!member || member.enabled === false) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "MEMBER_INACTIVE",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (
+      typeof member.hubUserId !== "number" ||
+      !Number.isSafeInteger(member.hubUserId) ||
+      member.hubUserId <= 0
+    ) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "HUB_USER_UNBOUND",
+        memberId: member.id,
+        workspaceOwnerId,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    // 4. Normalize and validate host & repoSlug against giteaStrictHosts and session.repoSlugs.
+    const normalizedHost = normalizeGiteaHost(req.host);
+    if (!normalizedHost || !this.giteaStrictHosts.has(normalizedHost)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "HOST_NOT_ALLOWED",
+        memberId: member.id,
+        targetHost: req.host,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    let resolvedRepoSlug: string | null = null;
+    if (req.repoSlug !== undefined && req.repoSlug.length > 0) {
+      resolvedRepoSlug = normalizeAndValidateRepoSlug(req.repoSlug);
+      if (!resolvedRepoSlug) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "INVALID_REPO_SLUG",
+          memberId: member.id,
+          repoSlug: req.repoSlug,
+          targetHost: normalizedHost,
+          hubUrl: hubUrlFallback,
+        });
+        return { ok: false, ...prompt };
+      }
+    } else if (req.path !== undefined && req.path.length > 0) {
+      resolvedRepoSlug = normalizeAndValidateRepoSlug(stripLeadingSlashes(req.path));
+      if (!resolvedRepoSlug) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "INVALID_REPO_SLUG",
+          memberId: member.id,
+          repoSlug: req.path,
+          targetHost: normalizedHost,
+          hubUrl: hubUrlFallback,
+        });
+        return { ok: false, ...prompt };
+      }
+    } else {
+      const effectiveCwd = req.cwd?.trim() || session.cwd;
+      if (effectiveCwd) {
+        resolvedRepoSlug = await this.resolveRepoSlugFromCwd(effectiveCwd, normalizedHost);
+      }
+    }
+
+    if (!resolvedRepoSlug) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SLUG_REQUIRED",
+        memberId: member.id,
+        targetHost: normalizedHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (session.repoSlugs !== undefined && !session.repoSlugs.includes(resolvedRepoSlug)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SCOPE_DENIED",
+        memberId: member.id,
+        repoSlug: resolvedRepoSlug,
+        allowedRepoSlugs: session.repoSlugs,
+        targetHost: normalizedHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    // 5. Look up active git lease in broker memory and verify holder + repo scope + expiry.
+    const botId = resolveEffectiveBotId(session);
+    const activeLease = this.hubLeaseBroker.getActiveGitLease({
+      memberUserId: member.hubUserId,
+      ...(botId ? { botId } : {}),
+      repoSlug: resolvedRepoSlug,
+    });
+
+    if (!activeLease) {
+      const otherActive = this.hubLeaseBroker.getActiveGitLease({
+        memberUserId: member.hubUserId,
+        ...(botId ? { botId } : {}),
+      });
+      if (otherActive) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "REPO_SCOPE_DENIED",
+          memberId: member.id,
+          repoSlug: resolvedRepoSlug,
+          allowedRepoSlugs: otherActive.repoScopes,
+          targetHost: normalizedHost,
+          hubUrl: otherActive.hubUrl,
+          approvalId: otherActive.approvalId,
+          expiresAt: otherActive.expiresAt,
+          expiresAtScope: otherActive.expiresAtScope,
+          forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
+        });
+        return { ok: false, ...prompt };
+      }
+
+      const latestStatus = this.hubLeaseBroker.getLatestGitLeaseStatus({
+        memberUserId: member.hubUserId,
+        ...(botId ? { botId } : {}),
+      });
+      const mappedCode = mapStatusToPromptCode(latestStatus);
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: mappedCode,
+        memberId: member.id,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
+        approvalId: latestStatus?.approvalId,
+        expiresAt: latestStatus?.expiresAt,
+        expiresAtScope: latestStatus?.expiresAtScope,
+        forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
+        detail: latestStatus?.message,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (activeLease.memberUserId !== member.hubUserId) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "LEASE_USER_MISMATCH",
+        memberId: member.id,
+        hubUserId: member.hubUserId,
+        leaseMemberUserId: activeLease.memberUserId,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (!activeLease.repoScopes.includes(resolvedRepoSlug)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SCOPE_DENIED",
+        memberId: member.id,
+        repoSlug: resolvedRepoSlug,
+        allowedRepoSlugs: activeLease.repoScopes,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+        approvalId: activeLease.approvalId,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (this.now() >= activeLease.expiresAtMs) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "LEASE_EXPIRED",
+        memberId: member.id,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+        approvalId: activeLease.approvalId,
+        expiresAt: activeLease.expiresAt,
+        expiresAtScope: activeLease.expiresAtScope,
+        forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    // 6. Single-use credential redemption via Hub; local token reference is discarded after return.
+    const redeemed = await this.hubLeaseBroker.redeemGitCredential({
+      leaseId: activeLease.leaseId,
+      repoSlug: resolvedRepoSlug,
+      operation: req.kind,
+    });
+
+    if (!redeemed.ok) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: redeemed.code,
+        memberId: member.id,
+        repoSlug: resolvedRepoSlug,
+        allowedRepoSlugs: activeLease.repoScopes,
+        targetHost: normalizedHost,
+        hubUrl: redeemed.hubUrl ?? activeLease.hubUrl ?? hubUrlFallback,
+        approvalId: redeemed.approvalId ?? activeLease.approvalId,
+        expiresAt: activeLease.expiresAt,
+        expiresAtScope: redeemed.expiresAtScope ?? activeLease.expiresAtScope,
+        forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry ?? activeLease.forgeEnforcedExpiry,
+        detail: redeemed.message,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    return {
+      ok: true,
+      username: redeemed.username,
+      token: redeemed.token,
+      expiresAt: redeemed.expiresAt,
+      ...(redeemed.expiresAtScope !== undefined ? { expiresAtScope: redeemed.expiresAtScope } : {}),
+      ...(redeemed.forgeEnforcedExpiry !== undefined
+        ? { forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry }
+        : {}),
+    };
+  }
+}
+
+function mapStatusToPromptCode(
+  status: ReturnType<HubLeaseBroker["getLatestGitLeaseStatus"]>,
+): string {
+  if (!status) {
+    return "LEASE_MISSING";
+  }
+  if (status.status === "pending_approval") {
+    return "LEASE_PENDING_APPROVAL";
+  }
+  if (status.status === "expired") {
+    return "LEASE_EXPIRED";
+  }
+  if (status.status === "revoked") {
+    return "LEASE_REVOKED";
+  }
+  if (status.code) {
+    return status.code;
+  }
+  return "LEASE_MISSING";
+}
+
+/**
+ * Creates a reusable `GiteaLeaseVerifier` compatible with `AttributionGuard`.
+ * Performs real-time in-memory verification against `HubLeaseBroker` without
+ * making redundant `/redeem` HTTP calls.
+ */
+export function createGiteaLeaseVerifier(
+  options: CreateGiteaLeaseVerifierOptions,
+): GiteaLeaseVerifier {
+  const strictHosts = buildStrictHostSet(options.giteaStrictHosts);
+  const now = options.now ?? (() => Date.now());
+  const getHubUrl = options.getHubUrl ?? (() => null);
+
+  return async (context: GiteaLeaseVerificationContext): Promise<GiteaLeaseVerificationResult> => {
+    const hubUrlFallback = getHubUrl();
+    const session = options.getSessionByAgentId?.(context.agentId) ?? null;
+
+    const actorMemberId = context.actorMemberId.trim();
+    const workspaceOwnerId = context.workspaceOwnerId.trim();
+
+    if (
+      session &&
+      (session.isScheduledRun || session.botScope === "team") &&
+      (!session.actorMemberId || session.actorMemberId === SYSTEM_BOT_MEMBER_ID)
+    ) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "MISSING_TRIGGERED_BY_MEMBER",
+        memberId: null,
+        workspaceOwnerId,
+        targetHost: context.targetHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (
+      !actorMemberId ||
+      !workspaceOwnerId ||
+      actorMemberId === SYSTEM_BOT_MEMBER_ID ||
+      workspaceOwnerId === SYSTEM_BOT_MEMBER_ID
+    ) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code:
+          actorMemberId === SYSTEM_BOT_MEMBER_ID || workspaceOwnerId === SYSTEM_BOT_MEMBER_ID
+            ? "SYSTEM_BOT_FORBIDDEN"
+            : "MISSING_TRIGGERED_BY_MEMBER",
+        memberId: actorMemberId || null,
+        workspaceOwnerId: workspaceOwnerId || null,
+        targetHost: context.targetHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (actorMemberId !== workspaceOwnerId) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "ACTOR_OWNER_MISMATCH",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: context.targetHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (
+      typeof context.hubUserId !== "number" ||
+      !Number.isSafeInteger(context.hubUserId) ||
+      context.hubUserId <= 0
+    ) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "HUB_USER_UNBOUND",
+        memberId: actorMemberId,
+        workspaceOwnerId,
+        targetHost: context.targetHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    const normalizedHost = normalizeGiteaHost(context.targetHost);
+    if (!normalizedHost || !strictHosts.has(normalizedHost)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "HOST_NOT_ALLOWED",
+        memberId: actorMemberId,
+        targetHost: context.targetHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    let resolvedRepoSlug: string | null = null;
+    if (options.resolveRepoSlug) {
+      const rawResolved = await options.resolveRepoSlug(context);
+      if (rawResolved !== null && rawResolved !== undefined && rawResolved !== "") {
+        resolvedRepoSlug = normalizeAndValidateRepoSlug(rawResolved);
+        if (!resolvedRepoSlug) {
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: "INVALID_REPO_SLUG",
+            memberId: actorMemberId,
+            repoSlug: rawResolved,
+            targetHost: normalizedHost,
+            hubUrl: hubUrlFallback,
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+      }
+    } else {
+      resolvedRepoSlug = extractRepoSlugFromCommand(context.command, normalizedHost);
+      if (!resolvedRepoSlug && context.cwd) {
+        resolvedRepoSlug = await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost);
+      }
+    }
+
+    if (!resolvedRepoSlug) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SLUG_REQUIRED",
+        memberId: actorMemberId,
+        targetHost: normalizedHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (session?.repoSlugs !== undefined && !session.repoSlugs.includes(resolvedRepoSlug)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SCOPE_DENIED",
+        memberId: actorMemberId,
+        repoSlug: resolvedRepoSlug,
+        allowedRepoSlugs: session.repoSlugs,
+        targetHost: normalizedHost,
+        hubUrl: hubUrlFallback,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    let botId: string | undefined;
+    if (session) {
+      botId = resolveEffectiveBotId(session);
+    } else if (context.workspaceId) {
+      botId = `workspace:${context.workspaceId.trim()}`;
+    }
+
+    const activeLease = options.hubLeaseBroker.getActiveGitLease({
+      memberUserId: context.hubUserId,
+      ...(botId ? { botId } : {}),
+      repoSlug: resolvedRepoSlug,
+    });
+
+    if (!activeLease) {
+      const otherActive = options.hubLeaseBroker.getActiveGitLease({
+        memberUserId: context.hubUserId,
+        ...(botId ? { botId } : {}),
+      });
+      if (otherActive) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "REPO_SCOPE_DENIED",
+          memberId: actorMemberId,
+          repoSlug: resolvedRepoSlug,
+          allowedRepoSlugs: otherActive.repoScopes,
+          targetHost: normalizedHost,
+          hubUrl: otherActive.hubUrl,
+          approvalId: otherActive.approvalId,
+          expiresAt: otherActive.expiresAt,
+          expiresAtScope: otherActive.expiresAtScope,
+          forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      const latestStatus = options.hubLeaseBroker.getLatestGitLeaseStatus({
+        memberUserId: context.hubUserId,
+        ...(botId ? { botId } : {}),
+      });
+      const mappedCode = mapStatusToPromptCode(latestStatus);
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: mappedCode,
+        memberId: actorMemberId,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
+        approvalId: latestStatus?.approvalId,
+        expiresAt: latestStatus?.expiresAt,
+        expiresAtScope: latestStatus?.expiresAtScope,
+        forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
+        detail: latestStatus?.message,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (activeLease.memberUserId !== context.hubUserId) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "LEASE_USER_MISMATCH",
+        memberId: actorMemberId,
+        hubUserId: context.hubUserId,
+        leaseMemberUserId: activeLease.memberUserId,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (!activeLease.repoScopes.includes(resolvedRepoSlug)) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "REPO_SCOPE_DENIED",
+        memberId: actorMemberId,
+        repoSlug: resolvedRepoSlug,
+        allowedRepoSlugs: activeLease.repoScopes,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+        approvalId: activeLease.approvalId,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    if (now() >= activeLease.expiresAtMs) {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "LEASE_EXPIRED",
+        memberId: actorMemberId,
+        repoSlug: resolvedRepoSlug,
+        targetHost: normalizedHost,
+        hubUrl: activeLease.hubUrl,
+        approvalId: activeLease.approvalId,
+        expiresAt: activeLease.expiresAt,
+        expiresAtScope: activeLease.expiresAtScope,
+        forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
+      });
+      return { ok: false, code: prompt.code, message: prompt.message };
+    }
+
+    return {
+      ok: true,
+      leaseId: activeLease.leaseId,
+      leaseMemberUserId: activeLease.memberUserId,
+    };
+  };
+}
