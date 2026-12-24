@@ -750,6 +750,13 @@ describe("Phase 1.5b Workbench Hub Blueprint & Promote Skill UI", () => {
       );
     });
     expect(findByTestIdUnique(renderer.root, "hub-promotable-knowledge-section")).toBeDefined();
+    const knowledgeToggle = findByTestIdUnique(renderer.root, "hub-promotable-knowledge-toggle");
+    expect(knowledgeToggle.props.accessibilityState?.expanded).toBe(false);
+    expect(findAllByTestIdUnique(renderer.root, "evolution-promote-evo-ok-know")).toHaveLength(0);
+
+    await act(async () => {
+      knowledgeToggle.props.onPress();
+    });
     expect(findByTestIdUnique(renderer.root, "evolution-promote-evo-ok-know")).toBeDefined();
     expect(findAllByTestIdUnique(renderer.root, "evolution-promote-evo-bad-mem")).toHaveLength(0);
     expect(findAllByTestIdUnique(renderer.root, "evolution-promote-evo-ok-skill")).toHaveLength(0);

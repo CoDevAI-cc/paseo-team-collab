@@ -148,7 +148,11 @@ import {
   type BotDefinition,
   type BotKnowledgeDocSummary,
 } from "../shared/contracts.js";
-import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+import {
+  makeBotDefinition,
+  makeEvolutionProposal,
+  makeHubBinding,
+} from "./helpers/bot-fixtures.js";
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
@@ -1381,6 +1385,146 @@ describe("Knowledge four-layer scopes PR-3 UI & Settings", () => {
     expect(
       findPressableByTestId(renderer.root, "knowledge-move-bot:bot-alice-1:knowledge/arch.md"),
     ).toHaveLength(0);
+
+    await act(async () => renderer.unmount());
+  });
+
+  it("collapses hub-promotable knowledge proposals by default, toggles on press, and resets on bot.id change", async () => {
+    setPlatformOs("ios");
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      promoteHubSkill: vi.fn(),
+    });
+
+    const proposal = makeEvolutionProposal({
+      proposalId: "evo-know-collapse-1",
+      botId: "bot-alice-1",
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/runbook.md",
+      title: "Promote runbook to hub",
+      status: "accepted",
+    });
+
+    const botA = makePersonalBot({ id: "bot-alice-1", hubBinding: makeHubBinding() });
+    const botB = makePersonalBot({ id: "bot-alice-2", hubBinding: makeHubBinding() });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: botA,
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: [],
+          mcpTemplates: [],
+          evolutionProposals: [proposal],
+          onRefreshBrain: async () => {},
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+
+    // 1. Collapsed by default
+    const section = findByTestId(renderer.root, "hub-promotable-knowledge-section")[0]!;
+    expect(section).toBeDefined();
+    const toggleInitial = findPressableByTestId(
+      renderer.root,
+      "hub-promotable-knowledge-toggle",
+    )[0]!;
+    expect(toggleInitial.props.accessibilityState?.expanded).toBe(false);
+    expect(collectText(toggleInitial)).toContain('bots.hubPromotableSectionTitle:{"count":1}');
+    expect(
+      toggleInitial.findAll((n) => n.props?.accessibilityLabel === "icon:ChevronRight"),
+    ).toHaveLength(1);
+    expect(
+      findPressableByTestId(renderer.root, "evolution-promote-evo-know-collapse-1"),
+    ).toHaveLength(0);
+    expect(collectText(section)).not.toContain("Promote runbook to hub");
+
+    // 2. Press to expand -> proposal content & promote button visible
+    await act(async () => {
+      toggleInitial.props.onPress();
+    });
+    const toggleExpanded = findPressableByTestId(
+      renderer.root,
+      "hub-promotable-knowledge-toggle",
+    )[0]!;
+    expect(toggleExpanded.props.accessibilityState?.expanded).toBe(true);
+    expect(
+      toggleExpanded.findAll((n) => n.props?.accessibilityLabel === "icon:ChevronDown"),
+    ).toHaveLength(1);
+    expect(
+      findPressableByTestId(renderer.root, "evolution-promote-evo-know-collapse-1"),
+    ).toHaveLength(1);
+    expect(
+      collectText(findByTestId(renderer.root, "hub-promotable-knowledge-section")[0]!),
+    ).toContain("Promote runbook to hub");
+
+    // 3. Press again to collapse -> proposal content hidden
+    await act(async () => {
+      toggleExpanded.props.onPress();
+    });
+    const toggleCollapsedAgain = findPressableByTestId(
+      renderer.root,
+      "hub-promotable-knowledge-toggle",
+    )[0]!;
+    expect(toggleCollapsedAgain.props.accessibilityState?.expanded).toBe(false);
+    expect(
+      findPressableByTestId(renderer.root, "evolution-promote-evo-know-collapse-1"),
+    ).toHaveLength(0);
+    expect(
+      collectText(findByTestId(renderer.root, "hub-promotable-knowledge-section")[0]!),
+    ).not.toContain("Promote runbook to hub");
+
+    // 4. Expand, then switch bot.id -> resets to collapsed
+    await act(async () => {
+      toggleCollapsedAgain.props.onPress();
+    });
+    expect(
+      findPressableByTestId(renderer.root, "evolution-promote-evo-know-collapse-1"),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      renderer.update(
+        React.createElement(BotKnowledgePanel, {
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: botB,
+          actorMemberId: "alice",
+          canEdit: true,
+          knowledgeDocs: [],
+          mcpTemplates: [],
+          evolutionProposals: [{ ...proposal, botId: botB.id }],
+          onRefreshBrain: async () => {},
+          onResolveEvolution: async () => {},
+        }),
+      );
+    });
+    const toggleAfterBotSwitch = findPressableByTestId(
+      renderer.root,
+      "hub-promotable-knowledge-toggle",
+    )[0]!;
+    expect(toggleAfterBotSwitch.props.accessibilityState?.expanded).toBe(false);
+    expect(
+      findPressableByTestId(renderer.root, "evolution-promote-evo-know-collapse-1"),
+    ).toHaveLength(0);
+    expect(
+      collectText(findByTestId(renderer.root, "hub-promotable-knowledge-section")[0]!),
+    ).not.toContain("Promote runbook to hub");
 
     await act(async () => renderer.unmount());
   });
