@@ -48,7 +48,11 @@ import {
 import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git-configurator.js";
 import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
 import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
-import type { GitLeaseResult, HubLeaseBroker } from "./hub-lease-broker.js";
+import {
+  DEFAULT_GIT_LEASE_TTL_SEC,
+  type GitLeaseResult,
+  type HubLeaseBroker,
+} from "./hub-lease-broker.js";
 import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-store.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
@@ -115,6 +119,8 @@ export interface InlineGitAuthorOverrides {
   committerEmail?: string;
   configUserName?: string;
   configUserEmail?: string;
+  configUserNames?: string[];
+  configUserEmails?: string[];
   authorFlagName?: string;
   authorFlagEmail?: string;
   forbiddenConfigEnvVars?: string[];
@@ -187,6 +193,7 @@ const MANAGED_SESSION_ENV_KEYS = [
   "TEAM_COLLAB_CRED_IPC_TOKEN",
   "TEAM_COLLAB_CRED_SOCK",
   "TEAM_COLLAB_GITEA_STRICT_HOSTS",
+  "TEAM_COLLAB_SHIM_DIR",
 ] as const;
 
 const GITEA_AND_CRED_ENV_KEYS = [
@@ -201,6 +208,7 @@ const GITEA_AND_CRED_ENV_KEYS = [
   "TEAM_COLLAB_CRED_IPC_TOKEN",
   "TEAM_COLLAB_CRED_SOCK",
   "TEAM_COLLAB_GITEA_STRICT_HOSTS",
+  "TEAM_COLLAB_SHIM_DIR",
 ] as const;
 
 interface ShellToken {
@@ -981,11 +989,15 @@ function parseGitConfigOverrideArg(raw: string, inlineOverrides: InlineGitAuthor
   const eqIdx = trimmed.indexOf("=");
   const key = (eqIdx > 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().toLowerCase();
   if (eqIdx > 0 && key === "user.name") {
-    inlineOverrides.configUserName = trimmed.slice(eqIdx + 1);
+    const val = trimmed.slice(eqIdx + 1);
+    inlineOverrides.configUserName = val;
+    inlineOverrides.configUserNames = [...(inlineOverrides.configUserNames ?? []), val];
     return;
   }
   if (eqIdx > 0 && key === "user.email") {
-    inlineOverrides.configUserEmail = trimmed.slice(eqIdx + 1);
+    const val = trimmed.slice(eqIdx + 1);
+    inlineOverrides.configUserEmail = val;
+    inlineOverrides.configUserEmails = [...(inlineOverrides.configUserEmails ?? []), val];
     return;
   }
   inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
@@ -1015,9 +1027,23 @@ function mergeProtectedGitWriteInspection(
     forbiddenConfigOverrides: srcOverrides,
     mutatedConfigKeys: srcMutatedKeys,
     directGiteaCliPaths: srcDirectGiteaCliPaths,
+    configUserNames: srcConfigUserNames,
+    configUserEmails: srcConfigUserEmails,
     ...scalarOverrides
   } = source.inlineOverrides;
   Object.assign(target.inlineOverrides, scalarOverrides);
+  if (srcConfigUserNames) {
+    target.inlineOverrides.configUserNames = [
+      ...(target.inlineOverrides.configUserNames ?? []),
+      ...srcConfigUserNames,
+    ];
+  }
+  if (srcConfigUserEmails) {
+    target.inlineOverrides.configUserEmails = [
+      ...(target.inlineOverrides.configUserEmails ?? []),
+      ...srcConfigUserEmails,
+    ];
+  }
   if (srcEnvVars) {
     for (const v of srcEnvVars) {
       target.inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
@@ -1815,6 +1841,69 @@ function stripShimDirsFromPath(env: Record<string, string>, dataDir: string): vo
   }
 }
 
+function isPathInsideDir(candidate: string, parentDir: string): boolean {
+  const rawParent = path.resolve(parentDir);
+  const normParent = normalizeFsPath(rawParent);
+  const resolved = path.resolve(candidate);
+  const normalized = normalizeFsPath(candidate);
+  return (
+    resolved === rawParent ||
+    resolved.startsWith(rawParent + path.sep) ||
+    normalized === normParent ||
+    normalized.startsWith(normParent + path.sep)
+  );
+}
+
+function restoreZdotdirFromEnv(env: Record<string, string>, dataDir: string): void {
+  const wrapperDir = path.resolve(dataDir, "zdotdir");
+  const currentZdotdir = env.ZDOTDIR;
+  const userZdotdir = env.TEAM_COLLAB_USER_ZDOTDIR;
+  const origZdotdir = env.TEAM_COLLAB_ORIG_ZDOTDIR;
+  if (typeof currentZdotdir === "string" && isPathInsideDir(currentZdotdir, wrapperDir)) {
+    if (typeof userZdotdir === "string" && userZdotdir.trim()) {
+      env.ZDOTDIR = userZdotdir;
+    } else if (typeof origZdotdir === "string" && origZdotdir.trim()) {
+      env.ZDOTDIR = origZdotdir;
+    } else {
+      delete env.ZDOTDIR;
+    }
+  }
+  delete env.TEAM_COLLAB_ORIG_ZDOTDIR;
+  delete env.TEAM_COLLAB_USER_ZDOTDIR;
+}
+
+export function applyGiteaShimToEnv(
+  env: Record<string, string>,
+  dataDir: string,
+  shimDir: string | null | undefined,
+  zdotdir?: string | null,
+): void {
+  if (!shimDir) {
+    return;
+  }
+  const resolvedShimDir = path.resolve(shimDir);
+  const basePath = env.PATH || process.env.PATH || "";
+  const parts = basePath.split(path.delimiter).filter(Boolean);
+  env.PATH = [resolvedShimDir, ...parts.filter((p) => path.resolve(p) !== resolvedShimDir)].join(
+    path.delimiter,
+  );
+  env.TEAM_COLLAB_SHIM_DIR = resolvedShimDir;
+  if (zdotdir) {
+    const resolvedWrapper = path.resolve(zdotdir);
+    const managedRoot = path.resolve(dataDir, "zdotdir");
+    const existingZdotdir = env.ZDOTDIR ?? process.env.ZDOTDIR;
+    if (
+      typeof existingZdotdir === "string" &&
+      existingZdotdir.trim() &&
+      !isPathInsideDir(existingZdotdir, managedRoot) &&
+      !isPathInsideDir(existingZdotdir, resolvedWrapper)
+    ) {
+      env.TEAM_COLLAB_ORIG_ZDOTDIR = existingZdotdir;
+    }
+    env.ZDOTDIR = resolvedWrapper;
+  }
+}
+
 export function stripGiteaAndCredEnv(
   env: Record<string, string>,
   dataDir: string,
@@ -1827,6 +1916,7 @@ export function stripGiteaAndCredEnv(
     delete env.GIT_SSH_COMMAND;
   }
   stripShimDirsFromPath(env, dataDir);
+  restoreZdotdirFromEnv(env, dataDir);
 }
 
 function stripManagedSessionEnv(env: Record<string, string>, dataDir: string): void {
@@ -1834,6 +1924,7 @@ function stripManagedSessionEnv(env: Record<string, string>, dataDir: string): v
     delete env[key];
   }
   stripShimDirsFromPath(env, dataDir);
+  restoreZdotdirFromEnv(env, dataDir);
 }
 
 interface CachedWorkspaceEntry {
@@ -1982,6 +2073,7 @@ export function formatGitLeaseResultAuthPrompt(params: {
       hubUrl: result.hubUrl ?? hubUrlFallback,
       approvalId: result.approvalId,
       expiresAt: result.expiresAt,
+      ttlSec: result.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
     }).message;
   }
   if (result.status === "expired") {
@@ -1993,6 +2085,7 @@ export function formatGitLeaseResultAuthPrompt(params: {
       targetHost,
       hubUrl: result.hubUrl ?? hubUrlFallback,
       approvalId: result.approvalId,
+      ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
       detail: result.message,
     }).message;
   }
@@ -2005,6 +2098,7 @@ export function formatGitLeaseResultAuthPrompt(params: {
       targetHost,
       hubUrl: result.hubUrl ?? hubUrlFallback,
       approvalId: result.approvalId,
+      ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
       detail: result.message,
     }).message;
   }
@@ -2034,6 +2128,7 @@ export function formatGitLeaseResultAuthPrompt(params: {
     targetHost,
     hubUrl,
     approvalId,
+    ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
     detail,
   }).message;
 }
@@ -3021,6 +3116,20 @@ export class AttributionGuard {
         );
       }
       const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
+      const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
+      if (explicitHandoffFrom !== null) {
+        if (previousOwner?.kind === "member" && explicitHandoffFrom !== previousOwner.id) {
+          throw new Error(
+            `Workspace '${input.workspaceId}' is owned by @${previousOwner.id}; handoffFromMemberId="${explicitHandoffFrom}" does not match current owner @${previousOwner.id}.`,
+          );
+        }
+        if (!previousOwner || previousOwner.kind !== "member") {
+          const currentLabel = previousOwner ? `@${previousOwner.id}` : "unclaimed";
+          throw new Error(
+            `Workspace '${input.workspaceId}' has owner (${currentLabel}); handoffFromMemberId="${explicitHandoffFrom}" does not match current owner.`,
+          );
+        }
+      }
       if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
         const actorMemberId = input.actorMemberId?.trim() || null;
         const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
@@ -4206,11 +4315,7 @@ export class AttributionGuard {
       ) {
         const shims = this.gitConfigurator.ensureMemberShims(member, secrets);
         const shimDir = shims.cliShimDir ?? shims.teaShimDir;
-        if (shimDir) {
-          const basePath = nextEnv.PATH || process.env.PATH || "";
-          const parts = basePath.split(path.delimiter).filter(Boolean);
-          nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
-        }
+        applyGiteaShimToEnv(nextEnv, this.secretStore.dataDir, shimDir, shims.zdotdir);
         nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
 
         const effectiveWsId = workspaceId ?? request.workspaceId ?? null;
@@ -4303,6 +4408,7 @@ export class AttributionGuard {
                   hubUrl: latest?.hubUrl ?? hubUrlFallback,
                   approvalId: latest?.approvalId,
                   expiresAt: latest?.expiresAt,
+                  ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
                   detail: latest?.message,
                 }).message;
               }
@@ -4467,6 +4573,7 @@ export class AttributionGuard {
       ["GIT_AUTHOR_NAME", overrides.authorName],
       ["GIT_COMMITTER_NAME", overrides.committerName],
       ["git -c user.name", overrides.configUserName],
+      ...(overrides.configUserNames ?? []).map((v): [string, string] => ["git -c user.name", v]),
       ["git commit --author", overrides.authorFlagName],
     ];
     for (const [label, value] of namePairs) {
@@ -4478,6 +4585,7 @@ export class AttributionGuard {
       ["GIT_AUTHOR_EMAIL", overrides.authorEmail],
       ["GIT_COMMITTER_EMAIL", overrides.committerEmail],
       ["git -c user.email", overrides.configUserEmail],
+      ...(overrides.configUserEmails ?? []).map((v): [string, string] => ["git -c user.email", v]),
       ["git commit --author", overrides.authorFlagEmail],
     ];
     for (const [label, value] of emailPairs) {

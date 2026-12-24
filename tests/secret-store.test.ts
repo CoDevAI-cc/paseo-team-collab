@@ -1916,4 +1916,94 @@ describe("SecretStore & maskSecret", () => {
       email: null,
     });
   });
+
+  it("preserves existing gitea gitProvider when saving metadata-only Gitea entry alongside a GitHub token", () => {
+    const store = new SecretStore({ dataDir: tempDir, hostTeaConfigPaths: [] });
+    store.upsertMember(
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@ezcloud.cc",
+        gitProvider: "gitea",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            id: "gitea-git.ezcloud.cc",
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "alice-gitea",
+          },
+          {
+            id: "github-github.com",
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "alice-gh",
+            token: "ghp_alice_keep_1234",
+          },
+        ],
+      },
+    );
+
+    // Subsequent metadata-only edit without repeating gitProvider keeps "gitea" as primary
+    const updated = store.upsertMember(
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@ezcloud.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            id: "gitea-git.ezcloud.cc",
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "alice-gitea-renamed",
+          },
+          {
+            id: "github-github.com",
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "alice-gh",
+          },
+        ],
+      },
+    );
+    expect(updated.gitProvider).toBe("gitea");
+    expect(updated.credentials.gitProvider).toBe("gitea");
+    expect(updated.credentials.hasGithubToken).toBe(true);
+    expect(updated.giteaUsername).toBe("alice-gitea-renamed");
+    expect(updated.githubUsername).toBe("alice-gh");
+
+    // Explicit switch to github still works
+    const switched = store.upsertMember(
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@ezcloud.cc",
+        gitProvider: "github",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            id: "gitea-git.ezcloud.cc",
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "alice-gitea-renamed",
+          },
+          {
+            id: "github-github.com",
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "alice-gh",
+          },
+        ],
+      },
+    );
+    expect(switched.gitProvider).toBe("github");
+    expect(switched.credentials.gitProvider).toBe("github");
+  });
 });

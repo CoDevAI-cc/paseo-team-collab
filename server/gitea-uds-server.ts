@@ -14,9 +14,12 @@ import {
 } from "./attribution-guard.js";
 import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
 import {
+  DEFAULT_GIT_LEASE_TTL_SEC,
+  formatLeaseAuditLogLine,
   normalizeAndValidateRepoSlug,
   type GitLeaseExpiresAtScope,
   type HubLeaseBroker,
+  type LeaseAuditLogEvent,
 } from "./hub-lease-broker.js";
 
 const execFileAsync = promisify(execFile);
@@ -95,6 +98,7 @@ export interface GiteaUdsServerOptions {
   maxRequestBytes?: number;
   pid?: number;
   now?: () => number;
+  onAuditLog?: (entry: LeaseAuditLogEvent) => void;
 }
 
 export interface CreateGiteaLeaseVerifierOptions {
@@ -431,6 +435,7 @@ export class GiteaUdsServer {
   private readonly maxRequestBytes: number;
   private readonly pid: number;
   private readonly now: () => number;
+  private readonly onAuditLog?: (entry: LeaseAuditLogEvent) => void;
 
   private readonly sessionsByToken = new Map<string, RegisteredSessionRecord>();
   private readonly tokenByAgentId = new Map<string, string>();
@@ -463,6 +468,19 @@ export class GiteaUdsServer {
     this.maxRequestBytes = Math.max(256, options.maxRequestBytes ?? MAX_GITEA_UDS_REQUEST_BYTES);
     this.pid = options.pid ?? process.pid;
     this.now = options.now ?? (() => Date.now());
+    this.onAuditLog = options.onAuditLog;
+  }
+
+  private emitAuditLog(entry: LeaseAuditLogEvent): void {
+    try {
+      if (this.onAuditLog) {
+        this.onAuditLog(entry);
+        return;
+      }
+      console.info(`[TeamCollab][GiteaUDS] ${formatLeaseAuditLogLine(entry)}`);
+    } catch {
+      // Never allow audit logging errors to disrupt UDS credential responses.
+    }
   }
 
   get socketPath(): string | null {
@@ -1039,6 +1057,7 @@ export class GiteaUdsServer {
           hubUrl: otherActive.hubUrl,
           approvalId: otherActive.approvalId,
           expiresAt: otherActive.expiresAt,
+          ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
           expiresAtScope: otherActive.expiresAtScope,
           forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
         });
@@ -1058,6 +1077,7 @@ export class GiteaUdsServer {
         hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
         approvalId: latestStatus?.approvalId,
         expiresAt: latestStatus?.expiresAt,
+        ttlSec: latestStatus?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
         expiresAtScope: latestStatus?.expiresAtScope,
         forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
         detail: latestStatus?.message,
@@ -1087,11 +1107,23 @@ export class GiteaUdsServer {
         targetHost: normalizedHost,
         hubUrl: activeLease.hubUrl,
         approvalId: activeLease.approvalId,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
       });
       return { ok: false, ...prompt };
     }
 
     if (this.now() >= activeLease.expiresAtMs) {
+      this.emitAuditLog({
+        event: "expire",
+        leaseKind: "git_gitea",
+        leaseId: activeLease.leaseId,
+        ...(activeLease.approvalId ? { approvalId: activeLease.approvalId } : {}),
+        repoSlug: resolvedRepoSlug,
+        operation: req.kind,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        code: "LEASE_EXPIRED",
+        source: "uds_server",
+      });
       const prompt = formatGiteaLeaseAuthPrompt({
         code: "LEASE_EXPIRED",
         memberId: member.id,
@@ -1100,6 +1132,7 @@ export class GiteaUdsServer {
         hubUrl: activeLease.hubUrl,
         approvalId: activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
         expiresAtScope: activeLease.expiresAtScope,
         forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
       });
@@ -1114,6 +1147,18 @@ export class GiteaUdsServer {
     });
 
     if (!redeemed.ok) {
+      this.emitAuditLog({
+        event: redeemed.code === "LEASE_EXPIRED" ? "expire" : "redeem",
+        leaseKind: "git_gitea",
+        leaseId: activeLease.leaseId,
+        ...(activeLease.approvalId ? { approvalId: activeLease.approvalId } : {}),
+        repoSlug: resolvedRepoSlug,
+        operation: req.kind,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        ok: false,
+        code: redeemed.code,
+        source: "uds_server",
+      });
       const prompt = formatGiteaLeaseAuthPrompt({
         code: redeemed.code,
         memberId: member.id,
@@ -1123,6 +1168,7 @@ export class GiteaUdsServer {
         hubUrl: redeemed.hubUrl ?? activeLease.hubUrl ?? hubUrlFallback,
         approvalId: redeemed.approvalId ?? activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
         expiresAtScope: redeemed.expiresAtScope ?? activeLease.expiresAtScope,
         forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry ?? activeLease.forgeEnforcedExpiry,
         detail: redeemed.message,
@@ -1327,6 +1373,7 @@ export function createGiteaLeaseVerifier(
           hubUrl: otherActive.hubUrl,
           approvalId: otherActive.approvalId,
           expiresAt: otherActive.expiresAt,
+          ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
           expiresAtScope: otherActive.expiresAtScope,
           forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
         });
@@ -1346,6 +1393,7 @@ export function createGiteaLeaseVerifier(
         hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
         approvalId: latestStatus?.approvalId,
         expiresAt: latestStatus?.expiresAt,
+        ttlSec: latestStatus?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
         expiresAtScope: latestStatus?.expiresAtScope,
         forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
         detail: latestStatus?.message,
@@ -1375,6 +1423,7 @@ export function createGiteaLeaseVerifier(
         targetHost: normalizedHost,
         hubUrl: activeLease.hubUrl,
         approvalId: activeLease.approvalId,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
       });
       return { ok: false, code: prompt.code, message: prompt.message };
     }
@@ -1388,6 +1437,7 @@ export function createGiteaLeaseVerifier(
         hubUrl: activeLease.hubUrl,
         approvalId: activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
+        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
         expiresAtScope: activeLease.expiresAtScope,
         forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
       });

@@ -185,6 +185,75 @@ export interface MemberShimPaths {
   gtConfigDir: string | null;
   teaShimDir: string | null;
   teaConfigPath: string | null;
+  zdotdir?: string | null;
+}
+
+// Note: On macOS, /etc/profile invokes /usr/libexec/path_helper for login bash (`bash -l -c`),
+// which cannot be intercepted without modifying the user's ~/.bash_profile (out of scope).
+// Non-login `bash -c` and plain `sh -c` inherit nextEnv.PATH directly and keep shim priority.
+function buildZshShimWrapper(rcFileName: ".zshenv" | ".zprofile" | ".zshrc" | ".zlogin"): string {
+  if (rcFileName === ".zshenv") {
+    return [
+      "# Managed by Team Collab (secret-free).",
+      "# Keeps per-member Gitea shims first in PATH after macOS path_helper and user zsh rc files.",
+      '_tc_wrap_zdotdir="${ZDOTDIR:-}"',
+      '_tc_orig_zdotdir="${TEAM_COLLAB_ORIG_ZDOTDIR:-}"',
+      '_tc_base_dir="${_tc_orig_zdotdir:-${HOME:-}}"',
+      '_tc_rc_file="${_tc_base_dir}/.zshenv"',
+      "unset TEAM_COLLAB_USER_ZDOTDIR",
+      'if [ -n "$_tc_orig_zdotdir" ]; then',
+      '  export ZDOTDIR="$_tc_orig_zdotdir"',
+      "else",
+      "  unset ZDOTDIR",
+      "fi",
+      'if [ -n "$_tc_base_dir" ] && [ "$_tc_base_dir" != "$_tc_wrap_zdotdir" ] && [ -r "$_tc_rc_file" ]; then',
+      '  . "$_tc_rc_file"',
+      "fi",
+      'if [ -n "${ZDOTDIR:-}" ] && [ "${ZDOTDIR:-}" != "$_tc_orig_zdotdir" ] && [ "${ZDOTDIR:-}" != "$_tc_wrap_zdotdir" ]; then',
+      '  export TEAM_COLLAB_USER_ZDOTDIR="$ZDOTDIR"',
+      "fi",
+      'if [ -n "$_tc_wrap_zdotdir" ]; then',
+      '  export ZDOTDIR="$_tc_wrap_zdotdir"',
+      "fi",
+      'if [ -n "${TEAM_COLLAB_SHIM_DIR:-}" ] && [ -d "$TEAM_COLLAB_SHIM_DIR" ]; then',
+      '  path=("$TEAM_COLLAB_SHIM_DIR" ${(@)path:#"$TEAM_COLLAB_SHIM_DIR"})',
+      "  export PATH",
+      "fi",
+      "unset _tc_wrap_zdotdir _tc_orig_zdotdir _tc_base_dir _tc_rc_file",
+      "",
+    ].join("\n");
+  }
+  return [
+    "# Managed by Team Collab (secret-free).",
+    "# Keeps per-member Gitea shims first in PATH after macOS path_helper and user zsh rc files.",
+    '_tc_wrap_zdotdir="${ZDOTDIR:-}"',
+    '_tc_orig_zdotdir="${TEAM_COLLAB_ORIG_ZDOTDIR:-}"',
+    '_tc_user_zdotdir="${TEAM_COLLAB_USER_ZDOTDIR:-}"',
+    '_tc_target_dir="${_tc_user_zdotdir:-${_tc_orig_zdotdir:-${HOME:-}}}"',
+    `_tc_rc_file="\${_tc_target_dir}/${rcFileName}"`,
+    'if [ -n "$_tc_user_zdotdir" ]; then',
+    '  export ZDOTDIR="$_tc_user_zdotdir"',
+    'elif [ -n "$_tc_orig_zdotdir" ]; then',
+    '  export ZDOTDIR="$_tc_orig_zdotdir"',
+    "else",
+    "  unset ZDOTDIR",
+    "fi",
+    'if [ -n "$_tc_target_dir" ] && [ "$_tc_target_dir" != "$_tc_wrap_zdotdir" ] && [ -r "$_tc_rc_file" ]; then',
+    '  . "$_tc_rc_file"',
+    "fi",
+    'if [ -n "${ZDOTDIR:-}" ] && [ "${ZDOTDIR:-}" != "$_tc_orig_zdotdir" ] && [ "${ZDOTDIR:-}" != "$_tc_wrap_zdotdir" ]; then',
+    '  export TEAM_COLLAB_USER_ZDOTDIR="$ZDOTDIR"',
+    "fi",
+    'if [ -n "$_tc_wrap_zdotdir" ]; then',
+    '  export ZDOTDIR="$_tc_wrap_zdotdir"',
+    "fi",
+    'if [ -n "${TEAM_COLLAB_SHIM_DIR:-}" ] && [ -d "$TEAM_COLLAB_SHIM_DIR" ]; then',
+    '  path=("$TEAM_COLLAB_SHIM_DIR" ${(@)path:#"$TEAM_COLLAB_SHIM_DIR"})',
+    "  export PATH",
+    "fi",
+    "unset _tc_wrap_zdotdir _tc_orig_zdotdir _tc_user_zdotdir _tc_target_dir _tc_rc_file",
+    "",
+  ].join("\n");
 }
 
 // oxlint-disable-next-line no-control-regex -- intentional shell/control char guard for git credentials
@@ -1474,6 +1543,7 @@ export class GitConfigurator {
     gitCredUdsPath: string;
     giteaCliUdsPath: string;
     emptyXdgDir: string;
+    zdotdir: string;
   } {
     const dataRoot = this.secretStore.dataDir;
     const binDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "bin"));
@@ -1486,13 +1556,19 @@ export class GitConfigurator {
       path.join(binDir, "gitea-cli-uds.mjs"),
     );
     const emptyXdgDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "xdg-empty"));
+    const zdotdir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "zdotdir"));
 
     ensurePrivateDir(binDir);
     ensurePrivateDir(emptyXdgDir);
+    ensurePrivateDir(zdotdir);
     writeFileAtomicSecure(gitCredUdsPath, GIT_CRED_UDS_MJS_SOURCE, 0o700);
     writeFileAtomicSecure(giteaCliUdsPath, GITEA_CLI_UDS_MJS_SOURCE, 0o700);
+    for (const rcName of [".zshenv", ".zprofile", ".zshrc", ".zlogin"] as const) {
+      const rcPath = assertSubpathInsideDataDir(dataRoot, path.join(zdotdir, rcName));
+      writeFileAtomicSecure(rcPath, buildZshShimWrapper(rcName), 0o600);
+    }
 
-    return { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir };
+    return { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir, zdotdir };
   }
 
   ensureMemberShims(
@@ -1575,7 +1651,7 @@ export class GitConfigurator {
     ensurePrivateDir(xdgMemberDir);
 
     // Maintain static secret-free UDS helpers and per-member gt/tea shims
-    const { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir } = this.ensureStaticUdsHelpers();
+    const { gitCredUdsPath, giteaCliUdsPath, emptyXdgDir, zdotdir } = this.ensureStaticUdsHelpers();
 
     ensurePrivateDir(cliShimDir);
     const realGt = this.resolveRealBinary("gt", cliShimDir, this.explicitRealGtBin) ?? "";
@@ -1602,6 +1678,7 @@ export class GitConfigurator {
       gtConfigDir: null,
       teaShimDir: cliShimDir,
       teaConfigPath: null,
+      zdotdir,
     };
   }
 
