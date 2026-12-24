@@ -31,8 +31,14 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { StyleSheet } from "react-native";
+import type { BotEvolutionHistoryItem } from "../shared/contracts.js";
 import { withColorAlpha } from "../client/appearance.js";
 import { BotDock } from "../client/bot-dock.js";
+import {
+  filterEvolutionHistoryItems,
+  resolveHistoryTimeRangeWindow,
+  type HostBotEvolutionHistoryItem,
+} from "../client/bot-evolution-hooks.js";
 import { formatProposalDiffLineText } from "../client/bot-evolution-proposals.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
@@ -1284,6 +1290,7 @@ describe("BotLearningTab PR-3b Evolution Center & Three-Entry Jumps", () => {
     const evolutionClientFiles = [
       "client/bot-learning-tab.tsx",
       "client/bot-evolution-detail-pane.tsx",
+      "client/bot-evolution-history-detail-pane.tsx",
       "client/bot-evolution-hooks.ts",
     ];
     for (const relPath of evolutionClientFiles) {
@@ -1292,5 +1299,939 @@ describe("BotLearningTab PR-3b Evolution Center & Three-Entry Jumps", () => {
         /\bfor\s*(?:await\s*)?\(/,
       );
     }
+  });
+
+  it("supports History mode switching, multi-dimensional filters, source jumps, snapshot diff, and single/all-bot + drilldown views", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+
+    const historyCalls: Array<{ hostId: string; input: Record<string, unknown> }> = [];
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+    const openTasksCalls: Array<Record<string, unknown>> = [];
+
+    const nowMs = Date.now();
+    const isoHoursAgo = (h: number) => new Date(nowMs - h * 3600 * 1000).toISOString();
+    const isoDaysAgo = (d: number) => new Date(nowMs - d * 24 * 3600 * 1000).toISOString();
+
+    const m4History = [
+      {
+        proposalId: "h_m4_accept_new",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "knowledge" as const,
+        skillId: null,
+        targetPath: "knowledge/ports.md",
+        relPath: "knowledge/ports.md",
+        title: "Document Acme Ports",
+        rationale: "Repeatedly checked before deploy.",
+        proposedMarkdown: "# Ports\n- web: 5173\n",
+        status: "accepted" as const,
+        riskTier: "low" as const,
+        decisionNote: "Looks accurate",
+        decidedByMemberId: "jerry",
+        createdAt: isoHoursAgo(4),
+        decidedAt: isoHoursAgo(2),
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "",
+        baseExisted: false,
+        preApplyExisted: false,
+        appliedContentSha256: "sha-ports-applied-1",
+        hasRollbackSnapshot: true,
+        canRollback: true,
+        sourceThreadId: "thr_alpha_hist",
+        sourceTaskId: "tsk_alpha_hist",
+        sourceAgentId: "ag-alpha-1",
+      },
+      {
+        proposalId: "h_m4_superseded",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "agents" as const,
+        skillId: null,
+        targetPath: null,
+        relPath: "AGENTS.md",
+        title: "Old Deploy Rule",
+        rationale: "Replaced by v2",
+        proposedMarkdown: "# AGENTS.md\n- old step\n",
+        status: "superseded" as const,
+        riskTier: "high" as const,
+        decisionNote: "Replaced by v2 checklist",
+        decidedByMemberId: "alice",
+        createdAt: isoDaysAgo(10),
+        decidedAt: isoDaysAgo(9),
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "sha-ag-base",
+        baseExisted: true,
+        preApplyExisted: null,
+        appliedContentSha256: null,
+        hasRollbackSnapshot: false,
+        canRollback: false,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+      {
+        proposalId: "h_m4_legacy_accept",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "private_skill" as const,
+        skillId: "smoke",
+        targetPath: "SKILL.md",
+        relPath: "skills/smoke/SKILL.md",
+        title: "Legacy Smoke Skill",
+        rationale: "Historical accept before v15 snapshot",
+        proposedMarkdown: "# Smoke\n- run smoke\n",
+        status: "accepted" as const,
+        riskTier: "medium" as const,
+        decisionNote: null,
+        decidedByMemberId: "jerry",
+        createdAt: isoDaysAgo(40),
+        decidedAt: isoDaysAgo(39),
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: null,
+        baseExisted: null,
+        preApplyExisted: null,
+        appliedContentSha256: null,
+        hasRollbackSnapshot: false,
+        canRollback: false,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+    ];
+
+    const devHistory = [
+      {
+        proposalId: "h_dev_rejected",
+        botId: "beta",
+        botName: "Beta Bot",
+        target: "soul" as const,
+        skillId: null,
+        targetPath: null,
+        relPath: "SOUL.md",
+        title: "Casual Greeting Style",
+        rationale: "Try warmer opener",
+        proposedMarkdown: "# SOUL.md\nHey there!\n",
+        status: "rejected" as const,
+        riskTier: "high" as const,
+        decisionNote: "Keep QA bot concise and neutral.",
+        decidedByMemberId: "bob",
+        createdAt: isoDaysAgo(3),
+        decidedAt: isoDaysAgo(2),
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "sha-beta-soul",
+        baseExisted: true,
+        preApplyExisted: null,
+        appliedContentSha256: null,
+        hasRollbackSnapshot: false,
+        canRollback: false,
+        sourceThreadId: "thr_beta_1",
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+      {
+        proposalId: "h_dev_rolled_back",
+        botId: "beta",
+        botName: "Beta Bot",
+        target: "knowledge" as const,
+        skillId: null,
+        targetPath: "knowledge/retry.md",
+        relPath: "knowledge/retry.md",
+        title: "Auto-skip Flaky Timeout",
+        rationale: "Hide transient blips",
+        proposedMarkdown: "# Retry\nSkip timeout.\n",
+        status: "rolled_back" as const,
+        riskTier: "low" as const,
+        decisionNote: "Masked real timeout regression",
+        decidedByMemberId: "alice",
+        createdAt: isoDaysAgo(20),
+        decidedAt: isoDaysAgo(19),
+        rolledBackAt: isoDaysAgo(18),
+        rolledBackByMemberId: "bob",
+        baseContentSha256: "sha-retry-base",
+        baseExisted: true,
+        preApplyExisted: true,
+        appliedContentSha256: "sha-retry-applied",
+        hasRollbackSnapshot: true,
+        canRollback: false,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+    ];
+
+    const filterMockHistory = (
+      items: typeof m4History | typeof devHistory,
+      input?: Record<string, unknown>,
+    ) =>
+      items.filter((item) => {
+        if (input?.botId && item.botId !== input.botId) return false;
+        if (input?.status && item.status !== input.status) return false;
+        if (input?.target && item.target !== input.target) return false;
+        if (input?.risk && item.riskTier !== input.risk) return false;
+        const anchor = item.decidedAt ?? item.createdAt;
+        if (typeof input?.from === "string" && anchor < input.from) return false;
+        if (typeof input?.to === "string" && anchor > input.to) return false;
+        return true;
+      });
+
+    const regM4 = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        openBotWorkbench: (p) => openWorkbenchCalls.push(p as unknown as Record<string, unknown>),
+        openBotTasks: (p) => openTasksCalls.push((p ?? {}) as unknown as Record<string, unknown>),
+        listPendingBotEvolutions: async () => ({ hostId: "m4", items: [] }),
+        listBotEvolutionHistory: async (input) => {
+          historyCalls.push({ hostId: "m4", input: (input ?? {}) as Record<string, unknown> });
+          return {
+            hostId: "m4",
+            items: filterMockHistory(m4History, input as Record<string, unknown>),
+          };
+        },
+      }),
+    );
+
+    const regDev = registerTeamCollabHost(
+      makeBaseHostEntry("ez-dev1", {
+        openBotWorkbench: (p) => openWorkbenchCalls.push(p as unknown as Record<string, unknown>),
+        openBotTasks: (p) => openTasksCalls.push((p ?? {}) as unknown as Record<string, unknown>),
+        listPendingBotEvolutions: async () => ({ hostId: "ez-dev1", items: [] }),
+        listBotEvolutionHistory: async (input) => {
+          historyCalls.push({ hostId: "ez-dev1", input: (input ?? {}) as Record<string, unknown> });
+          return {
+            hostId: "ez-dev1",
+            items: filterMockHistory(devHistory, input as Record<string, unknown>),
+          };
+        },
+      }),
+    );
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotLearningTab, {
+            theme: TEST_THEME,
+            layout: { compact: false, width: 1200, height: 860 },
+            host: { id: "m4" } as never,
+            params: { actorMemberId: "jerry" },
+            navigation: {} as never,
+          } as never),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      // Switch to History mode
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-tab-history")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      expect(historyCalls.some((c) => c.hostId === "m4")).toBe(true);
+      expect(historyCalls.some((c) => c.hostId === "ez-dev1")).toBe(true);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-history-split-layout").length).toBe(
+        1,
+      );
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // All 5 items across both hosts are rendered initially
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_superseded").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rolled_back").length,
+      ).toBe(1);
+
+      // Detail header displays approver, timestamp, and decisionNote
+      const activeDetailText = collectTextContent(
+        findDirectByTestId(renderer!.root, "bot-learning-history-detail-h_m4_accept_new")[0],
+      ).join(" ");
+      expect(activeDetailText).toContain("bots.learningHistoryDecidedByMeta");
+      expect(activeDetailText).toContain("Looks accurate");
+      expect(enMessages.bots.learningHistoryDecidedByMeta).toContain("{{member}}");
+      expect(zhCNMessages.bots.learningHistoryDecidedByMeta).toContain("{{member}}");
+
+      // Source thread and task jumps on active item (h_m4_accept_new is most recent)
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-source-thread-btn",
+        )[0]!.props.onPress();
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-source-task-btn",
+        )[0]!.props.onPress();
+      });
+      expect(openWorkbenchCalls.some((c) => c.threadId === "thr_alpha_hist")).toBe(true);
+      expect(openTasksCalls.some((c) => c.focusTaskId === "tsk_alpha_hist")).toBe(true);
+
+      // Snapshot & baseline tab shows newly-created file diff & snapshot metadata
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-mode-snapshot",
+        )[0]!.props.onPress();
+      });
+      const snapPanelText = collectTextContent(
+        findDirectByTestId(renderer!.root, "bot-learning-history-snapshot-panel")[0],
+      ).join(" ");
+      expect(snapPanelText).toContain("sha-ports-applied-1".slice(0, 12));
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-newfile-diff-h_m4_accept_new")
+          .length,
+      ).toBe(1);
+
+      // Legacy accepted item without snapshot resets detailTab back to proposal, disables rollback, and shows no-snapshot banner
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-open-h_m4_legacy_accept",
+        )[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-history-snapshot-panel").length).toBe(
+        0,
+      );
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-proposed-content").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-no-snapshot-banner").length,
+      ).toBe(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-rollback-btn").length).toBe(0);
+
+      // Filter by status = rejected
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-status-rejected",
+        )[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(0);
+      expect(
+        collectTextContent(
+          findDirectByTestId(renderer!.root, "bot-learning-history-decision-note")[0],
+        ).join(" "),
+      ).toContain("Keep QA bot concise and neutral.");
+
+      // Reset status to all, test 24h time range filter (only h_m4_accept_new is within 24h)
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-history-status-all")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-history-time-24h")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(0);
+
+      // Test custom date range inputs
+      const futureStart = new Date(nowMs - 5 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const futureEnd = new Date(nowMs + 24 * 3600 * 1000).toISOString().slice(0, 10);
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-history-time-custom")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-from-input",
+        )[0]!.props.onChangeText(futureStart);
+        findDirectByTestId(renderer!.root, "bot-learning-history-to-input")[0]!.props.onChangeText(
+          futureEnd,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_superseded").length,
+      ).toBe(0);
+
+      // Reset time to all, filter by target + risk + host + bot + search
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-history-time-all")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-host-filter-ez-dev1",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(0);
+      // Filter by bot (beta) and clear back to all
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-bot-filter-beta",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(0);
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-bot-filter-beta",
+        )[0]!.props.onPress();
+      });
+
+      // Clear host filter, filter by risk=high & target=agents
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-host-filter-ez-dev1",
+        )[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-history-risk-high")[0]!.props.onPress();
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-target-agents",
+        )[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_superseded").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(0);
+
+      // Reset target/risk and search by keyword in decisionNote
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-history-risk-all")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-history-target-all")[0]!.props.onPress();
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-search-input",
+        )[0]!.props.onChangeText("Masked real timeout");
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 220));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rolled_back").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(0);
+      // Rolled-back item has hasRollbackSnapshot: true but canRollback: false -> no rollback button
+      expect(findDirectByTestId(renderer!.root, "bot-learning-rollback-btn").length).toBe(0);
+
+      // Unmount and verify Single-Bot -> All-Bots + narrow 390px drilldown in History mode
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotLearningTab, {
+            theme: TEST_THEME,
+            layout: { compact: true, width: 390, height: 844 },
+            host: { id: "m4" } as never,
+            params: { actorMemberId: "jerry", hostId: "m4", botId: "alpha", mode: "history" },
+            navigation: {} as never,
+          } as never),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-drilldown-layout").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(0);
+
+      // Tap row to drill into detail and back
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-open-h_m4_accept_new",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-detail-h_m4_accept_new").length,
+      ).toBe(1);
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-drilldown-back-btn",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_m4_accept_new").length,
+      ).toBe(1);
+
+      // Switch to All Bots in History mode
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-scope-all-btn")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-open-h_dev_rejected").length,
+      ).toBe(1);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      regM4.dispose();
+      regDev.dispose();
+    }
+  });
+
+  it("supports one-click rollback confirmation with audit note and handles CAS conflict degradation without silent overwrite", async () => {
+    setPlatformOs("web");
+    setDefaultMemberId("jerry");
+
+    const rollbackCalls: Array<Record<string, unknown>> = [];
+    let historyItems: BotEvolutionHistoryItem[] = [
+      {
+        proposalId: "h_clean_rollback",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "knowledge",
+        skillId: null,
+        targetPath: "knowledge/ports.md",
+        relPath: "knowledge/ports.md",
+        title: "Add Staging Port Map",
+        rationale: "Keep ports documented",
+        proposedMarkdown: "# Staging Ports\n- api: 4020\n",
+        status: "accepted" as const,
+        riskTier: "low" as const,
+        decisionNote: "Approved",
+        decidedByMemberId: "jerry",
+        createdAt: "2026-12-23T01:00:00.000Z",
+        decidedAt: "2026-12-23T02:00:00.000Z",
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "",
+        baseExisted: false,
+        preApplyExisted: false,
+        appliedContentSha256: "sha-clean-applied",
+        hasRollbackSnapshot: true,
+        canRollback: true,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+      {
+        proposalId: "h_conflict_modified",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "agents" as const,
+        skillId: null,
+        targetPath: null,
+        relPath: "AGENTS.md",
+        title: "Add Smoke Gate",
+        rationale: "Verify before cutover",
+        proposedMarkdown: "# AGENTS.md\n- Run smoke test.\n",
+        status: "accepted" as const,
+        riskTier: "high" as const,
+        decisionNote: null,
+        decidedByMemberId: "jerry",
+        createdAt: "2026-12-23T00:30:00.000Z",
+        decidedAt: "2026-12-23T01:30:00.000Z",
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "sha-ag-base",
+        baseExisted: true,
+        preApplyExisted: true,
+        appliedContentSha256: "sha-ag-applied",
+        hasRollbackSnapshot: true,
+        canRollback: true,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+      {
+        proposalId: "h_conflict_deleted",
+        botId: "alpha",
+        botName: "Alpha Bot",
+        target: "private_skill" as const,
+        skillId: "gone-skill",
+        targetPath: "SKILL.md",
+        relPath: "skills/gone-skill/SKILL.md",
+        title: "Deleted Skill Rollback",
+        rationale: "Test deleted file CAS handling",
+        proposedMarkdown: "# Gone Skill\n1. Step 1\n",
+        status: "accepted" as const,
+        riskTier: "medium" as const,
+        decisionNote: null,
+        decidedByMemberId: "jerry",
+        createdAt: "2026-12-23T00:10:00.000Z",
+        decidedAt: "2026-12-23T01:10:00.000Z",
+        rolledBackAt: null,
+        rolledBackByMemberId: null,
+        baseContentSha256: "",
+        baseExisted: false,
+        preApplyExisted: false,
+        appliedContentSha256: "sha-gone-applied",
+        hasRollbackSnapshot: true,
+        canRollback: true,
+        sourceThreadId: null,
+        sourceTaskId: null,
+        sourceAgentId: null,
+      },
+    ];
+
+    const regM4 = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        listPendingBotEvolutions: async () => ({ hostId: "m4", items: [] }),
+        listBotEvolutionHistory: async () => ({ hostId: "m4", items: historyItems }),
+        rollbackBotEvolution: async (input) => {
+          rollbackCalls.push(input as unknown as Record<string, unknown>);
+          if (input.proposalId === "h_clean_rollback") {
+            const nowIso = "2026-12-24T05:00:00.000Z";
+            historyItems = historyItems.map((entry) =>
+              entry.proposalId === input.proposalId
+                ? {
+                    ...entry,
+                    status: "rolled_back" as const,
+                    rolledBackAt: nowIso,
+                    rolledBackByMemberId: input.actorMemberId,
+                    decisionNote: input.decisionNote ?? entry.decisionNote,
+                    canRollback: false,
+                  }
+                : entry,
+            );
+            const updated = historyItems.find((e) => e.proposalId === input.proposalId)!;
+            return {
+              ok: true,
+              proposal: {
+                proposalId: updated.proposalId,
+                botId: updated.botId,
+                target: updated.target,
+                skillId: updated.skillId,
+                targetPath: updated.targetPath,
+                title: updated.title,
+                rationale: updated.rationale,
+                proposedMarkdown: updated.proposedMarkdown,
+                status: "rolled_back" as const,
+                decisionNote: updated.decisionNote,
+                decidedByMemberId: updated.decidedByMemberId,
+                createdAt: updated.createdAt,
+                decidedAt: updated.decidedAt,
+                rolledBackAt: nowIso,
+                rolledBackByMemberId: input.actorMemberId,
+              },
+              proposals: [],
+            };
+          }
+          if (input.proposalId === "h_conflict_modified") {
+            const matched = historyItems.find((e) => e.proposalId === input.proposalId)!;
+            return {
+              ok: false,
+              proposal: {
+                proposalId: matched.proposalId,
+                botId: matched.botId,
+                target: matched.target,
+                skillId: matched.skillId,
+                targetPath: matched.targetPath,
+                title: matched.title,
+                rationale: matched.rationale,
+                proposedMarkdown: matched.proposedMarkdown,
+                status: "accepted" as const,
+                decisionNote: matched.decisionNote,
+                decidedByMemberId: matched.decidedByMemberId,
+                createdAt: matched.createdAt,
+                decidedAt: matched.decidedAt,
+              },
+              proposals: [],
+              conflict: {
+                proposalId: matched.proposalId,
+                botId: matched.botId,
+                relPath: matched.relPath,
+                reason: "rollback_modified_after_apply" as const,
+                appliedContentSha256: matched.appliedContentSha256,
+                currentExisted: true,
+                currentSha256: "sha-manual-disk-edit-99",
+                currentMarkdown: "# AGENTS.md\n- Run smoke test.\n- Manual hotfix check.\n",
+              },
+            };
+          }
+          const deletedMatch = historyItems.find((e) => e.proposalId === input.proposalId)!;
+          return {
+            ok: false,
+            proposal: {
+              proposalId: deletedMatch.proposalId,
+              botId: deletedMatch.botId,
+              target: deletedMatch.target,
+              skillId: deletedMatch.skillId,
+              targetPath: deletedMatch.targetPath,
+              title: deletedMatch.title,
+              rationale: deletedMatch.rationale,
+              proposedMarkdown: deletedMatch.proposedMarkdown,
+              status: "accepted" as const,
+              decisionNote: deletedMatch.decisionNote,
+              decidedByMemberId: deletedMatch.decidedByMemberId,
+              createdAt: deletedMatch.createdAt,
+              decidedAt: deletedMatch.decidedAt,
+            },
+            proposals: [],
+            conflict: {
+              proposalId: deletedMatch.proposalId,
+              botId: deletedMatch.botId,
+              relPath: deletedMatch.relPath,
+              reason: "rollback_modified_after_apply" as const,
+              appliedContentSha256: deletedMatch.appliedContentSha256,
+              currentExisted: false,
+              currentSha256: "",
+              currentMarkdown: "",
+            },
+          };
+        },
+      }),
+    );
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotLearningTab, {
+            theme: TEST_THEME,
+            layout: { compact: false, width: 1200, height: 860 },
+            host: { id: "m4" } as never,
+            params: { actorMemberId: "jerry", mode: "history" },
+            navigation: {} as never,
+          } as never),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // 1. Clean rollback on newly created file (h_clean_rollback)
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-btn")[0]!.props.onPress();
+      });
+      const confirmModalText = collectTextContent(
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-view")[0],
+      ).join(" ");
+      expect(confirmModalText).toContain("knowledge/ports.md");
+      expect(confirmModalText).toContain("bots.learningRollbackConfirmDeleteDesc");
+      expect(confirmModalText).toContain("bots.learningRollbackAuditNotice");
+      expect(enMessages.bots.learningRollbackAuditNotice).toContain("bot.evolution.rollback");
+      expect(zhCNMessages.bots.learningRollbackAuditNotice).toContain("bot.evolution.rollback");
+
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-rollback-note-input",
+        )[0]!.props.onChangeText("Reverted wrong staging port");
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-btn")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
+      expect(rollbackCalls).toHaveLength(1);
+      expect(rollbackCalls[0]).toMatchObject({
+        botId: "alpha",
+        proposalId: "h_clean_rollback",
+        actorMemberId: "jerry",
+        decisionNote: "Reverted wrong staging port",
+      });
+      expect(toastMocks.show).toHaveBeenCalled();
+      expect(findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-view").length).toBe(
+        0,
+      );
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-rolledback-banner").length,
+      ).toBe(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-rollback-btn").length).toBe(0);
+
+      // 2. CAS conflict when file was modified externally after apply
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-open-h_conflict_modified",
+        )[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-btn")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-btn")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
+      // Modal degrades to conflict view, refuses silent overwrite, shows disk content + diff, no confirm overwrite button
+      const conflictView = findDirectByTestId(
+        renderer!.root,
+        "bot-learning-rollback-conflict-view",
+      );
+      expect(conflictView.length).toBe(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-btn").length).toBe(
+        0,
+      );
+      const conflictText = collectTextContent(conflictView[0]).join(" ");
+      expect(conflictText).toContain("AGENTS.md");
+      expect(conflictText).toContain("rollback_modified_after_apply");
+      expect(conflictText).toContain("Manual hotfix check.");
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-modal-diff-h_conflict_modified")
+          .length,
+      ).toBe(1);
+      expect(toastMocks.error).toHaveBeenCalled();
+
+      // Close modal -> detail pane retains CAS conflict banner
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-rollback-conflict-close-btn",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-conflict-banner").length,
+      ).toBe(1);
+
+      // 3. CAS conflict when file was deleted externally after apply
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-open-h_conflict_deleted",
+        )[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-btn")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-rollback-confirm-btn")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
+      const deletedConflictView = findDirectByTestId(
+        renderer!.root,
+        "bot-learning-rollback-conflict-view",
+      );
+      expect(deletedConflictView.length).toBe(1);
+      expect(collectTextContent(deletedConflictView[0]).join(" ")).toContain(
+        "skills/gone-skill/SKILL.md",
+      );
+
+      // Close deleted conflict modal -> refresh after server transitions h_conflict_modified to rolled_back
+      // and removes h_conflict_deleted -> stale rollbackConflictsByKey entries are automatically pruned
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-rollback-conflict-close-btn",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-conflict-banner").length,
+      ).toBe(1);
+
+      historyItems = historyItems
+        .filter((entry) => entry.proposalId !== "h_conflict_deleted")
+        .map((entry) =>
+          entry.proposalId === "h_conflict_modified"
+            ? {
+                ...entry,
+                status: "rolled_back" as const,
+                rolledBackAt: "2026-12-24T06:00:00.000Z",
+                rolledBackByMemberId: "bob",
+                canRollback: false,
+              }
+            : entry,
+        );
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-refresh")[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-conflict-banner").length,
+      ).toBe(0);
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-history-open-h_conflict_modified",
+        )[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-conflict-banner").length,
+      ).toBe(0);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-history-rolledback-banner").length,
+      ).toBe(1);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      regM4.dispose();
+    }
+  });
+
+  it("reuses a fixed nowMs boundary for historyTimeWindow and filterEvolutionHistoryItems", () => {
+    const fixedNow = Date.parse("2026-12-24T12:00:00.000Z");
+    const win24h = resolveHistoryTimeRangeWindow("24h", "", "", fixedNow);
+    const exactBoundary = win24h.from!;
+    const oneMsBefore = new Date(Date.parse(exactBoundary) - 1).toISOString();
+
+    const makeItem = (id: string, decidedAt: string): HostBotEvolutionHistoryItem => ({
+      hostId: "m4",
+      proposalId: id,
+      botId: "alpha",
+      botName: "Alpha Bot",
+      target: "knowledge",
+      skillId: null,
+      targetPath: "knowledge/a.md",
+      relPath: "knowledge/a.md",
+      title: id,
+      rationale: "boundary test",
+      proposedMarkdown: "# Test\n",
+      status: "accepted",
+      riskTier: "low",
+      decisionNote: null,
+      decidedByMemberId: "jerry",
+      createdAt: oneMsBefore,
+      decidedAt,
+      rolledBackAt: null,
+      rolledBackByMemberId: null,
+      baseContentSha256: "",
+      baseExisted: false,
+      preApplyExisted: false,
+      appliedContentSha256: "sha-1",
+      hasRollbackSnapshot: true,
+      canRollback: true,
+      sourceThreadId: null,
+      sourceTaskId: null,
+      sourceAgentId: null,
+    });
+
+    const filtered = filterEvolutionHistoryItems(
+      [makeItem("exact", exactBoundary), makeItem("before", oneMsBefore)],
+      { timeRange: "24h", nowMs: fixedNow },
+    );
+    expect(filtered.map((entry) => entry.proposalId)).toEqual(["exact"]);
+
+    const win7d = resolveHistoryTimeRangeWindow("7d", "", "", fixedNow);
+    expect(win7d.from).toBe(new Date(fixedNow - 7 * 24 * 3600 * 1000).toISOString());
+    const win30d = resolveHistoryTimeRangeWindow("30d", "", "", fixedNow);
+    expect(win30d.from).toBe(new Date(fixedNow - 30 * 24 * 3600 * 1000).toISOString());
   });
 });

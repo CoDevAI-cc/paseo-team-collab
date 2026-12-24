@@ -14,6 +14,7 @@ import {
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
   teamCollabBotsBrainReadRpc,
+  teamCollabBotsEvolutionListHistoryRpc,
   teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsTaskFlowRpc,
   teamCollabBotsTopologyRpc,
@@ -30,6 +31,7 @@ import {
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
+  buildShowcaseEvolutionHistory,
   buildShowcasePendingEvolutions,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
@@ -269,6 +271,11 @@ describe("manifest, assets, version, and overview compliance", () => {
       expect(() =>
         teamCollabBotsEvolutionListPendingRpc.output.parse(
           buildShowcasePendingEvolutions(host.serverId),
+        ),
+      ).not.toThrow();
+      expect(() =>
+        teamCollabBotsEvolutionListHistoryRpc.output.parse(
+          buildShowcaseEvolutionHistory(host.serverId),
         ),
       ).not.toThrow();
     }

@@ -57,6 +57,7 @@ import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
   buildShowcaseBotTaskDetail,
+  buildShowcaseEvolutionHistory,
   buildShowcaseHubBlueprintPreview,
   buildShowcaseHubPromoteResult,
   buildShowcasePendingEvolutions,
@@ -519,6 +520,9 @@ export function initShowcaseHostRegistry(): void {
     );
     const hostBotIds = new Set(previewBots.map((b) => b.bot.id));
     let previewPendingEvolutions = buildShowcasePendingEvolutions(hostId).items.map((item) => ({
+      ...item,
+    }));
+    let previewEvolutionHistory = buildShowcaseEvolutionHistory(hostId).items.map((item) => ({
       ...item,
     }));
     let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
@@ -2352,6 +2356,102 @@ export function initShowcaseHostRegistry(): void {
           })
           .map((item) => ({ ...item })),
       }),
+      listBotEvolutionHistory: async (input) => ({
+        hostId,
+        items: previewEvolutionHistory
+          .filter((item) => {
+            if (input?.botId && item.botId !== input.botId) return false;
+            if (input?.status && item.status !== input.status) return false;
+            if (input?.target && item.target !== input.target) return false;
+            if (input?.risk && item.riskTier !== input.risk) return false;
+            const anchorIso = item.decidedAt ?? item.createdAt;
+            if (input?.from && anchorIso < input.from) return false;
+            if (input?.to && anchorIso > input.to) return false;
+            return true;
+          })
+          .slice(0, input?.limit ?? 100)
+          .map((item) => ({ ...item })),
+      }),
+      rollbackBotEvolution: async (input) => {
+        const matched = previewEvolutionHistory.find(
+          (item) => item.proposalId === input.proposalId && item.botId === input.botId,
+        );
+        if (!matched) {
+          throw new Error(`Evolution proposal '${input.proposalId}' not found`);
+        }
+        if (matched.proposalId === "hist-acme-skill-1") {
+          return {
+            ok: false,
+            proposal: {
+              proposalId: matched.proposalId,
+              botId: matched.botId,
+              target: matched.target,
+              skillId: matched.skillId,
+              targetPath: matched.targetPath ?? null,
+              title: matched.title,
+              rationale: matched.rationale,
+              proposedMarkdown: matched.proposedMarkdown,
+              status: "accepted" as const,
+              decisionNote: matched.decisionNote,
+              decidedByMemberId: matched.decidedByMemberId,
+              createdAt: matched.createdAt,
+              decidedAt: matched.decidedAt,
+            },
+            proposals: [],
+            conflict: {
+              proposalId: matched.proposalId,
+              botId: matched.botId,
+              relPath: matched.relPath,
+              reason: "rollback_modified_after_apply" as const,
+              appliedContentSha256: matched.appliedContentSha256 ?? null,
+              currentExisted: true,
+              currentSha256: "sha-external-edit-999",
+              currentMarkdown: [
+                "# Shift Handoff Summary",
+                "",
+                "Always list owner handles for blocked PRs.",
+                "",
+                "## Manual Hotfix",
+                "- Ping #release-oncall when p0 stalls > 15m.",
+              ].join("\n"),
+            },
+          };
+        }
+        const nowIso = new Date().toISOString();
+        previewEvolutionHistory = previewEvolutionHistory.map((entry) =>
+          entry.proposalId === matched.proposalId
+            ? {
+                ...entry,
+                status: "rolled_back" as const,
+                rolledBackAt: nowIso,
+                rolledBackByMemberId: input.actorMemberId,
+                decisionNote: input.decisionNote ?? entry.decisionNote,
+                canRollback: false,
+              }
+            : entry,
+        );
+        return {
+          ok: true,
+          proposal: {
+            proposalId: matched.proposalId,
+            botId: matched.botId,
+            target: matched.target,
+            skillId: matched.skillId,
+            targetPath: matched.targetPath ?? null,
+            title: matched.title,
+            rationale: matched.rationale,
+            proposedMarkdown: matched.proposedMarkdown,
+            status: "rolled_back" as const,
+            decisionNote: input.decisionNote ?? matched.decisionNote,
+            decidedByMemberId: matched.decidedByMemberId,
+            createdAt: matched.createdAt,
+            decidedAt: matched.decidedAt,
+            rolledBackAt: nowIso,
+            rolledBackByMemberId: input.actorMemberId,
+          },
+          proposals: [],
+        };
+      },
       batchAcceptBotEvolutions: async (input) => {
         const targets = input.proposalIds
           .map((id) => previewPendingEvolutions.find((item) => item.proposalId === id))
