@@ -90,6 +90,8 @@ import {
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
+// Kept outside the top attribution-guard import block (lines 8-65) to avoid parallel branch conflict.
+import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
@@ -1295,6 +1297,7 @@ export class BotRuntime {
     threadId: string;
     title: string;
     paseo: PaseoApi | null | undefined;
+    triggeredByMemberId?: string | null;
     triggerSource?: RoutingTriggerSource;
     routingOverride?: { decision: AgentRoutingMetadata; adapted: ProviderParamAdaptResult };
     excludeProviders?: readonly string[];
@@ -1314,6 +1317,11 @@ export class BotRuntime {
       [TEAM_COLLAB_BOT_SCOPE_META_KEY]: bot.scope,
       [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: threadId,
     };
+    const normalizedTriggeredBy =
+      typeof params.triggeredByMemberId === "string" ? params.triggeredByMemberId.trim() : "";
+    if (normalizedTriggeredBy && normalizedTriggeredBy !== SYSTEM_BOT_MEMBER_ID) {
+      baseMetadata[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY] = normalizedTriggeredBy;
+    }
     const baseRequest = {
       cwd: botDir,
       title,
@@ -2005,11 +2013,15 @@ export class BotRuntime {
       }
       title = formatTagged(suffix);
     }
+    const replacementCreator =
+      params.actorMemberId?.trim() ||
+      (params.bot.scope === "team" ? null : params.bot.ownerMemberId);
     const createdAgentId = await this.createManagedThreadAgent({
       bot: params.bot,
       threadId,
       title,
       paseo: params.paseo,
+      triggeredByMemberId: replacementCreator,
       triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
@@ -2026,7 +2038,7 @@ export class BotRuntime {
       isPrimary: false,
       kind: "human",
       titleSource: explicitTitle ? "user" : "auto",
-      createdByMemberId: params.actorMemberId ?? params.bot.ownerMemberId,
+      createdByMemberId: replacementCreator,
       createdAt: now,
       lastActivityAt: now,
     };
@@ -2119,11 +2131,14 @@ export class BotRuntime {
 
     const threadId = `thr_${crypto.randomBytes(6).toString("hex")}`;
     const title = bot.scope === "team" ? `${bot.name} · Team` : `${bot.name}`;
+    const threadCreator =
+      actorMemberId?.trim() || (bot.scope === "team" ? null : bot.ownerMemberId);
     const createdAgentId = await this.createManagedThreadAgent({
       bot,
       threadId,
       title,
       paseo,
+      triggeredByMemberId: threadCreator,
       triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
@@ -2138,7 +2153,7 @@ export class BotRuntime {
       isPrimary: false,
       kind: "human",
       titleSource: "user",
-      createdByMemberId: actorMemberId ?? bot.ownerMemberId,
+      createdByMemberId: threadCreator,
       createdAt: now,
       lastActivityAt: now,
     };
@@ -2948,6 +2963,7 @@ export class BotRuntime {
         threadId,
         title,
         paseo,
+        triggeredByMemberId: actorMemberId,
       });
       if (agentId) {
         const updatedBot: BotDefinition = {
@@ -5070,7 +5086,7 @@ export class BotRuntime {
     kind: "delegation" | "schedule";
     sourceAgentRef?: string | null;
     titleSource?: BotThreadTitleSource;
-    createdByMemberId: string;
+    createdByMemberId: string | null;
     matchedThread?: BotThreadSummary;
     paseo: PaseoApi | null | undefined;
     onBeforeCreateThreadAgent?: (threadId: string) => void;
@@ -5089,6 +5105,7 @@ export class BotRuntime {
       threadId,
       title: params.title,
       paseo: params.paseo,
+      triggeredByMemberId: params.kind === "schedule" ? null : params.createdByMemberId,
       triggerSource: params.triggerSource,
     });
     if (!createdAgentId) {
@@ -5137,7 +5154,7 @@ export class BotRuntime {
         randomPrefix: "thr_sched",
         kind: "schedule",
         titleSource: "auto",
-        createdByMemberId: bot.ownerMemberId,
+        createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
         matchedThread: undefined,
         paseo,
         triggerSource: options?.triggerSource ?? "scheduled",
@@ -5160,7 +5177,7 @@ export class BotRuntime {
         randomPrefix: "thr_sched",
         kind: "schedule",
         titleSource: "auto",
-        createdByMemberId: bot.ownerMemberId,
+        createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
         matchedThread,
         paseo,
         triggerSource: options?.triggerSource ?? "scheduled",
@@ -5179,7 +5196,7 @@ export class BotRuntime {
       randomPrefix: "thr_sched",
       kind: "schedule",
       titleSource: "auto",
-      createdByMemberId: bot.ownerMemberId,
+      createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
       matchedThread,
       paseo,
       triggerSource: options?.triggerSource ?? "scheduled",
@@ -5207,7 +5224,7 @@ export class BotRuntime {
       randomPrefix: "thr_evt",
       kind: "schedule",
       titleSource: "auto",
-      createdByMemberId: bot.ownerMemberId,
+      createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
       matchedThread,
       paseo,
       triggerSource: options?.triggerSource ?? "background",
@@ -5251,7 +5268,8 @@ export class BotRuntime {
       params.title,
     );
     const baseCallerRef = `${this.getHostId()}:${callerAgentId}`;
-    const createdByMemberId = actorMemberId?.trim() || bot.ownerMemberId;
+    const createdByMemberId =
+      actorMemberId?.trim() || (bot.scope === "team" ? null : bot.ownerMemberId);
 
     if (resolvedMode === "new_thread") {
       const threadId = this.generateUniqueThreadId("thr_del");
@@ -5262,6 +5280,7 @@ export class BotRuntime {
         threadId,
         title: delegationTitle,
         paseo,
+        triggeredByMemberId: createdByMemberId,
       });
       if (!createdAgentId) {
         throw new Error(
@@ -5419,6 +5438,7 @@ export class BotRuntime {
       threadId,
       title,
       paseo,
+      triggeredByMemberId: input.actorMemberId,
     });
     if (!agentId) {
       throw new Error("Paseo agents.create is unavailable on this host");
@@ -6639,6 +6659,8 @@ export class BotRuntime {
         threadId: newThreadId,
         title: newTitle,
         paseo: input.paseo,
+        triggeredByMemberId:
+          resolveBotThreadKind(sourceThread) === "schedule" ? null : sourceThread.createdByMemberId,
         triggerSource: "relay",
         routingOverride: { decision: nextDecision, adapted: routeRes.adapted },
       });
@@ -9250,6 +9272,7 @@ export class BotRuntime {
     sourceThread: BotThreadSummary | null,
     threadId: string | null,
     agentId: string | null,
+    metadata?: Readonly<Record<string, unknown>> | null,
   ): { triggeredByMemberId: string | null; isScheduledRun: boolean } {
     const isScheduledRun = this.isScheduledRunContext(sourceThread, threadId, agentId);
     if (isScheduledRun) {
@@ -9258,13 +9281,20 @@ export class BotRuntime {
     const threadCreator = sourceThread?.createdByMemberId?.trim() || null;
     const validThreadCreator =
       threadCreator && threadCreator !== SYSTEM_BOT_MEMBER_ID ? threadCreator : null;
+    const rawMetaTrigger =
+      metadata && typeof metadata[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY] === "string"
+        ? metadata[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY].trim()
+        : "";
+    const validMetaTrigger =
+      rawMetaTrigger && rawMetaTrigger !== SYSTEM_BOT_MEMBER_ID ? rawMetaTrigger : null;
+    const effectiveTrigger = validThreadCreator ?? validMetaTrigger;
     if (bot.scope === "team") {
       // Option A: team bots ONLY use triggeredByMemberId; NEVER fall back to bot.ownerMemberId.
-      return { triggeredByMemberId: validThreadCreator, isScheduledRun: false };
+      return { triggeredByMemberId: effectiveTrigger, isScheduledRun: false };
     }
     const ownerId = bot.ownerMemberId?.trim() || null;
     const validOwner = ownerId && ownerId !== SYSTEM_BOT_MEMBER_ID ? ownerId : null;
-    return { triggeredByMemberId: validThreadCreator ?? validOwner, isScheduledRun: false };
+    return { triggeredByMemberId: effectiveTrigger ?? validOwner, isScheduledRun: false };
   }
 
   resolvePermissionActorInfo(params: {
@@ -9297,6 +9327,7 @@ export class BotRuntime {
         sourceThread,
         threadId,
         params.agentId || null,
+        params.metadata,
       );
       return {
         botId: bot.id,
@@ -10310,6 +10341,7 @@ export class BotRuntime {
       sourceThread,
       sourceThreadId,
       reqAgentId,
+      payload.request.metadata,
     );
 
     const builtinTools = allowTools
