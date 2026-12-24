@@ -13,6 +13,7 @@ import {
   partitionBotsByVisibility,
   type BotRuntimeSummary,
   type BotTaskListDirection,
+  type BotThreadSummary,
 } from "../shared/contracts.js";
 import { pickReadableForeground } from "./appearance.js";
 import {
@@ -35,6 +36,7 @@ import { useDefaultMemberId } from "./web.js";
 
 const COMPACT_PILL_HIT_SLOP = { top: 8, bottom: 8, left: 4, right: 4 } as const;
 const SPLIT_LAYOUT_MIN_WIDTH = 820;
+const EMPTY_THREADS: readonly BotThreadSummary[] = [];
 
 function parseTrimmedString(raw: unknown): string | null {
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
@@ -72,6 +74,12 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
   );
 
   const [bots, setBots] = useState<BotRuntimeSummary[]>([]);
+  const [archivedThreadsByBot, setArchivedThreadsByBot] = useState<
+    Record<string, BotThreadSummary[]>
+  >({});
+  const [brainThreadsByBot, setBrainThreadsByBot] = useState<Record<string, BotThreadSummary[]>>(
+    {},
+  );
   const [loadingBots, setLoadingBots] = useState(false);
   const [botsError, setBotsError] = useState<string | null>(null);
   const [botsLoadedHostId, setBotsLoadedHostId] = useState<string | null>(null);
@@ -86,6 +94,8 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
 
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
+  const brainSeqRef = useRef(0);
+  const [brainRefreshSeq, setBrainRefreshSeq] = useState(0);
   const prevParamHostIdRef = useRef(paramHostId);
   const prevParamBotIdRef = useRef(paramBotId);
   const prevParamDirectionRef = useRef(paramDirection);
@@ -131,7 +141,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
   }, [paramFocusTaskId]);
 
   const resolvedHostId = useMemo(() => {
-    if (selectedHostId && getTeamCollabHostEntry(selectedHostId)) {
+    if (selectedHostId) {
       return selectedHostId;
     }
     if (host?.id && getTeamCollabHostEntry(host.id)) {
@@ -155,7 +165,10 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     }
     prevResolvedHostIdRef.current = resolvedHostId;
     botsSeqRef.current += 1;
+    brainSeqRef.current += 1;
     setBots([]);
+    setArchivedThreadsByBot({});
+    setBrainThreadsByBot({});
     setBotsError(null);
     setBotsLoadedHostId(null);
     setLiveAllBotsActiveCount(null);
@@ -172,8 +185,10 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
       if (!activeHostEntry?.listBots) {
         if (mountedRef.current && seq === botsSeqRef.current) {
           setBots([]);
+          setArchivedThreadsByBot({});
+          setBrainThreadsByBot({});
           setBotsError(null);
-          setBotsLoadedHostId(capturedHostId);
+          setBotsLoadedHostId(null);
           setLoadingBots(false);
         }
         return;
@@ -234,10 +249,121 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     };
   }, [loadBots]);
 
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const readBotBrainRef = useRef(activeHostEntry?.readBotBrain);
+  readBotBrainRef.current = activeHostEntry?.readBotBrain;
+
+  const botsBrainSyncKey = useMemo(() => {
+    if (!resolvedHostId || botsLoadedHostId !== resolvedHostId || bots.length === 0) {
+      return "";
+    }
+    return `${resolvedHostId}:${effectiveActorMemberId ?? ""}:${bots
+      .map((item) => {
+        const threadSig = (item.threads ?? []).map((thr) => thr.threadId).join(",");
+        return `${item.bot.id}@${item.activeThreadCount ?? 0}:${threadSig}`;
+      })
+      .join("|")}`;
+  }, [bots, botsLoadedHostId, effectiveActorMemberId, resolvedHostId]);
+
+  const hasReadBotBrain = Boolean(activeHostEntry?.readBotBrain);
+  useEffect(() => {
+    const readBotBrain = readBotBrainRef.current;
+    if (!readBotBrain || !botsBrainSyncKey) {
+      if (!readBotBrain) {
+        setArchivedThreadsByBot({});
+        setBrainThreadsByBot({});
+      }
+      return;
+    }
+    const seq = ++brainSeqRef.current;
+    const capturedHostId = resolvedHostId;
+    const targetBots = botsRef.current;
+    void Promise.allSettled(
+      targetBots.map(async (item) => {
+        const res = await readBotBrain({
+          botId: item.bot.id,
+          actorMemberId: effectiveActorMemberId ?? undefined,
+        });
+        return {
+          botId: item.bot.id,
+          threads: res.threads ?? [],
+          archivedThreads: res.archivedThreads ?? [],
+        };
+      }),
+    ).then((results) => {
+      if (
+        !mountedRef.current ||
+        seq !== brainSeqRef.current ||
+        resolvedHostIdRef.current !== capturedHostId
+      ) {
+        return;
+      }
+      const nextArchived: Record<string, BotThreadSummary[]> = {};
+      const nextThreads: Record<string, BotThreadSummary[]> = {};
+      results.forEach((entry) => {
+        if (entry.status === "rejected") {
+          console.warn("[team-collab] Failed to read bot brain in BotTasksScreen:", entry.reason);
+          return;
+        }
+        nextArchived[entry.value.botId] = entry.value.archivedThreads;
+        nextThreads[entry.value.botId] = entry.value.threads;
+      });
+      setArchivedThreadsByBot(nextArchived);
+      setBrainThreadsByBot(nextThreads);
+    });
+  }, [botsBrainSyncKey, brainRefreshSeq, effectiveActorMemberId, hasReadBotBrain, resolvedHostId]);
+
   const selectedBotSummary = useMemo(
     () => (selectedBotId ? (bots.find((item) => item.bot.id === selectedBotId) ?? null) : null),
     [bots, selectedBotId],
   );
+
+  const allBotThreads = useMemo<BotThreadSummary[]>(() => {
+    const byId = new Map<string, BotThreadSummary>();
+    bots.forEach((item) => {
+      (item.threads ?? []).forEach((thr) => {
+        byId.set(thr.threadId, thr);
+      });
+      (brainThreadsByBot[item.bot.id] ?? []).forEach((thr) => {
+        if (!byId.has(thr.threadId)) {
+          byId.set(thr.threadId, thr);
+        }
+      });
+    });
+    return Array.from(byId.values());
+  }, [bots, brainThreadsByBot]);
+
+  const allArchivedThreads = useMemo<BotThreadSummary[]>(() => {
+    const byId = new Map<string, BotThreadSummary>();
+    Object.values(archivedThreadsByBot).forEach((list) => {
+      list.forEach((thr) => {
+        if (!byId.has(thr.threadId)) {
+          byId.set(thr.threadId, thr);
+        }
+      });
+    });
+    return Array.from(byId.values());
+  }, [archivedThreadsByBot]);
+
+  const selectedBotThreads = useMemo<readonly BotThreadSummary[]>(() => {
+    if (!selectedBotSummary) return allBotThreads;
+    const byId = new Map<string, BotThreadSummary>();
+    (selectedBotSummary.threads ?? []).forEach((thr) => {
+      byId.set(thr.threadId, thr);
+    });
+    (brainThreadsByBot[selectedBotSummary.bot.id] ?? []).forEach((thr) => {
+      if (!byId.has(thr.threadId)) {
+        byId.set(thr.threadId, thr);
+      }
+    });
+    return Array.from(byId.values());
+  }, [allBotThreads, brainThreadsByBot, selectedBotSummary]);
+
+  const selectedBotArchivedThreads = useMemo<readonly BotThreadSummary[]>(() => {
+    if (!selectedBotSummary) return allArchivedThreads;
+    return archivedThreadsByBot[selectedBotSummary.bot.id] ?? EMPTY_THREADS;
+  }, [allArchivedThreads, archivedThreadsByBot, selectedBotSummary]);
 
   // Fall back to All Bots when a requested/selected bot no longer exists on the loaded host.
   useEffect(() => {
@@ -318,6 +444,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
 
   const handleRefresh = useCallback(() => {
     void loadBots();
+    setBrainRefreshSeq((n) => n + 1);
     notifyBotTasksChanged();
   }, [loadBots]);
 
@@ -609,6 +736,50 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
       <View style={styles.mainBody}>
         {(() => {
           if (!activeHostEntry) {
+            const targetHostSummary = resolvedHostId
+              ? (paseoHosts.find((p) => p.serverId === resolvedHostId) ?? null)
+              : null;
+            const resolvedHostDisplayName =
+              targetHostSummary?.label?.trim() ||
+              (host?.id === resolvedHostId ? host.label?.trim() : undefined) ||
+              resolvedHostId;
+            const isHostConnecting = Boolean(
+              resolvedHostId &&
+              targetHostSummary &&
+              (targetHostSummary.status === "connecting" || targetHostSummary.status === "idle"),
+            );
+            if (isHostConnecting) {
+              return (
+                <View
+                  testID="bot-tasks-screen-host-connecting"
+                  style={[
+                    styles.emptyHostCard,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Loading />
+                  <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                    {t("bots.tasksScreenHostConnecting", { host: resolvedHostDisplayName })}
+                  </Text>
+                </View>
+              );
+            }
+            if (resolvedHostId) {
+              return (
+                <View
+                  testID="bot-tasks-screen-host-offline"
+                  style={[
+                    styles.emptyHostCard,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
+                  <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                    {t("bots.tasksScreenHostOffline", { host: resolvedHostDisplayName })}
+                  </Text>
+                </View>
+              );
+            }
             return (
               <View
                 testID="bot-tasks-screen-no-host"
@@ -640,7 +811,8 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
               actorMemberId={effectiveActorMemberId}
               canEdit={selectedBotSummary ? selectedBotSummary.canEdit : anyBotCanEdit}
               layoutMode={panelLayoutMode}
-              threads={selectedBotSummary?.threads}
+              threads={selectedBotThreads}
+              archivedThreads={selectedBotArchivedThreads}
               focusedTaskId={pendingFocusTaskId}
               focusedTasksDirection={pendingDirection}
               onFocusTaskConsumed={handleConsumeFocusTask}

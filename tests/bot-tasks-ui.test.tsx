@@ -39,7 +39,7 @@ import {
   mapCriterionLinesPreservingState,
 } from "../client/bot-task-editor-modal.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
-import { BotTasksPanel } from "../client/bot-tasks-panel.js";
+import { BotTasksPanel, resolvePreferredThreadForTask } from "../client/bot-tasks-panel.js";
 import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
 import {
   consumePendingFocusBotTask,
@@ -5719,6 +5719,212 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         panelRenderer.unmount();
       });
       hostReg.dispose();
+    }
+  });
+
+  it("resolves cross-bot linkedThreads[0] and local thread table botId without falling back to ownerBotId, and paginates nextCursor", async () => {
+    setPlatformOs("web");
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+    const ts = "2026-12-24T10:00:00.000Z";
+
+    const callerBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "caller-bot", name: "Caller Bot" };
+    const calleeBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "callee-bot", name: "Callee Bot" };
+    const localThr = {
+      threadId: "thr_caller_local",
+      botId: "caller-bot",
+      agentId: "ag_caller_local",
+      title: "Caller Local Thread",
+      isPrimary: true,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+
+    // Task 1: missing sourceThreadId & sourceThread, only linkedThreads[0] points to caller-bot
+    const linkedOnlyTask = makeTask({
+      taskId: "tsk_cross_linked_only",
+      title: "Cross Linked Only",
+      ownerBotId: "callee-bot",
+      ownerBotName: "Callee Bot",
+      status: "in_progress",
+      sourceThreadId: null,
+      sourceThread: null,
+      linkedThreads: [
+        {
+          threadId: "thr_caller_brief",
+          botId: "caller-bot",
+          title: "Caller Brief Thread",
+          kind: "human",
+          isPrimary: true,
+          pinned: false,
+          lifecycleState: "active",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "link",
+        },
+      ],
+    });
+
+    // Task 2: sourceThread missing, sourceThreadId in local thread table (belongs to caller-bot, not ownerBotId)
+    const localLookupTask = makeTask({
+      taskId: "tsk_cross_local_lookup",
+      title: "Local Table Lookup",
+      ownerBotId: "callee-bot",
+      ownerBotName: "Callee Bot",
+      status: "in_progress",
+      sourceThreadId: "thr_caller_local",
+      sourceThread: null,
+      linkedThreads: [],
+    });
+
+    // Task 3: sourceThread missing, sourceThreadId absent from local thread table -> must NOT fall back to ownerBotId
+    const unknownThreadTask = makeTask({
+      taskId: "tsk_unknown_thread",
+      title: "Unknown Thread Task",
+      ownerBotId: "callee-bot",
+      ownerBotName: "Callee Bot",
+      status: "in_progress",
+      sourceThreadId: "thr_missing_everywhere",
+      sourceThread: null,
+      linkedThreads: [],
+    });
+
+    // Pure helper checks
+    expect(resolvePreferredThreadForTask(linkedOnlyTask, [], [])).toEqual(
+      expect.objectContaining({ threadId: "thr_caller_brief", botId: "caller-bot" }),
+    );
+    const localMap = new Map([[localThr.threadId, localThr]]);
+    expect(resolvePreferredThreadForTask(localLookupTask, [localThr], [], localMap)).toEqual(
+      expect.objectContaining({ threadId: "thr_caller_local", botId: "caller-bot" }),
+    );
+    expect(resolvePreferredThreadForTask(unknownThreadTask, [localThr], [], localMap)).toEqual({
+      threadId: "thr_missing_everywhere",
+      botId: null,
+      brief: null,
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        openBotWorkbench: (params) => {
+          openWorkbenchCalls.push(params as unknown as Record<string, unknown>);
+        },
+        listBotTasks: async (input) => {
+          if (input?.cursor === "cur_p2") {
+            return {
+              hostId: "m4",
+              tasks: [localLookupTask, unknownThreadTask],
+              counts: {
+                total: 3,
+                active: 3,
+                pending: 0,
+                inProgress: 3,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+                pendingConfirm: 0,
+                waitingPermission: 0,
+              },
+              nextCursor: null,
+            };
+          }
+          return {
+            hostId: "m4",
+            tasks: [linkedOnlyTask],
+            counts: {
+              total: 3,
+              active: 3,
+              pending: 0,
+              inProgress: 3,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+              pendingConfirm: 0,
+              waitingPermission: 0,
+            },
+            nextCursor: "cur_p2",
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={null}
+            availableBots={[
+              { ...SAMPLE_BOT_SUMMARY, bot: callerBot, threads: [localThr] },
+              { ...SAMPLE_BOT_SUMMARY, bot: calleeBot, threads: [] },
+            ]}
+            actorMemberId="jerry"
+            canEdit={false}
+            layoutMode="split"
+          />,
+        );
+      });
+      await flushUi();
+
+      // Page 1 shows linkedOnlyTask & Load More button; detail open-thread jumps to caller-bot (via linkedThreads[0])
+      await act(async () => {
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-detail-open-thread-tsk_cross_linked_only",
+        )[0]!.props.onPress();
+      });
+      expect(openWorkbenchCalls[0]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "caller-bot",
+          threadId: "thr_caller_brief",
+        }),
+      );
+
+      // Load page 2 via nextCursor button
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-more-btn")[0]!.props.onPress();
+      });
+      await flushUi();
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-more-btn")).toHaveLength(0);
+
+      // Task 2: open group header resolves real botId ("caller-bot") from availableBots thread table
+      await act(async () => {
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-thread-group-open-thr_caller_local",
+        )[0]!.props.onPress();
+      });
+      expect(openWorkbenchCalls[1]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "caller-bot",
+          threadId: "thr_caller_local",
+        }),
+      );
+
+      // Task 3: unknown sourceThreadId in All-Bots mode has NO wrong ownerBotId fallback jump button
+      expect(
+        findAllByTestIdUnique(
+          panelRenderer.root,
+          "bot-tasks-thread-group-open-thr_missing_everywhere",
+        ),
+      ).toHaveLength(0);
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-open-thread-tsk_unknown_thread"),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        panelRenderer.unmount();
+      });
+      reg.dispose();
     }
   });
 });

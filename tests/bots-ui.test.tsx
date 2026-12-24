@@ -3005,4 +3005,120 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       }),
     ).toBe(4);
   });
+
+  it("passes through explicit archived or uncached threadId in BotDock without filtering via cached matchedItem.threads", async () => {
+    setPlatformOs("ios");
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY] }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [
+          {
+            botId: SAMPLE_BOT_SUMMARY.bot.id,
+            botName: SAMPLE_BOT_SUMMARY.bot.name,
+            threadId: "thr_uncached_or_archived",
+            threadTitle: "Uncached New Thread",
+            status: "needs_input",
+            pendingPermissions: 0,
+            lastActivityAt: "2026-12-24T10:00:00.000Z",
+          },
+        ],
+        pendingEvolution: [],
+        activities: [],
+      }),
+    });
+
+    updateSidebarPreferences({
+      botDockCollapsed: false,
+      botWorkbenchUi: {
+        lastThreadByBot: { [`m4:${SAMPLE_BOT_SUMMARY.bot.id}`]: "thr_main" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const menuTrigger = renderer!.root.find(
+        (n) =>
+          n.props?.accessibilityLabel === "bots.dockMenuA11y" &&
+          n.parent?.props?.accessibilityLabel !== "bots.dockMenuA11y",
+      );
+      await act(async () => {
+        menuTrigger.props.onPress();
+      });
+      const inboxAction = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("bots.inboxOpenAllAction");
+        })!;
+      await act(async () => {
+        inboxAction.props.onPress();
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const inboxCard = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Uncached New Thread");
+        })!;
+      await act(async () => {
+        inboxCard.props.onPress();
+      });
+      expect(openedTargets).toEqual([
+        expect.objectContaining({
+          hostId: "m4",
+          botId: SAMPLE_BOT_SUMMARY.bot.id,
+          threadId: "thr_uncached_or_archived",
+        }),
+      ]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
 });

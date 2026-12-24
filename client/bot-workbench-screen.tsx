@@ -50,11 +50,13 @@ import {
   cacheBotName,
   consumePendingFocusBotTaskRequest,
   getActiveTeamCollabBot,
+  getLatestBotWorkbenchNavigation,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotTasks,
   setActiveTeamCollabBot,
   subscribeBotTasksChanged,
+  subscribeBotWorkbenchNavigation,
   subscribeFocusBotTask,
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
@@ -171,7 +173,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const targetHostId = params.hostId || host.id;
   const botId = params.botId || "";
   const workbenchBotKey = makeBotDockKey(targetHostId, botId);
-  const requestedThreadId = params.threadId || "";
+  const requestedThreadId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+  const initialNavSeqRef = useRef<number>(
+    getLatestBotWorkbenchNavigation(targetHostId, botId)?.seq ?? 0,
+  );
+  const [navSeq, setNavSeq] = useState<number>(() => initialNavSeqRef.current);
+  const handledNavResetSeqRef = useRef<number>(initialNavSeqRef.current);
+  const prevRequestedThreadIdRef = useRef<string>(requestedThreadId);
   const requestedRoute = useMemo(
     () => resolveBotWorkbenchRoute(params.inspectorTab),
     [params.inspectorTab],
@@ -185,23 +193,28 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ? params.tasksDirection
       : null;
 
+  const targetHostSummary = useMemo(
+    () => paseoHosts.find((entry) => entry.serverId === targetHostId) ?? null,
+    [paseoHosts, targetHostId],
+  );
+
   const hostDisplayName = useMemo(() => {
-    const matched = paseoHosts.find((entry) => entry.serverId === targetHostId);
-    if (matched?.label?.trim()) {
-      return matched.label.trim();
+    if (targetHostSummary?.label?.trim()) {
+      return targetHostSummary.label.trim();
     }
     if (host.id === targetHostId && host.label?.trim()) {
       return host.label.trim();
     }
     return targetHostId;
-  }, [host.id, host.label, paseoHosts, targetHostId]);
+  }, [host.id, host.label, targetHostId, targetHostSummary]);
 
   const hostEntry = useMemo(
     () =>
-      getTeamCollabHostEntry(targetHostId) ??
-      hosts.find((h) => h.hostId === targetHostId) ??
-      hosts.find((h) => typeof h.readBotBrain === "function") ??
-      null,
+      targetHostId
+        ? (getTeamCollabHostEntry(targetHostId) ??
+          hosts.find((h) => h.hostId === targetHostId) ??
+          null)
+        : (hosts.find((h) => typeof h.readBotBrain === "function") ?? null),
     [hosts, targetHostId],
   );
 
@@ -385,8 +398,35 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }, []);
 
   useEffect(() => {
+    return subscribeBotWorkbenchNavigation((req) => {
+      if (req.botId !== botId) return;
+      if (
+        req.hostId &&
+        req.hostId !== targetHostId &&
+        (!resolvedHostId || req.hostId !== resolvedHostId)
+      ) {
+        return;
+      }
+      setNavSeq(req.seq);
+    });
+  }, [botId, resolvedHostId, targetHostId]);
+
+  useEffect(() => {
     appliedReqThreadRef.current = "";
-  }, [targetKey, requestedThreadId]);
+    const navTriggered = navSeq > handledNavResetSeqRef.current;
+    const threadParamChanged = prevRequestedThreadIdRef.current !== requestedThreadId;
+    handledNavResetSeqRef.current = navSeq;
+    prevRequestedThreadIdRef.current = requestedThreadId;
+    if ((navTriggered || threadParamChanged) && requestedThreadId) {
+      pendingSwitchThreadIdRef.current = null;
+      if (requestedRoute?.kind !== "settings") {
+        setSettingsOpen(false);
+      }
+      if (!requestedFocusTaskId && requestedRoute?.kind !== "tasks") {
+        setMobileTab("chat");
+      }
+    }
+  }, [targetKey, requestedThreadId, navSeq, requestedFocusTaskId, requestedRoute?.kind]);
 
   let requestedRouteKey = "";
   if (requestedRoute?.kind === "tasks") {
@@ -588,6 +628,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
       pendingSwitchThreadIdRef.current = null;
       const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
+      const hasUnconsumedReqThread = Boolean(
+        requestedThreadId && appliedReqThreadRef.current !== requestedThreadId,
+      );
       if (pendingSwitchId && brainRes.threads.some((thr) => thr.threadId === pendingSwitchId)) {
         setViewingArchivedThreadId(null);
         setSelectedThreadId(pendingSwitchId);
@@ -597,6 +640,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ) {
         setViewingArchivedThreadId(pendingSwitchId);
       } else if (
+        !hasUnconsumedReqThread &&
         prevViewingArchivedId &&
         brainRes.threads.some((thr) => thr.threadId === prevViewingArchivedId)
       ) {
@@ -604,7 +648,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         setViewingArchivedThreadId(null);
         setSelectedThreadId(prevViewingArchivedId);
       } else {
+        const reqInActive =
+          hasUnconsumedReqThread &&
+          brainRes.threads.some((thr) => thr.threadId === requestedThreadId);
+        const reqInArchived =
+          hasUnconsumedReqThread &&
+          !reqInActive &&
+          (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === requestedThreadId);
         setSelectedThreadId((prev) => {
+          if (reqInActive) {
+            return requestedThreadId;
+          }
           if (isSameLoadedTarget && prev && brainRes.threads.some((thr) => thr.threadId === prev)) {
             return prev;
           }
@@ -616,12 +670,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             }) ?? ""
           );
         });
-        if (
-          requestedThreadId &&
-          appliedReqThreadRef.current !== requestedThreadId &&
-          !brainRes.threads.some((thr) => thr.threadId === requestedThreadId) &&
-          (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === requestedThreadId)
-        ) {
+        if (reqInActive) {
+          appliedReqThreadRef.current = requestedThreadId;
+          setViewingArchivedThreadId(null);
+        } else if (reqInArchived) {
           appliedReqThreadRef.current = requestedThreadId;
           setViewingArchivedThreadId(requestedThreadId);
         } else {
@@ -686,7 +738,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       setLoading(true);
     }
     void loadData();
-  }, [loadData, refreshSeq, targetKey]);
+  }, [loadData, navSeq, refreshSeq, targetKey]);
 
   useEffect(() => {
     const seq = ++providerSeqRef.current;
@@ -753,7 +805,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       appliedReqThreadRef.current = requestedThreadId;
       setViewingArchivedThreadId(requestedThreadId);
     }
-  }, [archivedThreads, requestedThreadId, threads, summary?.threads]);
+  }, [archivedThreads, navSeq, requestedThreadId, threads, summary?.threads]);
 
   useEffect(() => {
     if (
@@ -1373,6 +1425,42 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }
 
   if (!summary || !brain || !hostEntry) {
+    if (!hostEntry) {
+      const isHostConnecting = Boolean(
+        targetHostSummary &&
+        (targetHostSummary.status === "connecting" || targetHostSummary.status === "idle"),
+      );
+      if (isHostConnecting) {
+        return (
+          <View
+            testID="bot-workbench-host-connecting"
+            style={[styles.emptyScreen, { backgroundColor: theme.colors.surface0 }]}
+          >
+            <Loading />
+            <Text
+              style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}
+            >
+              {t("bots.workbenchHostConnecting", { host: hostDisplayName })}
+            </Text>
+          </View>
+        );
+      }
+      if (targetHostId) {
+        return (
+          <View
+            testID="bot-workbench-host-offline"
+            style={[styles.emptyScreen, { backgroundColor: theme.colors.surface0 }]}
+          >
+            <Icon name="AlertTriangle" size={28} color={theme.colors.statusWarning} />
+            <Text
+              style={{ color: theme.colors.foregroundMuted, fontSize: 14, textAlign: "center" }}
+            >
+              {t("bots.workbenchHostOffline", { host: hostDisplayName })}
+            </Text>
+          </View>
+        );
+      }
+    }
     const enabledMembers = (hostEntry?.latestSnapshot?.members ?? []).filter((m) => m.enabled);
     if (loadError === "permission_denied") {
       return (

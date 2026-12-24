@@ -42,6 +42,7 @@ import {
   openHostBotGraph,
   openHostBotWorkbench,
   subscribeBotTasksChanged,
+  useSharedBotSummaries,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
@@ -127,6 +128,51 @@ function resolveTaskLinkedThreads(
     }
   }
   return [];
+}
+
+export interface PreferredTaskThreadTarget {
+  threadId: string;
+  botId: string | null;
+  brief: BotTaskThreadBrief | null;
+}
+
+export function resolvePreferredThreadForTask(
+  task: BotTaskRecord,
+  threads: readonly BotThreadSummary[],
+  archivedThreads: readonly BotThreadSummary[],
+  threadSummaryById?: ReadonlyMap<string, BotThreadSummary>,
+): PreferredTaskThreadTarget | null {
+  const resolvedThreads = resolveTaskLinkedThreads(task, threads, archivedThreads);
+  const primaryThr =
+    resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
+  if (primaryThr?.threadId) {
+    const matchedThr =
+      threadSummaryById?.get(primaryThr.threadId) ??
+      threads.find((thr) => thr.threadId === primaryThr.threadId) ??
+      archivedThreads.find((thr) => thr.threadId === primaryThr.threadId) ??
+      null;
+    const resolvedBotId = matchedThr?.botId?.trim() || primaryThr.botId?.trim() || null;
+    return {
+      threadId: primaryThr.threadId,
+      botId: resolvedBotId,
+      brief: primaryThr,
+    };
+  }
+  const cleanSourceThreadId = task.sourceThreadId?.trim() || "";
+  if (cleanSourceThreadId) {
+    const matchedThr =
+      threadSummaryById?.get(cleanSourceThreadId) ??
+      threads.find((thr) => thr.threadId === cleanSourceThreadId) ??
+      archivedThreads.find((thr) => thr.threadId === cleanSourceThreadId) ??
+      null;
+    const resolvedBotId = matchedThr?.botId?.trim() || task.sourceThread?.botId?.trim() || null;
+    return {
+      threadId: cleanSourceThreadId,
+      botId: resolvedBotId,
+      brief: task.sourceThread ?? null,
+    };
+  }
+  return null;
 }
 
 function getThreadKindLabelKey(kind: BotTaskThreadBrief["kind"]) {
@@ -456,6 +502,8 @@ const EMPTY_COUNTS: BotTaskListCounts = {
 };
 
 const POLL_INTERVAL_MS = 10_000;
+const TASKS_PAGE_LIMIT = 100;
+const MAX_AUTO_PAGINATED_PAGES = 5;
 const UNLINKED_THREAD_GROUP_KEY = "__unlinked__";
 const EMPTY_AVAILABLE_BOTS: readonly BotRuntimeSummary[] = [];
 const EMPTY_THREADS: readonly BotThreadSummary[] = [];
@@ -515,13 +563,19 @@ export function BotTasksPanel({
   const onActiveTaskCountChangeRef = useRef(onActiveTaskCountChange);
   onActiveTaskCountChangeRef.current = onActiveTaskCountChange;
 
+  const sharedBotSummaries = useSharedBotSummaries();
   const botSummaryById = useMemo(() => {
     const map = new Map<string, BotRuntimeSummary>();
+    sharedBotSummaries.forEach((summary) => {
+      if (summary.hostId === hostEntry.hostId) {
+        map.set(summary.bot.id, summary);
+      }
+    });
     availableBots.forEach((summary) => {
       map.set(summary.bot.id, summary);
     });
     return map;
-  }, [availableBots]);
+  }, [availableBots, hostEntry.hostId, sharedBotSummaries]);
 
   const firstEditableBotSummary = useMemo(
     () => availableBots.find((summary) => summary.canEdit) ?? null,
@@ -563,6 +617,8 @@ export function BotTasksPanel({
     Record<string, CachedThreadTaskCounts>
   >({});
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loadedQueryKey, setLoadedQueryKey] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -614,6 +670,11 @@ export function BotTasksPanel({
   const selfNotifyRef = useRef(false);
   const activeTargetKey = `${hostEntry.hostId}:${bot?.id ?? "__all__"}`;
   const currentQueryKey = `${activeTargetKey}:${direction}:${filter}:${searchQuery}`;
+  const loadedPageCountRef = useRef(1);
+  const currentQueryKeyRef = useRef(currentQueryKey);
+  currentQueryKeyRef.current = currentQueryKey;
+  const loadedQueryKeyRef = useRef(loadedQueryKey);
+  loadedQueryKeyRef.current = loadedQueryKey;
   const prevTargetKeyRef = useRef(activeTargetKey);
   const prevHasThreadContextRef = useRef(hasThreadContext);
   const pendingFocusTaskIdRef = useRef<string | null>(focusedTaskId?.trim() || null);
@@ -639,12 +700,15 @@ export function BotTasksPanel({
       attachCandidatesSeqRef.current += 1;
       lingeringSeqRef.current += 1;
       mutationEpochRef.current += 1;
+      loadedPageCountRef.current = 1;
       setDirection(focusedTasksDirection ?? "received");
       setThreadScopeMode(hasThreadContext ? "thread" : "all");
       setFilter("active");
       setSearchDraft("");
       setSearchQuery("");
       setTasks([]);
+      setNextCursor(null);
+      setLoadingMore(false);
       setLegacyUnlinkedDelegations([]);
       setCounts(EMPTY_COUNTS);
       setThreadCountsCache({});
@@ -763,8 +827,39 @@ export function BotTasksPanel({
         map.set(thr.threadId, thr);
       }
     });
+    availableBots.forEach((summary) => {
+      summary.threads.forEach((thr) => {
+        if (!map.has(thr.threadId)) {
+          map.set(thr.threadId, thr);
+        }
+      });
+    });
+    sharedBotSummaries.forEach((summary) => {
+      if (summary.hostId !== hostEntry.hostId) return;
+      summary.threads.forEach((thr) => {
+        if (!map.has(thr.threadId)) {
+          map.set(thr.threadId, thr);
+        }
+      });
+    });
     return map;
-  }, [archivedThreads, effectiveThreads]);
+  }, [archivedThreads, availableBots, effectiveThreads, hostEntry.hostId, sharedBotSummaries]);
+
+  const buildListFilterParams = useCallback((): Partial<
+    Parameters<NonNullable<TeamCollabHostEntry["listBotTasks"]>>[0]
+  > => {
+    if (filter === "drift") {
+      return {
+        driftStates: ["needs_review", "pending_confirm"],
+        includeWaitingPermission: true,
+        includeClosed: false,
+      };
+    }
+    if (filter === "closed") {
+      return { statuses: ["done", "cancelled"], includeClosed: true };
+    }
+    return { includeClosed: false };
+  }, [filter]);
 
   const loadTasks = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -780,50 +875,107 @@ export function BotTasksPanel({
           setTasks([]);
           setLegacyUnlinkedDelegations([]);
           setCounts(EMPTY_COUNTS);
+          setNextCursor(null);
+          setLoadingMore(false);
           setLoadError(null);
           setLoadedQueryKey(capturedQueryKey);
           setLoading(false);
         }
         return;
       }
+      const listBotTasksFn = hostEntry.listBotTasks;
+      const isNewQuery = loadedQueryKeyRef.current !== capturedQueryKey;
       if (!options?.silent) {
         setLoading(true);
-      }
-      try {
-        let filterParams: Partial<Parameters<NonNullable<TeamCollabHostEntry["listBotTasks"]>>[0]>;
-        if (filter === "drift") {
-          filterParams = {
-            driftStates: ["needs_review", "pending_confirm"],
-            includeWaitingPermission: true,
-            includeClosed: false,
-          };
-        } else if (filter === "closed") {
-          filterParams = { statuses: ["done", "cancelled"], includeClosed: true };
-        } else {
-          filterParams = { includeClosed: false };
+        if (isNewQuery) {
+          loadedPageCountRef.current = 1;
+          setNextCursor(null);
+          setLoadingMore(false);
         }
-        const res = await hostEntry.listBotTasks({
+      }
+      const targetPages =
+        options?.silent && !isNewQuery
+          ? Math.max(1, Math.min(MAX_AUTO_PAGINATED_PAGES, loadedPageCountRef.current))
+          : 1;
+      try {
+        const filterParams = buildListFilterParams();
+        const baseRequest = {
           actorMemberId: actorMemberId ?? undefined,
           ...(activeBotId ? { botId: activeBotId } : {}),
           direction,
           ...filterParams,
           ...(searchQuery ? { search: searchQuery } : {}),
-          limit: 100,
-        });
+          limit: TASKS_PAGE_LIMIT,
+        };
+        const seenCursors = new Set<string>();
+        const seenTaskIds = new Set<string>();
+        const accumulatedTasks: BotTaskRecord[] = [];
+        let firstPageRes: Awaited<
+          ReturnType<NonNullable<TeamCollabHostEntry["listBotTasks"]>>
+        > | null = null;
+
+        const fetchPage = async (
+          cursor: string | null,
+          pageIndex: number,
+        ): Promise<{ nextCursor: string | null; pagesLoaded: number }> => {
+          const res = await listBotTasksFn({
+            ...baseRequest,
+            ...(cursor ? { cursor } : {}),
+          });
+          if (
+            !mountedRef.current ||
+            seq !== loadSeqRef.current ||
+            activeTargetRef.current !== capturedTargetKey
+          ) {
+            return { nextCursor: null, pagesLoaded: pageIndex };
+          }
+          if (!firstPageRes) {
+            firstPageRes = res;
+          }
+          res.tasks.forEach((item) => {
+            if (!seenTaskIds.has(item.taskId)) {
+              seenTaskIds.add(item.taskId);
+              accumulatedTasks.push(item);
+            }
+          });
+          const next = res.nextCursor?.trim() || null;
+          const focusId = pendingFocusTaskIdRef.current;
+          const needsFocusPage = Boolean(focusId && !seenTaskIds.has(focusId));
+          const needsPollPage = pageIndex < targetPages;
+          if (
+            next &&
+            !seenCursors.has(next) &&
+            pageIndex < MAX_AUTO_PAGINATED_PAGES &&
+            (needsFocusPage || needsPollPage)
+          ) {
+            seenCursors.add(next);
+            return fetchPage(next, pageIndex + 1);
+          }
+          return { nextCursor: next, pagesLoaded: pageIndex };
+        };
+
+        const paged = await fetchPage(null, 1);
         if (
           !mountedRef.current ||
           seq !== loadSeqRef.current ||
-          activeTargetRef.current !== capturedTargetKey
+          activeTargetRef.current !== capturedTargetKey ||
+          !firstPageRes
         ) {
           return;
         }
-        setTasks(res.tasks);
-        setCounts(res.counts);
-        setLegacyUnlinkedDelegations(res.legacyUnlinkedDelegations ?? []);
+        const resolvedFirst: Awaited<ReturnType<NonNullable<TeamCollabHostEntry["listBotTasks"]>>> =
+          firstPageRes;
+        loadedPageCountRef.current = paged.pagesLoaded;
+        setTasks(accumulatedTasks);
+        setCounts(resolvedFirst.counts);
+        setLegacyUnlinkedDelegations(resolvedFirst.legacyUnlinkedDelegations ?? []);
+        setNextCursor(paged.nextCursor);
+        setLoadingMore(false);
         setLoadError(null);
         setHasLoadedOnce(true);
         setLoadedQueryKey(capturedQueryKey);
-        const receivedActiveCount = res.counts.receivedActive ?? res.counts.active;
+        const receivedActiveCount =
+          resolvedFirst.counts.receivedActive ?? resolvedFirst.counts.active;
         onActiveTaskCountChangeRef.current?.(receivedActiveCount);
       } catch (err) {
         if (
@@ -849,8 +1001,88 @@ export function BotTasksPanel({
         }
       }
     },
-    [activeBotId, activeTargetKey, actorMemberId, direction, filter, hostEntry, searchQuery],
+    [
+      activeBotId,
+      activeTargetKey,
+      actorMemberId,
+      buildListFilterParams,
+      direction,
+      filter,
+      hostEntry,
+      searchQuery,
+    ],
   );
+
+  const loadMoreTasks = useCallback(async () => {
+    if (!hostEntry.listBotTasks || !nextCursor || loading || loadingMore) {
+      return;
+    }
+    const seq = loadSeqRef.current;
+    const capturedTargetKey = activeTargetKey;
+    const capturedQueryKey = currentQueryKey;
+    const cursorToFetch = nextCursor;
+    setLoadingMore(true);
+    try {
+      const res = await hostEntry.listBotTasks({
+        actorMemberId: actorMemberId ?? undefined,
+        ...(activeBotId ? { botId: activeBotId } : {}),
+        direction,
+        ...buildListFilterParams(),
+        ...(searchQuery ? { search: searchQuery } : {}),
+        limit: TASKS_PAGE_LIMIT,
+        cursor: cursorToFetch,
+      });
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetRef.current !== capturedTargetKey ||
+        currentQueryKeyRef.current !== capturedQueryKey
+      ) {
+        return;
+      }
+      setTasks((prev) => {
+        const seen = new Set(prev.map((item) => item.taskId));
+        const additions = res.tasks.filter((item) => !seen.has(item.taskId));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      });
+      const next = res.nextCursor?.trim() || null;
+      setNextCursor(next && next !== cursorToFetch ? next : null);
+      loadedPageCountRef.current += 1;
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        seq === loadSeqRef.current &&
+        activeTargetRef.current === capturedTargetKey
+      ) {
+        toast.error(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : tRef.current("bots.tasksLoadErrorFallback"),
+        );
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        seq === loadSeqRef.current &&
+        activeTargetRef.current === capturedTargetKey
+      ) {
+        setLoadingMore(false);
+      }
+    }
+  }, [
+    activeBotId,
+    activeTargetKey,
+    actorMemberId,
+    buildListFilterParams,
+    currentQueryKey,
+    direction,
+    hostEntry,
+    loading,
+    loadingMore,
+    nextCursor,
+    searchQuery,
+    toast,
+  ]);
 
   useEffect(() => {
     void loadTasks();
@@ -1074,20 +1306,23 @@ export function BotTasksPanel({
   const receivedGroups = useMemo<ThreadTaskGroup[]>(() => {
     const grouped = new Map<string, ThreadTaskGroup>();
     visibleTasks.forEach((task) => {
-      const resolvedThreads = resolveTaskLinkedThreads(task, effectiveThreads, archivedThreads);
-      const primaryThr =
-        resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
-      const groupKey = primaryThr?.threadId ?? task.sourceThreadId ?? UNLINKED_THREAD_GROUP_KEY;
+      const preferred = resolvePreferredThreadForTask(
+        task,
+        effectiveThreads,
+        archivedThreads,
+        threadSummaryById,
+      );
+      const groupKey = preferred?.threadId ?? UNLINKED_THREAD_GROUP_KEY;
       let existing = grouped.get(groupKey);
       if (!existing) {
         const liveThr =
           groupKey !== UNLINKED_THREAD_GROUP_KEY ? (threadSummaryById.get(groupKey) ?? null) : null;
         existing = {
           key: groupKey,
-          threadId: groupKey !== UNLINKED_THREAD_GROUP_KEY ? groupKey : null,
-          threadBotId: primaryThr?.botId ?? liveThr?.botId ?? task.ownerBotId,
-          title: primaryThr?.title ?? liveThr?.title ?? t("bots.tasksUngroupedThreadTitle"),
-          primaryThread: primaryThr,
+          threadId: preferred?.threadId ?? null,
+          threadBotId: preferred?.botId ?? liveThr?.botId ?? null,
+          title: preferred?.brief?.title ?? liveThr?.title ?? t("bots.tasksUngroupedThreadTitle"),
+          primaryThread: preferred?.brief ?? null,
           liveStatus: liveThr?.liveStatus ?? null,
           triggerSource: "user",
           tasks: [],
@@ -1164,11 +1399,13 @@ export function BotTasksPanel({
       if (hit.outboundGroupKind === "unattached_legacy") {
         setLegacyGroupExpanded(true);
       }
-      const resolvedThreads = resolveTaskLinkedThreads(hit, effectiveThreads, archivedThreads);
-      const primaryThr =
-        resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0] ?? null;
-      const threadGroupKey =
-        primaryThr?.threadId ?? hit.sourceThreadId ?? UNLINKED_THREAD_GROUP_KEY;
+      const preferred = resolvePreferredThreadForTask(
+        hit,
+        effectiveThreads,
+        archivedThreads,
+        threadSummaryById,
+      );
+      const threadGroupKey = preferred?.threadId ?? UNLINKED_THREAD_GROUP_KEY;
       setCollapsedGroupIds((prev) => {
         if (!prev[threadGroupKey] && !prev[`root:${hit.rootTaskId}`]) return prev;
         const next = { ...prev };
@@ -1934,22 +2171,46 @@ export function BotTasksPanel({
 
         {resolvedThreads.length > 1 ? (
           <View style={styles.chipLineRow}>
-            {resolvedThreads.map((thr) => (
-              <Pressable
-                key={`${task.taskId}:thr:${thr.threadId}`}
-                accessibilityRole="button"
-                onPress={() => openTaskThread(thr.threadId, thr.botId)}
-                style={[
-                  styles.metaChip,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="MessageSquare" size={10} color={theme.colors.accent} />
-                <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
-                  {thr.title}
-                </Text>
-              </Pressable>
-            ))}
+            {resolvedThreads.map((thr) => {
+              const chipBotId =
+                threadSummaryById.get(thr.threadId)?.botId?.trim() || thr.botId?.trim() || null;
+              const canOpenChip = canNavigateToThread(thr.threadId, chipBotId);
+              if (!canOpenChip) {
+                return (
+                  <View
+                    key={`${task.taskId}:thr:${thr.threadId}`}
+                    style={[
+                      styles.metaChip,
+                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Icon name="MessageSquare" size={10} color={theme.colors.foregroundMuted} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                    >
+                      {thr.title}
+                    </Text>
+                  </View>
+                );
+              }
+              return (
+                <Pressable
+                  key={`${task.taskId}:thr:${thr.threadId}`}
+                  accessibilityRole="button"
+                  onPress={() => openTaskThread(thr.threadId, chipBotId)}
+                  style={[
+                    styles.metaChip,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="MessageSquare" size={10} color={theme.colors.accent} />
+                  <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foreground }}>
+                    {thr.title}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
         ) : null}
 
@@ -2358,8 +2619,13 @@ export function BotTasksPanel({
         ? runtimeChip
         : null;
     const ownerBotName = resolveOwnerBotName(task);
-    const threadTargetBotId = task.sourceThread?.botId ?? task.ownerBotId;
-    const canOpenThread = canNavigateToThread(task.sourceThreadId, threadTargetBotId);
+    const preferredThread = resolvePreferredThreadForTask(
+      task,
+      effectiveThreads,
+      archivedThreads,
+      threadSummaryById,
+    );
+    const canOpenThread = canNavigateToThread(preferredThread?.threadId, preferredThread?.botId);
     const warningTintBg = withColorAlpha(theme.colors.statusWarning, 0.13);
     const warningTintBorder = withColorAlpha(theme.colors.statusWarning, 0.28);
 
@@ -2487,11 +2753,11 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {canOpenThread && task.sourceThreadId ? (
+            {canOpenThread && preferredThread ? (
               <Pressable
                 testID={`bot-tasks-detail-open-thread-${task.taskId}`}
                 accessibilityRole="button"
-                onPress={() => openTaskThread(task.sourceThreadId!, threadTargetBotId)}
+                onPress={() => openTaskThread(preferredThread.threadId, preferredThread.botId)}
                 style={[
                   styles.actionBtn,
                   webNoOutlineStyle,
@@ -2773,8 +3039,16 @@ export function BotTasksPanel({
     const subtleChipBg = withColorAlpha(theme.colors.surface0, 0.72);
     const subtleBlockBg = withColorAlpha(theme.colors.surface0, 0.68);
 
-    const sourceThreadBotId = task.sourceThread?.botId ?? task.ownerBotId;
-    const canOpenSourceThread = canNavigateToThread(task.sourceThreadId, sourceThreadBotId);
+    const preferredThread = resolvePreferredThreadForTask(
+      task,
+      effectiveThreads,
+      archivedThreads,
+      threadSummaryById,
+    );
+    const canOpenPreferredThread = canNavigateToThread(
+      preferredThread?.threadId,
+      preferredThread?.botId,
+    );
     const showInlineOpenThreadBtn =
       !isDriftAlert &&
       !isPendingConfirm &&
@@ -2782,7 +3056,7 @@ export function BotTasksPanel({
       !isClosed &&
       task.status !== "pending" &&
       resolvedThreads.length === 0 &&
-      canOpenSourceThread;
+      canOpenPreferredThread;
 
     const renderPrimaryAction = () => {
       if (isDriftAlert || isPendingConfirm || hasPendingPermission || isClosed) return null;
@@ -3433,7 +3707,10 @@ export function BotTasksPanel({
                   ) : null}
                 </>
               );
-              const threadTargetBotId = primaryThr.botId || task.ownerBotId;
+              const threadTargetBotId =
+                threadSummaryById.get(primaryThr.threadId)?.botId?.trim() ||
+                primaryThr.botId?.trim() ||
+                null;
               const canOpenLinkedThread = canNavigateToThread(
                 primaryThr.threadId,
                 threadTargetBotId,
@@ -3531,11 +3808,11 @@ export function BotTasksPanel({
               </Pressable>
             ) : null}
 
-            {showInlineOpenThreadBtn ? (
+            {showInlineOpenThreadBtn && preferredThread ? (
               <Pressable
                 testID={`bot-task-open-thread-${task.taskId}`}
                 accessibilityRole="button"
-                onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
+                onPress={() => openTaskThread(preferredThread.threadId, preferredThread.botId)}
                 style={[
                   styles.jumpBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -3581,11 +3858,11 @@ export function BotTasksPanel({
               </Text>
             </View>
             <View style={styles.actionRow}>
-              {canOpenSourceThread && task.sourceThreadId ? (
+              {canOpenPreferredThread && preferredThread ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
+                  onPress={() => openTaskThread(preferredThread.threadId, preferredThread.botId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -3670,11 +3947,11 @@ export function BotTasksPanel({
                   </Text>
                 </Pressable>
               ) : null}
-              {canOpenSourceThread && task.sourceThreadId ? (
+              {canOpenPreferredThread && preferredThread ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
+                  onPress={() => openTaskThread(preferredThread.threadId, preferredThread.botId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -3741,11 +4018,11 @@ export function BotTasksPanel({
                   </Text>
                 </Pressable>
               ) : null}
-              {canOpenSourceThread && task.sourceThreadId ? (
+              {canOpenPreferredThread && preferredThread ? (
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => openTaskThread(task.sourceThreadId!, sourceThreadBotId)}
+                  onPress={() => openTaskThread(preferredThread.threadId, preferredThread.botId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -4917,6 +5194,29 @@ export function BotTasksPanel({
           ) : null}
         </>
       ) : null}
+      {nextCursor && !loading && !loadError ? (
+        <View style={styles.loadMoreRow}>
+          <Pressable
+            testID="bot-tasks-load-more-btn"
+            accessibilityRole="button"
+            disabled={loadingMore}
+            onPress={() => void loadMoreTasks()}
+            style={[
+              styles.actionBtn,
+              webNoOutlineStyle,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+                opacity: loadingMore ? 0.6 : 1,
+              },
+            ]}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}>
+              {t("bots.tasksLoadMoreAction")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 
@@ -5694,5 +5994,10 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     gap: 8,
     paddingTop: 4,
+  },
+  loadMoreRow: {
+    flexDirection: "row",
+    justifyContent: "center",
+    paddingVertical: 6,
   },
 });

@@ -167,6 +167,7 @@ import {
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   notifyBotTasksChanged,
+  notifyBotWorkbenchNavigation,
   notifyTeamBotsChanged,
   placeTeamCollabSidebar,
   refreshSharedBotSummaries,
@@ -273,15 +274,29 @@ export default function contribute(client: PluginClientContext) {
   const openHandoffPanelForWorkspace = (workspaceId: string) => {
     client.openPanel?.(TEAM_HANDOFF_PANEL_ID, { workspaceId });
   };
-  const openBotWorkbench = (params: {
-    hostId?: string;
-    botId: string;
-    botName?: string;
-    threadId?: string;
-    actorMemberId?: string;
-    inspectorTab?: string;
-    focusTaskId?: string;
-  }) => {
+  const openBotWorkbench = (
+    params: {
+      hostId?: string;
+      botId: string;
+      botName?: string;
+      threadId?: string;
+      actorMemberId?: string;
+      inspectorTab?: string;
+      tasksDirection?: string;
+      focusTaskId?: string;
+    },
+    options?: { skipNavSignal?: boolean },
+  ) => {
+    if (!options?.skipNavSignal) {
+      notifyBotWorkbenchNavigation({
+        hostId: params.hostId ?? resolvedHostId ?? undefined,
+        botId: params.botId,
+        ...(params.threadId ? { threadId: params.threadId } : {}),
+        ...(params.inspectorTab ? { inspectorTab: params.inspectorTab as never } : {}),
+        ...(params.tasksDirection ? { tasksDirection: params.tasksDirection as never } : {}),
+        ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
+      });
+    }
     const cacheHostId = params.hostId || resolvedHostId || undefined;
     const resolvedBotName =
       params.botName?.trim() || getCachedBotName(cacheHostId, params.botId) || undefined;
@@ -297,6 +312,7 @@ export default function contribute(client: PluginClientContext) {
         ...(params.threadId ? { threadId: params.threadId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+        ...(params.tasksDirection ? { tasksDirection: params.tasksDirection } : {}),
         ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
       },
     });
@@ -829,7 +845,7 @@ export default function contribute(client: PluginClientContext) {
       });
       return normalized;
     },
-    openBotWorkbench,
+    openBotWorkbench: (p) => openBotWorkbench(p, { skipNavSignal: true }),
   });
   cleanups.push(() => {
     soundRuntime.dispose();
@@ -1344,6 +1360,10 @@ export default function contribute(client: PluginClientContext) {
                 if (firstName) {
                   cacheBotName(firstVisible.hostId, firstVisible.bot.id, firstName);
                 }
+                notifyBotWorkbenchNavigation({
+                  hostId: firstVisible.hostId,
+                  botId: firstVisible.bot.id,
+                });
                 openScreen({
                   screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                   params: {
@@ -1367,6 +1387,10 @@ export default function contribute(client: PluginClientContext) {
             if (fallbackName) {
               cacheBotName(fallbackFirst.hostId, fallbackFirst.bot.id, fallbackName);
             }
+            notifyBotWorkbenchNavigation({
+              hostId: fallbackFirst.hostId,
+              botId: fallbackFirst.bot.id,
+            });
             openScreen({
               screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
               params: {
@@ -1390,6 +1414,10 @@ export default function contribute(client: PluginClientContext) {
               if (localName) {
                 cacheBotName(firstLocal.hostId, firstLocal.bot.id, localName);
               }
+              notifyBotWorkbenchNavigation({
+                hostId: firstLocal.hostId,
+                botId: firstLocal.bot.id,
+              });
               openScreen({
                 screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                 params: {
@@ -2078,6 +2106,11 @@ export default function contribute(client: PluginClientContext) {
           (typeof data.botName === "string" && data.botName.trim()) ||
           getCachedBotName(hostId || resolvedHostId || undefined, botId) ||
           "";
+        notifyBotWorkbenchNavigation({
+          ...(hostId || resolvedHostId ? { hostId: hostId || resolvedHostId || undefined } : {}),
+          botId,
+          ...(threadId ? { threadId } : {}),
+        });
         openScreen({
           screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
           params: {
