@@ -9186,6 +9186,62 @@ export class BotRuntime {
         return true;
       }
     }
+    const isDelegationThread =
+      (sourceThread && resolveBotThreadKind(sourceThread) === "delegation") ||
+      Boolean(threadId && threadId.startsWith("thr_del"));
+    if (isDelegationThread && (threadId || agentId)) {
+      this.ensureActiveRunTargetsHydrated(Date.now());
+      const visited = new Set<string>();
+      let cursorThreadId = threadId?.trim() || null;
+      let cursorAgentId = agentId?.trim() || null;
+      for (let hop = 0; hop < 16; hop += 1) {
+        let visitKey: string | null = null;
+        if (cursorThreadId) {
+          visitKey = `t:${cursorThreadId}`;
+        } else if (cursorAgentId) {
+          visitKey = `a:${cursorAgentId}`;
+        }
+        if (!visitKey || visited.has(visitKey)) {
+          break;
+        }
+        visited.add(visitKey);
+        const del =
+          (cursorThreadId
+            ? this.memoryStore.getLatestDelegationByBotThreadId(cursorThreadId)
+            : null) ??
+          (cursorAgentId ? this.memoryStore.getLatestDelegationByBotAgentId(cursorAgentId) : null);
+        if (!del) {
+          break;
+        }
+        const parentAgentId = del.callerAgentId?.trim() || null;
+        if (parentAgentId && this.activeRunAgentIds.has(parentAgentId)) {
+          return true;
+        }
+        const parentThreadId =
+          del.callerThreadId?.trim() ||
+          (parentAgentId
+            ? (this.memoryStore.getThreadByAgentId(parentAgentId)?.threadId ?? null)
+            : null);
+        if (
+          parentThreadId &&
+          (parentThreadId.startsWith("thr_sched") || parentThreadId.startsWith("thr_evt"))
+        ) {
+          return true;
+        }
+        const parentThread = parentThreadId ? this.memoryStore.getThread(parentThreadId) : null;
+        if (parentThread && resolveBotThreadKind(parentThread) === "schedule") {
+          return true;
+        }
+        const parentIsDelegation =
+          (parentThread && resolveBotThreadKind(parentThread) === "delegation") ||
+          Boolean(parentThreadId && parentThreadId.startsWith("thr_del"));
+        if (!parentIsDelegation) {
+          break;
+        }
+        cursorThreadId = parentThreadId;
+        cursorAgentId = parentAgentId;
+      }
+    }
     return false;
   }
 

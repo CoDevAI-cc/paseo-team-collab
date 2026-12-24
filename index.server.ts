@@ -965,6 +965,11 @@ export default function contribute(
     getRoster: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getHubUrl: resolveHostHubUrl,
   });
+  try {
+    gitConfigurator.ensureStaticUdsHelpers();
+  } catch (err) {
+    console.warn("[TeamCollab] Failed to refresh static Gitea UDS helper scripts:", err);
+  }
   void giteaUdsServer.start().catch((err) => {
     console.warn("[TeamCollab] Failed to start Gitea UDS credential server:", err);
   });
