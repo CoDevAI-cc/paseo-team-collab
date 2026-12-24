@@ -1067,12 +1067,127 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
     });
   });
 
-  it("keeps client/bot-tasks-screen.tsx and client/bot-tasks-panel.tsx free of for/for-of/for-in loops (Hermes closure safety)", () => {
-    ["client/bot-tasks-screen.tsx", "client/bot-tasks-panel.tsx"].forEach((relPath) => {
+  it("keeps client/bot-tasks-screen.tsx, client/bot-tasks-panel.tsx, and client/bot-workbench-screen.tsx free of for/for-of/for-in loops (Hermes closure safety)", () => {
+    [
+      "client/bot-tasks-screen.tsx",
+      "client/bot-tasks-panel.tsx",
+      "client/bot-workbench-screen.tsx",
+    ].forEach((relPath) => {
       const source = readFileSync(path.join(repoRoot, relPath), "utf8");
       const cleaned = stripCommentsAndStringsForHermesGuard(source);
       const matches = cleaned.match(/\bfor\s*(?:await\s*)?\(/g) ?? [];
       expect(matches, `Unexpected for-loop in ${relPath}`).toEqual([]);
     });
+  });
+
+  it("forwards archivedThreads in All-Bots mode and shows explicit connecting/offline state when remote host is not ready", async () => {
+    const bots = makeBots();
+    const openBotWorkbench = vi.fn();
+    const ts = "2026-12-24T10:00:00.000Z";
+    const archivedThread = {
+      threadId: "thr_alpha_arch",
+      botId: "bot-alpha",
+      agentId: "ag_alpha_arch",
+      title: "Alpha Archived Thread",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "alice",
+      pinnedAt: null,
+      archivedAt: ts,
+      archivedReason: "user" as const,
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const taskOnArchived = makeTask({
+      taskId: "tsk_arch_all",
+      ownerBotId: "bot-alpha",
+      ownerBotName: "Alpha Bot",
+      sourceThreadId: "thr_alpha_arch",
+      sourceThread: null,
+      linkedThreads: [],
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHost({
+        listBots: async () => ({ hostId: "host-a", bots }),
+        readBotBrain: async ({ botId }) =>
+          makeBotBrainOutput({
+            bot: bots.find((b) => b.bot.id === botId)?.bot ?? bots[0]!.bot,
+            threads: bots.find((b) => b.bot.id === botId)?.threads ?? [],
+            archivedThreads: botId === "bot-alpha" ? [archivedThread] : [],
+          }),
+        listBotTasks: async () => ({
+          hostId: "host-a",
+          tasks: [taskOnArchived],
+          counts: makeCounts({ total: 1, active: 1, inProgress: 1, receivedActive: 1 }),
+          nextCursor: null,
+        }),
+        getBotTask: async () => ({
+          found: true,
+          canEdit: true,
+          detail: buildShowcaseBotTaskDetail(taskOnArchived, [taskOnArchived], [], []),
+        }),
+        openBotWorkbench,
+      }),
+    );
+
+    const tree = await mount(
+      <BotTasksScreen
+        theme={TEST_BOT_THEME}
+        layout={getLayout(false)}
+        host={{ id: "host-a", label: "Host A" }}
+        params={{ hostId: "host-a", actorMemberId: "alice" }}
+        navigation={getNav()}
+      />,
+    );
+
+    // All-Bots mode aggregates archivedThreads from readBotBrain and jumps to archived thread with real botId
+    await act(async () => {
+      findByTestIdUnique(tree.root, "bot-tasks-detail-open-thread-tsk_arch_all").props.onPress();
+    });
+    expect(openBotWorkbench).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hostId: "host-a",
+        botId: "bot-alpha",
+        threadId: "thr_alpha_arch",
+      }),
+    );
+
+    // Remote host not ready: must NOT silently switch to host-a!
+    hostsOverrideBox.current = [
+      { serverId: "remote-b", label: "Remote B", status: "connecting" } as never,
+    ];
+    const remoteConnectingTree = await mount(
+      <BotTasksScreen
+        theme={TEST_BOT_THEME}
+        layout={getLayout(false)}
+        host={{ id: "host-a", label: "Host A" }}
+        params={{ hostId: "remote-b", botId: "bot-remote", actorMemberId: "alice" }}
+        navigation={getNav()}
+      />,
+    );
+    expect(
+      findByTestIdUnique(remoteConnectingTree.root, "bot-tasks-screen-host-connecting"),
+    ).toBeTruthy();
+
+    hostsOverrideBox.current = [
+      { serverId: "remote-b", label: "Remote B", status: "offline" } as never,
+    ];
+    await act(async () => {
+      remoteConnectingTree.update(
+        <BotTasksScreen
+          theme={TEST_BOT_THEME}
+          layout={getLayout(false)}
+          host={{ id: "host-a", label: "Host A" }}
+          params={{ hostId: "remote-b", botId: "bot-remote", actorMemberId: "alice" }}
+          navigation={getNav()}
+        />,
+      );
+      await flushUi();
+    });
+    expect(
+      findByTestIdUnique(remoteConnectingTree.root, "bot-tasks-screen-host-offline"),
+    ).toBeTruthy();
+    reg.dispose();
   });
 });

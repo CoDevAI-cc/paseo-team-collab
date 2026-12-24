@@ -5985,4 +5985,302 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("handles keep-alive thread jumps (T1 -> manual T2 -> refreshSeq stays T2 -> re-jump T1, uncached new thread, archived thread) and closes settings/tasks tab", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    const ts = "2026-12-24T10:00:00.000Z";
+    const bot = { ...SAMPLE_BOT_SUMMARY.bot, id: "jump-wb-bot", name: "Jump WB Bot" };
+    const t1: BotThreadSummary = {
+      threadId: "thr_wb_t1",
+      botId: bot.id,
+      agentId: "ag_wb_t1",
+      title: "Thread T1",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const t2: BotThreadSummary = {
+      threadId: "thr_wb_t2",
+      botId: bot.id,
+      agentId: "ag_wb_t2",
+      title: "Thread T2",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const tNew: BotThreadSummary = {
+      threadId: "thr_wb_new",
+      botId: bot.id,
+      agentId: "ag_wb_new",
+      title: "Uncached New Thread",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const tArch: BotThreadSummary = {
+      threadId: "thr_wb_arch",
+      botId: bot.id,
+      agentId: "ag_wb_arch",
+      title: "Archived Task Thread",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "user",
+    };
+
+    let includeNewThread = false;
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          bot,
+          threads: includeNewThread ? [t1, t2, tNew] : [t1, t2],
+        },
+      }),
+      readBotBrain: async () => ({
+        bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: includeNewThread ? [t1, t2, tNew] : [t1, t2],
+        archivedThreads: [tArch],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+    });
+
+    const initialParams = {
+      hostId: "m4",
+      botId: bot.id,
+      threadId: "thr_wb_t1",
+      actorMemberId: "jerry",
+    };
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 1. Mount at T1
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: true, platform: "ios" },
+            params: initialParams,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t1").length,
+      ).toBeGreaterThan(0);
+
+      // 2. User manually switches to T2 via ThreadPicker
+      const pickerTrigger = wbRenderer!.root.find(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+      );
+      await act(async () => {
+        pickerTrigger.props.onPress();
+      });
+      const t2Row = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Thread T2");
+        })!;
+      await act(async () => {
+        t2Row.props.onPress();
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t2").length,
+      ).toBeGreaterThan(0);
+
+      // 3. Scenario (e): Background refreshSeq poll must NOT snap T2 back to initialParams.threadId (T1)
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t2").length,
+      ).toBeGreaterThan(0);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t1"),
+      ).toHaveLength(0);
+
+      // Open compact tasks tab AND settings to verify re-navigating with threadId restores chat & closes settings
+      await act(async () => {
+        wbRenderer!.root
+          .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-tab-tasks")
+          .props.onPress();
+      });
+      await act(async () => {
+        wbRenderer!.root
+          .find(
+            (n) => n.type === Pressable && n.props?.testID === "bot-workbench-mobile-settings-btn",
+          )
+          .props.onPress();
+      });
+
+      // 4. Scenario (c): New navigation back to T1 (new params reference, same string "thr_wb_t1") closes settings, restores chat tab, jumps to T1
+      await act(async () => {
+        wbRenderer!.update(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: true, platform: "ios" },
+            params: { ...initialParams },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t1").length,
+      ).toBeGreaterThan(0);
+
+      // 5. Scenario (b): Uncached new thread jump skips isSameLoadedTarget && prev short-circuit and selects thr_wb_new
+      includeNewThread = true;
+      await act(async () => {
+        wbRenderer!.update(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: true, platform: "ios" },
+            params: { hostId: "m4", botId: bot.id, threadId: "thr_wb_new", actorMemberId: "jerry" },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_new").length,
+      ).toBeGreaterThan(0);
+
+      // 6. Scenario (a): Archived thread jump switches to archived thread preview
+      await act(async () => {
+        wbRenderer!.update(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: true, platform: "ios" },
+            params: {
+              hostId: "m4",
+              botId: bot.id,
+              threadId: "thr_wb_arch",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_arch").length,
+      ).toBeGreaterThan(0);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("shows explicit connecting/offline state in BotWorkbenchScreen without silently falling back to another host", async () => {
+    setPlatformOs("web");
+    const localBrainSpy = vi.fn();
+    const reg = registerTeamCollabHost({
+      hostId: "local-m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: false, summary: null }),
+      readBotBrain: async () => {
+        localBrainSpy();
+        throw new Error("should not call local host for remote hostId");
+      },
+    });
+
+    hostsOverrideBox.current = [
+      { serverId: "remote-node", label: "Remote Node", status: "connecting" } as never,
+    ];
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "local-m4", label: "Local" },
+            layout: { compact: false, platform: "web" },
+            params: { hostId: "remote-node", botId: "remote-bot", actorMemberId: "jerry" },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(localBrainSpy).not.toHaveBeenCalled();
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-host-connecting"),
+      ).toHaveLength(1);
+
+      hostsOverrideBox.current = [
+        { serverId: "remote-node", label: "Remote Node", status: "offline" } as never,
+      ];
+      await act(async () => {
+        wbRenderer!.update(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "local-m4", label: "Local" },
+            layout: { compact: false, platform: "web" },
+            params: { hostId: "remote-node", botId: "remote-bot", actorMemberId: "jerry" },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(localBrainSpy).not.toHaveBeenCalled();
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-host-offline"),
+      ).toHaveLength(1);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+    }
+  });
 });

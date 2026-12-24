@@ -586,10 +586,20 @@ describe("index.client.tsx entry wiring", () => {
         hostId: "srv_test",
         botId: "bot-alpha",
         botName: "  Fresh Bot Name  ",
+        inspectorTab: "tasks",
+        tasksDirection: "outbound",
+        focusTaskId: "tsk_42",
       });
       expect(openScreenSpy).toHaveBeenLastCalledWith({
         screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
-        params: { hostId: "srv_test", botId: "bot-alpha", botName: "Fresh Bot Name" },
+        params: {
+          hostId: "srv_test",
+          botId: "bot-alpha",
+          botName: "Fresh Bot Name",
+          inspectorTab: "tasks",
+          tasksDirection: "outbound",
+          focusTaskId: "tsk_42",
+        },
       });
       expect(getCachedBotName("srv_test", "bot-alpha")).toBe("Fresh Bot Name");
 
