@@ -1978,7 +1978,7 @@ export class BotMemoryStore {
     return this.getThread(threadId);
   }
 
-  private findFallbackPrimaryRow(
+  private findLatestActiveHumanRow(
     botId: string,
     excludeThreadId?: string | null,
   ): BotThreadRow | null {
@@ -2007,11 +2007,11 @@ export class BotMemoryStore {
     return row ?? null;
   }
 
-  findFallbackPrimaryThread(
+  findLatestActiveHumanThread(
     botId: string,
     excludeThreadId?: string | null,
   ): BotThreadSummary | null {
-    const row = this.findFallbackPrimaryRow(botId, excludeThreadId);
+    const row = this.findLatestActiveHumanRow(botId, excludeThreadId);
     return row ? mapBotThreadRow(row) : null;
   }
 
@@ -2247,11 +2247,6 @@ export class BotMemoryStore {
     archivedAt: string = new Date().toISOString(),
   ): BotThreadSummary | null {
     return this.markThreadArchivedByAgentIdWithFallback(agentId, archivedAt, false).thread;
-  }
-
-  promotePrimaryThread(botId: string, threadId: string): void {
-    if (this.closed) return;
-    this.setPrimaryThread(botId, threadId);
   }
 
   listThreads(
@@ -3146,16 +3141,16 @@ export class BotMemoryStore {
       allowedReasons: readonly BotThreadArchivedReason[];
       timestamp?: string;
     },
-  ): { reopened: boolean; promotedToPrimary: boolean; thread: BotThreadSummary | null } {
+  ): { reopened: boolean; thread: BotThreadSummary | null } {
     if (this.closed || !threadId.trim()) {
-      return { reopened: false, promotedToPrimary: false, thread: null };
+      return { reopened: false, thread: null };
     }
     const cleanId = threadId.trim();
     const safeReasons = Array.from(
       new Set(options.allowedReasons.filter((reason) => reason !== "paseo_archived")),
     );
     if (safeReasons.length === 0) {
-      return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+      return { reopened: false, thread: this.getThread(cleanId) };
     }
     const timestamp = options.timestamp ?? new Date().toISOString();
     const placeholders = safeReasons.map(() => "?").join(", ");
@@ -3175,18 +3170,17 @@ export class BotMemoryStore {
         .run(timestamp, cleanId, ...safeReasons);
 
       if (Number(updateRes.changes ?? 0) === 0) {
-        return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+        return { reopened: false, thread: this.getThread(cleanId) };
       }
 
       const restoredRow = this.db
         .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
         .get(cleanId) as BotThreadRow | undefined;
       if (!restoredRow) {
-        return { reopened: false, promotedToPrimary: false, thread: null };
+        return { reopened: false, thread: null };
       }
       return {
         reopened: true,
-        promotedToPrimary: false,
         thread: mapBotThreadRow(restoredRow),
       };
     });

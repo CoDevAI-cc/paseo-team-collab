@@ -2363,7 +2363,6 @@
     "threadRowMoreA11y": "{{title}} 的更多操作",
     "threadSetPrimaryAction": "设为主话题",
     "threadUnsetPrimaryAction": "取消主话题",
-    "threadAlreadyPrimaryLabel": "当前已是主话题",
     "toastThreadPrimarySet": "已将「{{title}}」设为主话题",
     "toastThreadPrimaryUnset": "已取消「{{title}}」的主话题设置",
     "threadSetPrimaryUnsupported": "当前宿主机暂不支持切换主话题，请先升级该宿主机插件。",

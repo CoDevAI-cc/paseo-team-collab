@@ -1795,9 +1795,6 @@ export class BotRuntime {
       if (res.reopened) {
         reopenedThreadIds.push(thread.threadId);
         reopenedBotIdSet.add(thread.botId);
-        if (res.promotedToPrimary && res.thread) {
-          this.syncBotPrimaryAgentId(thread.botId, res.thread.agentId, nowIso);
-        }
       }
     }
 
@@ -1812,9 +1809,6 @@ export class BotRuntime {
     const res = this.memoryStore.reopenSoftArchivedThread(threadId, {
       allowedReasons: ["tasks_completed", "user", "auto_stale"],
     });
-    if (res.reopened && res.promotedToPrimary && res.thread) {
-      this.syncBotPrimaryAgentId(botId, res.thread.agentId);
-    }
     return res.reopened;
   }
 
@@ -2032,7 +2026,7 @@ export class BotRuntime {
     if (primary) {
       return primary;
     }
-    const recentHuman = this.memoryStore.findFallbackPrimaryThread(bot.id);
+    const recentHuman = this.memoryStore.findLatestActiveHumanThread(bot.id);
     if (recentHuman) {
       return recentHuman;
     }

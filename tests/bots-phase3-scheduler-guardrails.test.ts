@@ -6388,13 +6388,22 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       { botId, threadId: dedSchedThr.threadId, actorMemberId: "jerry", setPrimary: true },
       hostPaseo,
     );
-    // Now unset it so 0 primary exists -> sched-pri & evt-pri must fail-closed, while sched-ded & evt-ded still succeed when set as primary
+    // Both sched-ded (dedicated) and sched-pri (primary -> routes to dedSchedThr) succeed while dedSchedThr is primary
     const t0 = Date.parse("2026-12-24T01:00:00.000Z");
     const runsWithDedPri = await scheduler.tick(hostPaseo, t0);
     const dedRun = runsWithDedPri.find((r) => r.triggerId === "sched-ded")!;
     expect(dedRun.status).toBe("queued");
     expect(dedRun.delivery).toBe("dedicated");
+    const priAtT0 = runsWithDedPri.find((r) => r.triggerId === "sched-pri")!;
+    expect(priAtT0.status).toBe("queued");
+    expect(priAtT0.delivery).toBe("primary");
+    expect(priAtT0.threadId).toBe(dedSchedThr.threadId);
     expect(sentMessages.some((m) => m.agentId === dedSchedThr.agentId)).toBe(true);
+    expect(
+      sentMessages.some(
+        (m) => m.agentId === dedSchedThr.agentId && m.text.includes("Primary check"),
+      ),
+    ).toBe(true);
 
     // Clear primary -> 0 primary
     await runtime.updateThread(

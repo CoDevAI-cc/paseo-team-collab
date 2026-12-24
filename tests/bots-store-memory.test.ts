@@ -224,7 +224,7 @@ describe("BotStore and BotMemoryStore", () => {
     expect(memoryStore.listArchivedThreads("bot-a").map((t) => t.threadId)).toEqual(["thr_1"]);
     expect(memoryStore.listThreads("bot-a", { includeArchived: true })).toHaveLength(2);
 
-    memoryStore.promotePrimaryThread("bot-a", "thr_2");
+    memoryStore.setPrimaryThread("bot-a", "thr_2");
     expect(memoryStore.getThread("thr_2")?.isPrimary).toBe(true);
 
     memoryStore.setThreadArchived("thr_1", false, "user", "2026-12-15T03:00:00.000Z");
@@ -1689,7 +1689,6 @@ describe("BotStore and BotMemoryStore", () => {
       timestamp: "2026-12-20T01:00:00.000Z",
     });
     expect(reopenWithPri.reopened).toBe(true);
-    expect(reopenWithPri.promotedToPrimary).toBe(false);
     expect(reopenWithPri.thread?.isPrimary).toBe(false);
     expect(reopenWithPri.thread?.archivedAt).toBeNull();
 
@@ -1706,7 +1705,6 @@ describe("BotStore and BotMemoryStore", () => {
       timestamp: "2026-12-20T01:20:00.000Z",
     });
     expect(reopenNoPri.reopened).toBe(true);
-    expect(reopenNoPri.promotedToPrimary).toBe(false);
     expect(reopenNoPri.thread?.isPrimary).toBe(false);
 
     // paseo_archived is never reopened even if mistakenly passed in allowedReasons
