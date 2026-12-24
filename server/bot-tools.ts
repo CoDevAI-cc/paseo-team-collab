@@ -15,6 +15,7 @@ import {
 import {
   AuditCategorySchema,
   AuditRiskLevelSchema,
+  BotEvolutionStatusSchema,
   BotEvolutionTargetSchema,
   BotHubBindingSchema,
   BotIdSchema,
@@ -40,12 +41,14 @@ import {
   parseWorkspaceOwnerMetadata,
   resolveDefaultFirstByteTimeoutSec,
   resolveEffectiveTimeZone,
+  resolveEvolutionProposalRelPath,
   RoutingCapabilityRequirementSchema,
   RoutingEscalationModeSchema,
   RoutingRiskLevelSchema,
   RoutingTierSchema,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
   TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
@@ -62,6 +65,10 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { AttributionGuard } from "./attribution-guard.js";
+import {
+  computeEvolutionConflictState,
+  readEvolutionTargetDiskState,
+} from "./bot-evolution-targets.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { SwitchAgentModelTierInput, SwitchAgentModelTierResult } from "./bot-runtime.js";
@@ -70,7 +77,6 @@ import {
   buildMemberKnowledgeEvolutionTargetPath,
   formatKnowledgeDocLine,
   listAccessibleKnowledgeForBot,
-  parseKnowledgeEvolutionTargetPath,
   resolveBotKnowledgeAccess,
 } from "./bot-knowledge-access.js";
 import {
@@ -130,6 +136,8 @@ export interface BotBuiltinToolsOptions {
   getPolicies?: () => { enforceWorktreeOnCreate: boolean };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   sourceThreadId?: string | null;
+  sourceAgentId?: string | null;
+  sourceTaskId?: string | null;
   triggeredByMemberId?: string | null;
   executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
@@ -909,6 +917,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     getPolicies,
     onWorkspaceAssigned,
     sourceThreadId,
+    sourceAgentId,
+    sourceTaskId,
     executeWorkspaceHandoff,
     addWorkspaceHandoffAnnotation,
     disabledTools,
@@ -5052,7 +5062,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             "Complete updated Markdown content to replace the target file (never submit partial diff snippets).",
           ),
       }),
-      execute: async (input) => {
+      execute: async (input, context) => {
         const liveBot = getLiveBot();
         const rawTargetPath = input.targetPath?.trim() ?? "";
         if (
@@ -5169,59 +5179,22 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const proposedNormalized = normalizeEvolutionMarkdown(input.proposedMarkdown);
         const normalizedSkillId = input.target === "private_skill" ? (input.skillId ?? null) : null;
 
-        let currentContent = "";
+        const diskState = readEvolutionTargetDiskState(botStore, liveBot, {
+          target: input.target,
+          skillId: normalizedSkillId,
+          targetPath: resolvedTargetPath,
+        });
+        const currentContent = diskState.content;
         let matchesDefaultTemplate = false;
-        switch (input.target) {
-          case "soul":
-            currentContent = botStore.readSoul(liveBot.id);
-            break;
-          case "agents": {
-            const agentsFile = botStore.readAgents(liveBot.id);
-            currentContent = agentsFile.exists ? agentsFile.content : "";
-            if (!agentsFile.exists) {
-              const defaultEn = normalizeEvolutionMarkdown(
-                getDefaultAgentsMarkdown(liveBot.templateId, "en"),
-              );
-              const defaultZh = normalizeEvolutionMarkdown(
-                getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
-              );
-              matchesDefaultTemplate =
-                proposedNormalized === defaultEn || proposedNormalized === defaultZh;
-            }
-            break;
-          }
-          case "user_override":
-            currentContent = botStore.readUserOverride(liveBot.id);
-            break;
-          case "knowledge":
-            if (resolvedTargetPath) {
-              const parsedTarget = parseKnowledgeEvolutionTargetPath(resolvedTargetPath);
-              currentContent =
-                parsedTarget.scope === "member"
-                  ? (botStore.readKnowledgeDoc(
-                      "member",
-                      parsedTarget.relPath,
-                      parsedTarget.memberId,
-                    )?.content ?? "")
-                  : (botStore.readKnowledgeDoc("bot", parsedTarget.relPath, liveBot.id)?.content ??
-                    "");
-            }
-            break;
-          case "private_skill":
-            if (input.skillId) {
-              currentContent = resolvedTargetPath
-                ? (botStore.readPrivateSkillReference(
-                    liveBot.id,
-                    input.skillId,
-                    resolvedTargetPath,
-                  ) ?? "")
-                : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
-            }
-            break;
-          default: {
-            const _exhaustive: never = input.target;
-            void _exhaustive;
-          }
+        if (input.target === "agents" && !diskState.existed) {
+          const defaultEn = normalizeEvolutionMarkdown(
+            getDefaultAgentsMarkdown(liveBot.templateId, "en"),
+          );
+          const defaultZh = normalizeEvolutionMarkdown(
+            getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
+          );
+          matchesDefaultTemplate =
+            proposedNormalized === defaultEn || proposedNormalized === defaultZh;
         }
         const currentNormalized = normalizeEvolutionMarkdown(currentContent);
         if (
@@ -5267,6 +5240,37 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             isError: true,
           };
         }
+        const agentMeta = (context?.agent as { metadata?: Record<string, unknown> } | undefined)
+          ?.metadata;
+        const agentLabels = (context?.agent as { labels?: Record<string, unknown> } | undefined)
+          ?.labels;
+        const resolvedSourceThreadId =
+          sourceThreadId?.trim() ||
+          (typeof agentMeta?.[TEAM_COLLAB_BOT_THREAD_ID_META_KEY] === "string"
+            ? agentMeta[TEAM_COLLAB_BOT_THREAD_ID_META_KEY].trim()
+            : "") ||
+          null;
+        const resolvedSourceAgentId =
+          sourceAgentId?.trim() ||
+          context?.agent?.id?.trim() ||
+          (resolvedSourceThreadId
+            ? memoryStore.getThread(resolvedSourceThreadId)?.agentId?.trim()
+            : "") ||
+          null;
+        const resolvedSourceTaskId =
+          sourceTaskId?.trim() ||
+          (typeof agentMeta?.[TEAM_COLLAB_TASK_ID_META_KEY] === "string"
+            ? agentMeta[TEAM_COLLAB_TASK_ID_META_KEY].trim()
+            : "") ||
+          (typeof agentLabels?.[TEAM_COLLAB_TASK_ID_META_KEY] === "string"
+            ? agentLabels[TEAM_COLLAB_TASK_ID_META_KEY].trim()
+            : "") ||
+          (resolvedSourceThreadId && botTaskService
+            ? (botTaskService.listActiveTasksForBotThread(liveBot.id, resolvedSourceThreadId)[0]
+                ?.taskId ?? "")
+            : "") ||
+          null;
+
         const proposal = memoryStore.createEvolutionProposal({
           proposalId: `evo_${crypto.randomBytes(6).toString("hex")}`,
           botId: liveBot.id,
@@ -5277,6 +5281,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           rationale: input.rationale,
           proposedMarkdown: input.proposedMarkdown,
           createdAt: new Date().toISOString(),
+          baseExisted: diskState.existed,
+          baseContentSha256: diskState.existed ? diskState.sha256 : "",
+          sourceThreadId: resolvedSourceThreadId,
+          sourceTaskId: resolvedSourceTaskId,
+          sourceAgentId: resolvedSourceAgentId,
         });
         recordBotAudit(usageLedger, liveBot, {
           category: "policy_change",
@@ -5288,6 +5297,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             target: proposal.target,
             skillId: proposal.skillId,
             targetPath: proposal.targetPath ?? null,
+            baseExisted: proposal.baseExisted ?? null,
+            baseContentSha256: proposal.baseContentSha256 ?? null,
+            sourceThreadId: proposal.sourceThreadId ?? null,
+            sourceTaskId: proposal.sourceTaskId ?? null,
+            sourceAgentId: proposal.sourceAgentId ?? null,
           }),
         });
         return {
@@ -5306,7 +5320,65 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
-    tools.push(proposeEvolutionTool);
+    const listEvolutionTool = defineAgentTool({
+      name: "bot_evolution_list",
+      title: "List Own Evolution Proposals",
+      description:
+        "Read-only list of this calling bot's own evolution proposals (pending, accepted, rejected, superseded, or rolled_back) with conflict status and decision metadata. Strictly scoped to the calling bot; never queries other bots or mutates proposals.",
+      input: z.object({
+        status: BotEvolutionStatusSchema.optional().describe(
+          "Optional status filter: pending | accepted | rejected | superseded | rolled_back.",
+        ),
+        target: BotEvolutionTargetSchema.optional().describe(
+          "Optional target layer filter: soul | agents | user_override | private_skill | knowledge.",
+        ),
+        limit: z.number().int().min(1).max(100).optional().default(30),
+      }),
+      execute: async (input) => {
+        const liveBot = getLiveBot();
+        const rows = memoryStore.listEvolutionProposals(liveBot.id, {
+          status: input.status,
+          target: input.target,
+          limit: input.limit,
+        });
+        const items = rows.map((p) => {
+          let conflictState = p.conflictState;
+          if (p.status === "pending") {
+            try {
+              const disk = readEvolutionTargetDiskState(botStore, liveBot, p);
+              conflictState = computeEvolutionConflictState(p, disk);
+            } catch {
+              conflictState = "unverified";
+            }
+          }
+          return {
+            proposalId: p.proposalId,
+            botId: p.botId,
+            target: p.target,
+            skillId: p.skillId,
+            targetPath: p.targetPath ?? null,
+            relPath: resolveEvolutionProposalRelPath(p),
+            title: p.title,
+            status: p.status,
+            ...(conflictState ? { conflictState } : {}),
+            decisionNote: p.decisionNote,
+            decidedByMemberId: p.decidedByMemberId,
+            createdAt: p.createdAt,
+            decidedAt: p.decidedAt,
+            rolledBackAt: p.rolledBackAt ?? null,
+            sourceThreadId: p.sourceThreadId ?? null,
+            sourceTaskId: p.sourceTaskId ?? null,
+            sourceAgentId: p.sourceAgentId ?? null,
+          };
+        });
+        return {
+          text: JSON.stringify({ botId: liveBot.id, count: items.length, items }, null, 2),
+          structuredContent: { botId: liveBot.id, items },
+        };
+      },
+    });
+
+    tools.push(proposeEvolutionTool, listEvolutionTool);
   }
 
   if (botStore) {

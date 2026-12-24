@@ -330,7 +330,7 @@ describe("Decision Proxy PR-1 Foundation", () => {
       const checkDb = new DatabaseSync(legacyDbPath);
       const userVer = (checkDb.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(userVer).toBe(14);
+      expect(userVer).toBe(15);
 
       const tables = new Set(
         (

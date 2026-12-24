@@ -95,8 +95,11 @@ import {
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionBatchDecideRpc,
+  teamCollabBotsEvolutionListHistoryRpc,
   teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
+  teamCollabBotsEvolutionRollbackRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
   teamCollabBotsHubBlueprintApplyRpc,
@@ -2708,6 +2711,22 @@ export default function contribute(
   server.handle(teamCollabBotsEvolutionBatchAcceptRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.batchAcceptEvolutionProposals(input);
+  });
+  server.handle(teamCollabBotsEvolutionBatchDecideRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.batchDecideEvolutionProposals(input);
+  });
+  server.handle(teamCollabBotsEvolutionListHistoryRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    return botRuntime.listEvolutionHistory(input);
+  });
+  server.handle(teamCollabBotsEvolutionRollbackRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.rollbackEvolutionProposal(input);
   });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;

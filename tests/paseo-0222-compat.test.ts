@@ -16,6 +16,9 @@ import {
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   teamCollabBotsDecisionConfirmRpc,
   teamCollabBotsDecisionOverrideRpc,
+  teamCollabBotsEvolutionBatchDecideRpc,
+  teamCollabBotsEvolutionListHistoryRpc,
+  teamCollabBotsEvolutionRollbackRpc,
   teamCollabBotsKnowledgeMoveRpc,
   teamCollabBotsListRpc,
   teamCollabBotsProgressReportReadRpc,
@@ -184,7 +187,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
 
     expect(coreRpcs).toHaveLength(44);
     expect(coreSubs).toHaveLength(1);
-    expect(botRpcs).toHaveLength(59);
+    expect(botRpcs).toHaveLength(62);
     expect(botSubs).toHaveLength(1);
 
     const allContracts = [...coreContracts, ...botContracts];
@@ -203,7 +206,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(105);
+    expect(seenNames.size).toBe(108);
 
     expect(teamCollabRosterStatusRpc.permissions).toEqual(["daemon.read", "workspace.read"]);
     expect(teamCollabHandoffCrossHostUnlockRpc.permissions).toEqual(["workspace.manage"]);
@@ -215,6 +218,9 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     expect(teamCollabBotsDecisionOverrideRpc.permissions).toEqual(["workspace.write"]);
     expect(teamCollabBotsProgressReportReadRpc.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsKnowledgeMoveRpc.permissions).toEqual(["daemon.manage"]);
+    expect(teamCollabBotsEvolutionBatchDecideRpc.permissions).toEqual(["daemon.manage"]);
+    expect(teamCollabBotsEvolutionListHistoryRpc.permissions).toEqual(["workspace.read"]);
+    expect(teamCollabBotsEvolutionRollbackRpc.permissions).toEqual(["daemon.manage"]);
   });
 
   it("keeps server.paseo pinned when short-lived ctx.paseo arrives on Paseo 0.22.2, and still captures ctx.paseo on 0.22.1", async () => {

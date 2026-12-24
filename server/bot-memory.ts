@@ -29,6 +29,7 @@ import {
   type BotDelegationRecord,
   type BotDelegationStatus,
   type BotEvolutionProposal,
+  type BotEvolutionRiskTier,
   type BotEvolutionStatus,
   type BotEvolutionTarget,
   type BotKnowledgeDocSummary,
@@ -430,7 +431,22 @@ interface BotEvolutionRow {
   decided_by_member_id: string | null;
   created_at: string;
   decided_at: string | null;
+  base_content_sha256: string | null;
+  base_existed: number | null;
+  source_thread_id: string | null;
+  source_task_id: string | null;
+  source_agent_id: string | null;
+  pre_apply_markdown: string | null;
+  pre_apply_existed: number | null;
+  applied_content_sha256: string | null;
+  rolled_back_at: string | null;
+  rolled_back_by_member_id: string | null;
 }
+
+const EVO_SELECT_COLS = `proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
+  status, decision_note, decided_by_member_id, created_at, decided_at,
+  base_content_sha256, base_existed, source_thread_id, source_task_id, source_agent_id,
+  pre_apply_markdown, pre_apply_existed, applied_content_sha256, rolled_back_at, rolled_back_by_member_id`;
 
 function parseEvolutionTarget(raw: string): BotEvolutionTarget {
   switch (raw) {
@@ -492,9 +508,15 @@ function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
 function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   const target = parseEvolutionTarget(row.target);
   let status: BotEvolutionStatus = "pending";
-  if (row.status === "accepted" || row.status === "rejected") {
+  if (
+    row.status === "accepted" ||
+    row.status === "rejected" ||
+    row.status === "superseded" ||
+    row.status === "rolled_back"
+  ) {
     status = row.status;
   }
+  const hasBaseline = row.base_content_sha256 !== null && row.base_existed !== null;
   return {
     proposalId: row.proposal_id,
     botId: row.bot_id,
@@ -509,6 +531,21 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
     decidedByMemberId: row.decided_by_member_id,
     createdAt: row.created_at,
     decidedAt: row.decided_at,
+    ...(row.base_content_sha256 !== null ? { baseContentSha256: row.base_content_sha256 } : {}),
+    ...(row.base_existed !== null ? { baseExisted: row.base_existed === 1 } : {}),
+    ...(row.source_thread_id !== null ? { sourceThreadId: row.source_thread_id } : {}),
+    ...(row.source_task_id !== null ? { sourceTaskId: row.source_task_id } : {}),
+    ...(row.source_agent_id !== null ? { sourceAgentId: row.source_agent_id } : {}),
+    ...(row.pre_apply_markdown !== null ? { preApplyMarkdown: row.pre_apply_markdown } : {}),
+    ...(row.pre_apply_existed !== null ? { preApplyExisted: row.pre_apply_existed === 1 } : {}),
+    ...(row.applied_content_sha256 !== null
+      ? { appliedContentSha256: row.applied_content_sha256 }
+      : {}),
+    ...(row.rolled_back_at !== null ? { rolledBackAt: row.rolled_back_at } : {}),
+    ...(row.rolled_back_by_member_id !== null
+      ? { rolledBackByMemberId: row.rolled_back_by_member_id }
+      : {}),
+    ...(!hasBaseline ? { conflictState: "unverified" as const } : {}),
   };
 }
 
@@ -519,7 +556,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 14;
+const BOT_MEMORY_SCHEMA_VERSION = 15;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -593,10 +630,22 @@ export class BotMemoryStore {
         decision_note TEXT,
         decided_by_member_id TEXT,
         created_at TEXT NOT NULL,
-        decided_at TEXT
+        decided_at TEXT,
+        base_content_sha256 TEXT,
+        base_existed INTEGER,
+        source_thread_id TEXT,
+        source_task_id TEXT,
+        source_agent_id TEXT,
+        pre_apply_markdown TEXT,
+        pre_apply_existed INTEGER,
+        applied_content_sha256 TEXT,
+        rolled_back_at TEXT,
+        rolled_back_by_member_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_evolution_bot_status
         ON bot_evolution_proposals(bot_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_evolution_status_decided
+        ON bot_evolution_proposals(status, decided_at DESC, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS bot_memory_docs (
         bot_id TEXT NOT NULL,
@@ -1067,9 +1116,30 @@ export class BotMemoryStore {
         }>
       ).map((c) => c.name),
     );
-    if (!existingEvoCols.has("target_path")) {
-      this.db.exec(`ALTER TABLE bot_evolution_proposals ADD COLUMN target_path TEXT`);
+    let addedEvoCols = false;
+    const evoColsToEnsure: ReadonlyArray<readonly [string, string]> = [
+      ["target_path", "TEXT"],
+      ["base_content_sha256", "TEXT"],
+      ["base_existed", "INTEGER"],
+      ["source_thread_id", "TEXT"],
+      ["source_task_id", "TEXT"],
+      ["source_agent_id", "TEXT"],
+      ["pre_apply_markdown", "TEXT"],
+      ["pre_apply_existed", "INTEGER"],
+      ["applied_content_sha256", "TEXT"],
+      ["rolled_back_at", "TEXT"],
+      ["rolled_back_by_member_id", "TEXT"],
+    ];
+    for (const [colName, colType] of evoColsToEnsure) {
+      if (!existingEvoCols.has(colName)) {
+        this.db.exec(`ALTER TABLE bot_evolution_proposals ADD COLUMN ${colName} ${colType}`);
+        addedEvoCols = true;
+      }
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_evolution_status_decided
+        ON bot_evolution_proposals(status, decided_at DESC, created_at DESC);
+    `);
 
     const existingMemDocCols = new Set(
       (this.db.prepare(`PRAGMA table_info(bot_memory_docs)`).all() as Array<{ name: string }>).map(
@@ -1127,6 +1197,7 @@ export class BotMemoryStore {
 
     if (
       addedKindCol ||
+      addedEvoCols ||
       addedMemDocScope ||
       addedTaskCols ||
       addedReconcileCols ||
@@ -3541,12 +3612,15 @@ export class BotMemoryStore {
     if (this.closed) {
       throw new Error("BotMemoryStore is closed");
     }
+    const baseExistedCol =
+      typeof proposal.baseExisted === "boolean" ? Number(proposal.baseExisted) : null;
     this.db
       .prepare(
         `INSERT INTO bot_evolution_proposals (
            proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-           status, decision_note, decided_by_member_id, created_at, decided_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)`,
+           status, decision_note, decided_by_member_id, created_at, decided_at,
+           base_content_sha256, base_existed, source_thread_id, source_task_id, source_agent_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL, ?, ?, ?, ?, ?)`,
       )
       .run(
         proposal.proposalId,
@@ -3558,6 +3632,11 @@ export class BotMemoryStore {
         proposal.rationale.slice(0, 2000),
         proposal.proposedMarkdown.slice(0, 65536),
         proposal.createdAt,
+        proposal.baseContentSha256 ?? null,
+        baseExistedCol,
+        proposal.sourceThreadId ?? null,
+        proposal.sourceTaskId ?? null,
+        proposal.sourceAgentId ?? null,
       );
     return this.getEvolutionProposal(proposal.proposalId)!;
   }
@@ -3566,8 +3645,7 @@ export class BotMemoryStore {
     if (this.closed) return null;
     const row = this.db
       .prepare(
-        `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-                status, decision_note, decided_by_member_id, created_at, decided_at
+        `SELECT ${EVO_SELECT_COLS}
          FROM bot_evolution_proposals
          WHERE proposal_id = ?`,
       )
@@ -3587,47 +3665,61 @@ export class BotMemoryStore {
 
   listEvolutionProposals(
     botId: string,
-    options?: { status?: BotEvolutionStatus; limit?: number },
+    options?: { status?: BotEvolutionStatus; target?: BotEvolutionTarget; limit?: number },
   ): BotEvolutionProposal[] {
     if (this.closed) return [];
     const bounded = Math.max(1, Math.min(100, Math.floor(options?.limit ?? 30)));
-    const rows = options?.status
-      ? (this.db
-          .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-                    status, decision_note, decided_by_member_id, created_at, decided_at
-             FROM bot_evolution_proposals
-             WHERE bot_id = ? AND status = ?
-             ORDER BY created_at DESC
-             LIMIT ?`,
-          )
-          .all(botId, options.status, bounded) as unknown as BotEvolutionRow[])
-      : (this.db
-          .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-                    status, decision_note, decided_by_member_id, created_at, decided_at
-             FROM bot_evolution_proposals
-             WHERE bot_id = ?
-             ORDER BY (status = 'pending') DESC, created_at DESC
-             LIMIT ?`,
-          )
-          .all(botId, bounded) as unknown as BotEvolutionRow[]);
+    const clauses: string[] = ["bot_id = ?"];
+    const params: Array<string | number> = [botId];
+    if (options?.status) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    if (options?.target) {
+      clauses.push("target = ?");
+      params.push(options.target);
+    }
+    const orderBy = options?.status
+      ? "created_at DESC"
+      : "(status = 'pending') DESC, created_at DESC";
+    const rows = this.db
+      .prepare(
+        `SELECT ${EVO_SELECT_COLS}
+         FROM bot_evolution_proposals
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY ${orderBy}
+         LIMIT ?`,
+      )
+      .all(...params, bounded) as unknown as BotEvolutionRow[];
     return rows.map(mapEvolutionRow);
   }
 
   resolveEvolutionProposal(params: {
     proposalId: string;
-    status: "accepted" | "rejected";
+    status: "accepted" | "rejected" | "superseded";
     decidedByMemberId: string;
     decisionNote?: string | null;
     decidedAt?: string;
+    preApplyMarkdown?: string | null;
+    preApplyExisted?: boolean | null;
+    appliedContentSha256?: string | null;
   }): BotEvolutionProposal | null {
     if (this.closed) return null;
     const decidedAt = params.decidedAt ?? new Date().toISOString();
-    this.db
+    let preApplyExistedCol: number | null = null;
+    if (params.status === "accepted" && typeof params.preApplyExisted === "boolean") {
+      preApplyExistedCol = Number(params.preApplyExisted);
+    }
+    const res = this.db
       .prepare(
         `UPDATE bot_evolution_proposals
-         SET status = ?, decided_by_member_id = ?, decision_note = ?, decided_at = ?
+         SET status = ?,
+             decided_by_member_id = ?,
+             decision_note = ?,
+             decided_at = ?,
+             pre_apply_markdown = ?,
+             pre_apply_existed = ?,
+             applied_content_sha256 = ?
          WHERE proposal_id = ? AND status = 'pending'`,
       )
       .run(
@@ -3635,9 +3727,74 @@ export class BotMemoryStore {
         params.decidedByMemberId,
         params.decisionNote?.trim() || null,
         decidedAt,
+        params.status === "accepted" ? (params.preApplyMarkdown ?? null) : null,
+        preApplyExistedCol,
+        params.status === "accepted" ? (params.appliedContentSha256 ?? null) : null,
         params.proposalId,
       );
+    if (Number(res.changes ?? 0) === 0) {
+      return null;
+    }
     return this.getEvolutionProposal(params.proposalId);
+  }
+
+  rollbackEvolutionProposal(params: {
+    proposalId: string;
+    rolledBackByMemberId: string;
+    decisionNote?: string | null;
+    rolledBackAt?: string;
+  }): BotEvolutionProposal | null {
+    if (this.closed) return null;
+    const rolledBackAt = params.rolledBackAt ?? new Date().toISOString();
+    const noteTrimmed = params.decisionNote?.trim() || null;
+    const res = noteTrimmed
+      ? this.db
+          .prepare(
+            `UPDATE bot_evolution_proposals
+             SET status = 'rolled_back',
+                 rolled_back_at = ?,
+                 rolled_back_by_member_id = ?,
+                 decision_note = ?
+             WHERE proposal_id = ? AND status = 'accepted'`,
+          )
+          .run(rolledBackAt, params.rolledBackByMemberId, noteTrimmed, params.proposalId)
+      : this.db
+          .prepare(
+            `UPDATE bot_evolution_proposals
+             SET status = 'rolled_back',
+                 rolled_back_at = ?,
+                 rolled_back_by_member_id = ?
+             WHERE proposal_id = ? AND status = 'accepted'`,
+          )
+          .run(rolledBackAt, params.rolledBackByMemberId, params.proposalId);
+    if (Number(res.changes ?? 0) === 0) {
+      return null;
+    }
+    return this.getEvolutionProposal(params.proposalId);
+  }
+
+  appendEvolutionAntiPreference(
+    botId: string,
+    target: BotEvolutionTarget,
+    title: string,
+    decisionNote?: string | null,
+    dateIso: string = new Date().toISOString().slice(0, 10),
+  ): { appended: boolean; relPath: string } {
+    const antiPath = "memory/anti-preferences.md";
+    const existingAnti = this.botStore.readArchiveMemory(botId, antiPath)?.content ?? "";
+    const noteSuffix = decisionNote?.trim() ? ` — reason: ${decisionNote.trim()}` : "";
+    const bodyMarker = `Avoid ${target} proposal "${title}"${noteSuffix}`;
+    if (existingAnti.includes(bodyMarker)) {
+      return { appended: false, relPath: antiPath };
+    }
+    const line = `- [${dateIso.slice(0, 10)}] ${bodyMarker}`;
+    const nextAnti =
+      existingAnti.trim().length > 0
+        ? `${existingAnti.trimEnd()}\n${line}\n`
+        : `# Evolution Anti-Preferences\n\n${line}\n`;
+    const saved = this.botStore.writeArchiveMemory(botId, antiPath, nextAnti);
+    this.indexMemoryDoc(botId, saved.relPath, nextAnti, saved.updatedAt);
+    return { appended: true, relPath: saved.relPath };
   }
 
   appendLearnedPreferenceIfNovel(
@@ -4864,8 +5021,7 @@ export class BotMemoryStore {
     const rows = options?.target
       ? (this.db
           .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-                    status, decision_note, decided_by_member_id, created_at, decided_at
+            `SELECT ${EVO_SELECT_COLS}
              FROM bot_evolution_proposals
              WHERE status = 'pending' AND bot_id IN (${placeholders}) AND target = ?
              ORDER BY created_at DESC
@@ -4874,14 +5030,68 @@ export class BotMemoryStore {
           .all(...botIds, options.target, bounded) as unknown as BotEvolutionRow[])
       : (this.db
           .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
-                    status, decision_note, decided_by_member_id, created_at, decided_at
+            `SELECT ${EVO_SELECT_COLS}
              FROM bot_evolution_proposals
              WHERE status = 'pending' AND bot_id IN (${placeholders})
              ORDER BY created_at DESC
              LIMIT ?`,
           )
           .all(...botIds, bounded) as unknown as BotEvolutionRow[]);
+    return rows.map(mapEvolutionRow);
+  }
+
+  listEvolutionHistoryForBots(
+    botIds: readonly string[],
+    options?: {
+      status?: "accepted" | "rejected" | "superseded" | "rolled_back";
+      target?: BotEvolutionTarget;
+      risk?: BotEvolutionRiskTier;
+      from?: string;
+      to?: string;
+      limit?: number;
+    },
+  ): BotEvolutionProposal[] {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 100)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const clauses: string[] = [`bot_id IN (${placeholders})`, `status != 'pending'`];
+    const params: Array<string | number> = [...botIds];
+
+    if (options?.status) {
+      clauses.push(`status = ?`);
+      params.push(options.status);
+    }
+    if (options?.target) {
+      clauses.push(`target = ?`);
+      params.push(options.target);
+    }
+    if (options?.risk) {
+      if (options.risk === "low") {
+        clauses.push(`target = 'knowledge'`);
+      } else if (options.risk === "medium") {
+        clauses.push(`target = 'private_skill'`);
+      } else {
+        clauses.push(`target IN ('user_override', 'agents', 'soul')`);
+      }
+    }
+    if (options?.from) {
+      clauses.push(`COALESCE(decided_at, created_at) >= ?`);
+      params.push(options.from);
+    }
+    if (options?.to) {
+      clauses.push(`COALESCE(decided_at, created_at) <= ?`);
+      params.push(options.to);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT ${EVO_SELECT_COLS}
+         FROM bot_evolution_proposals
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY COALESCE(rolled_back_at, decided_at, created_at) DESC, created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, bounded) as unknown as BotEvolutionRow[];
     return rows.map(mapEvolutionRow);
   }
 

@@ -805,14 +805,47 @@ export class BotStore {
     return { removed, templates: next };
   }
 
-  readSoul(botId: string): string {
+  private readBotRootFileWithMeta(
+    botId: string,
+    filename: "SOUL.md" | "AGENTS.md" | "USER.md",
+  ): { content: string; exists: boolean } {
     const botDir = this.resolveBotDir(botId);
-    const soulPath = path.join(botDir, "SOUL.md");
+    const filePath = assertSubpathInside(botDir, path.join(botDir, filename));
     try {
-      return fs.readFileSync(soulPath, "utf8");
+      const lstat = fs.lstatSync(filePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return { content: "", exists: false };
+      }
+      return { content: fs.readFileSync(filePath, "utf8"), exists: true };
     } catch {
-      return "";
+      return { content: "", exists: false };
     }
+  }
+
+  private deleteBotRootFile(botId: string, filename: "SOUL.md" | "AGENTS.md" | "USER.md"): boolean {
+    const botDir = this.resolveBotDir(botId);
+    const filePath = assertSubpathInside(botDir, path.join(botDir, filename));
+    try {
+      const lstat = fs.lstatSync(filePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new Error(`Refusing non-regular or symlink bot file: ${filePath}`);
+      }
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  readSoulWithMeta(botId: string): { content: string; exists: boolean } {
+    return this.readBotRootFileWithMeta(botId, "SOUL.md");
+  }
+
+  readSoul(botId: string): string {
+    return this.readSoulWithMeta(botId).content;
   }
 
   writeSoul(botId: string, markdown: string): void {
@@ -820,18 +853,12 @@ export class BotStore {
     writeFileAtomicSecure(path.join(botDir, "SOUL.md"), markdown, 0o600);
   }
 
+  deleteSoul(botId: string): boolean {
+    return this.deleteBotRootFile(botId, "SOUL.md");
+  }
+
   readAgents(botId: string): { content: string; exists: boolean } {
-    const botDir = this.resolveBotDir(botId);
-    const agentsPath = path.join(botDir, "AGENTS.md");
-    try {
-      const lstat = fs.lstatSync(agentsPath);
-      if (lstat.isSymbolicLink() || !lstat.isFile()) {
-        return { content: "", exists: false };
-      }
-      return { content: fs.readFileSync(agentsPath, "utf8"), exists: true };
-    } catch {
-      return { content: "", exists: false };
-    }
+    return this.readBotRootFileWithMeta(botId, "AGENTS.md");
   }
 
   writeAgents(botId: string, markdown: string): void {
@@ -839,23 +866,25 @@ export class BotStore {
     writeFileAtomicSecure(path.join(botDir, "AGENTS.md"), markdown, 0o600);
   }
 
+  deleteAgents(botId: string): boolean {
+    return this.deleteBotRootFile(botId, "AGENTS.md");
+  }
+
+  readUserOverrideWithMeta(botId: string): { content: string; exists: boolean } {
+    return this.readBotRootFileWithMeta(botId, "USER.md");
+  }
+
   readUserOverride(botId: string): string {
-    const botDir = this.resolveBotDir(botId);
-    const userPath = path.join(botDir, "USER.md");
-    try {
-      const lstat = fs.lstatSync(userPath);
-      if (lstat.isSymbolicLink() || !lstat.isFile()) {
-        return "";
-      }
-      return fs.readFileSync(userPath, "utf8");
-    } catch {
-      return "";
-    }
+    return this.readUserOverrideWithMeta(botId).content;
   }
 
   writeUserOverride(botId: string, markdown: string): void {
     const botDir = this.ensureBotDir(botId);
     writeFileAtomicSecure(path.join(botDir, "USER.md"), markdown, 0o600);
+  }
+
+  deleteUserOverride(botId: string): boolean {
+    return this.deleteBotRootFile(botId, "USER.md");
   }
 
   private resolveProfilePath(scope: "member" | "team", targetId: string): string {
@@ -1581,6 +1610,33 @@ export class BotStore {
     }
     fs.rmSync(skillDir, { recursive: true, force: true });
     return true;
+  }
+
+  deletePrivateSkillMainFile(botId: string, skillId: string): boolean {
+    const validSkillId = BotIdSchema.parse(skillId);
+    const skillsDir = this.resolveBotSkillsDir(botId);
+    const skillDir = assertSubpathInside(skillsDir, path.join(skillsDir, validSkillId));
+    const skillFile = assertSubpathInside(skillDir, path.join(skillDir, "SKILL.md"));
+    try {
+      const lstat = fs.lstatSync(skillFile);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new Error(`Refusing non-regular or symlink skill file: ${skillFile}`);
+      }
+      fs.unlinkSync(skillFile);
+      try {
+        if (fs.readdirSync(skillDir).length === 0) {
+          fs.rmdirSync(skillDir);
+        }
+      } catch {
+        // Keep dir if non-empty or already removed
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw err;
+    }
   }
 
   private collectSkillSubfiles(skillDir: string, folderName: "references" | "scripts"): string[] {
