@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { formatKnowledgeIndexBlock } from "./bot-knowledge-access.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
@@ -3564,7 +3565,7 @@ export class BotMemoryStore {
     }
     if (patch.resultSummary !== undefined) {
       sets.push("result_summary = ?");
-      args.push(patch.resultSummary ? patch.resultSummary.slice(0, 2000) : null);
+      args.push(settleResultText(patch.resultSummary, { surface: "dispatchRecordSummary" }));
     }
     if (patch.completedAt !== undefined) {
       sets.push("completed_at = ?");

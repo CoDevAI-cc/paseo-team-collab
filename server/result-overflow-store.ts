@@ -1,0 +1,239 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  formatOverflowPointer,
+  isSafeOverflowFileName,
+  OVERFLOW_DIR_NAME,
+  parseOverflowPointer,
+  RESULT_SURFACE_LIMITS,
+  settleResultText,
+} from "../shared/result-settlement.js";
+import { redactSecrets } from "../shared/turn-classifier.js";
+
+const SAFE_SCOPE_KEY_RE = /[^a-zA-Z0-9_-]+/g;
+
+export function resolveResultOverflowDir(botsRootDir: string): string {
+  return path.join(botsRootDir, OVERFLOW_DIR_NAME);
+}
+
+export function buildSafeOverflowFileName(scopeKey: string, redactedContent: string): string {
+  const cleaned = scopeKey
+    .replace(SAFE_SCOPE_KEY_RE, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+  const prefix = cleaned || "result";
+  const hash8 = crypto
+    .createHash("sha256")
+    .update(redactedContent, "utf8")
+    .digest("hex")
+    .slice(0, 8);
+  return `${prefix}-${hash8}.md`;
+}
+
+function resolveContainedFilePath(overflowDir: string, fileName: string): string | null {
+  if (!isSafeOverflowFileName(fileName)) {
+    return null;
+  }
+  const resolvedRoot = path.resolve(overflowDir);
+  const resolvedTarget = path.resolve(resolvedRoot, fileName);
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  if (!resolvedTarget.startsWith(rootPrefix)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+export type WriteResultOverflowResult =
+  | {
+      ok: true;
+      fileName: string;
+      relativePath: string;
+      filePath: string;
+      charLength: number;
+      byteLength: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export function writeResultOverflow(params: {
+  overflowDir: string;
+  scopeKey: string;
+  content: string;
+  alreadyRedacted?: boolean;
+}): WriteResultOverflowResult {
+  let tmpPath: string | null = null;
+  try {
+    const safeContent = params.alreadyRedacted ? params.content : redactSecrets(params.content);
+    const fileName = buildSafeOverflowFileName(params.scopeKey, safeContent);
+    const resolvedDir = path.resolve(params.overflowDir);
+    const filePath = resolveContainedFilePath(resolvedDir, fileName);
+    if (!filePath) {
+      return { ok: false, error: "Resolved overflow path escaped overflow directory." };
+    }
+    fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(resolvedDir, 0o700);
+
+    tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmpPath, safeContent, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, filePath);
+    tmpPath = null;
+    fs.chmodSync(filePath, 0o600);
+
+    return {
+      ok: true,
+      fileName,
+      relativePath: `${OVERFLOW_DIR_NAME}/${fileName}`,
+      filePath,
+      charLength: safeContent.length,
+      byteLength: Buffer.byteLength(safeContent, "utf8"),
+    };
+  } catch (err) {
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup errors
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: msg };
+  }
+}
+
+export function readResultOverflow(overflowDir: string, pointerOrFileName: string): string | null {
+  if (typeof overflowDir !== "string" || !overflowDir.trim()) {
+    return null;
+  }
+  if (typeof pointerOrFileName !== "string" || !pointerOrFileName.trim()) {
+    return null;
+  }
+
+  const parsed = parseOverflowPointer(pointerOrFileName);
+  let candidateFileName: string | null = parsed?.fileName ?? null;
+  if (!candidateFileName) {
+    const trimmed = pointerOrFileName.trim();
+    const prefix = `${OVERFLOW_DIR_NAME}/`;
+    const rawName = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+    candidateFileName = isSafeOverflowFileName(rawName) ? rawName : null;
+  }
+  if (!candidateFileName) {
+    return null;
+  }
+
+  const filePath = resolveContainedFilePath(overflowDir, candidateFileName);
+  if (!filePath) {
+    return null;
+  }
+
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      return null;
+    }
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+export interface SettleDelegationOverflowResult {
+  text: string;
+  fullRedacted: string;
+  overflowFileName: string | null;
+  overflowPath: string | null;
+  overflowDegraded: boolean;
+  originalLength: number;
+}
+
+export function settleDelegationResultWithOverflow(params: {
+  raw: string | null | undefined;
+  scopeKey: string;
+  overflowDir?: string | null;
+  maxChars?: number;
+}): SettleDelegationOverflowResult {
+  const maxChars = params.maxChars ?? RESULT_SURFACE_LIMITS.delegationSummary;
+  const trimmed = typeof params.raw === "string" ? params.raw.trim() : "";
+  if (!trimmed) {
+    return {
+      text: "",
+      fullRedacted: "",
+      overflowFileName: null,
+      overflowPath: null,
+      overflowDegraded: false,
+      originalLength: 0,
+    };
+  }
+
+  const fullRedacted = redactSecrets(trimmed);
+  if (fullRedacted.length <= maxChars) {
+    return {
+      text: fullRedacted,
+      fullRedacted,
+      overflowFileName: null,
+      overflowPath: null,
+      overflowDegraded: false,
+      originalLength: fullRedacted.length,
+    };
+  }
+
+  const overflowDir = typeof params.overflowDir === "string" ? params.overflowDir.trim() : "";
+  if (!overflowDir) {
+    const degradedText =
+      settleResultText(fullRedacted, {
+        surface: "delegationSummary",
+        maxChars,
+        overflowDegraded: true,
+      }) ?? "";
+    return {
+      text: degradedText,
+      fullRedacted,
+      overflowFileName: null,
+      overflowPath: null,
+      overflowDegraded: true,
+      originalLength: fullRedacted.length,
+    };
+  }
+
+  const writeRes = writeResultOverflow({
+    overflowDir,
+    scopeKey: params.scopeKey,
+    content: fullRedacted,
+    alreadyRedacted: true,
+  });
+  if (!writeRes.ok) {
+    const degradedText =
+      settleResultText(fullRedacted, {
+        surface: "delegationSummary",
+        maxChars,
+        overflowDegraded: true,
+      }) ?? "";
+    return {
+      text: degradedText,
+      fullRedacted,
+      overflowFileName: null,
+      overflowPath: null,
+      overflowDegraded: true,
+      originalLength: fullRedacted.length,
+    };
+  }
+
+  const pointer = formatOverflowPointer(writeRes.fileName, fullRedacted.length);
+  const settledText =
+    settleResultText(fullRedacted, {
+      surface: "delegationSummary",
+      maxChars,
+      overflowPointer: pointer,
+    }) ?? "";
+  return {
+    text: settledText,
+    fullRedacted,
+    overflowFileName: writeRes.fileName,
+    overflowPath: writeRes.filePath,
+    overflowDegraded: false,
+    originalLength: fullRedacted.length,
+  };
+}

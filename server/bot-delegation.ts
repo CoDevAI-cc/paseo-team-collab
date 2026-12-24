@@ -68,11 +68,17 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { PermissionRequestLike } from "../shared/permission-view.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
+import {
+  resolveResultOverflowDir,
+  settleDelegationResultWithOverflow,
+  type SettleDelegationOverflowResult,
+} from "./result-overflow-store.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
 import {
@@ -99,6 +105,7 @@ export interface BotDelegationCoordinatorOptions {
   botNotifier?: BotNotifier;
   modelRouter?: ModelRouter;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  overflowDir?: string;
   planGateTimeoutMs?: number;
   daemonStartedAtMs?: number;
   getHostId: () => string;
@@ -130,7 +137,6 @@ interface SyncWaiterEntry {
 const DEFAULT_SYNC_TIMEOUT_SEC = 60;
 const MIN_SYNC_TIMEOUT_SEC = 5;
 const MAX_SYNC_TIMEOUT_SEC = 120;
-const MAX_RESULT_SUMMARY_CHARS = 6000;
 const PLAN_GATE_MAX_REVISES = 2;
 const DEFAULT_PLAN_GATE_TIMEOUT_MS = 120_000;
 const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
@@ -162,13 +168,7 @@ function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
 }
 
 function sanitizeSummary(raw: string | null | undefined): string {
-  const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed) return "";
-  const cleaned = redactSecrets(trimmed);
-  if (cleaned.length <= MAX_RESULT_SUMMARY_CHARS) {
-    return cleaned;
-  }
-  return `${cleaned.slice(0, MAX_RESULT_SUMMARY_CHARS - 16)}\n...[truncated]`;
+  return settleResultText(raw, { surface: "delegationSummary" }) ?? "";
 }
 
 const TERMINAL_BACKGROUND_WORK_STATUSES = new Set([
@@ -216,6 +216,7 @@ export class BotDelegationCoordinator {
   private readonly botNotifier?: BotNotifier;
   private readonly modelRouter?: ModelRouter;
   private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  private readonly overflowDirOverride?: string;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
 
@@ -264,6 +265,7 @@ export class BotDelegationCoordinator {
     this.botNotifier = options.botNotifier;
     this.modelRouter = options.modelRouter;
     this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
+    this.overflowDirOverride = options.overflowDir;
     this.planGateTimeoutMs = Math.max(
       20,
       options.planGateTimeoutMs ?? DEFAULT_PLAN_GATE_TIMEOUT_MS,
@@ -273,6 +275,28 @@ export class BotDelegationCoordinator {
     this.getRosterMembers = options.getRosterMembers;
     this.botTaskService?.setBotTaskTurnMutatedHook((agentId, taskId) => {
       this.recordTurnMutatedTask(agentId, taskId);
+    });
+  }
+
+  private resolveOverflowDir(): string | null {
+    if (this.overflowDirOverride?.trim()) {
+      return this.overflowDirOverride.trim();
+    }
+    const botsRootDir = (this.botStore as { botsRootDir?: unknown }).botsRootDir;
+    if (typeof botsRootDir === "string" && botsRootDir.trim()) {
+      return resolveResultOverflowDir(botsRootDir.trim());
+    }
+    return null;
+  }
+
+  private settleDelegationSummary(
+    raw: string | null | undefined,
+    delegationId: string,
+  ): SettleDelegationOverflowResult {
+    return settleDelegationResultWithOverflow({
+      raw,
+      scopeKey: delegationId,
+      overflowDir: this.resolveOverflowDir(),
     });
   }
 
@@ -2290,9 +2314,10 @@ export class BotDelegationCoordinator {
         const text = slice
           .map((d) => {
             const verdictTag = d.verdict ? ` [${d.verdict.toUpperCase()}]` : "";
-            const snippet = d.resultSummary
-              ? ` | result: ${d.resultSummary.replace(/\s+/g, " ").slice(0, 140)}`
-              : "";
+            const snippetText = settleResultText(d.resultSummary, {
+              surface: "delegationListSnippet",
+            });
+            const snippet = snippetText ? ` | result: ${snippetText}` : "";
             return `- ${d.delegationId} [${d.status}]${verdictTag} ${d.botName} (${d.botId}): ${d.taskSummary}${snippet}`;
           })
           .join("\n");
@@ -2905,7 +2930,8 @@ export class BotDelegationCoordinator {
     if (del.resultSummary?.trim()) {
       failParts.push(`Last progress:\n${del.resultSummary.trim()}`);
     }
-    const failSummary = sanitizeSummary(failParts.join("\n\n")) || failParts[0];
+    const failSummary =
+      this.settleDelegationSummary(failParts.join("\n\n"), del.delegationId).text || failParts[0];
     this.memoryStore.updateDelegationStatus(del.delegationId, {
       status: "failed",
       verdict: null,
@@ -3131,11 +3157,12 @@ export class BotDelegationCoordinator {
         const updatedMs = Date.parse(del.updatedAt);
 
         if (botMissingOrArchived) {
-          const summary = sanitizeSummary(
+          const summary = this.settleDelegationSummary(
             del.resultSummary?.trim()
               ? `Delegated bot thread was archived or missing during sweep.\n\nLast progress:\n${del.resultSummary.trim()}`
               : "Delegated bot thread was archived or missing during sweep.",
-          );
+            del.delegationId,
+          ).text;
           await this.settleDelegationFromSweep(del, "failed", summary, nowIso, paseo);
           settled += 1;
           continue;
@@ -3154,7 +3181,7 @@ export class BotDelegationCoordinator {
           await this.settleDelegationFromSweep(
             del,
             "completed",
-            sanitizeSummary(lines.join("\n")),
+            this.settleDelegationSummary(lines.join("\n"), del.delegationId).text,
             nowIso,
             paseo,
           );
@@ -3234,7 +3261,7 @@ export class BotDelegationCoordinator {
             await this.settleDelegationFromSweep(
               del,
               "failed",
-              sanitizeSummary(lines.join("\n")),
+              this.settleDelegationSummary(lines.join("\n"), del.delegationId).text,
               nowIso,
               paseo,
             );
@@ -3264,7 +3291,7 @@ export class BotDelegationCoordinator {
           await this.settleDelegationFromSweep(
             del,
             "failed",
-            sanitizeSummary(lines.join("\n")),
+            this.settleDelegationSummary(lines.join("\n"), del.delegationId).text,
             nowIso,
             paseo,
           );
@@ -3551,7 +3578,7 @@ export class BotDelegationCoordinator {
     const bot = this.botStore.getBot(del.botId);
     const nowIso = new Date().toISOString();
     if (params.asksUser || params.stopKind === "asks_user") {
-      const note = sanitizeSummary(params.resultText);
+      const note = this.settleDelegationSummary(params.resultText, del.delegationId).text;
       this.memoryStore.updateDelegationStatus(del.delegationId, {
         status: "needs_input",
         resultSummary: note || del.resultSummary,
@@ -3597,7 +3624,9 @@ export class BotDelegationCoordinator {
         const pausedChild = activeChildren.find(
           (child) => child.status === "waiting_permission" || child.status === "needs_input",
         );
-        const partialSummary = sanitizeSummary(params.resultText) || del.resultSummary;
+        const partialSummary =
+          this.settleDelegationSummary(params.resultText, del.delegationId).text ||
+          del.resultSummary;
         let nextPendingStatus: BotDelegationStatus = del.status;
         if (pausedChild) {
           nextPendingStatus = pausedChild.status;
@@ -3632,7 +3661,8 @@ export class BotDelegationCoordinator {
     }
     this.suspendedNativeChildrenByDelegation.delete(del.delegationId);
     const rawSummary = params.resultText?.trim() ? params.resultText : params.errorMessage;
-    const summary = sanitizeSummary(rawSummary) || null;
+    const settledSummaryRes = this.settleDelegationSummary(rawSummary, del.delegationId);
+    const summary = settledSummaryRes.text || null;
     const callerSnap = params.paseo?.agents?.ref?.(del.callerAgentId)?.current?.() as
       | { metadata?: unknown }
       | null
@@ -3644,7 +3674,9 @@ export class BotDelegationCoordinator {
       attachedRole ?? (bot ? resolveBotDefaultAttachmentRole(bot) : "collaborator");
     const shouldParseVerdict =
       nextStatus === "completed" && (del.intent !== "task" || effectiveRole === "approver");
-    const verdict = shouldParseVerdict ? parseBotReviewVerdict(summary) : null;
+    const verdict = shouldParseVerdict
+      ? parseBotReviewVerdict(settledSummaryRes.fullRedacted || null)
+      : null;
     this.memoryStore.updateDelegationStatus(del.delegationId, {
       status: nextStatus,
       verdict,
@@ -4419,8 +4451,10 @@ export class BotDelegationCoordinator {
           }
           const nextCount = prevCount + 1;
           this.planGateReviseCountByAgent.set(params.agent.id, nextCount);
-          const feedback = sanitizeSummary(settled.resultSummary) || "Please revise the plan.";
-          const denyMessage = `[Plan Gate · ${approverBot.name} · REVISE ${nextCount}/${PLAN_GATE_MAX_REVISES}] ${feedback.slice(0, 1200)}`;
+          const feedback =
+            settleResultText(settled.resultSummary, { surface: "dispatchCallbackSummary" }) ||
+            "Please revise the plan.";
+          const denyMessage = `[Plan Gate · ${approverBot.name} · REVISE ${nextCount}/${PLAN_GATE_MAX_REVISES}] ${feedback}`;
           this.markPlanGateResponded(requestId);
           try {
             await agentRef.respondToPermission({

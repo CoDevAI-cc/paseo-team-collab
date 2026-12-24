@@ -89,6 +89,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { isManagedBotDirectory, normalizeHubBaseUrl } from "../shared/bots.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import {
   extractMessageText,
   readTimelineEntries,
@@ -316,12 +317,14 @@ export function formatSettledTriggerRunSummary(
   detail?: string | null,
   source: BotTriggerSource = "schedule",
 ): string {
-  const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
+  const cleaned = settleResultText(detail, { surface: "triggerRunSummary" }) ?? "";
   const label = source === "manual" ? "Manual run" : "Scheduled run";
   const prefix = `${label} '${scheduleName}' · ${status}`;
-  return cleaned
-    ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
-    : truncateCodePoints(prefix, 400);
+  return (
+    settleResultText(cleaned ? `${prefix}: ${cleaned}` : prefix, {
+      surface: "triggerRunSummary",
+    }) ?? prefix
+  );
 }
 
 function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): string {
@@ -8304,6 +8307,8 @@ export class BotRuntime {
     }
     const filesList = (params.changedFiles ?? []).slice(0, 8);
     const workspaceId = params.workspaceId ?? dispatch.workspaceId;
+    const settledCallbackSummary =
+      settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? "(no summary)";
     const lines = [
       "[Dispatched Agent Result]",
       `Dispatch ID: ${dispatch.dispatchId}`,
@@ -8313,7 +8318,7 @@ export class BotRuntime {
       `Status: ${nextStatus}`,
       ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
       ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
-      `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
+      `Summary:\n${settledCallbackSummary}`,
     ];
     const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
     if (callbackTarget.kind === "missing") {
@@ -8325,7 +8330,9 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "failed",
-          summary: errMsg.slice(0, 240),
+          summary:
+            settleResultText(errMsg, { surface: "triggerEventSummary" }) ??
+            "Dispatch callback missing source thread",
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         },
@@ -8353,10 +8360,13 @@ export class BotRuntime {
         source: "event",
         triggerId,
         status: "queued",
-        summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
-          0,
-          240,
-        ),
+        summary:
+          settleResultText(
+            `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`,
+            {
+              surface: "triggerEventSummary",
+            },
+          ) ?? "",
         threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,
@@ -8370,7 +8380,7 @@ export class BotRuntime {
         source: "event",
         triggerId,
         status: "failed",
-        summary: errMsg.slice(0, 240),
+        summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
         threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,

@@ -66,6 +66,7 @@ import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
 import { createProviderModeCapabilitiesReader } from "./shared/bot-model-picker.js";
+import { resolveResultText } from "./shared/result-settlement.js";
 import {
   appearanceSettings,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
@@ -4536,7 +4537,7 @@ export default function contribute(
               outcomeKind,
               stopKind: classification.stopKind,
               asksUser: classification.asksUser,
-              resultText: artifacts.assistantText || artifacts.resultSummary,
+              resultText: resolveResultText(artifacts),
               errorMessage: outcomeErrorMessage,
               turnId: turnId ?? null,
               turnStartedAtMs: recordedStartMs ?? null,
@@ -4551,7 +4552,7 @@ export default function contribute(
                 stopKind: classification.stopKind,
                 asksUser: classification.asksUser,
                 promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
-                resultSummary: artifacts.assistantText || artifacts.resultSummary,
+                resultSummary: resolveResultText(artifacts),
                 errorMessage: outcomeErrorMessage,
               });
             } catch (error) {
@@ -4708,7 +4709,7 @@ export default function contribute(
             outcomeKind,
             stopKind: classification.stopKind,
             asksUser: classification.asksUser,
-            resultSummary: artifacts.resultSummary || artifacts.assistantText,
+            resultSummary: resolveResultText(artifacts),
             errorMessage: outcomeErrorMessage,
             prUrl: artifacts.prUrl,
             changedFiles: artifacts.changedFiles?.files ?? [],
@@ -4757,7 +4758,7 @@ export default function contribute(
             outcomeKind,
             stopKind: classification.stopKind,
             errorMessage: outcomeErrorMessage,
-            resultSummary: artifacts.resultSummary || artifacts.assistantText,
+            resultSummary: resolveResultText(artifacts),
             metadata: snapMetadata ?? agent.metadata,
             provider: effectiveRoutingProvider,
             relayedAfterTurn,

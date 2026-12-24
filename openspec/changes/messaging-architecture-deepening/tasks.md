@@ -11,13 +11,13 @@
 
 ## Wave 1 PR-A — `#1` Result-settlement pipeline 收拢（零 schema 改动）
 
-- [ ] 新增 `shared/result-settlement.ts`（唯一优先级、命名上限常量、脱敏前置格式化、溢出指针编解码，纯函数、Hermes 安全）
-- [ ] 新增 `server/result-overflow-store.ts`（`0o700`/`0o600` 原子落盘、防穿越回读、失败优雅降级）
-- [ ] 收拢 5 处调用点：`shared/turn-classifier.ts`、`index.server.ts`、`server/bot-runtime.ts`、`server/bot-delegation.ts`、`server/bot-memory.ts`
-- [ ] 委派终态在截断前从完整脱敏文本解析 `VERDICT:` 行
-- [ ] 核查 `docs/`、`README.md`、`OVERVIEW.md` 是否引用过期截断上限
-- [ ] 新增定向单测覆盖优先级、Markdown 保留、全量脱敏、溢出往返、路径穿越、降级与 `v15` 零变更断言
-- [ ] 通过完整验证门禁（`typecheck`、`lint`、`format:check`、`test:agent`、`vite build`、`pack:check`）
+- [x] 新增 `shared/result-settlement.ts`（唯一优先级、命名上限常量、脱敏前置格式化、溢出指针编解码，纯函数、Hermes 安全）
+- [x] 新增 `server/result-overflow-store.ts`（`0o700`/`0o600` 原子落盘、防穿越回读、失败优雅降级）
+- [x] 收拢 5 处调用点：`shared/turn-classifier.ts`、`index.server.ts`、`server/bot-runtime.ts`、`server/bot-delegation.ts`、`server/bot-memory.ts`
+- [x] 委派终态在截断前从完整脱敏文本解析 `VERDICT:` 行
+- [x] 核查 `docs/`、`README.md`、`OVERVIEW.md` 是否引用过期截断上限
+- [x] 新增定向单测覆盖优先级、Markdown 保留、全量脱敏、溢出往返、路径穿越、降级与 `v15` 零变更断言
+- [x] 通过完整验证门禁（`typecheck`、`lint`、`format:check`、`test:agent`、`vite build`、`pack:check`）
 
 ## Wave 2 PR-B — `#2` Callback delivery outbox（v15 -> v16 高危迁移）
 
