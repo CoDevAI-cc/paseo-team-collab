@@ -149,6 +149,7 @@ export function BotKnowledgePanel({
   const [resetNonce, setResetNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [promoteProposal, setPromoteProposal] = useState<BotEvolutionProposal | null>(null);
+  const [hubPromotableExpanded, setHubPromotableExpanded] = useState(false);
   const [movingDoc, setMovingDoc] = useState<{
     fromScope: BotKnowledgeScope;
     fromScopeId: string | null;
@@ -196,6 +197,7 @@ export function BotKnowledgePanel({
       setDocContent("");
       setViewingDoc(null);
       setPromoteProposal(null);
+      setHubPromotableExpanded(false);
       setMovingDoc(null);
       setResetNonce((n) => n + 1);
     }
@@ -668,24 +670,40 @@ export function BotKnowledgePanel({
             { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
           ]}
         >
-          <Text style={[styles.sectionSubTitle, { color: theme.colors.foreground }]}>
-            {t("bots.hubPromotableSectionTitle", { count: promotableKnowledgeProposals.length })}
-          </Text>
-          {promotableKnowledgeProposals.map((proposal) => (
-            <EvolutionProposalItem
-              key={proposal.proposalId}
-              theme={theme}
-              proposal={proposal}
-              canEdit={canEdit}
-              busy={busy}
-              onPromoteToHub={(item) => {
-                const full = promotableKnowledgeProposals.find(
-                  (p) => p.proposalId === item.proposalId,
-                );
-                if (full) setPromoteProposal(full);
-              }}
+          <Pressable
+            testID="hub-promotable-knowledge-toggle"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: hubPromotableExpanded }}
+            hitSlop={4}
+            onPress={() => setHubPromotableExpanded((prev) => !prev)}
+            style={styles.collapsibleHeader}
+          >
+            <Icon
+              name={hubPromotableExpanded ? "ChevronDown" : "ChevronRight"}
+              size={13}
+              color={theme.colors.foregroundMuted}
             />
-          ))}
+            <Text style={[styles.sectionSubTitle, { color: theme.colors.foreground, flex: 1 }]}>
+              {t("bots.hubPromotableSectionTitle", { count: promotableKnowledgeProposals.length })}
+            </Text>
+          </Pressable>
+          {hubPromotableExpanded
+            ? promotableKnowledgeProposals.map((proposal) => (
+                <EvolutionProposalItem
+                  key={proposal.proposalId}
+                  theme={theme}
+                  proposal={proposal}
+                  canEdit={canEdit}
+                  busy={busy}
+                  onPromoteToHub={(item) => {
+                    const full = promotableKnowledgeProposals.find(
+                      (p) => p.proposalId === item.proposalId,
+                    );
+                    if (full) setPromoteProposal(full);
+                  }}
+                />
+              ))
+            : null}
         </View>
       ) : null}
 
@@ -1350,6 +1368,12 @@ const styles = StyleSheet.create({
   switchRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   noticeBox: { borderWidth: 1, borderRadius: 8, padding: 8 },
   inlineHeader: { flexDirection: "row", alignItems: "center", gap: 6 },
+  collapsibleHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 2,
+  },
   list: { gap: 8 },
   docItem: { gap: 6 },
   docRow: {
