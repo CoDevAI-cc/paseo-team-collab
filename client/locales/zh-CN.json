@@ -351,7 +351,7 @@
     "claimLabel": "认领"
   },
   "slash": {
-    "iamDescription": "绑定或清除当前工作区的 Git 提交身份",
+    "iamDescription": "绑定或清除当前工作区的 Git 提交身份（已有默认成员时，切换本地身份请前往设置）",
     "iamHint": "[member-id | clear]",
     "handoffDescription": "打开交接面板，或将工作区交接给成员与职能团队",
     "handoffHint": "[@member | @team:<slug>] [说明]",

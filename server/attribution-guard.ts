@@ -114,6 +114,9 @@ export interface InlineGitAuthorOverrides {
   configUserEmail?: string;
   authorFlagName?: string;
   authorFlagEmail?: string;
+  forbiddenConfigEnvVars?: string[];
+  forbiddenConfigOverrides?: string[];
+  mutatedConfigKeys?: string[];
 }
 
 export interface ProtectedGitWriteInspection {
@@ -707,6 +710,149 @@ function isGitHubHostName(hostname: string | null | undefined): boolean {
   return bare === "github.com" || bare.endsWith(".github.com");
 }
 
+function pushUniqueOverride(list: string[] | undefined, value: string): string[] {
+  const next = list ? [...list] : [];
+  if (!next.includes(value)) {
+    next.push(value);
+  }
+  return next;
+}
+
+const GIT_CONFIG_READONLY_FLAGS = new Set([
+  "--get",
+  "--get-all",
+  "--get-regexp",
+  "--get-urlmatch",
+  "-l",
+  "--list",
+  "--get-color",
+  "--get-colorbool",
+  "-h",
+  "--help",
+]);
+
+const GIT_CONFIG_FLAGS_WITH_VALUE = new Set([
+  "-f",
+  "--file",
+  "--blob",
+  "--type",
+  "--default",
+  "--expiry-date",
+  "--value",
+  "--comment",
+]);
+
+const GIT_CONFIG_WRITE_FLAGS = new Set([
+  "--add",
+  "--replace-all",
+  "--unset",
+  "--unset-all",
+  "--remove-section",
+  "--rename-section",
+  "-e",
+  "--edit",
+]);
+
+function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
+  const key = rawKey.trim().toLowerCase();
+  if (!key) return false;
+  return (
+    key === "user" ||
+    key === "user.name" ||
+    key === "user.email" ||
+    key.startsWith("user.") ||
+    key === "include" ||
+    key.startsWith("include.") ||
+    key.startsWith("includeif.") ||
+    key === "credential" ||
+    key.startsWith("credential.") ||
+    key === "extensions.worktreeconfig" ||
+    key === "core.sshcommand"
+  );
+}
+
+function inspectGitConfigMutation(
+  subArgs: readonly string[],
+  inlineOverrides: InlineGitAuthorOverrides,
+): void {
+  let hasWriteFlag = false;
+  let hasEditFlag = false;
+  let endOfFlags = false;
+  const positional: string[] = [];
+
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const a = subArgs[i];
+    if (!endOfFlags && a === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && a.startsWith("-")) {
+      const flagName = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+      if (GIT_CONFIG_READONLY_FLAGS.has(flagName)) {
+        return;
+      }
+      if (GIT_CONFIG_WRITE_FLAGS.has(flagName)) {
+        hasWriteFlag = true;
+        if (flagName === "-e" || flagName === "--edit") {
+          hasEditFlag = true;
+        }
+      }
+      if (!a.includes("=") && GIT_CONFIG_FLAGS_WITH_VALUE.has(flagName)) {
+        i += 1;
+      }
+      continue;
+    }
+    positional.push(a);
+  }
+
+  if (hasEditFlag) {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+      inlineOverrides.mutatedConfigKeys,
+      "--edit",
+    );
+    return;
+  }
+
+  if (positional.length === 0) {
+    return;
+  }
+
+  let keyIdx = 0;
+  let isModernWriteSubcmd = false;
+  const firstLower = positional[0].toLowerCase();
+  if (firstLower === "get" || firstLower === "list") {
+    return;
+  }
+  if (
+    firstLower === "set" ||
+    firstLower === "unset" ||
+    firstLower === "remove-section" ||
+    firstLower === "rename-section"
+  ) {
+    isModernWriteSubcmd = true;
+    keyIdx = 1;
+  } else if (firstLower === "edit") {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+      inlineOverrides.mutatedConfigKeys,
+      "edit",
+    );
+    return;
+  }
+
+  const remaining = positional.slice(keyIdx);
+  if (remaining.length === 0) {
+    return;
+  }
+  const isWrite = hasWriteFlag || isModernWriteSubcmd || remaining.length >= 2;
+  if (!isWrite) {
+    return;
+  }
+  const key = remaining[0].trim().toLowerCase();
+  if (isSensitiveGitIdentityConfigKey(key)) {
+    inlineOverrides.mutatedConfigKeys = pushUniqueOverride(inlineOverrides.mutatedConfigKeys, key);
+  }
+}
+
 function recordEnvAssignment(
   token: string,
   inlineOverrides: InlineGitAuthorOverrides,
@@ -720,7 +866,12 @@ function recordEnvAssignment(
   else if (key === "GIT_AUTHOR_EMAIL") inlineOverrides.authorEmail = val;
   else if (key === "GIT_COMMITTER_NAME") inlineOverrides.committerName = val;
   else if (key === "GIT_COMMITTER_EMAIL") inlineOverrides.committerEmail = val;
-  else if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST") {
+  else if (key === "GIT_CONFIG" || key.startsWith("GIT_CONFIG_")) {
+    inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
+      inlineOverrides.forbiddenConfigEnvVars,
+      key,
+    );
+  } else if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST") {
     const host = normalizeHostnameToken(val);
     if (host && !explicitHosts.includes(host)) {
       explicitHosts.push(host);
@@ -746,12 +897,22 @@ function parseGitAuthorFlagValue(raw: string, inlineOverrides: InlineGitAuthorOv
 }
 
 function parseGitConfigOverrideArg(raw: string, inlineOverrides: InlineGitAuthorOverrides): void {
-  const eqIdx = raw.indexOf("=");
-  if (eqIdx <= 0) return;
-  const key = raw.slice(0, eqIdx).trim().toLowerCase();
-  const val = raw.slice(eqIdx + 1);
-  if (key === "user.name") inlineOverrides.configUserName = val;
-  else if (key === "user.email") inlineOverrides.configUserEmail = val;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  const eqIdx = trimmed.indexOf("=");
+  const key = (eqIdx > 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().toLowerCase();
+  if (eqIdx > 0 && key === "user.name") {
+    inlineOverrides.configUserName = trimmed.slice(eqIdx + 1);
+    return;
+  }
+  if (eqIdx > 0 && key === "user.email") {
+    inlineOverrides.configUserEmail = trimmed.slice(eqIdx + 1);
+    return;
+  }
+  inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+    inlineOverrides.forbiddenConfigOverrides,
+    key || trimmed,
+  );
 }
 
 function mergeProtectedGitWriteInspection(
@@ -770,7 +931,37 @@ function mergeProtectedGitWriteInspection(
   for (const host of source.explicitHosts) {
     if (!target.explicitHosts.includes(host)) target.explicitHosts.push(host);
   }
-  Object.assign(target.inlineOverrides, source.inlineOverrides);
+  const {
+    forbiddenConfigEnvVars: srcEnvVars,
+    forbiddenConfigOverrides: srcOverrides,
+    mutatedConfigKeys: srcMutatedKeys,
+    ...scalarOverrides
+  } = source.inlineOverrides;
+  Object.assign(target.inlineOverrides, scalarOverrides);
+  if (srcEnvVars) {
+    for (const v of srcEnvVars) {
+      target.inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
+        target.inlineOverrides.forbiddenConfigEnvVars,
+        v,
+      );
+    }
+  }
+  if (srcOverrides) {
+    for (const v of srcOverrides) {
+      target.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        target.inlineOverrides.forbiddenConfigOverrides,
+        v,
+      );
+    }
+  }
+  if (srcMutatedKeys) {
+    for (const v of srcMutatedKeys) {
+      target.inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
+        target.inlineOverrides.mutatedConfigKeys,
+        v,
+      );
+    }
+  }
 }
 
 function isMutatingGtApiCommand(args: readonly string[]): boolean {
@@ -1004,6 +1195,21 @@ export function inspectProtectedGitWriteCommand(
           parseGitConfigOverrideArg(a.slice(2), result.inlineOverrides);
           continue;
         }
+        if (a === "--config-env" && i + 1 < args.length) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            `--config-env=${args[i + 1]}`,
+          );
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("--config-env=")) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            a,
+          );
+          continue;
+        }
         if (GIT_FLAGS_WITH_VALUE.has(a)) {
           i += 1;
           continue;
@@ -1015,7 +1221,10 @@ export function inspectProtectedGitWriteCommand(
         subcmdIdx = i;
         break;
       }
-      if (subcmd === "commit" || subcmd === "push") {
+      if (subcmd === "config") {
+        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
+        inspectGitConfigMutation(subArgs, result.inlineOverrides);
+      } else if (subcmd === "commit" || subcmd === "push") {
         result.isProtected = true;
         if (subcmd === "commit") result.hasGitCommit = true;
         if (subcmd === "push") result.hasGitPush = true;
@@ -1483,6 +1692,9 @@ export interface HandoffWorkspaceInput {
   fromOwnerId?: string | null;
   fromOwnerName?: string | null;
   fromTeamId?: string | null;
+  actorMemberId?: string | null;
+  handoffFromMemberId?: string | null;
+  confirmed?: boolean;
   expectedHandoffId?: string | null;
   currentHandoffId?: string | null;
   interruptRunning?: boolean;
@@ -2641,6 +2853,18 @@ export class AttributionGuard {
       if (!targetId) {
         throw new Error("targetMemberId is required when targetKind is 'member'");
       }
+      if (previousOwner?.kind === "member" && targetId !== previousOwner.id) {
+        const actorMemberId = input.actorMemberId?.trim() || null;
+        const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
+        const isOwnerActor = actorMemberId === previousOwner.id;
+        const isConfirmedHandoff =
+          handoffFromMemberId === previousOwner.id && input.confirmed === true;
+        if (!isOwnerActor && !isConfirmedHandoff) {
+          throw new Error(
+            `Workspace '${input.workspaceId}' is already owned by @${previousOwner.id}; refusing cross-member handoff to @${targetId}. Only @${previousOwner.id} can hand it off to another member, or pass handoffFromMemberId="${previousOwner.id}" with confirmed=true.`,
+          );
+        }
+      }
       if (targetId === SYSTEM_BOT_MEMBER_ID) {
         nextOwner = createSystemBotOwnerMetadata(assignedAt);
       } else {
@@ -3743,6 +3967,15 @@ export class AttributionGuard {
     overrides: InlineGitAuthorOverrides,
     member: TeamMemberProfile,
   ): string | null {
+    if (overrides.forbiddenConfigEnvVars && overrides.forbiddenConfigEnvVars.length > 0) {
+      return `forbidden Git config env var(s): ${overrides.forbiddenConfigEnvVars.join(", ")}`;
+    }
+    if (overrides.forbiddenConfigOverrides && overrides.forbiddenConfigOverrides.length > 0) {
+      return `forbidden Git -c/--config-env override(s): ${overrides.forbiddenConfigOverrides.join(", ")}`;
+    }
+    if (overrides.mutatedConfigKeys && overrides.mutatedConfigKeys.length > 0) {
+      return `compound git config mutation with write: ${overrides.mutatedConfigKeys.join(", ")}`;
+    }
     const expectedName = member.name.trim();
     const expectedEmail = member.email.trim().toLowerCase();
     const namePairs: Array<[string, string | undefined]> = [

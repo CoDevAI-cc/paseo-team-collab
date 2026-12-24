@@ -2645,6 +2645,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         targetKind: z.enum(["member", "team"]),
         targetMemberId: z.string().trim().min(1).optional(),
         targetTeamSlug: z.string().trim().min(1).optional(),
+        handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
         note: z.string().trim().max(500).optional(),
         taskId: BotTaskIdSchema.optional(),
         interruptRunning: z.boolean().default(false),
@@ -2681,6 +2682,24 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
         const { wsLike } = resolvedWs;
+        const previousOwner = parseWorkspaceOwnerMetadata(wsLike.metadata);
+        const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
+        if (
+          input.targetKind === "member" &&
+          previousOwner?.kind === "member" &&
+          input.targetMemberId !== previousOwner.id
+        ) {
+          const isOwnerActor = triggeredBy === previousOwner.id;
+          const isConfirmedHandoff =
+            explicitHandoffFrom === previousOwner.id && input.confirmed === true;
+          if (!isOwnerActor && !isConfirmedHandoff) {
+            return {
+              text: `Refusing to hand off workspace '${input.workspaceId}' owned by @${previousOwner.id} to @${input.targetMemberId}: bot_handoff_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}) or explicit handoffFromMemberId === '${previousOwner.id}' with confirmed=true.`,
+              isError: true,
+            };
+          }
+        }
 
         const sharedExecutor =
           executeWorkspaceHandoff ??
@@ -2698,18 +2717,29 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : null);
 
         if (sharedExecutor) {
-          const execRes = await sharedExecutor(
-            {
-              workspaceId: input.workspaceId,
-              targetKind: input.targetKind,
-              targetMemberId: input.targetMemberId ?? null,
-              targetTeamId: input.targetTeamSlug ?? null,
-              note: input.note ?? null,
-              interruptRunning: input.interruptRunning,
-              actorBot: { id: liveBot.id, name: liveBot.name },
-            },
-            context.paseo,
-          );
+          let execRes: Awaited<ReturnType<typeof runSharedWorkspaceHandoff>>;
+          try {
+            execRes = await sharedExecutor(
+              {
+                workspaceId: input.workspaceId,
+                targetKind: input.targetKind,
+                targetMemberId: input.targetMemberId ?? null,
+                targetTeamId: input.targetTeamSlug ?? null,
+                note: input.note ?? null,
+                actorMemberId: triggeredBy,
+                handoffFromMemberId: explicitHandoffFrom,
+                confirmed: input.confirmed,
+                interruptRunning: input.interruptRunning,
+                actorBot: { id: liveBot.id, name: liveBot.name },
+              },
+              context.paseo,
+            );
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
           if (!execRes.ok) {
             return {
               text: `Handoff blocked: ${execRes.conflict?.message ?? "running agents or lock conflict"}`,
@@ -2753,28 +2783,38 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
         }
 
-        const previousOwner = parseWorkspaceOwnerMetadata(wsLike.metadata);
         const preservedFromOwnerId =
           previousOwner?.id && !previousOwner.id.startsWith("bot:") ? previousOwner.id : null;
         const preservedFromOwnerName = preservedFromOwnerId
           ? (previousOwner?.name ?? preservedFromOwnerId)
           : null;
         const handoffId = `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-        const guardRes = await attributionGuard.handoffWorkspace(
-          {
-            workspaceId: input.workspaceId,
-            targetKind: input.targetKind,
-            targetMemberId: input.targetMemberId ?? null,
-            targetTeamId: input.targetTeamSlug ?? null,
-            status: "handed_off",
-            handoffId,
-            fromOwnerId: preservedFromOwnerId,
-            fromOwnerName: preservedFromOwnerName,
-            fromTeamId: liveBot.teamSlug ?? null,
-            interruptRunning: input.interruptRunning,
-          },
-          context.paseo,
-        );
+        let guardRes: Awaited<ReturnType<AttributionGuard["handoffWorkspace"]>>;
+        try {
+          guardRes = await attributionGuard.handoffWorkspace(
+            {
+              workspaceId: input.workspaceId,
+              targetKind: input.targetKind,
+              targetMemberId: input.targetMemberId ?? null,
+              targetTeamId: input.targetTeamSlug ?? null,
+              status: "handed_off",
+              handoffId,
+              fromOwnerId: preservedFromOwnerId,
+              fromOwnerName: preservedFromOwnerName,
+              fromTeamId: liveBot.teamSlug ?? null,
+              actorMemberId: triggeredBy,
+              handoffFromMemberId: explicitHandoffFrom,
+              confirmed: input.confirmed,
+              interruptRunning: input.interruptRunning,
+            },
+            context.paseo,
+          );
+        } catch (err) {
+          return {
+            text: err instanceof Error ? err.message : String(err),
+            isError: true,
+          };
+        }
         if (!guardRes.ok) {
           return {
             text: `Handoff blocked: ${guardRes.conflict?.message ?? "running agents or lock conflict"}`,

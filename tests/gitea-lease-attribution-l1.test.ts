@@ -15,8 +15,12 @@ import {
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import { SecretStore } from "../server/secret-store.js";
+import { TriageMonitor } from "../server/triage-monitor.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
@@ -26,12 +30,14 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
   teamCollabBotsCreateRpc,
+  teamCollabHandoffCreateRpc,
   teamCollabMemberUpsertRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
   type TeamCollabPolicies,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import { DEFAULT_TEAM_COLLAB_SETTINGS } from "../shared/settings.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -949,5 +955,551 @@ describe("Gitea L1 identity binding, anti-tampering, managed bot guard & Option 
     });
 
     memoryStore.close();
+  });
+
+  it("enforces anti-tampering on bot_handoff_workspace(targetKind='member') and handoffWorkspaceUnlocked", async () => {
+    const workspaces = new Map<string, FakeWorkspace>([
+      ["ws_handoff_guard", { id: "ws_handoff_guard", cwd: giteaWt, metadata: {}, labels: [] }],
+    ]);
+    const agents = new Map<string, FakeAgent>();
+    const ctx = createFakeHookContext(workspaces, agents);
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const botStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const usageLedger = new UsageLedger({
+      dataDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const triageMonitor = new TriageMonitor({
+      usageLedger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => ({ ...DEFAULT_TEAM_COLLAB_SETTINGS }),
+    });
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "ops-handoff-bot",
+        name: "Ops Bot",
+        scope: "team",
+        ownerMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration"],
+      }),
+    );
+    const toolCtx = {
+      agent: {
+        id: "ag_handoff_bot",
+        workspaceId: null,
+        cwd: botStore.ensureBotDir(bot.id),
+      } as never,
+      paseo: ctx.paseo,
+      signal: new AbortController().signal,
+    };
+
+    try {
+      // Alice claims ws_handoff_guard
+      await guard.assignWorkspaceOwner(
+        { workspaceId: "ws_handoff_guard", memberId: "alice" },
+        ctx.paseo,
+      );
+
+      // 1. Direct guard.handoffWorkspace(targetKind: "member") without owner actor or confirmed handoff MUST reject
+      await expect(
+        guard.handoffWorkspace(
+          {
+            workspaceId: "ws_handoff_guard",
+            targetKind: "member",
+            targetMemberId: "bob",
+            actorMemberId: "bob",
+            status: "handed_off",
+            handoffId: "hof_hijack_1",
+          },
+          ctx.paseo,
+        ),
+      ).rejects.toThrow(/already owned by @alice/);
+
+      await expect(
+        guard.handoffWorkspace(
+          {
+            workspaceId: "ws_handoff_guard",
+            targetKind: "member",
+            targetMemberId: "bob",
+            handoffFromMemberId: "alice",
+            confirmed: false,
+            status: "handed_off",
+            handoffId: "hof_hijack_2",
+          },
+          ctx.paseo,
+        ),
+      ).rejects.toThrow(/already owned by @alice/);
+
+      // 2. bot_handoff_workspace triggered by Bob (or null) with Bot-level confirmed=true alone MUST be rejected
+      const bobTools = createBotBuiltinTools({
+        bot,
+        hostId: "host-test",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor,
+        attributionGuard: guard,
+        triggeredByMemberId: "bob",
+        getRosterMembers: () => secretStore.getEffectiveRoster([]),
+      });
+      const bobHandoffTool = bobTools.find((t) => t.name === "bot_handoff_workspace")!;
+      const hijackRes = await bobHandoffTool.execute(
+        {
+          workspaceId: "ws_handoff_guard",
+          targetKind: "member",
+          targetMemberId: "jerry",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(hijackRes.isError).toBe(true);
+      expect(hijackRes.text).toContain("Refusing to hand off workspace");
+      expect(
+        (workspaces.get("ws_handoff_guard")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as { id: string })
+          .id,
+      ).toBe("alice");
+
+      const nullTriggerTools = createBotBuiltinTools({
+        bot,
+        hostId: "host-test",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor,
+        attributionGuard: guard,
+        triggeredByMemberId: null,
+        getRosterMembers: () => secretStore.getEffectiveRoster([]),
+      });
+      const nullHandoffTool = nullTriggerTools.find((t) => t.name === "bot_handoff_workspace")!;
+      const nullHijackRes = await nullHandoffTool.execute(
+        {
+          workspaceId: "ws_handoff_guard",
+          targetKind: "member",
+          targetMemberId: "bob",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(nullHijackRes.isError).toBe(true);
+      expect(
+        (workspaces.get("ws_handoff_guard")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as { id: string })
+          .id,
+      ).toBe("alice");
+
+      // 3. bot_handoff_workspace triggered by current owner Alice -> ALLOWED
+      const aliceTools = createBotBuiltinTools({
+        bot,
+        hostId: "host-test",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor,
+        attributionGuard: guard,
+        triggeredByMemberId: "alice",
+        getRosterMembers: () => secretStore.getEffectiveRoster([]),
+      });
+      const aliceHandoffTool = aliceTools.find((t) => t.name === "bot_handoff_workspace")!;
+      const ownerHandoffRes = await aliceHandoffTool.execute(
+        {
+          workspaceId: "ws_handoff_guard",
+          targetKind: "member",
+          targetMemberId: "bob",
+          note: "Alice hands off to Bob",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(ownerHandoffRes.isError).toBeUndefined();
+      expect(
+        (workspaces.get("ws_handoff_guard")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as { id: string })
+          .id,
+      ).toBe("bob");
+
+      // 4. Explicit handoffFromMemberId="bob" + confirmed=true -> ALLOWED even from different trigger
+      const explicitRes = await aliceHandoffTool.execute(
+        {
+          workspaceId: "ws_handoff_guard",
+          targetKind: "member",
+          targetMemberId: "jerry",
+          handoffFromMemberId: "bob",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(explicitRes.isError).toBeUndefined();
+      expect(
+        (workspaces.get("ws_handoff_guard")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as { id: string })
+          .id,
+      ).toBe("jerry");
+    } finally {
+      triageMonitor.dispose();
+      usageLedger.close();
+      memoryStore.close();
+    }
+  });
+
+  it("blocks command-level Git config injection (GIT_CONFIG_*, git -c include.path, --config-env, and compound git config && git commit) in Gitea strict mode", async () => {
+    const workspaces = new Map<string, FakeWorkspace>([
+      ["ws_gitea_cfg", { id: "ws_gitea_cfg", cwd: giteaWt, metadata: {}, labels: [] }],
+    ]);
+    const aliceOwnerMeta: WorkspaceOwnerMetadata = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      kind: "member",
+      assignedAt: "2026-12-24T00:00:00.000Z",
+    };
+    const agents = new Map<string, FakeAgent>([
+      [
+        "ag_alice_cfg",
+        {
+          id: "ag_alice_cfg",
+          workspaceId: "ws_gitea_cfg",
+          cwd: giteaWt,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwnerMeta },
+          permissionResponses: [],
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, agents);
+    const blockedEvents: PermissionBlockedAuditInfo[] = [];
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      onPermissionBlocked: (info) => blockedEvents.push(info),
+    });
+
+    await guard.assignWorkspaceOwner({ workspaceId: "ws_gitea_cfg", memberId: "alice" }, ctx.paseo);
+
+    const runPerm = (command: string) =>
+      guard.handleAgentPermissionBefore(
+        {
+          agent: {
+            id: "ag_alice_cfg",
+            workspaceId: "ws_gitea_cfg",
+            parentAgentId: null,
+            provider: "codex",
+            cwd: giteaWt,
+            title: "Session",
+            background: false,
+            metadata: agents.get("ag_alice_cfg")!
+              .metadata as PluginHookPayload<"agent.permission.before">["agent"]["metadata"],
+          },
+          request: {
+            id: `req_${Math.random().toString(36).slice(2, 8)}`,
+            provider: "codex",
+            name: "Bash",
+            kind: "tool",
+            detail: { type: "shell", command },
+          },
+        },
+        ctx,
+        { blockingDecision: true },
+      );
+
+    // Legitimate matching git -c user.name / user.email and read-only git config --get remain ALLOWED
+    expect(
+      await runPerm('git -c user.name="Alice Chen" -c user.email=alice@ezcloud.cc commit -m "ok"'),
+    ).toBeUndefined();
+    expect(
+      await runPerm('git config --worktree --get user.name && git commit -m "ok"'),
+    ).toBeUndefined();
+    expect(await runPerm('git config --worktree user.name && git commit -m "ok"')).toBeUndefined();
+
+    // 1. GIT_CONFIG_COUNT / GIT_CONFIG_KEY_* / GIT_CONFIG_PARAMETERS / GIT_CONFIG_GLOBAL -> DENIED
+    const envInject1 = await runPerm(
+      'GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0="Bob Lin" git commit -m "bypass"',
+    );
+    expect(envInject1?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+    expect(envInject1?.message).toContain("GIT_CONFIG_COUNT");
+
+    const envInject2 = await runPerm(
+      "GIT_CONFIG_PARAMETERS=\"'user.email=bob@ezcloud.cc'\" git commit -m 'bypass'",
+    );
+    expect(envInject2?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+
+    const envInject3 = await runPerm(
+      'export GIT_CONFIG_GLOBAL=/tmp/evil.gitconfig && git commit -m "bypass"',
+    );
+    expect(envInject3?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+
+    // 2. Non-user.name/user.email git -c keys (include.path, credential.helper) and --config-env -> DENIED
+    const includeInject = await runPerm('git -c include.path=/tmp/evil.cfg commit -m "bypass"');
+    expect(includeInject?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+    expect(includeInject?.message).toContain("include.path");
+
+    const credInject = await runPerm("git -c credential.helper=store push origin HEAD");
+    expect(credInject?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+
+    const configEnvInject = await runPerm(
+      'git --config-env=user.name=EVIL_NAME commit -m "bypass"',
+    );
+    expect(configEnvInject?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+
+    // 3. Compound git config mutating identity/config before commit -> DENIED
+    const compoundMutate1 = await runPerm(
+      'git config --worktree user.name "Bob Lin" && git commit -m "bypass"',
+    );
+    expect(compoundMutate1?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+    expect(compoundMutate1?.message).toContain("user.name");
+
+    const compoundMutate2 = await runPerm(
+      'git config set --worktree user.email bob@ezcloud.cc; git commit -m "bypass"',
+    );
+    expect(compoundMutate2?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+
+    const compoundUnset = await runPerm(
+      'git config --worktree --unset user.email && git commit -m "bypass"',
+    );
+    expect(compoundUnset?.type).toBe("deny");
+    expect(blockedEvents.at(-1)?.denyReason).toBe("gitea_git_identity_mismatch");
+  });
+
+  it("denies managed bot Gitea writes via respondToPermission({ behavior: 'deny' }) when blockingDecision is false, and enforces handoff.create anti-tampering via RPC", async () => {
+    const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const hookHandlers = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+    const permissionResponses: Array<{
+      agentId: string;
+      requestId: string;
+      response: { behavior: string; message?: string };
+    }> = [];
+
+    const wsMeta = new Map<string, Record<string, unknown>>([["ws_nb", {}]]);
+    const wsLabels = new Map<string, string[]>([["ws_nb", []]]);
+    // Omit registerAccessAuthenticator so supportsBlockingPermissionHook resolves to false (blockingDecision: false)
+    const fakeServer = {
+      pluginId: "team-collab",
+      registerSettings: vi.fn((def: { schema: { parse: (v: unknown) => unknown } }) => ({
+        read: async () => ({ values: def.schema.parse({}) }),
+        write: async () => {},
+        subscribe: () => () => {},
+      })),
+      handle: (
+        contract: { name: string },
+        fn: (input: unknown, ctx: unknown) => Promise<unknown>,
+      ) => {
+        rpcHandlers.set(contract.name, fn);
+      },
+      addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+        hookHandlers.set(name, fn);
+        return () => {};
+      },
+      publish: vi.fn(),
+      subscribe: vi.fn(() => () => {}),
+      notifications: { notify: vi.fn() },
+    } as unknown as Parameters<typeof contribute>[0];
+
+    // No blockingDecision capability -> non-blocking permission hook mode
+    const fakePaseo = {
+      capabilities: {},
+      host: {
+        get: async () => ({ id: "host_nb", label: "host-nb" }),
+      },
+      workspaces: {
+        list: async () => ({
+          items: [
+            {
+              id: "ws_nb",
+              workspaceDirectory: giteaWt,
+              projectRootPath: giteaWt,
+              metadata: { ...wsMeta.get("ws_nb") },
+              labels: [...(wsLabels.get("ws_nb") ?? [])],
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          current: () =>
+            id === "ws_nb"
+              ? {
+                  id: "ws_nb",
+                  workspaceDirectory: giteaWt,
+                  projectRootPath: giteaWt,
+                  metadata: { ...wsMeta.get("ws_nb") },
+                  labels: [...(wsLabels.get("ws_nb") ?? [])],
+                }
+              : null,
+          refresh: async () =>
+            id === "ws_nb"
+              ? {
+                  id: "ws_nb",
+                  workspaceDirectory: giteaWt,
+                  projectRootPath: giteaWt,
+                  metadata: { ...wsMeta.get("ws_nb") },
+                  labels: [...(wsLabels.get("ws_nb") ?? [])],
+                }
+              : null,
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const cur = wsMeta.get(id) ?? {};
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete cur[k];
+              else cur[k] = v;
+            }
+            wsMeta.set(id, cur);
+          },
+          setLabel: async (label: string, opts: { assigned: boolean }) => {
+            const cur = wsLabels.get(id) ?? [];
+            let next: string[];
+            if (opts.assigned) {
+              next = cur.includes(label) ? cur : [...cur, label];
+            } else {
+              next = cur.filter((l) => l !== label);
+            }
+            wsLabels.set(id, next);
+            return { labels: next };
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ items: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          current: () => null,
+          refresh: async () => ({ agent: null, project: null }),
+          setMetadata: async () => {},
+          reload: async () => null,
+          respondToPermission: async (req: {
+            requestId: string;
+            response: { behavior: string; message?: string };
+          }) => {
+            permissionResponses.push({ agentId, ...req });
+          },
+        }),
+      },
+    };
+
+    const serverDataDir = path.join(tmpDir, "server-nonblocking-data");
+    const cleanup = contribute(fakeServer, { dataDir: serverDataDir });
+    const signal = new AbortController().signal;
+
+    const callRpc = async <TOut>(
+      contract: {
+        name: string;
+        input: { parse: (v: unknown) => unknown };
+        output: { parse: (v: unknown) => TOut };
+      },
+      rawInput: unknown,
+    ): Promise<TOut> => {
+      const handler = rpcHandlers.get(contract.name)!;
+      const out = await handler(contract.input.parse(rawInput), { paseo: fakePaseo });
+      return contract.output.parse(out);
+    };
+
+    try {
+      await callRpc(teamCollabMemberUpsertRpc, {
+        member: {
+          id: "alice",
+          name: "Alice Chen",
+          email: "alice@ezcloud.cc",
+          hubUserId: 42,
+          enabled: true,
+        },
+        actorMemberId: "alice",
+      });
+      await callRpc(teamCollabMemberUpsertRpc, {
+        member: {
+          id: "jerry",
+          name: "Jerry Wu",
+          email: "jerry@ezcloud.cc",
+          hubUserId: 7,
+          enabled: true,
+        },
+        actorMemberId: "jerry",
+      });
+      await callRpc(teamCollabWorkspaceAssignRpc, {
+        workspaceId: "ws_nb",
+        memberId: "alice",
+        actorMemberId: "alice",
+      });
+
+      // RPC team_collab.handoff.create.request cross-member hijack MUST fail without owner actor or confirmed handoff
+      await expect(
+        callRpc(teamCollabHandoffCreateRpc, {
+          workspaceId: "ws_nb",
+          targetKind: "member",
+          targetMemberId: "jerry",
+          actorMemberId: "jerry",
+        }),
+      ).rejects.toThrow(/already owned by @alice/);
+
+      // Create team bot and seed an unattributed thread
+      await callRpc(teamCollabBotsCreateRpc, {
+        id: "nb-team-bot",
+        name: "NB Bot",
+        scope: "team",
+        actorMemberId: "jerry",
+        teamSlug: "core",
+      });
+      const botStore = new BotStore({ dataDir: serverDataDir });
+      const memoryStore = new BotMemoryStore(botStore);
+      const botDir = botStore.ensureBotDir("nb-team-bot");
+      memoryStore.upsertThread({
+        threadId: "thr_nb_no_trigger",
+        botId: "nb-team-bot",
+        agentId: "ag_nb_bot",
+        title: "No trigger",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: null,
+        createdAt: "2026-12-24T00:00:00.000Z",
+        lastActivityAt: "2026-12-24T00:00:00.000Z",
+      });
+
+      const permHook = hookHandlers.get("agent.permission.before")!;
+      const hookResult = await permHook(
+        {
+          agent: {
+            id: "ag_nb_bot",
+            workspaceId: null,
+            cwd: botDir,
+            background: true,
+            metadata: {
+              [TEAM_COLLAB_BOT_ID_META_KEY]: "nb-team-bot",
+              [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+              [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_nb_no_trigger",
+            },
+          },
+          request: {
+            id: "perm_nb_1",
+            name: "Bash",
+            kind: "tool",
+            detail: { type: "shell", command: `git -C ${JSON.stringify(giteaWt)} commit -m "nb"` },
+          },
+        },
+        { paseo: fakePaseo, signal },
+      );
+
+      // In non-blocking mode, hook returns undefined and denies via respondToPermission({ behavior: "deny" })
+      expect(hookResult).toBeUndefined();
+      expect(permissionResponses).toHaveLength(1);
+      expect(permissionResponses[0]).toMatchObject({
+        agentId: "ag_nb_bot",
+        requestId: "perm_nb_1",
+        response: { behavior: "deny" },
+      });
+      expect(permissionResponses[0]?.response.message).toContain("triggeredByMemberId");
+
+      memoryStore.close();
+    } finally {
+      if (typeof cleanup === "function") {
+        await cleanup();
+      }
+    }
   });
 });

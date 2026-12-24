@@ -1961,6 +1961,8 @@ export default function contribute(
         checklist: input.checklist,
         actorMemberId: input.actorMemberId ?? null,
         actorTeamId: input.actorTeamId ?? null,
+        handoffFromMemberId: input.handoffFromMemberId ?? null,
+        confirmed: input.confirmed,
         expectedHandoffId: input.expectedHandoffId ?? null,
         interruptRunning: input.interruptRunning,
         auditActorSource: "plugin_rpc",

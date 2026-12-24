@@ -86,6 +86,8 @@ export interface ExecuteWorkspaceHandoffInput {
   checklist?: readonly HandoffChecklistItem[];
   actorMemberId?: string | null;
   actorTeamId?: string | null;
+  handoffFromMemberId?: string | null;
+  confirmed?: boolean;
   actorBot?: HandoffActorBot | null;
   expectedHandoffId?: string | null;
   interruptRunning?: boolean;
@@ -402,6 +404,9 @@ export async function executeWorkspaceHandoff(
       fromOwnerId: initialAttribution.fromOwnerId,
       fromOwnerName: initialAttribution.fromOwnerName,
       fromTeamId: initialAttribution.fromTeamId,
+      actorMemberId: input.actorMemberId ?? null,
+      handoffFromMemberId: input.handoffFromMemberId ?? null,
+      confirmed: input.confirmed,
       expectedHandoffId: input.expectedHandoffId ?? null,
       currentHandoffId: prePendingTeam?.handoffId ?? latestBefore?.handoffId ?? null,
       interruptRunning: input.interruptRunning ?? false,

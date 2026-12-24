@@ -1736,6 +1736,8 @@ export const teamCollabHandoffCreateRpc = definePermittedRpc({
       checklist: z.array(HandoffChecklistItemSchema).max(50).optional(),
       actorMemberId: z.string().trim().min(1).nullable().optional(),
       actorTeamId: TeamSlugSchema.nullable().optional(),
+      handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
+      confirmed: z.boolean().optional(),
       expectedHandoffId: z.string().trim().min(1).nullable().optional(),
       interruptRunning: z.boolean().default(false),
     })

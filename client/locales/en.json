@@ -351,7 +351,7 @@
     "claimLabel": "Claim"
   },
   "slash": {
-    "iamDescription": "Bind or clear the Git author identity for this workspace",
+    "iamDescription": "Bind or clear the Git author identity for this workspace (when a default member is already set, switch local identity in Settings)",
     "iamHint": "[member-id | clear]",
     "handoffDescription": "Open handoff panel, or hand off this workspace to a member or team",
     "handoffHint": "[@member | @team:<slug>] [note]",

@@ -15,23 +15,23 @@ Establish L1 identity binding and anti-tampering in `paseo-team-collab` (PR-1) a
 - **WHEN** `TeamCollabSettingsSchema` or `TeamMemberProfileSchema` parses a legacy member without `hubUserId`, a valid member with `hubUserId: 42`, or a malformed value such as `hubUserId: 0` or `"abc"`
 - **THEN** `teamCollabSettings.version` remains `1`, valid `hubUserId: 42` is preserved, legacy entries omit `hubUserId` cleanly, and malformed values fall back to `undefined` without failing schema parse
 
-### Requirement: Workspace Ownership Anti-Tampering on Assign and /iam
+### Requirement: Workspace Ownership Anti-Tampering on Assign, Handoff, and /iam
 
-`team_collab.workspace.assign.request`, `AttributionGuard.assignWorkspaceOwner`, and `/iam` SHALL reject overwriting or releasing a workspace owned by a human member (`owner.kind === "member"`) when `targetMemberId !== owner.id`, unless `actorMemberId === owner.id` or `handoffFromMemberId === owner.id` with `confirmed === true` is supplied and audited.
+`team_collab.workspace.assign.request`, `AttributionGuard.assignWorkspaceOwner`, `team_collab.handoff.create.request`, `executeWorkspaceHandoff`, `AttributionGuard.handoffWorkspaceUnlocked` (when `targetKind === "member"`), and `/iam` SHALL reject overwriting or releasing a workspace owned by a human member (`owner.kind === "member"`) when `targetMemberId !== owner.id`, unless `actorMemberId === owner.id` or `handoffFromMemberId === owner.id` with `confirmed === true` is supplied and audited.
 
-#### Scenario: Cross-member overwrite is rejected while owner release and confirmed handoff succeed
+#### Scenario: Cross-member overwrite or direct member handoff is rejected while owner transfer and confirmed handoff succeed
 
-- **WHEN** workspace `ws_1` is owned by `@alice` and `@bob` (or an unidentified caller) invokes `assignWorkspaceOwner` or `/iam` to assign `ws_1` to `@bob` or `null`
-- **THEN** the operation is rejected without mutating workspace owner metadata or Git config; when `@alice` (`actorMemberId: "alice"`) releases or transfers `ws_1`, or when an explicit RPC call passes `handoffFromMemberId: "alice"` with `confirmed: true`, the reassignment succeeds and records handoff and audit entries
+- **WHEN** workspace `ws_1` is owned by `@alice` and `@bob` (or an unidentified caller) invokes `assignWorkspaceOwner`, `handoffWorkspace` (`targetKind: "member"`), `team_collab.handoff.create.request`, or `/iam` to assign `ws_1` to `@bob` or `null`
+- **THEN** the operation is rejected without mutating workspace owner metadata or Git config; when `@alice` (`actorMemberId: "alice"`) releases or transfers `ws_1`, or when an explicit call passes `handoffFromMemberId: "alice"` with `confirmed: true`, the reassignment succeeds and records handoff and audit entries
 
-### Requirement: Bot Workspace Assign Trigger Validation
+### Requirement: Bot Workspace Assign and Handoff Trigger Validation
 
-`bot_assign_workspace` SHALL verify `triggeredByMemberId` before modifying a workspace already owned by a human member and SHALL forbid rebinding another member's claimed workspace to a third party or releasing it without the current owner's trigger.
+`bot_assign_workspace` and `bot_handoff_workspace` SHALL verify `triggeredByMemberId` before modifying a workspace owned by a human member. `bot_assign_workspace` SHALL require `triggeredByMemberId === owner.id`; `bot_handoff_workspace` (`targetKind === "member"`) SHALL NOT accept Bot-level `confirmed: true` alone and SHALL require `triggeredByMemberId === owner.id` or explicit `handoffFromMemberId === owner.id` with `confirmed === true`.
 
-#### Scenario: bot_assign_workspace blocks rebinding another member's workspace without owner trigger
+#### Scenario: bot_assign_workspace and bot_handoff_workspace block cross-member hijack without owner trigger or explicit confirmed handoff
 
-- **WHEN** a bot with `triggeredByMemberId: "bob"` or `triggeredByMemberId: null` calls `bot_assign_workspace` on a workspace owned by `@alice` to assign it to `@charlie` or `null`
-- **THEN** `bot_assign_workspace` returns an error without modifying workspace ownership, even if `confirmed: true` is passed
+- **WHEN** a bot with `triggeredByMemberId: "bob"` or `triggeredByMemberId: null` calls `bot_assign_workspace` or `bot_handoff_workspace(targetKind: "member")` on a workspace owned by `@alice` to assign it to `@charlie` or `null` with only `confirmed: true`
+- **THEN** the tool returns an error without modifying workspace ownership; for `bot_handoff_workspace(targetKind: "member")`, the transfer succeeds when triggered by `@alice` (`triggeredByMemberId: "alice"`) or when explicitly passing `handoffFromMemberId: "alice"` with `confirmed: true`
 
 ### Requirement: Managed Bot Permission Hook Guard Enforcement
 
@@ -44,11 +44,11 @@ Establish L1 identity binding and anti-tampering in `paseo-team-collab` (PR-1) a
 
 ### Requirement: Strict Three-Way Attribution for Gitea Writes
 
-For Gitea (`git.ezcloud.cc`) `git commit`, `git push`, `gt`, and `tea` write operations, `AttributionGuard` SHALL enforce fail-closed checks: `actorMemberId === workspaceOwner.id === gitAuthorAndCommitter`, forbid `SYSTEM_BOT` commits/pushes, require a bound positive integer `hubUserId`, and expose an optional `giteaLeaseVerifier` seam for PR-4 `lease.member_user_id` checks. GitHub-only repositories SHALL keep existing boundaries.
+For Gitea (`git.ezcloud.cc`) `git commit`, `git push`, `gt`, and `tea` writes, `AttributionGuard` SHALL enforce fail-closed `actorMemberId === workspaceOwner.id === gitAuthorAndCommitter`, block command-level Git config injection (`GIT_CONFIG*`, `--config-env`, non-author `git -c`, compound `git config` + write), forbid `SYSTEM_BOT`, require bound `hubUserId`, and expose `giteaLeaseVerifier` for PR-4. GitHub-only repos keep existing boundaries.
 
-#### Scenario: Gitea write enforces three-way consistency, hubUserId, and PR-4 lease seam
+#### Scenario: Gitea write enforces three-way consistency, config-injection blocking, hubUserId, and PR-4 lease seam
 
-- **WHEN** a Gitea (`git.ezcloud.cc`) write command is requested by `SYSTEM_BOT`, a member lacking `hubUserId`, a mismatched `--worktree` or inline Git author/committer, or a failing or mismatched `giteaLeaseVerifier`
+- **WHEN** a Gitea (`git.ezcloud.cc`) write command is requested by `SYSTEM_BOT`, a member lacking `hubUserId`, a mismatched `--worktree` or inline Git author/committer, a command-level config injection (`GIT_CONFIG_COUNT`, `git -c include.path=...`, or compound `git config --worktree user.name ... && git commit`), or a failing or mismatched `giteaLeaseVerifier`
 - **THEN** `AttributionGuard` denies the operation fail-closed with a specific reason and actionable message
 
 #### Scenario: Valid Gitea member write and GitHub-only repo write are permitted
