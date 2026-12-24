@@ -2032,13 +2032,9 @@ export class BotRuntime {
     if (primary) {
       return primary;
     }
-    const fallbackHuman = this.memoryStore.findFallbackPrimaryThread(bot.id);
-    if (fallbackHuman) {
-      const promoted = this.memoryStore.setPrimaryThread(bot.id, fallbackHuman.threadId, {
-        requireHuman: true,
-      });
-      this.syncBotPrimaryAgentId(bot.id, promoted.thread.agentId);
-      return promoted.thread;
+    const recentHuman = this.memoryStore.findFallbackPrimaryThread(bot.id);
+    if (recentHuman) {
+      return recentHuman;
     }
 
     const threadId = `thr_${crypto.randomBytes(6).toString("hex")}`;
@@ -2059,7 +2055,7 @@ export class BotRuntime {
       botId: bot.id,
       agentId: createdAgentId,
       title,
-      isPrimary: true,
+      isPrimary: false,
       kind: "human",
       titleSource: "user",
       createdByMemberId: actorMemberId ?? bot.ownerMemberId,
@@ -2067,7 +2063,6 @@ export class BotRuntime {
       lastActivityAt: now,
     };
     this.memoryStore.upsertThread(record);
-    this.syncBotPrimaryAgentId(bot.id, createdAgentId, now);
     return record;
   }
 
@@ -3391,17 +3386,7 @@ export class BotRuntime {
     let nextPrimary = res.nextPrimary;
     if (bot && (res.wasPrimary || wasRegistryPrimary)) {
       if (!nextPrimary) {
-        const activePrimary = this.memoryStore.listThreads(bot.id).find((t) => t.isPrimary) ?? null;
-        if (activePrimary) {
-          nextPrimary = activePrimary;
-        } else {
-          const fallback = this.memoryStore.findFallbackPrimaryThread(bot.id);
-          if (fallback) {
-            nextPrimary = this.memoryStore.setPrimaryThread(bot.id, fallback.threadId, {
-              requireHuman: true,
-            }).thread;
-          }
-        }
+        nextPrimary = this.memoryStore.listThreads(bot.id).find((t) => t.isPrimary) ?? null;
       }
       this.syncBotPrimaryAgentId(bot.id, nextPrimary ? nextPrimary.agentId : null);
     }
@@ -5370,9 +5355,7 @@ export class BotRuntime {
       this.memoryStore.setThreadArchived(rolloverTarget.threadId, true, "user", now);
     }
 
-    const remainingActive = this.memoryStore.listThreads(bot.id);
-    const hasActivePrimary = remainingActive.some((t) => t.isPrimary);
-    const isPrimary = archivedSourcePrimary || !hasActivePrimary;
+    const isPrimary = archivedSourcePrimary;
     const thread: BotThreadSummary = {
       threadId,
       botId: bot.id,
@@ -5407,16 +5390,13 @@ export class BotRuntime {
       throw new Error(`Thread '${input.threadId}' not found on bot '${bot.id}'`);
     }
 
-    if (input.syncWritePolicyMode === true || input.setPrimary === true) {
+    if (input.syncWritePolicyMode === true || input.setPrimary !== undefined) {
       this.assertCanEdit(bot, input.actorMemberId);
     }
 
     if (input.setPrimary === true) {
       if (input.archived === true || thread.archivedAt) {
         throw new Error("Cannot set an archived thread as primary");
-      }
-      if (resolveBotThreadKind(thread) !== "human") {
-        throw new Error("Only active human threads can be set as primary");
       }
       const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
       if (refreshState.archivedAt) {
@@ -5427,6 +5407,8 @@ export class BotRuntime {
         this.handleManagedAgentArchived(thread.agentId, new Date().toISOString());
         throw new Error("Cannot set a deleted or archived thread as primary");
       }
+    } else if (input.setPrimary === false && thread.archivedAt && input.archived !== false) {
+      throw new Error("Cannot update primary status on an archived thread");
     }
 
     if (input.title !== undefined) {
@@ -5446,24 +5428,22 @@ export class BotRuntime {
     }
 
     if (input.setPrimary === true) {
-      const promoted = this.memoryStore.setPrimaryThread(bot.id, thread.threadId, {
-        requireHuman: true,
-      });
+      const promoted = this.memoryStore.setPrimaryThread(bot.id, thread.threadId);
       thread = promoted.thread;
       try {
         this.syncBotPrimaryAgentId(bot.id, thread.agentId);
       } catch (err) {
-        if (
-          promoted.previousPrimaryThreadId &&
-          promoted.previousPrimaryThreadId !== promoted.thread.threadId
-        ) {
-          try {
-            this.memoryStore.setPrimaryThread(bot.id, promoted.previousPrimaryThreadId, {
-              requireHuman: false,
-            });
-          } catch {
-            // Best-effort compensation rollback
+        try {
+          if (
+            promoted.previousPrimaryThreadId &&
+            promoted.previousPrimaryThreadId !== promoted.thread.threadId
+          ) {
+            this.memoryStore.setPrimaryThread(bot.id, promoted.previousPrimaryThreadId);
+          } else if (!promoted.previousPrimaryThreadId) {
+            this.memoryStore.clearPrimaryThread(bot.id, promoted.thread.threadId);
           }
+        } catch {
+          // Best-effort compensation rollback
         }
         throw err;
       }
@@ -5502,7 +5482,51 @@ export class BotRuntime {
           reloadTargets.map((agentId) => this.reloadManagedAgentIfIdle(agentId, paseo)),
         );
       }
-    } else if (input.archived === true && !thread.archivedAt) {
+    } else if (input.setPrimary === false) {
+      const cleared = this.memoryStore.clearPrimaryThread(bot.id, thread.threadId);
+      thread = cleared.thread;
+      const remainingPrimary =
+        this.memoryStore.listThreads(bot.id).find((t) => t.isPrimary) ?? null;
+      const nextPrimaryAgentId = remainingPrimary ? remainingPrimary.agentId : null;
+      try {
+        this.syncBotPrimaryAgentId(bot.id, nextPrimaryAgentId);
+      } catch (err) {
+        if (cleared.previousPrimaryThreadId === thread.threadId) {
+          try {
+            this.memoryStore.setPrimaryThread(bot.id, thread.threadId);
+          } catch {
+            // Best-effort compensation rollback
+          }
+        }
+        throw err;
+      }
+      if (cleared.previousPrimaryThreadId === thread.threadId) {
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "policy_change",
+            action: "bot.thread.unset_primary",
+            riskLevel: "info",
+            actorSource: "plugin_rpc",
+            actorId: input.actorMemberId,
+            targetOwnerId: `bot:${bot.id}`,
+            targetOwnerName: bot.name,
+            agentId: thread.agentId,
+            summary: `Cleared primary status from thread '${thread.title}' (${thread.threadId}) on bot '${bot.id}'`,
+            detail: JSON.stringify({
+              threadId: thread.threadId,
+              previousPrimaryThreadId: cleared.previousPrimaryThreadId,
+            }),
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+        if (bot.scope === "team" && paseo?.agents?.ref) {
+          await this.reloadManagedAgentIfIdle(thread.agentId, paseo);
+        }
+      }
+    }
+
+    if (input.setPrimary !== true && input.archived === true && !thread.archivedAt) {
       const latestBot = this.botStore.getBot(bot.id) ?? bot;
       const archiveRes = this.memoryStore.archiveThreadWithPrimaryFallback({
         botId: bot.id,
@@ -5517,7 +5541,7 @@ export class BotRuntime {
           archiveRes.nextPrimary ? archiveRes.nextPrimary.agentId : null,
         );
       }
-    } else if (input.archived === false && thread.archivedAt) {
+    } else if (input.setPrimary !== true && input.archived === false && thread.archivedAt) {
       await this.reopenThreadIfSoftArchived({
         threadIds: [thread.threadId],
         expectedBotId: bot.id,
@@ -5694,15 +5718,7 @@ export class BotRuntime {
     if (archivedThreadIds.length > 0) {
       const remainingRaw = this.memoryStore.listThreads(bot.id);
       const activePrimary = remainingRaw.find((t) => t.isPrimary) ?? null;
-      if (!activePrimary) {
-        const nextPrimary = this.memoryStore.findFallbackPrimaryThread(bot.id);
-        if (nextPrimary) {
-          this.memoryStore.setPrimaryThread(bot.id, nextPrimary.threadId, { requireHuman: true });
-        }
-        this.syncBotPrimaryAgentId(bot.id, nextPrimary ? nextPrimary.agentId : null);
-      } else {
-        this.syncBotPrimaryAgentId(bot.id, activePrimary.agentId);
-      }
+      this.syncBotPrimaryAgentId(bot.id, activePrimary ? activePrimary.agentId : null);
     }
 
     const rawActive = this.memoryStore.listThreads(bot.id);
@@ -7797,6 +7813,16 @@ export class BotRuntime {
     }
   }
 
+  private requireActivePrimaryThread(bot: BotDefinition, contextLabel: string): BotThreadSummary {
+    const primary = this.memoryStore.listThreads(bot.id).find((t) => t.isPrimary) ?? null;
+    if (!primary) {
+      throw new Error(
+        `${contextLabel} on bot '${bot.id}' is configured with threadMode 'primary', but no active primary thread is set. Set a primary thread first or switch threadMode to 'dedicated'.`,
+      );
+    }
+    return primary;
+  }
+
   async resolveScheduleTargetThread(
     bot: BotDefinition,
     schedule: BotSchedule,
@@ -7814,19 +7840,17 @@ export class BotRuntime {
         triggerSource,
         ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
       });
-      if (thread.isPrimary) {
+      if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
         throw new Error(
           `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
         );
       }
       return { thread, delivery: "dedicated" };
     }
-    const thread = await this.ensureThreadAgent({
+    const thread = this.requireActivePrimaryThread(
       bot,
-      actorMemberId: bot.ownerMemberId,
-      paseo,
-      triggerSource,
-    });
+      `Schedule '${schedule.name}' (${schedule.id})`,
+    );
     return { thread, delivery: "primary" };
   }
 
@@ -7845,19 +7869,17 @@ export class BotRuntime {
       const thread = await this.ensureDedicatedEventThread(bot, sub, paseo, {
         triggerSource,
       });
-      if (thread.isPrimary) {
+      if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
         throw new Error(
           `Dedicated event thread creation for bot '${bot.id}' subscription '${sub.id}' (${sub.eventKind}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
         );
       }
       return { thread, delivery: "dedicated" };
     }
-    const thread = await this.ensureThreadAgent({
+    const thread = this.requireActivePrimaryThread(
       bot,
-      actorMemberId: bot.ownerMemberId,
-      paseo,
-      triggerSource,
-    });
+      `Event subscription '${sub.id}' (${sub.eventKind})`,
+    );
     return { thread, delivery: "primary" };
   }
 
@@ -7885,13 +7907,18 @@ export class BotRuntime {
           ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
           ...(options?.threadRotation ? { threadRotation: options.threadRotation } : {}),
         });
-        if (thread.isPrimary) {
+        if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
           throw new Error(
             `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
           );
         }
         return { thread, delivery: "dedicated" };
       }
+      const thread = this.requireActivePrimaryThread(
+        bot,
+        `Schedule '${schedule.name}' (${schedule.id})`,
+      );
+      return { thread, delivery: "primary" };
     } else if (options?.threadMode === "dedicated") {
       const triggerId = options.dedicatedTriggerId?.trim() || "manual";
       const name =
@@ -7901,12 +7928,15 @@ export class BotRuntime {
         ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
         ...(options?.threadRotation ? { threadRotation: options.threadRotation } : {}),
       });
-      if (thread.isPrimary) {
+      if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
         throw new Error(
           `Dedicated manual run thread creation for bot '${bot.id}' trigger '${name}' (${triggerId}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
         );
       }
       return { thread, delivery: "dedicated" };
+    } else if (options?.threadMode === "primary") {
+      const thread = this.requireActivePrimaryThread(bot, "Manual run");
+      return { thread, delivery: "primary" };
     }
     const thread = await this.ensureThreadAgent({
       bot,
@@ -7969,12 +7999,18 @@ export class BotRuntime {
         thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo, {
           triggerSource: effectiveTriggerSource,
         });
-        if (thread.isPrimary) {
+        if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
           throw new Error(
             `Dedicated schedule thread creation for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
           );
         }
         delivery = "dedicated";
+      } else if (options?.schedule !== undefined && !requestedThreadId) {
+        thread = this.requireActivePrimaryThread(
+          bot,
+          `Schedule '${options.schedule.name}' (${options.schedule.id})`,
+        );
+        delivery = "primary";
       } else {
         thread = await this.ensureThreadAgent({
           bot,

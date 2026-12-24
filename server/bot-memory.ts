@@ -2015,10 +2015,7 @@ export class BotMemoryStore {
     return row ? mapBotThreadRow(row) : null;
   }
 
-  private promoteFallbackPrimaryInTx(
-    botId: string,
-    excludeThreadId: string,
-  ): BotThreadSummary | null {
+  private findActivePrimaryInTx(botId: string, excludeThreadId: string): BotThreadSummary | null {
     const existingPrimary = this.db
       .prepare(
         `SELECT ${THREAD_SELECT_COLS}
@@ -2027,32 +2024,16 @@ export class BotMemoryStore {
          LIMIT 1`,
       )
       .get(botId, excludeThreadId) as BotThreadRow | undefined;
-    if (existingPrimary) {
-      return mapBotThreadRow(existingPrimary);
-    }
-    const fallback = this.findFallbackPrimaryRow(botId, excludeThreadId);
-    if (!fallback) {
-      return null;
-    }
-    this.db
-      .prepare(
-        `UPDATE bot_threads
-         SET is_primary = 1
-         WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
-      )
-      .run(fallback.thread_id, botId);
-    return this.getThread(fallback.thread_id);
+    return existingPrimary ? mapBotThreadRow(existingPrimary) : null;
   }
 
   setPrimaryThread(
     botId: string,
     threadId: string,
-    options?: { requireHuman?: boolean },
   ): { thread: BotThreadSummary; previousPrimaryThreadId: string | null } {
     if (this.closed) {
       throw new Error("BotMemoryStore is closed");
     }
-    const requireHuman = options?.requireHuman !== false;
     return this.runInImmediateTx(() => {
       const targetRow = this.db
         .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
@@ -2064,9 +2045,6 @@ export class BotMemoryStore {
         throw new Error("Cannot set an archived thread as primary");
       }
       const targetSummary = mapBotThreadRow(targetRow);
-      if (requireHuman && resolveBotThreadKind(targetSummary) !== "human") {
-        throw new Error("Only active human threads can be set as primary");
-      }
       const prevPrimaryRow = this.db
         .prepare(
           `SELECT thread_id
@@ -2099,6 +2077,46 @@ export class BotMemoryStore {
       const updated = this.getThread(threadId);
       if (!updated) {
         throw new Error(`Thread '${threadId}' disappeared after promotion`);
+      }
+      return { thread: updated, previousPrimaryThreadId };
+    });
+  }
+
+  clearPrimaryThread(
+    botId: string,
+    threadId: string,
+  ): { thread: BotThreadSummary; previousPrimaryThreadId: string | null } {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    return this.runInImmediateTx(() => {
+      const targetRow = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
+        .get(threadId) as BotThreadRow | undefined;
+      if (!targetRow || targetRow.bot_id !== botId) {
+        throw new Error(`Thread '${threadId}' not found on bot '${botId}'`);
+      }
+      const prevPrimaryRow = this.db
+        .prepare(
+          `SELECT thread_id
+           FROM bot_threads
+           WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL
+           LIMIT 1`,
+        )
+        .get(botId) as { thread_id: string } | undefined;
+      const previousPrimaryThreadId = prevPrimaryRow?.thread_id ?? null;
+
+      if (targetRow.is_primary === 0) {
+        return { thread: mapBotThreadRow(targetRow), previousPrimaryThreadId };
+      }
+
+      this.db
+        .prepare(`UPDATE bot_threads SET is_primary = 0 WHERE thread_id = ? AND bot_id = ?`)
+        .run(threadId, botId);
+
+      const updated = this.getThread(threadId);
+      if (!updated) {
+        throw new Error(`Thread '${threadId}' disappeared after clearing primary`);
       }
       return { thread: updated, previousPrimaryThreadId };
     });
@@ -2139,7 +2157,7 @@ export class BotMemoryStore {
         .run(effectiveArchivedAt, params.reason, params.threadId, params.botId);
 
       const nextPrimary = wasPrimary
-        ? this.promoteFallbackPrimaryInTx(params.botId, params.threadId)
+        ? this.findActivePrimaryInTx(params.botId, params.threadId)
         : null;
 
       return {
@@ -2175,7 +2193,7 @@ export class BotMemoryStore {
         .prepare(`DELETE FROM bot_threads WHERE thread_id = ? AND bot_id = ?`)
         .run(threadId, botId);
 
-      const nextPrimary = wasPrimary ? this.promoteFallbackPrimaryInTx(botId, threadId) : null;
+      const nextPrimary = wasPrimary ? this.findActivePrimaryInTx(botId, threadId) : null;
 
       return {
         deleted: true,
@@ -2211,7 +2229,7 @@ export class BotMemoryStore {
         if (!current) {
           return { thread: null, wasPrimary: false, nextPrimary: null };
         }
-        const nextPrimary = this.promoteFallbackPrimaryInTx(current.botId, current.threadId);
+        const nextPrimary = this.findActivePrimaryInTx(current.botId, current.threadId);
         return { thread: current, wasPrimary: true, nextPrimary };
       });
     }
@@ -2233,7 +2251,7 @@ export class BotMemoryStore {
 
   promotePrimaryThread(botId: string, threadId: string): void {
     if (this.closed) return;
-    this.setPrimaryThread(botId, threadId, { requireHuman: false });
+    this.setPrimaryThread(botId, threadId);
   }
 
   listThreads(
@@ -3166,32 +3184,10 @@ export class BotMemoryStore {
       if (!restoredRow) {
         return { reopened: false, promotedToPrimary: false, thread: null };
       }
-      const restored = mapBotThreadRow(restoredRow);
-      let promotedToPrimary = false;
-      if (resolveBotThreadKind(restored) === "human") {
-        const existingPrimary = this.db
-          .prepare(
-            `SELECT thread_id
-             FROM bot_threads
-             WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL
-             LIMIT 1`,
-          )
-          .get(restored.botId) as { thread_id: string } | undefined;
-        if (!existingPrimary) {
-          this.db
-            .prepare(
-              `UPDATE bot_threads
-               SET is_primary = 1
-               WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
-            )
-            .run(restored.threadId, restored.botId);
-          promotedToPrimary = true;
-        }
-      }
       return {
         reopened: true,
-        promotedToPrimary,
-        thread: this.getThread(cleanId),
+        promotedToPrimary: false,
+        thread: mapBotThreadRow(restoredRow),
       };
     });
   }

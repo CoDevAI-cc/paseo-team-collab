@@ -1211,7 +1211,9 @@ export class BotScheduler {
             await this.notifyDedicatedThreadFailure({
               bot: currentBot,
               title: `事件订阅「${sub.id}」投递失败`,
-              body: `事件 ${sub.eventKind} 投递失败（${formatScheduleFallbackReason(err)}），未回落至主线程。`,
+              body: useDedicated
+                ? `事件 ${sub.eventKind} 投递失败（${formatScheduleFallbackReason(err)}），未回落至主线程。`
+                : `事件 ${sub.eventKind} 投递失败（${formatScheduleFallbackReason(err)}）。`,
               ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
               contextLabel: `event subscription '${sub.id}' (${sub.eventKind})`,
             });
