@@ -75,15 +75,60 @@ export interface LegacyWorktreeCleanupResult {
   skippedReason?: "not_worktree" | "no_worktree_config" | "non_gitea";
 }
 
-function isLegacyCredScriptValue(value: string): boolean {
-  return (
-    /(?:^|[\s/'"\\])cred-[^/\s'"\\]+\.sh(?=$|[\s'"\\])/.test(value) ||
-    /(?:^|[\s/'"\\])cred-helper\.mjs(?=$|[\s'"\\])/.test(value)
+function extractCandidatePathsFromHelperValue(value: string): string[] {
+  const trimmed = value.trim();
+  if (!trimmed) return [];
+  const raw = trimmed.startsWith("!") ? trimmed.slice(1).trim() : trimmed;
+  const tokens: string[] = [];
+  const re = /'([^']*)'|"([^"]*)"|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    const token = match[1] ?? match[2] ?? match[3];
+    if (token) {
+      tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
+function isFileInsideDataBinDir(
+  token: string,
+  dataDir: string,
+  fileMatcher: (base: string) => boolean,
+): boolean {
+  const base = path.basename(token);
+  if (!fileMatcher(base)) {
+    return false;
+  }
+  const binDir = path.resolve(dataDir, "bin");
+  const realBinDir = safeRealpath(binDir);
+  const resolvedToken = path.resolve(token);
+  if (resolvedToken === path.join(binDir, base)) {
+    return true;
+  }
+  if (safeRealpath(resolvedToken) === path.join(realBinDir, base)) {
+    return true;
+  }
+  if (safeRealpath(path.dirname(resolvedToken)) === realBinDir) {
+    return true;
+  }
+  return false;
+}
+
+function isLegacyCredScriptValue(value: string, dataDir: string): boolean {
+  return extractCandidatePathsFromHelperValue(value).some((tok) =>
+    isFileInsideDataBinDir(
+      tok,
+      dataDir,
+      (base) => /^cred-.+\.sh$/.test(base) || base === "cred-helper.mjs",
+    ),
   );
 }
 
-function isUdsCredHelperValue(value: string): boolean {
-  return /(?:^|[\s/'"\\])git-cred-uds\.mjs(?=$|[\s'"\\])/.test(value);
+function isUdsCredHelperValue(value: string, dataDir: string): boolean {
+  return extractCandidatePathsFromHelperValue(value).some((tok) =>
+    isFileInsideDataBinDir(tok, dataDir, (base) => base === "git-cred-uds.mjs"),
+  );
 }
 
 function parseCredentialConfigKey(key: string): {
@@ -170,6 +215,38 @@ export function assertSubpathInsideDataDir(dataDir: string, candidatePath: strin
     throw new Error(`Refusing path outside plugin dataDir: ${candidatePath}`);
   }
   return resolvedTarget;
+}
+
+/**
+ * Verifies an existing filesystem entry is NOT a symlink, matches the expected type
+ * (`"dir"` or `"file"`), and its canonical realpath resides strictly inside `realDataRoot`.
+ * Prevents symlink traversal / external file deletion during legacy cleanup.
+ */
+function isSafeNonSymlinkEntryInsideDataDir(
+  dataDir: string,
+  realDataRoot: string,
+  candidatePath: string,
+  expectedType: "dir" | "file",
+): boolean {
+  let lexicalPath: string;
+  try {
+    lexicalPath = assertSubpathInsideDataDir(dataDir, candidatePath);
+  } catch {
+    return false;
+  }
+  try {
+    const lstat = fs.lstatSync(lexicalPath);
+    if (lstat.isSymbolicLink()) {
+      return false;
+    }
+    if (expectedType === "dir" ? !lstat.isDirectory() : !lstat.isFile()) {
+      return false;
+    }
+    const realTarget = fs.realpathSync(lexicalPath);
+    return realTarget !== realDataRoot && realTarget.startsWith(realDataRoot + path.sep);
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeAndValidateSshKeyPath(rawPath: string): string {
@@ -1443,31 +1520,55 @@ export class GitConfigurator {
     const gtShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "gt"));
     const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "tea"));
 
-    // Strictly remove any legacy plaintext credential files for this member
-    if (fs.existsSync(legacyCredScriptPath)) {
-      fs.rmSync(legacyCredScriptPath, { force: true });
-    }
-    if (fs.existsSync(gtCredDir)) {
-      try {
-        for (const name of fs.readdirSync(gtCredDir)) {
-          if (name.endsWith(".json")) {
-            fs.rmSync(assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, name)), {
-              force: true,
-            });
-          }
-        }
-      } catch {
-        // Ignore cleanup failure on missing directory
+    // Strictly remove any legacy plaintext credential files for this member (never following symlinks)
+    let realDataRoot: string | null = null;
+    try {
+      const rootStat = fs.lstatSync(dataRoot);
+      if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+        realDataRoot = fs.realpathSync(dataRoot);
       }
+    } catch {
+      realDataRoot = null;
     }
-    if (fs.existsSync(gtConfigPath)) {
-      fs.rmSync(gtConfigPath, { force: true });
+    const safeRemoveLegacyFile = (filePath: string) => {
+      if (
+        realDataRoot &&
+        isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, filePath, "file")
+      ) {
+        fs.rmSync(filePath, { force: true });
+      }
+    };
+    safeRemoveLegacyFile(legacyCredScriptPath);
+    if (
+      realDataRoot &&
+      isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, xdgMemberDir, "dir") &&
+      isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, gtConfigDir, "dir")
+    ) {
+      if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, gtCredDir, "dir")) {
+        try {
+          for (const name of fs.readdirSync(gtCredDir)) {
+            if (name.endsWith(".json")) {
+              safeRemoveLegacyFile(path.join(gtCredDir, name));
+            }
+          }
+        } catch {
+          // Ignore cleanup failure on missing directory
+        }
+      }
+      safeRemoveLegacyFile(gtConfigPath);
+      safeRemoveLegacyFile(gtHostsPath);
     }
-    if (fs.existsSync(gtHostsPath)) {
-      fs.rmSync(gtHostsPath, { force: true });
-    }
-    if (fs.existsSync(teaConfigPath)) {
-      fs.rmSync(teaConfigPath, { force: true });
+    if (
+      realDataRoot &&
+      isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, xdgMemberDir, "dir") &&
+      isSafeNonSymlinkEntryInsideDataDir(
+        dataRoot,
+        realDataRoot,
+        path.join(xdgMemberDir, "tea"),
+        "dir",
+      )
+    ) {
+      safeRemoveLegacyFile(teaConfigPath);
     }
 
     // Preserve isolated empty XDG directory for this member (zero plaintext tokens)
@@ -1536,13 +1637,36 @@ export class GitConfigurator {
     const removedGtConfigFiles: string[] = [];
     const removedTeaConfigFiles: string[] = [];
 
+    let realDataRoot: string;
+    try {
+      const rootStat = fs.lstatSync(dataRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        return {
+          removedCredScripts,
+          removedGtCredentialFiles,
+          removedGtConfigFiles,
+          removedTeaConfigFiles,
+          totalRemoved: 0,
+        };
+      }
+      realDataRoot = fs.realpathSync(dataRoot);
+    } catch {
+      return {
+        removedCredScripts,
+        removedGtCredentialFiles,
+        removedGtConfigFiles,
+        removedTeaConfigFiles,
+        totalRemoved: 0,
+      };
+    }
+
     const binDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "bin"));
-    if (fs.existsSync(binDir)) {
+    if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, binDir, "dir")) {
       try {
         for (const name of fs.readdirSync(binDir).sort()) {
           if (/^cred-.+\.sh$/.test(name) || name === "cred-helper.mjs") {
             const target = assertSubpathInsideDataDir(dataRoot, path.join(binDir, name));
-            if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+            if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, target, "file")) {
               fs.rmSync(target, { force: true });
               removedCredScripts.push(`bin/${name}`);
             }
@@ -1554,61 +1678,64 @@ export class GitConfigurator {
     }
 
     const xdgRoot = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "xdg"));
-    if (fs.existsSync(xdgRoot)) {
+    if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, xdgRoot, "dir")) {
       try {
         for (const memberEntry of fs.readdirSync(xdgRoot).sort()) {
           const memberDir = assertSubpathInsideDataDir(dataRoot, path.join(xdgRoot, memberEntry));
-          let isDir = false;
-          try {
-            isDir = fs.statSync(memberDir).isDirectory();
-          } catch {
+          if (!isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, memberDir, "dir")) {
             continue;
           }
-          if (!isDir) continue;
 
           const gtConfigDir = assertSubpathInsideDataDir(
             dataRoot,
             path.join(memberDir, "gitea-cli"),
           );
-          const gtCredDir = assertSubpathInsideDataDir(
-            dataRoot,
-            path.join(gtConfigDir, "credentials"),
-          );
-          if (fs.existsSync(gtCredDir)) {
-            try {
-              for (const credFile of fs.readdirSync(gtCredDir).sort()) {
-                if (!credFile.endsWith(".json")) continue;
-                const fullPath = assertSubpathInsideDataDir(
-                  dataRoot,
-                  path.join(gtCredDir, credFile),
-                );
-                if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-                  fs.rmSync(fullPath, { force: true });
-                  removedGtCredentialFiles.push(
-                    `xdg/${memberEntry}/gitea-cli/credentials/${credFile}`,
+          if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, gtConfigDir, "dir")) {
+            const gtCredDir = assertSubpathInsideDataDir(
+              dataRoot,
+              path.join(gtConfigDir, "credentials"),
+            );
+            if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, gtCredDir, "dir")) {
+              try {
+                for (const credFile of fs.readdirSync(gtCredDir).sort()) {
+                  if (!credFile.endsWith(".json")) continue;
+                  const fullPath = assertSubpathInsideDataDir(
+                    dataRoot,
+                    path.join(gtCredDir, credFile),
                   );
+                  if (
+                    isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, fullPath, "file")
+                  ) {
+                    fs.rmSync(fullPath, { force: true });
+                    removedGtCredentialFiles.push(
+                      `xdg/${memberEntry}/gitea-cli/credentials/${credFile}`,
+                    );
+                  }
                 }
+              } catch {
+                // Ignore unreadable credentials directory
               }
-            } catch {
-              // Ignore unreadable credentials directory
+            }
+
+            for (const cfgName of ["config.yml", "hosts.yml"] as const) {
+              const cfgPath = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, cfgName));
+              if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, cfgPath, "file")) {
+                fs.rmSync(cfgPath, { force: true });
+                removedGtConfigFiles.push(`xdg/${memberEntry}/gitea-cli/${cfgName}`);
+              }
             }
           }
 
-          for (const cfgName of ["config.yml", "hosts.yml"] as const) {
-            const cfgPath = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, cfgName));
-            if (fs.existsSync(cfgPath) && fs.statSync(cfgPath).isFile()) {
-              fs.rmSync(cfgPath, { force: true });
-              removedGtConfigFiles.push(`xdg/${memberEntry}/gitea-cli/${cfgName}`);
+          const teaDir = assertSubpathInsideDataDir(dataRoot, path.join(memberDir, "tea"));
+          if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, teaDir, "dir")) {
+            const teaConfigPath = assertSubpathInsideDataDir(
+              dataRoot,
+              path.join(teaDir, "config.yml"),
+            );
+            if (isSafeNonSymlinkEntryInsideDataDir(dataRoot, realDataRoot, teaConfigPath, "file")) {
+              fs.rmSync(teaConfigPath, { force: true });
+              removedTeaConfigFiles.push(`xdg/${memberEntry}/tea/config.yml`);
             }
-          }
-
-          const teaConfigPath = assertSubpathInsideDataDir(
-            dataRoot,
-            path.join(memberDir, "tea", "config.yml"),
-          );
-          if (fs.existsSync(teaConfigPath) && fs.statSync(teaConfigPath).isFile()) {
-            fs.rmSync(teaConfigPath, { force: true });
-            removedTeaConfigFiles.push(`xdg/${memberEntry}/tea/config.yml`);
           }
         }
       } catch {
@@ -1709,22 +1836,39 @@ export class GitConfigurator {
           continue;
         }
 
-        const hasLegacy = values.some(isLegacyCredScriptValue);
-        const hasUds = values.some(isUdsCredHelperValue);
-        if (hasUds && !hasLegacy && parsed.scopeHost && targetHosts.has(parsed.scopeHost)) {
+        const dataRoot = this.secretStore.dataDir;
+        const hasLegacy = values.some((v) => isLegacyCredScriptValue(v, dataRoot));
+        const hasUds = values.some((v) => isUdsCredHelperValue(v, dataRoot));
+        if (hasUds && parsed.scopeHost && targetHosts.has(parsed.scopeHost)) {
           udsConfiguredHosts.add(parsed.scopeHost);
+        }
+        if (hasUds && !hasLegacy) {
           continue;
         }
 
         const isTargetGiteaScope = Boolean(parsed.scopeHost && targetHosts.has(parsed.scopeHost));
         if (hasLegacy && (isTargetGiteaScope || (!parsed.scope && hasGiteaRemote))) {
+          const preservedUdsValues = hasUds
+            ? values.filter((v) => !isLegacyCredScriptValue(v, dataRoot))
+            : [];
           const res = await this.runGit(cwd, ["config", "--worktree", "--unset-all", key]);
           if (isUnsetOk(res)) {
             removedHelperKeys.push(key);
             if (parsed.scopeHost) {
               cleanedLegacyHosts.add(parsed.scopeHost);
             }
-            if (parsed.scope && !hasUds) {
+            if (hasUds && preservedUdsValues.length > 0) {
+              const hasEmptyReset = preservedUdsValues.some((v) => v.trim() === "");
+              const toWrite = hasEmptyReset ? preservedUdsValues : ["", ...preservedUdsValues];
+              for (let i = 0; i < toWrite.length; i += 1) {
+                await this.runGit(
+                  cwd,
+                  i === 0
+                    ? ["config", "--worktree", "--replace-all", key, toWrite[i]]
+                    : ["config", "--worktree", "--add", key, toWrite[i]],
+                );
+              }
+            } else if (parsed.scope && !hasUds) {
               scopesToClearUseHttpPath.add(parsed.scope);
             }
           }
@@ -1835,18 +1979,22 @@ export class GitConfigurator {
         continue;
       }
 
+      const dataRoot = this.secretStore.dataDir;
       const isTargetGiteaScope = Boolean(
         parsed.scopeHost &&
         !isGitHubHostname(parsed.scopeHost) &&
         targetHosts.has(parsed.scopeHost),
       );
       const isTeamCollabManaged = values.some(
-        (v) => isLegacyCredScriptValue(v) || isUdsCredHelperValue(v),
+        (v) => isLegacyCredScriptValue(v, dataRoot) || isUdsCredHelperValue(v, dataRoot),
       );
       const isUnscopedEmptyResetOnly =
         !parsed.scope &&
         values.every(
-          (v) => v.trim() === "" || isLegacyCredScriptValue(v) || isUdsCredHelperValue(v),
+          (v) =>
+            v.trim() === "" ||
+            isLegacyCredScriptValue(v, dataRoot) ||
+            isUdsCredHelperValue(v, dataRoot),
         );
 
       if (!isTargetGiteaScope && !isTeamCollabManaged && !isUnscopedEmptyResetOnly) {

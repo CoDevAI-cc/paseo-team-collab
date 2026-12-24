@@ -87,8 +87,10 @@ export interface LegacyWorktreeSweepEntry {
 
 export interface LegacyGiteaWorktreeSweepSummary {
   scannedCount: number;
+  processedCount: number;
   cleanedCount: number;
   failedCount: number;
+  failedCwds: string[];
   results: LegacyWorktreeCleanupResult[];
 }
 
@@ -139,6 +141,7 @@ export async function cleanupLegacyGiteaWorktrees(params: {
   }
 
   const results: LegacyWorktreeCleanupResult[] = [];
+  const failedCwds: string[] = [];
   let cleanedCount = 0;
   let failedCount = 0;
 
@@ -156,7 +159,14 @@ export async function cleanupLegacyGiteaWorktrees(params: {
       }
     } catch {
       failedCount += 1;
+      failedCwds.push(cwd);
     }
+  }
+
+  if (failedCount > 0) {
+    logger.warn(
+      `[TeamCollab] Startup Gitea worktree cleanup encountered ${failedCount} failure(s) (processed=${results.length}/${targetCwds.length}, failedCwds=${failedCwds.join(", ")}).`,
+    );
   }
 
   if (cleanedCount > 0) {
@@ -164,14 +174,16 @@ export async function cleanupLegacyGiteaWorktrees(params: {
     const insteadOfCount = results.reduce((acc, r) => acc + r.removedInsteadOfKeys.length, 0);
     const sshCount = results.filter((r) => r.clearedSshCommand).length;
     logger.info(
-      `[TeamCollab] Startup Gitea worktree cleanup completed: scanned=${results.length}, cleaned=${cleanedCount}, removedHelperKeys=${helperCount}, removedInsteadOfKeys=${insteadOfCount}, clearedGiteaSshCommands=${sshCount}, failed=${failedCount}.`,
+      `[TeamCollab] Startup Gitea worktree cleanup completed: scanned=${results.length}/${targetCwds.length}, cleaned=${cleanedCount}, removedHelperKeys=${helperCount}, removedInsteadOfKeys=${insteadOfCount}, clearedGiteaSshCommands=${sshCount}, failed=${failedCount}.`,
     );
   }
 
   return {
-    scannedCount: results.length,
+    scannedCount: targetCwds.length,
+    processedCount: results.length,
     cleanedCount,
     failedCount,
+    failedCwds,
     results,
   };
 }

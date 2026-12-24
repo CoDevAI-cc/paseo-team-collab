@@ -119,7 +119,14 @@ export function resolveEffectivePlatformCredentials(
   }
   if (Array.isArray(rec.platformCredentials)) {
     return rec.platformCredentials
-      .filter((entry) => Boolean(entry && (entry.token || entry.sshKeyPath)))
+      .filter((entry) =>
+        Boolean(
+          entry &&
+          (entry.token ||
+            entry.sshKeyPath ||
+            (entry.provider === "gitea" && (entry.serverUrl || entry.username))),
+        ),
+      )
       .map((entry) => ({
         id: entry.id,
         provider: entry.provider,
@@ -131,7 +138,7 @@ export function resolveEffectivePlatformCredentials(
   }
 
   const out: PlatformCredentialRecord[] = [];
-  const hasGiteaSlot = Boolean(rec.giteaToken || (rec.giteaUrl && rec.sshKeyPath));
+  const hasGiteaSlot = Boolean(rec.giteaToken || rec.giteaUrl);
   const hasGithubSlot = Boolean(rec.githubToken);
 
   if (hasGiteaSlot) {
@@ -511,7 +518,6 @@ export class SecretStore {
       hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
       excludeDataDir: this.hostDiscoveryOptions?.excludeDataDir ?? this.dataDir,
       realGtBin: this.hostDiscoveryOptions?.realGtBin,
-      readGtTokenAsync: this.hostDiscoveryOptions?.readGtTokenAsync,
       timeoutMs: this.hostDiscoveryOptions?.timeoutMs,
       ...(fallbackHint ? { fallbackHint } : {}),
     };
@@ -633,6 +639,7 @@ export class SecretStore {
           prevById,
           prevEntries,
           usedIds,
+          member.id,
           preResolvedKey && preResolvedDiscovered?.has(preResolvedKey)
             ? preResolvedDiscovered.get(preResolvedKey)
             : undefined,
@@ -896,6 +903,16 @@ export class SecretStore {
         }
         nextSecret[key] = trimmed;
       };
+      // H-2: Never persist long-lived Gitea PATs in secrets.json.
+      // Retain legacy-primary giteaToken ONLY for non-Gitea providers (gitlab / generic).
+      if (targetProvider === "gitea" || targetProvider === "github") {
+        if (typeof effectiveGiteaToken === "string" && effectiveGiteaToken.trim().length > 0) {
+          console.warn(
+            `[TeamCollab] Ignored attempt to store long-lived Gitea PAT in secrets.json for member "${member.id}". Gitea credentials use Hub 4h ephemeral leases (#/account?tab=git-pats + hubUserId).`,
+          );
+        }
+        effectiveGiteaToken = null;
+      }
       applyField("giteaToken", effectiveGiteaToken);
       applyField("giteaUrl", effectiveGiteaUrl);
       applyField("githubToken", effectiveGithubToken);
@@ -938,6 +955,7 @@ export class SecretStore {
     prevById: ReadonlyMap<string, PlatformCredentialRecord>,
     prevEntries: readonly PlatformCredentialRecord[],
     usedIds: Set<string>,
+    memberId: string,
     preResolvedLogin?: ParsedTeaLogin | null,
   ): PlatformCredentialRecord | null {
     let provider: GitProviderKind = rawEntry.provider;
@@ -982,7 +1000,15 @@ export class SecretStore {
         : undefined);
 
     let token: string | undefined;
-    if (rawEntry.token === undefined) {
+    if (provider === "gitea") {
+      // H-2: Never persist long-lived Gitea PATs in secrets.json; preserve non-sensitive metadata only.
+      if (typeof rawEntry.token === "string" && rawEntry.token.trim() !== "") {
+        console.warn(
+          `[TeamCollab] Ignored attempt to store long-lived Gitea platform PAT in secrets.json for member "${memberId}". Gitea credentials use Hub 4h ephemeral leases (#/account?tab=git-pats + hubUserId).`,
+        );
+      }
+      token = undefined;
+    } else if (rawEntry.token === undefined) {
       token = discoveredToken ?? prevMatch?.token;
     } else if (rawEntry.token !== null && rawEntry.token.trim() !== "") {
       token = rawEntry.token.trim();
@@ -1002,7 +1028,8 @@ export class SecretStore {
       username = rawEntry.username.trim();
     }
 
-    if (!token && !sshKeyPath) {
+    const isMetadataOnlyGitea = provider === "gitea" && Boolean(serverUrl || username);
+    if (!token && !sshKeyPath && !isMetadataOnlyGitea) {
       return null;
     }
 
@@ -1563,7 +1590,6 @@ export class SecretStore {
               hostGhConfigPaths: effectiveDiscovery.hostGhConfigPaths,
               excludeDataDir: effectiveDiscovery.excludeDataDir,
               realGtBin: effectiveDiscovery.realGtBin,
-              readGtTokenAsync: effectiveDiscovery.readGtTokenAsync,
               timeoutMs: effectiveDiscovery.timeoutMs,
               fallbackHint: explicitTargetMember
                 ? {
@@ -1829,8 +1855,9 @@ export class SecretStore {
               strippedPlatformEntryCount += 1;
               memberChanged = true;
             }
-            if (entry.sshKeyPath) {
-              const { token: _removedToken, ...rest } = entry;
+            // L-5: Strip only the Gitea token while preserving non-sensitive metadata (serverUrl/username/sshKeyPath)
+            const { token: _removedToken, ...rest } = entry;
+            if (rest.sshKeyPath || rest.serverUrl || rest.username) {
               cleanedPlatforms.push(rest);
             }
             continue;

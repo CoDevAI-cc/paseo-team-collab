@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
+import { stripGiteaAndCredEnv } from "../server/attribution-guard.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import {
   cleanupLegacyGiteaWorktrees,
@@ -13,10 +14,8 @@ import {
 import {
   computeGtCredentialFileHash,
   discoverHostAccountsWithSecrets,
-  resolveGtKeyringTokenAsync,
 } from "../server/host-discovery.js";
 import { SecretStore } from "../server/secret-store.js";
-import { stripGiteaAndCredEnv } from "../server/attribution-guard.js";
 import { DEFAULT_TEAM_COLLAB_SETTINGS } from "../shared/settings.js";
 
 function git(cwd: string, args: string[]): string {
@@ -63,7 +62,7 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it("strips legacy Gitea PATs from secrets.json idempotently while preserving GitHub, GitLab, SSH keys, and botSecrets with zero secret log leakage", () => {
+  it("strips legacy Gitea PATs from secrets.json idempotently, preserves metadata-only Gitea entry (L-5), GitHub, GitLab, SSH keys, and botSecrets with zero secret log leakage", () => {
     const store = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
     const giteaLegacyPat = "gta_legacy_super_secret_pat_991122";
     const giteaPlatformPat = "gta_platform_secret_pat_334455";
@@ -73,69 +72,92 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     const sshKeyPath = path.join(tempRoot, "id_ed25519_shared");
     fs.writeFileSync(sshKeyPath, "PRIVATE_KEY_MATERIAL_SHOULD_NEVER_LOG", { mode: 0o600 });
 
-    // Seed flat legacy Gitea + GitHub member, multi-platform Gitea+GitHub+GitLab member, and pure GitHub member
-    store.upsertMember(
-      {
-        id: "alice",
-        name: "Alice",
-        email: "alice@ezcloud.cc",
-        giteaUsername: "alice",
-        githubUsername: "alice-gh",
-        enabled: true,
-      },
-      {
-        giteaToken: giteaLegacyPat,
-        giteaUrl: "https://git.ezcloud.cc",
-        githubToken: githubPat,
-        sshKeyPath,
-      },
-    );
-    store.upsertMember(
-      {
-        id: "bob",
-        name: "Bob",
-        email: "bob@ezcloud.cc",
-        enabled: true,
-      },
-      {
-        platformCredentials: [
-          {
-            provider: "gitea",
-            serverUrl: "https://git.corp.local",
-            username: "bob",
-            token: giteaPlatformPat,
+    // Seed pre-PR-5 roster and legacy secrets.json containing long-lived Gitea PATs directly on disk
+    store.upsertMember({
+      id: "alice",
+      name: "Alice",
+      email: "alice@ezcloud.cc",
+      giteaUsername: "alice",
+      githubUsername: "alice-gh",
+      enabled: true,
+    });
+    store.upsertMember({
+      id: "bob",
+      name: "Bob",
+      email: "bob@ezcloud.cc",
+      enabled: true,
+    });
+    store.upsertMember({
+      id: "carol",
+      name: "Carol",
+      email: "carol@github.example.com",
+      gitProvider: "github",
+      githubUsername: "carol-gh",
+      enabled: true,
+    });
+    fs.writeFileSync(
+      store.secretsPath,
+      JSON.stringify(
+        {
+          version: 1,
+          secrets: {
+            alice: {
+              gitProvider: "gitea",
+              httpUsername: "alice",
+              giteaToken: giteaLegacyPat,
+              giteaUrl: "https://git.ezcloud.cc",
+              githubToken: githubPat,
+              sshKeyPath,
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+            bob: {
+              gitProvider: "gitea",
+              httpUsername: "bob",
+              giteaToken: giteaPlatformPat,
+              giteaUrl: "https://git.corp.local",
+              githubToken: githubPat,
+              platformCredentials: [
+                {
+                  id: "gitea-git.corp.local",
+                  provider: "gitea",
+                  serverUrl: "https://git.corp.local",
+                  username: "bob",
+                  token: giteaPlatformPat,
+                },
+                {
+                  id: "github-github.com",
+                  provider: "github",
+                  serverUrl: "https://github.com",
+                  username: "bob-gh",
+                  token: githubPat,
+                },
+                {
+                  id: "gitlab-gitlab.example.com",
+                  provider: "gitlab",
+                  serverUrl: "https://gitlab.example.com",
+                  username: "bob-gl",
+                  token: gitlabPat,
+                },
+              ],
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+            carol: {
+              gitProvider: "github",
+              httpUsername: "carol-gh",
+              githubToken: githubPat,
+              sshKeyPath,
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
           },
-          {
-            provider: "github",
-            serverUrl: "https://github.com",
-            username: "bob-gh",
-            token: githubPat,
+          botSecrets: {
+            openai_key: botApiKey,
           },
-          {
-            provider: "gitlab",
-            serverUrl: "https://gitlab.example.com",
-            username: "bob-gl",
-            token: gitlabPat,
-          },
-        ],
-      },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
     );
-    store.upsertMember(
-      {
-        id: "carol",
-        name: "Carol",
-        email: "carol@github.example.com",
-        gitProvider: "github",
-        githubUsername: "carol-gh",
-        enabled: true,
-      },
-      {
-        gitProvider: "github",
-        githubToken: githubPat,
-        sshKeyPath,
-      },
-    );
-    store.setBotSecret("openai_key", botApiKey);
 
     // Seed legacy disk artifacts in temp dataDir
     const legacyCredAlice = path.join(dataDir, "bin", "cred-alice.sh");
@@ -219,9 +241,19 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     expect(aliceSecrets?.sshKeyPath).toBe(sshKeyPath);
     expect(aliceSecrets?.giteaUrl).toBe("https://git.ezcloud.cc");
 
-    // Bob: Gitea platform PAT stripped, GitHub & GitLab platform PATs preserved
+    // Bob (L-5): Gitea platform PAT stripped while metadata-only Gitea entry (serverUrl/username) is preserved alongside GitHub & GitLab
     const bobSecrets = store.getMemberSecrets("bob");
-    expect(bobSecrets?.platformCredentials?.map((e) => e.provider)).toEqual(["github", "gitlab"]);
+    expect(bobSecrets?.platformCredentials?.map((e) => e.provider)).toEqual([
+      "gitea",
+      "github",
+      "gitlab",
+    ]);
+    expect(bobSecrets?.platformCredentials?.[0]).toEqual({
+      id: "gitea-git.corp.local",
+      provider: "gitea",
+      serverUrl: "https://git.corp.local",
+      username: "bob",
+    });
     expect(bobSecrets?.githubToken).toBe(githubPat);
     expect(bobSecrets?.giteaToken).toBe(gitlabPat); // legacy non-GitHub mirror keeps GitLab token
 
@@ -274,11 +306,170 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     expect(logs).toEqual([]);
   });
 
-  it("cleans legacy Gitea cred-*.sh, pushInsteadOf/insteadOf, and residual Gitea core.sshCommand while preserving GitHub and migrated PR-4 UDS worktrees", async () => {
+  it("refuses symlink traversal outside dataDir during legacy artifact cleanup (H-1)", () => {
     const store = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
     const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
 
-    // 1. Legacy Gitea worktree with cred-alice.sh, pushInsteadOf, insteadOf (mixed case), and core.sshCommand
+    const externalRoot = path.join(tempRoot, "external-user-config");
+    const externalTeaCfg = path.join(externalRoot, "tea", "config.yml");
+    const externalGtCred = path.join(externalRoot, "gitea-cli", "credentials", "foo.json");
+    const externalCredScript = path.join(externalRoot, "cred-outside.sh");
+    fs.mkdirSync(path.dirname(externalTeaCfg), { recursive: true });
+    fs.mkdirSync(path.dirname(externalGtCred), { recursive: true });
+    fs.writeFileSync(externalTeaCfg, "logins:\n- name: keep-me\n", { mode: 0o600 });
+    fs.writeFileSync(externalGtCred, JSON.stringify({ access_token: "keep-me" }), { mode: 0o600 });
+    fs.writeFileSync(externalCredScript, "#!/bin/sh\necho keep-me\n", { mode: 0o700 });
+
+    // Create symlink xdg/linked-member -> externalRoot and bin/cred-linked.sh -> externalCredScript
+    fs.mkdirSync(path.join(dataDir, "xdg"), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, "bin"), { recursive: true });
+    fs.symlinkSync(externalRoot, path.join(dataDir, "xdg", "linked-member"));
+    fs.symlinkSync(externalCredScript, path.join(dataDir, "bin", "cred-linked.sh"));
+
+    // Also create a real in-dataDir file to confirm normal cleanup still works alongside skipped symlinks
+    const realLegacyTea = path.join(dataDir, "xdg", "real-member", "tea", "config.yml");
+    fs.mkdirSync(path.dirname(realLegacyTea), { recursive: true });
+    fs.writeFileSync(realLegacyTea, "logins: []\n", { mode: 0o600 });
+
+    const result = configurator.cleanupLegacyDataDirArtifacts();
+    expect(result.removedTeaConfigFiles).toEqual(["xdg/real-member/tea/config.yml"]);
+    expect(result.removedCredScripts).toEqual([]);
+    expect(result.removedGtCredentialFiles).toEqual([]);
+
+    // External files behind symlinks MUST remain completely intact
+    expect(fs.existsSync(externalTeaCfg)).toBe(true);
+    expect(fs.existsSync(externalGtCred)).toBe(true);
+    expect(fs.existsSync(externalCredScript)).toBe(true);
+    expect(fs.existsSync(realLegacyTea)).toBe(false);
+  });
+
+  it("blocks writing Gitea PATs back into secrets.json after migration while allowing GitLab/Generic/GitHub tokens (H-2)", () => {
+    const store = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
+    store.migrateStripLegacyGiteaSecrets();
+    expect(store.getGiteaMigrationCompletedAt()).toBeTruthy();
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rejectedGiteaPat1 = "gta_writeback_direct_1111";
+    const rejectedGiteaPat2 = "gta_writeback_http_2222";
+    const rejectedGiteaPat3 = "gta_writeback_platform_3333";
+    const keptGithubPat = "ghp_writeback_github_4444";
+    const keptGitlabPat = "glpat_writeback_gitlab_5555";
+    const keptGenericPat = "gitee_writeback_generic_6666";
+
+    try {
+      // 1. Direct giteaToken write for gitea provider -> rejected, metadata preserved
+      const aliceRes = store.upsertMember(
+        { id: "alice", name: "Alice", email: "alice@ezcloud.cc", enabled: true },
+        {
+          giteaToken: rejectedGiteaPat1,
+          giteaUrl: "https://git.ezcloud.cc",
+          githubToken: keptGithubPat,
+        },
+      );
+      expect(aliceRes.credentials.hasGiteaToken).toBe(false);
+      expect(aliceRes.credentials.giteaUrl).toBe("https://git.ezcloud.cc");
+      expect(aliceRes.credentials.hasGithubToken).toBe(true);
+      expect(store.getMemberSecrets("alice")?.giteaToken).toBeUndefined();
+      expect(store.getMemberSecrets("alice")?.githubToken).toBe(keptGithubPat);
+
+      // 2. httpToken write for gitea provider -> rejected
+      const bobRes = store.upsertMember(
+        { id: "bob", name: "Bob", email: "bob@ezcloud.cc", gitProvider: "gitea", enabled: true },
+        {
+          gitProvider: "gitea",
+          httpServerUrl: "https://git.ezcloud.cc",
+          httpToken: rejectedGiteaPat2,
+        },
+      );
+      expect(bobRes.credentials.hasGiteaToken).toBe(false);
+      expect(bobRes.credentials.hasHttpToken).toBe(false);
+      expect(store.getMemberSecrets("bob")?.giteaToken).toBeUndefined();
+
+      // 3. platformCredentials write with gitea + github + gitlab -> only gitea token dropped, metadata kept
+      const carolRes = store.upsertMember(
+        { id: "carol", name: "Carol", email: "carol@ezcloud.cc", enabled: true },
+        {
+          platformCredentials: [
+            {
+              provider: "gitea",
+              serverUrl: "https://git.ezcloud.cc",
+              username: "carol",
+              token: rejectedGiteaPat3,
+            },
+            {
+              provider: "github",
+              serverUrl: "https://github.com",
+              username: "carol-gh",
+              token: keptGithubPat,
+            },
+            {
+              provider: "gitlab",
+              serverUrl: "https://gitlab.example.com",
+              username: "carol-gl",
+              token: keptGitlabPat,
+            },
+          ],
+        },
+      );
+      expect(carolRes.credentials.platformCredentials.map((c) => c.provider)).toEqual([
+        "gitea",
+        "github",
+        "gitlab",
+      ]);
+      expect(carolRes.credentials.platformCredentials[0]).toMatchObject({
+        provider: "gitea",
+        serverUrl: "https://git.ezcloud.cc",
+        username: "carol",
+        hasToken: false,
+        tokenPreview: null,
+      });
+      expect(carolRes.credentials.platformCredentials[1].tokenPreview).toBe("••••4444");
+      expect(carolRes.credentials.platformCredentials[2].tokenPreview).toBe("••••5555");
+
+      // 4. GitLab and Generic single-slot httpToken / giteaToken continue persisting normally
+      const daveGl = store.upsertMember(
+        { id: "dave", name: "Dave", email: "dave@gitlab.example.com", enabled: true },
+        { gitProvider: "gitlab", httpToken: keptGitlabPat },
+      );
+      expect(daveGl.credentials.httpTokenPreview).toBe("••••5555");
+      expect(store.getMemberSecrets("dave")?.giteaToken).toBe(keptGitlabPat);
+
+      const eveGeneric = store.upsertMember(
+        { id: "eve", name: "Eve", email: "eve@gitee.example.com", enabled: true },
+        {
+          gitProvider: "generic",
+          httpServerUrl: "https://gitee.com",
+          httpToken: keptGenericPat,
+        },
+      );
+      expect(eveGeneric.credentials.httpTokenPreview).toBe("••••6666");
+      expect(store.getMemberSecrets("eve")?.giteaToken).toBe(keptGenericPat);
+
+      // Verify raw secrets.json never contains any of the rejected Gitea PATs
+      const rawFile = fs.readFileSync(store.secretsPath, "utf8");
+      expect(rawFile).not.toContain(rejectedGiteaPat1);
+      expect(rawFile).not.toContain(rejectedGiteaPat2);
+      expect(rawFile).not.toContain(rejectedGiteaPat3);
+      expect(rawFile).toContain(keptGithubPat);
+      expect(rawFile).toContain(keptGitlabPat);
+      expect(rawFile).toContain(keptGenericPat);
+
+      // Verify console.warn was emitted without leaking any token values
+      expect(warnSpy).toHaveBeenCalledTimes(3);
+      const warnText = warnSpy.mock.calls.flat().map(String).join("\n");
+      expect(warnText).not.toContain(rejectedGiteaPat1);
+      expect(warnText).not.toContain(rejectedGiteaPat2);
+      expect(warnText).not.toContain(rejectedGiteaPat3);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("cleans legacy Gitea cred-*.sh, pushInsteadOf/insteadOf, and residual Gitea core.sshCommand while preserving GitHub, external custom cred-*.sh (L-1), and mixed legacy+UDS helpers (L-2)", async () => {
+    const store = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
+    const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
+
+    // 1. Legacy Gitea worktree with cred-alice.sh (inside dataDir/bin), pushInsteadOf, insteadOf, and core.sshCommand
     const giteaLegacy = createRepoWithWorktree(
       tempRoot,
       "gitea-legacy",
@@ -318,18 +509,25 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       "ssh -i /tmp/id_gitea_legacy -o IdentitiesOnly=yes",
     ]);
 
-    // 2. GitHub-only worktree with custom GitHub helper, custom insteadOf, and GitHub SSH key
+    // 2. GitHub-only worktree with custom GitHub helper, external custom cred-gitlab.sh (L-1), custom insteadOf, and GitHub SSH key
     const githubRepo = createRepoWithWorktree(
       tempRoot,
       "github-only",
       "git@github.com:acme/web.git",
     );
+    const externalCustomHelper = path.join(tempRoot, "custom-bin", "cred-gitlab.sh");
     git(githubRepo.worktreeDir, ["config", "extensions.worktreeConfig", "true"]);
     git(githubRepo.worktreeDir, [
       "config",
       "--worktree",
       "credential.https://github.com.helper",
       "/usr/local/bin/custom-gh-cred-helper",
+    ]);
+    git(githubRepo.worktreeDir, [
+      "config",
+      "--worktree",
+      "credential.https://gitlab.corp.local.helper",
+      externalCustomHelper,
     ]);
     git(githubRepo.worktreeDir, [
       "config",
@@ -344,10 +542,10 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       "ssh -i /tmp/id_github_keep -o IdentitiesOnly=yes",
     ]);
 
-    // 3. Already-migrated PR-4 Gitea UDS worktree (must NOT have its UDS helper or insteadOf wiped!)
-    const giteaMigrated = createRepoWithWorktree(
+    // 3. Mixed legacy + PR-4 UDS worktree (L-2): same scoped key has BOTH cred-alice.sh AND git-cred-uds.mjs
+    const giteaMixed = createRepoWithWorktree(
       tempRoot,
-      "gitea-uds",
+      "gitea-mixed-uds",
       "git@git.ezcloud.cc:team/migrated.git",
     );
     const aliceProfile = {
@@ -358,11 +556,19 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       enabled: true,
     };
     const applyMigrated = await configurator.applyOwnerToWorktree(
-      giteaMigrated.worktreeDir,
+      giteaMixed.worktreeDir,
       aliceProfile,
       null,
     );
     expect(applyMigrated.applied).toBe(true);
+    // Inject a stale legacy cred-alice.sh entry onto the SAME scoped key alongside git-cred-uds.mjs
+    git(giteaMixed.worktreeDir, [
+      "config",
+      "--worktree",
+      "--add",
+      "credential.https://git.ezcloud.cc.helper",
+      path.join(dataDir, "bin", "cred-alice.sh"),
+    ]);
 
     // Run startup worktree sweep across all 3 worktrees + main checkout (main checkout must be ignored)
     const sweepLogs: string[] = [];
@@ -371,7 +577,7 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       listWorkspaces: async () => [
         { id: "ws_1", cwd: giteaLegacy.worktreeDir },
         { id: "ws_2", cwd: githubRepo.worktreeDir },
-        { id: "ws_3", cwd: giteaMigrated.worktreeDir },
+        { id: "ws_3", cwd: giteaMixed.worktreeDir },
         { id: "ws_4", cwd: giteaLegacy.repoDir }, // main checkout
       ],
       logger: {
@@ -380,9 +586,12 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       },
     });
 
-    expect(sweep.cleanedCount).toBe(1);
+    expect(sweep.scannedCount).toBe(4);
+    expect(sweep.processedCount).toBe(4);
+    expect(sweep.cleanedCount).toBe(2);
     expect(sweep.failedCount).toBe(0);
     expect(sweepLogs).toHaveLength(1);
+    expect(sweepLogs[0]).toContain("scanned=4/4");
 
     // Legacy Gitea worktree: cred-alice.sh, pushInsteadOf, insteadOf, and core.sshCommand are all cleared
     expect(() =>
@@ -405,7 +614,7 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       git(giteaLegacy.worktreeDir, ["config", "--worktree", "--get", "core.sshCommand"]),
     ).toThrow();
 
-    // GitHub worktree: completely untouched!
+    // GitHub worktree + external user cred-gitlab.sh (L-1): completely untouched!
     expect(
       git(githubRepo.worktreeDir, [
         "config",
@@ -419,6 +628,14 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
         "config",
         "--worktree",
         "--get",
+        "credential.https://gitlab.corp.local.helper",
+      ]),
+    ).toBe(externalCustomHelper);
+    expect(
+      git(githubRepo.worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
         "url.https://github.com/.insteadOf",
       ]),
     ).toBe("gh:");
@@ -426,17 +643,25 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       "ssh -i /tmp/id_github_keep -o IdentitiesOnly=yes",
     );
 
-    // Migrated PR-4 UDS worktree: preserved intact!
+    // Mixed legacy+UDS worktree (L-2): cred-alice.sh stripped, UDS helper + useHttpPath + url.*.insteadOf preserved!
+    const mixedHelpers = git(giteaMixed.worktreeDir, [
+      "config",
+      "--worktree",
+      "--get-all",
+      "credential.https://git.ezcloud.cc.helper",
+    ]);
+    expect(mixedHelpers).toContain("git-cred-uds.mjs");
+    expect(mixedHelpers).not.toContain("cred-alice.sh");
     expect(
-      git(giteaMigrated.worktreeDir, [
+      git(giteaMixed.worktreeDir, [
         "config",
         "--worktree",
-        "--get-all",
-        "credential.https://git.ezcloud.cc.helper",
+        "--get",
+        "credential.https://git.ezcloud.cc.useHttpPath",
       ]),
-    ).toContain("git-cred-uds.mjs");
+    ).toBe("true");
     expect(
-      git(giteaMigrated.worktreeDir, [
+      git(giteaMixed.worktreeDir, [
         "config",
         "--worktree",
         "--get-all",
@@ -444,7 +669,7 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       ]),
     ).toContain("git@git.ezcloud.cc:");
 
-    // applyOwnerToWorktree on GitHub worktree preserves user's custom GitHub helper & custom insteadOf
+    // applyOwnerToWorktree on GitHub worktree preserves user's custom GitHub helper, external cred-gitlab.sh (L-1), & custom insteadOf
     // while cleaning any legacy Gitea rules seeded in the same worktree
     git(githubRepo.worktreeDir, [
       "config",
@@ -493,6 +718,14 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
         "config",
         "--worktree",
         "--get",
+        "credential.https://gitlab.corp.local.helper",
+      ]),
+    ).toBe(externalCustomHelper);
+    expect(
+      git(githubRepo.worktreeDir, [
+        "config",
+        "--worktree",
+        "--get",
         "url.https://github.com/.insteadOf",
       ]),
     ).toBe("gh:");
@@ -517,7 +750,7 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       listWorkspaces: async () => [
         { id: "ws_1", cwd: giteaLegacy.worktreeDir },
         { id: "ws_2", cwd: githubRepo.worktreeDir },
-        { id: "ws_3", cwd: giteaMigrated.worktreeDir },
+        { id: "ws_3", cwd: giteaMixed.worktreeDir },
       ],
       logger: {
         info: (msg) => sweepLogs.push(msg),
@@ -526,6 +759,64 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     });
     expect(secondSweep.cleanedCount).toBe(0);
     expect(sweepLogs).toEqual([]);
+  });
+
+  it("logs sanitized warning on worktree cleanup failure and reports full target count on early disposal (M-1)", async () => {
+    const store = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
+    const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
+    const dirA = path.join(tempRoot, "dir-a");
+    const dirB = path.join(tempRoot, "dir-b");
+    const dirC = path.join(tempRoot, "dir-c");
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    fs.mkdirSync(dirC, { recursive: true });
+
+    const spy = vi
+      .spyOn(configurator, "cleanupLegacyGiteaWorktree")
+      .mockImplementation(async (cwd) => {
+        if (cwd === path.resolve(dirA)) {
+          throw new Error("simulated failure with secret=gta_never_log_this");
+        }
+        return {
+          cwd,
+          cleaned: false,
+          removedHelperKeys: [],
+          removedInsteadOfKeys: [],
+          clearedSshCommand: false,
+        };
+      });
+
+    const warnings: string[] = [];
+    const infos: string[] = [];
+    let callCount = 0;
+    const summary = await cleanupLegacyGiteaWorktrees({
+      gitConfigurator: configurator,
+      listWorkspaces: async () => [
+        { id: "ws_a", workspaceDirectory: dirA },
+        { id: "ws_b", workspaceDirectory: dirB },
+        { id: "ws_c", workspaceDirectory: dirC },
+      ],
+      logger: {
+        info: (msg) => infos.push(msg),
+        warn: (msg) => warnings.push(msg),
+      },
+      isDisposed: () => {
+        callCount += 1;
+        return callCount > 2; // stop before dirC
+      },
+    });
+
+    spy.mockRestore();
+    expect(summary.scannedCount).toBe(3);
+    expect(summary.processedCount).toBe(1);
+    expect(summary.failedCount).toBe(1);
+    expect(summary.failedCwds).toEqual([path.resolve(dirA)]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("1 failure(s)");
+    expect(warnings[0]).toContain("processed=1/3");
+    expect(warnings[0]).toContain(path.resolve(dirA));
+    expect(warnings[0]).not.toContain("gta_never_log_this");
+    expect(infos).toEqual([]);
   });
 
   it("blocks host-discovery global Gitea keyring/file/YAML token fallback while keeping GitHub gh discovery intact", async () => {
@@ -541,7 +832,6 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     const giteaHost = "https://git.ezcloud.cc";
     const filePat = "gta_host_file_pat_should_be_blocked_1111";
     const teaPat = "gta_host_tea_pat_should_be_blocked_2222";
-    const keyringPat = "gta_host_keyring_pat_should_be_blocked_3333";
     const ghPat = "gho_host_github_pat_should_remain_4444";
 
     const hash = computeGtCredentialFileHash(giteaHost, "alice");
@@ -594,24 +884,11 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
       "utf8",
     );
 
-    const readGtSpy = vi.fn(async () => keyringPat);
-    const directKeyring = await resolveGtKeyringTokenAsync({
-      configDir: gtConfigDir,
-      hostUrl: giteaHost,
-      username: "bob",
-      readGtTokenAsync: readGtSpy,
-    });
-    expect(directKeyring).toBeNull();
-    expect(readGtSpy).not.toHaveBeenCalled();
-
     const discovered = await discoverHostAccountsWithSecrets({
       homeDir: fakeHome,
-      readGtTokenAsync: readGtSpy,
       gitGlobalIdentity: { name: "Alice", email: "alice@ezcloud.cc" },
       skipNetworkFetch: true,
     });
-
-    expect(readGtSpy).not.toHaveBeenCalled();
 
     // Non-sensitive Gitea accounts still display metadata, with ZERO token fallback
     const giteaItems = discovered.filter((d) => d.publicAccount.gitProvider === "gitea");
@@ -641,7 +918,6 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     const serializedPublic = JSON.stringify(discovered.map((d) => d.publicAccount));
     expect(serializedPublic).not.toContain(filePat);
     expect(serializedPublic).not.toContain(teaPat);
-    expect(serializedPublic).not.toContain(keyringPat);
     expect(serializedPublic).not.toContain(ghPat);
   });
 
@@ -669,9 +945,32 @@ describe("PR-5 Legacy Gitea cleanup, SecretStore migration, and host-discovery f
     const seedStore = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
     const legacyPat = "gta_startup_secret_pat_556677";
     const ghPat = "ghp_startup_github_pat_889900";
-    seedStore.upsertMember(
-      { id: "alice", name: "Alice", email: "alice@ezcloud.cc", enabled: true },
-      { giteaToken: legacyPat, giteaUrl: "https://git.ezcloud.cc", githubToken: ghPat },
+    seedStore.upsertMember({
+      id: "alice",
+      name: "Alice",
+      email: "alice@ezcloud.cc",
+      enabled: true,
+    });
+    fs.writeFileSync(
+      seedStore.secretsPath,
+      JSON.stringify(
+        {
+          version: 1,
+          secrets: {
+            alice: {
+              gitProvider: "gitea",
+              giteaToken: legacyPat,
+              giteaUrl: "https://git.ezcloud.cc",
+              githubToken: ghPat,
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+          },
+          botSecrets: {},
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
     );
     const credScript = path.join(dataDir, "bin", "cred-alice.sh");
     fs.mkdirSync(path.dirname(credScript), { recursive: true });

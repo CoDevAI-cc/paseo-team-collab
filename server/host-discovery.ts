@@ -65,13 +65,6 @@ export interface ParsedTeaLogin {
   gtAuthMethod?: string;
 }
 
-export type ReadGtTokenAsyncFn = (params: {
-  configDir: string;
-  hostUrl: string;
-  username: string;
-  signal?: AbortSignal;
-}) => Promise<string | null> | string | null;
-
 export interface GitGlobalIdentity {
   name: string | null;
   email: string | null;
@@ -102,7 +95,6 @@ export interface HostDiscoveryOptions {
   hostGlabConfigPaths?: readonly string[];
   hostGhConfigPaths?: readonly string[];
   realGtBin?: string;
-  readGtTokenAsync?: ReadGtTokenAsyncFn;
   excludeDataDir?: string;
   homeDir?: string;
   existingRosterMembers?: readonly TeamMemberProfile[];
@@ -687,21 +679,6 @@ export function resolveHostRealCliBinary(
       // Continue scanning PATH
     }
   }
-  return null;
-}
-
-export async function resolveGtKeyringTokenAsync(_params: {
-  configDir: string;
-  hostUrl: string;
-  username: string;
-  realGtBin?: string;
-  excludeDataDir?: string;
-  readGtTokenAsync?: ReadGtTokenAsyncFn;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<string | null> {
-  // PR-5: Disabled global host Gitea keyring token fallback.
-  // Gitea credentials must come exclusively from Hub 4h ephemeral leases via UDS.
   return null;
 }
 
@@ -1374,7 +1351,6 @@ export async function findHostTeaLoginByNameAsync(
     hostGhConfigPaths?: readonly string[];
     excludeDataDir?: string;
     realGtBin?: string;
-    readGtTokenAsync?: ReadGtTokenAsyncFn;
     timeoutMs?: number;
     checkSshKeyExists?: (candidatePath: string) => boolean;
     fallbackHint?: { serverUrl?: string | null; username?: string | null };
