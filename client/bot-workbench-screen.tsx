@@ -52,6 +52,7 @@ import {
   getLatestBotWorkbenchNavigation,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
+  openHostBotLearning,
   openHostBotTasks,
   setActiveTeamCollabBot,
   subscribeBotTasksChanged,
@@ -154,6 +155,7 @@ function getAutoArchivePauseReasonLabelKey(reason: BotThreadAutoArchivePauseReas
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const dangerFg = pickReadableForeground(theme.colors.statusDanger);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -1418,6 +1420,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const handlePopOutTasksScreen = useCallback(() => {
     openHostBotTasks({
+      hostId: targetHostId || resolvedHostId,
+      botId,
+      ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+    });
+  }, [botId, effectiveActorMemberId, resolvedHostId, targetHostId]);
+
+  const handleOpenEvolutionCenter = useCallback(() => {
+    openHostBotLearning({
       hostId: targetHostId || resolvedHostId,
       botId,
       ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
@@ -2696,7 +2706,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           style={[
             styles.settingsEvolutionDot,
             {
-              backgroundColor: theme.colors.accent,
+              backgroundColor: theme.colors.statusDanger,
               borderColor: theme.colors.surface0,
             },
           ]}
@@ -2980,6 +2990,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
         onActiveTaskCountChange={handleActiveTaskCountChange}
+        onOpenEvolutionCenter={handleOpenEvolutionCenter}
         botDraftKey={botCountKey}
         botDrafts={brainDraftsByBot[botCountKey]}
         onChangeBotDraft={handleChangeBotDraft}
@@ -3030,6 +3041,38 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         >
           {bot.name}
         </Text>
+        <Pressable
+          testID="bot-workbench-open-learning-btn"
+          accessibilityRole="button"
+          accessibilityLabel={t("bots.openInEvolutionCenterAction")}
+          hitSlop={4}
+          onPress={handleOpenEvolutionCenter}
+          style={[
+            styles.settingsBackBtn,
+            webNoOutlineStyle,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: pendingEvolutionTotal > 0 ? theme.colors.accent : theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+          {!layout.compact ? (
+            <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+              {t("bots.openInEvolutionCenterAction")}
+            </Text>
+          ) : null}
+          {pendingEvolutionTotal > 0 ? (
+            <View
+              testID="bot-workbench-open-learning-badge"
+              style={[styles.settingsNavBadge, { backgroundColor: theme.colors.statusDanger }]}
+            >
+              <Text style={{ fontSize: 10, fontWeight: "600", color: dangerFg }}>
+                {pendingEvolutionTotal}
+              </Text>
+            </View>
+          ) : null}
+        </Pressable>
       </View>
 
       {layout.compact ? (
@@ -3251,6 +3294,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onSwitchToThread={handleSwitchToTaskThread}
         onTasksChanged={emitTeamBotsChanged}
         onActiveTaskCountChange={handleActiveTaskCountChange}
+        onOpenEvolutionCenter={handleOpenEvolutionCenter}
         botDraftKey={botCountKey}
         botDrafts={brainDraftsByBot[botCountKey]}
         onChangeBotDraft={handleChangeBotDraft}
@@ -3380,7 +3424,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                         style={[
                           styles.settingsEvolutionDot,
                           {
-                            backgroundColor: theme.colors.accent,
+                            backgroundColor: theme.colors.statusDanger,
                             borderColor: theme.colors.surface1,
                           },
                         ]}
@@ -3435,6 +3479,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     onTasksChanged={emitTeamBotsChanged}
                     onActiveTaskCountChange={handleActiveTaskCountChange}
                     onPopOutTasksScreen={layout.compact ? handlePopOutTasksScreen : undefined}
+                    onOpenEvolutionCenter={handleOpenEvolutionCenter}
                     botDraftKey={botCountKey}
                     botDrafts={brainDraftsByBot[botCountKey]}
                     onChangeBotDraft={handleChangeBotDraft}

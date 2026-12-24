@@ -107,6 +107,7 @@ export interface BotInspectorPanelsProps {
   onTasksChanged?: () => void;
   onActiveTaskCountChange?: (count: number) => void;
   onPopOutTasksScreen?: () => void;
+  onOpenEvolutionCenter?: () => void;
   botDraftKey?: string;
   botDrafts?: BotBrainDrafts;
   onChangeBotDraft?: (
@@ -157,6 +158,7 @@ export function BotInspectorPanels({
   onTasksChanged,
   onActiveTaskCountChange,
   onPopOutTasksScreen,
+  onOpenEvolutionCenter,
   botDraftKey,
   botDrafts,
   onChangeBotDraft,
@@ -1647,6 +1649,7 @@ export function BotInspectorPanels({
   );
 
   const showReadOnlyNotice = resolvedTab === "tasks" ? !(canEditTasks ?? canEdit) : !canEdit;
+  const pendingEvolutionTotal = evolutionProposals.filter((p) => p.status === "pending").length;
 
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
@@ -1661,6 +1664,37 @@ export function BotInspectorPanels({
             {t("bots.readOnlyNotice")}
           </Text>
         </View>
+      ) : null}
+
+      {resolvedTab === "tasks" && pendingEvolutionTotal > 0 && onOpenEvolutionCenter ? (
+        <Pressable
+          testID="bot-inspector-tasks-open-learning-btn"
+          accessibilityRole="button"
+          onPress={onOpenEvolutionCenter}
+          style={[
+            styles.noticeBox,
+            styles.rowBetween,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.accent,
+            },
+          ]}
+        >
+          <View style={styles.rowCenterGap}>
+            <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+            <Text
+              style={[styles.noticeText, { color: theme.colors.foreground, fontWeight: "500" }]}
+            >
+              {t("bots.inspectorPendingEvolutionBanner", { count: pendingEvolutionTotal })}
+            </Text>
+          </View>
+          <View style={styles.rowCenterGap}>
+            <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+              {t("bots.openInEvolutionCenterAction")}
+            </Text>
+            <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+          </View>
+        </Pressable>
       ) : null}
 
       {resolvedTab === "tasks" ? (
@@ -1747,6 +1781,7 @@ export function BotInspectorPanels({
                 busy={saving}
                 getCurrentMarkdown={() => soulMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+                onOpenEvolutionCenter={onOpenEvolutionCenter}
               />
 
               <AgentTextAssist
@@ -1820,6 +1855,7 @@ export function BotInspectorPanels({
                 busy={saving}
                 getCurrentMarkdown={() => agentsMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+                onOpenEvolutionCenter={onOpenEvolutionCenter}
               />
 
               {agentsIsDefault ? (
@@ -1906,6 +1942,7 @@ export function BotInspectorPanels({
                 busy={saving}
                 getCurrentMarkdown={() => userMarkdown}
                 onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+                onOpenEvolutionCenter={onOpenEvolutionCenter}
               />
 
               <View
@@ -2071,6 +2108,7 @@ export function BotInspectorPanels({
           skills={skills}
           onRefreshBrain={onRefreshBrain}
           onResolveEvolution={handleResolveEvolution}
+          onOpenEvolutionCenter={onOpenEvolutionCenter}
         />
       ) : null}
 
@@ -2520,6 +2558,7 @@ export function BotInspectorPanels({
             guardrailStatus={guardrailStatus}
             recentRuns={recentRuns}
             onRefreshBrain={onRefreshBrain}
+            onOpenEvolutionCenter={onOpenEvolutionCenter}
           />
           {renderMcpSection()}
         </View>
@@ -2560,6 +2599,12 @@ const styles = StyleSheet.create({
   },
   noticeText: {
     fontSize: 12,
+  },
+  rowCenterGap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 1,
   },
   section: {
     gap: 10,

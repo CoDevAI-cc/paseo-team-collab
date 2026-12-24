@@ -22,7 +22,7 @@ import {
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
-import { pickReadableForeground } from "./appearance.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
@@ -32,6 +32,7 @@ import {
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotGraph,
+  openHostBotLearning,
   openHostBotTasks,
   openHostBotWorkbench,
   publishSharedBotSummaries,
@@ -1424,6 +1425,29 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               </Pressable>
 
               <Pressable
+                testID="bot-dock-menu-open-learning"
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={14}
+                  color={
+                    alertSummary.evolutionCount > 0 ? theme.colors.accent : theme.colors.foreground
+                  }
+                />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {alertSummary.evolutionCount > 0
+                    ? `${t("bots.dockOpenLearningAction")} (${alertSummary.evolutionCount})`
+                    : t("bots.dockOpenLearningAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
                 testID="bot-dock-menu-open-tasks"
                 accessibilityRole="button"
                 onPress={() => {
@@ -2088,6 +2112,50 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         <View style={styles.dockHeaderRight}>
           {capableHosts.length > 0 ? (
             <Pressable
+              testID="bot-dock-open-learning-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.dockOpenLearningA11y", {
+                count: alertSummary.evolutionCount,
+              })}
+              onPress={() => openHostBotLearning(actorMemberId ? { actorMemberId } : undefined)}
+              hitSlop={4}
+              style={[
+                styles.iconActionBtnPlain,
+                styles.learningHeaderBtn,
+                alertSummary.evolutionCount > 0
+                  ? { backgroundColor: withColorAlpha(theme.colors.accent, 0.14) }
+                  : null,
+              ]}
+            >
+              <Icon
+                name="Sparkles"
+                size={13}
+                color={
+                  alertSummary.evolutionCount > 0
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              {alertSummary.evolutionCount > 0 ? (
+                <View
+                  testID="bot-dock-open-learning-badge"
+                  style={[
+                    styles.learningHeaderBadge,
+                    {
+                      backgroundColor: theme.colors.statusDanger,
+                      borderColor: theme.colors.surface0,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.learningHeaderBadgeText, { color: dangerFg }]}>
+                    {alertSummary.evolutionCount > 9 ? "9+" : alertSummary.evolutionCount}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
+          ) : null}
+          {capableHosts.length > 0 ? (
+            <Pressable
               testID="bot-dock-open-tasks-btn"
               accessibilityRole="button"
               accessibilityLabel={t("bots.openAllTasksAction")}
@@ -2338,14 +2406,15 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 4,
   },
   dockHeaderLeft: {
     flex: 1,
     minWidth: 0,
+    overflow: "hidden",
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
   },
   dockHeaderTitle: {
     fontSize: 11,
@@ -2355,19 +2424,20 @@ const styles = StyleSheet.create({
   dockHeaderRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 3,
+    paddingRight: 2,
     flexShrink: 0,
   },
   alertPillsRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 3,
     flexShrink: 0,
   },
   alertPill: {
     flexDirection: "row",
-    gap: 3,
-    paddingHorizontal: 6,
+    gap: 2,
+    paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 999,
     borderWidth: 1,
@@ -2416,11 +2486,32 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   iconActionBtnPlain: {
-    width: 24,
-    height: 24,
+    width: 22,
+    height: 22,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
+  },
+  learningHeaderBtn: {
+    position: "relative",
+    overflow: "visible",
+  },
+  learningHeaderBadge: {
+    position: "absolute",
+    top: -3,
+    right: -4,
+    minWidth: 14,
+    height: 14,
+    paddingHorizontal: 3,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  learningHeaderBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    lineHeight: 11,
   },
   tilesRow: {
     flexDirection: "row",

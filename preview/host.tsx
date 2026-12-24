@@ -39,6 +39,8 @@ import {
   resolveBotThreadKind,
   resolveEffectiveTaskAutoArchiveHours,
   sanitizeAllowedDelegateBotIds,
+  type BotEvolutionConflictDetail,
+  type BotEvolutionTarget,
   type BotGraphViewMode,
   type BotRuntimeSummary,
   type BotTaskDecision,
@@ -193,6 +195,28 @@ export function setPreviewBotGraphNavigationHandler(
     | null,
 ): void {
   previewBotGraphNavigationHandler = handler;
+}
+
+let previewBotLearningNavigationHandler:
+  | ((target: {
+      hostId?: string | null;
+      botId?: string | null;
+      target?: BotEvolutionTarget;
+      proposalId?: string | null;
+    }) => void)
+  | null = null;
+
+export function setPreviewBotLearningNavigationHandler(
+  handler:
+    | ((target: {
+        hostId?: string | null;
+        botId?: string | null;
+        target?: BotEvolutionTarget;
+        proposalId?: string | null;
+      }) => void)
+    | null,
+): void {
+  previewBotLearningNavigationHandler = handler;
 }
 
 let previewBotTasksNavigationHandler:
@@ -2319,9 +2343,14 @@ export function initShowcaseHostRegistry(): void {
       },
       listPendingBotEvolutions: async (input) => ({
         hostId,
-        items: input?.target
-          ? previewPendingEvolutions.filter((item) => item.target === input.target)
-          : previewPendingEvolutions.map((item) => ({ ...item })),
+        items: previewPendingEvolutions
+          .filter((item) => {
+            if (input?.botId && item.botId !== input.botId) return false;
+            if (input?.target && item.target !== input.target) return false;
+            if (input?.riskTier && item.riskTier !== input.riskTier) return false;
+            return true;
+          })
+          .map((item) => ({ ...item })),
       }),
       batchAcceptBotEvolutions: async (input) => {
         const targets = input.proposalIds
@@ -2358,14 +2387,134 @@ export function initShowcaseHostRegistry(): void {
           proposals: [],
         };
       },
+      batchDecideBotEvolutions: async (input) => {
+        const targets = input.items
+          .map((entry) =>
+            previewPendingEvolutions.find(
+              (item) =>
+                item.proposalId === entry.proposalId &&
+                (!entry.botId || item.botId === entry.botId),
+            ),
+          )
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        if (input.decision === "accept") {
+          const needsHighRiskConfirm = targets.some((item) => item.target !== "knowledge");
+          if (needsHighRiskConfirm && input.confirmHighRisk !== true) {
+            throw new Error(
+              "Batch accept containing non-knowledge proposals requires confirmHighRisk: true",
+            );
+          }
+          const conflicts: BotEvolutionConflictDetail[] = targets
+            .filter((item) => item.conflictState === "conflicted")
+            .map((item) => ({
+              proposalId: item.proposalId,
+              botId: item.botId,
+              relPath: item.relPath,
+              reason: "baseline_mismatch" as const,
+              baseExisted: item.baseExisted ?? null,
+              baseContentSha256: item.baseContentSha256 ?? null,
+              currentExisted: item.currentExisted ?? true,
+              currentSha256: item.currentContentSha256 ?? "",
+              currentMarkdown: item.currentMarkdown,
+            }));
+          if (conflicts.length > 0) {
+            return {
+              ok: false,
+              decided: [],
+              conflicts,
+            };
+          }
+        }
+        const nowIso = new Date().toISOString();
+        const decidedSet = new Set(targets.map((item) => item.proposalId));
+        previewPendingEvolutions = previewPendingEvolutions.filter(
+          (item) => !decidedSet.has(item.proposalId),
+        );
+        let nextStatus: "accepted" | "rejected" | "superseded" = "superseded";
+        if (input.decision === "accept") {
+          nextStatus = "accepted";
+        } else if (input.decision === "reject") {
+          nextStatus = "rejected";
+        }
+        return {
+          ok: true,
+          decided: targets.map((item) => ({
+            proposalId: item.proposalId,
+            botId: item.botId,
+            target: item.target,
+            skillId: item.skillId,
+            targetPath: item.targetPath,
+            title: item.title,
+            rationale: item.rationale,
+            proposedMarkdown: item.proposedMarkdown,
+            status: nextStatus,
+            decisionNote: input.decisionNote ?? null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: item.createdAt,
+            decidedAt: nowIso,
+          })),
+          conflicts: [],
+        };
+      },
       resolveBotEvolution: async (input) => {
         const matched = previewPendingEvolutions.find(
           (item) => item.proposalId === input.proposalId,
         );
+        if (input.decision === "accept" && matched) {
+          const isConflicted = matched.conflictState === "conflicted";
+          const currentSha = matched.currentContentSha256 ?? "";
+          const hasValidMerge =
+            Boolean(input.editedMarkdown) &&
+            (!input.expectedCurrentSha256 || input.expectedCurrentSha256 === currentSha);
+          if (
+            (isConflicted && !input.forceConflicted && !hasValidMerge) ||
+            (input.expectedCurrentSha256 &&
+              currentSha &&
+              input.expectedCurrentSha256 !== currentSha)
+          ) {
+            return {
+              ok: false,
+              proposal: {
+                proposalId: input.proposalId,
+                botId: input.botId,
+                target: matched.target,
+                skillId: matched.skillId,
+                targetPath: matched.targetPath,
+                title: matched.title,
+                rationale: matched.rationale,
+                proposedMarkdown: matched.proposedMarkdown,
+                status: "pending" as const,
+                decisionNote: null,
+                decidedByMemberId: null,
+                createdAt: matched.createdAt,
+                decidedAt: null,
+                conflictState: "conflicted" as const,
+              },
+              proposals: [],
+              conflict: {
+                proposalId: input.proposalId,
+                botId: input.botId,
+                relPath: matched.relPath,
+                reason: "baseline_mismatch" as const,
+                baseExisted: matched.baseExisted ?? null,
+                baseContentSha256: matched.baseContentSha256 ?? null,
+                currentExisted: matched.currentExisted ?? true,
+                currentSha256: currentSha,
+                currentMarkdown: matched.currentMarkdown,
+              },
+            };
+          }
+        }
         previewPendingEvolutions = previewPendingEvolutions.filter(
           (item) => item.proposalId !== input.proposalId,
         );
         const nowIso = new Date().toISOString();
+        let nextStatus: "accepted" | "rejected" | "superseded" = "superseded";
+        if (input.decision === "accept") {
+          nextStatus = "accepted";
+        } else if (input.decision === "reject") {
+          nextStatus = "rejected";
+        }
         return {
           ok: true,
           proposal: {
@@ -2376,8 +2525,8 @@ export function initShowcaseHostRegistry(): void {
             targetPath: matched?.targetPath ?? null,
             title: matched?.title ?? "Preview evolution proposal",
             rationale: matched?.rationale ?? "",
-            proposedMarkdown: matched?.proposedMarkdown ?? "",
-            status: input.decision === "accept" ? "accepted" : "rejected",
+            proposedMarkdown: input.editedMarkdown ?? matched?.proposedMarkdown ?? "",
+            status: nextStatus,
             decisionNote: input.decisionNote ?? null,
             decidedByMemberId: input.actorMemberId,
             createdAt: matched?.createdAt ?? nowIso,
@@ -2466,7 +2615,14 @@ export function initShowcaseHostRegistry(): void {
         return { ok: true, detached: true, alreadyDetached: false, binding: nextBinding };
       },
       promoteHubSkill: async (input) => buildShowcaseHubPromoteResult(input),
-      openBotLearning: () => {},
+      openBotLearning: (params) => {
+        previewBotLearningNavigationHandler?.({
+          hostId: params?.hostId ?? hostId,
+          botId: params?.botId ?? null,
+          target: params?.target,
+          proposalId: params?.proposalId ?? null,
+        });
+      },
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;
         if (params.focusTaskId) {

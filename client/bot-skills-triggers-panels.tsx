@@ -49,6 +49,7 @@ export interface BotSkillsTriggersPanelsProps {
   guardrailStatus?: BotGuardrailStatus;
   recentRuns: BotTriggerRunRecord[];
   onRefreshBrain(): Promise<void>;
+  onOpenEvolutionCenter?: () => void;
 }
 
 const TOOL_GROUPS: readonly BotBuiltinToolGroup[] = ["orchestration", "ops", "notify"];
@@ -134,6 +135,7 @@ export function BotSkillsTriggersPanels({
   guardrailStatus,
   recentRuns,
   onRefreshBrain,
+  onOpenEvolutionCenter,
 }: BotSkillsTriggersPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -899,6 +901,7 @@ export function BotSkillsTriggersPanels({
           canEdit={canEdit}
           busy={busy}
           onResolve={(proposal, decision) => void handleResolveSkillProposal(proposal, decision)}
+          onOpenEvolutionCenter={onOpenEvolutionCenter}
         />
 
         {promotableProposals.length > 0 ? (
