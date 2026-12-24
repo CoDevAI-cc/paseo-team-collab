@@ -68,6 +68,7 @@ import { BotDock } from "../client/bot-dock.js";
 import { BotTasksScreen } from "../client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import {
+  notifyTeamBotsChanged,
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
   type RegisterTeamCollabHostInput,
@@ -1107,15 +1108,22 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
       linkedThreads: [],
     });
 
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const readBotBrain = vi.fn(async ({ botId }: { botId: string }) => {
+      if (botId === "bot-beta") {
+        throw new Error("brain read failed for beta");
+      }
+      return makeBotBrainOutput({
+        bot: bots.find((b) => b.bot.id === botId)?.bot ?? bots[0]!.bot,
+        threads: bots.find((b) => b.bot.id === botId)?.threads ?? [],
+        archivedThreads: botId === "bot-alpha" ? [archivedThread] : [],
+      });
+    });
+
     const reg = registerTeamCollabHost(
       makeBaseHost({
         listBots: async () => ({ hostId: "host-a", bots }),
-        readBotBrain: async ({ botId }) =>
-          makeBotBrainOutput({
-            bot: bots.find((b) => b.bot.id === botId)?.bot ?? bots[0]!.bot,
-            threads: bots.find((b) => b.bot.id === botId)?.threads ?? [],
-            archivedThreads: botId === "bot-alpha" ? [archivedThread] : [],
-          }),
+        readBotBrain,
         listBotTasks: async () => ({
           hostId: "host-a",
           tasks: [taskOnArchived],
@@ -1140,6 +1148,18 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
         navigation={getNav()}
       />,
     );
+
+    // M2: rejected readBotBrain logs console.warn and stable bots across silent reload do not re-fan-out readBotBrain
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[team-collab] Failed to read bot brain in BotTasksScreen:",
+      expect.any(Error),
+    );
+    const brainCallsBeforeSilentPoll = readBotBrain.mock.calls.length;
+    await act(async () => {
+      notifyTeamBotsChanged();
+      await flushUi();
+    });
+    expect(readBotBrain.mock.calls.length).toBe(brainCallsBeforeSilentPoll);
 
     // All-Bots mode aggregates archivedThreads from readBotBrain and jumps to archived thread with real botId
     await act(async () => {
@@ -1185,6 +1205,29 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
       );
       await flushUi();
     });
+    expect(
+      findByTestIdUnique(remoteConnectingTree.root, "bot-tasks-screen-host-offline"),
+    ).toBeTruthy();
+
+    // L1: status === "online" without activeHostEntry renders offline/unavailable instead of infinite connecting spinner
+    hostsOverrideBox.current = [
+      { serverId: "remote-b", label: "Remote B", status: "online" } as never,
+    ];
+    await act(async () => {
+      remoteConnectingTree.update(
+        <BotTasksScreen
+          theme={TEST_BOT_THEME}
+          layout={getLayout(false)}
+          host={{ id: "host-a", label: "Host A" }}
+          params={{ hostId: "remote-b", botId: "bot-remote", actorMemberId: "alice" }}
+          navigation={getNav()}
+        />,
+      );
+      await flushUi();
+    });
+    expect(
+      findAllByTestIdUnique(remoteConnectingTree.root, "bot-tasks-screen-host-connecting"),
+    ).toHaveLength(0);
     expect(
       findByTestIdUnique(remoteConnectingTree.root, "bot-tasks-screen-host-offline"),
     ).toBeTruthy();
