@@ -16,10 +16,10 @@
 
 - [ ] 实现租约激活、列表、单条校验与吊销 HTTP API，并上线前端租约管理界面。
 
-## PR-4（`paseo-team-collab`）：TC L2 UDS Helper、`gt`/`tea` Shim 与 Hub 租约接线（后续 PR）
+## PR-4（`paseo-team-collab`）：TC L2 UDS Helper、`gt`/`tea` Shim 与 Hub 租约接线
 
-- [ ] 实现本地 UDS git-credential-helper 与 `gt`/`tea` 短期 Token shim，替代本地长效 Gitea Token。
-- [ ] 接入 PR-1 预留的 `giteaLeaseVerifier` 接缝，实时核验 Hub `lease.member_user_id === member.hubUserId`。
+- [x] 实现本地 UDS git-credential-helper 与 `gt`/`tea` 短期 Token shim，替代本地长效 Gitea Token。
+- [x] 接入 PR-1 预留的 `giteaLeaseVerifier` 接缝，实时核验 Hub `lease.member_user_id === member.hubUserId`。
 
 ## PR-5（收口）：存量凭据清理与 OpenSpec 归档（后续 PR）
 

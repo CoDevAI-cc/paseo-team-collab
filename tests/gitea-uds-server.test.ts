@@ -1,0 +1,1134 @@
+// @vitest-environment node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { formatGiteaLeaseAuthPrompt } from "../server/gitea-lease-prompt.js";
+import {
+  createGiteaLeaseVerifier,
+  GiteaUdsServer,
+  type GiteaUdsResponse,
+} from "../server/gitea-uds-server.js";
+import type { HubCredentials } from "../server/hub-credentials.js";
+import { HubLeaseBroker } from "../server/hub-lease-broker.js";
+import { SYSTEM_BOT_MEMBER_ID, type TeamMemberProfile } from "../shared/contracts.js";
+
+const HUB_URL = "https://hub.example.test";
+const ENV_CREDENTIAL = "cdah_env_uds_test_secret_123456";
+const DEFAULT_CREDS: HubCredentials = {
+  hubUrl: HUB_URL,
+  envCredential: ENV_CREDENTIAL,
+  envId: 17,
+  envSlug: "dev-mac-01",
+};
+
+const DEFAULT_ROSTER: TeamMemberProfile[] = [
+  {
+    id: "alice",
+    name: "Alice",
+    email: "alice@acme.example",
+    teams: ["core"],
+    hubUserId: 101,
+    enabled: true,
+  },
+  {
+    id: "bob",
+    name: "Bob",
+    email: "bob@acme.example",
+    teams: ["core"],
+    hubUserId: 202,
+    enabled: true,
+  },
+  {
+    id: "charlie",
+    name: "Charlie",
+    email: "charlie@acme.example",
+    teams: ["core"],
+    enabled: true,
+  },
+];
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function sendUdsLine(socketPath: string, payload: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection(socketPath);
+    const chunks: Buffer[] = [];
+    client.on("connect", () => {
+      client.write(payload);
+    });
+    client.on("data", (chunk) => {
+      chunks.push(chunk);
+    });
+    client.on("end", () => {
+      resolve(Buffer.concat(chunks).toString("utf8").trim());
+    });
+    client.on("error", (err) => {
+      reject(err);
+    });
+  });
+}
+
+async function sendUdsRequest(
+  socketPath: string,
+  req: Record<string, unknown>,
+): Promise<GiteaUdsResponse> {
+  const raw = await sendUdsLine(socketPath, `${JSON.stringify(req)}\n`);
+  return JSON.parse(raw) as GiteaUdsResponse;
+}
+
+describe("formatGiteaLeaseAuthPrompt", () => {
+  it("formats structured prompts with approval deep-link, Vault guidance, and lease_advisory honesty", () => {
+    const pending = formatGiteaLeaseAuthPrompt({
+      code: "LEASE_PENDING_APPROVAL",
+      memberId: "alice",
+      repoSlug: "acme/web",
+      targetHost: "git.ezcloud.cc",
+      hubUrl: `${HUB_URL}/`,
+      approvalId: "apr_gitea 1/2",
+    });
+    expect(pending.code).toBe("LEASE_PENDING_APPROVAL");
+    expect(pending.approvalUrl).toBe(
+      `${HUB_URL}/team-bots/approvals?approvalId=${encodeURIComponent("apr_gitea 1/2")}`,
+    );
+    expect(pending.message).toContain("@alice");
+    expect(pending.message).toContain("acme/web");
+    expect(pending.message).toContain(pending.approvalUrl!);
+
+    const vaultMissing = formatGiteaLeaseAuthPrompt({
+      code: "GIT_CREDENTIAL_NOT_CONFIGURED",
+      memberId: "alice",
+      repoSlug: "acme/web",
+      hubUrl: HUB_URL,
+      expiresAtScope: "lease_advisory",
+      forgeEnforcedExpiry: false,
+      expiresAt: "2026-12-24T14:00:00.000Z",
+    });
+    expect(vaultMissing.message).toContain("Vault");
+    expect(vaultMissing.message).toContain("PAT");
+    expect(vaultMissing.leaseAdvisoryNote).toContain("lease_advisory");
+    expect(vaultMissing.leaseAdvisoryNote).toContain("forge_enforced_expiry=false");
+    expect(vaultMissing.message).toContain(vaultMissing.leaseAdvisoryNote!);
+
+    const allCodes = [
+      "MISSING_TRIGGERED_BY_MEMBER",
+      "HUB_USER_UNBOUND",
+      "LEASE_MISSING",
+      "LEASE_EXPIRED",
+      "LEASE_REVOKED",
+      "REPO_SCOPE_DENIED",
+      "LEASE_USER_MISMATCH",
+    ] as const;
+    for (const code of allCodes) {
+      const formatted = formatGiteaLeaseAuthPrompt({
+        code,
+        memberId: "alice",
+        repoSlug: "acme/web",
+        hubUserId: 101,
+        leaseMemberUserId: 202,
+        allowedRepoSlugs: ["acme/other"],
+        hubUrl: HUB_URL,
+        approvalId: "apr_1",
+      });
+      expect(formatted.code).toBe(code);
+      expect(formatted.message.length).toBeGreaterThan(20);
+    }
+  });
+});
+
+describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
+  const servers: GiteaUdsServer[] = [];
+  const brokers: HubLeaseBroker[] = [];
+  let tmpDataDir: string;
+
+  beforeEach(() => {
+    // Keep path short (< 104 bytes) for macOS Unix domain socket limits.
+    tmpDataDir = fs.mkdtempSync(path.join("/tmp", "tc-uds-"));
+  });
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()!.dispose();
+    }
+    while (brokers.length > 0) {
+      await brokers.pop()!.dispose();
+    }
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  });
+
+  function trackBroker(broker: HubLeaseBroker): HubLeaseBroker {
+    brokers.push(broker);
+    return broker;
+  }
+
+  function trackServer(server: GiteaUdsServer): GiteaUdsServer {
+    servers.push(server);
+    return server;
+  }
+
+  it("enforces 0o700 run dir, 0o600 socket mode, rejects symlink escape, cleans stale socket, and unlinks on dispose", async () => {
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+
+    // 1. Symlink escape detection on <dataDir>/run
+    const escapeTarget = fs.mkdtempSync(path.join("/tmp", "tc-esc-"));
+    try {
+      const symlinkDataDir = fs.mkdtempSync(path.join("/tmp", "tc-sym-"));
+      try {
+        fs.symlinkSync(escapeTarget, path.join(symlinkDataDir, "run"));
+        const badServer = trackServer(
+          new GiteaUdsServer({
+            dataDir: symlinkDataDir,
+            hubLeaseBroker: broker,
+            getRoster: () => DEFAULT_ROSTER,
+            pid: 424242,
+          }),
+        );
+        await expect(badServer.start()).rejects.toThrow(/symlink|Unsafe run directory/i);
+      } finally {
+        fs.rmSync(symlinkDataDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(escapeTarget, { recursive: true, force: true });
+    }
+
+    // 2. Stale same-PID socket cleanup before listen
+    const pid = 31337;
+    const runDir = path.join(tmpDataDir, "run");
+    fs.mkdirSync(runDir, { mode: 0o755 });
+    const expectedSocketPath = path.join(runDir, `git-cred-${pid}.sock`);
+    const staleSrv = net.createServer();
+    await new Promise<void>((resolve) => staleSrv.listen(expectedSocketPath, resolve));
+    // Close without unlinking (simulate crashed daemon leaving stale .sock)
+    staleSrv.close();
+    // Recreate a stale socket file if Node unlinked it on close
+    if (!fs.existsSync(expectedSocketPath)) {
+      const staleSrv2 = net.createServer();
+      await new Promise<void>((resolve) => staleSrv2.listen(expectedSocketPath, resolve));
+      // Leave staleSrv2 closed after copying? Instead verify starting over an existing bound socket fails or unlinks stale.
+      staleSrv2.close();
+    }
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        pid,
+      }),
+    );
+    const socketPath = await uds.start();
+    expect(socketPath).toBe(path.join(fs.realpathSync(tmpDataDir), "run", `git-cred-${pid}.sock`));
+
+    const runDirMode = fs.statSync(uds.runDir!).mode & 0o777;
+    const sockMode = fs.statSync(socketPath).mode & 0o777;
+    expect(runDirMode).toBe(0o700);
+    expect(sockMode).toBe(0o600);
+
+    await uds.dispose();
+    expect(fs.existsSync(socketPath)).toBe(false);
+    expect(uds.socketPath).toBeNull();
+  });
+
+  it("unlinks socket cleanly during process exit handler", async () => {
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        pid: 41414,
+      }),
+    );
+    const socketPath = await uds.start();
+    expect(fs.existsSync(socketPath)).toBe(true);
+
+    // Invoke the registered sync exit handler directly without killing the Vitest worker.
+    (uds as unknown as { onProcessExit: () => void }).onProcessExit();
+    expect(fs.existsSync(socketPath)).toBe(false);
+  });
+
+  it("rejects forged IPC tokens, oversized/malformed requests, and forgotten agents", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        maxRequestBytes: 512,
+        requestTimeoutMs: 120,
+        pid: 51515,
+      }),
+    );
+    const socketPath = await uds.start();
+
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_alice_1",
+      workspaceId: "ws_1",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    // Forged token of identical length (tests timingSafeEqual path)
+    const forgedToken = `${ipcToken.slice(0, -1)}${ipcToken.endsWith("A") ? "B" : "A"}`;
+    const forgedRes = await sendUdsRequest(socketPath, {
+      ipcToken: forgedToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(forgedRes.ok).toBe(false);
+    if (!forgedRes.ok) {
+      expect(forgedRes.code).toBe("INVALID_IPC_TOKEN");
+    }
+
+    // Malformed JSON
+    const malformedRaw = await sendUdsLine(socketPath, "{not-valid-json\n");
+    expect(JSON.parse(malformedRaw)).toMatchObject({ ok: false, code: "INVALID_JSON" });
+
+    // Oversized payload (> 512 bytes)
+    const oversizedRaw = await sendUdsLine(socketPath, `${"x".repeat(600)}\n`);
+    expect(JSON.parse(oversizedRaw)).toMatchObject({ ok: false, code: "REQUEST_TOO_LARGE" });
+
+    // Timeout on idle socket
+    const timeoutRaw = await new Promise<string>((resolve, reject) => {
+      const client = net.createConnection(socketPath);
+      const chunks: Buffer[] = [];
+      client.on("data", (chunk) => chunks.push(chunk));
+      client.on("close", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
+      client.on("error", reject);
+    });
+    expect(JSON.parse(timeoutRaw)).toMatchObject({ ok: false, code: "REQUEST_TIMEOUT" });
+
+    // After forgetAgent, valid token is immediately rejected
+    uds.forgetAgent("ag_alice_1");
+    expect(uds.lookupSession(ipcToken)).toBeNull();
+    const afterForgetRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(afterForgetRes).toMatchObject({ ok: false, code: "INVALID_IPC_TOKEN" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces Option A, 3-way identity agreement, host/scope guards, and fails closed after expiry without calling Hub /redeem", async () => {
+    let nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+    const redeemCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        return jsonResponse({
+          status: "active",
+          lease_id: "lease_git_alice",
+          approval_id: "apr_git_alice",
+          redeem_token: "rt_secret_alice_999",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/web"],
+          expires_at_scope: "lease_advisory",
+          forge_enforced_expiry: false,
+        });
+      }
+      if (urlStr.endsWith("/ephemeral-keys/lease_git_alice/redeem") && init?.method === "POST") {
+        redeemCalls.push({ url: urlStr, body });
+        return jsonResponse({
+          username: "alice-gitea",
+          token: "gitea_pat_ephemeral_only_do_not_cache",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          expires_at_scope: "lease_advisory",
+          forge_enforced_expiry: false,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const leaseRes = await broker.resolveGitLease({
+      botId: "workspace:ws_alice",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["Acme/Web.git"],
+      purpose: "git push",
+    });
+    expect(leaseRes.status).toBe("active");
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => nowMs,
+        pid: 61616,
+      }),
+    );
+    const socketPath = await uds.start();
+
+    // 1. Option A: scheduled run with missing actorMemberId must NOT fall back to workspaceOwnerId/ownerMemberId
+    const schedReg = uds.registerSession({
+      agentId: "ag_sched",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: null,
+      ownerMemberId: "alice",
+      isScheduledRun: true,
+    });
+    const schedRes = await sendUdsRequest(socketPath, {
+      ipcToken: schedReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(schedRes).toMatchObject({ ok: false, code: "MISSING_TRIGGERED_BY_MEMBER" });
+
+    // 2. Option A: team bot without actorMemberId must NOT fall back
+    const teamReg = uds.registerSession({
+      agentId: "ag_team_bot",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: null,
+      botId: "bot_team_1",
+      botScope: "team",
+      ownerMemberId: "alice",
+    });
+    const teamRes = await sendUdsRequest(socketPath, {
+      ipcToken: teamReg.ipcToken,
+      kind: "gitea_cli",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(teamRes).toMatchObject({ ok: false, code: "MISSING_TRIGGERED_BY_MEMBER" });
+
+    // 3. 3-way mismatch: actorMemberId (bob) !== workspaceOwnerId (alice)
+    const mismatchReg = uds.registerSession({
+      agentId: "ag_mismatch",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: "bob",
+    });
+    const mismatchRes = await sendUdsRequest(socketPath, {
+      ipcToken: mismatchReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(mismatchRes).toMatchObject({ ok: false, code: "ACTOR_OWNER_MISMATCH" });
+
+    // 4. SYSTEM_BOT_MEMBER_ID forbidden
+    const sysBotReg = uds.registerSession({
+      agentId: "ag_sysbot",
+      workspaceId: "ws_sys",
+      workspaceOwnerId: SYSTEM_BOT_MEMBER_ID,
+      actorMemberId: SYSTEM_BOT_MEMBER_ID,
+    });
+    const sysBotRes = await sendUdsRequest(socketPath, {
+      ipcToken: sysBotReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(sysBotRes).toMatchObject({ ok: false, code: "SYSTEM_BOT_FORBIDDEN" });
+
+    // 5. Unbound hubUserId (charlie) rejected
+    const unboundReg = uds.registerSession({
+      agentId: "ag_charlie",
+      workspaceId: "ws_charlie",
+      workspaceOwnerId: "charlie",
+      actorMemberId: "charlie",
+    });
+    const unboundRes = await sendUdsRequest(socketPath, {
+      ipcToken: unboundReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(unboundRes).toMatchObject({ ok: false, code: "HUB_USER_UNBOUND" });
+
+    // 6. Valid alice session
+    const aliceReg = uds.registerSession({
+      agentId: "ag_alice",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      repoSlugs: ["acme/web"],
+    });
+
+    // Wrong host rejected
+    const badHostRes = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "git_http",
+      host: "github.com",
+      repoSlug: "acme/web",
+    });
+    expect(badHostRes).toMatchObject({ ok: false, code: "HOST_NOT_ALLOWED" });
+
+    // Wrong repo rejected (session repoSlugs guard)
+    const badRepoRes = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/secret",
+    });
+    expect(badRepoRes).toMatchObject({ ok: false, code: "REPO_SCOPE_DENIED" });
+    expect(redeemCalls).toHaveLength(0);
+
+    // Valid redeem via git_http using `path`
+    const okRes = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      path: "/Acme/Web.git",
+    });
+    expect(okRes).toEqual({
+      ok: true,
+      username: "alice-gitea",
+      token: "gitea_pat_ephemeral_only_do_not_cache",
+      expiresAt: "2026-12-24T14:00:00.000Z",
+      expiresAtScope: "lease_advisory",
+      forgeEnforcedExpiry: false,
+    });
+    expect(redeemCalls).toHaveLength(1);
+    expect(redeemCalls[0]?.body).toEqual({ repo_slug: "acme/web", operation: "git_http" });
+
+    // Advance past lease expiry -> next redeem immediately fails locally without calling Hub
+    nowMs = Date.parse("2026-12-24T14:00:01.000Z");
+    const expiredRes = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "gitea_cli",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(expiredRes.ok).toBe(false);
+    if (!expiredRes.ok) {
+      expect(expiredRes.code).toBe("LEASE_EXPIRED");
+      expect(expiredRes.leaseAdvisoryNote).toContain("lease_advisory");
+      expect(expiredRes.approvalUrl).toBe(
+        `${HUB_URL}/team-bots/approvals?approvalId=apr_git_alice`,
+      );
+    }
+    expect(redeemCalls).toHaveLength(1);
+  });
+
+  it("verifies live lease state in createGiteaLeaseVerifier without redundant /redeem HTTP calls", async () => {
+    let nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+    let redeemHttpCount = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes("/redeem")) {
+        redeemHttpCount += 1;
+      }
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        if (body.member_id === "202") {
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "apr_bob_pending",
+              lease_id: "lease_bob_pending",
+              expires_at: "2026-12-24T10:30:00.000Z",
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        return jsonResponse({
+          status: "active",
+          lease_id: "lease_alice_live",
+          approval_id: "apr_alice_live",
+          redeem_token: "rt_alice_live",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/app"],
+          expires_at_scope: "lease_advisory",
+          forge_enforced_expiry: false,
+        });
+      }
+      if (init?.method === "GET") {
+        // Hold long-poll open until aborted/disposed to keep approval pending
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init.signal;
+          if (signal?.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    await broker.resolveGitLease({
+      botId: "workspace:ws_alice",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/app"],
+      purpose: "git push",
+    });
+    await broker.resolveGitLease({
+      botId: "workspace:ws_bob",
+      memberUserId: 202,
+      hostId: "host-m4",
+      repoSlugs: ["acme/app"],
+      purpose: "git push",
+    });
+
+    // Create a tiny real git repo with origin pointing to git.ezcloud.cc/Acme/App.git
+    const repoDir = path.join(tmpDataDir, "repo-app");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/Acme/App.git"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => nowMs,
+      }),
+    );
+    uds.registerSession({
+      agentId: "ag_alice",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      cwd: repoDir,
+    });
+    uds.registerSession({
+      agentId: "ag_bob",
+      workspaceId: "ws_bob",
+      workspaceOwnerId: "bob",
+      actorMemberId: "bob",
+      cwd: repoDir,
+    });
+
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getSessionByAgentId: (id) => uds.getSessionByAgentId(id),
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+
+    // 1. Valid active lease passes purely from memory with 0 /redeem calls
+    const okCheck = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_alice",
+      cwd: repoDir,
+      targetHost: "git.ezcloud.cc",
+      command: "git push origin main",
+      agentId: "ag_alice",
+    });
+    expect(okCheck).toEqual({
+      ok: true,
+      leaseId: "lease_alice_live",
+      leaseMemberUserId: 101,
+    });
+    expect(redeemHttpCount).toBe(0);
+
+    // 2. Repo out of scope fails with REPO_SCOPE_DENIED
+    const scopeCheck = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_alice",
+      cwd: repoDir,
+      targetHost: "git.ezcloud.cc",
+      command: "git push https://git.ezcloud.cc/acme/other.git main",
+      agentId: "ag_alice",
+    });
+    expect(scopeCheck.ok).toBe(false);
+    if (!scopeCheck.ok) {
+      expect(scopeCheck.code).toBe("REPO_SCOPE_DENIED");
+      expect(scopeCheck.message).toContain("acme/other");
+    }
+
+    // 3. Pending approval returns LEASE_PENDING_APPROVAL with approval deep link
+    const pendingCheck = await verifier({
+      actorMemberId: "bob",
+      workspaceOwnerId: "bob",
+      hubUserId: 202,
+      workspaceId: "ws_bob",
+      cwd: repoDir,
+      targetHost: "git.ezcloud.cc",
+      command: "git push origin main",
+      agentId: "ag_bob",
+    });
+    expect(pendingCheck.ok).toBe(false);
+    if (!pendingCheck.ok) {
+      expect(pendingCheck.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(pendingCheck.message).toContain(
+        `${HUB_URL}/team-bots/approvals?approvalId=apr_bob_pending`,
+      );
+    }
+
+    // 4. Advance past expiry -> fails with LEASE_EXPIRED and 0 /redeem calls
+    nowMs = Date.parse("2026-12-24T14:00:05.000Z");
+    const expiredCheck = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_alice",
+      cwd: repoDir,
+      targetHost: "git.ezcloud.cc",
+      command: "git push origin main",
+      agentId: "ag_alice",
+    });
+    expect(expiredCheck.ok).toBe(false);
+    if (!expiredCheck.ok) {
+      expect(expiredCheck.code).toBe("LEASE_EXPIRED");
+      expect(expiredCheck.message).toContain("lease_advisory");
+    }
+
+    // 5. Explicit revoke -> fails with LEASE_REVOKED and 0 /redeem calls
+    await broker.revokeGitLease("lease_bob_pending");
+    const revokedCheck = await verifier({
+      actorMemberId: "bob",
+      workspaceOwnerId: "bob",
+      hubUserId: 202,
+      workspaceId: "ws_bob",
+      cwd: repoDir,
+      targetHost: "git.ezcloud.cc",
+      command: "git push origin main",
+      agentId: "ag_bob",
+    });
+    expect(revokedCheck.ok).toBe(false);
+    if (!revokedCheck.ok) {
+      expect(revokedCheck.code).toBe("LEASE_REVOKED");
+    }
+    expect(redeemHttpCount).toBe(0);
+  });
+
+  it("propagates Hub 403 GIT_CREDENTIAL_NOT_CONFIGURED through UDS with Vault guidance and invalidates local lease", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        return jsonResponse({
+          status: "active",
+          lease_id: "lease_no_pat",
+          approval_id: "apr_no_pat",
+          redeem_token: "rt_no_pat",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/web"],
+        });
+      }
+      if (urlStr.endsWith("/ephemeral-keys/lease_no_pat/redeem")) {
+        return jsonResponse(
+          { code: "GIT_CREDENTIAL_NOT_CONFIGURED", error: "User has not configured a Gitea PAT" },
+          403,
+        );
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_alice",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/web"],
+      purpose: "git push",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+        pid: 71717,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_alice_nopat",
+      workspaceId: "ws_alice",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    const res = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/web",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("GIT_CREDENTIAL_NOT_CONFIGURED");
+      expect(res.message).toContain("Vault");
+      expect(res.message).toContain("PAT");
+    }
+    expect(broker.getActiveGitLease({ leaseId: "lease_no_pat" })).toBeNull();
+  });
+
+  it("resolves unique non-origin Gitea remote and fails closed on ambiguous multi-Gitea remotes (M3)", async () => {
+    const dualRepo = path.join(tmpDataDir, "repo-dual-remote");
+    fs.mkdirSync(dualRepo, { recursive: true });
+    execFileSync("git", ["init"], { cwd: dualRepo, stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/octocat/demo.git"], {
+      cwd: dualRepo,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["remote", "add", "gitea", "https://git.ezcloud.cc/CodevAI/Dual-App.git"], {
+      cwd: dualRepo,
+      stdio: "ignore",
+    });
+
+    const ambigRepo = path.join(tmpDataDir, "repo-ambig-remote");
+    fs.mkdirSync(ambigRepo, { recursive: true });
+    execFileSync("git", ["init"], { cwd: ambigRepo, stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/octocat/demo.git"], {
+      cwd: ambigRepo,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["remote", "add", "gitea1", "https://git.ezcloud.cc/codevai/app-a.git"], {
+      cwd: ambigRepo,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["remote", "add", "gitea2", "https://git.ezcloud.cc/codevai/app-b.git"], {
+      cwd: ambigRepo,
+      stdio: "ignore",
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        return jsonResponse({
+          status: "active",
+          lease_id: "lease_dual",
+          redeem_token: "rt_dual",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["codevai/dual-app"],
+        });
+      }
+      if (urlStr.endsWith("/ephemeral-keys/lease_dual/redeem")) {
+        return jsonResponse({
+          username: "alice-gitea",
+          token: "pat_dual_ok",
+          expires_at: "2026-12-24T14:00:00.000Z",
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_dual",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["codevai/dual-app"],
+      purpose: "git push",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+        pid: 71718,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_dual",
+      workspaceId: "ws_dual",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      cwd: dualRepo,
+    });
+
+    // Dual remote: origin is github.com, unique Gitea remote is codevai/dual-app -> succeeds
+    const dualRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "gitea_cli",
+      host: "git.ezcloud.cc",
+      cwd: dualRepo,
+    });
+    expect(dualRes).toMatchObject({ ok: true, token: "pat_dual_ok" });
+
+    // Ambiguous 2 distinct Gitea remotes -> fail-closed REPO_SLUG_REQUIRED
+    const ambigRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "gitea_cli",
+      host: "git.ezcloud.cc",
+      cwd: ambigRepo,
+    });
+    expect(ambigRes).toMatchObject({ ok: false, code: "REPO_SLUG_REQUIRED" });
+
+    // Verifier also resolves unique non-origin Gitea remote and fails closed on ambiguity
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getSessionByAgentId: (id) => uds.getSessionByAgentId(id),
+      getHubUrl: () => HUB_URL,
+      now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+    });
+    expect(
+      await verifier({
+        actorMemberId: "alice",
+        workspaceOwnerId: "alice",
+        hubUserId: 101,
+        workspaceId: "ws_dual",
+        cwd: dualRepo,
+        targetHost: "git.ezcloud.cc",
+        command: "git push gitea main",
+        agentId: "ag_dual",
+      }),
+    ).toEqual({ ok: true, leaseId: "lease_dual", leaseMemberUserId: 101 });
+
+    expect(
+      await verifier({
+        actorMemberId: "alice",
+        workspaceOwnerId: "alice",
+        hubUserId: 101,
+        workspaceId: "ws_dual",
+        cwd: ambigRepo,
+        targetHost: "git.ezcloud.cc",
+        command: "git push gitea1 main",
+        agentId: "ag_dual",
+      }),
+    ).toMatchObject({ ok: false, code: "REPO_SLUG_REQUIRED" });
+  });
+
+  it("falls back to agent:${agentId} botId when both botId and workspaceId are absent (L1)", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({
+          status: "active",
+          lease_id: `lease_${String(body.bot_id)}`,
+          redeem_token: `rt_${String(body.bot_id)}`,
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/standalone"],
+        });
+      }
+      if (urlStr.includes("/redeem")) {
+        return jsonResponse({
+          username: "alice-gitea",
+          token: "pat_agent_fallback",
+          expires_at: "2026-12-24T14:00:00.000Z",
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "agent:ag_standalone",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/standalone"],
+      purpose: "agent.open.before",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+        pid: 71719,
+      }),
+    );
+    const socketPath = await uds.start();
+
+    const standaloneReg = uds.registerSession({
+      agentId: "ag_standalone",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: null,
+    });
+    const otherReg = uds.registerSession({
+      agentId: "ag_other",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: null,
+    });
+
+    // Matching agent:${agentId} succeeds
+    expect(
+      await sendUdsRequest(socketPath, {
+        ipcToken: standaloneReg.ipcToken,
+        kind: "gitea_cli",
+        host: "git.ezcloud.cc",
+        repoSlug: "acme/standalone",
+      }),
+    ).toMatchObject({ ok: true, token: "pat_agent_fallback" });
+
+    // Different agentId without its own lease fails closed instead of inheriting ag_standalone's lease
+    expect(
+      await sendUdsRequest(socketPath, {
+        ipcToken: otherReg.ipcToken,
+        kind: "gitea_cli",
+        host: "git.ezcloud.cc",
+        repoSlug: "acme/standalone",
+      }),
+    ).toMatchObject({ ok: false, code: "LEASE_MISSING" });
+
+    // createGiteaLeaseVerifier also uses agent:${agentId} with or without session lookup
+    const verifierNoSession = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+    });
+    expect(
+      await verifierNoSession({
+        actorMemberId: "alice",
+        workspaceOwnerId: "alice",
+        hubUserId: 101,
+        workspaceId: null,
+        cwd: null,
+        targetHost: "git.ezcloud.cc",
+        command: "gt -R acme/standalone pr create",
+        agentId: "ag_standalone",
+      }),
+    ).toEqual({ ok: true, leaseId: "lease_agent:ag_standalone", leaseMemberUserId: 101 });
+
+    expect(
+      await verifierNoSession({
+        actorMemberId: "alice",
+        workspaceOwnerId: "alice",
+        hubUserId: 101,
+        workspaceId: null,
+        cwd: null,
+        targetHost: "git.ezcloud.cc",
+        command: "gt -R acme/standalone pr create",
+        agentId: "ag_other",
+      }),
+    ).toMatchObject({ ok: false, code: "LEASE_MISSING" });
+  });
+
+  it("writes REQUEST_TIMEOUT JSON response when async /redeem exceeds socket timeout (L3)", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        return jsonResponse({
+          status: "active",
+          lease_id: "lease_slow_redeem",
+          redeem_token: "rt_slow_redeem",
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/slow"],
+        });
+      }
+      if (urlStr.endsWith("/ephemeral-keys/lease_slow_redeem/redeem")) {
+        // Stall longer than UDS requestTimeoutMs (80ms)
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          });
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+        postTimeoutMs: 5_000,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_slow",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/slow"],
+      purpose: "git push",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        requestTimeoutMs: 80,
+        now: () => Date.parse("2026-12-24T10:00:00.000Z"),
+        pid: 71720,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_slow",
+      workspaceId: "ws_slow",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    const res = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/slow",
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      code: "REQUEST_TIMEOUT",
+    });
+  });
+});

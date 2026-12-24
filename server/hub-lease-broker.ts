@@ -9,6 +9,9 @@ import {
 } from "./hub-credentials.js";
 
 export const DEFAULT_LEASE_TTL_SEC = 900;
+export const DEFAULT_GIT_LEASE_TTL_SEC = 14_400;
+export const MAX_GIT_LEASE_TTL_SEC = 28_800;
+export const MAX_GIT_LEASE_REPO_SLUGS = 16;
 export const DEFAULT_LEASE_MAX_COST_USD = 5;
 export const DEFAULT_POST_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_WAIT_SEC = 25;
@@ -69,6 +72,118 @@ const HubEphemeralKeyPollResponseSchema = z.discriminatedUnion("status", [
   }),
 ]);
 
+const GitLeaseActiveOrIssuedResponseSchema = z.object({
+  status: z.enum(["active", "issued"]),
+  lease_id: z.string().trim().min(1),
+  approval_id: z.string().trim().min(1).nullable().optional(),
+  redeem_token: z.string().trim().min(1).nullable().optional(),
+  expires_at: z.string().trim().min(1),
+  repo_scopes: z.array(z.string()).optional(),
+  repo_slugs: z.array(z.string()).optional(),
+  granted_scopes: z.array(z.string()).optional(),
+  expires_at_scope: z.string().trim().min(1).nullable().optional(),
+  forge_enforced_expiry: z.boolean().nullable().optional(),
+  idempotent_replay: z.boolean().optional(),
+  token_delivered: z.boolean().optional(),
+});
+
+const GitLeasePollResponseSchema = z.discriminatedUnion("status", [
+  GitLeaseActiveOrIssuedResponseSchema.extend({ status: z.literal("active") }),
+  GitLeaseActiveOrIssuedResponseSchema.extend({ status: z.literal("issued") }),
+  z.object({
+    status: z.literal("approval_pending"),
+    approval_id: z.string().trim().min(1).optional(),
+    lease_id: z.string().trim().min(1).nullable().optional(),
+    expires_at: z.string().trim().min(1).optional(),
+    provider: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    status: z.literal("denied"),
+    decided_at: z.string().trim().min(1).nullable().optional(),
+    reason: z.string().trim().max(500).nullable().optional(),
+  }),
+  z.object({
+    status: z.literal("expired"),
+  }),
+  z.object({
+    status: z.literal("revoked"),
+  }),
+]);
+
+const GitLeaseRedeemResponseSchema = z.object({
+  username: z.string().trim().min(1),
+  token: z.string().trim().min(1),
+  expires_at: z.string().trim().min(1),
+  expires_at_scope: z.string().trim().min(1).nullable().optional(),
+  forge_enforced_expiry: z.boolean().nullable().optional(),
+});
+
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+
+function hasWhitespaceOrControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return /\s/.test(raw);
+}
+
+/**
+ * Strictly normalize and validate a Gitea `owner/repo` slug:
+ * lowercase, strip a single trailing `.git`, reject wildcards, `..`,
+ * whitespace, control chars, or multi-segment paths.
+ */
+export function normalizeAndValidateRepoSlug(raw: string): string | null {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return null;
+  }
+  if (hasWhitespaceOrControlChar(raw)) {
+    return null;
+  }
+  if (raw.includes("*") || raw.includes("?") || raw.includes("..") || raw.includes("\\")) {
+    return null;
+  }
+  let normalized = raw.toLowerCase();
+  if (normalized.endsWith(".git")) {
+    normalized = normalized.slice(0, -4);
+  }
+  const parts = normalized.split("/");
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [owner, repo] = parts;
+  if (!owner || !repo) {
+    return null;
+  }
+  if (!REPO_SLUG_SEGMENT_RE.test(owner) || !REPO_SLUG_SEGMENT_RE.test(repo)) {
+    return null;
+  }
+  if (owner === "." || repo === "." || owner.endsWith(".") || repo.endsWith(".")) {
+    return null;
+  }
+  return `${owner}/${repo}`;
+}
+
+export function normalizeAndValidateRepoSlugs(rawSlugs: readonly string[]): string[] | null {
+  if (!Array.isArray(rawSlugs) || rawSlugs.length === 0) {
+    return null;
+  }
+  const unique = new Set<string>();
+  for (const raw of rawSlugs) {
+    const valid = normalizeAndValidateRepoSlug(raw);
+    if (!valid) {
+      return null;
+    }
+    unique.add(valid);
+  }
+  if (unique.size < 1 || unique.size > MAX_GIT_LEASE_REPO_SLUGS) {
+    return null;
+  }
+  return Array.from(unique).sort((a, b) => a.localeCompare(b));
+}
+
 export interface HubLeaseRequest {
   hubBinding?: BotHubBinding | null;
   botId: string;
@@ -122,6 +237,127 @@ export interface HubLeaseStatusSummaryEntry {
   updatedAt: string;
 }
 
+export type GitLeaseExpiresAtScope = "lease_advisory" | "forge_enforced" | (string & {});
+
+export type GitRedeemOperation = "git_http" | "gitea_cli";
+
+export interface GitLeaseRequest {
+  hubBinding?: BotHubBinding | null;
+  hubUrl?: string;
+  envId?: number;
+  botId: string;
+  memberUserId: number;
+  hostId: string;
+  repoSlugs: readonly string[];
+  ttlSec?: number;
+  purpose: string;
+}
+
+export interface ActiveGitLeaseInfo {
+  cacheKey: string;
+  leaseId: string;
+  approvalId?: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  repoScopes: string[];
+  memberUserId: number;
+  botId: string;
+  hubUrl: string;
+  envId: number;
+  expiresAtScope?: GitLeaseExpiresAtScope;
+  forgeEnforcedExpiry?: boolean;
+}
+
+export type GitLeaseResult =
+  | {
+      status: "active";
+      leaseId: string;
+      approvalId?: string;
+      expiresAt: string;
+      expiresAtMs: number;
+      repoScopes: string[];
+      memberUserId: number;
+      botId: string;
+      hubUrl: string;
+      envId: number;
+      expiresAtScope?: GitLeaseExpiresAtScope;
+      forgeEnforcedExpiry?: boolean;
+    }
+  | {
+      status: "pending_approval";
+      approvalId: string;
+      leaseId?: string;
+      expiresAt: string;
+      provider: string;
+      hubUrl: string;
+    }
+  | { status: "standalone"; reason: string }
+  | { status: "cluster_mode_required"; code: "CLUSTER_MODE_REQUIRED" }
+  | {
+      status: "denied" | "expired" | "revoked" | "offline" | "error";
+      code?: string;
+      message?: string;
+      approvalId?: string;
+      hubUrl?: string;
+    };
+
+export interface GitLeaseStatusSummaryEntry {
+  cacheKey: string;
+  hubUrl: string;
+  envId: number;
+  botId: string;
+  memberUserId: number;
+  repoSlugs: string[];
+  status: GitLeaseResult["status"];
+  leaseId?: string;
+  approvalId?: string;
+  expiresAt?: string;
+  expiresAtScope?: GitLeaseExpiresAtScope;
+  forgeEnforcedExpiry?: boolean;
+  provider?: string;
+  code?: string;
+  message?: string;
+  updatedAt: string;
+}
+
+export interface GitLeaseLookupQuery {
+  cacheKey?: string;
+  leaseId?: string;
+  memberUserId?: number;
+  botId?: string;
+  repoSlug?: string;
+  hubUrl?: string;
+  envId?: number;
+}
+
+export interface RedeemGitCredentialInput {
+  leaseId: string;
+  repoSlug: string;
+  operation: GitRedeemOperation;
+}
+
+export type RedeemGitCredentialResult =
+  | {
+      ok: true;
+      leaseId: string;
+      username: string;
+      token: string;
+      expiresAt: string;
+      expiresAtScope?: GitLeaseExpiresAtScope;
+      forgeEnforcedExpiry?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      statusCode?: number;
+      leaseInvalidated?: boolean;
+      approvalId?: string;
+      hubUrl?: string;
+      expiresAtScope?: GitLeaseExpiresAtScope;
+      forgeEnforcedExpiry?: boolean;
+    };
+
 export interface HubLeaseBrokerOptions {
   fetchImpl?: typeof fetch;
   loadCredentials?: () => HubCredentialsLoadResult;
@@ -163,6 +399,36 @@ interface PendingApprovalRecord extends CacheKeyMeta {
   provider: string;
 }
 
+interface GitCacheKeyMeta {
+  cacheKey: string;
+  hubUrl: string;
+  envId: number;
+  botId: string;
+  memberUserId: number;
+  repoSlugs: string[];
+}
+
+interface ActiveGitLeaseRecord extends GitCacheKeyMeta {
+  leaseId: string;
+  approvalId?: string;
+  redeemToken: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  issuedAtMs: number;
+  totalTtlMs: number;
+  repoScopes: string[];
+  expiresAtScope?: GitLeaseExpiresAtScope;
+  forgeEnforcedExpiry?: boolean;
+}
+
+interface PendingGitApprovalRecord extends GitCacheKeyMeta {
+  approvalId: string;
+  leaseId?: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  provider: string;
+}
+
 interface RevokeTarget {
   hubUrl: string;
   envId: number;
@@ -184,6 +450,99 @@ function toActiveLeaseResult(
     grantedScopes: [...record.grantedScopes],
     token: record.token,
   };
+}
+
+function toActiveGitLeaseInfo(record: ActiveGitLeaseRecord): ActiveGitLeaseInfo {
+  return {
+    cacheKey: record.cacheKey,
+    leaseId: record.leaseId,
+    ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+    expiresAt: record.expiresAt,
+    expiresAtMs: record.expiresAtMs,
+    repoScopes: [...record.repoScopes],
+    memberUserId: record.memberUserId,
+    botId: record.botId,
+    hubUrl: record.hubUrl,
+    envId: record.envId,
+    ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+    ...(record.forgeEnforcedExpiry !== undefined
+      ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+      : {}),
+  };
+}
+
+function toActiveGitLeaseResult(
+  record: ActiveGitLeaseRecord,
+): Extract<GitLeaseResult, { status: "active" }> {
+  return {
+    status: "active",
+    leaseId: record.leaseId,
+    ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+    expiresAt: record.expiresAt,
+    expiresAtMs: record.expiresAtMs,
+    repoScopes: [...record.repoScopes],
+    memberUserId: record.memberUserId,
+    botId: record.botId,
+    hubUrl: record.hubUrl,
+    envId: record.envId,
+    ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+    ...(record.forgeEnforcedExpiry !== undefined
+      ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+      : {}),
+  };
+}
+
+function clampGitTtlSec(raw: number | undefined): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return DEFAULT_GIT_LEASE_TTL_SEC;
+  }
+  return Math.min(MAX_GIT_LEASE_TTL_SEC, Math.max(MIN_TTL_SEC, Math.trunc(raw)));
+}
+
+function resolveGitRepoScopesFromResponse(
+  data: z.infer<typeof GitLeaseActiveOrIssuedResponseSchema>,
+  fallbackSlugs: readonly string[],
+): string[] | null {
+  let candidates: readonly string[] = fallbackSlugs;
+  if (data.repo_scopes && data.repo_scopes.length > 0) {
+    candidates = data.repo_scopes;
+  } else if (data.repo_slugs && data.repo_slugs.length > 0) {
+    candidates = data.repo_slugs;
+  } else if (data.granted_scopes && data.granted_scopes.length > 0) {
+    candidates = data.granted_scopes;
+  }
+  return normalizeAndValidateRepoSlugs(candidates);
+}
+
+const GIT_REDEEM_FATAL_401_CODES = new Set([
+  "UNAUTHORIZED",
+  "REDEEM_TOKEN_REQUIRED",
+  "INVALID_REDEEM_TOKEN",
+]);
+
+const GIT_REDEEM_FATAL_403_CODES = new Set([
+  "LEASE_REVOKED",
+  "LEASE_EXPIRED",
+  "LEASE_NOT_ACTIVE",
+  "LEASE_ENV_MISMATCH",
+  "MEMBER_INACTIVE",
+  "ENV_MEMBERSHIP_REVOKED",
+  "ENV_OWNER_REQUIRED",
+  "GIT_CREDENTIAL_NOT_CONFIGURED",
+  "GIT_CREDENTIAL_FORBIDDEN",
+]);
+
+function shouldInvalidateGitLeaseOnRedeemError(statusCode: number, code: string): boolean {
+  if (code === "REPO_SCOPE_DENIED") {
+    return false;
+  }
+  if (statusCode === 401) {
+    return true;
+  }
+  if (statusCode === 403) {
+    return true;
+  }
+  return GIT_REDEEM_FATAL_401_CODES.has(code) || GIT_REDEEM_FATAL_403_CODES.has(code);
 }
 
 function isValidPathId(raw: string): boolean {
@@ -231,6 +590,7 @@ function sanitizeText(raw: string, secretCredential: string, extraSecret?: strin
   out = out
     .replace(/cdah_env_\S*/gi, "[REDACTED]")
     .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/X-Lease-Redeem-Token:\s*\S+/gi, "X-Lease-Redeem-Token: [REDACTED]")
     .replace(/[\r\n]+/g, " ")
     .trim();
   if (out.length > MAX_ERROR_MESSAGE_LENGTH) {
@@ -239,7 +599,11 @@ function sanitizeText(raw: string, secretCredential: string, extraSecret?: strin
   return out;
 }
 
-function extractSafeErrorMessage(body: unknown, secretCredential: string): string | undefined {
+function extractSafeErrorMessage(
+  body: unknown,
+  secretCredential: string,
+  extraSecret?: string,
+): string | undefined {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return undefined;
   }
@@ -247,7 +611,7 @@ function extractSafeErrorMessage(body: unknown, secretCredential: string): strin
   if (typeof rawError !== "string") {
     return undefined;
   }
-  const cleaned = sanitizeText(rawError, secretCredential);
+  const cleaned = sanitizeText(rawError, secretCredential, extraSecret);
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
@@ -348,6 +712,19 @@ export class HubLeaseBroker {
   private readonly pollBotIds = new Map<string, string>();
   private readonly lastStatuses = new Map<string, HubLeaseStatusSummaryEntry>();
   private readonly revocationVersionByKey = new Map<string, number>();
+
+  // Independent in-memory state machine for `lease_kind: "git_gitea"` leases.
+  // Never mixed with `hub` lease records or `token` fields.
+  private readonly gitActiveLeases = new Map<string, ActiveGitLeaseRecord>();
+  private readonly gitPendingApprovals = new Map<string, PendingGitApprovalRecord>();
+  private readonly gitInFlight = new Map<string, Promise<GitLeaseResult>>();
+  private readonly gitInFlightControllers = new Map<string, AbortController>();
+  private readonly gitInFlightBotIds = new Map<string, string>();
+  private readonly gitPollControllers = new Map<string, AbortController>();
+  private readonly gitPollBotIds = new Map<string, string>();
+  private readonly gitRevocationVersionByKey = new Map<string, number>();
+  private readonly lastGitStatuses = new Map<string, GitLeaseStatusSummaryEntry>();
+
   private readonly offlineUntilByHub = new Map<
     string,
     { expiresAtMs: number; code: string; message?: string }
@@ -387,6 +764,22 @@ export class HubLeaseBroker {
       a.localeCompare(b),
     );
     return `${hubUrl}|${envId}|${botId}|${memberId}|${sorted.join(",")}`;
+  }
+
+  static buildGitCacheKey(
+    hubUrl: string,
+    envId: number,
+    botId: string,
+    memberUserId: number,
+    repoSlugs: readonly string[],
+  ): string {
+    const normalized = normalizeAndValidateRepoSlugs(repoSlugs);
+    const keySlugs = normalized
+      ? normalized
+      : Array.from(new Set(repoSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))).sort(
+          (a, b) => a.localeCompare(b),
+        );
+    return `git_gitea|${hubUrl}|${envId}|${botId}|${memberUserId}|${keySlugs.join(",")}`;
   }
 
   async resolveLease(request: HubLeaseRequest): Promise<HubLeaseResult> {
@@ -677,6 +1070,55 @@ export class HubLeaseBroker {
       }
       this.lastStatuses.delete(key);
     }
+
+    const matchingGitKeys = new Set<string>();
+    for (const [key, rec] of this.gitActiveLeases.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, rec] of this.gitPendingApprovals.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, rec] of this.lastGitStatuses.entries()) {
+      if (rec.botId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, ownerBotId] of this.gitInFlightBotIds.entries()) {
+      if (ownerBotId === cleanBotId) matchingGitKeys.add(key);
+    }
+    for (const [key, ownerBotId] of this.gitPollBotIds.entries()) {
+      if (ownerBotId === cleanBotId) matchingGitKeys.add(key);
+    }
+
+    for (const key of matchingGitKeys) {
+      this.bumpGitRevocationVersion(key);
+      this.abortGitInFlight(key);
+      this.abortGitPoll(key);
+
+      const active = this.gitActiveLeases.get(key);
+      if (active) {
+        hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
+        if (!seenLeaseIds.has(active.leaseId)) {
+          seenLeaseIds.add(active.leaseId);
+          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+        }
+      }
+      this.gitActiveLeases.delete(key);
+
+      const pending = this.gitPendingApprovals.get(key);
+      if (pending) {
+        hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
+        if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
+          seenLeaseIds.add(pending.leaseId);
+          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+        }
+      }
+      this.gitPendingApprovals.delete(key);
+
+      const lastGitStatus = this.lastGitStatuses.get(key);
+      if (lastGitStatus) {
+        hubEnvKeysToClear.add(buildHubEnvKey(lastGitStatus.hubUrl, lastGitStatus.envId));
+      }
+      this.lastGitStatuses.delete(key);
+    }
     for (const hubEnvKey of hubEnvKeysToClear) {
       this.offlineUntilByHub.delete(hubEnvKey);
     }
@@ -690,6 +1132,12 @@ export class HubLeaseBroker {
       controller.abort();
     }
     for (const controller of this.pollControllers.values()) {
+      controller.abort();
+    }
+    for (const controller of this.gitInFlightControllers.values()) {
+      controller.abort();
+    }
+    for (const controller of this.gitPollControllers.values()) {
       controller.abort();
     }
 
@@ -707,6 +1155,18 @@ export class HubLeaseBroker {
         targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
       }
     }
+    for (const rec of this.gitActiveLeases.values()) {
+      if (!seenLeaseIds.has(rec.leaseId)) {
+        seenLeaseIds.add(rec.leaseId);
+        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+      }
+    }
+    for (const rec of this.gitPendingApprovals.values()) {
+      if (rec.leaseId && !seenLeaseIds.has(rec.leaseId)) {
+        seenLeaseIds.add(rec.leaseId);
+        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+      }
+    }
 
     this.activeLeases.clear();
     this.pendingApprovals.clear();
@@ -716,9 +1176,690 @@ export class HubLeaseBroker {
     this.pollControllers.clear();
     this.pollBotIds.clear();
     this.lastStatuses.clear();
+
+    this.gitActiveLeases.clear();
+    this.gitPendingApprovals.clear();
+    this.gitInFlight.clear();
+    this.gitInFlightControllers.clear();
+    this.gitInFlightBotIds.clear();
+    this.gitPollControllers.clear();
+    this.gitPollBotIds.clear();
+    this.gitRevocationVersionByKey.clear();
+    this.lastGitStatuses.clear();
+
     this.offlineUntilByHub.clear();
 
     await this.revokeTargetsBestEffort(targets);
+  }
+
+  async resolveGitLease(request: GitLeaseRequest): Promise<GitLeaseResult> {
+    if (this.disposed) {
+      return {
+        status: "error",
+        code: "BROKER_DISPOSED",
+        message: "HubLeaseBroker has been disposed",
+      };
+    }
+
+    if (
+      typeof request.memberUserId !== "number" ||
+      !Number.isSafeInteger(request.memberUserId) ||
+      request.memberUserId <= 0
+    ) {
+      return {
+        status: "error",
+        code: "INVALID_MEMBER_USER_ID",
+        message: "memberUserId must be a positive integer",
+      };
+    }
+
+    const repoSlugs = normalizeAndValidateRepoSlugs(request.repoSlugs);
+    if (!repoSlugs) {
+      return {
+        status: "error",
+        code: "INVALID_REPO_SLUGS",
+        message: `repoSlugs must contain 1..${MAX_GIT_LEASE_REPO_SLUGS} valid owner/repo entries`,
+      };
+    }
+
+    const botId = request.botId.trim();
+    const hostId = request.hostId.trim();
+    if (!botId || !hostId) {
+      return {
+        status: "error",
+        code: "INVALID_REQUEST",
+        message: "botId and hostId are required",
+      };
+    }
+
+    if (request.hubBinding && request.hubBinding.state !== "attached") {
+      return {
+        status: "error",
+        code: "HUB_BINDING_NOT_ATTACHED",
+        message: "Hub binding is not attached",
+      };
+    }
+
+    const credResult = this.loadCredentials();
+    if (!credResult.ok) {
+      return {
+        status: "standalone",
+        reason: credResult.reason,
+      };
+    }
+
+    const credHubUrl = normalizeHubBaseUrl(credResult.hub.hubUrl);
+    if (!credHubUrl) {
+      return {
+        status: "error",
+        code: "INVALID_HUB_URL",
+        message: "Invalid host Hub credentials URL",
+      };
+    }
+
+    const expectedHubUrlRaw = request.hubBinding?.hubUrl ?? request.hubUrl;
+    if (expectedHubUrlRaw !== undefined) {
+      const normalizedExpected = normalizeHubBaseUrl(expectedHubUrlRaw);
+      if (!normalizedExpected) {
+        return {
+          status: "error",
+          code: "INVALID_HUB_URL",
+          message: "Invalid Hub URL",
+        };
+      }
+      if (normalizedExpected !== credHubUrl) {
+        return {
+          status: "error",
+          code: "HUB_URL_MISMATCH",
+          message: "Requested hubUrl does not match host Hub credentials",
+        };
+      }
+    }
+
+    const expectedEnvId = request.hubBinding?.envId ?? request.envId;
+    if (expectedEnvId !== undefined && expectedEnvId !== credResult.hub.envId) {
+      return {
+        status: "error",
+        code: "HUB_ENV_MISMATCH",
+        message: "Requested envId does not match host Hub credentials",
+      };
+    }
+
+    const cacheKey = HubLeaseBroker.buildGitCacheKey(
+      credHubUrl,
+      credResult.hub.envId,
+      botId,
+      request.memberUserId,
+      repoSlugs,
+    );
+    const meta: GitCacheKeyMeta = {
+      cacheKey,
+      hubUrl: credHubUrl,
+      envId: credResult.hub.envId,
+      botId,
+      memberUserId: request.memberUserId,
+      repoSlugs,
+    };
+
+    const nowMs = this.now();
+    let supersededLeaseId: string | undefined;
+    let stillValidActive: ActiveGitLeaseRecord | null = null;
+    const existingActive = this.gitActiveLeases.get(cacheKey);
+    if (existingActive) {
+      const remainingMs = existingActive.expiresAtMs - nowMs;
+      const refreshThresholdMs = Math.min(
+        MAX_REFRESH_BUFFER_MS,
+        Math.floor(existingActive.totalTtlMs * 0.2),
+      );
+      if (remainingMs > refreshThresholdMs) {
+        return toActiveGitLeaseResult(existingActive);
+      }
+      supersededLeaseId = existingActive.leaseId;
+      if (remainingMs > 0) {
+        stillValidActive = existingActive;
+      } else {
+        this.gitActiveLeases.delete(cacheKey);
+        this.bumpGitRevocationVersion(cacheKey);
+        this.recordGitStatus(meta, {
+          status: "expired",
+          leaseId: existingActive.leaseId,
+          ...(existingActive.approvalId ? { approvalId: existingActive.approvalId } : {}),
+          expiresAt: existingActive.expiresAt,
+          ...(existingActive.expiresAtScope !== undefined
+            ? { expiresAtScope: existingActive.expiresAtScope }
+            : {}),
+          ...(existingActive.forgeEnforcedExpiry !== undefined
+            ? { forgeEnforcedExpiry: existingActive.forgeEnforcedExpiry }
+            : {}),
+          code: "LEASE_EXPIRED",
+        });
+      }
+    }
+
+    const existingPending = this.gitPendingApprovals.get(cacheKey);
+    if (existingPending) {
+      if (existingPending.expiresAtMs > nowMs) {
+        if (stillValidActive) {
+          return toActiveGitLeaseResult(stillValidActive);
+        }
+        return {
+          status: "pending_approval",
+          approvalId: existingPending.approvalId,
+          ...(existingPending.leaseId ? { leaseId: existingPending.leaseId } : {}),
+          expiresAt: existingPending.expiresAt,
+          provider: existingPending.provider,
+          hubUrl: existingPending.hubUrl,
+        };
+      }
+      this.abortGitPoll(cacheKey);
+      this.gitPendingApprovals.delete(cacheKey);
+    }
+
+    const hubEnvKey = buildHubEnvKey(credHubUrl, credResult.hub.envId);
+    const backoff = this.offlineUntilByHub.get(hubEnvKey);
+    if (backoff) {
+      if (nowMs < backoff.expiresAtMs) {
+        if (stillValidActive) {
+          return toActiveGitLeaseResult(stillValidActive);
+        }
+        this.recordGitStatus(meta, {
+          status: "offline",
+          code: backoff.code,
+          ...(backoff.message ? { message: backoff.message } : {}),
+        });
+        return {
+          status: "offline",
+          code: backoff.code,
+          ...(backoff.message ? { message: backoff.message } : {}),
+          hubUrl: credHubUrl,
+        };
+      }
+      this.offlineUntilByHub.delete(hubEnvKey);
+    }
+
+    const existingInFlight = this.gitInFlight.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const promise = this.acquireGitLeaseInternal({
+      meta,
+      hostId,
+      creds: credResult.hub,
+      ttlSec: request.ttlSec,
+      purpose: request.purpose,
+      supersededLeaseId,
+    });
+    this.gitInFlight.set(cacheKey, promise);
+    this.gitInFlightBotIds.set(cacheKey, botId);
+
+    try {
+      return await promise;
+    } finally {
+      if (this.gitInFlight.get(cacheKey) === promise) {
+        this.gitInFlight.delete(cacheKey);
+        this.gitInFlightBotIds.delete(cacheKey);
+      }
+    }
+  }
+
+  getActiveGitLease(query: GitLeaseLookupQuery): ActiveGitLeaseInfo | null {
+    if (this.disposed) {
+      return null;
+    }
+
+    const nowMs = this.now();
+    const normalizedRepoSlug =
+      query.repoSlug !== undefined ? normalizeAndValidateRepoSlug(query.repoSlug) : undefined;
+    if (query.repoSlug !== undefined && !normalizedRepoSlug) {
+      return null;
+    }
+    const normalizedHubUrl =
+      query.hubUrl !== undefined ? normalizeHubBaseUrl(query.hubUrl) : undefined;
+    if (query.hubUrl !== undefined && !normalizedHubUrl) {
+      return null;
+    }
+    const cleanBotId = query.botId?.trim();
+    const cleanLeaseId = query.leaseId?.trim();
+
+    if (query.cacheKey !== undefined) {
+      const rec = this.gitActiveLeases.get(query.cacheKey);
+      if (!rec) {
+        return null;
+      }
+      if (nowMs >= rec.expiresAtMs) {
+        this.expireLocalGitLease(rec);
+        return null;
+      }
+      if (cleanLeaseId && rec.leaseId !== cleanLeaseId) return null;
+      if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) return null;
+      if (cleanBotId && rec.botId !== cleanBotId) return null;
+      if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) return null;
+      if (query.envId !== undefined && rec.envId !== query.envId) return null;
+      if (normalizedRepoSlug && !rec.repoScopes.includes(normalizedRepoSlug)) return null;
+      return toActiveGitLeaseInfo(rec);
+    }
+
+    const expiredRecords: ActiveGitLeaseRecord[] = [];
+    let best: ActiveGitLeaseRecord | null = null;
+    for (const rec of this.gitActiveLeases.values()) {
+      if (nowMs >= rec.expiresAtMs) {
+        expiredRecords.push(rec);
+        continue;
+      }
+      if (cleanLeaseId && rec.leaseId !== cleanLeaseId) continue;
+      if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) continue;
+      if (cleanBotId && rec.botId !== cleanBotId) continue;
+      if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) continue;
+      if (query.envId !== undefined && rec.envId !== query.envId) continue;
+      if (normalizedRepoSlug && !rec.repoScopes.includes(normalizedRepoSlug)) continue;
+      if (!best || rec.expiresAtMs > best.expiresAtMs) {
+        best = rec;
+      }
+    }
+
+    for (const expired of expiredRecords) {
+      this.expireLocalGitLease(expired);
+    }
+
+    return best ? toActiveGitLeaseInfo(best) : null;
+  }
+
+  getLatestGitLeaseStatus(query: GitLeaseLookupQuery = {}): GitLeaseStatusSummaryEntry | null {
+    if (query.cacheKey !== undefined) {
+      const direct = this.lastGitStatuses.get(query.cacheKey);
+      return direct ? { ...direct, repoSlugs: [...direct.repoSlugs] } : null;
+    }
+
+    const normalizedRepoSlug =
+      query.repoSlug !== undefined ? normalizeAndValidateRepoSlug(query.repoSlug) : undefined;
+    if (query.repoSlug !== undefined && !normalizedRepoSlug) {
+      return null;
+    }
+    const normalizedHubUrl =
+      query.hubUrl !== undefined ? normalizeHubBaseUrl(query.hubUrl) : undefined;
+    if (query.hubUrl !== undefined && !normalizedHubUrl) {
+      return null;
+    }
+    const cleanBotId = query.botId?.trim();
+    const cleanLeaseId = query.leaseId?.trim();
+
+    let latest: GitLeaseStatusSummaryEntry | null = null;
+    for (const entry of this.lastGitStatuses.values()) {
+      if (cleanLeaseId && entry.leaseId !== cleanLeaseId) continue;
+      if (query.memberUserId !== undefined && entry.memberUserId !== query.memberUserId) continue;
+      if (cleanBotId && entry.botId !== cleanBotId) continue;
+      if (normalizedHubUrl && entry.hubUrl !== normalizedHubUrl) continue;
+      if (query.envId !== undefined && entry.envId !== query.envId) continue;
+      if (normalizedRepoSlug && !entry.repoSlugs.includes(normalizedRepoSlug)) continue;
+      latest = entry;
+    }
+    return latest ? { ...latest, repoSlugs: [...latest.repoSlugs] } : null;
+  }
+
+  getGitStatusSummary(): GitLeaseStatusSummaryEntry[] {
+    const out: GitLeaseStatusSummaryEntry[] = [];
+    for (const entry of this.lastGitStatuses.values()) {
+      out.push({
+        ...entry,
+        repoSlugs: [...entry.repoSlugs],
+      });
+    }
+    return out;
+  }
+
+  async revokeGitLease(keyOrLeaseId: string): Promise<void> {
+    const cleanKey = keyOrLeaseId.trim();
+    if (!cleanKey) {
+      return;
+    }
+
+    const matchingKeys = new Set<string>();
+    if (
+      this.gitActiveLeases.has(cleanKey) ||
+      this.gitPendingApprovals.has(cleanKey) ||
+      this.gitInFlight.has(cleanKey) ||
+      this.gitPollControllers.has(cleanKey) ||
+      this.lastGitStatuses.has(cleanKey)
+    ) {
+      matchingKeys.add(cleanKey);
+    }
+    for (const [key, rec] of this.gitActiveLeases.entries()) {
+      if (rec.leaseId === cleanKey) matchingKeys.add(key);
+    }
+    for (const [key, rec] of this.gitPendingApprovals.entries()) {
+      if (rec.leaseId === cleanKey || rec.approvalId === cleanKey) matchingKeys.add(key);
+    }
+    for (const [key, rec] of this.lastGitStatuses.entries()) {
+      if (rec.leaseId === cleanKey || rec.approvalId === cleanKey) matchingKeys.add(key);
+    }
+
+    const targets: RevokeTarget[] = [];
+    const seenLeaseIds = new Set<string>();
+    const hubEnvKeysToClear = new Set<string>();
+
+    for (const key of matchingKeys) {
+      this.bumpGitRevocationVersion(key);
+      this.abortGitInFlight(key);
+      this.abortGitPoll(key);
+
+      let meta: GitCacheKeyMeta | null = null;
+      let revokedLeaseId: string | undefined;
+      let revokedApprovalId: string | undefined;
+
+      const active = this.gitActiveLeases.get(key);
+      if (active) {
+        meta = active;
+        revokedLeaseId = active.leaseId;
+        revokedApprovalId = active.approvalId;
+        hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
+        if (!seenLeaseIds.has(active.leaseId)) {
+          seenLeaseIds.add(active.leaseId);
+          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+        }
+        this.gitActiveLeases.delete(key);
+      }
+
+      const pending = this.gitPendingApprovals.get(key);
+      if (pending) {
+        if (!meta) meta = pending;
+        revokedApprovalId = revokedApprovalId ?? pending.approvalId;
+        revokedLeaseId = revokedLeaseId ?? pending.leaseId;
+        hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
+        if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
+          seenLeaseIds.add(pending.leaseId);
+          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+        }
+        this.gitPendingApprovals.delete(key);
+      }
+
+      const prevStatus = this.lastGitStatuses.get(key);
+      if (prevStatus) {
+        hubEnvKeysToClear.add(buildHubEnvKey(prevStatus.hubUrl, prevStatus.envId));
+        if (!meta) {
+          meta = {
+            cacheKey: prevStatus.cacheKey,
+            hubUrl: prevStatus.hubUrl,
+            envId: prevStatus.envId,
+            botId: prevStatus.botId,
+            memberUserId: prevStatus.memberUserId,
+            repoSlugs: prevStatus.repoSlugs,
+          };
+        }
+        revokedLeaseId = revokedLeaseId ?? prevStatus.leaseId;
+        revokedApprovalId = revokedApprovalId ?? prevStatus.approvalId;
+      }
+
+      if (meta && !this.disposed) {
+        this.recordGitStatus(meta, {
+          status: "revoked",
+          ...(revokedLeaseId ? { leaseId: revokedLeaseId } : {}),
+          ...(revokedApprovalId ? { approvalId: revokedApprovalId } : {}),
+          code: "LEASE_REVOKED",
+        });
+      }
+    }
+
+    for (const hubEnvKey of hubEnvKeysToClear) {
+      this.offlineUntilByHub.delete(hubEnvKey);
+    }
+
+    await this.revokeTargetsBestEffort(targets);
+  }
+
+  async redeemGitCredential(input: RedeemGitCredentialInput): Promise<RedeemGitCredentialResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: "BROKER_DISPOSED",
+        message: "HubLeaseBroker has been disposed",
+      };
+    }
+
+    const leaseId = input.leaseId.trim();
+    if (!isValidPathId(leaseId)) {
+      return {
+        ok: false,
+        code: "INVALID_LEASE_ID",
+        message: "Invalid git lease ID",
+      };
+    }
+
+    const normalizedRepoSlug = normalizeAndValidateRepoSlug(input.repoSlug);
+    if (!normalizedRepoSlug) {
+      return {
+        ok: false,
+        code: "INVALID_REPO_SLUG",
+        message: "Invalid owner/repo slug",
+      };
+    }
+
+    const record = this.findActiveGitLeaseRecordByLeaseId(leaseId);
+    if (!record) {
+      return {
+        ok: false,
+        code: "LEASE_MISSING",
+        message: "No active git lease found in memory",
+      };
+    }
+
+    // Fail-closed locally before sending any network request if the lease is expired.
+    if (this.now() >= record.expiresAtMs) {
+      this.expireLocalGitLease(record);
+      return {
+        ok: false,
+        code: "LEASE_EXPIRED",
+        message: "Git lease has expired locally",
+        leaseInvalidated: true,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        hubUrl: record.hubUrl,
+        ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+        ...(record.forgeEnforcedExpiry !== undefined
+          ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+          : {}),
+      };
+    }
+
+    if (!record.repoScopes.includes(normalizedRepoSlug)) {
+      return {
+        ok: false,
+        code: "REPO_SCOPE_DENIED",
+        message: `Repository '${normalizedRepoSlug}' is not within active lease scopes`,
+        leaseInvalidated: false,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        hubUrl: record.hubUrl,
+      };
+    }
+
+    const credResult = this.loadCredentials();
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: "HUB_CREDENTIALS_UNAVAILABLE",
+        message: `Host Hub credentials unavailable (${credResult.reason})`,
+        hubUrl: record.hubUrl,
+      };
+    }
+    const credHubUrl = normalizeHubBaseUrl(credResult.hub.hubUrl);
+    if (!credHubUrl || credHubUrl !== record.hubUrl || credResult.hub.envId !== record.envId) {
+      return {
+        ok: false,
+        code: credHubUrl !== record.hubUrl ? "HUB_URL_MISMATCH" : "HUB_ENV_MISMATCH",
+        message: "Host Hub credentials do not match active git lease",
+        hubUrl: record.hubUrl,
+      };
+    }
+
+    const startVersion = this.getGitRevocationVersion(record.cacheKey);
+    const redeemToken = record.redeemToken;
+    const url = `${record.hubUrl}${EPHEMERAL_KEYS_BASE_PATH}/${encodeURIComponent(record.leaseId)}/redeem`;
+    const linked = linkAbortSignals(undefined, this.postTimeoutMs);
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${credResult.hub.envCredential}`,
+          "X-Lease-Redeem-Token": redeemToken,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          repo_slug: normalizedRepoSlug,
+          operation: input.operation,
+        }),
+        redirect: "error",
+        signal: linked.signal,
+      });
+
+      const rawJson = await response.json().catch(() => null);
+
+      if (response.status === 200) {
+        const parsed = GitLeaseRedeemResponseSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            code: "INVALID_RESPONSE",
+            message: "Invalid git credential redeem response from Hub",
+            statusCode: 200,
+            hubUrl: record.hubUrl,
+          };
+        }
+        const data = parsed.data;
+        if (this.isGitStale(record.cacheKey, startVersion)) {
+          return {
+            ok: false,
+            code: "LEASE_REVOKED",
+            message: "Git lease was revoked or broker was disposed during redeem",
+            leaseInvalidated: true,
+            hubUrl: record.hubUrl,
+          };
+        }
+
+        const currentRecord = this.gitActiveLeases.get(record.cacheKey);
+        if (currentRecord && currentRecord.leaseId === record.leaseId) {
+          const parsedExpiresAtMs = Date.parse(data.expires_at);
+          if (Number.isFinite(parsedExpiresAtMs)) {
+            currentRecord.expiresAt = data.expires_at;
+            currentRecord.expiresAtMs = parsedExpiresAtMs;
+          }
+          if (data.expires_at_scope !== undefined && data.expires_at_scope !== null) {
+            currentRecord.expiresAtScope = data.expires_at_scope;
+          }
+          if (data.forge_enforced_expiry !== undefined && data.forge_enforced_expiry !== null) {
+            currentRecord.forgeEnforcedExpiry = data.forge_enforced_expiry;
+          }
+          // Update metadata only — never cache the redeemed PAT token in memory or status summaries.
+          this.recordGitStatus(currentRecord, {
+            status: "active",
+            leaseId: currentRecord.leaseId,
+            ...(currentRecord.approvalId ? { approvalId: currentRecord.approvalId } : {}),
+            expiresAt: currentRecord.expiresAt,
+            ...(currentRecord.expiresAtScope !== undefined
+              ? { expiresAtScope: currentRecord.expiresAtScope }
+              : {}),
+            ...(currentRecord.forgeEnforcedExpiry !== undefined
+              ? { forgeEnforcedExpiry: currentRecord.forgeEnforcedExpiry }
+              : {}),
+          });
+        }
+
+        const resolvedExpiresAtScope =
+          data.expires_at_scope !== undefined && data.expires_at_scope !== null
+            ? data.expires_at_scope
+            : record.expiresAtScope;
+        const resolvedForgeEnforcedExpiry =
+          data.forge_enforced_expiry !== undefined && data.forge_enforced_expiry !== null
+            ? data.forge_enforced_expiry
+            : record.forgeEnforcedExpiry;
+
+        return {
+          ok: true,
+          leaseId: record.leaseId,
+          username: data.username,
+          token: data.token,
+          expiresAt: data.expires_at,
+          ...(resolvedExpiresAtScope !== undefined
+            ? { expiresAtScope: resolvedExpiresAtScope }
+            : {}),
+          ...(resolvedForgeEnforcedExpiry !== undefined
+            ? { forgeEnforcedExpiry: resolvedForgeEnforcedExpiry }
+            : {}),
+        };
+      }
+
+      const code =
+        this.extractSafeGitErrorCode(rawJson, credResult.hub.envCredential, redeemToken) ??
+        `HTTP_${response.status}`;
+      const message =
+        extractSafeErrorMessage(rawJson, credResult.hub.envCredential, redeemToken) ??
+        `Hub git credential redeem failed (${code})`;
+
+      if (shouldInvalidateGitLeaseOnRedeemError(response.status, code)) {
+        const currentRecord = this.gitActiveLeases.get(record.cacheKey);
+        if (currentRecord && currentRecord.leaseId === record.leaseId) {
+          this.gitActiveLeases.delete(record.cacheKey);
+          this.bumpGitRevocationVersion(record.cacheKey);
+          let mappedStatus: GitLeaseResult["status"] = "error";
+          if (code === "LEASE_REVOKED") {
+            mappedStatus = "revoked";
+          } else if (code === "LEASE_EXPIRED") {
+            mappedStatus = "expired";
+          }
+          this.recordGitStatus(currentRecord, {
+            status: mappedStatus,
+            leaseId: currentRecord.leaseId,
+            ...(currentRecord.approvalId ? { approvalId: currentRecord.approvalId } : {}),
+            expiresAt: currentRecord.expiresAt,
+            ...(currentRecord.expiresAtScope !== undefined
+              ? { expiresAtScope: currentRecord.expiresAtScope }
+              : {}),
+            ...(currentRecord.forgeEnforcedExpiry !== undefined
+              ? { forgeEnforcedExpiry: currentRecord.forgeEnforcedExpiry }
+              : {}),
+            code,
+            message,
+          });
+        }
+        return {
+          ok: false,
+          code,
+          message,
+          statusCode: response.status,
+          leaseInvalidated: true,
+          ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+          hubUrl: record.hubUrl,
+          ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+          ...(record.forgeEnforcedExpiry !== undefined
+            ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+            : {}),
+        };
+      }
+
+      return {
+        ok: false,
+        code,
+        message,
+        statusCode: response.status,
+        leaseInvalidated: false,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        hubUrl: record.hubUrl,
+      };
+    } catch (err) {
+      const code = linked.isTimedOut() ? "TIMEOUT" : "NETWORK_ERROR";
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const message = sanitizeText(rawMsg, credResult.hub.envCredential, redeemToken) || code;
+      return {
+        ok: false,
+        code,
+        message,
+        leaseInvalidated: false,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        hubUrl: record.hubUrl,
+      };
+    } finally {
+      linked.cleanup();
+    }
   }
 
   private getStillValidActive(cacheKey: string): ActiveLeaseRecord | null {
@@ -1405,5 +2546,798 @@ export class HubLeaseBroker {
     } finally {
       linked.cleanup();
     }
+  }
+
+  private getGitRevocationVersion(cacheKey: string): number {
+    return this.gitRevocationVersionByKey.get(cacheKey) ?? 0;
+  }
+
+  private bumpGitRevocationVersion(cacheKey: string): number {
+    const next = this.getGitRevocationVersion(cacheKey) + 1;
+    this.gitRevocationVersionByKey.set(cacheKey, next);
+    return next;
+  }
+
+  private isGitStale(cacheKey: string, startVersion: number): boolean {
+    return this.disposed || this.getGitRevocationVersion(cacheKey) !== startVersion;
+  }
+
+  private abortGitInFlight(cacheKey: string): void {
+    const controller = this.gitInFlightControllers.get(cacheKey);
+    if (controller) {
+      controller.abort();
+      this.gitInFlightControllers.delete(cacheKey);
+    }
+  }
+
+  private abortGitPoll(cacheKey: string): void {
+    const controller = this.gitPollControllers.get(cacheKey);
+    if (controller) {
+      controller.abort();
+      this.gitPollControllers.delete(cacheKey);
+    }
+    this.gitPollBotIds.delete(cacheKey);
+  }
+
+  private getStillValidGitActive(cacheKey: string): ActiveGitLeaseRecord | null {
+    const current = this.gitActiveLeases.get(cacheKey);
+    if (!current) {
+      return null;
+    }
+    if (current.expiresAtMs <= this.now()) {
+      this.expireLocalGitLease(current);
+      return null;
+    }
+    return current;
+  }
+
+  private findActiveGitLeaseRecordByLeaseId(leaseId: string): ActiveGitLeaseRecord | null {
+    for (const rec of this.gitActiveLeases.values()) {
+      if (rec.leaseId === leaseId) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  private expireLocalGitLease(record: ActiveGitLeaseRecord): void {
+    const current = this.gitActiveLeases.get(record.cacheKey);
+    if (current && current.leaseId === record.leaseId) {
+      this.gitActiveLeases.delete(record.cacheKey);
+      this.bumpGitRevocationVersion(record.cacheKey);
+    }
+    this.recordGitStatus(record, {
+      status: "expired",
+      leaseId: record.leaseId,
+      ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+      expiresAt: record.expiresAt,
+      ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+      ...(record.forgeEnforcedExpiry !== undefined
+        ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+        : {}),
+      code: "LEASE_EXPIRED",
+    });
+  }
+
+  private extractSafeGitErrorCode(
+    body: unknown,
+    envCredential: string,
+    redeemToken?: string,
+  ): string | undefined {
+    const code = extractSafeErrorCode(body, envCredential);
+    if (!code) {
+      return undefined;
+    }
+    if (redeemToken && code.includes(redeemToken)) {
+      return undefined;
+    }
+    return code;
+  }
+
+  private recordGitStatus(
+    meta: GitCacheKeyMeta,
+    patch: {
+      status: GitLeaseResult["status"];
+      leaseId?: string;
+      approvalId?: string;
+      expiresAt?: string;
+      expiresAtScope?: GitLeaseExpiresAtScope;
+      forgeEnforcedExpiry?: boolean;
+      provider?: string;
+      code?: string;
+      message?: string;
+    },
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.lastGitStatuses.has(meta.cacheKey)) {
+      this.lastGitStatuses.delete(meta.cacheKey);
+    } else if (this.lastGitStatuses.size >= MAX_STATUS_SUMMARY_ENTRIES) {
+      const oldestKey = this.lastGitStatuses.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.lastGitStatuses.delete(oldestKey);
+      }
+    }
+    this.lastGitStatuses.set(meta.cacheKey, {
+      cacheKey: meta.cacheKey,
+      hubUrl: meta.hubUrl,
+      envId: meta.envId,
+      botId: meta.botId,
+      memberUserId: meta.memberUserId,
+      repoSlugs: [...meta.repoSlugs],
+      status: patch.status,
+      ...(patch.leaseId !== undefined ? { leaseId: patch.leaseId } : {}),
+      ...(patch.approvalId !== undefined ? { approvalId: patch.approvalId } : {}),
+      ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt } : {}),
+      ...(patch.expiresAtScope !== undefined ? { expiresAtScope: patch.expiresAtScope } : {}),
+      ...(patch.forgeEnforcedExpiry !== undefined
+        ? { forgeEnforcedExpiry: patch.forgeEnforcedExpiry }
+        : {}),
+      ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
+      ...(patch.code !== undefined ? { code: patch.code } : {}),
+      ...(patch.message !== undefined ? { message: patch.message } : {}),
+      updatedAt: new Date(this.now()).toISOString(),
+    });
+  }
+
+  private async acquireGitLeaseInternal(params: {
+    meta: GitCacheKeyMeta;
+    hostId: string;
+    creds: HubCredentials;
+    ttlSec?: number;
+    purpose: string;
+    supersededLeaseId?: string;
+  }): Promise<GitLeaseResult> {
+    const { meta, creds, supersededLeaseId } = params;
+    const startVersion = this.getGitRevocationVersion(meta.cacheKey);
+    const idempotencyKey = `git_lease_${crypto.randomUUID()}`;
+    const url = `${meta.hubUrl}${EPHEMERAL_KEYS_BASE_PATH}`;
+
+    const body = {
+      lease_kind: "git_gitea" as const,
+      member_id: String(meta.memberUserId),
+      bot_id: meta.botId,
+      host_id: params.hostId,
+      repo_slugs: meta.repoSlugs,
+      ttl_sec: clampGitTtlSec(params.ttlSec),
+      purpose: params.purpose.trim() || "git_gitea",
+    };
+
+    const reqController = new AbortController();
+    this.gitInFlightControllers.set(meta.cacheKey, reqController);
+    const linked = linkAbortSignals(reqController.signal, this.postTimeoutMs);
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.envCredential}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: linked.signal,
+      });
+
+      const rawJson = await response.json().catch(() => null);
+      const hubEnvKey = buildHubEnvKey(meta.hubUrl, meta.envId);
+
+      if (response.status === 200) {
+        this.offlineUntilByHub.delete(hubEnvKey);
+        const parsed = GitLeaseActiveOrIssuedResponseSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          this.recordGitStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
+          return {
+            status: "error",
+            code: "INVALID_RESPONSE",
+            message: "Invalid active git lease response from Hub",
+            hubUrl: meta.hubUrl,
+          };
+        }
+        const data = parsed.data;
+        if (this.isGitStale(meta.cacheKey, startVersion)) {
+          void this.sendBestEffortRevoke(creds, meta.hubUrl, data.lease_id);
+          return {
+            status: "revoked",
+            code: "LEASE_REVOKED",
+            message: "Git lease superseded by revocation or disposal",
+            hubUrl: meta.hubUrl,
+          };
+        }
+
+        if (!data.redeem_token) {
+          const existingSame = this.gitActiveLeases.get(meta.cacheKey);
+          if (
+            data.token_delivered === true &&
+            existingSame &&
+            existingSame.leaseId === data.lease_id &&
+            existingSame.expiresAtMs > this.now()
+          ) {
+            return toActiveGitLeaseResult(existingSame);
+          }
+          const code =
+            data.token_delivered === true ? "REDEEM_TOKEN_CONSUMED" : "REDEEM_TOKEN_UNAVAILABLE";
+          const message =
+            data.token_delivered === true
+              ? "Git lease redeem_token was already delivered and is missing from memory; re-request required"
+              : "Hub active git lease response omitted redeem_token";
+          this.abortGitPoll(meta.cacheKey);
+          this.gitPendingApprovals.delete(meta.cacheKey);
+          this.gitActiveLeases.delete(meta.cacheKey);
+          this.bumpGitRevocationVersion(meta.cacheKey);
+          this.recordGitStatus(meta, {
+            status: "error",
+            leaseId: data.lease_id,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            code,
+            message,
+          });
+          return {
+            status: "error",
+            code,
+            message,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            hubUrl: meta.hubUrl,
+          };
+        }
+
+        const issuedAtMs = this.now();
+        const expiresAtMs = Date.parse(data.expires_at);
+        if (!Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+          this.recordGitStatus(meta, {
+            status: "expired",
+            leaseId: data.lease_id,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            expiresAt: data.expires_at,
+            code: "LEASE_EXPIRED",
+          });
+          return {
+            status: "expired",
+            code: "LEASE_EXPIRED",
+            message: "Issued git lease is already expired",
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            hubUrl: meta.hubUrl,
+          };
+        }
+
+        const repoScopes = resolveGitRepoScopesFromResponse(data, meta.repoSlugs);
+        if (!repoScopes) {
+          this.recordGitStatus(meta, {
+            status: "error",
+            leaseId: data.lease_id,
+            ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+            code: "INVALID_RESPONSE",
+          });
+          return {
+            status: "error",
+            code: "INVALID_RESPONSE",
+            message: "Hub returned invalid repo_scopes for git lease",
+            hubUrl: meta.hubUrl,
+          };
+        }
+
+        this.abortGitPoll(meta.cacheKey);
+        this.gitPendingApprovals.delete(meta.cacheKey);
+
+        const activeRecord: ActiveGitLeaseRecord = {
+          ...meta,
+          leaseId: data.lease_id,
+          ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+          redeemToken: data.redeem_token,
+          expiresAt: data.expires_at,
+          expiresAtMs,
+          issuedAtMs,
+          totalTtlMs: Math.max(1, expiresAtMs - issuedAtMs),
+          repoScopes,
+          ...(data.expires_at_scope !== undefined && data.expires_at_scope !== null
+            ? { expiresAtScope: data.expires_at_scope }
+            : {}),
+          ...(data.forge_enforced_expiry !== undefined && data.forge_enforced_expiry !== null
+            ? { forgeEnforcedExpiry: data.forge_enforced_expiry }
+            : {}),
+        };
+        this.gitActiveLeases.set(meta.cacheKey, activeRecord);
+        this.recordGitStatus(meta, {
+          status: "active",
+          leaseId: activeRecord.leaseId,
+          ...(activeRecord.approvalId ? { approvalId: activeRecord.approvalId } : {}),
+          expiresAt: activeRecord.expiresAt,
+          ...(activeRecord.expiresAtScope !== undefined
+            ? { expiresAtScope: activeRecord.expiresAtScope }
+            : {}),
+          ...(activeRecord.forgeEnforcedExpiry !== undefined
+            ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
+            : {}),
+        });
+        if (supersededLeaseId && supersededLeaseId !== activeRecord.leaseId) {
+          void this.sendBestEffortRevoke(creds, meta.hubUrl, supersededLeaseId);
+        }
+        return toActiveGitLeaseResult(activeRecord);
+      }
+
+      if (response.status === 202) {
+        this.offlineUntilByHub.delete(hubEnvKey);
+        const parsed = HubEphemeralKeyPendingResponseSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          this.recordGitStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
+          return {
+            status: "error",
+            code: "INVALID_RESPONSE",
+            message: "Invalid pending git approval response from Hub",
+            hubUrl: meta.hubUrl,
+          };
+        }
+        const data = parsed.data;
+        if (this.isGitStale(meta.cacheKey, startVersion)) {
+          if (data.lease_id) {
+            void this.sendBestEffortRevoke(creds, meta.hubUrl, data.lease_id);
+          }
+          return {
+            status: "revoked",
+            code: "LEASE_REVOKED",
+            message: "Git approval superseded by revocation or disposal",
+            hubUrl: meta.hubUrl,
+          };
+        }
+        const expiresAtMs = Date.parse(data.expires_at);
+        if (!Number.isFinite(expiresAtMs)) {
+          this.recordGitStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
+          return {
+            status: "error",
+            code: "INVALID_RESPONSE",
+            message: "Invalid git approval expiration timestamp from Hub",
+            hubUrl: meta.hubUrl,
+          };
+        }
+        const pending: PendingGitApprovalRecord = {
+          ...meta,
+          approvalId: data.approval_id,
+          ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+          expiresAt: data.expires_at,
+          expiresAtMs,
+          provider: data.provider,
+        };
+        this.gitPendingApprovals.set(meta.cacheKey, pending);
+        this.startGitBackgroundPoll(meta, pending, startVersion);
+        const fallbackActive = this.getStillValidGitActive(meta.cacheKey);
+        if (fallbackActive) {
+          return toActiveGitLeaseResult(fallbackActive);
+        }
+        this.recordGitStatus(meta, {
+          status: "pending_approval",
+          approvalId: data.approval_id,
+          ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+          expiresAt: data.expires_at,
+          provider: data.provider,
+        });
+        return {
+          status: "pending_approval",
+          approvalId: data.approval_id,
+          ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+          expiresAt: data.expires_at,
+          provider: data.provider,
+          hubUrl: meta.hubUrl,
+        };
+      }
+
+      if (this.isGitStale(meta.cacheKey, startVersion)) {
+        return {
+          status: "revoked",
+          code: "LEASE_REVOKED",
+          message: "Git lease request superseded by revocation or disposal",
+          hubUrl: meta.hubUrl,
+        };
+      }
+
+      const code = this.extractSafeGitErrorCode(rawJson, creds.envCredential);
+      const message = extractSafeErrorMessage(rawJson, creds.envCredential);
+
+      if (response.status === 409 && code === "CLUSTER_MODE_REQUIRED") {
+        this.gitActiveLeases.delete(meta.cacheKey);
+        this.bumpGitRevocationVersion(meta.cacheKey);
+        this.recordGitStatus(meta, {
+          status: "cluster_mode_required",
+          code: "CLUSTER_MODE_REQUIRED",
+        });
+        return {
+          status: "cluster_mode_required",
+          code: "CLUSTER_MODE_REQUIRED",
+        };
+      }
+
+      let fallbackCode = `HTTP_${response.status}`;
+      if (response.status === 409) {
+        fallbackCode = "CONFLICT";
+      } else if (response.status === 429) {
+        fallbackCode = "RATE_LIMITED";
+      }
+      const resolvedCode = code ?? fallbackCode;
+
+      if (response.status === 401 || response.status === 403) {
+        this.gitActiveLeases.delete(meta.cacheKey);
+        this.bumpGitRevocationVersion(meta.cacheKey);
+        this.recordGitStatus(meta, {
+          status: "error",
+          code: resolvedCode,
+          ...(message ? { message } : {}),
+        });
+        return {
+          status: "error",
+          code: resolvedCode,
+          ...(message ? { message } : {}),
+          hubUrl: meta.hubUrl,
+        };
+      }
+
+      if (response.status >= 500) {
+        const fallbackActive = this.getStillValidGitActive(meta.cacheKey);
+        if (fallbackActive) {
+          return toActiveGitLeaseResult(fallbackActive);
+        }
+      }
+
+      this.recordGitStatus(meta, {
+        status: "error",
+        code: resolvedCode,
+        ...(message ? { message } : {}),
+      });
+      return {
+        status: "error",
+        code: resolvedCode,
+        ...(message ? { message } : {}),
+        hubUrl: meta.hubUrl,
+      };
+    } catch (err) {
+      if (!linked.isTimedOut() && this.isGitStale(meta.cacheKey, startVersion)) {
+        return {
+          status: "revoked",
+          code: "LEASE_REVOKED",
+          message: "Git lease request aborted",
+          hubUrl: meta.hubUrl,
+        };
+      }
+      const code = linked.isTimedOut() ? "TIMEOUT" : "NETWORK_ERROR";
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const message = sanitizeText(rawMsg, creds.envCredential) || code;
+      if (this.offlineBackoffMs > 0 && !this.disposed) {
+        this.offlineUntilByHub.set(buildHubEnvKey(meta.hubUrl, meta.envId), {
+          expiresAtMs: this.now() + this.offlineBackoffMs,
+          code,
+          message,
+        });
+      }
+      const fallbackActive = this.getStillValidGitActive(meta.cacheKey);
+      if (fallbackActive) {
+        return toActiveGitLeaseResult(fallbackActive);
+      }
+      this.recordGitStatus(meta, { status: "offline", code, message });
+      return { status: "offline", code, message, hubUrl: meta.hubUrl };
+    } finally {
+      linked.cleanup();
+      if (this.gitInFlightControllers.get(meta.cacheKey) === reqController) {
+        this.gitInFlightControllers.delete(meta.cacheKey);
+      }
+    }
+  }
+
+  private startGitBackgroundPoll(
+    meta: GitCacheKeyMeta,
+    pending: PendingGitApprovalRecord,
+    startVersion: number,
+  ): void {
+    this.abortGitPoll(meta.cacheKey);
+    if (!isValidPathId(pending.approvalId)) {
+      this.gitPendingApprovals.delete(meta.cacheKey);
+      this.recordGitStatus(meta, { status: "error", code: "INVALID_APPROVAL_ID" });
+      return;
+    }
+
+    const pollController = new AbortController();
+    this.gitPollControllers.set(meta.cacheKey, pollController);
+    this.gitPollBotIds.set(meta.cacheKey, meta.botId);
+
+    void (async () => {
+      try {
+        for (let attempt = 0; attempt < this.maxPollAttempts; attempt += 1) {
+          if (
+            this.isGitStale(meta.cacheKey, startVersion) ||
+            pollController.signal.aborted ||
+            this.gitPendingApprovals.get(meta.cacheKey)?.approvalId !== pending.approvalId
+          ) {
+            return;
+          }
+
+          if (this.now() >= pending.expiresAtMs) {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            this.recordGitStatus(meta, {
+              status: "expired",
+              approvalId: pending.approvalId,
+              ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              code: "APPROVAL_EXPIRED",
+            });
+            return;
+          }
+
+          const credResult = this.loadCredentials();
+          if (!credResult.ok) {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            this.recordGitStatus(meta, {
+              status: "standalone",
+              approvalId: pending.approvalId,
+              code: credResult.reason,
+            });
+            return;
+          }
+          const credHubUrl = normalizeHubBaseUrl(credResult.hub.hubUrl);
+          if (!credHubUrl || credHubUrl !== meta.hubUrl || credResult.hub.envId !== meta.envId) {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            this.recordGitStatus(meta, {
+              status: "error",
+              approvalId: pending.approvalId,
+              code: credHubUrl !== meta.hubUrl ? "HUB_URL_MISMATCH" : "HUB_ENV_MISMATCH",
+            });
+            return;
+          }
+
+          const pollUrl = `${meta.hubUrl}${EPHEMERAL_KEYS_BASE_PATH}/${encodeURIComponent(pending.approvalId)}?wait=${this.pollWaitSec}`;
+          const linked = linkAbortSignals(pollController.signal, this.pollTimeoutMs);
+
+          let response: Response;
+          let rawJson: unknown = null;
+          try {
+            response = await this.fetchImpl(pollUrl, {
+              method: "GET",
+              headers: {
+                Authorization: `Bearer ${credResult.hub.envCredential}`,
+                Accept: "application/json",
+              },
+              redirect: "error",
+              signal: linked.signal,
+            });
+            rawJson = await response.json().catch(() => null);
+          } catch {
+            linked.cleanup();
+            if (this.isGitStale(meta.cacheKey, startVersion) || pollController.signal.aborted) {
+              return;
+            }
+            if (attempt + 1 >= this.maxPollAttempts) {
+              this.gitPendingApprovals.delete(meta.cacheKey);
+              if (!this.getStillValidGitActive(meta.cacheKey)) {
+                this.recordGitStatus(meta, {
+                  status: "offline",
+                  approvalId: pending.approvalId,
+                  ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                  code: "POLL_FAILED",
+                });
+              }
+              return;
+            }
+            await abortableDelay(this.pollRetryDelayMs, pollController.signal);
+            continue;
+          }
+          linked.cleanup();
+
+          if (
+            this.isGitStale(meta.cacheKey, startVersion) ||
+            pollController.signal.aborted ||
+            this.gitPendingApprovals.get(meta.cacheKey)?.approvalId !== pending.approvalId
+          ) {
+            if (response.status === 200) {
+              const maybeActive = GitLeaseActiveOrIssuedResponseSchema.safeParse(rawJson);
+              if (maybeActive.success) {
+                void this.sendBestEffortRevoke(
+                  credResult.hub,
+                  meta.hubUrl,
+                  maybeActive.data.lease_id,
+                );
+              }
+            }
+            return;
+          }
+
+          if (response.status === 200) {
+            this.offlineUntilByHub.delete(buildHubEnvKey(meta.hubUrl, meta.envId));
+            const parsed = GitLeasePollResponseSchema.safeParse(rawJson);
+            if (!parsed.success) {
+              this.gitPendingApprovals.delete(meta.cacheKey);
+              this.recordGitStatus(meta, {
+                status: "error",
+                approvalId: pending.approvalId,
+                code: "INVALID_RESPONSE",
+              });
+              return;
+            }
+            const data = parsed.data;
+            if (data.status === "active" || data.status === "issued") {
+              this.gitPendingApprovals.delete(meta.cacheKey);
+              if (!data.redeem_token) {
+                const existingSame = this.gitActiveLeases.get(meta.cacheKey);
+                if (
+                  data.token_delivered === true &&
+                  existingSame &&
+                  existingSame.leaseId === data.lease_id &&
+                  existingSame.expiresAtMs > this.now()
+                ) {
+                  return;
+                }
+                const code =
+                  data.token_delivered === true
+                    ? "REDEEM_TOKEN_CONSUMED"
+                    : "REDEEM_TOKEN_UNAVAILABLE";
+                this.gitActiveLeases.delete(meta.cacheKey);
+                this.bumpGitRevocationVersion(meta.cacheKey);
+                this.recordGitStatus(meta, {
+                  status: "error",
+                  leaseId: data.lease_id,
+                  approvalId: data.approval_id ?? pending.approvalId,
+                  code,
+                });
+                return;
+              }
+
+              const issuedAtMs = this.now();
+              const expiresAtMs = Date.parse(data.expires_at);
+              if (!Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+                this.recordGitStatus(meta, {
+                  status: "expired",
+                  leaseId: data.lease_id,
+                  approvalId: data.approval_id ?? pending.approvalId,
+                  expiresAt: data.expires_at,
+                  code: "LEASE_EXPIRED",
+                });
+                return;
+              }
+
+              const repoScopes = resolveGitRepoScopesFromResponse(data, meta.repoSlugs);
+              if (!repoScopes) {
+                this.recordGitStatus(meta, {
+                  status: "error",
+                  leaseId: data.lease_id,
+                  approvalId: data.approval_id ?? pending.approvalId,
+                  code: "INVALID_RESPONSE",
+                });
+                return;
+              }
+
+              const prevActive = this.gitActiveLeases.get(meta.cacheKey);
+              const activeRecord: ActiveGitLeaseRecord = {
+                ...meta,
+                leaseId: data.lease_id,
+                approvalId: data.approval_id ?? pending.approvalId,
+                redeemToken: data.redeem_token,
+                expiresAt: data.expires_at,
+                expiresAtMs,
+                issuedAtMs,
+                totalTtlMs: Math.max(1, expiresAtMs - issuedAtMs),
+                repoScopes,
+                ...(data.expires_at_scope !== undefined && data.expires_at_scope !== null
+                  ? { expiresAtScope: data.expires_at_scope }
+                  : {}),
+                ...(data.forge_enforced_expiry !== undefined && data.forge_enforced_expiry !== null
+                  ? { forgeEnforcedExpiry: data.forge_enforced_expiry }
+                  : {}),
+              };
+              this.gitActiveLeases.set(meta.cacheKey, activeRecord);
+              this.recordGitStatus(meta, {
+                status: "active",
+                leaseId: activeRecord.leaseId,
+                approvalId: activeRecord.approvalId,
+                expiresAt: activeRecord.expiresAt,
+                ...(activeRecord.expiresAtScope !== undefined
+                  ? { expiresAtScope: activeRecord.expiresAtScope }
+                  : {}),
+                ...(activeRecord.forgeEnforcedExpiry !== undefined
+                  ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
+                  : {}),
+              });
+              if (prevActive && prevActive.leaseId !== activeRecord.leaseId) {
+                void this.sendBestEffortRevoke(credResult.hub, meta.hubUrl, prevActive.leaseId);
+              }
+              return;
+            }
+            if (data.status === "approval_pending") {
+              continue;
+            }
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            if (data.status === "denied") {
+              this.recordGitStatus(meta, {
+                status: "denied",
+                approvalId: pending.approvalId,
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                code: "APPROVAL_DENIED",
+              });
+              return;
+            }
+            if (data.status === "expired") {
+              this.recordGitStatus(meta, {
+                status: "expired",
+                approvalId: pending.approvalId,
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                code: "APPROVAL_EXPIRED",
+              });
+              return;
+            }
+            this.recordGitStatus(meta, {
+              status: "revoked",
+              approvalId: pending.approvalId,
+              ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              code: "LEASE_REVOKED",
+            });
+            return;
+          }
+
+          const code = this.extractSafeGitErrorCode(rawJson, credResult.hub.envCredential);
+          if (response.status === 409 && code === "CLUSTER_MODE_REQUIRED") {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            this.gitActiveLeases.delete(meta.cacheKey);
+            this.bumpGitRevocationVersion(meta.cacheKey);
+            this.recordGitStatus(meta, {
+              status: "cluster_mode_required",
+              approvalId: pending.approvalId,
+              code: "CLUSTER_MODE_REQUIRED",
+            });
+            return;
+          }
+
+          if (
+            response.status === 401 ||
+            response.status === 403 ||
+            response.status === 404 ||
+            response.status === 409
+          ) {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            if (response.status === 401 || response.status === 403) {
+              this.gitActiveLeases.delete(meta.cacheKey);
+              this.bumpGitRevocationVersion(meta.cacheKey);
+            }
+            this.recordGitStatus(meta, {
+              status: "error",
+              approvalId: pending.approvalId,
+              code: code ?? `HTTP_${response.status}`,
+            });
+            return;
+          }
+
+          if (attempt + 1 >= this.maxPollAttempts) {
+            this.gitPendingApprovals.delete(meta.cacheKey);
+            if (!this.getStillValidGitActive(meta.cacheKey)) {
+              this.recordGitStatus(meta, {
+                status: "offline",
+                approvalId: pending.approvalId,
+                code: code ?? `HTTP_${response.status}`,
+              });
+            }
+            return;
+          }
+          await abortableDelay(this.pollRetryDelayMs, pollController.signal);
+        }
+
+        if (
+          !this.isGitStale(meta.cacheKey, startVersion) &&
+          !pollController.signal.aborted &&
+          this.gitPendingApprovals.get(meta.cacheKey)?.approvalId === pending.approvalId
+        ) {
+          this.gitPendingApprovals.delete(meta.cacheKey);
+          if (!this.getStillValidGitActive(meta.cacheKey)) {
+            this.recordGitStatus(meta, {
+              status: "offline",
+              approvalId: pending.approvalId,
+              ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              code: "POLL_ATTEMPTS_EXHAUSTED",
+            });
+          }
+        }
+      } catch {
+        // Swallow unexpected errors so background polling never triggers unhandled rejections.
+      } finally {
+        if (this.gitPollControllers.get(meta.cacheKey) === pollController) {
+          this.gitPollControllers.delete(meta.cacheKey);
+          this.gitPollBotIds.delete(meta.cacheKey);
+        }
+      }
+    })();
   }
 }
