@@ -36,6 +36,7 @@ import {
   teamCollabBotsBrainReadRpc,
   teamCollabBotsKnowledgeDeleteRpc,
   teamCollabBotsKnowledgeListRpc,
+  teamCollabBotsKnowledgeMoveRpc,
   teamCollabBotsKnowledgeReadRpc,
   teamCollabBotsKnowledgeSaveRpc,
   TeamCollabPoliciesSchema,
@@ -288,6 +289,21 @@ describe("knowledge four-layer scopes (PR-1)", () => {
       });
       expect(deleteIn.scope).toBe("team");
       expect(deleteIn.scopeId).toBe("core");
+
+      const moveIn = teamCollabBotsKnowledgeMoveRpc.input.parse({
+        fromScope: "shared",
+        fromRelPath: "knowledge/sop.md",
+        toScope: "team",
+        toScopeId: "core",
+        actorMemberId: "alice",
+      });
+      expect(moveIn.fromScope).toBe("host");
+      expect(moveIn.toScope).toBe("team");
+      expect(moveIn.toScopeId).toBe("core");
+      expect(moveIn.toRelPath).toBeUndefined();
+      expect(moveIn.overwrite).toBeUndefined();
+      expect(() => z.toJSONSchema(teamCollabBotsKnowledgeMoveRpc.input)).not.toThrow();
+      expect(() => z.toJSONSchema(teamCollabBotsKnowledgeMoveRpc.output)).not.toThrow();
 
       const summary = BotKnowledgeDocSummarySchema.parse({
         scope: "shared",
@@ -2068,6 +2084,397 @@ describe("knowledge four-layer scopes (PR-2)", () => {
     // LOW #5.3: teamCollabBotsKnowledgeListRpc z.toJSONSchema() compatibility
     expect(() => z.toJSONSchema(teamCollabBotsKnowledgeListRpc.input)).not.toThrow();
     expect(() => z.toJSONSchema(teamCollabBotsKnowledgeListRpc.output)).not.toThrow();
+
+    memoryStore.close();
+  });
+
+  it("supports atomic cross-layer knowledge moves with dual ACLs, shared/host compatibility, overwrite guard, and safety checks", () => {
+    const roster: TeamMemberProfile[] = [
+      { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: true },
+      { id: "carol", name: "Carol", email: "carol@acme.example", teams: ["ops"], enabled: true },
+    ];
+    let hostAdmins = ["alice"];
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => roster,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        hostAdminMemberIds: hostAdmins,
+      }),
+    });
+
+    const aliceBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "alice-move-bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        knowledgePolicy: { ...DEFAULT_BOT_KNOWLEDGE_POLICY, teamSlugs: ["core"] },
+      }),
+    );
+    const aliceBot2 = botStore.upsertBot(
+      makeBotDefinition({
+        id: "alice-move-bot-2",
+        scope: "personal",
+        ownerMemberId: "alice",
+      }),
+    );
+    const bobBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bob-move-bot",
+        scope: "personal",
+        ownerMemberId: "bob",
+      }),
+    );
+
+    // 1. Cross-4-layer happy paths: bot -> host (0o600), bot -> member, bot-1 -> bot-2
+    botStore.writeKnowledgeDoc("bot", "knowledge/runbook.md", "# Runbook\nHost ready", aliceBot.id);
+    const toHost = runtime.moveKnowledge({
+      botId: aliceBot.id,
+      fromScope: "bot",
+      fromScopeId: aliceBot.id,
+      fromRelPath: "knowledge/runbook.md",
+      toScope: "host",
+      actorMemberId: "alice",
+    });
+    expect(toHost.ok).toBe(true);
+    expect(toHost.overwritten).toBe(false);
+    expect(toHost.doc).toMatchObject({
+      scope: "host",
+      relPath: "knowledge/runbook.md",
+      canEdit: true,
+    });
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/runbook.md", aliceBot.id)).toBeNull();
+    expect(botStore.readKnowledgeDoc("host", "knowledge/runbook.md")?.content).toBe(
+      "# Runbook\nHost ready",
+    );
+    const hostTargetPath = path.join(botStore.hostKnowledgeDir, "runbook.md");
+    expect(fs.statSync(hostTargetPath).mode & 0o777).toBe(0o600);
+
+    botStore.writeKnowledgeDoc("bot", "knowledge/pref.md", "# Pref\nUse rg", aliceBot.id);
+    const toMember = runtime.moveKnowledge({
+      botId: aliceBot.id,
+      fromScope: "bot",
+      fromRelPath: "pref.md",
+      toScope: "member",
+      toScopeId: "alice",
+      toRelPath: "knowledge/prefs/rg.md",
+      actorMemberId: "alice",
+    });
+    expect(toMember.doc).toMatchObject({
+      scope: "member",
+      scopeId: "alice",
+      relPath: "knowledge/prefs/rg.md",
+    });
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/pref.md", aliceBot.id)).toBeNull();
+    expect(botStore.readKnowledgeDoc("member", "knowledge/prefs/rg.md", "alice")?.content).toBe(
+      "# Pref\nUse rg",
+    );
+
+    botStore.writeKnowledgeDoc("bot", "knowledge/bot2bot.md", "# Bot2Bot", aliceBot.id);
+    const toBot2 = runtime.moveKnowledge({
+      botId: aliceBot.id,
+      fromScope: "bot",
+      fromScopeId: aliceBot.id,
+      fromRelPath: "knowledge/bot2bot.md",
+      toScope: "bot",
+      toScopeId: aliceBot2.id,
+      actorMemberId: "alice",
+    });
+    expect(toBot2.doc).toMatchObject({ scope: "bot", scopeId: aliceBot2.id });
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/bot2bot.md", aliceBot.id)).toBeNull();
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/bot2bot.md", aliceBot2.id)?.content).toBe(
+      "# Bot2Bot",
+    );
+
+    // 2. Legacy shared/ compatibility:
+    // 2a. shared -> team moves legacy shared/ file to team/ and removes shared/ copy
+    fs.mkdirSync(botStore.sharedKnowledgeDir, { recursive: true, mode: 0o700 });
+    const legacyTeamSrc = path.join(botStore.sharedKnowledgeDir, "legacy-team.md");
+    fs.writeFileSync(legacyTeamSrc, "# Legacy Shared", { mode: 0o600 });
+    const sharedToTeam = runtime.moveKnowledge({
+      fromScope: "shared",
+      fromRelPath: "knowledge/legacy-team.md",
+      toScope: "team",
+      toScopeId: "core",
+      actorMemberId: "alice",
+    });
+    expect(sharedToTeam.doc).toMatchObject({
+      scope: "team",
+      scopeId: "core",
+      relPath: "knowledge/legacy-team.md",
+    });
+    expect(fs.existsSync(legacyTeamSrc)).toBe(false);
+    expect(botStore.readKnowledgeDoc("team", "knowledge/legacy-team.md", "core")?.content).toBe(
+      "# Legacy Shared",
+    );
+
+    // 2b. shared -> host rename (different relPath) moves to host/ and deletes shared/ copy
+    const legacyRenameSrc = path.join(botStore.sharedKnowledgeDir, "legacy-old.md");
+    fs.writeFileSync(legacyRenameSrc, "# Legacy Rename", { mode: 0o600 });
+    const sharedRename = runtime.moveKnowledge({
+      fromScope: "shared",
+      fromRelPath: "knowledge/legacy-old.md",
+      toScope: "host",
+      toRelPath: "knowledge/new-host-name.md",
+      actorMemberId: "alice",
+    });
+    expect(sharedRename.doc).toMatchObject({
+      scope: "host",
+      relPath: "knowledge/new-host-name.md",
+    });
+    expect(fs.existsSync(legacyRenameSrc)).toBe(false);
+    expect(botStore.readKnowledgeDoc("host", "knowledge/new-host-name.md")?.content).toBe(
+      "# Legacy Rename",
+    );
+
+    // 2c. Moving into host when legacy shared/ already has same relPath detects conflict, and overwrite cleans shared/
+    const legacyHostConflict = path.join(botStore.sharedKnowledgeDir, "collide-host.md");
+    fs.writeFileSync(legacyHostConflict, "# Old Legacy Host", { mode: 0o600 });
+    botStore.writeKnowledgeDoc("bot", "knowledge/collide-host.md", "# New From Bot", aliceBot.id);
+    expect(() =>
+      runtime.moveKnowledge({
+        botId: aliceBot.id,
+        fromScope: "bot",
+        fromRelPath: "knowledge/collide-host.md",
+        toScope: "host",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/409|already exists/i);
+    expect(fs.existsSync(legacyHostConflict)).toBe(true);
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/collide-host.md", aliceBot.id),
+    ).not.toBeNull();
+
+    const overwrittenHost = runtime.moveKnowledge({
+      botId: aliceBot.id,
+      fromScope: "bot",
+      fromRelPath: "knowledge/collide-host.md",
+      toScope: "host",
+      overwrite: true,
+      actorMemberId: "alice",
+    });
+    expect(overwrittenHost.overwritten).toBe(true);
+    expect(fs.existsSync(legacyHostConflict)).toBe(false);
+    expect(botStore.readKnowledgeDoc("host", "knowledge/collide-host.md")?.content).toBe(
+      "# New From Bot",
+    );
+    expect(botStore.readKnowledgeDoc("bot", "knowledge/collide-host.md", aliceBot.id)).toBeNull();
+
+    // 3. Same source & destination (after normalizing shared->host & relPath) throws 400 without touching disk
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "shared",
+        fromRelPath: "runbook.md",
+        toScope: "host",
+        toRelPath: "knowledge/runbook.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/400|identical/i);
+    expect(botStore.readKnowledgeDoc("host", "knowledge/runbook.md")?.content).toBe(
+      "# Runbook\nHost ready",
+    );
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/does-not-exist.md",
+        toScope: "shared",
+        toRelPath: "does-not-exist.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/400|identical/i);
+
+    // 4. Missing source throws 404
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/missing-source.md",
+        toScope: "team",
+        toScopeId: "core",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/404|not found/i);
+
+    // 5. Dual-sided hard ACLs
+    // 5a. Non-host-admin (bob) cannot move out of host or into host
+    botStore.writeKnowledgeDoc("member", "knowledge/bob-note.md", "# Bob Note", "bob");
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/runbook.md",
+        toScope: "member",
+        toScopeId: "bob",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "member",
+        fromScopeId: "bob",
+        fromRelPath: "knowledge/bob-note.md",
+        toScope: "host",
+        actorMemberId: "bob",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // 5b. Host admin (alice) CANNOT move into or out of another member's member scope (bob)
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "member",
+        fromScopeId: "bob",
+        fromRelPath: "knowledge/bob-note.md",
+        toScope: "host",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/runbook.md",
+        toScope: "member",
+        toScopeId: "bob",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(botStore.readKnowledgeDoc("member", "knowledge/bob-note.md", "bob")?.content).toBe(
+      "# Bob Note",
+    );
+
+    // 5c. Non-team member (carol in ops, not core) cannot move into or out of team:core
+    botStore.writeKnowledgeDoc("member", "knowledge/carol-note.md", "# Carol", "carol");
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "member",
+        fromScopeId: "carol",
+        fromRelPath: "knowledge/carol-note.md",
+        toScope: "team",
+        toScopeId: "core",
+        actorMemberId: "carol",
+      }),
+    ).toThrow(/Permission denied/i);
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "team",
+        fromScopeId: "core",
+        fromRelPath: "knowledge/legacy-team.md",
+        toScope: "member",
+        toScopeId: "carol",
+        actorMemberId: "carol",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // 5d. Non-maintainer (alice) cannot move out of bob's personal bot
+    botStore.writeKnowledgeDoc("bot", "knowledge/bob-bot.md", "# Bob Bot", bobBot.id);
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "bot",
+        fromScopeId: bobBot.id,
+        fromRelPath: "knowledge/bob-bot.md",
+        toScope: "host",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // 6. Conflict check & overwrite on team/bot target
+    botStore.writeKnowledgeDoc("team", "knowledge/existing.md", "# Old Team", "core");
+    botStore.writeKnowledgeDoc("member", "knowledge/existing.md", "# New Member", "alice");
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "member",
+        fromScopeId: "alice",
+        fromRelPath: "knowledge/existing.md",
+        toScope: "team",
+        toScopeId: "core",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/409|already exists/i);
+    expect(botStore.readKnowledgeDoc("team", "knowledge/existing.md", "core")?.content).toBe(
+      "# Old Team",
+    );
+    expect(botStore.readKnowledgeDoc("member", "knowledge/existing.md", "alice")?.content).toBe(
+      "# New Member",
+    );
+
+    const overwriteRes = runtime.moveKnowledge({
+      fromScope: "member",
+      fromScopeId: "alice",
+      fromRelPath: "knowledge/existing.md",
+      toScope: "team",
+      toScopeId: "core",
+      overwrite: true,
+      actorMemberId: "alice",
+    });
+    expect(overwriteRes.overwritten).toBe(true);
+    expect(botStore.readKnowledgeDoc("team", "knowledge/existing.md", "core")?.content).toBe(
+      "# New Member",
+    );
+    expect(botStore.readKnowledgeDoc("member", "knowledge/existing.md", "alice")).toBeNull();
+
+    // 7. Path traversal & symlink escape blocked
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "member",
+        fromScopeId: "alice",
+        fromRelPath: "../bob/secret.md",
+        toScope: "host",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Invalid knowledge path/i);
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/runbook.md",
+        toScope: "team",
+        toScopeId: "core",
+        toRelPath: "../escape.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Invalid knowledge path/i);
+
+    const outsideFile = path.join(tmpDir, "outside-secret.md");
+    fs.writeFileSync(outsideFile, "# Outside Secret");
+    const teamCoreDir = botStore.resolveTeamKnowledgeDir("core");
+    fs.mkdirSync(teamCoreDir, { recursive: true, mode: 0o700 });
+    fs.symlinkSync(outsideFile, path.join(teamCoreDir, "sym-escape.md"));
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/runbook.md",
+        toScope: "team",
+        toScopeId: "core",
+        toRelPath: "knowledge/sym-escape.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/symlink/i);
+    expect(botStore.readKnowledgeDoc("host", "knowledge/runbook.md")?.content).toBe(
+      "# Runbook\nHost ready",
+    );
+
+    // 8. Target write failure preserves source document intact
+    const writeSpy = vi.spyOn(botStore, "writeKnowledgeDoc").mockImplementationOnce(() => {
+      throw new Error("Simulated ENOSPC target write failure");
+    });
+    expect(() =>
+      runtime.moveKnowledge({
+        fromScope: "host",
+        fromRelPath: "knowledge/runbook.md",
+        toScope: "team",
+        toScopeId: "core",
+        toRelPath: "knowledge/write-fail.md",
+        actorMemberId: "alice",
+      }),
+    ).toThrow(/Simulated ENOSPC/);
+    writeSpy.mockRestore();
+    expect(botStore.readKnowledgeDoc("host", "knowledge/runbook.md")?.content).toBe(
+      "# Runbook\nHost ready",
+    );
+    expect(botStore.readKnowledgeDoc("team", "knowledge/write-fail.md", "core")).toBeNull();
 
     memoryStore.close();
   });

@@ -126,7 +126,7 @@
     | `knowledge`                         | `knowledge/host/**/*.md`（兼容回退 `shared/`）、`knowledge/teams/<slug>/**/*.md`、`knowledge/members/<id>/**/*.md`、`<bot>/knowledge/**/*.md` | 四层只读参考作用域 | `host`（宿主机管理员）、`team`（团队成员）、`member`（本人）、`bot`（维护者） | 仅允许 `bot` 与个人 Bot `member` 提案 | 稳定只读参考：架构事实、运行手册、表结构/命令/路径速查 | 易变日志（`memory/`）；人设/规程                     |
 
   - **四层只读知识库作用域与 `shared ↔ host` 零迁移兼容**：
-    - 在工作台「知识」Tab 按 `host` → `team`（按团队标识升序）→ `member` → `bot` 四组展示参考文档，并严格依据服务端下发的文档级 `canEdit` 与 `writableKnowledgeTargets` 控制新建目标、编辑与删除权限（`host` 写入受 `hostAdminMemberIds` 约束，不再由 Bot 级 `canEdit` 放大）。
+    - 在工作台「知识」Tab 按 `host` → `team`（按团队标识升序）→ `member` → `bot` 四组展示参考文档，并严格依据服务端下发的文档级 `canEdit` 与 `writableKnowledgeTargets` 控制新建目标、编辑、跨层移动（含冲突覆盖确认）与删除权限（`host` 写入受 `hostAdminMemberIds` 约束，不再由 Bot 级 `canEdit` 放大）。
     - 历史 `knowledge/shared/**/*.md` 无需启动迁移即可自动合并到 `host` 层只读回退；写入时原子落盘至 `knowledge/host/`（`0o600`）并仅清理同路径历史普通文件，API 永久将 `"shared"` 归一化为 `"host"`。
     - 个人 Bot 可在面板内勾选 `teamSlugs`（运行时动态取 `teamSlugs ∩ owner.teams` 交集），且仅允许向所属成员提交 `member` 或 `bot` 知识演进提案审批（禁止 Bot 向 `host`/`team` 提案，禁止团队 Bot 访问或提案 `member` 知识）。
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
