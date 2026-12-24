@@ -77,7 +77,7 @@ describe("Batch 3b: three-part task progress model and unified rollup", () => {
     ).db
       .prepare("PRAGMA user_version")
       .get().user_version;
-    expect(schemaVer).toBe(14);
+    expect(schemaVer).toBe(15);
     expect(
       formatAcceptanceCriteriaForPrompt([
         "Legacy plain item",
