@@ -36,8 +36,12 @@ import {
   BotDefinitionSchema,
   BotDelegationRecordSchema,
   BotEventSubscriptionSchema,
+  BotEvolutionConflictDetailSchema,
+  BotEvolutionHistoryItemSchema,
+  BotEvolutionHistoryStatusSchema,
   BotEvolutionPendingItemSchema,
   BotEvolutionProposalSchema,
+  BotEvolutionRiskTierSchema,
   BotEvolutionTargetSchema,
   BotGuardrailStatusSchema,
   BotGuardrailsSchema,
@@ -652,14 +656,17 @@ export const teamCollabBotsEvolutionResolveRpc = definePermittedRpc({
     botId: BotIdSchema,
     proposalId: z.string().trim().min(1).max(64),
     actorMemberId: z.string().trim().min(1).max(64),
-    decision: z.enum(["accept", "reject"]),
+    decision: z.enum(["accept", "reject", "supersede"]),
     editedMarkdown: z.string().min(1).max(65536).optional(),
+    expectedCurrentSha256: z.string().max(128).optional(),
+    forceConflicted: z.boolean().optional(),
     decisionNote: z.string().trim().max(500).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     proposal: BotEvolutionProposalSchema,
     proposals: z.array(BotEvolutionProposalSchema),
+    conflict: BotEvolutionConflictDetailSchema.optional(),
   }),
 });
 export type TeamCollabBotsEvolutionResolveInput = z.infer<
@@ -675,7 +682,9 @@ export const teamCollabBotsEvolutionListPendingRpc = definePermittedRpc({
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
+      botId: BotIdSchema.optional(),
       target: BotEvolutionTargetSchema.optional(),
+      riskTier: BotEvolutionRiskTierSchema.optional(),
     })
     .optional()
     .default({}),
@@ -711,6 +720,90 @@ export type TeamCollabBotsEvolutionBatchAcceptInput = z.infer<
 >;
 export type TeamCollabBotsEvolutionBatchAcceptOutput = z.infer<
   typeof teamCollabBotsEvolutionBatchAcceptRpc.output
+>;
+
+export const teamCollabBotsEvolutionBatchDecideRpc = definePermittedRpc({
+  name: "team_collab.bots.evolution_batch_decide.request",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    items: z
+      .array(
+        z.object({
+          botId: BotIdSchema.optional(),
+          proposalId: z.string().trim().min(1).max(64),
+          expectedCurrentSha256: z.string().max(128).optional(),
+        }),
+      )
+      .min(1)
+      .max(100),
+    actorMemberId: z.string().trim().min(1).max(64),
+    decision: z.enum(["accept", "reject", "supersede"]),
+    confirmHighRisk: z.boolean().optional(),
+    forceConflicted: z.boolean().optional(),
+    decisionNote: z.string().trim().max(500).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    decided: z.array(BotEvolutionProposalSchema),
+    conflicts: z.array(BotEvolutionConflictDetailSchema).default([]),
+  }),
+});
+export type TeamCollabBotsEvolutionBatchDecideInput = z.infer<
+  typeof teamCollabBotsEvolutionBatchDecideRpc.input
+>;
+export type TeamCollabBotsEvolutionBatchDecideOutput = z.infer<
+  typeof teamCollabBotsEvolutionBatchDecideRpc.output
+>;
+
+export const teamCollabBotsEvolutionListHistoryRpc = definePermittedRpc({
+  name: "team_collab.bots.evolution_list_history.request",
+  permissions: ["workspace.read"],
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      botId: BotIdSchema.optional(),
+      status: BotEvolutionHistoryStatusSchema.optional(),
+      target: BotEvolutionTargetSchema.optional(),
+      risk: BotEvolutionRiskTierSchema.optional(),
+      from: z.string().trim().max(64).optional(),
+      to: z.string().trim().max(64).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    })
+    .optional()
+    .default({}),
+  output: z.object({
+    hostId: z.string(),
+    items: z.array(BotEvolutionHistoryItemSchema),
+  }),
+});
+export type TeamCollabBotsEvolutionListHistoryInput = z.infer<
+  typeof teamCollabBotsEvolutionListHistoryRpc.input
+>;
+export type TeamCollabBotsEvolutionListHistoryOutput = z.infer<
+  typeof teamCollabBotsEvolutionListHistoryRpc.output
+>;
+
+export const teamCollabBotsEvolutionRollbackRpc = definePermittedRpc({
+  name: "team_collab.bots.evolution_rollback.request",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: BotIdSchema,
+    proposalId: z.string().trim().min(1).max(64),
+    actorMemberId: z.string().trim().min(1).max(64),
+    decisionNote: z.string().trim().max(500).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    proposal: BotEvolutionProposalSchema,
+    proposals: z.array(BotEvolutionProposalSchema),
+    conflict: BotEvolutionConflictDetailSchema.optional(),
+  }),
+});
+export type TeamCollabBotsEvolutionRollbackInput = z.infer<
+  typeof teamCollabBotsEvolutionRollbackRpc.input
+>;
+export type TeamCollabBotsEvolutionRollbackOutput = z.infer<
+  typeof teamCollabBotsEvolutionRollbackRpc.output
 >;
 
 export const teamCollabTextOptimizeRpc = definePermittedRpc({

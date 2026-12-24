@@ -838,8 +838,17 @@ export const BotEvolutionTargetSchema = z.enum([
 ]);
 export type BotEvolutionTarget = z.infer<typeof BotEvolutionTargetSchema>;
 
-export const BotEvolutionStatusSchema = z.enum(["pending", "accepted", "rejected"]);
+export const BotEvolutionStatusSchema = z.enum([
+  "pending",
+  "accepted",
+  "rejected",
+  "superseded",
+  "rolled_back",
+]);
 export type BotEvolutionStatus = z.infer<typeof BotEvolutionStatusSchema>;
+
+export const BotEvolutionConflictStateSchema = z.enum(["clean", "conflicted", "unverified"]);
+export type BotEvolutionConflictState = z.infer<typeof BotEvolutionConflictStateSchema>;
 
 export const BotEvolutionProposalSchema = z.object({
   proposalId: z.string().trim().min(1).max(64),
@@ -855,6 +864,17 @@ export const BotEvolutionProposalSchema = z.object({
   decidedByMemberId: z.string().trim().max(64).nullable().default(null),
   createdAt: z.string(),
   decidedAt: z.string().nullable().default(null),
+  baseContentSha256: z.string().nullable().optional(),
+  baseExisted: z.boolean().nullable().optional(),
+  sourceThreadId: z.string().trim().max(128).nullable().optional(),
+  sourceTaskId: z.string().trim().max(128).nullable().optional(),
+  sourceAgentId: z.string().trim().max(128).nullable().optional(),
+  preApplyMarkdown: z.string().nullable().optional(),
+  preApplyExisted: z.boolean().nullable().optional(),
+  appliedContentSha256: z.string().nullable().optional(),
+  rolledBackAt: z.string().nullable().optional(),
+  rolledBackByMemberId: z.string().trim().max(64).nullable().optional(),
+  conflictState: BotEvolutionConflictStateSchema.optional(),
 });
 export type BotEvolutionProposal = z.infer<typeof BotEvolutionProposalSchema>;
 
@@ -966,8 +986,69 @@ export const BotEvolutionPendingItemSchema = z.object({
   currentMarkdown: z.string(),
   proposedMarkdown: z.string(),
   canEdit: z.boolean().default(true),
+  conflictState: BotEvolutionConflictStateSchema.optional(),
+  baseContentSha256: z.string().nullable().optional(),
+  baseExisted: z.boolean().nullable().optional(),
+  currentContentSha256: z.string().nullable().optional(),
+  currentExisted: z.boolean().optional(),
+  sourceThreadId: z.string().nullable().optional(),
+  sourceTaskId: z.string().nullable().optional(),
+  sourceAgentId: z.string().nullable().optional(),
 });
 export type BotEvolutionPendingItem = z.infer<typeof BotEvolutionPendingItemSchema>;
+
+export const BotEvolutionConflictDetailSchema = z.object({
+  proposalId: z.string().trim().min(1).max(64),
+  botId: BotIdSchema.optional(),
+  relPath: z.string(),
+  reason: z.enum(["baseline_mismatch", "rollback_modified_after_apply"]),
+  baseExisted: z.boolean().nullable().optional(),
+  baseContentSha256: z.string().nullable().optional(),
+  appliedContentSha256: z.string().nullable().optional(),
+  currentExisted: z.boolean(),
+  currentSha256: z.string(),
+  currentMarkdown: z.string(),
+});
+export type BotEvolutionConflictDetail = z.infer<typeof BotEvolutionConflictDetailSchema>;
+
+export const BotEvolutionHistoryStatusSchema = z.enum([
+  "accepted",
+  "rejected",
+  "superseded",
+  "rolled_back",
+]);
+export type BotEvolutionHistoryStatus = z.infer<typeof BotEvolutionHistoryStatusSchema>;
+
+export const BotEvolutionHistoryItemSchema = z.object({
+  proposalId: z.string().trim().min(1).max(64),
+  botId: BotIdSchema,
+  botName: z.string(),
+  target: BotEvolutionTargetSchema,
+  skillId: BotIdSchema.nullable().default(null),
+  targetPath: z.string().trim().max(200).nullable().optional(),
+  relPath: z.string(),
+  title: z.string().trim().min(1).max(120),
+  rationale: z.string(),
+  proposedMarkdown: z.string(),
+  status: BotEvolutionHistoryStatusSchema,
+  riskTier: BotEvolutionRiskTierSchema,
+  decisionNote: z.string().nullable().default(null),
+  decidedByMemberId: z.string().nullable().default(null),
+  createdAt: z.string(),
+  decidedAt: z.string().nullable().default(null),
+  rolledBackAt: z.string().nullable().default(null),
+  rolledBackByMemberId: z.string().nullable().default(null),
+  baseContentSha256: z.string().nullable().default(null),
+  baseExisted: z.boolean().nullable().default(null),
+  preApplyExisted: z.boolean().nullable().default(null),
+  appliedContentSha256: z.string().nullable().default(null),
+  hasRollbackSnapshot: z.boolean().default(false),
+  canRollback: z.boolean().default(false),
+  sourceThreadId: z.string().nullable().default(null),
+  sourceTaskId: z.string().nullable().default(null),
+  sourceAgentId: z.string().nullable().default(null),
+});
+export type BotEvolutionHistoryItem = z.infer<typeof BotEvolutionHistoryItemSchema>;
 
 export function sortPendingEvolutionItems<
   T extends Pick<BotEvolutionPendingItem, "riskTier" | "createdAt" | "proposalId">,

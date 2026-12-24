@@ -14,6 +14,12 @@ import {
   type BotTrackedTriggerRunRow,
   type ThreadTaskClosureRecord,
 } from "./bot-memory.js";
+import {
+  computeEvolutionConflictState,
+  computeEvolutionContentSha256,
+  deleteEvolutionTargetFromDisk,
+  readEvolutionTargetDiskState,
+} from "./bot-evolution-targets.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
@@ -144,6 +150,8 @@ import {
   type BotAvatar,
   type BotDefinition,
   type BotEventSubscription,
+  type BotEvolutionConflictDetail,
+  type BotEvolutionHistoryItem,
   type BotEvolutionPendingItem,
   type BotEvolutionProposal,
   type BotInboxActivityItem,
@@ -178,10 +186,16 @@ import {
   type TeamCollabBotsEnsurePrimaryOutput,
   type TeamCollabBotsEvolutionBatchAcceptInput,
   type TeamCollabBotsEvolutionBatchAcceptOutput,
+  type TeamCollabBotsEvolutionBatchDecideInput,
+  type TeamCollabBotsEvolutionBatchDecideOutput,
+  type TeamCollabBotsEvolutionListHistoryInput,
+  type TeamCollabBotsEvolutionListHistoryOutput,
   type TeamCollabBotsEvolutionListPendingInput,
   type TeamCollabBotsEvolutionListPendingOutput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
+  type TeamCollabBotsEvolutionRollbackInput,
+  type TeamCollabBotsEvolutionRollbackOutput,
   type TeamCollabBotsHubDetachInput,
   type TeamCollabBotsHubDetachOutput,
   type TeamCollabBotsInboxInput,
@@ -3562,9 +3576,27 @@ export class BotRuntime {
       liveStates,
     );
     const archivedThreads = this.memoryStore.listArchivedThreads(alignedBot.id);
-    const evolutionProposals = this.memoryStore.listEvolutionProposals(alignedBot.id, {
-      limit: 30,
-    });
+    const evolutionProposals = this.memoryStore
+      .listEvolutionProposals(alignedBot.id, {
+        limit: 30,
+      })
+      .map((proposal) => {
+        if (proposal.status !== "pending") {
+          return proposal;
+        }
+        const disk = this.readAuthorizedEvolutionDiskState(
+          alignedBot,
+          proposal,
+          input.actorMemberId,
+        );
+        if (!disk.authorized) {
+          return proposal;
+        }
+        return {
+          ...proposal,
+          conflictState: computeEvolutionConflictState(proposal, disk),
+        };
+      });
     const { summaries: skills } = resolveBotSkills(alignedBot, this.botStore, this.hostSkillRoots);
     const scheduler = this.getScheduler?.() ?? null;
     const guardrailStatus = scheduler ? scheduler.getGuardrailStatus(alignedBot) : undefined;
@@ -3652,63 +3684,82 @@ export class BotRuntime {
     }
   }
 
+  private readAuthorizedEvolutionDiskState(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+    actorMemberId: string | null | undefined,
+  ): {
+    authorized: boolean;
+    existed: boolean;
+    content: string;
+    sha256: string;
+    relPath: string;
+  } {
+    if (proposal.target === "knowledge") {
+      try {
+        const parsed = parseKnowledgeEvolutionTargetPath(proposal.targetPath);
+        if (
+          parsed.scope === "member" &&
+          !this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId)
+        ) {
+          return {
+            authorized: false,
+            existed: false,
+            content: "",
+            sha256: "",
+            relPath: resolveEvolutionProposalRelPath(proposal),
+          };
+        }
+      } catch {
+        return {
+          authorized: false,
+          existed: false,
+          content: "",
+          sha256: "",
+          relPath: resolveEvolutionProposalRelPath(proposal),
+        };
+      }
+    }
+    try {
+      const disk = readEvolutionTargetDiskState(this.botStore, bot, proposal);
+      return { authorized: true, ...disk };
+    } catch {
+      return {
+        authorized: false,
+        existed: false,
+        content: "",
+        sha256: "",
+        relPath: resolveEvolutionProposalRelPath(proposal),
+      };
+    }
+  }
+
+  private assertCanEditEvolutionProposal(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "proposalId" | "target" | "targetPath">,
+    actorMemberId: string | null | undefined,
+  ): void {
+    this.assertCanEdit(bot, actorMemberId);
+    if (proposal.target === "knowledge") {
+      const parsed = parseKnowledgeEvolutionTargetPath(proposal.targetPath);
+      if (
+        parsed.scope === "member" &&
+        !this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId)
+      ) {
+        throw new Error(
+          `Permission denied: member knowledge proposal '${proposal.proposalId}' can only be approved by owner '@${bot.ownerMemberId}'`,
+        );
+      }
+    }
+  }
+
   private readCurrentEvolutionMarkdown(
     bot: BotDefinition,
     proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
     actorMemberId: string | null | undefined,
   ): string {
-    const botId = bot.id;
-    switch (proposal.target) {
-      case "soul":
-        return this.botStore.readSoul(botId);
-      case "agents": {
-        const agentsFile = this.botStore.readAgents(botId);
-        return agentsFile.exists ? agentsFile.content : "";
-      }
-      case "user_override":
-        return this.botStore.readUserOverride(botId);
-      case "knowledge": {
-        const targetPath = proposal.targetPath?.trim();
-        if (!targetPath) return "";
-        try {
-          const parsed = parseKnowledgeEvolutionTargetPath(targetPath);
-          if (parsed.scope === "member") {
-            if (!this.isMemberKnowledgeEvolutionAuthorized(bot, parsed.memberId, actorMemberId)) {
-              return "";
-            }
-            return (
-              this.botStore.readKnowledgeDoc("member", parsed.relPath, parsed.memberId)?.content ??
-              ""
-            );
-          }
-          return this.botStore.readKnowledgeDoc("bot", parsed.relPath, botId)?.content ?? "";
-        } catch {
-          return "";
-        }
-      }
-      case "private_skill": {
-        if (!proposal.skillId) return "";
-        try {
-          if (proposal.targetPath && proposal.targetPath !== "SKILL.md") {
-            return (
-              this.botStore.readPrivateSkillReference(
-                botId,
-                proposal.skillId,
-                proposal.targetPath,
-              ) ?? ""
-            );
-          }
-          return this.botStore.readPrivateSkill(botId, proposal.skillId) ?? "";
-        } catch {
-          return "";
-        }
-      }
-      default: {
-        const _exhaustive: never = proposal.target;
-        void _exhaustive;
-        return "";
-      }
-    }
+    const disk = this.readAuthorizedEvolutionDiskState(bot, proposal, actorMemberId);
+    return disk.authorized ? disk.content : "";
   }
 
   listPendingEvolutionProposals(
@@ -3717,9 +3768,19 @@ export class BotRuntime {
     const hostId = this.getHostId();
     const actorMemberId = input?.actorMemberId ?? null;
     const memberTeams = this.getMemberTeams(actorMemberId);
+    if (input?.botId) {
+      const requestedBot = this.botStore.getBot(input.botId);
+      if (requestedBot) {
+        this.assertCanView(requestedBot, actorMemberId);
+      }
+    }
     const visible = this.botStore
       .listBots()
-      .filter((bot) => canMemberViewBot(bot, actorMemberId, memberTeams));
+      .filter(
+        (bot) =>
+          canMemberViewBot(bot, actorMemberId, memberTeams) &&
+          (!input?.botId || bot.id === input.botId),
+      );
     if (visible.length === 0) {
       return { hostId, items: [] };
     }
@@ -3731,9 +3792,18 @@ export class BotRuntime {
         limit: 500,
       },
     );
-    const items: BotEvolutionPendingItem[] = rows.map((proposal) => {
+    const items: BotEvolutionPendingItem[] = [];
+    for (const proposal of rows) {
+      const riskTier = resolveEvolutionRiskTier(proposal.target);
+      if (input?.riskTier && riskTier !== input.riskTier) {
+        continue;
+      }
       const bot = botById.get(proposal.botId)!;
-      return {
+      const disk = this.readAuthorizedEvolutionDiskState(bot, proposal, actorMemberId);
+      const conflictState = disk.authorized
+        ? computeEvolutionConflictState(proposal, disk)
+        : proposal.conflictState;
+      items.push({
         proposalId: proposal.proposalId,
         botId: proposal.botId,
         botName: bot.name,
@@ -3744,12 +3814,20 @@ export class BotRuntime {
         title: proposal.title,
         rationale: proposal.rationale,
         createdAt: proposal.createdAt,
-        riskTier: resolveEvolutionRiskTier(proposal.target),
-        currentMarkdown: this.readCurrentEvolutionMarkdown(bot, proposal, actorMemberId),
+        riskTier,
+        currentMarkdown: disk.authorized ? disk.content : "",
         proposedMarkdown: proposal.proposedMarkdown,
         canEdit: this.canActorEditEvolutionProposal(bot, proposal, actorMemberId),
-      };
-    });
+        ...(conflictState ? { conflictState } : {}),
+        baseContentSha256: proposal.baseContentSha256 ?? null,
+        baseExisted: proposal.baseExisted ?? null,
+        currentContentSha256: disk.authorized ? disk.sha256 : null,
+        ...(disk.authorized ? { currentExisted: disk.existed } : {}),
+        sourceThreadId: proposal.sourceThreadId ?? null,
+        sourceTaskId: proposal.sourceTaskId ?? null,
+        sourceAgentId: proposal.sourceAgentId ?? null,
+      });
+    }
     return {
       hostId,
       items: sortPendingEvolutionItems(items),
@@ -3789,6 +3867,91 @@ export class BotRuntime {
     return parsed.relPath;
   }
 
+  private applyEvolutionTargetToDisk(
+    bot: BotDefinition,
+    proposal: Pick<BotEvolutionProposal, "proposalId" | "target" | "skillId" | "targetPath">,
+    markdown: string,
+    actorMemberId: string,
+  ): string {
+    switch (proposal.target) {
+      case "soul":
+        this.botStore.writeSoul(bot.id, markdown);
+        return "SOUL.md";
+      case "agents":
+        this.botStore.writeAgents(bot.id, markdown);
+        return "AGENTS.md";
+      case "user_override":
+        this.botStore.writeUserOverride(bot.id, markdown);
+        return "USER.md";
+      case "knowledge":
+        return this.applyKnowledgeEvolutionProposal(bot, proposal, markdown, actorMemberId);
+      case "private_skill": {
+        if (!proposal.skillId) {
+          throw new Error(`Evolution proposal '${proposal.proposalId}' is missing skillId`);
+        }
+        if (proposal.targetPath && proposal.targetPath !== "SKILL.md") {
+          this.botStore.writePrivateSkillReference(
+            bot.id,
+            proposal.skillId,
+            proposal.targetPath,
+            markdown,
+          );
+          return `skills/${proposal.skillId}/${proposal.targetPath}`;
+        }
+        this.botStore.writePrivateSkill(bot.id, proposal.skillId, markdown);
+        return `skills/${proposal.skillId}/SKILL.md`;
+      }
+      default: {
+        const _exhaustive: never = proposal.target;
+        throw new Error(`Unsupported evolution target '${String(_exhaustive)}'`);
+      }
+    }
+  }
+
+  private checkEvolutionApplyCas(
+    bot: BotDefinition,
+    proposal: BotEvolutionProposal,
+    options?: {
+      expectedCurrentSha256?: string;
+      forceConflicted?: boolean;
+      editedMarkdown?: string;
+    },
+  ):
+    | {
+        ok: true;
+        disk: ReturnType<typeof readEvolutionTargetDiskState>;
+      }
+    | {
+        ok: false;
+        conflict: BotEvolutionConflictDetail;
+      } {
+    const disk = readEvolutionTargetDiskState(this.botStore, bot, proposal);
+    const conflictState = computeEvolutionConflictState(proposal, disk);
+    const expected = options?.expectedCurrentSha256;
+    const expectedMismatch = expected !== undefined && expected !== disk.sha256;
+    const manualMergeVerified =
+      options?.editedMarkdown !== undefined && expected !== undefined && expected === disk.sha256;
+    const conflictBlocked =
+      conflictState === "conflicted" && options?.forceConflicted !== true && !manualMergeVerified;
+    if (expectedMismatch || conflictBlocked) {
+      return {
+        ok: false,
+        conflict: {
+          proposalId: proposal.proposalId,
+          botId: bot.id,
+          relPath: disk.relPath,
+          reason: "baseline_mismatch",
+          baseExisted: proposal.baseExisted ?? null,
+          baseContentSha256: proposal.baseContentSha256 ?? null,
+          currentExisted: disk.existed,
+          currentSha256: disk.sha256,
+          currentMarkdown: disk.content,
+        },
+      };
+    }
+    return { ok: true, disk };
+  }
+
   batchAcceptEvolutionProposals(
     input: TeamCollabBotsEvolutionBatchAcceptInput,
   ): TeamCollabBotsEvolutionBatchAcceptOutput {
@@ -3799,7 +3962,12 @@ export class BotRuntime {
     this.assertCanEdit(bot, input.actorMemberId);
 
     const uniqueIds = Array.from(new Set(input.proposalIds));
-    const validated: Array<{ existing: BotEvolutionProposal; targetPath: string }> = [];
+    const validated: Array<{
+      existing: BotEvolutionProposal;
+      targetPath: string;
+      preApplyMarkdown: string | null;
+      preApplyExisted: boolean;
+    }> = [];
     let hasMemberKnowledgeProposal = false;
     for (const proposalId of uniqueIds) {
       const existing = this.memoryStore.getEvolutionProposal(proposalId);
@@ -3823,12 +3991,20 @@ export class BotRuntime {
         }
         hasMemberKnowledgeProposal = true;
       }
+      const cas = this.checkEvolutionApplyCas(bot, existing);
+      if (!cas.ok) {
+        throw new Error(
+          `Evolution proposal '${existing.proposalId}' has a baseline conflict on '${cas.conflict.relPath}'`,
+        );
+      }
       validated.push({
         existing,
         targetPath:
           parsed.scope === "member"
             ? `knowledge/members/${parsed.memberId}/${parsed.relPath.slice("knowledge/".length)}`
             : parsed.relPath,
+        preApplyMarkdown: cas.disk.existed ? cas.disk.content : null,
+        preApplyExisted: cas.disk.existed,
       });
     }
 
@@ -3843,19 +4019,23 @@ export class BotRuntime {
 
     const nowIso = new Date().toISOString();
     const accepted: BotEvolutionProposal[] = [];
-    for (const { existing, targetPath } of validated) {
+    for (const { existing, targetPath, preApplyMarkdown, preApplyExisted } of validated) {
       this.applyKnowledgeEvolutionProposal(
         bot,
         existing,
         existing.proposedMarkdown,
         input.actorMemberId,
       );
+      const appliedContentSha256 = computeEvolutionContentSha256(existing.proposedMarkdown);
       const resolved = this.memoryStore.resolveEvolutionProposal({
         proposalId: existing.proposalId,
         status: "accepted",
         decidedByMemberId: input.actorMemberId,
         decisionNote: input.decisionNote ?? null,
         decidedAt: nowIso,
+        preApplyMarkdown,
+        preApplyExisted,
+        appliedContentSha256,
       })!;
       accepted.push(resolved);
       try {
@@ -3881,6 +4061,418 @@ export class BotRuntime {
     return {
       ok: true,
       accepted,
+      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+    };
+  }
+
+  batchDecideEvolutionProposals(
+    input: TeamCollabBotsEvolutionBatchDecideInput,
+  ): TeamCollabBotsEvolutionBatchDecideOutput {
+    const seen = new Map<string, string | undefined>();
+    const dedupedItems: typeof input.items = [];
+    for (const item of input.items) {
+      if (seen.has(item.proposalId)) {
+        const prevBotId = seen.get(item.proposalId);
+        if (item.botId && prevBotId && item.botId !== prevBotId) {
+          throw new Error(
+            `Conflicting botId entries for proposal '${item.proposalId}' in batch request`,
+          );
+        }
+        continue;
+      }
+      seen.set(item.proposalId, item.botId);
+      dedupedItems.push(item);
+    }
+
+    const validated: Array<{
+      bot: BotDefinition;
+      existing: BotEvolutionProposal;
+      expectedCurrentSha256?: string;
+      preApplyMarkdown: string | null;
+      preApplyExisted: boolean;
+    }> = [];
+    const conflicts: BotEvolutionConflictDetail[] = [];
+    let hasMemberKnowledgeProposal = false;
+
+    for (const item of dedupedItems) {
+      const existing = this.memoryStore.getEvolutionProposal(item.proposalId);
+      if (!existing) {
+        throw new Error(`Evolution proposal '${item.proposalId}' not found`);
+      }
+      if (item.botId && existing.botId !== item.botId) {
+        throw new Error(`Evolution proposal '${item.proposalId}' not found on bot '${item.botId}'`);
+      }
+      const bot = this.botStore.getBot(existing.botId);
+      if (!bot) {
+        throw new Error(`Bot '${existing.botId}' not found`);
+      }
+      this.assertCanEditEvolutionProposal(bot, existing, input.actorMemberId);
+      if (existing.status !== "pending") {
+        throw new Error(
+          `Evolution proposal '${existing.proposalId}' is already ${existing.status}`,
+        );
+      }
+      if (existing.target === "knowledge") {
+        const parsed = parseKnowledgeEvolutionTargetPath(existing.targetPath);
+        if (parsed.scope === "member") {
+          hasMemberKnowledgeProposal = true;
+        }
+      }
+      if (input.decision === "accept") {
+        if (existing.target !== "knowledge" && input.confirmHighRisk !== true) {
+          throw new Error(
+            `Batch accept containing '${existing.target}' (${resolveEvolutionRiskTier(existing.target)} risk) requires confirmHighRisk: true`,
+          );
+        }
+        const cas = this.checkEvolutionApplyCas(bot, existing, {
+          expectedCurrentSha256: item.expectedCurrentSha256,
+          forceConflicted: input.forceConflicted,
+        });
+        if (!cas.ok) {
+          conflicts.push(cas.conflict);
+          continue;
+        }
+        validated.push({
+          bot,
+          existing,
+          expectedCurrentSha256: item.expectedCurrentSha256,
+          preApplyMarkdown: cas.disk.existed ? cas.disk.content : null,
+          preApplyExisted: cas.disk.existed,
+        });
+      } else {
+        validated.push({
+          bot,
+          existing,
+          expectedCurrentSha256: item.expectedCurrentSha256,
+          preApplyMarkdown: null,
+          preApplyExisted: false,
+        });
+      }
+    }
+
+    if (input.decision === "accept" && hasMemberKnowledgeProposal) {
+      resolveKnowledgeActor({
+        roster: this.getRosterMembers(),
+        actorMemberId: input.actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+        requireNonEmptyActor: true,
+      });
+    }
+
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        decided: [],
+        conflicts,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const decided: BotEvolutionProposal[] = [];
+    for (const entry of validated) {
+      const { bot, existing, preApplyMarkdown, preApplyExisted } = entry;
+      if (input.decision === "accept") {
+        const targetPath = this.applyEvolutionTargetToDisk(
+          bot,
+          existing,
+          existing.proposedMarkdown,
+          input.actorMemberId,
+        );
+        const appliedContentSha256 = computeEvolutionContentSha256(existing.proposedMarkdown);
+        const resolved = this.memoryStore.resolveEvolutionProposal({
+          proposalId: existing.proposalId,
+          status: "accepted",
+          decidedByMemberId: input.actorMemberId,
+          decisionNote: input.decisionNote ?? null,
+          decidedAt: nowIso,
+          preApplyMarkdown,
+          preApplyExisted,
+          appliedContentSha256,
+        })!;
+        decided.push(resolved);
+        try {
+          this.usageLedger?.recordAuditEvent({
+            timestamp: nowIso,
+            category: "policy_change",
+            action: "bot.evolution.accept",
+            riskLevel: "info",
+            actorSource: "plugin_rpc",
+            actorId: input.actorMemberId,
+            summary: `Accepted ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+            detail: JSON.stringify({
+              proposalId: existing.proposalId,
+              targetPath,
+              batch: true,
+              confirmHighRisk: input.confirmHighRisk === true,
+            }),
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      } else if (input.decision === "reject") {
+        const resolved = this.memoryStore.resolveEvolutionProposal({
+          proposalId: existing.proposalId,
+          status: "rejected",
+          decidedByMemberId: input.actorMemberId,
+          decisionNote: input.decisionNote ?? null,
+          decidedAt: nowIso,
+        })!;
+        this.memoryStore.appendEvolutionAntiPreference(
+          bot.id,
+          existing.target,
+          existing.title,
+          input.decisionNote,
+          nowIso.slice(0, 10),
+        );
+        decided.push(resolved);
+        try {
+          this.usageLedger?.recordAuditEvent({
+            timestamp: nowIso,
+            category: "policy_change",
+            action: "bot.evolution.reject",
+            riskLevel: "info",
+            actorSource: "plugin_rpc",
+            actorId: input.actorMemberId,
+            summary: `Rejected ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+            detail: JSON.stringify({
+              proposalId: existing.proposalId,
+              decisionNote: input.decisionNote ?? null,
+              batch: true,
+            }),
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      } else {
+        const resolved = this.memoryStore.resolveEvolutionProposal({
+          proposalId: existing.proposalId,
+          status: "superseded",
+          decidedByMemberId: input.actorMemberId,
+          decisionNote: input.decisionNote ?? null,
+          decidedAt: nowIso,
+        })!;
+        decided.push(resolved);
+        try {
+          this.usageLedger?.recordAuditEvent({
+            timestamp: nowIso,
+            category: "policy_change",
+            action: "bot.evolution.supersede",
+            riskLevel: "info",
+            actorSource: "plugin_rpc",
+            actorId: input.actorMemberId,
+            summary: `Superseded ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+            detail: JSON.stringify({
+              proposalId: existing.proposalId,
+              decisionNote: input.decisionNote ?? null,
+              batch: true,
+            }),
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      decided,
+      conflicts: [],
+    };
+  }
+
+  listEvolutionHistory(
+    input?: Partial<TeamCollabBotsEvolutionListHistoryInput>,
+  ): TeamCollabBotsEvolutionListHistoryOutput {
+    const hostId = this.getHostId();
+    const actorMemberId = input?.actorMemberId ?? null;
+    const memberTeams = this.getMemberTeams(actorMemberId);
+    if (input?.botId) {
+      const requestedBot = this.botStore.getBot(input.botId);
+      if (!requestedBot) {
+        return { hostId, items: [] };
+      }
+      this.assertCanView(requestedBot, actorMemberId);
+    }
+    const visible = this.botStore
+      .listBots()
+      .filter(
+        (bot) =>
+          canMemberViewBot(bot, actorMemberId, memberTeams) &&
+          (!input?.botId || bot.id === input.botId),
+      );
+    if (visible.length === 0) {
+      return { hostId, items: [] };
+    }
+    const botById = new Map(visible.map((bot) => [bot.id, bot]));
+    const rows = this.memoryStore.listEvolutionHistoryForBots(
+      visible.map((bot) => bot.id),
+      {
+        ...(input?.status ? { status: input.status } : {}),
+        ...(input?.target ? { target: input.target } : {}),
+        ...(input?.risk ? { risk: input.risk } : {}),
+        ...(input?.from ? { from: input.from } : {}),
+        ...(input?.to ? { to: input.to } : {}),
+        limit: input?.limit ?? 100,
+      },
+    );
+    const items: BotEvolutionHistoryItem[] = [];
+    for (const proposal of rows) {
+      if (proposal.status === "pending") {
+        continue;
+      }
+      const bot = botById.get(proposal.botId)!;
+      const hasRollbackSnapshot =
+        proposal.preApplyExisted !== null &&
+        proposal.preApplyExisted !== undefined &&
+        proposal.appliedContentSha256 !== null &&
+        proposal.appliedContentSha256 !== undefined &&
+        (!proposal.preApplyExisted ||
+          (proposal.preApplyMarkdown !== null && proposal.preApplyMarkdown !== undefined));
+      const canRollback =
+        proposal.status === "accepted" &&
+        hasRollbackSnapshot &&
+        this.canActorEditEvolutionProposal(bot, proposal, actorMemberId);
+      items.push({
+        proposalId: proposal.proposalId,
+        botId: proposal.botId,
+        botName: bot.name,
+        target: proposal.target,
+        skillId: proposal.skillId ?? null,
+        targetPath: proposal.targetPath ?? null,
+        relPath: resolveEvolutionProposalRelPath(proposal),
+        title: proposal.title,
+        rationale: proposal.rationale,
+        proposedMarkdown: proposal.proposedMarkdown,
+        status: proposal.status,
+        riskTier: resolveEvolutionRiskTier(proposal.target),
+        decisionNote: proposal.decisionNote ?? null,
+        decidedByMemberId: proposal.decidedByMemberId ?? null,
+        createdAt: proposal.createdAt,
+        decidedAt: proposal.decidedAt ?? null,
+        rolledBackAt: proposal.rolledBackAt ?? null,
+        rolledBackByMemberId: proposal.rolledBackByMemberId ?? null,
+        baseContentSha256: proposal.baseContentSha256 ?? null,
+        baseExisted: proposal.baseExisted ?? null,
+        preApplyExisted: proposal.preApplyExisted ?? null,
+        appliedContentSha256: proposal.appliedContentSha256 ?? null,
+        hasRollbackSnapshot,
+        canRollback,
+        sourceThreadId: proposal.sourceThreadId ?? null,
+        sourceTaskId: proposal.sourceTaskId ?? null,
+        sourceAgentId: proposal.sourceAgentId ?? null,
+      });
+    }
+    return { hostId, items };
+  }
+
+  rollbackEvolutionProposal(
+    input: TeamCollabBotsEvolutionRollbackInput,
+  ): TeamCollabBotsEvolutionRollbackOutput {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    const existing = this.memoryStore.getEvolutionProposal(input.proposalId);
+    if (!existing || existing.botId !== bot.id) {
+      throw new Error(`Evolution proposal '${input.proposalId}' not found on bot '${bot.id}'`);
+    }
+    this.assertCanEditEvolutionProposal(bot, existing, input.actorMemberId);
+    if (existing.target === "knowledge") {
+      const parsed = parseKnowledgeEvolutionTargetPath(existing.targetPath);
+      if (parsed.scope === "member") {
+        resolveKnowledgeActor({
+          roster: this.getRosterMembers(),
+          actorMemberId: input.actorMemberId,
+          requireEnabledWhenRosterNonEmpty: true,
+          requireNonEmptyActor: true,
+        });
+      }
+    }
+    if (existing.status !== "accepted") {
+      throw new Error(
+        `Only accepted evolution proposals can be rolled back (current status: ${existing.status})`,
+      );
+    }
+    const hasSnapshot =
+      existing.preApplyExisted !== null &&
+      existing.preApplyExisted !== undefined &&
+      existing.appliedContentSha256 !== null &&
+      existing.appliedContentSha256 !== undefined &&
+      (!existing.preApplyExisted ||
+        (existing.preApplyMarkdown !== null && existing.preApplyMarkdown !== undefined));
+    if (!hasSnapshot) {
+      throw new Error(
+        `Evolution proposal '${existing.proposalId}' does not have a pre-apply snapshot for rollback`,
+      );
+    }
+
+    const disk = readEvolutionTargetDiskState(this.botStore, bot, existing);
+    if (!disk.existed || disk.sha256 !== existing.appliedContentSha256) {
+      return {
+        ok: false,
+        proposal: existing,
+        proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        conflict: {
+          proposalId: existing.proposalId,
+          botId: bot.id,
+          relPath: disk.relPath,
+          reason: "rollback_modified_after_apply",
+          appliedContentSha256: existing.appliedContentSha256 ?? null,
+          currentExisted: disk.existed,
+          currentSha256: disk.sha256,
+          currentMarkdown: disk.content,
+        },
+      };
+    }
+
+    if (existing.preApplyExisted === false) {
+      deleteEvolutionTargetFromDisk(this.botStore, bot, existing);
+    } else {
+      this.applyEvolutionTargetToDisk(
+        bot,
+        existing,
+        existing.preApplyMarkdown!,
+        input.actorMemberId,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const rolledBack = this.memoryStore.rollbackEvolutionProposal({
+      proposalId: existing.proposalId,
+      rolledBackByMemberId: input.actorMemberId,
+      decisionNote: input.decisionNote ?? null,
+      rolledBackAt: nowIso,
+    });
+    if (!rolledBack) {
+      throw new Error(
+        `Failed to mark evolution proposal '${existing.proposalId}' as rolled_back (status changed concurrently)`,
+      );
+    }
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "policy_change",
+        action: "bot.evolution.rollback",
+        riskLevel: "info",
+        actorSource: "plugin_rpc",
+        actorId: input.actorMemberId,
+        summary: `Rolled back ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+        detail: JSON.stringify({
+          proposalId: existing.proposalId,
+          relPath: disk.relPath,
+          preApplyExisted: existing.preApplyExisted,
+          appliedContentSha256: existing.appliedContentSha256,
+          decisionNote: input.decisionNote ?? null,
+        }),
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    return {
+      ok: true,
+      proposal: rolledBack,
       proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
     };
   }
@@ -4044,60 +4636,63 @@ export class BotRuntime {
     if (!bot) {
       throw new Error(`Bot '${input.botId}' not found`);
     }
-    this.assertCanEdit(bot, input.actorMemberId);
-
     const existing = this.memoryStore.getEvolutionProposal(input.proposalId);
     if (!existing || existing.botId !== bot.id) {
       throw new Error(`Evolution proposal '${input.proposalId}' not found on bot '${bot.id}'`);
     }
+    this.assertCanEditEvolutionProposal(bot, existing, input.actorMemberId);
     if (existing.status !== "pending") {
       throw new Error(`Evolution proposal '${input.proposalId}' is already ${existing.status}`);
     }
 
     const nowIso = new Date().toISOString();
     if (input.decision === "accept") {
-      const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
-      switch (existing.target) {
-        case "soul":
-          this.botStore.writeSoul(bot.id, finalMarkdown);
-          break;
-        case "agents":
-          this.botStore.writeAgents(bot.id, finalMarkdown);
-          break;
-        case "user_override":
-          this.botStore.writeUserOverride(bot.id, finalMarkdown);
-          break;
-        case "knowledge": {
-          this.applyKnowledgeEvolutionProposal(bot, existing, finalMarkdown, input.actorMemberId);
-          break;
-        }
-        case "private_skill": {
-          if (!existing.skillId) {
-            throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
-          }
-          if (existing.targetPath && existing.targetPath !== "SKILL.md") {
-            this.botStore.writePrivateSkillReference(
-              bot.id,
-              existing.skillId,
-              existing.targetPath,
-              finalMarkdown,
-            );
-          } else {
-            this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
-          }
-          break;
-        }
-        default: {
-          const _exhaustive: never = existing.target;
-          throw new Error(`Unsupported evolution target '${String(_exhaustive)}'`);
+      if (existing.target === "knowledge") {
+        const parsed = parseKnowledgeEvolutionTargetPath(existing.targetPath);
+        if (parsed.scope === "member") {
+          resolveKnowledgeActor({
+            roster: this.getRosterMembers(),
+            actorMemberId: input.actorMemberId,
+            requireEnabledWhenRosterNonEmpty: true,
+            requireNonEmptyActor: true,
+          });
         }
       }
+      const cas = this.checkEvolutionApplyCas(bot, existing, {
+        expectedCurrentSha256: input.expectedCurrentSha256,
+        forceConflicted: input.forceConflicted,
+        editedMarkdown: input.editedMarkdown,
+      });
+      if (!cas.ok) {
+        return {
+          ok: false,
+          proposal: {
+            ...existing,
+            conflictState: computeEvolutionConflictState(existing, {
+              existed: cas.conflict.currentExisted,
+              sha256: cas.conflict.currentSha256,
+            }),
+          },
+          proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+          conflict: cas.conflict,
+        };
+      }
+
+      const preApplyMarkdown = cas.disk.existed ? cas.disk.content : null;
+      const preApplyExisted = cas.disk.existed;
+      const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
+      this.applyEvolutionTargetToDisk(bot, existing, finalMarkdown, input.actorMemberId);
+      const appliedContentSha256 = computeEvolutionContentSha256(finalMarkdown);
+
       const resolved = this.memoryStore.resolveEvolutionProposal({
         proposalId: existing.proposalId,
         status: "accepted",
         decidedByMemberId: input.actorMemberId,
         decisionNote: input.decisionNote ?? null,
         decidedAt: nowIso,
+        preApplyMarkdown,
+        preApplyExisted,
+        appliedContentSha256,
       })!;
       try {
         this.usageLedger?.recordAuditEvent({
@@ -4120,6 +4715,35 @@ export class BotRuntime {
       };
     }
 
+    if (input.decision === "supersede") {
+      const resolved = this.memoryStore.resolveEvolutionProposal({
+        proposalId: existing.proposalId,
+        status: "superseded",
+        decidedByMemberId: input.actorMemberId,
+        decisionNote: input.decisionNote ?? null,
+        decidedAt: nowIso,
+      })!;
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.evolution.supersede",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId,
+          summary: `Superseded ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+          detail: input.decisionNote ?? null,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+      return {
+        ok: true,
+        proposal: resolved,
+        proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+      };
+    }
+
     const resolved = this.memoryStore.resolveEvolutionProposal({
       proposalId: existing.proposalId,
       status: "rejected",
@@ -4128,16 +4752,13 @@ export class BotRuntime {
       decidedAt: nowIso,
     })!;
 
-    const antiPath = "memory/anti-preferences.md";
-    const existingAnti = this.botStore.readArchiveMemory(bot.id, antiPath)?.content ?? "";
-    const noteSuffix = input.decisionNote?.trim() ? ` — reason: ${input.decisionNote.trim()}` : "";
-    const line = `- [${nowIso.slice(0, 10)}] Avoid ${existing.target} proposal "${existing.title}"${noteSuffix}`;
-    const nextAnti =
-      existingAnti.trim().length > 0
-        ? `${existingAnti.trimEnd()}\n${line}\n`
-        : `# Evolution Anti-Preferences\n\n${line}\n`;
-    const saved = this.botStore.writeArchiveMemory(bot.id, antiPath, nextAnti);
-    this.memoryStore.indexMemoryDoc(bot.id, saved.relPath, nextAnti, saved.updatedAt);
+    this.memoryStore.appendEvolutionAntiPreference(
+      bot.id,
+      existing.target,
+      existing.title,
+      input.decisionNote,
+      nowIso.slice(0, 10),
+    );
 
     try {
       this.usageLedger?.recordAuditEvent({
@@ -9429,6 +10050,7 @@ export class BotRuntime {
           getPolicies: this.getPolicies,
           onWorkspaceAssigned: this.onWorkspaceAssigned,
           sourceThreadId,
+          sourceAgentId: reqAgentId ?? sourceThread?.agentId ?? null,
           triggeredByMemberId,
           executeWorkspaceHandoff: this.executeWorkspaceHandoff,
           addWorkspaceHandoffAnnotation: this.addWorkspaceHandoffAnnotation,
