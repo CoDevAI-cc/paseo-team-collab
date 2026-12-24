@@ -319,6 +319,22 @@ export class ModelsDevPricingService {
     return this.fetchedAtMs;
   }
 
+  getStatus(): {
+    readonly enabled: boolean;
+    readonly lastFetchedAt: string | null;
+    readonly totalModels: number;
+    readonly stale: boolean;
+    readonly lastError: string | null;
+  } {
+    return {
+      enabled: this.getEnabled(),
+      lastFetchedAt: this.lastFetchedAtIso,
+      totalModels: this.entries.length,
+      stale: this.isStale(),
+      lastError: this.lastError,
+    };
+  }
+
   resolve(provider?: string | null, model?: string | null): ResolvedModelPricing | null {
     const catalog = this.getEnabled() ? this.entries : [];
     return resolveModelPricing({

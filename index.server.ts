@@ -49,6 +49,7 @@ import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
+import { recommendModelPool } from "./server/model-pool-recommender.js";
 import { ModelRouter } from "./server/model-router.js";
 import { RoutingEscalationService } from "./server/routing-escalation.js";
 import {
@@ -65,9 +66,13 @@ import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
-import { createProviderModeCapabilitiesReader } from "./shared/bot-model-picker.js";
+import {
+  createProviderModeCapabilitiesReader,
+  readProviderCatalogFromApi,
+} from "./shared/bot-model-picker.js";
 import {
   appearanceSettings,
+  BotDefinitionSchema,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   evaluateUnattendedChildModeGuard,
@@ -181,6 +186,8 @@ import {
   teamCollabMemberUpsertRpc,
   teamCollabModelPricingLookupRpc,
   teamCollabModelPricingRefreshRpc,
+  teamCollabModelRoutingPoolInspectRpc,
+  teamCollabModelRoutingPreviewRpc,
   teamCollabNamingApplyAgentRpc,
   teamCollabNamingApplyWorkspaceRpc,
   teamCollabNamingBatchWorkspacesRpc,
@@ -1078,6 +1085,7 @@ export default function contribute(
     circuitBreaker,
     getCircuitBreakerSettings: () => cachedSettings.modelRouting?.circuitBreaker,
     getProviderConcurrencyLimits: () => cachedSettings.modelRouting?.providerConcurrencyLimits,
+    getCatalog: () => cachedSettings.modelRouting?.catalog,
   });
   const modelRouter = new ModelRouter({
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
@@ -2450,6 +2458,121 @@ export default function contribute(
       await modelsDevPricing.ensureWarm();
     }
     return usageLedger.backfillZeroCostTurns({ dryRun: input.dryRun });
+  });
+
+  // 6a-2. Model Routing Pool Inspection & Dry-Run Preview RPCs (read-only, zero side effects)
+  server.handle(teamCollabModelRoutingPoolInspectRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const servicePaseo = resolveServicePaseo(paseo);
+    const shouldRefresh = Boolean(input?.refresh);
+    const warmPricingBounded = async () => {
+      if (!shouldRefresh) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          modelsDevPricing.ensureWarm().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 4_500);
+            const maybeTimer = timer as unknown as { unref?: () => void };
+            if (typeof maybeTimer?.unref === "function") {
+              maybeTimer.unref();
+            }
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    };
+    const [providers] = await Promise.all([
+      readProviderCatalogFromApi(
+        servicePaseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
+        {
+          refresh: shouldRefresh,
+          refreshTimeoutMs: 5_000,
+          snapshotTimeoutMs: 6_000,
+          waitForReadyTimeoutMs: 3_500,
+          listAvailableTimeoutMs: 5_000,
+        },
+      ),
+      warmPricingBounded(),
+    ]);
+    const rec = recommendModelPool({
+      snapshotCatalog: providers,
+      pricingResolver: modelsDevPricing,
+      existingCatalog: cachedSettings.modelRouting?.catalog,
+    });
+    const liveSnap = routingFailover.getConcurrencySnapshot();
+    return {
+      fetchedAt: new Date().toISOString(),
+      pricingStatus: modelsDevPricing.getStatus(),
+      providers: providers.map((entry) => ({
+        provider: entry.provider,
+        models: [...entry.models],
+        available: entry.available,
+        ...(entry.label !== undefined ? { label: entry.label } : {}),
+        ...(entry.description !== undefined ? { description: entry.description } : {}),
+        ...(entry.error !== undefined ? { error: entry.error } : {}),
+        ...(entry.shownModels ? { shownModels: [...entry.shownModels] } : {}),
+        ...(entry.modelOptions
+          ? {
+              modelOptions: entry.modelOptions.map((opt) => ({
+                id: opt.id,
+                ...(opt.label !== undefined ? { label: opt.label } : {}),
+                ...(opt.description !== undefined ? { description: opt.description } : {}),
+                ...(opt.isDefault !== undefined ? { isDefault: opt.isDefault } : {}),
+                ...(opt.legacy !== undefined ? { legacy: opt.legacy } : {}),
+                ...(opt.isSelectable !== undefined ? { isSelectable: opt.isSelectable } : {}),
+                ...(opt.defaultThinkingOptionId !== undefined
+                  ? { defaultThinkingOptionId: opt.defaultThinkingOptionId }
+                  : {}),
+                ...(opt.thinkingOptions
+                  ? {
+                      thinkingOptions: opt.thinkingOptions.map((t) => ({
+                        id: t.id,
+                        label: t.label,
+                        ...(t.description !== undefined ? { description: t.description } : {}),
+                        ...(t.isDefault !== undefined ? { isDefault: t.isDefault } : {}),
+                      })),
+                    }
+                  : {}),
+              })),
+            }
+          : {}),
+      })),
+      discoveredModels: rec.discoveredModels,
+      recommendedCatalog: rec.catalog,
+      recommendedTierModels: rec.tierModels,
+      concurrencyByProvider: liveSnap.concurrencyByProvider,
+      concurrencyByModel: liveSnap.concurrencyByModel,
+      circuitStates: liveSnap.circuitStates,
+    };
+  });
+
+  server.handle(teamCollabModelRoutingPreviewRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const servicePaseo = resolveServicePaseo(paseo);
+    const targetBot =
+      (input.botId ? botStore.getBot(input.botId) : null) ??
+      BotDefinitionSchema.parse({
+        id: "routing-preview",
+        name: "Routing Preview",
+        ownerMemberId: "preview",
+        createdAt: "1970-01-01T00:00:00.000Z",
+        updatedAt: "1970-01-01T00:00:00.000Z",
+      });
+    return modelRouter.resolvePreview({
+      bot: targetBot,
+      paseo: servicePaseo as never,
+      draftSettings: input.draftSettings,
+      profile: input.presetId,
+      risk: input.risk,
+      triggerSource: input.triggerSource,
+      producerProvider: input.producerProvider,
+      producerFamily: input.producerFamily,
+      requiredCaps: input.requiredCaps,
+    });
   });
 
   // 6b. Audit Trail RPCs
@@ -4075,7 +4198,29 @@ export default function contribute(
     beginDispatchToolCallTurn(agent.id);
     const turnRoutingMeta =
       modelRouter.getActiveRouting(agent.id) ?? parseAgentRoutingMetadata(agent.metadata);
-    routingFailover.onTurnStart(agent.id, turnRoutingMeta?.actualProvider);
+    let turnProviderSpec = turnRoutingMeta?.actualProvider?.trim() || "";
+    if (!turnProviderSpec || !turnProviderSpec.includes("/")) {
+      const currentSnap = context.paseo?.agents?.ref?.(agent.id)?.current?.() as
+        | { provider?: string; model?: string; runtimeInfo?: { model?: string } }
+        | null
+        | undefined;
+      const fallbackProv =
+        turnProviderSpec ||
+        (typeof currentSnap?.provider === "string" ? currentSnap.provider.trim() : "") ||
+        (typeof agent.provider === "string" ? agent.provider.trim() : "");
+      const fallbackModel =
+        (typeof currentSnap?.model === "string" ? currentSnap.model.trim() : "") ||
+        (typeof currentSnap?.runtimeInfo?.model === "string"
+          ? currentSnap.runtimeInfo.model.trim()
+          : "");
+      if (fallbackProv) {
+        turnProviderSpec =
+          fallbackModel && !fallbackProv.includes("/")
+            ? `${fallbackProv}/${fallbackModel}`
+            : fallbackProv;
+      }
+    }
+    routingFailover.onTurnStart(agent.id, turnProviderSpec || undefined);
 
     let baselineUsage = undefined;
     if (context.paseo?.agents?.ref) {
