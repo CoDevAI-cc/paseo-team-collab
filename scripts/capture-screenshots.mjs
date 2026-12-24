@@ -99,9 +99,23 @@ async function prepareOneLineBotCreateShot() {
 
 async function prepareBotLearningTabShot() {
   await new Promise((resolve) => setTimeout(resolve, 250));
-  const toggle = document.querySelector('[data-testid="evolution-diff-toggle-prop-acme-agents-1"]');
-  if (toggle && typeof toggle.click === "function") {
-    toggle.click();
+  const openAgents = document.querySelector('[data-testid="bot-learning-open-prop-acme-agents-1"]');
+  if (openAgents && typeof openAgents.click === "function") {
+    openAgents.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
+async function prepareBotLearningConflictShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const openAgents = document.querySelector('[data-testid="bot-learning-open-prop-acme-agents-1"]');
+  if (openAgents && typeof openAgents.click === "function") {
+    openAgents.click();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const viewBaseline = document.querySelector('[data-testid="bot-learning-view-baseline-btn"]');
+  if (viewBaseline && typeof viewBaseline.click === "function") {
+    viewBaseline.click();
   }
   await new Promise((resolve) => setTimeout(resolve, 200));
 }
@@ -237,6 +251,26 @@ const VERIFY_SHOTS = [
     width: 1080,
     height: 860,
     beforeCapture: prepareBotLearningTabShot,
+  },
+  {
+    query: "view=bot-learning&theme=light",
+    file: "bot-learning-tab-light.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningTabShot,
+  },
+  {
+    query: "view=bot-learning&proposalId=prop-acme-agents-1",
+    file: "bot-learning-conflict-dark.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningConflictShot,
+  },
+  {
+    query: "view=bot-learning&compact=1&lang=zh-CN",
+    file: "bot-learning-compact-zh.png",
+    width: 390,
+    height: 844,
   },
   {
     query: "view=bots&botId=nightly-curator",

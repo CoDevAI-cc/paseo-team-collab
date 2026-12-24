@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import React, { act } from "react";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
@@ -29,17 +32,24 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { StyleSheet } from "react-native";
 import { withColorAlpha } from "../client/appearance.js";
+import { BotDock } from "../client/bot-dock.js";
 import { formatProposalDiffLineText } from "../client/bot-evolution-proposals.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
+import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotLearningTab } from "../client/bot-learning-tab.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
-import { resetSidebarPreferencesForTests, setDefaultMemberId } from "../client/web.js";
+import {
+  resetSidebarPreferencesForTests,
+  setDefaultMemberId,
+  updateSidebarPreferences,
+} from "../client/web.js";
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
   collectTextContent,
+  createSampleBotSummary,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -47,12 +57,40 @@ import {
 } from "./helpers/rnw-test-utils.js";
 
 const PLATFORM_WINDOW_SNAPSHOT = capturePlatformAndWindow();
+const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function findDirectByTestId(root: ReactTestInstance, testID: string): ReactTestInstance[] {
   return root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
 }
 
-describe("BotLearningTab & BotInboxSheet learning navigation", () => {
+function decisionToStatus(decision: "accept" | "reject" | "supersede") {
+  if (decision === "accept") return "accepted" as const;
+  if (decision === "reject") return "rejected" as const;
+  return "superseded" as const;
+}
+
+function makeBaseHostEntry(
+  hostId: string,
+  overrides: Partial<Parameters<typeof registerTeamCollabHost>[0]> = {},
+) {
+  return {
+    hostId,
+    assignWorkspace: async (workspaceId: string) => ({
+      workspaceId,
+      owner: null,
+      gitConfigured: true,
+      isWorktree: true,
+    }),
+    fetchSnapshot: async () => {
+      throw new Error("unused");
+    },
+    openUsageScreen: () => {},
+    openSettingsScreen: () => {},
+    ...overrides,
+  };
+}
+
+describe("BotLearningTab PR-3b Evolution Center & Three-Entry Jumps", () => {
   afterEach(() => {
     restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
     resetTeamCollabHostRegistry();
@@ -62,174 +100,165 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
     vi.restoreAllMocks();
   });
 
-  it("merges pending proposals across hosts, groups by bot with risk order, gates non-knowledge accept behind diff expand, and batches knowledge only", async () => {
+  it("renders de-framed split view, filters by search/risk/target/conflict, and enforces high-risk diff + modal confirmation gate across bots", async () => {
     setPlatformOs("ios");
     setDefaultMemberId("jerry");
 
-    const resolveCalls: Array<Record<string, unknown>> = [];
-    const batchCalls: Array<Record<string, unknown>> = [];
+    const batchDecideCalls: Array<{ hostId: string; input: Record<string, unknown> }> = [];
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+    const openTasksCalls: Array<Record<string, unknown>> = [];
 
-    const regM4 = registerTeamCollabHost({
-      hostId: "m4",
-      assignWorkspace: async (workspaceId) => ({
-        workspaceId,
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
+    const regM4 = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        openBotWorkbench: (p) => openWorkbenchCalls.push(p as unknown as Record<string, unknown>),
+        openBotTasks: (p) => openTasksCalls.push((p ?? {}) as unknown as Record<string, unknown>),
+        listPendingBotEvolutions: async () => ({
+          hostId: "m4",
+          items: [
+            {
+              proposalId: "p_know_1",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/ports.md",
+              relPath: "knowledge/ports.md",
+              title: "Document Ports",
+              rationale: "Repeated lookup",
+              createdAt: "2026-12-21T01:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "port 5173",
+              canEdit: true,
+              conflictState: "clean",
+              baseExisted: false,
+              baseContentSha256: "",
+              currentExisted: false,
+              currentContentSha256: "",
+              sourceThreadId: "thr_alpha_1",
+              sourceTaskId: "tsk_alpha_1",
+            },
+            {
+              proposalId: "p_soul",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "soul",
+              skillId: null,
+              targetPath: null,
+              relPath: "SOUL.md",
+              title: "Tighten Alpha Soul",
+              rationale: "Better tone",
+              createdAt: "2026-12-21T03:00:00.000Z",
+              riskTier: "high",
+              currentMarkdown: "# Old Soul\nLine 1",
+              proposedMarkdown: "# New Soul\nLine 1\nLine 2",
+              canEdit: true,
+              conflictState: "clean",
+              baseExisted: true,
+              baseContentSha256: "sha-soul-base",
+              currentExisted: true,
+              currentContentSha256: "sha-soul-base",
+            },
+          ],
+        }),
+        batchDecideBotEvolutions: async (input) => {
+          batchDecideCalls.push({
+            hostId: "m4",
+            input: input as unknown as Record<string, unknown>,
+          });
+          return {
+            ok: true,
+            decided: input.items.map((item) => ({
+              proposalId: item.proposalId,
+              botId: item.botId ?? "alpha",
+              target: "knowledge" as const,
+              skillId: null,
+              title: "x",
+              rationale: "x",
+              proposedMarkdown: "x",
+              status: decisionToStatus(input.decision),
+              decisionNote: input.decisionNote ?? null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T01:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            })),
+            conflicts: [],
+          };
+        },
       }),
-      fetchSnapshot: async () => {
-        throw new Error("unused");
-      },
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      listPendingBotEvolutions: async () => ({
-        hostId: "m4",
-        items: [
-          {
-            proposalId: "p_soul",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "soul",
-            skillId: null,
-            targetPath: null,
-            relPath: "SOUL.md",
-            title: "Tighten Alpha Soul",
-            rationale: "Better tone",
-            createdAt: "2026-12-21T03:00:00.000Z",
-            riskTier: "high",
-            currentMarkdown: "# Old Soul\nLine 1",
-            proposedMarkdown: "# New Soul\nLine 1\nLine 2",
-            canEdit: true,
-          },
-          {
-            proposalId: "p_know_1",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/ports.md",
-            relPath: "knowledge/ports.md",
-            title: "Document Ports",
-            rationale: "Repeated lookup",
-            createdAt: "2026-12-21T01:00:00.000Z",
-            riskTier: "low",
-            currentMarkdown: "",
-            proposedMarkdown: "port 5173",
-            canEdit: true,
-          },
-          {
-            proposalId: "p_know_2",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/paths.md",
-            relPath: "knowledge/paths.md",
-            title: "Document Paths",
-            rationale: "Stable fact",
-            createdAt: "2026-12-21T02:00:00.000Z",
-            riskTier: "low",
-            currentMarkdown: "/old",
-            proposedMarkdown: "/new",
-            canEdit: true,
-          },
-          {
-            proposalId: "p_skill",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "private_skill",
-            skillId: "triage",
-            targetPath: "SKILL.md",
-            relPath: "skills/triage/SKILL.md",
-            title: "Update Triage Skill",
-            rationale: "Add step 3",
-            createdAt: "2026-12-21T02:30:00.000Z",
-            riskTier: "medium",
-            currentMarkdown: "step 1",
-            proposedMarkdown: "step 1\nstep 2",
-            canEdit: true,
-          },
-        ],
-      }),
-      resolveBotEvolution: async (input) => {
-        resolveCalls.push(input as unknown as Record<string, unknown>);
-        return {
-          ok: true,
-          proposal: {
-            proposalId: input.proposalId,
-            botId: input.botId,
-            target: "soul",
-            skillId: null,
-            title: "x",
-            rationale: "x",
-            proposedMarkdown: "x",
-            status: input.decision === "accept" ? "accepted" : "rejected",
-            decisionNote: null,
-            decidedByMemberId: input.actorMemberId,
-            createdAt: "2026-12-21T03:00:00.000Z",
-            decidedAt: "2026-12-21T04:00:00.000Z",
-          },
-          proposals: [],
-        };
-      },
-      batchAcceptBotEvolutions: async (input) => {
-        batchCalls.push(input as unknown as Record<string, unknown>);
-        return {
-          ok: true,
-          accepted: input.proposalIds.map((proposalId) => ({
-            proposalId,
-            botId: input.botId,
-            target: "knowledge" as const,
-            skillId: null,
-            title: "k",
-            rationale: "r",
-            proposedMarkdown: "m",
-            status: "accepted" as const,
-            decisionNote: null,
-            decidedByMemberId: input.actorMemberId,
-            createdAt: "2026-12-21T02:00:00.000Z",
-            decidedAt: "2026-12-21T04:00:00.000Z",
-          })),
-          proposals: [],
-        };
-      },
-    });
+    );
 
-    const regDev = registerTeamCollabHost({
-      hostId: "ez-dev1",
-      assignWorkspace: async (workspaceId) => ({
-        workspaceId,
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
+    const regDev = registerTeamCollabHost(
+      makeBaseHostEntry("ez-dev1", {
+        listPendingBotEvolutions: async () => ({
+          hostId: "ez-dev1",
+          items: [
+            {
+              proposalId: "p_know_beta",
+              botId: "beta",
+              botName: "Beta Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/runbook.md",
+              relPath: "knowledge/runbook.md",
+              title: "Add Beta Runbook",
+              rationale: "Shared SOP",
+              createdAt: "2026-12-21T02:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "step 1",
+              canEdit: true,
+              conflictState: "clean",
+              baseExisted: false,
+              baseContentSha256: "",
+              currentExisted: false,
+              currentContentSha256: "",
+            },
+            {
+              proposalId: "p_ro",
+              botId: "readonly-bot",
+              botName: "Readonly Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/ro.md",
+              relPath: "knowledge/ro.md",
+              title: "Readonly Knowledge",
+              rationale: "View only",
+              createdAt: "2026-12-21T00:30:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "ro",
+              canEdit: false,
+              conflictState: "unverified",
+            },
+          ],
+        }),
+        batchDecideBotEvolutions: async (input) => {
+          batchDecideCalls.push({
+            hostId: "ez-dev1",
+            input: input as unknown as Record<string, unknown>,
+          });
+          return {
+            ok: true,
+            decided: input.items.map((item) => ({
+              proposalId: item.proposalId,
+              botId: item.botId ?? "beta",
+              target: "knowledge" as const,
+              skillId: null,
+              title: "x",
+              rationale: "x",
+              proposedMarkdown: "x",
+              status: decisionToStatus(input.decision),
+              decisionNote: input.decisionNote ?? null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T02:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            })),
+            conflicts: [],
+          };
+        },
       }),
-      fetchSnapshot: async () => {
-        throw new Error("unused");
-      },
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      listPendingBotEvolutions: async () => ({
-        hostId: "ez-dev1",
-        items: [
-          {
-            proposalId: "p_ro",
-            botId: "readonly-bot",
-            botName: "Readonly Bot",
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/ro.md",
-            relPath: "knowledge/ro.md",
-            title: "Readonly Knowledge",
-            rationale: "View only",
-            createdAt: "2026-12-21T00:30:00.000Z",
-            riskTier: "low",
-            currentMarkdown: "",
-            proposedMarkdown: "ro",
-            canEdit: false,
-          },
-        ],
-      }),
-    });
+    );
 
     let renderer: TestRenderer.ReactTestRenderer | null = null;
     try {
@@ -246,122 +275,169 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
       });
 
       expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-split-layout")).toHaveLength(1);
 
-      // Top badge shows cross-host total (4 + 1 = 5)
       const badge = findDirectByTestId(renderer!.root, "bot-learning-pending-badge")[0]!;
-      expect(collectTextContent(badge).join("")).toBe("5");
+      expect(collectTextContent(badge).join("")).toBe("4");
 
-      // Within alpha group, items render in risk ascending order: knowledge -> private_skill -> soul
-      const alphaGroup = findDirectByTestId(renderer!.root, "bot-learning-group-alpha")[0]!;
-      const alphaText = collectTextContent(alphaGroup).join(" ");
-      expect(alphaText.indexOf("Document Paths")).toBeLessThan(
-        alphaText.indexOf("Update Triage Skill"),
-      );
-      expect(alphaText.indexOf("Update Triage Skill")).toBeLessThan(
-        alphaText.indexOf("Tighten Alpha Soul"),
-      );
+      // De-framed row check: no borderWidth on queue row, 3px risk bar on left
+      const soulRow = findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_soul")[0]!;
+      const soulRowStyle = StyleSheet.flatten(soulRow.props.style) as Record<string, unknown>;
+      expect(soulRowStyle.borderWidth).toBeUndefined();
+      expect(soulRowStyle.borderLeftWidth).toBe(3);
+      expect(soulRowStyle.borderLeftColor).toBe(TEST_THEME.colors.statusDanger);
 
-      // Only editable knowledge group shows batch accept; readonly group has no batch or single action buttons
-      const batchBtn = findDirectByTestId(renderer!.root, "bot-learning-batch-accept-alpha")[0];
-      expect(batchBtn).toBeDefined();
-      expect(
-        findDirectByTestId(renderer!.root, "bot-learning-batch-accept-readonly-bot"),
-      ).toHaveLength(0);
-      expect(findDirectByTestId(renderer!.root, "evolution-accept-p_ro")).toHaveLength(0);
-      expect(findDirectByTestId(renderer!.root, "evolution-reject-p_ro")).toHaveLength(0);
+      const knowRow = findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_know_1")[0]!;
+      const knowRowStyle = StyleSheet.flatten(knowRow.props.style) as Record<string, unknown>;
+      expect(knowRowStyle.borderLeftWidth).toBe(3);
+      expect(knowRowStyle.borderLeftColor).toBe(TEST_THEME.colors.statusSuccess);
 
+      // Readonly item has no checkbox and no accept/reject footer
+      expect(findDirectByTestId(renderer!.root, "bot-learning-select-p_ro")).toHaveLength(0);
+
+      // Select p_know_1 and verify source thread/task links
       await act(async () => {
-        await batchBtn!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-open-p_know_1")[0]!.props.onPress();
       });
-      expect(batchCalls).toEqual([
-        {
-          botId: "alpha",
-          proposalIds: ["p_know_2", "p_know_1"],
-          actorMemberId: "jerry",
-        },
-      ]);
-
-      // High-risk soul item: Accept disabled & neutral muted gray before diff expand; pressing does not call resolve
-      const soulAcceptBefore = findDirectByTestId(renderer!.root, "evolution-accept-p_soul")[0]!;
-      expect(soulAcceptBefore.props.disabled).toBe(true);
-      const soulAcceptBeforeStyle = StyleSheet.flatten(soulAcceptBefore.props.style) as {
-        backgroundColor?: string;
-        borderColor?: string;
-      };
-      expect(soulAcceptBeforeStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
-      expect(soulAcceptBeforeStyle.borderColor).toBe(TEST_THEME.colors.border);
       await act(async () => {
-        soulAcceptBefore.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-source-thread-btn")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-source-task-btn")[0]!.props.onPress();
       });
-      expect(resolveCalls).toHaveLength(0);
+      expect(openWorkbenchCalls[0]).toMatchObject({
+        hostId: "m4",
+        botId: "alpha",
+        threadId: "thr_alpha_1",
+      });
+      expect(openTasksCalls[0]).toMatchObject({
+        hostId: "m4",
+        botId: "alpha",
+        focusTaskId: "tsk_alpha_1",
+      });
 
-      // Medium-risk skill item also requires diff expand before accept, while Reject stays enabled
-      const skillAcceptBefore = findDirectByTestId(renderer!.root, "evolution-accept-p_skill")[0]!;
-      const skillRejectBefore = findDirectByTestId(renderer!.root, "evolution-reject-p_skill")[0]!;
-      expect(skillAcceptBefore.props.disabled).toBe(true);
-      expect(skillRejectBefore.props.disabled).toBe(false);
+      // Cross-bot batch accept low-risk knowledge (m4 + ez-dev1)
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-select-all-low-btn")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-bar")).toHaveLength(1);
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-accept-btn",
+        )[0]!.props.onPress();
+      });
+      expect(batchDecideCalls).toHaveLength(2);
+      expect(batchDecideCalls.map((c) => c.hostId).sort()).toEqual(["ez-dev1", "m4"]);
+      expect(batchDecideCalls.every((c) => c.input.decision === "accept")).toBe(true);
 
-      // Expand diff on soul -> ChevronDown flips to ChevronUp, renders 14px sign gutter + 8% tint + mono, and enables Adopt with accent fill
-      const soulToggle = findDirectByTestId(renderer!.root, "evolution-diff-toggle-p_soul")[0]!;
-      const toggleIconsBefore = soulToggle.findAll(
-        (n) => typeof n.props?.accessibilityLabel === "string",
+      // Decided items are automatically cleared from selection
+      expect(findDirectByTestId(renderer!.root, "bot-learning-clear-selection-btn")).toHaveLength(
+        0,
       );
-      expect(toggleIconsBefore[0]?.props.accessibilityLabel).toBe("icon:ChevronDown");
       await act(async () => {
-        soulToggle.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_soul")[0]!.props.onPress();
       });
-      const soulToggleAfter = findDirectByTestId(
+      // Blocked until diff is inspected
+      const batchBtnLocked = findDirectByTestId(
         renderer!.root,
-        "evolution-diff-toggle-p_soul",
+        "bot-learning-batch-accept-btn",
       )[0]!;
-      const toggleIconsAfter = soulToggleAfter.findAll(
-        (n) => typeof n.props?.accessibilityLabel === "string",
+      expect(batchBtnLocked.props.disabled).toBe(true);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-diff-gate-hint")).toHaveLength(
+        1,
       );
-      expect(toggleIconsAfter[0]?.props.accessibilityLabel).toBe("icon:ChevronUp");
 
+      // Click "View diff" jump button -> opens p_soul diff in Detail pane -> unlocks Batch Accept -> opens high-risk modal
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-inspect-next-btn",
+        )[0]!.props.onPress();
+      });
       const removeLine = findDirectByTestId(renderer!.root, "evolution-diff-line-p_soul-0")[0]!;
-      const addLine = findDirectByTestId(renderer!.root, "evolution-diff-line-p_soul-1")[0]!;
       expect(
         (StyleSheet.flatten(removeLine.props.style) as { backgroundColor?: string })
           .backgroundColor,
       ).toBe(withColorAlpha(TEST_THEME.colors.statusDanger, 0.08));
-      expect(
-        (StyleSheet.flatten(addLine.props.style) as { backgroundColor?: string }).backgroundColor,
-      ).toBe(withColorAlpha(TEST_THEME.colors.statusSuccess, 0.08));
-      const removeGutter = findDirectByTestId(renderer!.root, "evolution-diff-gutter-p_soul-0")[0]!;
-      const removeText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_soul-0")[0]!;
-      expect(collectTextContent(removeGutter).join("")).toBe("-");
-      expect((StyleSheet.flatten(removeGutter.props.style) as { width?: number }).width).toBe(14);
-      expect(collectTextContent(removeText).join("")).toBe("# Old Soul");
-      const addGutter = findDirectByTestId(renderer!.root, "evolution-diff-gutter-p_soul-1")[0]!;
-      const addText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_soul-1")[0]!;
-      expect(collectTextContent(addGutter).join("")).toBe("+");
-      expect(collectTextContent(addText).join("")).toBe("# New Soul");
-      expect(
-        (StyleSheet.flatten(addText.props.style) as { fontFamily?: string }).fontFamily,
-      ).toMatch(/monospace|Menlo/);
 
-      const soulAcceptAfter = findDirectByTestId(renderer!.root, "evolution-accept-p_soul")[0]!;
-      expect(soulAcceptAfter.props.disabled).toBe(false);
-      expect(
-        (StyleSheet.flatten(soulAcceptAfter.props.style) as { backgroundColor?: string })
-          .backgroundColor,
-      ).toBe(TEST_THEME.colors.accent);
+      const batchBtnUnlocked = findDirectByTestId(
+        renderer!.root,
+        "bot-learning-batch-accept-btn",
+      )[0]!;
+      expect(batchBtnUnlocked.props.disabled).toBe(false);
+
       await act(async () => {
-        await soulAcceptAfter.props.onPress();
+        batchBtnUnlocked.props.onPress();
       });
-      expect(resolveCalls).toEqual([
+      expect(findDirectByTestId(renderer!.root, "bot-learning-high-risk-modal")).toHaveLength(1);
+
+      batchDecideCalls.length = 0;
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-high-risk-confirm-btn",
+        )[0]!.props.onPress();
+      });
+      expect(batchDecideCalls).toEqual([
         {
-          botId: "alpha",
-          proposalId: "p_soul",
-          actorMemberId: "jerry",
-          decision: "accept",
+          hostId: "m4",
+          input: {
+            items: [
+              { botId: "alpha", proposalId: "p_soul", expectedCurrentSha256: "sha-soul-base" },
+            ],
+            actorMemberId: "jerry",
+            decision: "accept",
+            confirmHighRisk: true,
+          },
         },
       ]);
 
-      // Low-risk knowledge item allows accept without forcing diff expand
-      const knowAccept = findDirectByTestId(renderer!.root, "evolution-accept-p_know_1")[0]!;
-      expect(knowAccept.props.disabled).toBe(false);
+      // Batch reject across hosts with unified decisionNote
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_know_1")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_know_beta")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-batch-reject-btn")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-reject-modal")).toHaveLength(1);
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-reject-note-input",
+        )[0]!.props.onChangeText("Outdated staging convention");
+      });
+      batchDecideCalls.length = 0;
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-reject-confirm-btn",
+        )[0]!.props.onPress();
+      });
+      expect(batchDecideCalls).toHaveLength(2);
+      expect(batchDecideCalls[0]!.input.decision).toBe("reject");
+      expect(batchDecideCalls[0]!.input.decisionNote).toBe("Outdated staging convention");
+
+      // Search + conflict filter
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-conflict-filter-unverified",
+        )[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_ro")).toHaveLength(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_soul")).toHaveLength(0);
+
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-conflict-filter-all")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-search-input")[0]!.props.onChangeText(
+          "Soul",
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 200));
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_soul")).toHaveLength(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_ro")).toHaveLength(0);
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       regM4.dispose();
@@ -369,48 +445,239 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
     }
   });
 
-  it("renders empty state with 23:00 schedule copy and wires BotInboxSheet 'View all' jump", async () => {
+  it("supports inline editing with live diff preview, blocks conflicted blind accept, and supports baseline view + manual merge + supersede", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+
+    const resolveCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        listPendingBotEvolutions: async () => ({
+          hostId: "m4",
+          items: [
+            {
+              proposalId: "p_clean",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/ports.md",
+              relPath: "knowledge/ports.md",
+              title: "Clean Knowledge",
+              rationale: "Fact",
+              createdAt: "2026-12-21T02:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "port 5173",
+              proposedMarkdown: "port 5173\nport 4020",
+              canEdit: true,
+              conflictState: "clean",
+              baseExisted: true,
+              baseContentSha256: "sha-clean",
+              currentExisted: true,
+              currentContentSha256: "sha-clean",
+            },
+            {
+              proposalId: "p_conflict",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "agents",
+              skillId: null,
+              targetPath: null,
+              relPath: "AGENTS.md",
+              title: "Conflicted Agents Update",
+              rationale: "Needs merge",
+              createdAt: "2026-12-21T01:00:00.000Z",
+              riskTier: "high",
+              currentMarkdown: "# AGENTS\n- Live disk line",
+              proposedMarkdown: "# AGENTS\n- Proposed line",
+              canEdit: true,
+              conflictState: "conflicted",
+              baseExisted: true,
+              baseContentSha256: "sha-base-old",
+              currentExisted: true,
+              currentContentSha256: "sha-live-new",
+            },
+          ],
+        }),
+        resolveBotEvolution: async (input) => {
+          resolveCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            proposal: {
+              proposalId: input.proposalId,
+              botId: input.botId,
+              target: "agents",
+              skillId: null,
+              title: "x",
+              rationale: "x",
+              proposedMarkdown: input.editedMarkdown ?? "x",
+              status: decisionToStatus(input.decision),
+              decisionNote: input.decisionNote ?? null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T01:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            },
+            proposals: [],
+          };
+        },
+      }),
+    );
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotLearningTab
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" }}
+            layout={{ compact: false, platform: "ios" }}
+            params={{}}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      // 1. Inline Edit + Live Diff on p_clean
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-mode-edit")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-editor-input")[0]!.props.onChangeText(
+          "port 5173\nport 4099",
+        );
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-edited-badge")).toHaveLength(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-live-diff-p_clean")).toHaveLength(1);
+
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-detail-accept-btn",
+        )[0]!.props.onPress();
+      });
+      expect(resolveCalls[0]).toEqual({
+        botId: "alpha",
+        proposalId: "p_clean",
+        actorMemberId: "jerry",
+        decision: "accept",
+        editedMarkdown: "port 5173\nport 4099",
+        expectedCurrentSha256: "sha-clean",
+      });
+
+      // 2. Conflict handling on p_conflict: blind accept disabled, baseline viewable, manual merge sends expectedCurrentSha256 + editedMarkdown
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-open-p_conflict")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-conflict-banner")).toHaveLength(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-detail-accept-btn")[0]!.props.disabled,
+      ).toBe(true);
+
+      // Checking conflicted item blocks batch accept
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_conflict")[0]!.props.onPress();
+      });
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-batch-conflict-warning"),
+      ).toHaveLength(1);
+      expect(
+        findDirectByTestId(renderer!.root, "bot-learning-batch-accept-btn")[0]!.props.disabled,
+      ).toBe(true);
+
+      // View latest baseline
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-view-baseline-btn")[0]!.props.onPress();
+      });
+      const baselinePanel = findDirectByTestId(renderer!.root, "bot-learning-baseline-panel")[0]!;
+      expect(collectTextContent(baselinePanel).join(" ")).toContain("Live disk line");
+      expect(collectTextContent(baselinePanel).join(" ")).toContain("sha-live-new");
+
+      // Manual merge -> Edit -> Submit merge
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-manual-merge-btn")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-editor-input")[0]!.props.onChangeText(
+          "# AGENTS\n- Live disk line\n- Proposed line",
+        );
+      });
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-accept-merge-btn",
+        )[0]!.props.onPress();
+      });
+      expect(resolveCalls[1]).toEqual({
+        botId: "alpha",
+        proposalId: "p_conflict",
+        actorMemberId: "jerry",
+        decision: "accept",
+        editedMarkdown: "# AGENTS\n- Live disk line\n- Proposed line",
+        expectedCurrentSha256: "sha-live-new",
+      });
+
+      // Supersede button
+      await act(async () => {
+        await findDirectByTestId(renderer!.root, "bot-learning-supersede-btn")[0]!.props.onPress();
+      });
+      expect(resolveCalls[2]).toEqual({
+        botId: "alpha",
+        proposalId: "p_conflict",
+        actorMemberId: "jerry",
+        decision: "supersede",
+      });
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("supports narrow 390px drilldown layout and dual-view switching between Single Bot and All Bots", async () => {
     setPlatformOs("android");
     setDefaultMemberId("jerry");
 
-    expect(zhCNMessages.bots.learningEmptySubtitle).toContain("下次定时学习 23:00");
-    expect(enMessages.bots.learningEmptySubtitle).toContain("23:00");
-
-    const openLearningSpy = vi.fn();
-    const reg = registerTeamCollabHost({
-      hostId: "m4",
-      assignWorkspace: async (workspaceId) => ({
-        workspaceId,
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
+    const reg = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        listPendingBotEvolutions: async () => ({
+          hostId: "m4",
+          items: [
+            {
+              proposalId: "p_alpha",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/a.md",
+              relPath: "knowledge/a.md",
+              title: "Alpha Fact",
+              rationale: "R1",
+              createdAt: "2026-12-21T02:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "a",
+              canEdit: true,
+            },
+            {
+              proposalId: "p_beta",
+              botId: "beta",
+              botName: "Beta Bot",
+              target: "soul",
+              skillId: null,
+              targetPath: null,
+              relPath: "SOUL.md",
+              title: "Beta Soul",
+              rationale: "R2",
+              createdAt: "2026-12-21T01:00:00.000Z",
+              riskTier: "high",
+              currentMarkdown: "old",
+              proposedMarkdown: "new",
+              canEdit: true,
+            },
+          ],
+        }),
       }),
-      fetchSnapshot: async () => {
-        throw new Error("unused");
-      },
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      openBotLearning: openLearningSpy,
-      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY] }),
-      listPendingBotEvolutions: async () => ({ hostId: "m4", items: [] }),
-      getBotInbox: async () => ({
-        hostId: "m4",
-        needsInput: [],
-        pendingEvolution: [
-          {
-            proposalId: "prop_ev_1",
-            botId: SAMPLE_BOT_SUMMARY.bot.id,
-            botName: SAMPLE_BOT_SUMMARY.bot.name,
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/a.md",
-            title: "Add fact",
-            createdAt: "2026-12-21T01:00:00.000Z",
-          },
-        ],
-        activities: [],
-      }),
-    });
+    );
 
     let renderer: TestRenderer.ReactTestRenderer | null = null;
     try {
@@ -420,17 +687,100 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
             theme={TEST_THEME}
             host={{ id: "m4", label: "m4" }}
             layout={{ compact: true, platform: "android" }}
-            params={{}}
+            params={{ hostId: "m4", botId: "alpha" }}
           />,
         );
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 30));
       });
+
       expect(collectNativeViolations(renderer!.root)).toEqual([]);
-      expect(findDirectByTestId(renderer!.root, "bot-learning-empty")).toHaveLength(1);
-      expect(collectTextContent(renderer!.root).join(" ")).toContain("bots.learningEmptySubtitle");
+      expect(findDirectByTestId(renderer!.root, "bot-learning-drilldown-layout")).toHaveLength(1);
+
+      // Single-bot scope filters to Alpha only
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_alpha")).toHaveLength(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_beta")).toHaveLength(0);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-scope-chip")).toHaveLength(1);
+
+      // Switch back to All Bots view via 1-click header button
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-scope-all-btn")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_beta")).toHaveLength(1);
+
+      // Drilldown into detail and return via back button
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-open-p_beta")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-detail-p_beta")).toHaveLength(1);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-drilldown-back-btn")).toHaveLength(1);
+
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-drilldown-back-btn")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-detail-p_beta")).toHaveLength(0);
+      expect(findDirectByTestId(renderer!.root, "bot-learning-queue-item-p_beta")).toHaveLength(1);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("wires three-entry badges and dual-view jumps across BotDock, BotInboxSheet, and BotInspectorPanels", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+    updateSidebarPreferences({ botDockCollapsed: false });
+
+    const openLearningSpy = vi.fn();
+    const botWithPendingEvolution = createSampleBotSummary({
+      pendingEvolutionCount: 2,
+      unreadCount: 0,
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        openBotLearning: openLearningSpy,
+        listBots: async () => ({ hostId: "m4", bots: [botWithPendingEvolution] }),
+        getBotInbox: async () => ({
+          hostId: "m4",
+          needsInput: [],
+          pendingEvolution: [
+            {
+              proposalId: "prop_ev_1",
+              botId: botWithPendingEvolution.bot.id,
+              botName: botWithPendingEvolution.bot.name,
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/a.md",
+              title: "Add fact",
+              createdAt: "2026-12-21T01:00:00.000Z",
+            },
+          ],
+          activities: [],
+        }),
+      }),
+    );
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 1. BotDock top compact entry & badge (All Bots view)
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const dockEntryBtn = findDirectByTestId(renderer!.root, "bot-dock-open-learning-btn")[0]!;
+      expect(dockEntryBtn).toBeDefined();
+      expect(findDirectByTestId(renderer!.root, "bot-dock-open-learning-badge")).toHaveLength(1);
+
+      await act(async () => {
+        dockEntryBtn.props.onPress();
+      });
+      expect(openLearningSpy).toHaveBeenCalledWith({ actorMemberId: "jerry" });
       await act(async () => renderer!.unmount());
       renderer = null;
 
+      // 2. BotInboxSheet "View all" jump
       const onOpenChangeSpy = vi.fn();
       await act(async () => {
         renderer = TestRenderer.create(
@@ -455,91 +805,156 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
         );
         await new Promise((r) => setTimeout(r, 25));
       });
-
-      const viewAllBtn = findDirectByTestId(renderer!.root, "bot-inbox-evolution-view-all")[0]!;
-      expect(viewAllBtn).toBeDefined();
       await act(async () => {
-        viewAllBtn.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-inbox-evolution-view-all")[0]!.props.onPress();
       });
       expect(onOpenChangeSpy).toHaveBeenCalledWith(false);
       expect(openLearningSpy).toHaveBeenCalledWith({ actorMemberId: "jerry" });
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      // 3. BotInspectorPanels "Review in Evolution Center" jump (single-bot view)
+      const onOpenEvolutionCenterSpy = vi.fn();
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotInspectorPanels
+            activeTab="setup"
+            theme={TEST_THEME}
+            hostEntry={makeBaseHostEntry("m4") as never}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+            soulMarkdown="# Soul"
+            coreMemoryMarkdown=""
+            coreMemoryBytes={0}
+            memoryDocs={[]}
+            mcpTemplates={[]}
+            configuredSecretKeys={[]}
+            evolutionProposals={[
+              {
+                proposalId: "p_ins_1",
+                botId: SAMPLE_BOT_SUMMARY.bot.id,
+                target: "soul",
+                skillId: null,
+                title: "Soul tune",
+                rationale: "R",
+                proposedMarkdown: "# New Soul",
+                status: "pending",
+                decisionNote: null,
+                decidedByMemberId: null,
+                createdAt: "2026-12-21T01:00:00.000Z",
+                decidedAt: null,
+              },
+            ]}
+            onRefreshBrain={async () => {}}
+            onOpenEvolutionCenter={onOpenEvolutionCenterSpy}
+          />,
+        );
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-inspector-open-learning-btn")[0]!.props.onPress();
+      });
+      expect(onOpenEvolutionCenterSpy).toHaveBeenCalledTimes(1);
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
     }
   });
 
-  it("deduplicates same-tick double trigger on batch knowledge accept via ref lock", async () => {
-    setPlatformOs("ios");
+  it("handles web keyboard shortcuts (j/k, Space, e, a, r) while ignoring input focus", async () => {
+    setPlatformOs("web");
     setDefaultMemberId("jerry");
 
-    let resolveBatch!: () => void;
-    const batchCalls: string[][] = [];
-
-    const reg = registerTeamCollabHost({
-      hostId: "m4",
-      assignWorkspace: async (workspaceId) => ({
-        workspaceId,
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
-      }),
-      fetchSnapshot: async () => {
-        throw new Error("unused");
-      },
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      listPendingBotEvolutions: async () => ({
-        hostId: "m4",
-        items: [
-          {
-            proposalId: "p_lock_1",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/a.md",
-            relPath: "knowledge/a.md",
-            title: "Fact A",
-            rationale: "R1",
-            createdAt: "2026-12-21T01:00:00.000Z",
-            riskTier: "low",
-            currentMarkdown: "",
-            proposedMarkdown: "a",
-            canEdit: true,
-          },
-          {
-            proposalId: "p_lock_2",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "knowledge",
-            skillId: null,
-            targetPath: "knowledge/b.md",
-            relPath: "knowledge/b.md",
-            title: "Fact B",
-            rationale: "R2",
-            createdAt: "2026-12-21T02:00:00.000Z",
-            riskTier: "low",
-            currentMarkdown: "",
-            proposedMarkdown: "b",
-            canEdit: true,
-          },
-        ],
-      }),
-      batchAcceptBotEvolutions: async (input) => {
-        batchCalls.push([...input.proposalIds]);
-        if (batchCalls.length === 1) {
-          await new Promise<void>((resolve) => {
-            resolveBatch = resolve;
-          });
+    const listeners = new Map<string, Set<(ev: Record<string, unknown>) => void>>();
+    const mockWindow = {
+      addEventListener: (type: string, fn: (ev: Record<string, unknown>) => void) => {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
         }
-        return {
-          ok: true,
-          accepted: [],
-          proposals: [],
-        };
+        set.add(fn);
       },
-    });
+      removeEventListener: (type: string, fn: (ev: Record<string, unknown>) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    (globalThis as { window?: unknown }).window = mockWindow;
+    (globalThis as { document?: unknown }).document = { activeElement: null };
+
+    const resolveCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        listPendingBotEvolutions: async () => ({
+          hostId: "m4",
+          items: [
+            {
+              proposalId: "p_kb_1",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/a.md",
+              relPath: "knowledge/a.md",
+              title: "First KB",
+              rationale: "R1",
+              createdAt: "2026-12-21T03:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "a",
+              canEdit: true,
+              currentContentSha256: "",
+            },
+            {
+              proposalId: "p_kb_2",
+              botId: "alpha",
+              botName: "Alpha Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/b.md",
+              relPath: "knowledge/b.md",
+              title: "Second KB",
+              rationale: "R2",
+              createdAt: "2026-12-21T02:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "b",
+              canEdit: true,
+              currentContentSha256: "",
+            },
+          ],
+        }),
+        resolveBotEvolution: async (input) => {
+          resolveCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            proposal: {
+              proposalId: input.proposalId,
+              botId: input.botId,
+              target: "knowledge",
+              skillId: null,
+              title: "x",
+              rationale: "x",
+              proposedMarkdown: "x",
+              status: "accepted",
+              decisionNote: null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T02:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            },
+            proposals: [],
+          };
+        },
+      }),
+    );
+
+    const dispatchKey = async (key: string, target?: Record<string, unknown>) => {
+      const preventDefault = vi.fn();
+      const set = listeners.get("keydown") ?? new Set();
+      await act(async () => {
+        set.forEach((fn) => fn({ key, preventDefault, target: target ?? null }));
+      });
+    };
 
     let renderer: TestRenderer.ReactTestRenderer | null = null;
     try {
@@ -548,46 +963,46 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
           <BotLearningTab
             theme={TEST_THEME}
             host={{ id: "m4", label: "m4" }}
-            layout={{ compact: false, platform: "ios" }}
+            layout={{ compact: false, platform: "web" }}
             params={{}}
           />,
         );
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 30));
       });
 
-      const batchBtn = findDirectByTestId(renderer!.root, "bot-learning-batch-accept-alpha")[0]!;
-      let firstRun!: Promise<void>;
-      let secondRun!: Promise<void>;
-      await act(async () => {
-        firstRun = batchBtn.props.onPress();
-        secondRun = batchBtn.props.onPress();
-      });
-      expect(batchCalls).toHaveLength(1);
-      expect(batchCalls[0]).toEqual(["p_lock_2", "p_lock_1"]);
+      // j moves selection to second item
+      await dispatchKey("j");
+      expect(findDirectByTestId(renderer!.root, "bot-learning-detail-p_kb_2")).toHaveLength(1);
 
-      await act(async () => {
-        resolveBatch();
-        await Promise.all([firstRun, secondRun]);
-      });
+      // k moves back to first item
+      await dispatchKey("k");
+      expect(findDirectByTestId(renderer!.root, "bot-learning-detail-p_kb_1")).toHaveLength(1);
 
-      const batchBtnAfter = findDirectByTestId(
-        renderer!.root,
-        "bot-learning-batch-accept-alpha",
-      )[0]!;
-      await act(async () => {
-        await batchBtnAfter.props.onPress();
-      });
-      expect(batchCalls).toHaveLength(2);
+      // Ignored when target is an INPUT element
+      await dispatchKey(" ", { tagName: "INPUT" });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-bar")).toHaveLength(0);
+
+      // Space toggles checkbox selection
+      await dispatchKey(" ");
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-bar")).toHaveLength(1);
+
+      // e enters Edit mode
+      await dispatchKey("e");
+      expect(findDirectByTestId(renderer!.root, "bot-learning-editor-input")).toHaveLength(1);
+
+      // a triggers accept
+      await dispatchKey("a");
+      expect(resolveCalls).toHaveLength(1);
+      expect(resolveCalls[0]!.proposalId).toBe("p_kb_1");
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
     }
   });
 
-  it("stacks proposal header onto two rows on mobile and strips double prefixes in diff lines", async () => {
-    setPlatformOs("ios");
-    setDefaultMemberId("jerry");
-
+  it("keeps empty-state copy, formatProposalDiffLineText, and Hermes zero-loop-closure invariants intact", () => {
+    expect(zhCNMessages.bots.learningEmptySubtitle).toContain("下次定时学习 23:00");
+    expect(enMessages.bots.learningEmptySubtitle).toContain("23:00");
     expect(
       formatProposalDiffLineText({
         kind: "add",
@@ -597,81 +1012,17 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
     expect(formatProposalDiffLineText({ kind: "remove", text: "+ - Old bullet" })).toBe(
       "Old bullet",
     );
-    expect(formatProposalDiffLineText({ kind: "context", text: "- Keep bullet" })).toBe(
-      "- Keep bullet",
-    );
 
-    const reg = registerTeamCollabHost({
-      hostId: "m4",
-      assignWorkspace: async (workspaceId) => ({
-        workspaceId,
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
-      }),
-      fetchSnapshot: async () => {
-        throw new Error("unused");
-      },
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      listPendingBotEvolutions: async () => ({
-        hostId: "m4",
-        items: [
-          {
-            proposalId: "p_mobile",
-            botId: "alpha",
-            botName: "Alpha Bot",
-            target: "agents",
-            skillId: null,
-            targetPath: null,
-            relPath: "AGENTS.md",
-            title: "Require backward-compatible DB migration checks before production cutover",
-            rationale: "Prevent breaking deploys",
-            createdAt: "2026-12-21T03:00:00.000Z",
-            riskTier: "high",
-            currentMarkdown: "# AGENTS.md\n- Run smoke test.",
-            proposedMarkdown:
-              "# AGENTS.md\n- Run smoke test.\n- Verify billing-api DB migrations are backward-compatible.",
-            canEdit: true,
-          },
-        ],
-      }),
-    });
-
-    let renderer: TestRenderer.ReactTestRenderer | null = null;
-    try {
-      await act(async () => {
-        renderer = TestRenderer.create(
-          <BotLearningTab
-            theme={TEST_THEME}
-            host={{ id: "m4", label: "m4" }}
-            layout={{ compact: true, platform: "ios" }}
-            params={{}}
-          />,
-        );
-        await new Promise((r) => setTimeout(r, 25));
-      });
-
-      expect(collectNativeViolations(renderer!.root)).toEqual([]);
-      const header = findDirectByTestId(renderer!.root, "evolution-header-p_mobile")[0]!;
-      expect(
-        (StyleSheet.flatten(header.props.style) as { flexDirection?: string }).flexDirection,
-      ).toBe("column");
-      const titleNode = findDirectByTestId(renderer!.root, "evolution-title-p_mobile")[0]!;
-      expect(titleNode.props.numberOfLines).toBe(2);
-      expect(findDirectByTestId(renderer!.root, "evolution-meta-row-p_mobile")).toHaveLength(1);
-
-      const toggle = findDirectByTestId(renderer!.root, "evolution-diff-toggle-p_mobile")[0]!;
-      await act(async () => {
-        toggle.props.onPress();
-      });
-      const addedText = findDirectByTestId(renderer!.root, "evolution-diff-text-p_mobile-2")[0]!;
-      expect(collectTextContent(addedText).join("")).toBe(
-        "Verify billing-api DB migrations are backward-compatible.",
+    const evolutionClientFiles = [
+      "client/bot-learning-tab.tsx",
+      "client/bot-evolution-detail-pane.tsx",
+      "client/bot-evolution-hooks.ts",
+    ];
+    for (const relPath of evolutionClientFiles) {
+      const source = readFileSync(path.join(pluginRoot, relPath), "utf8");
+      expect(source, `Hermes loop guard failed in ${relPath}`).not.toMatch(
+        /\bfor\s*(?:await\s*)?\(/,
       );
-    } finally {
-      if (renderer) await act(async () => renderer!.unmount());
-      reg.dispose();
     }
   });
 });
