@@ -11,7 +11,11 @@ import type {
 } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
-import { AttributionGuard } from "../server/attribution-guard.js";
+import {
+  applyGiteaShimToEnv,
+  AttributionGuard,
+  stripGiteaAndCredEnv,
+} from "../server/attribution-guard.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
@@ -1097,8 +1101,9 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     const promptText = aliceOpen?.appendSystemPrompt?.join("\n") ?? "";
     expect(promptText).toContain("LEASE_PENDING_APPROVAL");
     expect(promptText).toContain(
-      "https://hub.ezcloud.test/team-bots/approvals?approvalId=appr_pending_99",
+      "https://hub.ezcloud.test/#/team-bots/approvals?approvalId=appr_pending_99",
     );
+    expect(promptText).toContain("4h（14400s）");
     expect(promptText).toContain("@alice");
     expect(promptText).toContain("codevai/team-app");
 
@@ -1695,5 +1700,83 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(openDowngraded?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
     expect(udsServer.lookupSession(token2!)).toBeNull();
     expect(udsServer.getSessionByAgentId("ag_m1_human")).toBeNull();
+  });
+
+  it("keeps gt shim ahead of /opt/homebrew/bin across agent.open.before, zsh -c (.zshenv reorder), zsh -l -c (path_helper), and sh -c", async () => {
+    const fakeBrewBin = path.join(tmpRoot, "fake-homebrew-bin");
+    fs.mkdirSync(fakeBrewBin, { recursive: true });
+    const fakeBrewGt = path.join(fakeBrewBin, "gt");
+    fs.writeFileSync(fakeBrewGt, "#!/bin/sh\necho HOMEBREW_GT\n", { mode: 0o755 });
+
+    const origZdotdir = path.join(tmpRoot, "orig-zdotdir");
+    fs.mkdirSync(origZdotdir, { recursive: true });
+    // Simulate host ~/.zshenv unconditionally prepending /opt/homebrew/bin (and fake brew dir)
+    fs.writeFileSync(
+      path.join(origZdotdir, ".zshenv"),
+      [
+        "typeset -U path PATH",
+        `path=(/opt/homebrew/bin ${JSON.stringify(fakeBrewBin)} $path)`,
+        "export PATH",
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(origZdotdir, ".zprofile"),
+      `export PATH="${fakeBrewBin}:/opt/homebrew/bin:$PATH"\n`,
+      { mode: 0o600 },
+    );
+
+    const dataDir = path.join(tmpRoot, "shim-priority-data");
+    const secretStore = new SecretStore({ dataDir, hostTeaConfigPaths: [] });
+    secretStore.upsertMember({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      hubUserId: 101,
+      enabled: true,
+    });
+    const gitConfigurator = new GitConfigurator({
+      secretStore,
+      giteaStrictHosts: ["git.ezcloud.cc"],
+      realGtBin: fakeBrewGt,
+    });
+    const shims = gitConfigurator.ensureMemberShims(secretStore.getEffectiveRoster([])[0], null);
+    expect(shims.cliShimDir).toBeTruthy();
+    expect(shims.zdotdir).toBeTruthy();
+
+    const env: Record<string, string> = {
+      PATH: `/opt/homebrew/bin:${fakeBrewBin}:/usr/bin:/bin`,
+      ZDOTDIR: origZdotdir,
+      HOME: origZdotdir,
+    };
+    applyGiteaShimToEnv(env, dataDir, shims.cliShimDir, shims.zdotdir);
+    expect(env.PATH.split(path.delimiter)[0]).toBe(path.resolve(shims.cliShimDir!));
+    expect(env.ZDOTDIR).toBe(path.resolve(shims.zdotdir!));
+    expect(env.TEAM_COLLAB_ORIG_ZDOTDIR).toBe(origZdotdir);
+    expect(env.TEAM_COLLAB_SHIM_DIR).toBe(path.resolve(shims.cliShimDir!));
+
+    const expectedGt = path.join(shims.cliShimDir!, "gt");
+    const runShell = (shellBin: string, args: string[]) =>
+      execFileSync(shellBin, args, { env, encoding: "utf8" }).trim();
+
+    // Plain /bin/sh
+    expect(runShell("/bin/sh", ["-c", "command -v gt"])).toBe(expectedGt);
+
+    // /bin/zsh -c (runs user's .zshenv which prepends /opt/homebrew/bin + fakeBrewBin)
+    if (fs.existsSync("/bin/zsh")) {
+      expect(runShell("/bin/zsh", ["-c", "command -v gt"])).toBe(expectedGt);
+      // /bin/zsh -l -c (runs macOS /etc/zprofile path_helper + user's .zprofile)
+      expect(runShell("/bin/zsh", ["-l", "-c", "command -v gt"])).toBe(expectedGt);
+      // Also confirm gt shim is NOT shadowed in nested zsh subshell
+      expect(runShell("/bin/zsh", ["-c", "/bin/zsh -l -c 'command -v gt'"])).toBe(expectedGt);
+    }
+
+    // stripGiteaAndCredEnv restores original ZDOTDIR and removes shim dir markers
+    stripGiteaAndCredEnv(env, dataDir);
+    expect(env.TEAM_COLLAB_SHIM_DIR).toBeUndefined();
+    expect(env.TEAM_COLLAB_ORIG_ZDOTDIR).toBeUndefined();
+    expect(env.ZDOTDIR).toBe(origZdotdir);
+    expect(env.PATH.split(path.delimiter)[0]).not.toBe(path.resolve(shims.cliShimDir!));
   });
 });

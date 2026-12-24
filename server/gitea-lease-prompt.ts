@@ -34,6 +34,7 @@ export interface GiteaLeaseAuthPromptInput {
   hubUrl?: string | null;
   approvalId?: string | null;
   expiresAt?: string | null;
+  ttlSec?: number | null;
   expiresAtScope?: string | null;
   forgeEnforcedExpiry?: boolean | null;
   detail?: string | null;
@@ -44,6 +45,20 @@ export interface FormattedGiteaLeasePrompt {
   message: string;
   approvalUrl?: string;
   leaseAdvisoryNote?: string;
+}
+
+export function formatLeaseTtlLabel(ttlSec: number | null | undefined): string | undefined {
+  if (typeof ttlSec !== "number" || !Number.isFinite(ttlSec) || ttlSec <= 0) {
+    return undefined;
+  }
+  const roundedSec = Math.round(ttlSec);
+  if (roundedSec % 3600 === 0) {
+    return `${roundedSec / 3600}h（${roundedSec}s）`;
+  }
+  if (roundedSec % 60 === 0) {
+    return `${roundedSec / 60}m（${roundedSec}s）`;
+  }
+  return `${roundedSec}s`;
 }
 
 export function buildHubApprovalUrl(
@@ -58,7 +73,7 @@ export function buildHubApprovalUrl(
   if (!normalizedHub || !cleanApprovalId) {
     return undefined;
   }
-  return `${normalizedHub}/team-bots/approvals?approvalId=${encodeURIComponent(cleanApprovalId)}`;
+  return `${normalizedHub}/#/team-bots/approvals?approvalId=${encodeURIComponent(cleanApprovalId)}`;
 }
 
 export function formatLeaseAdvisoryNote(
@@ -90,6 +105,8 @@ export function formatGiteaLeaseAuthPrompt(
   );
   const hubHint = normalizedHub ? ` Hub（${normalizedHub}）` : " Hub ";
   const approvalHint = approvalUrl ? ` 审批链接：${approvalUrl}` : "";
+  const ttlLabel = formatLeaseTtlLabel(input.ttlSec);
+  const ttlHint = ttlLabel ? `（TTL ${ttlLabel}）` : "";
 
   let body: string;
   switch (code) {
@@ -118,16 +135,16 @@ export function formatGiteaLeaseAuthPrompt(
       break;
     }
     case "LEASE_PENDING_APPROVAL": {
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约正在等待审批（LEASE_PENDING_APPROVAL）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约${ttlHint}正在等待审批（LEASE_PENDING_APPROVAL）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}`;
       break;
     }
     case "LEASE_EXPIRED": {
       const expiryInfo = input.expiresAt?.trim() ? `（已于 ${input.expiresAt.trim()} 过期）` : "";
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已过期${expiryInfo}（LEASE_EXPIRED）。请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请/续签该仓库租约，并在${hubHint}审批页确认后重试。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约${ttlHint}已过期${expiryInfo}（LEASE_EXPIRED）。请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请/续签该仓库租约，并在${hubHint}审批页确认后重试。${approvalHint}`;
       break;
     }
     case "LEASE_REVOKED": {
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已被吊销（LEASE_REVOKED）。如需继续，请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请并审批租约。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约${ttlHint}已被吊销（LEASE_REVOKED）。如需继续，请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请并审批租约。${approvalHint}`;
       break;
     }
     case "LEASE_MISSING":
@@ -138,7 +155,7 @@ export function formatGiteaLeaseAuthPrompt(
         code === "REDEEM_TOKEN_CONSUMED"
           ? "（一次性 redeem_token 已被消费且本机内存无缓存，需要重申）"
           : `（${code}）`;
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 当前没有针对 ${repoLabel} 的有效内存租约${reasonSuffix}。请由 ${memberLabel} 本人使用本人 Hub JWT 向${hubHint}申请短期 git_gitea 租约并完成审批后重试。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 当前没有针对 ${repoLabel} 的有效内存租约${ttlHint}${reasonSuffix}。请由 ${memberLabel} 本人使用本人 Hub JWT 向${hubHint}申请短期 git_gitea 租约并完成审批后重试。${approvalHint}`;
       break;
     }
     case "REPO_SCOPE_DENIED": {
@@ -146,7 +163,7 @@ export function formatGiteaLeaseAuthPrompt(
         input.allowedRepoSlugs && input.allowedRepoSlugs.length > 0
           ? `（当前租约仅授权：${input.allowedRepoSlugs.join(", ")}）`
           : "";
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 的当前租约未覆盖 ${repoLabel}${allowedList}（REPO_SCOPE_DENIED）。请由 ${memberLabel} 本人使用本人 Hub JWT 申请包含 ${input.repoSlug?.trim() || "该仓库"} 的新租约并审批后重试。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 的当前租约${ttlHint}未覆盖 ${repoLabel}${allowedList}（REPO_SCOPE_DENIED）。请由 ${memberLabel} 本人使用本人 Hub JWT 申请包含 ${input.repoSlug?.trim() || "该仓库"} 的新租约并审批后重试。${approvalHint}`;
       break;
     }
     case "LEASE_USER_MISMATCH": {

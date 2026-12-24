@@ -259,6 +259,7 @@ export interface ActiveGitLeaseInfo {
   approvalId?: string;
   expiresAt: string;
   expiresAtMs: number;
+  ttlSec?: number;
   repoScopes: string[];
   memberUserId: number;
   botId: string;
@@ -275,6 +276,7 @@ export type GitLeaseResult =
       approvalId?: string;
       expiresAt: string;
       expiresAtMs: number;
+      ttlSec?: number;
       repoScopes: string[];
       memberUserId: number;
       botId: string;
@@ -288,6 +290,7 @@ export type GitLeaseResult =
       approvalId: string;
       leaseId?: string;
       expiresAt: string;
+      ttlSec?: number;
       provider: string;
       hubUrl: string;
     }
@@ -312,6 +315,7 @@ export interface GitLeaseStatusSummaryEntry {
   leaseId?: string;
   approvalId?: string;
   expiresAt?: string;
+  ttlSec?: number;
   expiresAtScope?: GitLeaseExpiresAtScope;
   forgeEnforcedExpiry?: boolean;
   provider?: string;
@@ -358,6 +362,72 @@ export type RedeemGitCredentialResult =
       forgeEnforcedExpiry?: boolean;
     };
 
+export interface LeaseAuditLogEvent {
+  event: "grant" | "redeem" | "revoke" | "expire";
+  leaseKind: "hub" | "git_gitea";
+  leaseId?: string;
+  approvalId?: string;
+  repoSlug?: string;
+  repoCount?: number;
+  ttlSec?: number;
+  ok?: boolean;
+  code?: string;
+  operation?: GitRedeemOperation;
+  source?: string;
+}
+
+/** Masks lease/approval IDs (`ekl_*`, `eka_*`, etc.) for sanitized audit logs. */
+export function maskLeaseIdForLog(raw: string | null | undefined): string {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (!id) {
+    return "none";
+  }
+  const prefixMatch = /^(ekl_|eka_)/.exec(id);
+  if (prefixMatch) {
+    const prefix = prefixMatch[1];
+    const body = id.slice(prefix.length);
+    if (body.length <= 8) {
+      return `${prefix}***`;
+    }
+    return `${prefix}${body.slice(0, 4)}...${body.slice(-4)}`;
+  }
+  if (id.length <= 8) {
+    return "***";
+  }
+  return `${id.slice(0, 4)}...${id.slice(-4)}`;
+}
+
+export function formatLeaseAuditLogLine(entry: LeaseAuditLogEvent): string {
+  const parts: string[] = [`event=${entry.event}`, `kind=${entry.leaseKind}`];
+  if (entry.leaseId !== undefined) {
+    parts.push(`leaseId=${maskLeaseIdForLog(entry.leaseId)}`);
+  }
+  if (entry.approvalId !== undefined) {
+    parts.push(`approvalId=${maskLeaseIdForLog(entry.approvalId)}`);
+  }
+  if (entry.operation) {
+    parts.push(`op=${entry.operation}`);
+  }
+  if (entry.repoSlug) {
+    parts.push(`repo=${entry.repoSlug}`);
+  } else if (typeof entry.repoCount === "number") {
+    parts.push(`repos=${entry.repoCount}`);
+  }
+  if (typeof entry.ttlSec === "number" && Number.isFinite(entry.ttlSec) && entry.ttlSec > 0) {
+    parts.push(`ttlSec=${Math.round(entry.ttlSec)}`);
+  }
+  if (typeof entry.ok === "boolean") {
+    parts.push(`ok=${entry.ok}`);
+  }
+  if (entry.code) {
+    parts.push(`code=${entry.code}`);
+  }
+  if (entry.source) {
+    parts.push(`source=${entry.source}`);
+  }
+  return parts.join(" ");
+}
+
 export interface HubLeaseBrokerOptions {
   fetchImpl?: typeof fetch;
   loadCredentials?: () => HubCredentialsLoadResult;
@@ -369,6 +439,7 @@ export interface HubLeaseBrokerOptions {
   revokeTimeoutMs?: number;
   maxPollAttempts?: number;
   offlineBackoffMs?: number;
+  onAuditLog?: (entry: LeaseAuditLogEvent) => void;
 }
 
 interface CacheKeyMeta {
@@ -426,6 +497,7 @@ interface PendingGitApprovalRecord extends GitCacheKeyMeta {
   leaseId?: string;
   expiresAt: string;
   expiresAtMs: number;
+  requestedTtlSec: number;
   provider: string;
 }
 
@@ -433,6 +505,7 @@ interface RevokeTarget {
   hubUrl: string;
   envId: number;
   leaseId: string;
+  leaseKind: "hub" | "git_gitea";
 }
 
 function buildHubEnvKey(hubUrl: string, envId: number): string {
@@ -459,6 +532,7 @@ function toActiveGitLeaseInfo(record: ActiveGitLeaseRecord): ActiveGitLeaseInfo 
     ...(record.approvalId ? { approvalId: record.approvalId } : {}),
     expiresAt: record.expiresAt,
     expiresAtMs: record.expiresAtMs,
+    ttlSec: Math.max(1, Math.round(record.totalTtlMs / 1000)),
     repoScopes: [...record.repoScopes],
     memberUserId: record.memberUserId,
     botId: record.botId,
@@ -480,6 +554,7 @@ function toActiveGitLeaseResult(
     ...(record.approvalId ? { approvalId: record.approvalId } : {}),
     expiresAt: record.expiresAt,
     expiresAtMs: record.expiresAtMs,
+    ttlSec: Math.max(1, Math.round(record.totalTtlMs / 1000)),
     repoScopes: [...record.repoScopes],
     memberUserId: record.memberUserId,
     botId: record.botId,
@@ -702,6 +777,7 @@ export class HubLeaseBroker {
   private readonly revokeTimeoutMs: number;
   private readonly maxPollAttempts: number;
   private readonly offlineBackoffMs: number;
+  private readonly onAuditLog?: (entry: LeaseAuditLogEvent) => void;
 
   private readonly activeLeases = new Map<string, ActiveLeaseRecord>();
   private readonly pendingApprovals = new Map<string, PendingApprovalRecord>();
@@ -751,6 +827,19 @@ export class HubLeaseBroker {
       Math.trunc(options.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS),
     );
     this.offlineBackoffMs = Math.max(0, options.offlineBackoffMs ?? DEFAULT_OFFLINE_BACKOFF_MS);
+    this.onAuditLog = options.onAuditLog;
+  }
+
+  private emitAuditLog(entry: LeaseAuditLogEvent): void {
+    try {
+      if (this.onAuditLog) {
+        this.onAuditLog(entry);
+        return;
+      }
+      console.info(`[TeamCollab][Lease] ${formatLeaseAuditLogLine(entry)}`);
+    } catch {
+      // Never allow audit log sinks to break lease lifecycle transitions.
+    }
   }
 
   static buildCacheKey(
@@ -985,14 +1074,24 @@ export class HubLeaseBroker {
     const active = this.activeLeases.get(cacheKey);
     if (active) {
       hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
-      targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+      targets.push({
+        hubUrl: active.hubUrl,
+        envId: active.envId,
+        leaseId: active.leaseId,
+        leaseKind: "hub",
+      });
       this.activeLeases.delete(cacheKey);
     }
     const pending = this.pendingApprovals.get(cacheKey);
     if (pending) {
       hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
       if (pending.leaseId && pending.leaseId !== active?.leaseId) {
-        targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+        targets.push({
+          hubUrl: pending.hubUrl,
+          envId: pending.envId,
+          leaseId: pending.leaseId,
+          leaseKind: "hub",
+        });
       }
       this.pendingApprovals.delete(cacheKey);
     }
@@ -1049,7 +1148,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
         if (!seenLeaseIds.has(active.leaseId)) {
           seenLeaseIds.add(active.leaseId);
-          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+          targets.push({
+            hubUrl: active.hubUrl,
+            envId: active.envId,
+            leaseId: active.leaseId,
+            leaseKind: "hub",
+          });
         }
       }
       this.activeLeases.delete(key);
@@ -1059,7 +1163,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
         if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
           seenLeaseIds.add(pending.leaseId);
-          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+          targets.push({
+            hubUrl: pending.hubUrl,
+            envId: pending.envId,
+            leaseId: pending.leaseId,
+            leaseKind: "hub",
+          });
         }
       }
       this.pendingApprovals.delete(key);
@@ -1098,7 +1207,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
         if (!seenLeaseIds.has(active.leaseId)) {
           seenLeaseIds.add(active.leaseId);
-          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+          targets.push({
+            hubUrl: active.hubUrl,
+            envId: active.envId,
+            leaseId: active.leaseId,
+            leaseKind: "git_gitea",
+          });
         }
       }
       this.gitActiveLeases.delete(key);
@@ -1108,7 +1222,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
         if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
           seenLeaseIds.add(pending.leaseId);
-          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+          targets.push({
+            hubUrl: pending.hubUrl,
+            envId: pending.envId,
+            leaseId: pending.leaseId,
+            leaseKind: "git_gitea",
+          });
         }
       }
       this.gitPendingApprovals.delete(key);
@@ -1146,25 +1265,45 @@ export class HubLeaseBroker {
     for (const rec of this.activeLeases.values()) {
       if (!seenLeaseIds.has(rec.leaseId)) {
         seenLeaseIds.add(rec.leaseId);
-        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+        targets.push({
+          hubUrl: rec.hubUrl,
+          envId: rec.envId,
+          leaseId: rec.leaseId,
+          leaseKind: "hub",
+        });
       }
     }
     for (const rec of this.pendingApprovals.values()) {
       if (rec.leaseId && !seenLeaseIds.has(rec.leaseId)) {
         seenLeaseIds.add(rec.leaseId);
-        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+        targets.push({
+          hubUrl: rec.hubUrl,
+          envId: rec.envId,
+          leaseId: rec.leaseId,
+          leaseKind: "hub",
+        });
       }
     }
     for (const rec of this.gitActiveLeases.values()) {
       if (!seenLeaseIds.has(rec.leaseId)) {
         seenLeaseIds.add(rec.leaseId);
-        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+        targets.push({
+          hubUrl: rec.hubUrl,
+          envId: rec.envId,
+          leaseId: rec.leaseId,
+          leaseKind: "git_gitea",
+        });
       }
     }
     for (const rec of this.gitPendingApprovals.values()) {
       if (rec.leaseId && !seenLeaseIds.has(rec.leaseId)) {
         seenLeaseIds.add(rec.leaseId);
-        targets.push({ hubUrl: rec.hubUrl, envId: rec.envId, leaseId: rec.leaseId });
+        targets.push({
+          hubUrl: rec.hubUrl,
+          envId: rec.envId,
+          leaseId: rec.leaseId,
+          leaseKind: "git_gitea",
+        });
       }
     }
 
@@ -1325,6 +1464,7 @@ export class HubLeaseBroker {
           leaseId: existingActive.leaseId,
           ...(existingActive.approvalId ? { approvalId: existingActive.approvalId } : {}),
           expiresAt: existingActive.expiresAt,
+          ttlSec: Math.max(1, Math.round(existingActive.totalTtlMs / 1000)),
           ...(existingActive.expiresAtScope !== undefined
             ? { expiresAtScope: existingActive.expiresAtScope }
             : {}),
@@ -1332,6 +1472,15 @@ export class HubLeaseBroker {
             ? { forgeEnforcedExpiry: existingActive.forgeEnforcedExpiry }
             : {}),
           code: "LEASE_EXPIRED",
+        });
+        this.emitAuditLog({
+          event: "expire",
+          leaseKind: "git_gitea",
+          leaseId: existingActive.leaseId,
+          ...(existingActive.approvalId ? { approvalId: existingActive.approvalId } : {}),
+          ttlSec: Math.max(1, Math.round(existingActive.totalTtlMs / 1000)),
+          code: "LEASE_EXPIRED",
+          source: "resolve_check",
         });
       }
     }
@@ -1347,6 +1496,7 @@ export class HubLeaseBroker {
           approvalId: existingPending.approvalId,
           ...(existingPending.leaseId ? { leaseId: existingPending.leaseId } : {}),
           expiresAt: existingPending.expiresAt,
+          ttlSec: existingPending.requestedTtlSec,
           provider: existingPending.provider,
           hubUrl: existingPending.hubUrl,
         };
@@ -1555,7 +1705,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(active.hubUrl, active.envId));
         if (!seenLeaseIds.has(active.leaseId)) {
           seenLeaseIds.add(active.leaseId);
-          targets.push({ hubUrl: active.hubUrl, envId: active.envId, leaseId: active.leaseId });
+          targets.push({
+            hubUrl: active.hubUrl,
+            envId: active.envId,
+            leaseId: active.leaseId,
+            leaseKind: "git_gitea",
+          });
         }
         this.gitActiveLeases.delete(key);
       }
@@ -1568,7 +1723,12 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(pending.hubUrl, pending.envId));
         if (pending.leaseId && !seenLeaseIds.has(pending.leaseId)) {
           seenLeaseIds.add(pending.leaseId);
-          targets.push({ hubUrl: pending.hubUrl, envId: pending.envId, leaseId: pending.leaseId });
+          targets.push({
+            hubUrl: pending.hubUrl,
+            envId: pending.envId,
+            leaseId: pending.leaseId,
+            leaseKind: "git_gitea",
+          });
         }
         this.gitPendingApprovals.delete(key);
       }
@@ -1773,6 +1933,18 @@ export class HubLeaseBroker {
             ? data.forge_enforced_expiry
             : record.forgeEnforcedExpiry;
 
+        this.emitAuditLog({
+          event: "redeem",
+          leaseKind: "git_gitea",
+          leaseId: record.leaseId,
+          ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+          repoSlug: normalizedRepoSlug,
+          operation: input.operation,
+          ttlSec: Math.max(1, Math.round(record.totalTtlMs / 1000)),
+          ok: true,
+          source: "broker",
+        });
+
         return {
           ok: true,
           leaseId: record.leaseId,
@@ -1794,6 +1966,18 @@ export class HubLeaseBroker {
       const message =
         extractSafeErrorMessage(rawJson, credResult.hub.envCredential, redeemToken) ??
         `Hub git credential redeem failed (${code})`;
+
+      this.emitAuditLog({
+        event: code === "LEASE_EXPIRED" ? "expire" : "redeem",
+        leaseKind: "git_gitea",
+        leaseId: record.leaseId,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        repoSlug: normalizedRepoSlug,
+        operation: input.operation,
+        ok: false,
+        code,
+        source: "broker",
+      });
 
       if (shouldInvalidateGitLeaseOnRedeemError(response.status, code)) {
         const currentRecord = this.gitActiveLeases.get(record.cacheKey);
@@ -2074,8 +2258,23 @@ export class HubLeaseBroker {
           ...(data.approval_id ? { approvalId: data.approval_id } : {}),
           expiresAt: data.expires_at,
         });
+        this.emitAuditLog({
+          event: "grant",
+          leaseKind: "hub",
+          leaseId: data.lease_id,
+          ...(data.approval_id ? { approvalId: data.approval_id } : {}),
+          ttlSec: Math.max(1, Math.round((expiresAtMs - issuedAtMs) / 1000)),
+          ok: true,
+          source: "issue_direct",
+        });
         if (supersededLeaseId && supersededLeaseId !== data.lease_id) {
-          void this.sendBestEffortRevoke(creds, meta.hubUrl, supersededLeaseId);
+          void this.sendBestEffortRevoke(
+            creds,
+            meta.hubUrl,
+            supersededLeaseId,
+            "hub",
+            "superseded",
+          );
         }
         return {
           status: "active",
@@ -2396,8 +2595,23 @@ export class HubLeaseBroker {
                 approvalId: data.approval_id ?? pending.approvalId,
                 expiresAt: data.expires_at,
               });
+              this.emitAuditLog({
+                event: "grant",
+                leaseKind: "hub",
+                leaseId: data.lease_id,
+                approvalId: data.approval_id ?? pending.approvalId,
+                ttlSec: Math.max(1, Math.round((expiresAtMs - issuedAtMs) / 1000)),
+                ok: true,
+                source: "poll_approved",
+              });
               if (prevActive && prevActive.leaseId !== data.lease_id) {
-                void this.sendBestEffortRevoke(credResult.hub, meta.hubUrl, prevActive.leaseId);
+                void this.sendBestEffortRevoke(
+                  credResult.hub,
+                  meta.hubUrl,
+                  prevActive.leaseId,
+                  "hub",
+                  "superseded",
+                );
               }
               return;
             }
@@ -2420,6 +2634,14 @@ export class HubLeaseBroker {
                 approvalId: pending.approvalId,
                 ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
                 code: "APPROVAL_EXPIRED",
+              });
+              this.emitAuditLog({
+                event: "expire",
+                leaseKind: "hub",
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                approvalId: pending.approvalId,
+                code: "APPROVAL_EXPIRED",
+                source: "poll",
               });
               return;
             }
@@ -2517,7 +2739,9 @@ export class HubLeaseBroker {
     await Promise.allSettled(
       targets
         .filter((target) => target.hubUrl === credHubUrl && target.envId === credResult.hub.envId)
-        .map((target) => this.sendBestEffortRevoke(credResult.hub, credHubUrl, target.leaseId)),
+        .map((target) =>
+          this.sendBestEffortRevoke(credResult.hub, credHubUrl, target.leaseId, target.leaseKind),
+        ),
     );
   }
 
@@ -2525,10 +2749,18 @@ export class HubLeaseBroker {
     creds: HubCredentials,
     normalizedHubUrl: string,
     leaseId: string,
+    leaseKind: "hub" | "git_gitea" = "hub",
+    source = "revoke",
   ): Promise<void> {
     if (!isValidPathId(leaseId)) {
       return;
     }
+    this.emitAuditLog({
+      event: "revoke",
+      leaseKind,
+      leaseId,
+      source,
+    });
     const linked = linkAbortSignals(undefined, this.revokeTimeoutMs);
     try {
       const url = `${normalizedHubUrl}${EPHEMERAL_KEYS_BASE_PATH}/${encodeURIComponent(leaseId.trim())}`;
@@ -2606,16 +2838,28 @@ export class HubLeaseBroker {
       this.gitActiveLeases.delete(record.cacheKey);
       this.bumpGitRevocationVersion(record.cacheKey);
     }
+    const ttlSec = Math.max(1, Math.round(record.totalTtlMs / 1000));
     this.recordGitStatus(record, {
       status: "expired",
       leaseId: record.leaseId,
       ...(record.approvalId ? { approvalId: record.approvalId } : {}),
       expiresAt: record.expiresAt,
+      ttlSec,
       ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
       ...(record.forgeEnforcedExpiry !== undefined
         ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
         : {}),
       code: "LEASE_EXPIRED",
+    });
+    this.emitAuditLog({
+      event: "expire",
+      leaseKind: "git_gitea",
+      leaseId: record.leaseId,
+      ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+      repoCount: record.repoScopes.length,
+      ttlSec,
+      code: "LEASE_EXPIRED",
+      source: "local_ttl",
     });
   }
 
@@ -2641,6 +2885,7 @@ export class HubLeaseBroker {
       leaseId?: string;
       approvalId?: string;
       expiresAt?: string;
+      ttlSec?: number;
       expiresAtScope?: GitLeaseExpiresAtScope;
       forgeEnforcedExpiry?: boolean;
       provider?: string;
@@ -2670,6 +2915,7 @@ export class HubLeaseBroker {
       ...(patch.leaseId !== undefined ? { leaseId: patch.leaseId } : {}),
       ...(patch.approvalId !== undefined ? { approvalId: patch.approvalId } : {}),
       ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt } : {}),
+      ...(patch.ttlSec !== undefined ? { ttlSec: patch.ttlSec } : {}),
       ...(patch.expiresAtScope !== undefined ? { expiresAtScope: patch.expiresAtScope } : {}),
       ...(patch.forgeEnforcedExpiry !== undefined
         ? { forgeEnforcedExpiry: patch.forgeEnforcedExpiry }
@@ -2840,11 +3086,13 @@ export class HubLeaseBroker {
             : {}),
         };
         this.gitActiveLeases.set(meta.cacheKey, activeRecord);
+        const activeTtlSec = Math.max(1, Math.round(activeRecord.totalTtlMs / 1000));
         this.recordGitStatus(meta, {
           status: "active",
           leaseId: activeRecord.leaseId,
           ...(activeRecord.approvalId ? { approvalId: activeRecord.approvalId } : {}),
           expiresAt: activeRecord.expiresAt,
+          ttlSec: activeTtlSec,
           ...(activeRecord.expiresAtScope !== undefined
             ? { expiresAtScope: activeRecord.expiresAtScope }
             : {}),
@@ -2852,8 +3100,24 @@ export class HubLeaseBroker {
             ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
             : {}),
         });
+        this.emitAuditLog({
+          event: "grant",
+          leaseKind: "git_gitea",
+          leaseId: activeRecord.leaseId,
+          ...(activeRecord.approvalId ? { approvalId: activeRecord.approvalId } : {}),
+          repoCount: activeRecord.repoScopes.length,
+          ttlSec: activeTtlSec,
+          ok: true,
+          source: "issue_direct",
+        });
         if (supersededLeaseId && supersededLeaseId !== activeRecord.leaseId) {
-          void this.sendBestEffortRevoke(creds, meta.hubUrl, supersededLeaseId);
+          void this.sendBestEffortRevoke(
+            creds,
+            meta.hubUrl,
+            supersededLeaseId,
+            "git_gitea",
+            "superseded",
+          );
         }
         return toActiveGitLeaseResult(activeRecord);
       }
@@ -2898,6 +3162,7 @@ export class HubLeaseBroker {
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
           expiresAt: data.expires_at,
           expiresAtMs,
+          requestedTtlSec: body.ttl_sec,
           provider: data.provider,
         };
         this.gitPendingApprovals.set(meta.cacheKey, pending);
@@ -2911,6 +3176,7 @@ export class HubLeaseBroker {
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
           expiresAt: data.expires_at,
+          ttlSec: body.ttl_sec,
           provider: data.provider,
         });
         return {
@@ -2918,6 +3184,7 @@ export class HubLeaseBroker {
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
           expiresAt: data.expires_at,
+          ttlSec: body.ttl_sec,
           provider: data.provider,
           hubUrl: meta.hubUrl,
         };
@@ -3221,11 +3488,13 @@ export class HubLeaseBroker {
                   : {}),
               };
               this.gitActiveLeases.set(meta.cacheKey, activeRecord);
+              const activeTtlSec = Math.max(1, Math.round(activeRecord.totalTtlMs / 1000));
               this.recordGitStatus(meta, {
                 status: "active",
                 leaseId: activeRecord.leaseId,
                 approvalId: activeRecord.approvalId,
                 expiresAt: activeRecord.expiresAt,
+                ttlSec: activeTtlSec,
                 ...(activeRecord.expiresAtScope !== undefined
                   ? { expiresAtScope: activeRecord.expiresAtScope }
                   : {}),
@@ -3233,8 +3502,24 @@ export class HubLeaseBroker {
                   ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
                   : {}),
               });
+              this.emitAuditLog({
+                event: "grant",
+                leaseKind: "git_gitea",
+                leaseId: activeRecord.leaseId,
+                approvalId: activeRecord.approvalId,
+                repoCount: activeRecord.repoScopes.length,
+                ttlSec: activeTtlSec,
+                ok: true,
+                source: "poll_approved",
+              });
               if (prevActive && prevActive.leaseId !== activeRecord.leaseId) {
-                void this.sendBestEffortRevoke(credResult.hub, meta.hubUrl, prevActive.leaseId);
+                void this.sendBestEffortRevoke(
+                  credResult.hub,
+                  meta.hubUrl,
+                  prevActive.leaseId,
+                  "git_gitea",
+                  "superseded",
+                );
               }
               return;
             }
@@ -3257,6 +3542,14 @@ export class HubLeaseBroker {
                 approvalId: pending.approvalId,
                 ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
                 code: "APPROVAL_EXPIRED",
+              });
+              this.emitAuditLog({
+                event: "expire",
+                leaseKind: "git_gitea",
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                approvalId: pending.approvalId,
+                code: "APPROVAL_EXPIRED",
+                source: "poll",
               });
               return;
             }

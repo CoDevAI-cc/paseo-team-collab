@@ -3138,6 +3138,25 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const previousOwner = parseWorkspaceOwnerMetadata(resolvedWs.wsLike.metadata);
         const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        const explicitHandoffFrom =
+          input.handoffFromMemberId !== undefined && input.handoffFromMemberId !== null
+            ? input.handoffFromMemberId.trim()
+            : null;
+        if (explicitHandoffFrom !== null) {
+          if (previousOwner?.kind === "member" && explicitHandoffFrom !== previousOwner.id) {
+            return {
+              text: `Refusing to assign workspace '${input.workspaceId}' owned by @${previousOwner.id}: handoffFromMemberId="${explicitHandoffFrom}" does not match current owner @${previousOwner.id}.`,
+              isError: true,
+            };
+          }
+          if (!previousOwner || previousOwner.kind !== "member") {
+            const currentLabel = previousOwner ? `@${previousOwner.id}` : "unclaimed";
+            return {
+              text: `Refusing to assign workspace '${input.workspaceId}': handoffFromMemberId="${explicitHandoffFrom}" does not match current owner (${currentLabel}).`,
+              isError: true,
+            };
+          }
+        }
         if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
           if (!triggeredBy || triggeredBy !== previousOwner.id) {
             return {

@@ -10,10 +10,13 @@ import { BotStore } from "../server/bot-store.js";
 import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-credentials.js";
 import {
   DEFAULT_GIT_LEASE_TTL_SEC,
+  formatLeaseAuditLogLine,
   HubLeaseBroker,
+  maskLeaseIdForLog,
   MAX_GIT_LEASE_TTL_SEC,
   normalizeAndValidateRepoSlug,
   normalizeAndValidateRepoSlugs,
+  type LeaseAuditLogEvent,
 } from "../server/hub-lease-broker.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
@@ -1779,6 +1782,7 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         approvalId: "apr_git_1",
         leaseId: "lease_git_1",
         expiresAt: "2026-12-24T00:30:00.000Z",
+        ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
         provider: "builtin_web",
         hubUrl: HUB_URL,
       });
@@ -2347,6 +2351,98 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       const res = await inFlightPromise;
       expect(res).toMatchObject({ status: "revoked", code: "LEASE_REVOKED" });
       expect(broker.getLatestGitLeaseStatus({ botId: "bot_stale_403" })).toBeNull();
+    });
+
+    it("masks ekl_/eka_ IDs in audit logs for grant/redeem/revoke/expire without leaking secrets and exposes ttlSec", async () => {
+      expect(maskLeaseIdForLog("ekl_1234567890abcdef")).toBe("ekl_1234...cdef");
+      expect(maskLeaseIdForLog("eka_abcdef1234567890")).toBe("eka_abcd...7890");
+      expect(maskLeaseIdForLog("ekl_short")).toBe("ekl_***");
+
+      const events: LeaseAuditLogEvent[] = [];
+      let nowMs = Date.parse("2026-12-25T00:00:00.000Z");
+      const secretRedeemToken = "rt_secret_never_log_xyz";
+      const secretPat = "pat_secret_never_log_abc";
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          return jsonResponse({
+            status: "active",
+            lease_id: "ekl_1234567890abcdef",
+            approval_id: "eka_abcdef1234567890",
+            redeem_token: secretRedeemToken,
+            expires_at: new Date(nowMs + 7_200_000).toISOString(),
+            repo_scopes: ["acme/app"],
+          });
+        }
+        if (urlStr.endsWith("/redeem") && init?.method === "POST") {
+          return jsonResponse({
+            username: "alice",
+            token: secretPat,
+            expires_at: new Date(nowMs + 7_200_000).toISOString(),
+          });
+        }
+        if (init?.method === "DELETE") {
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ code: "NOT_FOUND" }, 404);
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          onAuditLog: (entry) => events.push(entry),
+        }),
+      );
+
+      const active = await broker.resolveGitLease({
+        botId: "bot_audit_test",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/app"],
+        ttlSec: 7_200,
+        purpose: "test",
+      });
+      expect(active.status).toBe("active");
+      if (active.status === "active") {
+        expect(active.ttlSec).toBe(7_200);
+      }
+
+      const redeemed = await broker.redeemGitCredential({
+        leaseId: "ekl_1234567890abcdef",
+        repoSlug: "acme/app",
+        operation: "git_http",
+      });
+      expect(redeemed.ok).toBe(true);
+
+      await broker.revokeGitLease("ekl_1234567890abcdef");
+
+      // Re-grant and expire locally
+      await broker.resolveGitLease({
+        botId: "bot_audit_test",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/app"],
+        ttlSec: 7_200,
+        purpose: "test",
+      });
+      nowMs += 7_201_000;
+      expect(broker.getActiveGitLease({ botId: "bot_audit_test", memberUserId: 101 })).toBeNull();
+
+      const eventNames = events.map((e) => e.event);
+      expect(eventNames).toContain("grant");
+      expect(eventNames).toContain("redeem");
+      expect(eventNames).toContain("revoke");
+      expect(eventNames).toContain("expire");
+
+      const formatted = events.map(formatLeaseAuditLogLine).join("\n");
+      expect(formatted).toContain("ekl_1234...cdef");
+      expect(formatted).toContain("eka_abcd...7890");
+      expect(formatted).not.toContain("ekl_1234567890abcdef");
+      expect(formatted).not.toContain(secretRedeemToken);
+      expect(formatted).not.toContain(secretPat);
     });
   });
 });

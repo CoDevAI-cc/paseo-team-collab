@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
-import path from "node:path";
 import type {
   PluginHookContext,
   PluginHookResult,
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
 import {
+  applyGiteaShimToEnv,
   DEFAULT_GITEA_STRICT_HOST,
   formatGitLeaseResultAuthPrompt,
   mapLatestGitLeaseStatusCode,
@@ -61,7 +61,12 @@ import {
   type ApplyBlueprintForBotResult,
   type PreviewBlueprintForBotResult,
 } from "./hub-blueprint-sync.js";
-import type { GitLeaseResult, HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
+import {
+  DEFAULT_GIT_LEASE_TTL_SEC,
+  type GitLeaseResult,
+  type HubLeaseBroker,
+  type HubLeaseResult,
+} from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import {
   appendToolCallBudgetSystemPrompt,
@@ -10443,11 +10448,7 @@ export class BotRuntime {
               this.secretStore.getMemberSecrets(member.id),
             );
             const shimDir = shims?.cliShimDir ?? shims?.teaShimDir;
-            if (shimDir) {
-              const basePath = nextEnv.PATH || process.env.PATH || "";
-              const parts = basePath.split(path.delimiter).filter(Boolean);
-              nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
-            }
+            applyGiteaShimToEnv(nextEnv, this.secretStore.dataDir, shimDir, shims?.zdotdir);
             nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
 
             if (this.giteaUdsServer && reqAgentId) {
@@ -10550,6 +10551,7 @@ export class BotRuntime {
                       hubUrl: latest?.hubUrl ?? hubUrlFallback,
                       approvalId: latest?.approvalId,
                       expiresAt: latest?.expiresAt,
+                      ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
                       detail: latest?.message,
                     }).message,
                   );

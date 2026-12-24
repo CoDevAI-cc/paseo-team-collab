@@ -95,7 +95,7 @@ describe("formatGiteaLeaseAuthPrompt", () => {
     });
     expect(pending.code).toBe("LEASE_PENDING_APPROVAL");
     expect(pending.approvalUrl).toBe(
-      `${HUB_URL}/team-bots/approvals?approvalId=${encodeURIComponent("apr_gitea 1/2")}`,
+      `${HUB_URL}/#/team-bots/approvals?approvalId=${encodeURIComponent("apr_gitea 1/2")}`,
     );
     expect(pending.message).toContain("@alice");
     expect(pending.message).toContain("acme/web");
@@ -531,8 +531,9 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(expiredRes.code).toBe("LEASE_EXPIRED");
       expect(expiredRes.leaseAdvisoryNote).toContain("lease_advisory");
       expect(expiredRes.approvalUrl).toBe(
-        `${HUB_URL}/team-bots/approvals?approvalId=apr_git_alice`,
+        `${HUB_URL}/#/team-bots/approvals?approvalId=apr_git_alice`,
       );
+      expect(expiredRes.message).toContain("4h（14400s）");
     }
     expect(redeemCalls).toHaveLength(1);
   });
@@ -697,8 +698,9 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     if (!pendingCheck.ok) {
       expect(pendingCheck.code).toBe("LEASE_PENDING_APPROVAL");
       expect(pendingCheck.message).toContain(
-        `${HUB_URL}/team-bots/approvals?approvalId=apr_bob_pending`,
+        `${HUB_URL}/#/team-bots/approvals?approvalId=apr_bob_pending`,
       );
+      expect(pendingCheck.message).toContain("4h（14400s）");
     }
 
     // 4. Advance past expiry -> fails with LEASE_EXPIRED and 0 /redeem calls
@@ -1130,5 +1132,99 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       ok: false,
       code: "REQUEST_TIMEOUT",
     });
+  });
+
+  it("emits sanitized redeem/expire audit logs with masked ekl_/eka_ IDs and never leaks PAT or redeem_token", async () => {
+    const auditLogs: Array<Record<string, unknown>> = [];
+    const secretRedeemToken = "rt_super_secret_do_not_log_987654";
+    const secretPat = "gitea_pat_super_secret_do_not_log_123456";
+    let nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        return jsonResponse({
+          status: "active",
+          lease_id: "ekl_abcdef1234567890",
+          approval_id: "eka_1122334455667788",
+          redeem_token: secretRedeemToken,
+          expires_at: "2026-12-24T14:00:00.000Z",
+          repo_scopes: ["acme/audit-repo"],
+        });
+      }
+      if (urlStr.endsWith("/redeem") && init?.method === "POST") {
+        return jsonResponse({
+          username: "alice-gitea",
+          token: secretPat,
+          expires_at: "2026-12-24T14:00:00.000Z",
+        });
+      }
+      return jsonResponse({ code: "NOT_FOUND" }, 404);
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({
+          ok: true,
+          hub: {
+            hubUrl: HUB_URL,
+            envId: 17,
+            envName: "m4",
+            envSlug: "m4",
+            envCredential: "cdah_env_secret_audit",
+          },
+        }),
+        now: () => nowMs,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_audit",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/audit-repo"],
+      purpose: "git push",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => nowMs,
+        pid: 71721,
+        onAuditLog: (entry) => auditLogs.push({ ...entry }),
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_audit",
+      workspaceId: "ws_audit",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    const okRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/audit-repo",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(auditLogs.some((e) => e.event === "redeem" && e.ok === true)).toBe(true);
+
+    nowMs = Date.parse("2026-12-24T14:00:01.000Z");
+    const expRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/audit-repo",
+    });
+    expect(expRes.ok).toBe(false);
+    const serialized = JSON.stringify(auditLogs);
+    expect(serialized).not.toContain(secretRedeemToken);
+    expect(serialized).not.toContain(secretPat);
+    expect(serialized).not.toContain("cdah_env_secret_audit");
   });
 });
