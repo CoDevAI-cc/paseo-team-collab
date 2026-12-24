@@ -6654,13 +6654,17 @@ export class BotRuntime {
       };
       const newThreadId = this.generateUniqueThreadId("thr_relay");
       const newTitle = sourceThread.title.slice(0, 120);
+      const sourceIsScheduled = this.isScheduledRunContext(
+        sourceThread,
+        sourceThread.threadId,
+        sourceThread.agentId || input.sourceAgentId,
+      );
       const newAgentId = await this.createManagedThreadAgent({
         bot,
         threadId: newThreadId,
         title: newTitle,
         paseo: input.paseo,
-        triggeredByMemberId:
-          resolveBotThreadKind(sourceThread) === "schedule" ? null : sourceThread.createdByMemberId,
+        triggeredByMemberId: sourceIsScheduled ? null : sourceThread.createdByMemberId,
         triggerSource: "relay",
         routingOverride: { decision: nextDecision, adapted: routeRes.adapted },
       });
@@ -6688,10 +6692,10 @@ export class BotRuntime {
         agentId: newAgentId,
         title: newTitle,
         isPrimary,
-        kind: resolveBotThreadKind(sourceThread),
+        kind: sourceIsScheduled ? "schedule" : resolveBotThreadKind(sourceThread),
         sourceAgentRef: sourceThread.sourceAgentRef ?? null,
         titleSource: sourceThread.titleSource ?? "user",
-        createdByMemberId: sourceThread.createdByMemberId,
+        createdByMemberId: sourceIsScheduled ? null : sourceThread.createdByMemberId,
         createdAt: nowIso,
         lastActivityAt: nowIso,
       };
@@ -9216,6 +9220,7 @@ export class BotRuntime {
       const visited = new Set<string>();
       let cursorThreadId = threadId?.trim() || null;
       let cursorAgentId = agentId?.trim() || null;
+      let resolvedSafe = false;
       for (let hop = 0; hop < 16; hop += 1) {
         let visitKey: string | null = null;
         if (cursorThreadId) {
@@ -9223,8 +9228,12 @@ export class BotRuntime {
         } else if (cursorAgentId) {
           visitKey = `a:${cursorAgentId}`;
         }
-        if (!visitKey || visited.has(visitKey)) {
+        if (!visitKey) {
+          resolvedSafe = true;
           break;
+        }
+        if (visited.has(visitKey)) {
+          return true;
         }
         visited.add(visitKey);
         const del =
@@ -9233,6 +9242,7 @@ export class BotRuntime {
             : null) ??
           (cursorAgentId ? this.memoryStore.getLatestDelegationByBotAgentId(cursorAgentId) : null);
         if (!del) {
+          resolvedSafe = true;
           break;
         }
         const parentAgentId = del.callerAgentId?.trim() || null;
@@ -9258,10 +9268,14 @@ export class BotRuntime {
           (parentThread && resolveBotThreadKind(parentThread) === "delegation") ||
           Boolean(parentThreadId && parentThreadId.startsWith("thr_del"));
         if (!parentIsDelegation) {
+          resolvedSafe = true;
           break;
         }
         cursorThreadId = parentThreadId;
         cursorAgentId = parentAgentId;
+      }
+      if (!resolvedSafe) {
+        return true;
       }
     }
     return false;
@@ -9286,7 +9300,9 @@ export class BotRuntime {
         ? metadata[TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY].trim()
         : "";
     const validMetaTrigger =
-      rawMetaTrigger && rawMetaTrigger !== SYSTEM_BOT_MEMBER_ID ? rawMetaTrigger : null;
+      !sourceThread && rawMetaTrigger && rawMetaTrigger !== SYSTEM_BOT_MEMBER_ID
+        ? rawMetaTrigger
+        : null;
     const effectiveTrigger = validThreadCreator ?? validMetaTrigger;
     if (bot.scope === "team") {
       // Option A: team bots ONLY use triggeredByMemberId; NEVER fall back to bot.ownerMemberId.

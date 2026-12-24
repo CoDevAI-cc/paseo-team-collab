@@ -23,6 +23,8 @@ import { BotStore } from "../server/bot-store.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import { createGiteaLeaseVerifier, GiteaUdsServer } from "../server/gitea-uds-server.js";
 import { HubLeaseBroker } from "../server/hub-lease-broker.js";
+import { ModelRouter } from "../server/model-router.js";
+import { ProviderCircuitBreaker, RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
   TEAM_COLLAB_BOT_ID_META_KEY,
@@ -30,6 +32,7 @@ import {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
 } from "../shared/bots.js";
 import { TEAM_COLLAB_OWNER_META_KEY, type TeamCollabPolicies } from "../shared/contracts.js";
+import { cloneDefaultHostModelRoutingSettings } from "../shared/model-routing.js";
 
 function git(
   cwd: string,
@@ -2600,6 +2603,395 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     );
     expect(preUpsertSysBot?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
     expect(preUpsertSysBot?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(postBodies).toHaveLength(1);
+
+    // 8. M-2: persisted sourceThread with createdByMemberId=null MUST NOT be escalated by metadata
+    memoryStore.upsertThread({
+      threadId: "thr_del_persisted_null",
+      botId: "team-race",
+      agentId: "ag_persisted_null",
+      title: "Persisted Null Creator",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: null,
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    const persistedNullOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_persisted_null",
+          workspaceId: "ws_race_alice",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "resume",
+          purpose: "interactive",
+          title: "Persisted Null Creator",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "team-race",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_persisted_null",
+            [TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY]: "alice",
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    expect(persistedNullOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(persistedNullOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(postBodies).toHaveLength(1);
+
+    // 9. L-1: cycle and >16-hop delegation chains fail closed as isScheduledRun=true
+    memoryStore.upsertThread({
+      threadId: "thr_del_cyc_a",
+      botId: "personal-race",
+      agentId: "ag_cyc_a",
+      title: "Cycle A",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_del_cyc_b",
+      botId: "personal-race",
+      agentId: "ag_cyc_b",
+      title: "Cycle B",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_cyc_ab",
+      callerAgentId: "ag_cyc_a",
+      callerWorkspaceId: null,
+      callerTitle: "Cycle A",
+      callerBotId: "personal-race",
+      callerThreadId: "thr_del_cyc_a",
+      depth: 1,
+      delegationChain: ["personal-race"],
+      botId: "personal-race",
+      botName: "Personal Race",
+      botThreadId: "thr_del_cyc_b",
+      botAgentId: "ag_cyc_b",
+      actorMemberId: "alice",
+      taskSummary: "ab",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: null,
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_cyc_ba",
+      callerAgentId: "ag_cyc_b",
+      callerWorkspaceId: null,
+      callerTitle: "Cycle B",
+      callerBotId: "personal-race",
+      callerThreadId: "thr_del_cyc_b",
+      depth: 2,
+      delegationChain: ["personal-race"],
+      botId: "personal-race",
+      botName: "Personal Race",
+      botThreadId: "thr_del_cyc_a",
+      botAgentId: "ag_cyc_a",
+      actorMemberId: "alice",
+      taskSummary: "ba",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: null,
+    });
+    const cycleOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_cyc_a",
+          workspaceId: "ws_race_alice",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Cycle A",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "personal-race",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "personal",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_cyc_a",
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    expect(cycleOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(cycleOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(postBodies).toHaveLength(1);
+
+    // >16-hop chain
+    for (let i = 0; i <= 17; i += 1) {
+      memoryStore.upsertThread({
+        threadId: `thr_del_hop_${i}`,
+        botId: "personal-race",
+        agentId: `ag_hop_${i}`,
+        title: `Hop ${i}`,
+        isPrimary: false,
+        kind: "delegation",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+      if (i > 0) {
+        memoryStore.createDelegation({
+          delegationId: `del_hop_${i}`,
+          callerAgentId: `ag_hop_${i - 1}`,
+          callerWorkspaceId: null,
+          callerTitle: `Hop ${i - 1}`,
+          callerBotId: "personal-race",
+          callerThreadId: `thr_del_hop_${i - 1}`,
+          depth: i,
+          delegationChain: ["personal-race"],
+          botId: "personal-race",
+          botName: "Personal Race",
+          botThreadId: `thr_del_hop_${i}`,
+          botAgentId: `ag_hop_${i}`,
+          actorMemberId: "alice",
+          taskSummary: `hop ${i}`,
+          intent: "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          createdAt: ts,
+          updatedAt: ts,
+          completedAt: null,
+        });
+      }
+    }
+    const hopOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_hop_17",
+          workspaceId: "ws_race_alice",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Hop 17",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "personal-race",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "personal",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_hop_17",
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    expect(hopOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(hopOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(postBodies).toHaveLength(1);
+
+    // 10. M-1: relay continuation of a schedule-originated personal bot thread stays kind="schedule", createdByMemberId=null, fail-closed
+    memoryStore.upsertThread({
+      threadId: "thr_sched_relay_root",
+      botId: "personal-race",
+      agentId: "ag_sched_relay_root",
+      title: "Auto · Relay Source",
+      isPrimary: false,
+      kind: "schedule",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_del_relay_src",
+      botId: "personal-race",
+      agentId: "ag_del_relay_src",
+      title: "Sched Del For Relay",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_relay_src",
+      callerAgentId: "ag_sched_relay_root",
+      callerWorkspaceId: null,
+      callerTitle: "Auto · Relay Source",
+      callerBotId: "personal-race",
+      callerThreadId: "thr_sched_relay_root",
+      depth: 1,
+      delegationChain: ["personal-race"],
+      botId: "personal-race",
+      botName: "Personal Race",
+      botThreadId: "thr_del_relay_src",
+      botAgentId: "ag_del_relay_src",
+      actorMemberId: "alice",
+      taskSummary: "relay src",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: ts,
+      updatedAt: ts,
+      completedAt: null,
+    });
+    const baseRouting = cloneDefaultHostModelRoutingSettings();
+    const routingSettings = {
+      ...baseRouting,
+      enabled: true,
+      catalog: {
+        "claude/sonnet": {
+          enabled: true,
+          family: "anthropic",
+          tier: "standard" as const,
+          caps: { tools: true },
+          excludePresets: [],
+        },
+        "codex/gpt-5": {
+          enabled: true,
+          family: "openai",
+          tier: "standard" as const,
+          caps: { tools: true },
+          excludePresets: [],
+        },
+      },
+      presets: {
+        ...baseRouting.presets,
+        impl: {
+          ...baseRouting.presets.impl!,
+          primary: "claude/sonnet",
+          fallbackChain: [{ provider: "codex/gpt-5", strategy: "peer_first" as const }],
+          firstByteTimeoutSec: 5,
+        },
+      },
+    };
+    const breaker = new ProviderCircuitBreaker({
+      getSettings: () => routingSettings.circuitBreaker,
+    });
+    const failover = new RoutingFailoverManager({ circuitBreaker: breaker });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => routingSettings,
+      circuitBreaker: breaker,
+    });
+    const relayRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      gitConfigurator: configurator,
+      attributionGuard,
+      hubLeaseBroker: broker,
+      giteaUdsServer: udsServer,
+      modelRouter: router,
+      routingFailover: failover,
+      getHostModelRoutingSettings: () => routingSettings,
+      getHostId: () => "host-race",
+      getHubUrl: () => hubUrl,
+      getRosterMembers: () => secretStore.getEffectiveRoster([]),
+    });
+    const relayPaseo = {
+      ...racePaseo,
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "claude",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "sonnet" }],
+              modes: [{ id: "auto", isUnattended: true }],
+            },
+            {
+              provider: "codex",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "gpt-5" }],
+              modes: [{ id: "auto", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      agents: {
+        create: async (req: { metadata?: Record<string, unknown> }) => {
+          createdRequests.push(req);
+          createSeq += 1;
+          return { id: `ag_relay_new_${createSeq}` };
+        },
+        ref: () => ({
+          current: () => null,
+          send: async () => {},
+          archive: async () => {},
+          setMetadata: async () => {},
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const relayRes = await relayRuntime.rolloverThreadForProviderRelay({
+      botId: "personal-race",
+      sourceThreadId: "thr_del_relay_src",
+      sourceAgentId: "ag_del_relay_src",
+      failedProvider: "claude/sonnet",
+      reason: "quota:429",
+      explicitProvider: "codex/gpt-5",
+      paseo: relayPaseo,
+    });
+    expect(relayRes.relayed).toBe(true);
+    const relayedThread = memoryStore.getThread(relayRes.newThreadId!);
+    expect(relayedThread?.kind).toBe("schedule");
+    expect(relayedThread?.createdByMemberId).toBeNull();
+    const relayOpen = await relayRuntime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: relayRes.newAgentId!,
+          workspaceId: "ws_race_alice",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: relayedThread!.title,
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "personal-race",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "personal",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: relayRes.newThreadId!,
+          },
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    expect(relayOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(relayOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
     expect(postBodies).toHaveLength(1);
   });
 });
