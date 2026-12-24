@@ -46,6 +46,9 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git-configurator.js";
+import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
+import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
+import type { GitLeaseResult, HubLeaseBroker } from "./hub-lease-broker.js";
 import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-store.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
@@ -117,6 +120,7 @@ export interface InlineGitAuthorOverrides {
   forbiddenConfigEnvVars?: string[];
   forbiddenConfigOverrides?: string[];
   mutatedConfigKeys?: string[];
+  directGiteaCliPaths?: string[];
 }
 
 export interface ProtectedGitWriteInspection {
@@ -170,6 +174,9 @@ const MANAGED_SESSION_ENV_KEYS = [
   "GH_TOKEN",
   "GITHUB_TOKEN",
   "GITEA_TOKEN",
+  "GITEA_CLI_TOKEN",
+  "TEA_TOKEN",
+  "TEA_CONFIG",
   "GITEA_INSTANCE_URL",
   "GITEA_CLI_HOST",
   "GITEA_CLI_USER",
@@ -177,6 +184,23 @@ const MANAGED_SESSION_ENV_KEYS = [
   "GITLAB_TOKEN",
   "GITLAB_HOST",
   "TEAM_COLLAB_OWNER_ID",
+  "TEAM_COLLAB_CRED_IPC_TOKEN",
+  "TEAM_COLLAB_CRED_SOCK",
+  "TEAM_COLLAB_GITEA_STRICT_HOSTS",
+] as const;
+
+const GITEA_AND_CRED_ENV_KEYS = [
+  "GITEA_TOKEN",
+  "GITEA_CLI_TOKEN",
+  "TEA_TOKEN",
+  "TEA_CONFIG",
+  "GITEA_INSTANCE_URL",
+  "GITEA_CLI_HOST",
+  "GITEA_CLI_USER",
+  "GITEA_CLI_CONFIG_DIR",
+  "TEAM_COLLAB_CRED_IPC_TOKEN",
+  "TEAM_COLLAB_CRED_SOCK",
+  "TEAM_COLLAB_GITEA_STRICT_HOSTS",
 ] as const;
 
 interface ShellToken {
@@ -356,6 +380,7 @@ const GT_FLAGS_WITH_VALUE = new Set([
   "--sudo",
   "--remote",
   "--cwd",
+  "--config",
   "--json",
   "-q",
   "--jq",
@@ -371,6 +396,7 @@ const TEA_FLAGS_WITH_VALUE = new Set([
   "--remote",
   "-l",
   "--login",
+  "--config",
   "-o",
   "--output",
   "-f",
@@ -429,8 +455,9 @@ const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 function unwrapCommandPrefix(
   seg: readonly string[],
   depth: number,
-): { nextIdx: number; matchedRecursive: boolean; skipSegment: boolean } {
+): { nextIdx: number; matchedRecursive: boolean; skipSegment: boolean; usedCommandP: boolean } {
   let idx = 0;
+  let usedCommandP = false;
 
   while (idx < seg.length) {
     const word = seg[idx];
@@ -451,21 +478,21 @@ function unwrapCommandPrefix(
         }
         if (tok === "-S" || tok === "--split-string") {
           if (idx + 1 < seg.length && isProtectedGitWriteCommand(seg[idx + 1], depth + 1)) {
-            return { nextIdx: idx, matchedRecursive: true, skipSegment: true };
+            return { nextIdx: idx, matchedRecursive: true, skipSegment: true, usedCommandP };
           }
           idx += 2;
           continue;
         }
         if (tok.startsWith("-S") && tok.length > 2) {
           if (isProtectedGitWriteCommand(tok.slice(2), depth + 1)) {
-            return { nextIdx: idx, matchedRecursive: true, skipSegment: true };
+            return { nextIdx: idx, matchedRecursive: true, skipSegment: true, usedCommandP };
           }
           idx += 1;
           continue;
         }
         if (tok.startsWith("--split-string=")) {
           if (isProtectedGitWriteCommand(tok.slice("--split-string=".length), depth + 1)) {
-            return { nextIdx: idx, matchedRecursive: true, skipSegment: true };
+            return { nextIdx: idx, matchedRecursive: true, skipSegment: true, usedCommandP };
           }
           idx += 1;
           continue;
@@ -595,10 +622,13 @@ function unwrapCommandPrefix(
         if (/^-[a-zA-Z]*[vV]/.test(tok)) {
           isLookupOnly = true;
         }
+        if (/^-[a-zA-Z]*p/.test(tok)) {
+          usedCommandP = true;
+        }
         idx += 1;
       }
       if (isLookupOnly) {
-        return { nextIdx: idx, matchedRecursive: false, skipSegment: true };
+        return { nextIdx: idx, matchedRecursive: false, skipSegment: true, usedCommandP };
       }
       continue;
     }
@@ -606,7 +636,7 @@ function unwrapCommandPrefix(
     break;
   }
 
-  return { nextIdx: idx, matchedRecursive: false, skipSegment: false };
+  return { nextIdx: idx, matchedRecursive: false, skipSegment: false, usedCommandP };
 }
 
 const GT_WRITE_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -772,6 +802,9 @@ function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
     key === "core.editor" ||
     key === "core.askpass" ||
     key === "core.gitproxy" ||
+    key === "core.fsmonitor" ||
+    key === "core.pager" ||
+    key === "diff.external" ||
     key === "alias" ||
     key.startsWith("alias.") ||
     key === "url" ||
@@ -779,7 +812,9 @@ function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
     key === "remote" ||
     key.startsWith("remote.") ||
     key === "http" ||
-    key.startsWith("http.")
+    key.startsWith("http.") ||
+    key === "gt" ||
+    key.startsWith("gt.")
   );
 }
 
@@ -865,6 +900,33 @@ function inspectGitConfigMutation(
   }
 }
 
+const FORBIDDEN_GITEA_CONFIG_ENV_VARS = new Set([
+  "PATH",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "SSH_ASKPASS",
+  "GITEA_CLI_CONFIG_DIR",
+  "GITEA_CLI_DATA_DIR",
+  "GITEA_CLI_REPO",
+  "GITEA_SERVER_URL",
+  "GITEA_INSTANCE_INSECURE",
+  "GITEA_INSTANCE_SSH_HOST",
+  "XDG_CONFIG_HOME",
+  "TEA_CONFIG",
+  "GITEA_TOKEN",
+  "GITEA_CLI_TOKEN",
+  "TEA_TOKEN",
+  "TEAM_COLLAB_CRED_IPC_TOKEN",
+  "TEAM_COLLAB_CRED_SOCK",
+]);
+
 function recordEnvAssignment(
   token: string,
   inlineOverrides: InlineGitAuthorOverrides,
@@ -878,12 +940,17 @@ function recordEnvAssignment(
   else if (key === "GIT_AUTHOR_EMAIL") inlineOverrides.authorEmail = val;
   else if (key === "GIT_COMMITTER_NAME") inlineOverrides.committerName = val;
   else if (key === "GIT_COMMITTER_EMAIL") inlineOverrides.committerEmail = val;
-  else if (key === "GIT_CONFIG" || key.startsWith("GIT_CONFIG_")) {
+  else if (
+    key === "GIT_CONFIG" ||
+    key.startsWith("GIT_CONFIG_") ||
+    FORBIDDEN_GITEA_CONFIG_ENV_VARS.has(key)
+  ) {
     inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
       inlineOverrides.forbiddenConfigEnvVars,
       key,
     );
-  } else if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST") {
+  }
+  if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST" || key === "GITEA_SERVER_URL") {
     const host = normalizeHostnameToken(val);
     if (host && !explicitHosts.includes(host)) {
       explicitHosts.push(host);
@@ -947,6 +1014,7 @@ function mergeProtectedGitWriteInspection(
     forbiddenConfigEnvVars: srcEnvVars,
     forbiddenConfigOverrides: srcOverrides,
     mutatedConfigKeys: srcMutatedKeys,
+    directGiteaCliPaths: srcDirectGiteaCliPaths,
     ...scalarOverrides
   } = source.inlineOverrides;
   Object.assign(target.inlineOverrides, scalarOverrides);
@@ -970,6 +1038,14 @@ function mergeProtectedGitWriteInspection(
     for (const v of srcMutatedKeys) {
       target.inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
         target.inlineOverrides.mutatedConfigKeys,
+        v,
+      );
+    }
+  }
+  if (srcDirectGiteaCliPaths) {
+    for (const v of srcDirectGiteaCliPaths) {
+      target.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
+        target.inlineOverrides.directGiteaCliPaths,
         v,
       );
     }
@@ -1113,7 +1189,8 @@ export function inspectProtectedGitWriteCommand(
     }
 
     const idx = unwrapped.nextIdx;
-    const bin = path.posix.basename(seg[idx].replaceAll("\\", "/")).toLowerCase();
+    const rawCmd = seg[idx];
+    const bin = path.posix.basename(rawCmd.replaceAll("\\", "/")).toLowerCase();
     const args = seg.slice(idx + 1);
 
     if (bin === "export") {
@@ -1222,6 +1299,47 @@ export function inspectProtectedGitWriteCommand(
           );
           continue;
         }
+        if (a === "--git-dir" || a === "--work-tree" || a === "--namespace") {
+          const overrideVal = i + 1 < args.length ? `${a}=${args[i + 1]}` : a;
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            overrideVal,
+          );
+          if (i + 1 < args.length) {
+            i += 1;
+          }
+          continue;
+        }
+        if (a === "--exec-path") {
+          const nextTok = i + 1 < args.length ? args[i + 1] : null;
+          const isNextSubcmdOrFlag =
+            nextTok !== null &&
+            (nextTok === "commit" ||
+              nextTok === "push" ||
+              nextTok === "config" ||
+              nextTok.startsWith("-"));
+          const overrideVal = nextTok && !isNextSubcmdOrFlag ? `${a}=${nextTok}` : a;
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            overrideVal,
+          );
+          if (nextTok && !isNextSubcmdOrFlag) {
+            i += 1;
+          }
+          continue;
+        }
+        if (
+          a.startsWith("--git-dir=") ||
+          a.startsWith("--work-tree=") ||
+          a.startsWith("--exec-path=") ||
+          a.startsWith("--namespace=")
+        ) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            a,
+          );
+          continue;
+        }
         if (GIT_FLAGS_WITH_VALUE.has(a)) {
           i += 1;
           continue;
@@ -1275,6 +1393,7 @@ export function inspectProtectedGitWriteCommand(
       }
       const positional: string[] = [];
       let endOfFlags = false;
+      let hasForbiddenGiteaConfigFlag = false;
       for (let i = 0; i < args.length; i += 1) {
         const a = args[i];
         if (!endOfFlags && a === "--") {
@@ -1282,6 +1401,17 @@ export function inspectProtectedGitWriteCommand(
           continue;
         }
         if (!endOfFlags) {
+          if ((bin === "gt" || bin === "tea") && a === "--config") {
+            hasForbiddenGiteaConfigFlag = true;
+            if (i + 1 < args.length) {
+              i += 1;
+            }
+            continue;
+          }
+          if ((bin === "gt" || bin === "tea") && a.startsWith("--config=")) {
+            hasForbiddenGiteaConfigFlag = true;
+            continue;
+          }
           if (
             (a === "--host" || a === "--hostname" || a === "-R" || a === "--repo") &&
             i + 1 < args.length
@@ -1337,6 +1467,24 @@ export function inspectProtectedGitWriteCommand(
           result.isProtected = true;
           result.hasGtWrite = true;
           pushTargetDir(currentDir);
+          if (hasForbiddenGiteaConfigFlag) {
+            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+              result.inlineOverrides.forbiddenConfigOverrides,
+              "gt --config",
+            );
+          }
+          if (rawCmd.includes("/") || rawCmd.includes("\\")) {
+            result.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
+              result.inlineOverrides.directGiteaCliPaths,
+              rawCmd,
+            );
+          }
+          if (unwrapped.usedCommandP) {
+            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+              result.inlineOverrides.forbiddenConfigOverrides,
+              "command -p gt",
+            );
+          }
         }
       } else if (bin === "tea") {
         const sub0 = positional[0] ?? "";
@@ -1346,6 +1494,24 @@ export function inspectProtectedGitWriteCommand(
           result.isProtected = true;
           result.hasTeaWrite = true;
           pushTargetDir(currentDir);
+          if (hasForbiddenGiteaConfigFlag) {
+            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+              result.inlineOverrides.forbiddenConfigOverrides,
+              "tea --config",
+            );
+          }
+          if (rawCmd.includes("/") || rawCmd.includes("\\")) {
+            result.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
+              result.inlineOverrides.directGiteaCliPaths,
+              rawCmd,
+            );
+          }
+          if (unwrapped.usedCommandP) {
+            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+              result.inlineOverrides.forbiddenConfigOverrides,
+              "command -p tea",
+            );
+          }
         }
       } else if (positional.length >= 2 && positional[0] === "pr" && positional[1] === "create") {
         result.isProtected = true;
@@ -1626,10 +1792,7 @@ function buildPermissionDenyMessage(reason: "unclaimed" | "shared_main_checkout"
   return "Team Collab 已拦截该操作：当前工作区尚未认领成员身份，禁止执行 git commit / push 或创建 PR。请先在界面右上角、输入框身份胶囊或输入 `/iam <memberId>` 认领工作区归属人。";
 }
 
-function stripManagedSessionEnv(env: Record<string, string>, dataDir: string): void {
-  for (const key of MANAGED_SESSION_ENV_KEYS) {
-    delete env[key];
-  }
+function stripShimDirsFromPath(env: Record<string, string>, dataDir: string): void {
   if (typeof env.PATH === "string" && env.PATH.length > 0) {
     const rawShimsRoot = path.resolve(dataDir, "shims");
     const normShimsRoot = normalizeFsPath(rawShimsRoot);
@@ -1650,6 +1813,27 @@ function stripManagedSessionEnv(env: Record<string, string>, dataDir: string): v
       });
     env.PATH = cleaned.join(path.delimiter);
   }
+}
+
+export function stripGiteaAndCredEnv(
+  env: Record<string, string>,
+  dataDir: string,
+  options?: { stripGitSshCommand?: boolean },
+): void {
+  for (const key of GITEA_AND_CRED_ENV_KEYS) {
+    delete env[key];
+  }
+  if (options?.stripGitSshCommand) {
+    delete env.GIT_SSH_COMMAND;
+  }
+  stripShimDirsFromPath(env, dataDir);
+}
+
+function stripManagedSessionEnv(env: Record<string, string>, dataDir: string): void {
+  for (const key of MANAGED_SESSION_ENV_KEYS) {
+    delete env[key];
+  }
+  stripShimDirsFromPath(env, dataDir);
 }
 
 interface CachedWorkspaceEntry {
@@ -1690,6 +1874,11 @@ export interface AttributionGuardOptions {
   }) => ManagedBotPermissionActorInfo | null;
   giteaStrictHosts?: readonly string[];
   giteaLeaseVerifier?: GiteaLeaseVerifier;
+  hubLeaseBroker?: HubLeaseBroker;
+  giteaUdsServer?: GiteaUdsServer;
+  getHostId?: () => string;
+  getHubUrl?: () => string | null;
+  gitLeaseOpenTimeoutMs?: number;
   interruptWaitTimeoutMs?: number;
   interruptPollIntervalMs?: number;
 }
@@ -1751,6 +1940,103 @@ export interface ClaimWorkspaceHandoffResult {
 
 const DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_INTERRUPT_POLL_INTERVAL_MS = 50;
+const DEFAULT_GIT_LEASE_OPEN_TIMEOUT_MS = 1_500;
+
+export function mapLatestGitLeaseStatusCode(
+  latest: { status?: string; code?: string } | null | undefined,
+): string {
+  if (!latest) {
+    return "LEASE_MISSING";
+  }
+  if (latest.status === "pending_approval") {
+    return "LEASE_PENDING_APPROVAL";
+  }
+  if (latest.status === "expired") {
+    return "LEASE_EXPIRED";
+  }
+  if (latest.status === "revoked") {
+    return "LEASE_REVOKED";
+  }
+  return latest.code ?? "LEASE_MISSING";
+}
+
+export function formatGitLeaseResultAuthPrompt(params: {
+  result: GitLeaseResult;
+  memberId: string;
+  workspaceOwnerId: string | null;
+  repoSlug: string | null;
+  targetHost: string;
+  hubUrlFallback: string | null;
+}): string | null {
+  const { result, memberId, workspaceOwnerId, repoSlug, targetHost, hubUrlFallback } = params;
+  if (result.status === "active") {
+    return null;
+  }
+  if (result.status === "pending_approval") {
+    return formatGiteaLeaseAuthPrompt({
+      code: "LEASE_PENDING_APPROVAL",
+      memberId,
+      workspaceOwnerId,
+      repoSlug,
+      targetHost,
+      hubUrl: result.hubUrl ?? hubUrlFallback,
+      approvalId: result.approvalId,
+      expiresAt: result.expiresAt,
+    }).message;
+  }
+  if (result.status === "expired") {
+    return formatGiteaLeaseAuthPrompt({
+      code: "LEASE_EXPIRED",
+      memberId,
+      workspaceOwnerId,
+      repoSlug,
+      targetHost,
+      hubUrl: result.hubUrl ?? hubUrlFallback,
+      approvalId: result.approvalId,
+      detail: result.message,
+    }).message;
+  }
+  if (result.status === "revoked") {
+    return formatGiteaLeaseAuthPrompt({
+      code: "LEASE_REVOKED",
+      memberId,
+      workspaceOwnerId,
+      repoSlug,
+      targetHost,
+      hubUrl: result.hubUrl ?? hubUrlFallback,
+      approvalId: result.approvalId,
+      detail: result.message,
+    }).message;
+  }
+
+  let code = "LEASE_MISSING";
+  let hubUrl = hubUrlFallback;
+  let approvalId: string | undefined;
+  let detail: string | undefined;
+
+  if (result.status === "standalone") {
+    code = "LEASE_MISSING";
+    detail = result.reason;
+  } else if (result.status === "cluster_mode_required") {
+    code = result.code;
+  } else {
+    code = result.code ?? "LEASE_MISSING";
+    hubUrl = result.hubUrl ?? hubUrlFallback;
+    approvalId = result.approvalId;
+    detail = result.message;
+  }
+
+  return formatGiteaLeaseAuthPrompt({
+    code,
+    memberId,
+    workspaceOwnerId,
+    repoSlug,
+    targetHost,
+    hubUrl,
+    approvalId,
+    detail,
+  }).message;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -1768,6 +2054,11 @@ export class AttributionGuard {
   private readonly resolveManagedBotActor?: AttributionGuardOptions["resolveManagedBotActor"];
   private readonly giteaStrictHosts: ReadonlySet<string>;
   private readonly giteaLeaseVerifier?: GiteaLeaseVerifier;
+  private readonly hubLeaseBroker?: HubLeaseBroker;
+  private readonly giteaUdsServer?: GiteaUdsServer;
+  private readonly getHostId: () => string;
+  private readonly getHubUrl: () => string | null;
+  private readonly gitLeaseOpenTimeoutMs: number;
   private readonly interruptWaitTimeoutMs: number;
   private readonly interruptPollIntervalMs: number;
 
@@ -1807,10 +2098,36 @@ export class AttributionGuard {
       strictHosts.length > 0 ? strictHosts : [DEFAULT_GITEA_STRICT_HOST],
     );
     this.giteaLeaseVerifier = options.giteaLeaseVerifier;
+    this.hubLeaseBroker = options.hubLeaseBroker;
+    this.giteaUdsServer = options.giteaUdsServer;
+    this.getHostId = options.getHostId ?? (() => "local");
+    this.getHubUrl = options.getHubUrl ?? (() => null);
+    this.gitLeaseOpenTimeoutMs = Math.max(
+      50,
+      options.gitLeaseOpenTimeoutMs ?? DEFAULT_GIT_LEASE_OPEN_TIMEOUT_MS,
+    );
     this.interruptWaitTimeoutMs =
       options.interruptWaitTimeoutMs ?? DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS;
     this.interruptPollIntervalMs =
       options.interruptPollIntervalMs ?? DEFAULT_INTERRUPT_POLL_INTERVAL_MS;
+  }
+
+  async resolveWorkspaceOwnerForSession(
+    workspaceId: string | null | undefined,
+    cwd: string | null | undefined,
+    paseo: PaseoApiType | null | undefined,
+  ): Promise<{ found: boolean; owner: WorkspaceOwnerMetadata | null }> {
+    let entry: CachedWorkspaceEntry | null = null;
+    if (cwd) {
+      entry = await this.lookupWorkspaceByCwd(cwd, paseo, { preferCurrentSnapshot: true });
+    }
+    if (!entry && workspaceId) {
+      entry = await this.lookupWorkspaceById(workspaceId, paseo, { preferCurrentSnapshot: true });
+    }
+    if (!entry) {
+      return { found: false, owner: null };
+    }
+    return { found: true, owner: entry.owner };
   }
 
   private async acquireLane<T>(
@@ -2598,6 +2915,7 @@ export class AttributionGuard {
       );
       await Promise.allSettled(
         matchingAgents.map(async (ag) => {
+          this.giteaUdsServer?.forgetAgent(ag.id);
           if (this.goneAgentIds.has(ag.id)) {
             return;
           }
@@ -3671,6 +3989,7 @@ export class AttributionGuard {
     context: PluginHookContext,
   ): Promise<PluginHookResult<"agent.open.before">> {
     const { request } = payload;
+    this.giteaUdsServer?.forgetAgent(request.agentId);
     if (request.cwd) {
       this.onKnownRepoDirectory?.(request.cwd);
     }
@@ -3796,11 +4115,40 @@ export class AttributionGuard {
         enabled: true,
       };
       const secrets = this.secretStore.getMemberSecrets(owner.id);
-      const shims = this.gitConfigurator.ensureMemberShims(member, secrets);
       const originHost = request.cwd
         ? await this.gitConfigurator.resolveRepoOriginHost(request.cwd)
         : null;
+      const remoteUrls = request.cwd ? await this.gitConfigurator.listRemoteUrls(request.cwd) : [];
       const platforms = resolveEffectivePlatformCredentials(secrets, member);
+
+      const giteaStrictRepoSlugs: string[] = [];
+      let giteaStrictTargetHost: string | null = null;
+      for (const remoteUrl of remoteUrls) {
+        const host = this.gitConfigurator.extractHostnameFromRemoteUrl(remoteUrl);
+        if (host && this.isMatchingGiteaStrictHost(host)) {
+          if (!giteaStrictTargetHost) {
+            giteaStrictTargetHost = host;
+          }
+          const slug = parseRepoSlugFromRemoteUrl(remoteUrl, host);
+          if (slug && !giteaStrictRepoSlugs.includes(slug)) {
+            giteaStrictRepoSlugs.push(slug);
+          }
+        }
+      }
+      if (!giteaStrictTargetHost && originHost && this.isMatchingGiteaStrictHost(originHost)) {
+        giteaStrictTargetHost = originHost;
+      }
+      const isGiteaStrictWorkspace = Boolean(giteaStrictTargetHost);
+
+      const isOriginConfiguredGiteaHost =
+        Boolean(originHost) &&
+        platforms.some((e) => {
+          if (e.provider !== "gitea") return false;
+          const parsed = parseGiteaEndpoint(
+            this.gitConfigurator.resolveEffectiveGiteaUrl(e.serverUrl, "gitea"),
+          );
+          return parsed?.hostname === originHost;
+        });
 
       nextEnv.TEAM_COLLAB_OWNER_ID = member.id;
       nextEnv.GIT_AUTHOR_NAME = member.name;
@@ -3808,20 +4156,23 @@ export class AttributionGuard {
       nextEnv.GIT_COMMITTER_NAME = member.name;
       nextEnv.GIT_COMMITTER_EMAIL = member.email;
 
-      const matchedSshKeyPath = this.gitConfigurator.resolveSshKeyForHost(
-        member,
-        secrets,
-        originHost,
-      );
-      if (matchedSshKeyPath) {
-        try {
-          nextEnv.GIT_SSH_COMMAND = buildSshCommand(matchedSshKeyPath);
-        } catch {
-          // Ignore invalid sshKeyPath at open time
+      // Never inject GIT_SSH_COMMAND for Gitea workspaces; preserve GitHub-only (and non-Gitea) SSH behavior.
+      if (!isGiteaStrictWorkspace && !isOriginConfiguredGiteaHost) {
+        const matchedSshKeyPath = this.gitConfigurator.resolveSshKeyForHost(
+          member,
+          secrets,
+          originHost,
+        );
+        if (matchedSshKeyPath) {
+          try {
+            nextEnv.GIT_SSH_COMMAND = buildSshCommand(matchedSshKeyPath);
+          } catch {
+            // Ignore invalid sshKeyPath at open time
+          }
         }
       }
 
-      const pickPlatformToken = (provider: "github" | "gitea" | "gitlab") => {
+      const pickPlatformToken = (provider: "github" | "gitlab") => {
         const candidates = platforms.filter((e) => e.provider === provider && Boolean(e.token));
         if (candidates.length === 0) return null;
         if (originHost) {
@@ -3839,21 +4190,7 @@ export class AttributionGuard {
         nextEnv.GITHUB_TOKEN = githubEntry.token;
       }
 
-      const giteaEntry = pickPlatformToken("gitea");
-      if (giteaEntry?.token) {
-        nextEnv.GITEA_TOKEN = giteaEntry.token;
-        const effectiveGiteaUrl = this.gitConfigurator.resolveEffectiveGiteaUrl(
-          giteaEntry.serverUrl,
-          "gitea",
-        );
-        if (effectiveGiteaUrl) {
-          nextEnv.GITEA_INSTANCE_URL = effectiveGiteaUrl;
-        }
-      }
-      if (shims.gtConfigDir) {
-        nextEnv.GITEA_CLI_CONFIG_DIR = shims.gtConfigDir;
-      }
-
+      // Zero plaintext Gitea tokens in Agent env: NEVER inject GITEA_TOKEN, GITEA_INSTANCE_URL, or GITEA_CLI_CONFIG_DIR.
       const gitlabEntry = pickPlatformToken("gitlab");
       if (gitlabEntry?.token) {
         nextEnv.GITLAB_TOKEN = gitlabEntry.token;
@@ -3861,11 +4198,120 @@ export class AttributionGuard {
           this.gitConfigurator.resolveEffectiveGiteaUrl(gitlabEntry.serverUrl, "gitlab") ??
           "https://gitlab.com";
       }
-      const shimDir = shims.cliShimDir ?? shims.teaShimDir;
-      if (shimDir) {
-        const basePath = nextEnv.PATH || process.env.PATH || "";
-        const parts = basePath.split(path.delimiter).filter(Boolean);
-        nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
+
+      if (
+        isGiteaStrictWorkspace &&
+        member.enabled !== false &&
+        member.id !== SYSTEM_BOT_MEMBER_ID
+      ) {
+        const shims = this.gitConfigurator.ensureMemberShims(member, secrets);
+        const shimDir = shims.cliShimDir ?? shims.teaShimDir;
+        if (shimDir) {
+          const basePath = nextEnv.PATH || process.env.PATH || "";
+          const parts = basePath.split(path.delimiter).filter(Boolean);
+          nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
+        }
+        nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
+
+        const effectiveWsId = workspaceId ?? request.workspaceId ?? null;
+        if (this.giteaUdsServer) {
+          const sockPath =
+            this.giteaUdsServer.socketPath ?? (await this.giteaUdsServer.start().catch(() => null));
+          const reg = this.giteaUdsServer.registerSession({
+            agentId: request.agentId,
+            workspaceId: effectiveWsId,
+            workspaceOwnerId: owner.id,
+            actorMemberId: member.id,
+            botId: null,
+            botScope: null,
+            ownerMemberId: owner.id,
+            isScheduledRun: false,
+            ...(giteaStrictRepoSlugs.length > 0 ? { repoSlugs: giteaStrictRepoSlugs } : {}),
+            cwd: request.cwd || null,
+          });
+          const boundSock = reg.socketPath ?? sockPath;
+          if (boundSock) {
+            nextEnv.TEAM_COLLAB_CRED_SOCK = boundSock;
+            nextEnv.TEAM_COLLAB_CRED_IPC_TOKEN = reg.ipcToken;
+          }
+        }
+
+        if (request.purpose !== "history" && !isInternalRequest) {
+          const hubUrlFallback = this.getHubUrl();
+          const primaryRepoSlug = giteaStrictRepoSlugs[0] ?? null;
+          if (
+            typeof member.hubUserId !== "number" ||
+            !Number.isSafeInteger(member.hubUserId) ||
+            member.hubUserId <= 0
+          ) {
+            const prompt = formatGiteaLeaseAuthPrompt({
+              code: "HUB_USER_UNBOUND",
+              memberId: member.id,
+              workspaceOwnerId: owner.id,
+              repoSlug: primaryRepoSlug,
+              targetHost: giteaStrictTargetHost,
+              hubUrl: hubUrlFallback,
+            });
+            nextAppendPrompt = [...(nextAppendPrompt ?? []), prompt.message];
+          } else if (this.hubLeaseBroker && giteaStrictRepoSlugs.length > 0) {
+            const leaseBotId = effectiveWsId?.trim()
+              ? `workspace:${effectiveWsId.trim()}`
+              : `agent:${request.agentId.trim()}`;
+            const resolvePromise = this.hubLeaseBroker
+              .resolveGitLease({
+                botId: leaseBotId,
+                memberUserId: member.hubUserId,
+                hostId: this.getHostId(),
+                repoSlugs: giteaStrictRepoSlugs,
+                purpose: "agent.open.before",
+              })
+              .catch(
+                (): GitLeaseResult => ({
+                  status: "error",
+                  code: "LEASE_RESOLVE_EXCEPTION",
+                }),
+              );
+            const raced = await awaitWithTimeout(resolvePromise, this.gitLeaseOpenTimeoutMs);
+            let authPromptMsg: string | null = null;
+            if (!raced.timedOut) {
+              authPromptMsg = formatGitLeaseResultAuthPrompt({
+                result: raced.value,
+                memberId: member.id,
+                workspaceOwnerId: owner.id,
+                repoSlug: primaryRepoSlug,
+                targetHost: giteaStrictTargetHost!,
+                hubUrlFallback,
+              });
+            } else {
+              const active = this.hubLeaseBroker.getActiveGitLease({
+                memberUserId: member.hubUserId,
+                botId: leaseBotId,
+                ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
+              });
+              if (!active) {
+                const latest = this.hubLeaseBroker.getLatestGitLeaseStatus({
+                  memberUserId: member.hubUserId,
+                  botId: leaseBotId,
+                });
+                const code = mapLatestGitLeaseStatusCode(latest);
+                authPromptMsg = formatGiteaLeaseAuthPrompt({
+                  code,
+                  memberId: member.id,
+                  workspaceOwnerId: owner.id,
+                  repoSlug: primaryRepoSlug,
+                  targetHost: giteaStrictTargetHost,
+                  hubUrl: latest?.hubUrl ?? hubUrlFallback,
+                  approvalId: latest?.approvalId,
+                  expiresAt: latest?.expiresAt,
+                  detail: latest?.message,
+                }).message;
+              }
+            }
+            if (authPromptMsg) {
+              nextAppendPrompt = [...(nextAppendPrompt ?? []), authPromptMsg];
+            }
+          }
+        }
       }
 
       if (
@@ -3995,7 +4441,22 @@ export class AttributionGuard {
       return `forbidden Git config env var(s): ${overrides.forbiddenConfigEnvVars.join(", ")}`;
     }
     if (overrides.forbiddenConfigOverrides && overrides.forbiddenConfigOverrides.length > 0) {
-      return `forbidden Git -c/--config-env override(s): ${overrides.forbiddenConfigOverrides.join(", ")}`;
+      return `forbidden Git/CLI config override(s): ${overrides.forbiddenConfigOverrides.join(", ")}`;
+    }
+    if (overrides.directGiteaCliPaths && overrides.directGiteaCliPaths.length > 0) {
+      const shimsRootRaw = path.resolve(this.secretStore.dataDir, "shims");
+      const shimsRootNorm = normalizeFsPath(shimsRootRaw);
+      const bypassPaths = overrides.directGiteaCliPaths.filter((candidate) => {
+        const resolved = path.resolve(candidate);
+        const normalized = normalizeFsPath(candidate);
+        return (
+          !resolved.startsWith(shimsRootRaw + path.sep) &&
+          !normalized.startsWith(shimsRootNorm + path.sep)
+        );
+      });
+      if (bypassPaths.length > 0) {
+        return `direct Gitea CLI path bypasses shim: ${bypassPaths.join(", ")}`;
+      }
     }
     if (overrides.mutatedConfigKeys && overrides.mutatedConfigKeys.length > 0) {
       return `compound git config mutation with write: ${overrides.mutatedConfigKeys.join(", ")}`;

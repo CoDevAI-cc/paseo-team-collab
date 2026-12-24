@@ -845,8 +845,9 @@ describe("Gitea L1 identity binding, anti-tampering, managed bot guard & Option 
       expect(blockedSched).toMatchObject({ type: "deny" });
       expect(blockedSched?.message).toContain("triggeredByMemberId");
 
-      // C) Team bot interactively triggered by Alice targeting Alice's Gitea worktree -> ALLOWED
-      const allowedAliceBot = await permHook(
+      // C) Team bot interactively triggered by Alice targeting Alice's Gitea worktree:
+      // passes L1 Option A & identity checks, and reaches PR-4 giteaLeaseVerifier -> fail-closed LEASE_MISSING without active Hub lease
+      const leaseCheckedAliceBot = (await permHook(
         {
           agent: {
             id: "ag_bot_alice",
@@ -867,8 +868,9 @@ describe("Gitea L1 identity binding, anti-tampering, managed bot guard & Option 
           },
         },
         { paseo: fakePaseo, signal },
-      );
-      expect(allowedAliceBot).toBeUndefined();
+      )) as { type?: string; message?: string } | undefined;
+      expect(leaseCheckedAliceBot).toMatchObject({ type: "deny" });
+      expect(leaseCheckedAliceBot?.message).toContain("LEASE_MISSING");
 
       // Verify explicit confirmed handoff via RPC records handoff & medium-risk audit event
       const handedRpc = await callRpc(teamCollabWorkspaceAssignRpc, {
