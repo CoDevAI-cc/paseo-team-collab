@@ -2646,6 +2646,7 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
     unreadCount: 0,
     activeThreadCount: 4,
     delegatedRunningCount: 1,
+    pendingEvolutionCount: 4,
     activeTaskCount: 4,
     driftAlertTaskCount: 0,
     pendingConfirmTaskCount: 1,
@@ -2938,6 +2939,7 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
     status: "unread",
     unreadCount: 2,
     activeThreadCount: 2,
+    pendingEvolutionCount: 1,
     unreadThreadCount: 2,
     activeTaskCount: 2,
     driftAlertTaskCount: 0,
@@ -5682,6 +5684,31 @@ export function buildShowcaseBotBrain(botId: string): TeamCollabBotsBrainReadOut
     evolutionProposals:
       summary.bot.id === "release-conductor"
         ? ([
+            {
+              proposalId: "prop-acme-agents-1",
+              botId: "release-conductor",
+              target: "agents",
+              skillId: null,
+              targetPath: null,
+              title: "Require migration check before cutover",
+              rationale: "Two recent staging rollouts missed backward-compatibility verification.",
+              proposedMarkdown: [
+                "# AGENTS.md",
+                "",
+                "- Run storefront smoke test.",
+                "- Verify billing-api DB migrations are backward-compatible.",
+                "- Notify #acme-releases.",
+              ].join("\n"),
+              status: "pending",
+              decisionNote: null,
+              decidedByMemberId: null,
+              createdAt: agoIso(45),
+              decidedAt: null,
+              conflictState: "conflicted",
+              sourceThreadId: "thr-conductor-main",
+              sourceTaskId: "tsk_checkout_cutover",
+              sourceAgentId: "ag-bot-conductor",
+            },
             {
               proposalId: "evo-showcase-skill-1",
               botId: "release-conductor",

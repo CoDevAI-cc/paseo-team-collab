@@ -954,6 +954,7 @@ describe("BotLearningTab PR-3b Evolution Center & Three-Entry Jumps", () => {
       await act(async () => {
         set.forEach((fn) => fn({ key, preventDefault, target: target ?? null }));
       });
+      return preventDefault;
     };
 
     let renderer: TestRenderer.ReactTestRenderer | null = null;
@@ -978,25 +979,292 @@ describe("BotLearningTab PR-3b Evolution Center & Three-Entry Jumps", () => {
       await dispatchKey("k");
       expect(findDirectByTestId(renderer!.root, "bot-learning-detail-p_kb_1")).toHaveLength(1);
 
-      // Ignored when target is an INPUT element
-      await dispatchKey(" ", { tagName: "INPUT" });
+      // Ignored when target is an INPUT element or interactive button/link/role="button"
+      const inputPd = await dispatchKey(" ", { tagName: "INPUT" });
+      expect(inputPd).not.toHaveBeenCalled();
+      const btnPd = await dispatchKey(" ", { tagName: "BUTTON" });
+      expect(btnPd).not.toHaveBeenCalled();
+      const roleBtnPd = await dispatchKey(" ", {
+        tagName: "DIV",
+        closest: (sel: string) => (sel.includes('[role="button"]') ? {} : null),
+      });
+      expect(roleBtnPd).not.toHaveBeenCalled();
       expect(findDirectByTestId(renderer!.root, "bot-learning-batch-bar")).toHaveLength(0);
 
-      // Space toggles checkbox selection
-      await dispatchKey(" ");
+      // Space toggles checkbox selection when target is non-interactive
+      const spacePd = await dispatchKey(" ");
+      expect(spacePd).toHaveBeenCalled();
       expect(findDirectByTestId(renderer!.root, "bot-learning-batch-bar")).toHaveLength(1);
 
-      // e enters Edit mode
+      // e enters Edit mode; empty draft blocks 'a' shortcut
       await dispatchKey("e");
       expect(findDirectByTestId(renderer!.root, "bot-learning-editor-input")).toHaveLength(1);
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-editor-input")[0]!.props.onChangeText(
+          "   ",
+        );
+      });
+      await dispatchKey("a");
+      expect(resolveCalls).toHaveLength(0);
 
-      // a triggers accept
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-editor-input")[0]!.props.onChangeText(
+          "edited a",
+        );
+      });
+
+      // a triggers accept when non-empty
       await dispatchKey("a");
       expect(resolveCalls).toHaveLength(1);
       expect(resolveCalls[0]!.proposalId).toBe("p_kb_1");
+      expect(resolveCalls[0]!.editedMarkdown).toBe("edited a");
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
+    }
+  });
+
+  it("handles M1-M3 & M5: partial host failure with reload-before-unlock, legacy batchAccept failure surfacing, stale conflictOverride pruning, and batch supersede confirm modal", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+
+    const batchDecideCalls: Array<{ hostId: string; input: Record<string, unknown> }> = [];
+    let reloadGate: (() => void) | null = null;
+    let m4ListCount = 0;
+    let conflictResolvedOnServer = false;
+
+    const regM4 = registerTeamCollabHost(
+      makeBaseHostEntry("m4", {
+        listPendingBotEvolutions: async () => {
+          m4ListCount += 1;
+          if (reloadGate) {
+            await new Promise<void>((resolve) => {
+              const release = reloadGate!;
+              reloadGate = null;
+              // Allow test to inspect busy state before reload completes
+              setTimeout(() => {
+                release();
+                resolve();
+              }, 20);
+            });
+          }
+          return {
+            hostId: "m4",
+            items: [
+              {
+                proposalId: "p_m4_1",
+                botId: "alpha",
+                botName: "Alpha Bot",
+                target: "knowledge",
+                skillId: null,
+                targetPath: "knowledge/m4.md",
+                relPath: "knowledge/m4.md",
+                title: "M4 Fact",
+                rationale: "R",
+                createdAt: "2026-12-21T03:00:00.000Z",
+                riskTier: "low",
+                currentMarkdown: conflictResolvedOnServer ? "fresh disk" : "base disk",
+                proposedMarkdown: "m4 body",
+                canEdit: true,
+                conflictState: conflictResolvedOnServer ? "clean" : "clean",
+                currentContentSha256: conflictResolvedOnServer ? "sha-fresh" : "sha-base",
+              },
+            ],
+          };
+        },
+        resolveBotEvolution: async (input) => {
+          if (!conflictResolvedOnServer) {
+            // Simulate CAS conflict discovered mid-flight, then resolved on next poll
+            conflictResolvedOnServer = true;
+            return {
+              ok: false,
+              proposal: {
+                proposalId: input.proposalId,
+                botId: input.botId,
+                target: "knowledge",
+                skillId: null,
+                title: "M4 Fact",
+                rationale: "R",
+                proposedMarkdown: "m4 body",
+                status: "pending",
+                decisionNote: null,
+                decidedByMemberId: null,
+                createdAt: "2026-12-21T03:00:00.000Z",
+                decidedAt: null,
+                conflictState: "conflicted",
+              },
+              proposals: [],
+              conflict: {
+                proposalId: input.proposalId,
+                botId: input.botId,
+                relPath: "knowledge/m4.md",
+                reason: "baseline_mismatch",
+                baseExisted: true,
+                baseContentSha256: "sha-base",
+                currentExisted: true,
+                currentSha256: "sha-conflict-tmp",
+                currentMarkdown: "concurrent disk",
+              },
+            };
+          }
+          return {
+            ok: true,
+            proposal: {
+              proposalId: input.proposalId,
+              botId: input.botId,
+              target: "knowledge",
+              skillId: null,
+              title: "M4 Fact",
+              rationale: "R",
+              proposedMarkdown: "m4 body",
+              status: "accepted",
+              decisionNote: null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            },
+            proposals: [],
+          };
+        },
+        batchDecideBotEvolutions: async (input) => {
+          batchDecideCalls.push({
+            hostId: "m4",
+            input: input as unknown as Record<string, unknown>,
+          });
+          return {
+            ok: true,
+            decided: input.items.map((entry) => ({
+              proposalId: entry.proposalId,
+              botId: entry.botId ?? "alpha",
+              target: "knowledge" as const,
+              skillId: null,
+              title: "M4 Fact",
+              rationale: "R",
+              proposedMarkdown: "m4 body",
+              status: decisionToStatus(input.decision),
+              decisionNote: input.decisionNote ?? null,
+              decidedByMemberId: input.actorMemberId,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              decidedAt: "2026-12-21T04:00:00.000Z",
+            })),
+            conflicts: [],
+          };
+        },
+      }),
+    );
+
+    const regDev = registerTeamCollabHost(
+      makeBaseHostEntry("ez-dev1", {
+        listPendingBotEvolutions: async () => ({
+          hostId: "ez-dev1",
+          items: [
+            {
+              proposalId: "p_dev_fail",
+              botId: "beta",
+              botName: "Beta Bot",
+              target: "knowledge",
+              skillId: null,
+              targetPath: "knowledge/dev.md",
+              relPath: "knowledge/dev.md",
+              title: "Dev Fact",
+              rationale: "R",
+              createdAt: "2026-12-21T02:00:00.000Z",
+              riskTier: "low",
+              currentMarkdown: "",
+              proposedMarkdown: "dev body",
+              canEdit: true,
+              conflictState: "clean",
+              currentContentSha256: "",
+            },
+          ],
+        }),
+        // Legacy fallback returning partial acceptance failure (M2)
+        batchAcceptBotEvolutions: async () => ({
+          ok: false,
+          accepted: [],
+          proposals: [],
+        }),
+      }),
+    );
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotLearningTab
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" }}
+            layout={{ compact: false, platform: "ios" }}
+            params={{}}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      // M3: CAS conflict override returned by resolveBotEvolution is automatically pruned once reload sees clean state + newer SHA
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-detail-accept-btn",
+        )[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(toastMocks.error).toHaveBeenCalled();
+      expect(findDirectByTestId(renderer!.root, "bot-learning-conflict-banner")).toHaveLength(0);
+
+      // M5: Batch supersede requires modal confirmation and forwards optional note
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_m4_1")[0]!.props.onPress();
+      });
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-batch-supersede-btn")[0]!.props.onPress();
+      });
+      expect(findDirectByTestId(renderer!.root, "bot-learning-batch-supersede-modal")).toHaveLength(
+        1,
+      );
+      expect(batchDecideCalls).toHaveLength(0);
+
+      await act(async () => {
+        findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-supersede-note-input",
+        )[0]!.props.onChangeText("Replaced by v2");
+      });
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-supersede-confirm-btn",
+        )[0]!.props.onPress();
+      });
+      expect(batchDecideCalls).toHaveLength(1);
+      expect(batchDecideCalls[0]!.input.decision).toBe("supersede");
+      expect(batchDecideCalls[0]!.input.decisionNote).toBe("Replaced by v2");
+
+      // M1 + M2: Select across m4 (succeeds) and ez-dev1 (legacy batchAccept returns ok:false), verify reload runs & error surfaces
+      toastMocks.error.mockClear();
+      let reloadFinished = false;
+      reloadGate = () => {
+        reloadFinished = true;
+      };
+      const prevM4Count = m4ListCount;
+      await act(async () => {
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_m4_1")[0]!.props.onPress();
+        findDirectByTestId(renderer!.root, "bot-learning-select-p_dev_fail")[0]!.props.onPress();
+      });
+      await act(async () => {
+        await findDirectByTestId(
+          renderer!.root,
+          "bot-learning-batch-accept-btn",
+        )[0]!.props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(reloadFinished).toBe(true);
+      expect(m4ListCount).toBeGreaterThan(prevM4Count);
+      expect(toastMocks.error).toHaveBeenCalled();
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      regM4.dispose();
+      regDev.dispose();
     }
   });
 
