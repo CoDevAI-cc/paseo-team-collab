@@ -104,40 +104,6 @@ export const RoutingPresetSchema = z
   .overwrite((preset) => normalizeRoutingPresetDefaults(preset));
 export type RoutingPreset = z.infer<typeof RoutingPresetSchema>;
 
-const LEGACY_REVIEW_PREFERRED_MODELS = ["pi/custom/glm-5.4"] as const;
-const LEGACY_REVIEW_FALLBACK_CHAIN: readonly RoutingFallbackCandidate[] = [
-  { provider: "gemini-4-neon", strategy: "peer_first" },
-];
-const LEGACY_REVIEW_DISALLOWED_FALLBACKS = ["orchestrator-neon"] as const;
-
-function matchesStringTuple(
-  actual: readonly string[] | undefined,
-  expected: readonly string[],
-): boolean {
-  return (
-    Array.isArray(actual) &&
-    actual.length === expected.length &&
-    actual.every((value, idx) => value === expected[idx])
-  );
-}
-
-function matchesLegacyReviewFallbackChain(
-  actual: readonly RoutingFallbackCandidate[] | undefined,
-): boolean {
-  return (
-    Array.isArray(actual) &&
-    actual.length === LEGACY_REVIEW_FALLBACK_CHAIN.length &&
-    actual.every((cand, idx) => {
-      const exp = LEGACY_REVIEW_FALLBACK_CHAIN[idx]!;
-      return (
-        cand.provider === exp.provider &&
-        cand.strategy === exp.strategy &&
-        cand.thinkingOptionId === undefined
-      );
-    })
-  );
-}
-
 function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
   const defaultPreset = DEFAULT_ROUTING_PRESETS[preset.id];
   if (!defaultPreset) {
@@ -148,7 +114,7 @@ function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
     };
   }
 
-  const isUntouchedLegacyV0Review =
+  const isUntouchedLegacyReview =
     preset.id === "review" &&
     (preset.firstByteTimeoutSec === undefined || preset.firstByteTimeoutSec === 60) &&
     preset.primary === undefined &&
@@ -156,17 +122,6 @@ function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
     preset.maxToolCalls === undefined &&
     preset.disallowedFallbacks === undefined &&
     (!preset.fallbackChain || preset.fallbackChain.length === 0);
-
-  const isUntouchedLegacyV1Review =
-    preset.id === "review" &&
-    preset.primary === undefined &&
-    (preset.firstByteTimeoutSec === undefined || preset.firstByteTimeoutSec === 45) &&
-    (preset.maxToolCalls === undefined || preset.maxToolCalls === 25) &&
-    matchesStringTuple(preset.preferredModels, LEGACY_REVIEW_PREFERRED_MODELS) &&
-    matchesLegacyReviewFallbackChain(preset.fallbackChain) &&
-    matchesStringTuple(preset.disallowedFallbacks, LEGACY_REVIEW_DISALLOWED_FALLBACKS);
-
-  const isUntouchedLegacyReview = isUntouchedLegacyV0Review || isUntouchedLegacyV1Review;
 
   const firstByteTimeoutSec = isUntouchedLegacyReview
     ? defaultPreset.firstByteTimeoutSec
@@ -177,26 +132,16 @@ function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
     : preset.fallbackChain;
 
   let preferredModels = preset.preferredModels;
-  if (
-    isUntouchedLegacyV1Review ||
-    (preferredModels === undefined && defaultPreset.preferredModels)
-  ) {
-    preferredModels = defaultPreset.preferredModels
-      ? [...defaultPreset.preferredModels]
-      : undefined;
+  if (preferredModels === undefined && defaultPreset.preferredModels) {
+    preferredModels = [...defaultPreset.preferredModels];
   }
 
   const maxToolCalls =
     preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset.maxToolCalls;
 
   let disallowedFallbacks = preset.disallowedFallbacks;
-  if (
-    isUntouchedLegacyV1Review ||
-    (disallowedFallbacks === undefined && defaultPreset.disallowedFallbacks)
-  ) {
-    disallowedFallbacks = defaultPreset.disallowedFallbacks
-      ? [...defaultPreset.disallowedFallbacks]
-      : undefined;
+  if (disallowedFallbacks === undefined && defaultPreset.disallowedFallbacks) {
+    disallowedFallbacks = [...defaultPreset.disallowedFallbacks];
   }
 
   return {
@@ -238,13 +183,9 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     review: {
       id: "review",
       tier: "review",
-      preferredModels: ["glm-acp-agent/glm-5.4", "pi/custom/glm-5.4"],
-      fallbackChain: [
-        { provider: "pi/custom/glm-5.4", strategy: "peer_first" },
-        { provider: "antigravity/claude-sonnet-5-5", strategy: "peer_first" },
-        { provider: "gemini-4-neon", strategy: "peer_first" },
-      ],
-      disallowedFallbacks: ["orchestrator-neon", "gemini-pro-orchestrator"],
+      preferredModels: ["pi/custom/glm-5.4"],
+      fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+      disallowedFallbacks: ["orchestrator-neon"],
       readonly: true,
       leaf: true,
       requiredCaps: [],
@@ -255,7 +196,7 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     impl: {
       id: "impl",
       tier: "standard",
-      preferredModels: ["gemini-helium"],
+      preferredModels: ["gemini-4-hydrogen"],
       fallbackChain: [],
       readonly: false,
       leaf: true,

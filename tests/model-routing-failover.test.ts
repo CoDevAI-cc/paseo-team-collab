@@ -1599,7 +1599,6 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       {
         provider: "antigravity",
         models: [
-          { id: "gemini-helium" },
           { id: "gemini-4-hydrogen" },
           { id: "gemini-4-neon" },
           { id: "gemini-pro-orchestrator-neon" },
@@ -1621,39 +1620,20 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     const implRes = await router.resolve({ bot, paseo: multiPaseo, profile: "impl" });
     expect(implRes.ok).toBe(true);
     if (implRes.ok) {
-      expect(implRes.decision.actualProvider).toBe("antigravity/gemini-helium");
+      expect(implRes.decision.actualProvider).toBe("antigravity/gemini-4-hydrogen");
     }
 
     const reviewRes = await router.resolve({
       bot,
       paseo: multiPaseo,
       profile: "review",
-      producerProvider: "antigravity/gemini-helium",
+      producerProvider: "antigravity/gemini-4-hydrogen",
     });
     expect(reviewRes.ok).toBe(true);
     if (reviewRes.ok) {
       expect(reviewRes.decision.actualProvider).toBe("pi/custom/glm-5.4");
       expect(reviewRes.firstByteTimeoutSec).toBe(45);
       expect(reviewRes.decision.maxToolCalls).toBe(25);
-    }
-
-    const glmAcpPaseo = makeMultiProviderSnapshot([
-      { provider: "glm-acp-agent", models: [{ id: "glm-5.4" }], modes: [] },
-      { provider: "pi", models: [{ id: "custom/glm-5.4" }], modes: [] },
-      {
-        provider: "antigravity",
-        models: [{ id: "gemini-helium" }, { id: "claude-sonnet-5-5" }, { id: "gemini-4-neon" }],
-      },
-    ]);
-    const reviewGlmAcpRes = await router.resolve({
-      bot,
-      paseo: glmAcpPaseo,
-      profile: "review",
-      producerProvider: "antigravity/gemini-helium",
-    });
-    expect(reviewGlmAcpRes.ok).toBe(true);
-    if (reviewGlmAcpRes.ok) {
-      expect(reviewGlmAcpRes.decision.actualProvider).toBe("glm-acp-agent/glm-5.4");
     }
 
     // 2. Plan ultimate fallback allows orchestrator-neon only when other candidates are unavailable
@@ -1675,7 +1655,7 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       expect(planUltimateFallback.decision.actualProvider).toContain("orchestrator-neon");
     }
 
-    // 3. Review explicitly forbids selecting or falling back to orchestrator-neon or gemini-pro-orchestrator
+    // 3. Review explicitly forbids selecting or falling back to orchestrator-neon
     const reviewNoOrchestrator = await router.resolve({
       bot: makeBotDefinition({
         id: "rev-only-bot",
@@ -1688,22 +1668,6 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       producerProvider: "claude/sonnet",
     });
     expect(reviewNoOrchestrator.ok).toBe(false);
-
-    const onlyGeminiProOrchestratorPaseo = makeMultiProviderSnapshot([
-      { provider: "antigravity", models: [{ id: "gemini-pro-orchestrator" }] },
-    ]);
-    const reviewNoGeminiProOrchestrator = await router.resolve({
-      bot: makeBotDefinition({
-        id: "rev-only-gemini-pro-orch-bot",
-        ownerMemberId: "alex",
-        provider: undefined,
-        model: undefined,
-      }),
-      paseo: onlyGeminiProOrchestratorPaseo,
-      profile: "review",
-      producerProvider: "claude/sonnet",
-    });
-    expect(reviewNoGeminiProOrchestrator.ok).toBe(false);
 
     // 4. pi concurrency breaker skips pi when in-flight >= 2 and routes to gemini-4-neon, then restores on release
     let seq = 0;

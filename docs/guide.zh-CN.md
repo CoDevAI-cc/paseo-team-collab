@@ -223,7 +223,7 @@
 | `scheduled` | `fast`     | 否         | 是                 | 否                 | —                            |
 | `peak`      | `max`      | 否         | 是                 | 否                 | —                            |
 
-内置默认分层偏好（在宿主 `catalog` 或 `primary` 未显式覆盖时生效）：`plan`/`architect` 默认偏好 `gemini-4-neon`（仅终极 fallback 允许回退 `orchestrator-neon`）；`impl` 默认偏好 `gemini-helium`；`review` 首选 `glm-acp-agent/glm-5.4`、次选 `pi/custom/glm-5.4`（`firstByteTimeoutSec: 45s`、`maxToolCalls: 25`、`fallbackChain` 依次指向 `pi/custom/glm-5.4` -> `antigravity/claude-sonnet-5-5` -> `gemini-4-neon`，且显式禁止回退 `orchestrator-neon` 与 `gemini-pro-orchestrator`）。
+内置默认分层偏好（在宿主 `catalog` 或 `primary` 未显式覆盖时生效）：`plan`/`architect` 默认偏好 `gemini-4-neon`（仅终极 fallback 允许回退 `orchestrator-neon`）；`impl` 默认偏好 `gemini-4-hydrogen`；`review` 首选 `pi/custom/glm-5.4`（`firstByteTimeoutSec: 45s`、`maxToolCalls: 25`、`fallbackChain` 指向 `gemini-4-neon`，且显式禁止回退 `orchestrator-neon`）。
 
 ### 9.3 熔断、首字节超时与跨 Provider 延续会话
 

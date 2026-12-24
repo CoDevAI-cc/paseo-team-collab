@@ -7085,7 +7085,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
               provider: "antigravity",
               enabled: true,
               status: "available",
-              models: [{ id: "gemini-helium" }, { id: "gemini-4-neon" }],
+              models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-4-neon" }],
               modes: [{ id: "auto", isUnattended: true }],
             },
             {
@@ -7150,14 +7150,14 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     });
     expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4"]);
 
-    // 3. hop 0 failure -> hop > 0 still fails over to impl default (gemini-helium), not locked
+    // 3. hop 0 failure -> hop > 0 still fails over to impl default (gemini-4-hydrogen), not locked
     createdProviders.length = 0;
     failFirstExplicit = true;
     await routedRuntime.createThread(
       { botId: bot.id, title: "Manual Failover", actorMemberId: "jerry" },
       mockPaseo,
     );
-    expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4", "antigravity/gemini-helium"]);
+    expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4", "antigravity/gemini-4-hydrogen"]);
 
     // 4. scheduled / background still route via trigger-source preset (not forced explicit)
     const resolveSpy = vi.spyOn(router, "resolve");
@@ -7201,7 +7201,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       mockPaseo,
     );
     expect(resolveSpy.mock.calls[0]?.[0].explicitProvider).toBeUndefined();
-    expect(createdProviders).toEqual(["antigravity/gemini-helium"]);
+    expect(createdProviders).toEqual(["antigravity/gemini-4-hydrogen"]);
 
     resolveSpy.mockRestore();
     failover.dispose();

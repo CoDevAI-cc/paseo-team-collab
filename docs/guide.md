@@ -226,7 +226,7 @@ Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.d
 | `scheduled` | `fast`     | No               | Yes  | No            | —                               |
 | `peak`      | `max`      | No               | Yes  | No            | —                               |
 
-Built-in tier preferences (when not overridden by host `catalog` or `primary`): `plan`/`architect` prefer `gemini-4-neon` (allowing `orchestrator-neon` only as ultimate fallback), `impl` prefers `gemini-helium`, and `review` prefers `glm-acp-agent/glm-5.4` then `pi/custom/glm-5.4` with `firstByteTimeoutSec: 45s`, `maxToolCalls: 25`, `fallbackChain` to `pi/custom/glm-5.4` -> `antigravity/claude-sonnet-5-5` -> `gemini-4-neon`, and `disallowedFallbacks: ["orchestrator-neon", "gemini-pro-orchestrator"]`.
+Built-in tier preferences (when not overridden by host `catalog` or `primary`): `plan`/`architect` prefer `gemini-4-neon` (allowing `orchestrator-neon` only as ultimate fallback), `impl` prefers `gemini-4-hydrogen`, and `review` prefers `pi/custom/glm-5.4` with `firstByteTimeoutSec: 45s`, `maxToolCalls: 25`, `fallbackChain` to `gemini-4-neon`, and `disallowedFallbacks: ["orchestrator-neon"]`.
 
 ### 9.3 Circuit Breaker, First-Byte Timeout, and Cross-Provider Rollover
 
