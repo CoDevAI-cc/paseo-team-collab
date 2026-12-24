@@ -17,6 +17,6 @@
 
 ## PR-3c：历史筛选、一键回滚 UI、文档与归档（后续 PR）
 
-- [ ] 在 `client/` 接入 `evolution_list_history` 与 `evolution_rollback` 历史筛选抽屉与一键快照回滚 UI。
-- [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`。
-- [ ] 完成全链路回归并执行 `openspec archive evolution-review-productization`。
+- [x] 在 `client/` 接入 `evolution_list_history` 与 `evolution_rollback` 历史筛选抽屉与一键快照回滚 UI。
+- [x] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`。
+- [x] 完成全链路回归并执行 `openspec archive evolution-review-productization`。
