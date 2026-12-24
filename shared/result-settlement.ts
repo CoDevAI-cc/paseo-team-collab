@@ -10,7 +10,7 @@ export const OVERFLOW_DIR_NAME = "result-overflow";
 export const SAFE_OVERFLOW_FILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.md$/;
 
 const OVERFLOW_POINTER_RE =
-  /\.\.\.\[truncated(?:\s+\((\d+)\s+chars\))?\s*·\s*full output:\s*result-overflow\/([^\]\s]+)\]/;
+  /\.\.\.\[truncated(?:\s+\((\d+)\s+chars\))?\s*·\s*full output:\s*result-overflow\/([^\]\s]+)\]\s*$/;
 
 const DEFAULT_TRUNCATED_SUFFIX = "\n...[truncated]";
 const DEGRADED_TRUNCATED_SUFFIX = "\n...[truncated; overflow unavailable]";
@@ -173,6 +173,21 @@ export function parseOverflowPointer(
   };
 }
 
+function sliceUtf16Safe(text: string, maxLen: number): string {
+  if (maxLen <= 0) {
+    return "";
+  }
+  if (text.length <= maxLen) {
+    return text;
+  }
+  const sliced = text.slice(0, maxLen);
+  const lastCode = sliced.charCodeAt(sliced.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
+}
+
 /**
  * Redacts secrets on the full text before any Markdown stripping, whitespace
  * collapsing, truncation, or overflow pointer attachment.
@@ -212,9 +227,9 @@ export function settleResultText(
     }
     const pointer = options.overflowPointer;
     if (pointer.length >= limit) {
-      return pointer.slice(0, limit);
+      return sliceUtf16Safe(pointer, limit);
     }
-    return `${cleaned.slice(0, limit - pointer.length)}${pointer}`;
+    return `${sliceUtf16Safe(cleaned, limit - pointer.length)}${pointer}`;
   }
 
   if (defaults.unit === "codePoints") {
@@ -227,17 +242,17 @@ export function settleResultText(
 
   if (options.overflowDegraded) {
     if (DEGRADED_TRUNCATED_SUFFIX.length >= limit) {
-      return cleaned.slice(0, limit);
+      return sliceUtf16Safe(cleaned, limit);
     }
-    return `${cleaned.slice(0, limit - DEGRADED_TRUNCATED_SUFFIX.length)}${DEGRADED_TRUNCATED_SUFFIX}`;
+    return `${sliceUtf16Safe(cleaned, limit - DEGRADED_TRUNCATED_SUFFIX.length)}${DEGRADED_TRUNCATED_SUFFIX}`;
   }
 
   if (defaults.appendTruncatedMarker) {
     if (DEFAULT_TRUNCATED_SUFFIX.length >= limit) {
-      return cleaned.slice(0, limit);
+      return sliceUtf16Safe(cleaned, limit);
     }
-    return `${cleaned.slice(0, limit - DEFAULT_TRUNCATED_SUFFIX.length)}${DEFAULT_TRUNCATED_SUFFIX}`;
+    return `${sliceUtf16Safe(cleaned, limit - DEFAULT_TRUNCATED_SUFFIX.length)}${DEFAULT_TRUNCATED_SUFFIX}`;
   }
 
-  return cleaned.slice(0, limit);
+  return sliceUtf16Safe(cleaned, limit);
 }

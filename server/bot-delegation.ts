@@ -282,8 +282,8 @@ export class BotDelegationCoordinator {
     if (this.overflowDirOverride?.trim()) {
       return this.overflowDirOverride.trim();
     }
-    const botsRootDir = (this.botStore as { botsRootDir?: unknown }).botsRootDir;
-    if (typeof botsRootDir === "string" && botsRootDir.trim()) {
+    const botsRootDir = this.botStore.botsRootDir;
+    if (botsRootDir && botsRootDir.trim()) {
       return resolveResultOverflowDir(botsRootDir.trim());
     }
     return null;

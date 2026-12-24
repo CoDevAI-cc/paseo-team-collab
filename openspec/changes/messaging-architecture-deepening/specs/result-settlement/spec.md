@@ -22,7 +22,7 @@ Collapse scattered result-summary precedence rules, redaction steps, and hardcod
 
 ### Requirement: Centralized Named Surface Limits and Markdown Preservation
 
-All result-summary length caps across `shared/turn-classifier.ts`, `server/bot-runtime.ts`, `server/bot-delegation.ts`, and `server/bot-memory.ts` SHALL reference `RESULT_SURFACE_LIMITS` exported from `shared/result-settlement.ts` rather than inline numeric literals (`240`/`6000`/`2000`/`1200`/`140`). Non-preview surfaces (`delegationSummary`, `dispatchRecordSummary`, `dispatchCallbackSummary`) SHALL preserve Markdown formatting.
+Result-summary caps across the settlement pipeline SHALL use `RESULT_SURFACE_LIMITS` instead of inline literals (`240`/`6000`/`2000`/`1200`/`140`). To avoid ESM circular TDZ, `TURN_PREVIEW_LIMIT = 240` lives in `shared/turn-classifier.ts`, is re-exported as `RESULT_SURFACE_LIMITS.turnPreview`, and is consumed via equivalent `sanitizeTextPreview`. Non-preview surfaces SHALL preserve Markdown.
 
 #### Scenario: Compact preview stays 240 plain-text while delegation and dispatch preserve Markdown
 

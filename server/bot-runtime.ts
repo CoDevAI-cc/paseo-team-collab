@@ -2686,7 +2686,10 @@ export class BotRuntime {
     const delegationActivities: BotInboxActivityItem[] = delegations.map((del) => {
       const botName = botById.get(del.botId)?.name ?? del.botId;
       const activeIds = activeThreadIdSetByBot.get(del.botId);
-      const summaryText = (del.resultSummary?.trim() || del.taskSummary).slice(0, 240);
+      const summaryText =
+        settleResultText(del.resultSummary?.trim() || del.taskSummary, {
+          surface: "triggerEventSummary",
+        }) ?? "";
       return {
         id: del.delegationId,
         botId: del.botId,
@@ -6756,7 +6759,7 @@ export class BotRuntime {
             eventKind: "updated",
             actorKind: "system",
             actorId: `bot:${bot.id}`,
-            summary: headline.slice(0, 400),
+            summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
             detailJson,
             createdAt: nowIso,
           });
@@ -7296,7 +7299,7 @@ export class BotRuntime {
               eventKind: "updated",
               actorKind: "system",
               actorId: `bot:${bot.id}`,
-              summary: headline.slice(0, 400),
+              summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
               detailJson,
               createdAt: nowIso,
             });
@@ -7652,7 +7655,7 @@ export class BotRuntime {
             eventKind: "updated",
             actorKind: "system",
             actorId: `bot:${bot.id}`,
-            summary: headline.slice(0, 400),
+            summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
             detailJson,
             createdAt: nowIso,
           });
@@ -8491,7 +8494,7 @@ export class BotRuntime {
             source: "event",
             triggerId,
             status: "failed",
-            summary: errMsg.slice(0, 240),
+            summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
             ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
             createdAt: nowIso,
           },
@@ -8514,7 +8517,10 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "queued",
-          summary: `Dispatched agent ${dispatch.targetAgentId} closed/archived`.slice(0, 240),
+          summary:
+            settleResultText(`Dispatched agent ${dispatch.targetAgentId} closed/archived`, {
+              surface: "triggerEventSummary",
+            }) ?? "",
           threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
@@ -8528,7 +8534,7 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "failed",
-          summary: errMsg.slice(0, 240),
+          summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
           threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,

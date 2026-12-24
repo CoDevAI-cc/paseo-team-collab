@@ -19,6 +19,8 @@
 - [x] 新增定向单测覆盖优先级、Markdown 保留、全量脱敏、溢出往返、路径穿越、降级与 `v15` 零变更断言
 - [x] 通过完整验证门禁（`typecheck`、`lint`、`format:check`、`test:agent`、`vite build`、`pack:check`）
 
+> 范围外后续跟进项（Wave 2）：`server/bot-scheduler.ts:982,1136,1170` 与 `server/bot-notifier.ts:381` 存在未脱敏 `.slice(0, 240|400)`，留待 Wave 2 一并收拢（PR-A 不改动这两个文件）。
+
 ## Wave 2 PR-B — `#2` Callback delivery outbox（v15 -> v16 高危迁移）
 
 - [ ] 设计并评审 `v15 -> v16` 迁移方案与回滚脚本（**合入前停下请示人工确认并备份实库**）

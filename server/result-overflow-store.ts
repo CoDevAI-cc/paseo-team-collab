@@ -81,7 +81,11 @@ export function writeResultOverflow(params: {
     fs.chmodSync(tmpPath, 0o600);
     fs.renameSync(tmpPath, filePath);
     tmpPath = null;
-    fs.chmodSync(filePath, 0o600);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Temp file was already created and chmod'd to 0o600 before rename.
+    }
 
     return {
       ok: true,
@@ -129,14 +133,25 @@ export function readResultOverflow(overflowDir: string, pointerOrFileName: strin
     return null;
   }
 
+  let fd: number | null = null;
   try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(filePath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
       return null;
     }
-    return fs.readFileSync(filePath, "utf8");
+    return fs.readFileSync(fd, "utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
 }
 

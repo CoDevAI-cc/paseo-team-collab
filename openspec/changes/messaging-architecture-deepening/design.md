@@ -58,30 +58,31 @@ flowchart LR
   - 无指针截断时追加 `...[truncated]`（`overflowDegraded: true` 时为 `...[truncated; overflow unavailable]`），总长同样 `<= maxChars`。
 - 导出溢出指针编解码：`formatOverflowPointer`、`parseOverflowPointer`、`OVERFLOW_DIR_NAME`（`"result-overflow"`）。
   - 指针格式：`\n\n...[truncated (${originalChars} chars) · full output: result-overflow/${fileName}]`
-  - `fileName` 严格匹配 `/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.md$/`，禁止 `..`、`/`、`\`、前导 `.` 与控制字符。
+  - `parseOverflowPointer` 使用尾部锚定正则（`\]\s*$`），防止正文中的诱饵指针劫持解析；`fileName` 严格匹配 `/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.md$/`，禁止 `..`、`/`、`\`、前导 `.` 与控制字符。
+  - UTF-16 截断边界剔除孤立高代理（`0xD800..0xDBFF`），避免切碎 emoji。
 
 2. `server/result-overflow-store.ts`（薄 server 存储适配层）
    - `resolveResultOverflowDir(botsRootDir)`：返回 `path.join(botsRootDir, "result-overflow")`，不硬编码 live HOME，测试环境通过临时 `dataDir` 天然隔离。
    - `buildSafeOverflowFileName(scopeKey, redactedContent)`：将 `scopeKey` 清洗为 `[a-zA-Z0-9_-]{1,64}`，拼接内容 SHA-256 前 8 位十六进制（`${safeKey}-${hash8}.md`），防穿越并避免重试互相覆盖。
    - `writeResultOverflow({ overflowDir, scopeKey, content })`：先创建目录（`mode: 0o700` 并 `chmodSync`），校验解析路径严格位于 `overflowDir` 内，经临时文件写盘（`mode: 0o600`）后原子 `renameSync`。任何错误返回 `{ ok: false, error }`，不抛异常。
-   - `readResultOverflow(overflowDir, pointerOrFileName)`：接受完整截断文本或文件名，校验正则、目录边界和 `lstatSync` 非符号链接后读取 UTF-8 正文；非法或缺失返回 `null`。
+   - `readResultOverflow(overflowDir, pointerOrFileName)`：接受完整截断文本或文件名，校验正则与目录边界后使用 `openSync(..., O_RDONLY | O_NOFOLLOW)` + `fstatSync(fd)`（验证普通文件）+ `readFileSync(fd, "utf8")` 读取，消除 `lstat -> read` TOCTOU；非法或缺失返回 `null`。
    - `settleDelegationResultWithOverflow({ raw, scopeKey, overflowDir, maxChars })`：统一入口。对完整文本仅执行一次 `redactSecrets`；未超限直接返回；超限时尝试落盘并附加指针；落盘失败返回降级截断文本与 `overflowDegraded: true`。返回同时包含 `fullRedacted` 供委派终态在截断前解析 `VERDICT:` 行。
 
 ### 3.2 五处调用点收拢映射
 
-| 文件                        | 原问题                                                       | 改造后                                                                                                                                                                    |
-| :-------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `shared/turn-classifier.ts` | 裸数字 `240`，被上游误当完整正文                             | 使用 `settleResultText(finalAssistantText, { surface: "turnPreview" })`                                                                                                   |
-| `index.server.ts`           | `4711`/`4760` 反转写成 `resultSummary \|\| assistantText`    | 4 处全部改为 `resolveResultText(artifacts)`（`assistantText` 严格优先）                                                                                                   |
-| `server/bot-runtime.ts`     | 裸数字 `1200` / `240` / `400`                                | 统一调用 `settleResultText` 对应 surface（回调保留 Markdown、触发摘要单行）                                                                                               |
-| `server/bot-delegation.ts`  | 裸数字 `6000` / `140` / `1200`、超长无落盘、截断后丢 Verdict | 终态/暂存/失败/sweep 走 `settleDelegationResultWithOverflow`；先从 `fullRedacted` 解析 `VERDICT:`；列表用 `delegationListSnippet`；Plan Gate 用 `dispatchCallbackSummary` |
-| `server/bot-memory.ts`      | `updateBotDispatchStatus` 裸数字 `2000` 且未脱敏             | 使用 `settleResultText(patch.resultSummary, { surface: "dispatchRecordSummary" })`                                                                                        |
+| 文件                        | 原问题                                                       | 改造后                                                                                                                                                                                                                                                                                         |
+| :-------------------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shared/turn-classifier.ts` | 裸数字 `240`，被上游误当完整正文                             | 导出 `TURN_PREVIEW_LIMIT = 240` 被 `RESULT_SURFACE_LIMITS.turnPreview` 再导出（避免 ESM 循环依赖 TDZ）；`extractTurnArtifacts` 保留等价的 `sanitizeTextPreview(finalAssistantText, TURN_PREVIEW_LIMIT, { stripMarkdown: true })`（行为同 `settleResultText(..., { surface: "turnPreview" })`） |
+| `index.server.ts`           | `4711`/`4760` 反转写成 `resultSummary \|\| assistantText`    | 4 处全部改为 `resolveResultText(artifacts)`（`assistantText` 严格优先）                                                                                                                                                                                                                        |
+| `server/bot-runtime.ts`     | 裸数字 `1200` / `240` / `400`                                | 统一调用 `settleResultText` 对应 surface（回调保留 Markdown、触发摘要单行）                                                                                                                                                                                                                    |
+| `server/bot-delegation.ts`  | 裸数字 `6000` / `140` / `1200`、超长无落盘、截断后丢 Verdict | 终态/暂存/失败/sweep 走 `settleDelegationResultWithOverflow`；先从 `fullRedacted` 解析 `VERDICT:`；列表用 `delegationListSnippet`；Plan Gate 用 `dispatchCallbackSummary`                                                                                                                      |
+| `server/bot-memory.ts`      | `updateBotDispatchStatus` 裸数字 `2000` 且未脱敏             | 使用 `settleResultText(patch.resultSummary, { surface: "dispatchRecordSummary" })`                                                                                                                                                                                                             |
 
 ### 3.3 边界与安全策略
 
 - **全量脱敏前置**：`redactSecrets` 在截断、计算哈希和写入溢出文件之前对完整原文执行。即使秘密出现在第 6,001 字符之后，也不会写入 `result_summary` 或溢出文件。
 - **权限最小化**：溢出目录 `0o700`，溢出文件 `0o600`。
-- **路径穿越防御**：写与读均经过文件名白名单正则 + `path.resolve` 前缀核验 + 读取端 `lstatSync().isFile()` 拒符号链接。
+- **路径穿越防御**：写与读均经过文件名白名单正则 + `path.resolve` 前缀核验 + 读取端 `openSync(O_NOFOLLOW)` + `fstatSync(fd).isFile()` 拒符号链接并消除 TOCTOU。
 - **优雅降级**：目录缺失、只读磁盘或配额失败时，不抛异常阻塞委派结算，输出 `...[truncated; overflow unavailable]` 并保持长度 `<= 6000`。
 - **Hermes 兼容**：`shared/result-settlement.ts` 无 `for`/`for...of`/`for...in` 延迟闭包，无 `node:*` 导入。
 

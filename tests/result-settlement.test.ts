@@ -395,7 +395,7 @@ describe("result-settlement pipeline", () => {
     }
   });
 
-  it("keeps shared/result-settlement.ts pure, Hermes-safe, and prevents reversed fallback in index.server.ts", () => {
+  it("keeps shared/result-settlement.ts pure, Hermes-safe, and prevents reversed fallback or inline caps", () => {
     const sharedSrc = fs.readFileSync(
       path.resolve(process.cwd(), "shared/result-settlement.ts"),
       "utf8",
@@ -405,5 +405,33 @@ describe("result-settlement pipeline", () => {
 
     const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "index.server.ts"), "utf8");
     expect(serverSrc).not.toContain("artifacts.resultSummary || artifacts.assistantText");
+    expect(serverSrc).not.toMatch(/\.slice\(0,\s*(240|400|1200|2000)\)/);
+
+    const runtimeSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "server/bot-runtime.ts"),
+      "utf8",
+    );
+    expect(runtimeSrc).not.toMatch(/\.slice\(0,\s*(240|400|1200|2000)\)/);
+  });
+
+  it("tail-anchors parseOverflowPointer against decoy pointers and avoids splitting UTF-16 surrogate pairs", () => {
+    const decoy = formatOverflowPointer("decoy-11111111.md", 9000);
+    const real = formatOverflowPointer("real-22222222.md", 9500);
+
+    const withDecoyAndReal = `Body mentions ${decoy} in the middle\nmore text${real}`;
+    expect(parseOverflowPointer(withDecoyAndReal)).toEqual({
+      fileName: "real-22222222.md",
+      relativePath: "result-overflow/real-22222222.md",
+      originalChars: 9500,
+    });
+
+    const decoyOnly = `Body mentions ${decoy} in the middle\nfollowed by real conclusion.`;
+    expect(parseOverflowPointer(decoyOnly)).toBeNull();
+
+    // L1: emoji surrogate pair right at the UTF-16 boundary must not leave a lone high surrogate
+    const emojiBoundary = `${"a".repeat(139)}🚀tail`;
+    const settled = settleResultText(emojiBoundary, { surface: "delegationListSnippet" });
+    expect(settled).toBe("a".repeat(139));
+    expect(settled!.length).toBe(139);
   });
 });

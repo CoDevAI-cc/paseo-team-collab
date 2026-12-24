@@ -60,6 +60,7 @@ import {
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
+import { resolveResultOverflowDir } from "./server/result-overflow-store.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -1318,6 +1319,7 @@ export default function contribute(
     botNotifier,
     modelRouter,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    overflowDir: resolveResultOverflowDir(botStore.botsRootDir),
     daemonStartedAtMs,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
