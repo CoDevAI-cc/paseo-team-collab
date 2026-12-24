@@ -1215,6 +1215,7 @@ describe("AttributionGuard & command classifier", () => {
         targetTeamId: "qa",
         status: "handed_off",
         handoffId: "hof_1",
+        actorMemberId: "alice",
         fromOwnerId: "alice",
         fromOwnerName: "Alice Chen",
         fromTeamId: "be",

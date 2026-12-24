@@ -17,21 +17,21 @@ Establish L1 identity binding and anti-tampering in `paseo-team-collab` (PR-1) a
 
 ### Requirement: Workspace Ownership Anti-Tampering on Assign, Handoff, and /iam
 
-`team_collab.workspace.assign.request`, `AttributionGuard.assignWorkspaceOwner`, `team_collab.handoff.create.request`, `executeWorkspaceHandoff`, `AttributionGuard.handoffWorkspaceUnlocked` (when `targetKind === "member"`), and `/iam` SHALL reject overwriting or releasing a workspace owned by a human member (`owner.kind === "member"`) when `targetMemberId !== owner.id`, unless `actorMemberId === owner.id` or `handoffFromMemberId === owner.id` with `confirmed === true` is supplied and audited.
+`assignWorkspaceOwner`, `handoffWorkspaceUnlocked` (`member` and `team`), their RPCs (`workspace.assign`, `handoff.create`), and `/iam` SHALL reject overwriting or releasing a human-owned workspace (`owner.kind === "member"`), unless `actorMemberId === owner.id` or UI/RPC supplies `handoffFromMemberId === owner.id` with `confirmed === true` (audited with `riskLevel: "medium"`).
 
-#### Scenario: Cross-member overwrite or direct member handoff is rejected while owner transfer and confirmed handoff succeed
+#### Scenario: Cross-member overwrite or team-pool release is rejected while owner transfer and confirmed handoff succeed
 
-- **WHEN** workspace `ws_1` is owned by `@alice` and `@bob` (or an unidentified caller) invokes `assignWorkspaceOwner`, `handoffWorkspace` (`targetKind: "member"`), `team_collab.handoff.create.request`, or `/iam` to assign `ws_1` to `@bob` or `null`
-- **THEN** the operation is rejected without mutating workspace owner metadata or Git config; when `@alice` (`actorMemberId: "alice"`) releases or transfers `ws_1`, or when an explicit call passes `handoffFromMemberId: "alice"` with `confirmed: true`, the reassignment succeeds and records handoff and audit entries
+- **WHEN** workspace `ws_1` is owned by `@alice` and `@bob` (or an unidentified caller) invokes `assignWorkspaceOwner`, `handoffWorkspace` (`targetKind: "member"` or `"team"`), `team_collab.handoff.create.request`, or `/iam` to reassign or move `ws_1` into a team pool
+- **THEN** the operation is rejected without mutating workspace owner metadata or Git config; when `@alice` (`actorMemberId: "alice"`) releases or transfers `ws_1`, or when an explicit UI/RPC call passes `handoffFromMemberId: "alice"` with `confirmed: true`, the reassignment succeeds and records handoff and medium-risk audit entries
 
 ### Requirement: Bot Workspace Assign and Handoff Trigger Validation
 
-`bot_assign_workspace` and `bot_handoff_workspace` SHALL verify `triggeredByMemberId` before modifying a workspace owned by a human member. `bot_assign_workspace` SHALL require `triggeredByMemberId === owner.id`; `bot_handoff_workspace` (`targetKind === "member"`) SHALL NOT accept Bot-level `confirmed: true` alone and SHALL require `triggeredByMemberId === owner.id` or explicit `handoffFromMemberId === owner.id` with `confirmed === true`.
+`bot_assign_workspace` and `bot_handoff_workspace` SHALL verify `triggeredByMemberId` before modifying a workspace owned by a human member (for both `targetKind === "member"` and `targetKind === "team"`). Neither tool SHALL trust LLM-supplied `handoffFromMemberId` or Bot-level `confirmed: true` to bypass ownership checks; both SHALL require `triggeredByMemberId === owner.id`.
 
-#### Scenario: bot_assign_workspace and bot_handoff_workspace block cross-member hijack without owner trigger or explicit confirmed handoff
+#### Scenario: bot_assign_workspace and bot_handoff_workspace block cross-member hijack without owner trigger
 
-- **WHEN** a bot with `triggeredByMemberId: "bob"` or `triggeredByMemberId: null` calls `bot_assign_workspace` or `bot_handoff_workspace(targetKind: "member")` on a workspace owned by `@alice` to assign it to `@charlie` or `null` with only `confirmed: true`
-- **THEN** the tool returns an error without modifying workspace ownership; for `bot_handoff_workspace(targetKind: "member")`, the transfer succeeds when triggered by `@alice` (`triggeredByMemberId: "alice"`) or when explicitly passing `handoffFromMemberId: "alice"` with `confirmed: true`
+- **WHEN** a bot with `triggeredByMemberId: "bob"` or `triggeredByMemberId: null` calls `bot_assign_workspace` or `bot_handoff_workspace` (`targetKind: "member"` or `"team"`) on a workspace owned by `@alice`, even with `confirmed: true`
+- **THEN** the tool returns an error without modifying workspace ownership; the transfer succeeds only when triggered by `@alice` (`triggeredByMemberId: "alice"`)
 
 ### Requirement: Managed Bot Permission Hook Guard Enforcement
 

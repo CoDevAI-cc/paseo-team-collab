@@ -1820,6 +1820,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         triageMonitor: localTriage,
         attributionGuard,
         botNotifier,
+        triggeredByMemberId: "alice",
         getRosterMembers: () => [
           {
             id: "jerry",

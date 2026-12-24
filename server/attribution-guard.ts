@@ -767,7 +767,19 @@ function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
     key === "credential" ||
     key.startsWith("credential.") ||
     key === "extensions.worktreeconfig" ||
-    key === "core.sshcommand"
+    key === "core.sshcommand" ||
+    key === "core.hookspath" ||
+    key === "core.editor" ||
+    key === "core.askpass" ||
+    key === "core.gitproxy" ||
+    key === "alias" ||
+    key.startsWith("alias.") ||
+    key === "url" ||
+    key.startsWith("url.") ||
+    key === "remote" ||
+    key.startsWith("remote.") ||
+    key === "http" ||
+    key.startsWith("http.")
   );
 }
 
@@ -2886,6 +2898,18 @@ export class AttributionGuard {
       if (!normalizedTeam) {
         throw new Error("Valid targetTeamId is required when targetKind is 'team'");
       }
+      if (previousOwner?.kind === "member") {
+        const actorMemberId = input.actorMemberId?.trim() || null;
+        const handoffFromMemberId = input.handoffFromMemberId?.trim() || null;
+        const isOwnerActor = actorMemberId === previousOwner.id;
+        const isConfirmedHandoff =
+          handoffFromMemberId === previousOwner.id && input.confirmed === true;
+        if (!isOwnerActor && !isConfirmedHandoff) {
+          throw new Error(
+            `Workspace '${input.workspaceId}' is already owned by @${previousOwner.id}; refusing cross-member handoff to @team:${normalizedTeam}. Only @${previousOwner.id} can move it into a team pool, or pass handoffFromMemberId="${previousOwner.id}" with confirmed=true.`,
+          );
+        }
+      }
       nextOwner = null;
       nextPendingTeam = {
         teamId: normalizedTeam,
@@ -4480,10 +4504,7 @@ export class AttributionGuard {
             paseo: context.paseo,
           });
         }
-        if (
-          leaseCheck.leaseMemberUserId !== undefined &&
-          leaseCheck.leaseMemberUserId !== member.hubUserId
-        ) {
+        if (leaseCheck.leaseMemberUserId !== member.hubUserId) {
           return this.emitPermissionDeny({
             requestId: payload.request.id,
             agentId: agent.id,
@@ -4492,7 +4513,7 @@ export class AttributionGuard {
             ownerName: member.name,
             command,
             denyReason: "gitea_lease_user_mismatch",
-            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Hub 租约持有人（${leaseCheck.leaseMemberUserId}）与成员 @${member.id} 的 hubUserId（${member.hubUserId}）不一致。`,
+            denyMessage: `Team Collab 已拦截该 Gitea（${giteaStrictTargetHost}）写操作：Hub 租约持有人（${leaseCheck.leaseMemberUserId ?? "missing"}）与成员 @${member.id} 的 hubUserId（${member.hubUserId}）不一致或缺失。`,
             blockingDecision,
             paseo: context.paseo,
           });

@@ -2645,7 +2645,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         targetKind: z.enum(["member", "team"]),
         targetMemberId: z.string().trim().min(1).optional(),
         targetTeamSlug: z.string().trim().min(1).optional(),
-        handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
         note: z.string().trim().max(500).optional(),
         taskId: BotTaskIdSchema.optional(),
         interruptRunning: z.boolean().default(false),
@@ -2684,21 +2683,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const { wsLike } = resolvedWs;
         const previousOwner = parseWorkspaceOwnerMetadata(wsLike.metadata);
         const triggeredBy = options.triggeredByMemberId?.trim() || null;
-        const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
-        if (
-          input.targetKind === "member" &&
+        const mutatesMemberOwnership =
           previousOwner?.kind === "member" &&
-          input.targetMemberId !== previousOwner.id
-        ) {
-          const isOwnerActor = triggeredBy === previousOwner.id;
-          const isConfirmedHandoff =
-            explicitHandoffFrom === previousOwner.id && input.confirmed === true;
-          if (!isOwnerActor && !isConfirmedHandoff) {
-            return {
-              text: `Refusing to hand off workspace '${input.workspaceId}' owned by @${previousOwner.id} to @${input.targetMemberId}: bot_handoff_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}) or explicit handoffFromMemberId === '${previousOwner.id}' with confirmed=true.`,
-              isError: true,
-            };
-          }
+          (input.targetKind === "team" || input.targetMemberId !== previousOwner.id);
+        if (mutatesMemberOwnership && (!triggeredBy || triggeredBy !== previousOwner.id)) {
+          const targetDesc =
+            input.targetKind === "team"
+              ? `@team:${input.targetTeamSlug}`
+              : `@${input.targetMemberId}`;
+          return {
+            text: `Refusing to hand off workspace '${input.workspaceId}' owned by @${previousOwner.id} to ${targetDesc}: bot_handoff_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}). Rebinding or releasing another member's workspace via bot tools is forbidden.`,
+            isError: true,
+          };
         }
 
         const sharedExecutor =
@@ -2727,8 +2723,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 targetTeamId: input.targetTeamSlug ?? null,
                 note: input.note ?? null,
                 actorMemberId: triggeredBy,
-                handoffFromMemberId: explicitHandoffFrom,
-                confirmed: input.confirmed,
                 interruptRunning: input.interruptRunning,
                 actorBot: { id: liveBot.id, name: liveBot.name },
               },
@@ -2803,8 +2797,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               fromOwnerName: preservedFromOwnerName,
               fromTeamId: liveBot.teamSlug ?? null,
               actorMemberId: triggeredBy,
-              handoffFromMemberId: explicitHandoffFrom,
-              confirmed: input.confirmed,
               interruptRunning: input.interruptRunning,
             },
             context.paseo,
