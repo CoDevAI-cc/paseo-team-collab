@@ -7055,4 +7055,155 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(perTaskFollowup.threadId).toBe(perTaskInitial.threadId);
     expect(perTaskFollowup.title).toBe("Initial Task Title");
   });
+
+  it("honors explicit bot provider/model on hop 0 for manual and delegation without defaultPresetId, allows hop > 0 failover, and keeps scheduled/background on trigger presets", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const failover = new RoutingFailoverManager();
+    const router = new ModelRouter({ routingFailover: failover });
+    const routedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      modelRouter: router,
+      routingFailover: failover,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: [], enabled: true },
+      ],
+    });
+
+    const createdProviders: string[] = [];
+    let failFirstExplicit = false;
+    let seq = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "available",
+              models: [{ id: "gemini-helium" }, { id: "gemini-4-neon" }],
+              modes: [{ id: "auto", isUnattended: true }],
+            },
+            {
+              provider: "glm-acp-agent",
+              enabled: true,
+              status: "available",
+              models: [{ id: "glm-5.4" }],
+              modes: [{ id: "default", isUnattended: true }],
+            },
+          ],
+        }),
+      },
+      agents: {
+        create: async (opts: { config?: { provider?: string } }) => {
+          const prov = opts.config?.provider ?? "";
+          createdProviders.push(prov);
+          if (failFirstExplicit && prov === "glm-acp-agent/glm-5.4") {
+            failFirstExplicit = false;
+            throw new Error("503 service unavailable");
+          }
+          seq += 1;
+          return { id: `ag_explicit_${seq}` };
+        },
+        ref: () => ({
+          current: () => null,
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await routedRuntime.createBot(
+      {
+        name: "ExplicitModelBot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        provider: "glm-acp-agent",
+        model: "glm-5.4",
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+    expect(bot.routingPolicy?.defaultPresetId).toBeUndefined();
+
+    // 1. Omitted triggerSource defaults to "manual" -> honors explicit glm-acp-agent/glm-5.4
+    createdProviders.length = 0;
+    await routedRuntime.createThread(
+      { botId: bot.id, title: "Manual Default", actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4"]);
+
+    // 2. Delegation thread -> honors explicit glm-acp-agent/glm-5.4 on hop 0
+    createdProviders.length = 0;
+    await routedRuntime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_explicit",
+      taskSummary: "Explicit delegation check",
+      threadMode: "new_thread",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4"]);
+
+    // 3. hop 0 failure -> hop > 0 still fails over to impl default (gemini-helium), not locked
+    createdProviders.length = 0;
+    failFirstExplicit = true;
+    await routedRuntime.createThread(
+      { botId: bot.id, title: "Manual Failover", actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4", "antigravity/gemini-helium"]);
+
+    // 4. scheduled / background still route via trigger-source preset (not forced explicit)
+    const resolveSpy = vi.spyOn(router, "resolve");
+    await routedRuntime.ensureDedicatedScheduleThread(
+      bot,
+      { id: "sched-explicit", name: "Nightly check" },
+      mockPaseo,
+    );
+    await routedRuntime.ensureDedicatedEventThread(
+      bot,
+      {
+        id: "evt-explicit",
+        eventKind: "agent_completed",
+        enabled: true,
+        promptTemplate: "Handle event",
+        threadMode: "dedicated",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      } as never,
+      mockPaseo,
+    );
+    const scheduledCall = resolveSpy.mock.calls.find(
+      ([args]) => args.triggerSource === "scheduled",
+    );
+    const backgroundCall = resolveSpy.mock.calls.find(
+      ([args]) => args.triggerSource === "background",
+    );
+    expect(scheduledCall?.[0].explicitProvider).toBeUndefined();
+    expect(backgroundCall?.[0].explicitProvider).toBeUndefined();
+
+    // 5. Bot with explicit defaultPresetId lets preset take precedence over explicitProvider
+    const presetBot = botStore.upsertBot({
+      ...bot,
+      id: `${bot.id}-preset`,
+      routingPolicy: { defaultPresetId: "impl" },
+    });
+    resolveSpy.mockClear();
+    createdProviders.length = 0;
+    await routedRuntime.createThread(
+      { botId: presetBot.id, title: "Preset Wins", actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(resolveSpy.mock.calls[0]?.[0].explicitProvider).toBeUndefined();
+    expect(createdProviders).toEqual(["antigravity/gemini-helium"]);
+
+    resolveSpy.mockRestore();
+    failover.dispose();
+  });
 });
