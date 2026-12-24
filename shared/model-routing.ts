@@ -49,6 +49,43 @@ export const ROUTING_CATALOG_SOURCES = ["auto", "manual"] as const;
 export const RoutingCatalogSourceSchema = z.enum(ROUTING_CATALOG_SOURCES);
 export type RoutingCatalogSource = z.infer<typeof RoutingCatalogSourceSchema>;
 
+export const ROUTING_CANDIDATE_SOURCES = [
+  "explicit",
+  "tier_match",
+  "preset_primary",
+  "fallback",
+  "default",
+] as const;
+export const RoutingCandidateSourceSchema = z.enum(ROUTING_CANDIDATE_SOURCES);
+export type RoutingCandidateSource = z.infer<typeof RoutingCandidateSourceSchema>;
+
+export const RoutingCandidateConcurrencyTraceSchema = z.object({
+  providerActive: z.number().int().nonnegative(),
+  providerHardLimit: z.number().int().positive().nullable(),
+  modelActive: z.number().int().nonnegative(),
+  modelSoftLimit: z.number().int().positive().nullable(),
+  modelHardLimit: z.number().int().positive().nullable(),
+  hardLimited: z.boolean(),
+  softSaturated: z.boolean(),
+  occupancyRatio: z.number().nonnegative(),
+});
+export type RoutingCandidateConcurrencyTrace = z.infer<
+  typeof RoutingCandidateConcurrencyTraceSchema
+>;
+
+export const RoutingCandidateTraceEntrySchema = z.object({
+  spec: z.string(),
+  source: RoutingCandidateSourceSchema,
+  sameTier: z.boolean(),
+  family: z.string(),
+  status: z.enum(["selected", "eliminated", "standby"]),
+  stage: z.number().int().min(1).max(4),
+  reason: z.string().optional(),
+  circuitOpen: z.boolean().optional(),
+  concurrency: RoutingCandidateConcurrencyTraceSchema.optional(),
+});
+export type RoutingCandidateTraceEntry = z.infer<typeof RoutingCandidateTraceEntrySchema>;
+
 export const RoutingModelCapabilitiesSchema = z.object({
   vision: z.boolean().optional().catch(undefined),
   tools: z.boolean().optional().catch(undefined),
