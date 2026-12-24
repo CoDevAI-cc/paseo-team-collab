@@ -22,7 +22,12 @@ Eliminate hardcoded vendor model defaults from open-source routing code, add a d
 
 ### Requirement: Many-to-Many Dynamic Model Pool Schema at v1
 
-`RoutingCatalogEntrySchema` SHALL support multi-tier `tiers`, `enabled`, `family`, `caps`, `softConcurrencyLimit`, `hardConcurrencyLimit`, `excludePresets`, `thinkingOptionId`, and `source` while remaining compatible with legacy single-tier `tier`. `HostModelRoutingSettingsSchema` SHALL add ordered `tierModels` and `RoutingPresetSchema` SHALL add `loadBalanceMode` (default `"priority"`), keeping `teamCollabSettings.version` at `1` with zero SQLite DDL changes.
+`RoutingCatalogEntrySchema` SHALL support multi-tier `tiers`, `enabled`, `family`, `caps`, soft/hard concurrency limits, `excludePresets`, `thinkingOptionId`, and `source`, while staying compatible with legacy `tier`. `HostModelRoutingSettingsSchema` SHALL add ordered `tierModels`. `RoutingPresetSchema` SHALL default missing `loadBalanceMode` to `"priority"`, while `cloneDefaultRoutingPresets()` follows Decision 1B (`teamCollabSettings.version` stays `1`, zero SQLite DDL changes).
+
+#### Scenario: Built-in skeletons follow Decision 1B while legacy presets stay priority
+
+- **WHEN** `cloneDefaultRoutingPresets()` creates fresh presets vs `RoutingPresetSchema` parses a legacy persisted preset without `loadBalanceMode`
+- **THEN** fresh `scout` and `scheduled` default to `"least_loaded"`, `impl` and `review` default to `"overflow"`, `coordinator`/`plan`/`architect`/`peak` default to `"priority"`, and the legacy persisted preset without `loadBalanceMode` parses as `"priority"`
 
 #### Scenario: Multi-tier and legacy single-tier catalog entries parse cleanly under v1
 
@@ -49,7 +54,12 @@ When host `catalog` and `tierModels` are empty, the runtime SHALL synthesize a r
 
 ### Requirement: Four-Stage Concurrency-Aware Routing Pipeline
 
-`ModelRouter.resolve()` SHALL filter and select candidates in strict order: (1) `excludePresets`, `disallowedFallbacks`, and `requiredCaps`, (2) live availability, provider/model hard limits, circuit breaker, and `excludeProviders`, (3) heterogeneous cross-family exclusion, and (4) `loadBalanceMode` selection (`priority`, `overflow`, `least_loaded`) with auditable `reason` tags.
+`ModelRouter.resolve()` SHALL filter candidates in strict order: (1) `excludePresets`, `disallowedFallbacks`, `requiredCaps`, (2) availability, hard limits, circuit breaker, `excludeProviders`, (3) heterogeneous cross-family exclusion, and (4) `loadBalanceMode` (`priority`, `overflow`, `least_loaded`) with auditable `reason` tags. `overflow` and `least_loaded` SHALL distribute only within the same-tier pool; soft saturation SHALL NEVER downgrade to `tier_down` or `default`.
+
+#### Scenario: Soft saturation never downgrades across tiers to tier_down or default
+
+- **WHEN** a preset uses `loadBalanceMode: "overflow"` or `"least_loaded"` with same-tier candidates `A` (`soft=2, hard=4, active=3`) and `B` (`soft=2, hard=4, active=2`) plus a `tier_down` / `default` candidate `C` (`active=0`)
+- **THEN** `ModelRouter` selects same-tier `B` (lowest occupancy) and does NOT downgrade to `C`; `C` is eligible ONLY if both `A` and `B` are eliminated by Stage 2 hard filtering (unavailable, circuit open, excluded, or hard-limited)
 
 #### Scenario: Overflow spills past soft-saturated primary and falls back without false circuit_open
 

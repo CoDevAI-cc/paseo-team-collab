@@ -19,7 +19,7 @@
 
 - [ ] 改造 `shared/model-routing.ts`：
   - 移除 `cloneDefaultRoutingPresets()` 中全部具体厂商模型名与 `isUntouchedLegacyReview` 厂商注入逻辑；`DEFAULT_PROVIDER_CONCURRENCY_LIMITS` 改为空对象 `{}`；新增 `coordinator` 预设骨架（共 8 个内置阶段）。
-  - 扩展 `RoutingCatalogEntrySchema`（`enabled`、`tiers`、`softConcurrencyLimit`、`hardConcurrencyLimit`、`excludePresets`、`thinkingOptionId`、`source`，兼容旧 `tier`）、新增 `RoutingTierModelsSchema` 与 `RoutingPreset.loadBalanceMode`（默认 `"priority"`），确保 `z.toJSONSchema(teamCollabSettings.schema)` 通过。
+  - 扩展 `RoutingCatalogEntrySchema`（`enabled`、`tiers`、`softConcurrencyLimit`、`hardConcurrencyLimit`、`excludePresets`、`thinkingOptionId`、`source`，兼容旧 `tier`）、新增 `RoutingTierModelsSchema` 与 `RoutingPreset.loadBalanceMode`（Schema 对老配置缺省默认 `"priority"`；`cloneDefaultRoutingPresets()` 按 Decision 1B 设置 `scout`/`scheduled`=`"least_loaded"`、`impl`/`review`=`"overflow"`、其余=`"priority"`），确保 `z.toJSONSchema(teamCollabSettings.schema)` 通过。
   - 导出纯函数 `resolveCatalogEntryTiers()` 与 `resolveOrderedTierModels()`。
 - [ ] 扩展 `shared/model-pricing.ts` 与 `server/models-dev-pricing.ts`：解析并缓存 `supportsTools`、`supportsVision`、`supportsReasoning`、`family`（兼容旧 `models-dev-cache.json`）。
 - [ ] 新增 `server/model-pool-recommender.ts`：基于 `shared/bot-model-picker.ts` 解码后的宿主快照 + `ModelsDevPricingService` + 无厂商绑定启发式生成动态模型池与档位有序分组（离线降级、跨家族 `review` 排序、全档位保底、不覆盖 `manual` 条目）。

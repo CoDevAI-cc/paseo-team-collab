@@ -37,7 +37,7 @@ flowchart LR
 | :--------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `shared/model-routing.ts` `cloneDefaultRoutingPresets()`               | `gemini-4-neon`、`gemini-4-hydrogen`、`pi/custom/glm-5.4`、`orchestrator-neon`                 | 清空全部内置预设的 `primary`、`preferredModels`、`fallbackChain`、`disallowedFallbacks`；仅保留抽象骨架字段                                                        |
 | `shared/model-routing.ts` `DEFAULT_PROVIDER_CONCURRENCY_LIMITS`        | `{ pi: 2 }`                                                                                    | 改为空对象 `{}`；用户已持久化在 `team-collab.json` 中的 `providerConcurrencyLimits` 原样保留生效                                                                   |
-| `shared/model-routing.ts` `normalizeRoutingPresetDefaults()`           | `isUntouchedLegacyReview` 自动注入 `pi/custom/glm-5.4` / `gemini-4-neon` / `orchestrator-neon` | 仅补齐厂商无关结构默认值（`firstByteTimeoutSec`、`review` 的 `maxToolCalls: 25`、`loadBalanceMode: "priority"`）                                                   |
+| `shared/model-routing.ts` `normalizeRoutingPresetDefaults()`           | `isUntouchedLegacyReview` 自动注入 `pi/custom/glm-5.4` / `gemini-4-neon` / `orchestrator-neon` | 仅补齐厂商无关结构默认值（`firstByteTimeoutSec`、`review` 的 `maxToolCalls: 25`、老配置缺省 `loadBalanceMode` 兜底 `"priority"`）                                 |
 | `server/model-router.ts`                                               | `isOrchestratorNeonSpec()` 与 `pushCandidate({ provider: "claude", source: "default" })`       | 删除 `isOrchestratorNeonSpec()`（改由 `catalog[spec].excludePresets` 与 `tierModels` 排序表达）；无任何可用候选时返回 `capability_unavailable` 而非拼造 `"claude"` |
 | `server/bot-runtime.ts`                                                | `else if (bot.model) { normalizedBotSpec = "claude/" + bot.model }`                            | 当 `bot.provider` 缺失但 `bot.model` 存在时，从宿主快照反查所属 `provider`，未命中时不硬拼 `"claude/"`                                                             |
 | `client/model-routing-settings-section.tsx` 与 `client/locales/*.json` | `antigravity/gemini-4-hydrogen`、`gpt-5*`、`custom/gemini-pro` 占位符                          | 改为通用中性占位符（如 `provider/model`）并优先以模型池下拉选择器替代自由文本输入                                                                                  |
@@ -63,19 +63,19 @@ flowchart LR
 
 > 严格约束：不使用 `.transform()` 或 `z.preprocess()`，保证 `z.toJSONSchema(teamCollabSettings.schema)` 通过；所有新增持久化字段均附 `.catch(...)` 与 `.default(...)`（或 `.optional().catch(undefined)`）。
 
-### 3.1 内置阶段预设骨架（8 个）
+### 3.1 内置阶段预设骨架（8 个，Decision 1B）
 
-在 `cloneDefaultRoutingPresets()` 中新增 `coordinator`，全部预设不包含任何模型名：
+在 `cloneDefaultRoutingPresets()` 中新增 `coordinator`，全部预设不包含任何模型名；内置骨架默认 `loadBalanceMode` 按阶段负载特征设定（同时 `RoutingPresetSchema` 对老配置中缺省 `loadBalanceMode` 的已存预设仍默认解析为 `"priority"`，不改变存量用户行为）：
 
 | Preset ID     | `tier`     | `loadBalanceMode` | `readonly` | `leaf`  | `heterogeneous` | `firstByteTimeoutSec` | 其他默认属性                       |
 | :------------ | :--------- | :---------------- | :--------- | :------ | :-------------- | :-------------------- | :--------------------------------- |
 | `coordinator` | `standard` | `priority`        | `false`    | `false` | `false`         | `60`                  | Bot 主编排线程骨架，允许派发子代理 |
-| `scout`       | `fast`     | `priority`        | `true`     | `true`  | `false`         | `60`                  | 只读快速检索                       |
-| `scheduled`   | `fast`     | `priority`        | `false`    | `true`  | `false`         | `60`                  | 定时任务默认骨架                   |
-| `impl`        | `standard` | `priority`        | `false`    | `true`  | `false`         | `60`                  | 常规实现主干                       |
+| `scout`       | `fast`     | `least_loaded`    | `true`     | `true`  | `false`         | `60`                  | 只读快速检索                       |
+| `scheduled`   | `fast`     | `least_loaded`    | `false`    | `true`  | `false`         | `60`                  | 定时任务默认骨架                   |
+| `impl`        | `standard` | `overflow`        | `false`    | `true`  | `false`         | `60`                  | 常规实现主干                       |
 | `plan`        | `plan`     | `priority`        | `false`    | `true`  | `false`         | `60`                  | `stepDownOnPlanApprove: "impl"`    |
 | `architect`   | `plan`     | `priority`        | `false`    | `true`  | `false`         | `60`                  | `stepDownOnPlanApprove: "impl"`    |
-| `review`      | `review`   | `priority`        | `true`     | `true`  | `true`          | `45`                  | `maxToolCalls: 25`                 |
+| `review`      | `review`   | `overflow`        | `true`     | `true`  | `true`          | `45`                  | `maxToolCalls: 25`                 |
 | `peak`        | `max`      | `priority`        | `false`    | `true`  | `false`         | `60`                  | 高难排障峰值档                     |
 
 ### 3.2 `RoutingCatalogEntrySchema`（一模多档模型池条目）
@@ -154,7 +154,7 @@ export const RoutingTierModelsSchema = z.object({
 - `HostModelRoutingSettingsSchema` 新增：
   - `tierModels: RoutingTierModelsSchema.catch(() => cloneEmptyTierModels()).default(() => cloneEmptyTierModels())`
 - `RoutingPresetSchema` 与 `BotRoutingPresetOverrideSchema` 新增：
-  - `loadBalanceMode: RoutingLoadBalanceModeSchema.catch("priority").default("priority")`（`BotRoutingPresetOverrideSchema` 中为 `.optional().catch(undefined)`）。
+  - `loadBalanceMode: RoutingLoadBalanceModeSchema.catch("priority").default("priority")`（老配置缺省该字段时保持 `"priority"`，新装默认骨架由 `cloneDefaultRoutingPresets()` 按 Decision 1B 写入；`BotRoutingPresetOverrideSchema` 中为 `.optional().catch(undefined)`）。
 - 档位有序模型解析规则 `resolveOrderedTierModels(tier, settings)`:
   1. 先取 `settings.tierModels[tier]` 中已存在且未在 `catalog` 中显式 `enabled === false` 的项（严格保序）。
   2. 再追加 `settings.catalog` 中 `enabled !== false` 且 `resolveCatalogEntryTiers(entry).includes(tier)` 但未出现在 `tierModels[tier]` 的项，保证仅编辑 `entry.tiers` 也立即生效。
@@ -274,13 +274,14 @@ export const RoutingTierModelsSchema = z.object({
    - 否则若 `hostSettings.allowHeterogeneousDegradation !== false`：先优先取不同家族（`candFamily !== producerFamily`，兼容聚合多家族 provider）作为降级子集，仍为空则退回整个阶段 2 候选集；标记 `heterogeneousDegraded = true`，`reason` 追加 `heterogeneous_degraded`。
    - 否则：返回 `{ ok: false, reason: "heterogeneous_unavailable", ... }`。
 4. **阶段 4：`loadBalanceMode` 选优**（在阶段 3 产出的 `selectionPool` 上执行）
+   - **软饱和禁跨档降级红线**：`overflow` 和 `least_loaded` **只在同级候选池（阶段显式列表 + 目标档位 `tierModels`/匹配 `catalog` + `peer_first`）内分流**；同级全部软饱和（未撞硬上限或熔断）时选同级占用率最低者，**绝不因软饱和降档到 `tier_down` / `default`**，仅当同级池经阶段 2 硬过滤后为空才允许进入 `tier_down` / `default`。
    - `priority`（默认）：选 `selectionPool[0]`。
    - `overflow`：
-     - 从前向后找第一个 `!c.softSaturated` 的候选。
+     - 从前向后在同级候选池中找第一个 `!c.softSaturated` 的候选。
      - 若找到且不是 `selectionPool[0]`：选中该候选，设 `fallbackUsed = true`，`reason` 追加 `concurrency_overflow:<topSpec>-><selectedSpec>`（如 `concurrency_overflow:pi/m1->antigravity/m2`）。
-     - 若**所有**候选均已 `softSaturated`（但因通过阶段 2，均未达硬上限）：按 `(occupancyRatio ASC, modelActive ASC, providerActive ASC, originalIndex ASC)` 选出最低占用率候选，**绝不返回 `circuit_open`**；`reason` 追加 `concurrency_overflow:saturated-><selectedSpec>(active=<n>/<cap>)`。
+     - 若同级池中**所有**候选均已 `softSaturated`（但因通过阶段 2，均未达硬上限或熔断）：在同级池内按 `(occupancyRatio ASC, modelActive ASC, providerActive ASC, originalIndex ASC)` 选出最低占用率候选，**绝不降档到 `tier_down` / `default` 或返回 `circuit_open`**；`reason` 追加 `concurrency_overflow:saturated-><selectedSpec>(active=<n>/<cap>)`。
    - `least_loaded`：
-     - 按 `(occupancyRatio ASC, modelActive ASC, providerActive ASC, originalIndex ASC)` 选出最优候选；`reason` 追加 `least_loaded:<selectedSpec>(active=<n>/<cap>)`（若不是 `selectionPool[0]` 则标记 `fallbackUsed = true`）。
+     - 在同级候选池内按 `(occupancyRatio ASC, modelActive ASC, providerActive ASC, originalIndex ASC)` 选出最优候选，**绝不因软饱和降档到 `tier_down` / `default`**；`reason` 追加 `least_loaded:<selectedSpec>(active=<n>/<cap>)`（若不是 `selectionPool[0]` 则标记 `fallbackUsed = true`）。
 
 ### 5.3 `thinkingOptionId` 继承优先级
 
