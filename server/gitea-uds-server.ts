@@ -223,8 +223,8 @@ export function extractRepoSlugFromCommand(command: string, targetHost: string):
     }
   }
 
-  // Match explicit `--repo owner/repo` or `-r owner/repo` flags used by `tea`.
-  const repoFlagRe = /(?:^|\s)(?:--repo|-r)(?:=|\s+)["']?([^\s"'`]+)["']?/g;
+  // Match explicit `--repo owner/repo`, `-R owner/repo`, or `-r owner/repo` flags used by `gt`/`tea`.
+  const repoFlagRe = /(?:^|\s)(?:--repo|-r|-R)(?:=|\s+)["']?([^\s"'`]+)["']?/g;
   for (const match of command.matchAll(repoFlagRe)) {
     const candidate = match[1];
     if (!candidate) continue;
@@ -271,12 +271,44 @@ function resolveEffectiveBotId(session: {
   return undefined;
 }
 
+const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+
+function ensurePrivateNoSymlinkDir(parentRealDir: string, childName: string): string {
+  const dirPath = path.join(parentRealDir, childName);
+  let exists = false;
+  try {
+    const lstat = fs.lstatSync(dirPath);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+      throw new Error(`Unsafe run directory (symlink or non-directory): ${dirPath}`);
+    }
+    exists = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  if (!exists) {
+    fs.mkdirSync(dirPath, { mode: 0o700 });
+  }
+  fs.chmodSync(dirPath, 0o700);
+
+  const realDir = fs.realpathSync(dirPath);
+  const expectedDir = path.join(parentRealDir, childName);
+  if (realDir !== expectedDir) {
+    throw new Error(`Symlink escape detected for Gitea UDS run directory: ${dirPath}`);
+  }
+  return realDir;
+}
+
 function ensureSafeRunDirAndSocketPath(
   dataDir: string,
   pid: number,
 ): {
   runDir: string;
   socketPath: string;
+  isShortTmpFallback: boolean;
 } {
   const resolvedDataDir = path.resolve(dataDir);
   if (!fs.existsSync(resolvedDataDir)) {
@@ -288,33 +320,19 @@ function ensureSafeRunDirAndSocketPath(
   }
   const realDataDir = fs.realpathSync(resolvedDataDir);
 
-  const runDir = path.join(realDataDir, "run");
-  let runDirExists = false;
-  try {
-    const runLstat = fs.lstatSync(runDir);
-    if (runLstat.isSymbolicLink() || !runLstat.isDirectory()) {
-      throw new Error(`Unsafe run directory (symlink or non-directory): ${runDir}`);
-    }
-    runDirExists = true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      throw err;
-    }
+  const realRunDir = ensurePrivateNoSymlinkDir(realDataDir, "run");
+  let targetRunDir = realRunDir;
+  let socketPath = path.join(realRunDir, `git-cred-${pid}.sock`);
+  let isShortTmpFallback = false;
+
+  if (Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
+    const tmpRoot = fs.realpathSync("/tmp");
+    const hash = crypto.createHash("sha256").update(realDataDir).digest("hex").slice(0, 12);
+    targetRunDir = ensurePrivateNoSymlinkDir(tmpRoot, `tc-uds-${hash}`);
+    socketPath = path.join(targetRunDir, `g-${pid}.sock`);
+    isShortTmpFallback = true;
   }
 
-  if (!runDirExists) {
-    fs.mkdirSync(runDir, { mode: 0o700 });
-  }
-  fs.chmodSync(runDir, 0o700);
-
-  const realRunDir = fs.realpathSync(runDir);
-  const expectedRunDir = path.join(realDataDir, "run");
-  if (realRunDir !== expectedRunDir) {
-    throw new Error(`Symlink escape detected for Gitea UDS run directory: ${runDir}`);
-  }
-
-  const socketPath = path.join(realRunDir, `git-cred-${pid}.sock`);
   try {
     const sockLstat = fs.lstatSync(socketPath);
     if (sockLstat.isSymbolicLink()) {
@@ -331,7 +349,7 @@ function ensureSafeRunDirAndSocketPath(
     }
   }
 
-  return { runDir: realRunDir, socketPath };
+  return { runDir: targetRunDir, socketPath, isShortTmpFallback };
 }
 
 function toSessionSnapshot(record: RegisteredSessionRecord): GiteaUdsSessionSnapshot {
@@ -381,8 +399,11 @@ export class GiteaUdsServer {
   private readonly activeSockets = new Set<net.Socket>();
 
   private server: net.Server | null = null;
+  private startPromise: Promise<string> | null = null;
   private runDirPath: string | null = null;
   private boundSocketPath: string | null = null;
+  private boundSocketIno: number | null = null;
+  private usingShortTmpFallback = false;
   private disposed = false;
   private exitHandlerAttached = false;
 
@@ -421,9 +442,28 @@ export class GiteaUdsServer {
     if (this.server && this.boundSocketPath) {
       return this.boundSocketPath;
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
-    const { runDir, socketPath } = ensureSafeRunDirAndSocketPath(this.dataDir, this.pid);
+    const starting = this.startInternal();
+    this.startPromise = starting;
+    try {
+      return await starting;
+    } finally {
+      if (this.startPromise === starting) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  private async startInternal(): Promise<string> {
+    const { runDir, socketPath, isShortTmpFallback } = ensureSafeRunDirAndSocketPath(
+      this.dataDir,
+      this.pid,
+    );
     this.runDirPath = runDir;
+    this.usingShortTmpFallback = isShortTmpFallback;
 
     const srv = net.createServer((socket) => {
       this.handleConnection(socket);
@@ -443,16 +483,28 @@ export class GiteaUdsServer {
       srv.listen(socketPath);
     });
 
+    if (this.disposed) {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      this.safeUnlinkSocket(socketPath, null);
+      throw new Error("GiteaUdsServer has been disposed");
+    }
+
+    let socketIno: number | null = null;
     try {
+      const sockStat = fs.lstatSync(socketPath);
+      if (sockStat.isSocket()) {
+        socketIno = sockStat.ino;
+      }
       fs.chmodSync(socketPath, 0o600);
     } catch (err) {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
-      this.safeUnlinkSocket(socketPath);
+      this.safeUnlinkSocket(socketPath, socketIno);
       throw err;
     }
 
     this.server = srv;
     this.boundSocketPath = socketPath;
+    this.boundSocketIno = socketIno;
     if (!this.exitHandlerAttached) {
       process.on("exit", this.onProcessExit);
       this.exitHandlerAttached = true;
@@ -577,9 +629,11 @@ export class GiteaUdsServer {
     this.tokenByAgentId.clear();
 
     const sockPath = this.boundSocketPath;
+    const sockIno = this.boundSocketIno;
     this.boundSocketPath = null;
+    this.boundSocketIno = null;
     if (sockPath) {
-      this.safeUnlinkSocket(sockPath);
+      this.safeUnlinkSocket(sockPath, sockIno);
     }
   }
 
@@ -597,20 +651,29 @@ export class GiteaUdsServer {
     }
     this.server = null;
     const sockPath = this.boundSocketPath;
+    const sockIno = this.boundSocketIno;
     this.boundSocketPath = null;
+    this.boundSocketIno = null;
     if (sockPath) {
-      this.safeUnlinkSocket(sockPath);
+      this.safeUnlinkSocket(sockPath, sockIno);
     }
   }
 
-  private safeUnlinkSocket(socketPath: string): void {
+  private safeUnlinkSocket(socketPath: string, expectedIno: number | null): void {
     try {
       const stat = fs.lstatSync(socketPath);
-      if (stat.isSocket()) {
+      if (stat.isSocket() && (expectedIno === null || stat.ino === expectedIno)) {
         fs.unlinkSync(socketPath);
       }
     } catch {
       // Ignore ENOENT or already-removed socket.
+    }
+    if (this.usingShortTmpFallback && this.runDirPath) {
+      try {
+        fs.rmdirSync(this.runDirPath);
+      } catch {
+        // Best-effort cleanup of empty fallback dir.
+      }
     }
   }
 

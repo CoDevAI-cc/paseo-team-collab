@@ -1,0 +1,1138 @@
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import type {
+  PluginHookContext,
+  PluginHookPayload,
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+import { AttributionGuard } from "../server/attribution-guard.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotStore } from "../server/bot-store.js";
+import { GitConfigurator } from "../server/git-configurator.js";
+import { createGiteaLeaseVerifier, GiteaUdsServer } from "../server/gitea-uds-server.js";
+import { HubLeaseBroker } from "../server/hub-lease-broker.js";
+import { SecretStore } from "../server/secret-store.js";
+import {
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_SCOPE_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+} from "../shared/bots.js";
+import { TEAM_COLLAB_OWNER_META_KEY, type TeamCollabPolicies } from "../shared/contracts.js";
+
+function git(
+  cwd: string,
+  args: string[],
+  options?: { input?: string; env?: Record<string, string | undefined> },
+): string {
+  return execFileSync("git", args, {
+    cwd,
+    input: options?.input,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      ...options?.env,
+    },
+  }).trim();
+}
+
+function runProcessAsync(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    input?: string;
+    env?: Record<string, string | undefined>;
+  },
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+        ...options.env,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on("data", (c: Buffer) => outChunks.push(c));
+    child.stderr.on("data", (c: Buffer) => errChunks.push(c));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      resolve({
+        status: code,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+    if (options.input !== undefined) {
+      child.stdin.end(options.input);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function gitAsync(
+  cwd: string,
+  args: string[],
+  options?: { input?: string; env?: Record<string, string | undefined> },
+): Promise<string> {
+  const res = await runProcessAsync("git", args, {
+    cwd,
+    input: options?.input,
+    env: options?.env,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (exit ${res.status}): ${res.stderr}`);
+  }
+  return res.stdout.trim();
+}
+function walkFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFiles(full));
+    } else if (entry.isFile()) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function makeGitSmartHttpPacket(service: string): Buffer {
+  const header = `# service=${service}\n`;
+  const lenHex = (header.length + 4).toString(16).padStart(4, "0");
+  return Buffer.from(`${lenHex}${header}0000`, "utf8");
+}
+
+/**
+ * Minimal real Git Smart HTTP server backed by `git upload-pack --stateless-rpc`
+ * and `git receive-pack --stateless-rpc` requiring HTTP Basic Auth.
+ */
+async function startMockGitSmartHttpServer(params: {
+  bareRepoDir: string;
+  expectedRepoPath: string;
+  isTokenValid: (username: string, password: string) => boolean;
+}): Promise<{
+  origin: string;
+  hostWithPort: string;
+  seenAuthHeaders: Array<{ path: string; username: string; password: string }>;
+  close: () => Promise<void>;
+}> {
+  const seenAuthHeaders: Array<{ path: string; username: string; password: string }> = [];
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Basic ")) {
+      res.writeHead(401, { "WWW-Authenticate": 'Basic realm="MockGitea"' });
+      res.end("Unauthorized");
+      return;
+    }
+
+    const decoded = Buffer.from(authHeader.slice("Basic ".length), "base64").toString("utf8");
+    const colonIdx = decoded.indexOf(":");
+    const username = colonIdx >= 0 ? decoded.slice(0, colonIdx) : decoded;
+    const password = colonIdx >= 0 ? decoded.slice(colonIdx + 1) : "";
+
+    seenAuthHeaders.push({ path: url.pathname, username, password });
+    if (!params.isTokenValid(username, password)) {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return;
+    }
+
+    const prefix = `/${params.expectedRepoPath}`;
+    if (!url.pathname.startsWith(prefix)) {
+      res.writeHead(404);
+      res.end("Not Found");
+      return;
+    }
+    const suffix = url.pathname.slice(prefix.length);
+
+    if (req.method === "GET" && suffix === "/info/refs") {
+      const service = url.searchParams.get("service");
+      if (service !== "git-upload-pack" && service !== "git-receive-pack") {
+        res.writeHead(400);
+        res.end("Unsupported service");
+        return;
+      }
+      const subcmd = service === "git-upload-pack" ? "upload-pack" : "receive-pack";
+      const child = spawn("git", [
+        subcmd,
+        "--stateless-rpc",
+        "--advertise-refs",
+        params.bareRepoDir,
+      ]);
+      const chunks: Buffer[] = [];
+      child.stdout.on("data", (c: Buffer) => chunks.push(c));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          res.writeHead(500);
+          res.end("git error");
+          return;
+        }
+        const body = Buffer.concat([makeGitSmartHttpPacket(service), ...chunks]);
+        res.writeHead(200, {
+          "Content-Type": `application/x-${service}-advertisement`,
+          "Cache-Control": "no-cache",
+        });
+        res.end(body);
+      });
+      return;
+    }
+
+    if (
+      req.method === "POST" &&
+      (suffix === "/git-upload-pack" || suffix === "/git-receive-pack")
+    ) {
+      const service = suffix.slice(1);
+      const subcmd = service === "git-upload-pack" ? "upload-pack" : "receive-pack";
+      const reqChunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => reqChunks.push(c));
+      req.on("end", () => {
+        const child = spawn("git", [subcmd, "--stateless-rpc", params.bareRepoDir]);
+        const outChunks: Buffer[] = [];
+        child.stdout.on("data", (c: Buffer) => outChunks.push(c));
+        child.on("close", (code) => {
+          if (code !== 0) {
+            res.writeHead(500);
+            res.end("git rpc failed");
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": `application/x-${service}-result`,
+            "Cache-Control": "no-cache",
+          });
+          res.end(Buffer.concat(outChunks));
+        });
+        child.stdin.end(Buffer.concat(reqChunks));
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address() as AddressInfo;
+  const hostWithPort = `127.0.0.1:${addr.port}`;
+  return {
+    origin: `http://${hostWithPort}`,
+    hostWithPort,
+    seenAuthHeaders,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Hardening E2E", () => {
+  let tmpRoot: string;
+  let dataDir: string;
+  let fakeHome: string;
+  let secretStore: SecretStore;
+  let policies: TeamCollabPolicies;
+  const disposables: Array<() => Promise<void> | void> = [];
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tc-l2-"));
+    dataDir = path.join(tmpRoot, "data");
+    fakeHome = path.join(tmpRoot, "home");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+    secretStore = new SecretStore({ dataDir, hostTeaConfigPaths: [], hostGtConfigDirs: [] });
+    policies = {
+      enforceWorktreeOnCreate: true,
+      blockUnclaimedGitCommitPush: true,
+      allowSharedLocalCheckoutCommit: false,
+      retentionDays: 90,
+    };
+
+    secretStore.upsertMember({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      hubUserId: 42,
+      enabled: true,
+    });
+    secretStore.upsertMember({
+      id: "jerry",
+      name: "Jerry Wu",
+      email: "jerry@ezcloud.cc",
+      hubUserId: 7,
+      enabled: true,
+    });
+  });
+
+  afterEach(async () => {
+    while (disposables.length > 0) {
+      const fn = disposables.pop()!;
+      await fn();
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("executes real git push + git credential fill over HTTP via UDS helper with useHttpPath, single-use redemption (zero caching), expiry revocation, and zero plaintext on disk", async () => {
+    const bareRepo = path.join(tmpRoot, "remote-bare.git");
+    const mainRepo = path.join(tmpRoot, "main-repo");
+    const wtDir = path.join(tmpRoot, "wt-alice");
+    fs.mkdirSync(bareRepo, { recursive: true });
+    fs.mkdirSync(mainRepo, { recursive: true });
+
+    git(bareRepo, ["init", "--bare", "-b", "main"]);
+    git(mainRepo, ["init", "-b", "main"]);
+    git(mainRepo, ["config", "user.name", "Init"]);
+    git(mainRepo, ["config", "user.email", "init@ezcloud.cc"]);
+    fs.writeFileSync(path.join(mainRepo, "README.md"), "# initial\n", "utf8");
+    git(mainRepo, ["add", "README.md"]);
+    git(mainRepo, ["commit", "-m", "initial"]);
+    git(mainRepo, ["remote", "add", "bare", bareRepo]);
+    git(mainRepo, ["push", "bare", "main"]);
+    git(mainRepo, ["worktree", "add", "-b", "feat/e2e", wtDir]);
+
+    let nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+    const expiresAtIso = new Date(nowMs + 4 * 3600 * 1000).toISOString();
+    const redeemedTokens: string[] = [];
+    const redeemOps: Array<{ repoSlug: string; operation: string }> = [];
+
+    const gitHttpServer = await startMockGitSmartHttpServer({
+      bareRepoDir: bareRepo,
+      expectedRepoPath: "team/demo.git",
+      isTokenValid: (username, password) =>
+        username === "alice_gitea" && redeemedTokens.includes(password),
+    });
+    disposables.push(() => gitHttpServer.close());
+
+    const remoteHttpUrl = `${gitHttpServer.origin}/team/demo.git`;
+    git(mainRepo, ["remote", "add", "origin", remoteHttpUrl]);
+
+    const hubUrl = "https://hub.ezcloud.test";
+    const broker = new HubLeaseBroker({
+      now: () => nowMs,
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl,
+          envId: 101,
+          envSlug: "e2e-env",
+          envCredential: "cdah_env_test_secret_1234",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        const urlStr = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              status: "issued",
+              lease_id: "lease_git_1",
+              approval_id: "appr_git_1",
+              redeem_token: "rtok_mem_only_1",
+              expires_at: expiresAtIso,
+              repo_scopes: ["team/demo"],
+              expires_at_scope: "lease_advisory",
+              forge_enforced_expiry: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (urlStr.endsWith("/lease_git_1/redeem") && init?.method === "POST") {
+          const seq = redeemedTokens.length + 1;
+          const token = `gitea_ephemeral_pat_${seq}`;
+          redeemedTokens.push(token);
+          redeemOps.push({ repoSlug: body.repo_slug, operation: body.operation });
+          return new Response(
+            JSON.stringify({
+              username: "alice_gitea",
+              token,
+              expires_at: expiresAtIso,
+              expires_at_scope: "lease_advisory",
+              forge_enforced_expiry: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }) as typeof fetch,
+    });
+    disposables.push(() => broker.dispose());
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+      giteaStrictHosts: ["127.0.0.1"],
+    });
+
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+      giteaStrictHosts: ["127.0.0.1"],
+      getHubUrl: () => hubUrl,
+      now: () => nowMs,
+    });
+    const sockPath = await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    // Socket file permissions strictly 0600
+    expect(fs.statSync(sockPath).mode & 0o777).toBe(0o600);
+
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator: configurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      giteaStrictHosts: ["127.0.0.1"],
+      hubLeaseBroker: broker,
+      giteaUdsServer: udsServer,
+      giteaLeaseVerifier: createGiteaLeaseVerifier({
+        hubLeaseBroker: broker,
+        getSessionByAgentId: (id) => udsServer.getSessionByAgentId(id),
+        giteaStrictHosts: ["127.0.0.1"],
+        getHubUrl: () => hubUrl,
+        now: () => nowMs,
+      }),
+      getHostId: () => "host-e2e",
+      getHubUrl: () => hubUrl,
+    });
+
+    const alice = secretStore.getEffectiveRoster([]).find((m) => m.id === "alice")!;
+    const applyRes = await configurator.applyOwnerToWorktree(wtDir, alice, null);
+    expect(applyRes.applied).toBe(true);
+    expect(applyRes.credentialScriptPath).toBe(path.join(dataDir, "bin", "git-cred-uds.mjs"));
+
+    // useHttpPath=true is configured in worktree config
+    expect(
+      git(wtDir, [
+        "config",
+        "--worktree",
+        "--get",
+        `credential.${gitHttpServer.origin}.useHttpPath`,
+      ]),
+    ).toBe("true");
+
+    // Open normal workspace session via AttributionGuard.handleAgentOpenBefore
+    const openReq: PluginSessionOpenRequest = {
+      agentId: "ag_e2e_alice",
+      workspaceId: "ws_e2e_alice",
+      provider: "codex",
+      cwd: wtDir,
+      reason: "create",
+      purpose: "interactive",
+      title: "E2E Gitea Session",
+      background: false,
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "alice",
+          name: "Alice Chen",
+          email: "alice@ezcloud.cc",
+          kind: "member",
+          assignedAt: "2026-12-24T10:00:00.000Z",
+        },
+      } as unknown as Record<string, string>,
+      tools: [],
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GITEA_TOKEN: "stale_host_token_must_be_stripped",
+        GITEA_INSTANCE_URL: "https://stale.invalid",
+        GIT_SSH_COMMAND: "ssh -i /stale/key",
+        TEAM_COLLAB_CRED_IPC_TOKEN: "stale_ipc",
+      },
+      mcpServers: {},
+    };
+    const dummyCtx: PluginHookContext = {
+      signal: new AbortController().signal,
+      paseo: {} as unknown as PluginHookContext["paseo"],
+    };
+
+    const opened = await guard.handleAgentOpenBefore({ request: openReq }, dummyCtx);
+    expect(opened?.env.GITEA_TOKEN).toBeUndefined();
+    expect(opened?.env.GITEA_INSTANCE_URL).toBeUndefined();
+    expect(opened?.env.GITEA_CLI_CONFIG_DIR).toBeUndefined();
+    expect(opened?.env.GIT_SSH_COMMAND).toBeUndefined();
+    expect(opened?.env.TEAM_COLLAB_CRED_SOCK).toBe(sockPath);
+    expect(opened?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeTruthy();
+    expect(opened?.env.TEAM_COLLAB_CRED_IPC_TOKEN).not.toBe("stale_ipc");
+    expect(opened?.env.PATH.startsWith(path.join(dataDir, "shims", "alice"))).toBe(true);
+
+    // 1. Real `git credential fill` passes `path=team/demo.git` -> redeems token #1
+    const fill1 = await gitAsync(wtDir, ["credential", "fill"], {
+      input: `protocol=http\nhost=${gitHttpServer.hostWithPort}\npath=team/demo.git\n\n`,
+      env: { HOME: fakeHome, ...opened!.env },
+    });
+    expect(fill1).toContain("username=alice_gitea");
+    expect(fill1).toContain("password=gitea_ephemeral_pat_1");
+
+    // 2. Real `git commit` + `git push origin feat/e2e` over HTTP triggers fresh redeem (token #2) with zero caching
+    fs.writeFileSync(path.join(wtDir, "feature.txt"), "hello l2\n", "utf8");
+    await gitAsync(wtDir, ["add", "feature.txt"], { env: { HOME: fakeHome, ...opened!.env } });
+    await gitAsync(wtDir, ["commit", "-m", "feat: test l2 push"], {
+      env: { HOME: fakeHome, ...opened!.env },
+    });
+    await gitAsync(wtDir, ["push", "origin", "feat/e2e"], {
+      env: { HOME: fakeHome, ...opened!.env },
+    });
+
+    expect(git(bareRepo, ["branch", "--list", "feat/e2e"])).toContain("feat/e2e");
+    expect(redeemedTokens.length).toBeGreaterThanOrEqual(2);
+    expect(
+      redeemOps.every((op) => op.repoSlug === "team/demo" && op.operation === "git_http"),
+    ).toBe(true);
+    expect(gitHttpServer.seenAuthHeaders.some((h) => h.password === "gitea_ephemeral_pat_2")).toBe(
+      true,
+    );
+
+    // 3. Invalid IPC token is rejected over UDS
+    const badTokenRun = await runProcessAsync(
+      process.execPath,
+      [path.join(dataDir, "bin", "git-cred-uds.mjs"), "get"],
+      {
+        cwd: wtDir,
+        input: `protocol=http\nhost=${gitHttpServer.hostWithPort}\npath=team/demo.git\n\n`,
+        env: {
+          ...opened!.env,
+          TEAM_COLLAB_CRED_IPC_TOKEN: "tampered_invalid_ipc_token",
+        },
+      },
+    );
+    expect(badTokenRun.status).toBe(1);
+    expect(badTokenRun.stderr).toContain("INVALID_IPC_TOKEN");
+
+    // 4. Advance clock past `expires_at` -> next redeem immediately fails with LEASE_EXPIRED
+    nowMs += 4 * 3600 * 1000 + 1_000;
+    const expiredRun = await runProcessAsync(
+      process.execPath,
+      [path.join(dataDir, "bin", "git-cred-uds.mjs"), "get"],
+      {
+        cwd: wtDir,
+        input: `protocol=http\nhost=${gitHttpServer.hostWithPort}\npath=team/demo.git\n\n`,
+        env: { HOME: fakeHome, ...opened!.env },
+      },
+    );
+    expect(expiredRun.status).toBe(1);
+    expect(expiredRun.stderr).toContain("LEASE_EXPIRED");
+
+    // 5. Verify ZERO plaintext cred-*.sh, gitea-cli/credentials/*.json, tea/config.yml, or redeemed PATs on disk
+    const allFiles = walkFiles(dataDir);
+    expect(allFiles.some((f) => /cred-.*\.sh$/.test(f))).toBe(false);
+    expect(allFiles.some((f) => /gitea-cli\/credentials\/.*\.json$/.test(f))).toBe(false);
+    expect(allFiles.some((f) => f.endsWith("tea/config.yml"))).toBe(false);
+    for (const file of allFiles) {
+      const content = fs.readFileSync(file, "utf8");
+      for (const pat of redeemedTokens) {
+        expect(content).not.toContain(pat);
+      }
+    }
+
+    // 6. forgetAgent immediately invalidates the session IPC token
+    udsServer.forgetAgent("ag_e2e_alice");
+    expect(udsServer.getSessionByAgentId("ag_e2e_alice")).toBeNull();
+  });
+
+  it("enforces gt/tea shim single-exec token injection, empty XDG isolation, --config blocking, env stripping, and repo whitelist", async () => {
+    const mainRepo = path.join(tmpRoot, "cli-main");
+    const wtDir = path.join(tmpRoot, "cli-wt");
+    fs.mkdirSync(mainRepo, { recursive: true });
+    git(mainRepo, ["init", "-b", "main"]);
+    git(mainRepo, ["config", "user.name", "Init"]);
+    git(mainRepo, ["config", "user.email", "init@ezcloud.cc"]);
+    git(mainRepo, ["remote", "add", "origin", "git@git.ezcloud.cc:codevai/demo.git"]);
+    fs.writeFileSync(path.join(mainRepo, "a.txt"), "a\n", "utf8");
+    git(mainRepo, ["add", "a.txt"]);
+    git(mainRepo, ["commit", "-m", "init"]);
+    git(mainRepo, ["worktree", "add", "-b", "feat/cli", wtDir]);
+
+    const fakeRealGt = path.join(tmpRoot, "fake-gt.sh");
+    const fakeRealTea = path.join(tmpRoot, "fake-tea.sh");
+    const dumpScript = [
+      "#!/bin/sh",
+      'echo "TOK=${GITEA_TOKEN:-NONE}|INST=${GITEA_INSTANCE_URL:-NONE}|XDG=${XDG_CONFIG_HOME:-NONE}|GT_CFG=${GITEA_CLI_CONFIG_DIR:-NONE}|CLI_TOK=${GITEA_CLI_TOKEN:-NONE}|TEA_TOK=${TEA_TOKEN:-NONE}|IPC=${TEAM_COLLAB_CRED_IPC_TOKEN:-NONE}|ARGS=$*"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(fakeRealGt, dumpScript, { mode: 0o755 });
+    fs.writeFileSync(fakeRealTea, dumpScript, { mode: 0o755 });
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+      realGtBin: fakeRealGt,
+      realTeaBin: fakeRealTea,
+    });
+
+    const alice = secretStore.getEffectiveRoster([]).find((m) => m.id === "alice")!;
+    // Apply to Gitea SSH worktree with port and verify url.*.insteadOf + unset core.sshCommand
+    const aliceSshKey = path.join(tmpRoot, "id_alice");
+    fs.writeFileSync(aliceSshKey, "PRIVATE", { mode: 0o600 });
+    secretStore.upsertMember(alice, { sshKeyPath: aliceSshKey });
+    git(mainRepo, ["remote", "add", "alt", "ssh://git@git.ezcloud.cc:2222/codevai/demo.git"]);
+
+    await configurator.applyOwnerToWorktree(wtDir, alice, secretStore.getMemberSecrets("alice"));
+    expect(git(wtDir, ["remote", "get-url", "origin"])).toBe(
+      "https://git.ezcloud.cc/codevai/demo.git",
+    );
+    expect(git(wtDir, ["remote", "get-url", "alt"])).toBe(
+      "https://git.ezcloud.cc/codevai/demo.git",
+    );
+    expect(() => git(wtDir, ["config", "--worktree", "--get", "core.sshCommand"])).toThrow();
+
+    // GitHub worktree keeps SSH key and has NO helper/useHttpPath/insteadOf
+    const ghMain = path.join(tmpRoot, "gh-main");
+    const ghWt = path.join(tmpRoot, "gh-wt");
+    fs.mkdirSync(ghMain, { recursive: true });
+    git(ghMain, ["init", "-b", "main"]);
+    git(ghMain, ["config", "user.name", "Init"]);
+    git(ghMain, ["config", "user.email", "init@ezcloud.cc"]);
+    git(ghMain, ["remote", "add", "origin", "git@github.com:org/open.git"]);
+    fs.writeFileSync(path.join(ghMain, "a.txt"), "a\n", "utf8");
+    git(ghMain, ["add", "a.txt"]);
+    git(ghMain, ["commit", "-m", "init"]);
+    git(ghMain, ["worktree", "add", "-b", "feat/gh", ghWt]);
+
+    const ghApply = await configurator.applyOwnerToWorktree(
+      ghWt,
+      alice,
+      secretStore.getMemberSecrets("alice"),
+    );
+    expect(ghApply.credentialScriptPath).toBeNull();
+    expect(git(ghWt, ["config", "--worktree", "--get", "core.sshCommand"])).toBe(
+      `ssh -i '${aliceSshKey}' -o IdentitiesOnly=yes`,
+    );
+    expect(git(ghWt, ["remote", "get-url", "origin"])).toBe("git@github.com:org/open.git");
+
+    // Start HubLeaseBroker + GiteaUdsServer for gt/tea shim tests
+    let redeemCount = 0;
+    const broker = new HubLeaseBroker({
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl: "https://hub.ezcloud.test",
+          envId: 10,
+          envSlug: "cli-env",
+          envCredential: "cdah_env_cli_test",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              status: "issued",
+              lease_id: "lease_cli_1",
+              redeem_token: "rtok_cli_1",
+              expires_at: new Date(Date.now() + 3600_000).toISOString(),
+              repo_scopes: ["codevai/demo"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (urlStr.endsWith("/lease_cli_1/redeem") && init?.method === "POST") {
+          redeemCount += 1;
+          return new Response(
+            JSON.stringify({
+              username: "alice",
+              token: `gt_single_exec_tok_${redeemCount}`,
+              expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+    disposables.push(() => broker.dispose());
+
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+      getHubUrl: () => "https://hub.ezcloud.test",
+    });
+    const sockPath = await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    await broker.resolveGitLease({
+      botId: "workspace:ws_cli",
+      memberUserId: 42,
+      hostId: "host-1",
+      repoSlugs: ["codevai/demo"],
+      purpose: "test",
+    });
+
+    const reg = udsServer.registerSession({
+      agentId: "ag_cli",
+      workspaceId: "ws_cli",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      repoSlugs: ["codevai/demo"],
+      cwd: wtDir,
+    });
+
+    const gtShim = path.join(dataDir, "shims", "alice", "gt");
+    const teaShim = path.join(dataDir, "shims", "alice", "tea");
+    const emptyXdgDir = path.join(dataDir, "xdg-empty");
+
+    // 1. gt shim injects redeemed GITEA_TOKEN + GITEA_INSTANCE_URL into single exec child, strips incoming secrets, forces xdg-empty
+    const gtRun = await runProcessAsync(gtShim, ["pr", "list", "-R", "codevai/demo"], {
+      cwd: wtDir,
+      env: {
+        PATH: process.env.PATH,
+        TEAM_COLLAB_CRED_SOCK: sockPath,
+        TEAM_COLLAB_CRED_IPC_TOKEN: reg.ipcToken,
+        GITEA_TOKEN: "attacker_injected_token",
+        GITEA_CLI_TOKEN: "attacker_cli_token",
+        TEA_TOKEN: "attacker_tea_token",
+        XDG_CONFIG_HOME: "/tmp/attacker-xdg",
+        GITEA_CLI_CONFIG_DIR: "/tmp/attacker-gt-cfg",
+      },
+    });
+    expect(gtRun.status).toBe(0);
+    expect(gtRun.stdout.trim()).toBe(
+      `TOK=gt_single_exec_tok_1|INST=https://git.ezcloud.cc|XDG=${emptyXdgDir}|GT_CFG=${emptyXdgDir}|CLI_TOK=NONE|TEA_TOK=NONE|IPC=NONE|ARGS=pr list -R codevai/demo`,
+    );
+
+    // 2. tea shim works with -r=codevai/demo and gets fresh single-exec token #2
+    const teaRun = await runProcessAsync(teaShim, ["pr", "list", "-r=codevai/demo"], {
+      cwd: wtDir,
+      env: {
+        PATH: process.env.PATH,
+        TEAM_COLLAB_CRED_SOCK: sockPath,
+        TEAM_COLLAB_CRED_IPC_TOKEN: reg.ipcToken,
+      },
+    });
+    expect(teaRun.status).toBe(0);
+    expect(teaRun.stdout.trim()).toContain("TOK=gt_single_exec_tok_2|INST=https://git.ezcloud.cc");
+
+    // 3. --config and --config=... are blocked immediately with exit 1
+    for (const badArgs of [
+      ["--config", "/tmp/evil.yml", "pr", "list"],
+      ["--config=/tmp/evil.yml", "pr", "list"],
+    ]) {
+      const res = await runProcessAsync(gtShim, badArgs, {
+        cwd: wtDir,
+        env: {
+          PATH: process.env.PATH,
+          TEAM_COLLAB_CRED_SOCK: sockPath,
+          TEAM_COLLAB_CRED_IPC_TOKEN: reg.ipcToken,
+        },
+      });
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain("FORBIDDEN_CONFIG_FLAG");
+    }
+
+    // 4. Out-of-scope repo fails closed with exit 1 and REPO_SCOPE_DENIED
+    const deniedRepo = await runProcessAsync(gtShim, ["pr", "create", "--repo=other/secret"], {
+      cwd: wtDir,
+      env: {
+        PATH: process.env.PATH,
+        TEAM_COLLAB_CRED_SOCK: sockPath,
+        TEAM_COLLAB_CRED_IPC_TOKEN: reg.ipcToken,
+      },
+    });
+    expect(deniedRepo.status).toBe(1);
+    expect(deniedRepo.stderr).toContain("REPO_SCOPE_DENIED");
+
+    // 5. Missing IPC session fails closed with exit 1
+    const noLease = await runProcessAsync(teaShim, ["pr", "create"], {
+      cwd: wtDir,
+      env: { PATH: process.env.PATH },
+    });
+    expect(noLease.status).toBe(1);
+    expect(noLease.stderr).toContain("MISSING_SESSION_IPC");
+  });
+
+  it("enforces Option A, strips host Gitea env, and injects structured pending_approval prompt on managed team Bot agent.open.before", async () => {
+    const mainRepo = path.join(tmpRoot, "bot-main");
+    const wtDir = path.join(tmpRoot, "bot-wt");
+    fs.mkdirSync(mainRepo, { recursive: true });
+    git(mainRepo, ["init", "-b", "main"]);
+    git(mainRepo, ["config", "user.name", "Init"]);
+    git(mainRepo, ["config", "user.email", "init@ezcloud.cc"]);
+    git(mainRepo, ["remote", "add", "origin", "https://git.ezcloud.cc/codevai/team-app.git"]);
+    fs.writeFileSync(path.join(mainRepo, "a.txt"), "a\n", "utf8");
+    git(mainRepo, ["add", "a.txt"]);
+    git(mainRepo, ["commit", "-m", "init"]);
+    git(mainRepo, ["worktree", "add", "-b", "feat/bot", wtDir]);
+
+    const hubUrl = "https://hub.ezcloud.test";
+    const postBodies: Array<Record<string, unknown>> = [];
+    const broker = new HubLeaseBroker({
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl,
+          envId: 20,
+          envSlug: "bot-env",
+          envCredential: "cdah_env_bot_test",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        if (String(url).endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body));
+          postBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              status: "approval_pending",
+              approval_id: "appr_pending_99",
+              expires_at: new Date(Date.now() + 600_000).toISOString(),
+              provider: "builtin_web",
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ status: "approval_pending" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+      maxPollAttempts: 1,
+      pollRetryDelayMs: 5,
+    });
+    disposables.push(() => broker.dispose());
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+      getHubUrl: () => hubUrl,
+    });
+    await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    const botStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    disposables.push(() => memoryStore.close());
+
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "cto-team",
+        name: "CTO Team Bot",
+        scope: "team",
+        ownerMemberId: "jerry", // owner is Jerry; team bot MUST NOT fall back to Jerry!
+      }),
+    );
+    memoryStore.upsertThread({
+      threadId: "thr_no_trigger",
+      botId: "cto-team",
+      agentId: "ag_team_notrig",
+      title: "Unattributed Team Thread",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: null,
+      createdAt: "2026-12-24T00:00:00.000Z",
+      lastActivityAt: "2026-12-24T00:00:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_alice_trigger",
+      botId: "cto-team",
+      agentId: "ag_team_alice",
+      title: "Alice Triggered Thread",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-24T00:00:00.000Z",
+      lastActivityAt: "2026-12-24T00:00:00.000Z",
+    });
+
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      gitConfigurator: configurator,
+      hubLeaseBroker: broker,
+      giteaUdsServer: udsServer,
+      getHostId: () => "host-bot",
+      getHubUrl: () => hubUrl,
+      getRosterMembers: () => secretStore.getEffectiveRoster([]),
+    });
+    const dummyCtx: PluginHookContext = {
+      signal: new AbortController().signal,
+      paseo: {} as unknown as PluginHookContext["paseo"],
+    };
+
+    // 1. Team bot WITHOUT triggeredByMemberId:
+    // - Strips legacy GITEA_TOKEN/GITEA_CLI_TOKEN/TEA_TOKEN/GIT_SSH_COMMAND
+    // - Does NOT register UDS session or request lease for ownerMemberId (jerry)
+    // - Injects structured MISSING_TRIGGERED_BY_MEMBER pause prompt
+    const noTrigOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_team_notrig",
+          workspaceId: null,
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Team Bot",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "cto-team",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_no_trigger",
+          },
+          tools: [],
+          env: {
+            PATH: "/usr/bin:/bin",
+            GITEA_TOKEN: "host_leaked_gitea_pat",
+            GITEA_CLI_TOKEN: "host_leaked_cli_pat",
+            TEA_TOKEN: "host_leaked_tea_pat",
+            GIT_SSH_COMMAND: "ssh -i /host/gitea_key",
+          },
+          mcpServers: {},
+        },
+      },
+      dummyCtx,
+    );
+
+    expect(noTrigOpen?.env.GITEA_TOKEN).toBeUndefined();
+    expect(noTrigOpen?.env.GITEA_CLI_TOKEN).toBeUndefined();
+    expect(noTrigOpen?.env.TEA_TOKEN).toBeUndefined();
+    expect(noTrigOpen?.env.GIT_SSH_COMMAND).toBeUndefined();
+    expect(noTrigOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+    expect(noTrigOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+    expect(udsServer.getSessionByAgentId("ag_team_notrig")).toBeNull();
+    expect(postBodies).toHaveLength(0);
+    expect(noTrigOpen?.appendSystemPrompt?.join("\n")).toContain("缺少明确的触发成员身份");
+
+    // 2. Team bot WITH triggeredByMemberId="alice" (hubUserId=42):
+    // - Registers UDS session for alice
+    // - Requests git_gitea lease for member_user_id=42 (NOT jerry=7)
+    // - Injects approval URL & JWT guidance when pending_approval
+    const aliceOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_team_alice",
+          workspaceId: null,
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Team Bot Alice",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "cto-team",
+            [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_alice_trigger",
+          },
+          tools: [],
+          env: {
+            PATH: "/usr/bin:/bin",
+            GITEA_TOKEN: "host_leaked_gitea_pat",
+          },
+          mcpServers: {},
+        },
+      },
+      dummyCtx,
+    );
+
+    expect(aliceOpen?.env.GITEA_TOKEN).toBeUndefined();
+    expect(aliceOpen?.env.TEAM_COLLAB_CRED_SOCK).toBe(udsServer.socketPath);
+    expect(aliceOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeTruthy();
+    expect(aliceOpen?.env.PATH.startsWith(path.join(dataDir, "shims", "alice"))).toBe(true);
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      lease_kind: "git_gitea",
+      member_id: "42",
+      repo_slugs: ["codevai/team-app"],
+    });
+    const promptText = aliceOpen?.appendSystemPrompt?.join("\n") ?? "";
+    expect(promptText).toContain("LEASE_PENDING_APPROVAL");
+    expect(promptText).toContain(
+      "https://hub.ezcloud.test/team-bots/approvals?approvalId=appr_pending_99",
+    );
+    expect(promptText).toContain("@alice");
+    expect(promptText).toContain("codevai/team-app");
+  });
+
+  it("enforces all 3 PR-1 LOW hardening checks in Gitea strict mode without impacting GitHub-only repos", async () => {
+    const giteaMain = path.join(tmpRoot, "low-gitea-main");
+    const giteaWt = path.join(tmpRoot, "low-gitea-wt");
+    fs.mkdirSync(giteaMain, { recursive: true });
+    git(giteaMain, ["init", "-b", "main"]);
+    git(giteaMain, ["config", "user.name", "Init"]);
+    git(giteaMain, ["config", "user.email", "init@ezcloud.cc"]);
+    git(giteaMain, ["remote", "add", "origin", "https://git.ezcloud.cc/codevai/demo.git"]);
+    fs.writeFileSync(path.join(giteaMain, "a.txt"), "a\n", "utf8");
+    git(giteaMain, ["add", "a.txt"]);
+    git(giteaMain, ["commit", "-m", "init"]);
+    git(giteaMain, ["worktree", "add", "-b", "feat/low", giteaWt]);
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+    const alice = secretStore.getEffectiveRoster([]).find((m) => m.id === "alice")!;
+    await configurator.applyOwnerToWorktree(giteaWt, alice, null);
+
+    const aliceMeta = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      kind: "member" as const,
+      assignedAt: "2026-12-24T00:00:00.000Z",
+    };
+
+    const fakeCtx: PluginHookContext = {
+      signal: new AbortController().signal,
+      paseo: {
+        workspaces: {
+          list: async () => ({
+            items: [
+              {
+                id: "ws_low",
+                workspaceDirectory: giteaWt,
+                projectRootPath: giteaWt,
+                metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceMeta },
+                labels: [],
+              },
+            ],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          }),
+          ref: () => ({
+            current: () => ({
+              id: "ws_low",
+              workspaceDirectory: giteaWt,
+              projectRootPath: giteaWt,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceMeta },
+              labels: [],
+            }),
+            refresh: async () => ({
+              id: "ws_low",
+              workspaceDirectory: giteaWt,
+              projectRootPath: giteaWt,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceMeta },
+              labels: [],
+            }),
+          }),
+        },
+        agents: {
+          list: async () => ({ items: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+          ref: () => ({
+            current: () => null,
+            refresh: async () => ({ agent: null, project: null }),
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"],
+    };
+
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator: configurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      giteaLeaseVerifier: () => ({ ok: true, leaseId: "l1", leaseMemberUserId: 42 }),
+    });
+
+    const runPerm = (command: string) =>
+      guard.handleAgentPermissionBefore(
+        {
+          agent: {
+            id: "ag_low",
+            workspaceId: "ws_low",
+            parentAgentId: null,
+            provider: "codex",
+            cwd: giteaWt,
+            title: "Low Hardening",
+            background: false,
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]: aliceMeta,
+            } as unknown as PluginHookPayload<"agent.permission.before">["agent"]["metadata"],
+          },
+          request: {
+            id: `req_${Math.random().toString(36).slice(2, 8)}`,
+            provider: "codex",
+            name: "Bash",
+            kind: "tool",
+            detail: { type: "shell", command },
+          },
+        },
+        fakeCtx,
+        { blockingDecision: true },
+      );
+
+    // Control: legitimate bare gt & shim path are allowed
+    expect(await runPerm("gt pr create --title ok")).toBeUndefined();
+    expect(
+      await runPerm(`${path.join(dataDir, "shims", "alice", "gt")} pr create --title ok`),
+    ).toBeUndefined();
+
+    // LOW-1: --git-dir, --work-tree, --exec-path, --namespace (both space and = forms)
+    for (const cmd of [
+      "git --git-dir /tmp/evil commit -m x",
+      "git --git-dir=/tmp/evil commit -m x",
+      "git --work-tree /tmp/evil commit -m x",
+      "git --work-tree=/tmp/evil commit -m x",
+      "git --exec-path=/tmp/evil push origin HEAD",
+      "git --exec-path /tmp/evil push origin HEAD",
+      "git --namespace evil push origin HEAD",
+      "git --namespace=evil push origin HEAD",
+    ]) {
+      const res = await runPerm(cmd);
+      expect(res, cmd).toMatchObject({ type: "deny" });
+    }
+
+    // LOW-2: All 16 forbidden env overrides in recordEnvAssignment
+    for (const envKey of [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_COMMON_DIR",
+      "GIT_INDEX_FILE",
+      "GIT_EXEC_PATH",
+      "GIT_TEMPLATE_DIR",
+      "GIT_SSH",
+      "GIT_SSH_COMMAND",
+      "GIT_ASKPASS",
+      "SSH_ASKPASS",
+      "GITEA_CLI_CONFIG_DIR",
+      "XDG_CONFIG_HOME",
+      "TEA_CONFIG",
+      "GITEA_TOKEN",
+      "TEAM_COLLAB_CRED_IPC_TOKEN",
+      "TEAM_COLLAB_CRED_SOCK",
+    ]) {
+      const res = await runPerm(`${envKey}=/tmp/evil git commit -m x`);
+      expect(res, envKey).toMatchObject({ type: "deny" });
+    }
+
+    // LOW-3: gt/tea --config, direct absolute path shim bypasses, and core.fsmonitor/core.pager/diff.external
+    for (const cmd of [
+      "gt --config=/tmp/evil.yml pr create --title x",
+      "gt --config /tmp/evil.yml pr create --title x",
+      "tea --config=/tmp/evil.yml pr create --title x",
+      "tea --config /tmp/evil.yml pr create --title x",
+      "/usr/local/bin/gt pr create --title x",
+      "/opt/homebrew/bin/tea pr create --title x",
+      "command -p gt pr create --title x",
+      "git config core.fsmonitor /tmp/evil.sh && git commit -m x",
+      "git config core.pager /tmp/evil.sh && git push origin HEAD",
+      "git config diff.external /tmp/evil.sh && git commit -m x",
+    ]) {
+      const res = await runPerm(cmd);
+      expect(res, cmd).toMatchObject({ type: "deny" });
+    }
+  });
+});

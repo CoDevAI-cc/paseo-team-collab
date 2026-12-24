@@ -566,12 +566,12 @@ describe("AttributionGuard & command classifier", () => {
       GIT_COMMITTER_NAME: "Alice Chen",
       GIT_COMMITTER_EMAIL: "alice@corp.local",
       GH_TOKEN: "ghp_alice_secret_5678",
-      GITEA_TOKEN: "gta_alice_secret_1234",
-      GITEA_INSTANCE_URL: "https://gitea.corp.local",
-      GITEA_CLI_CONFIG_DIR: path.join(dataDir, "xdg", "alice", "gitea-cli"),
       TEAM_COLLAB_OWNER_ID: "alice",
     });
-    expect(openedClaimed?.env.PATH.startsWith(path.join(dataDir, "shims", "alice"))).toBe(true);
+    // Zero-disk L2: Gitea tokens/config dirs are NEVER injected into agent env
+    expect(openedClaimed?.env.GITEA_TOKEN).toBeUndefined();
+    expect(openedClaimed?.env.GITEA_INSTANCE_URL).toBeUndefined();
+    expect(openedClaimed?.env.GITEA_CLI_CONFIG_DIR).toBeUndefined();
     expect(openedClaimed?.appendSystemPrompt ?? []).toHaveLength(0);
 
     // 2. Unclaimed workspace -> appends prohibition prompt & denies git commit/push, allows git status/diff
