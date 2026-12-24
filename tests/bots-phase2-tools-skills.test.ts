@@ -764,6 +764,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       botStore,
       usageLedger,
       attributionGuard,
+      triggeredByMemberId: "jerry",
       getPolicies: () => ({ enforceWorktreeOnCreate: false }),
       onWorkspaceAssigned: (workspaceId) => {
         assignedNotifications.push(workspaceId);
@@ -1170,6 +1171,40 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect((reassigned.structuredContent as { owner: { id: string } | null }).owner?.id).toBe(
       "alice",
     );
+
+    // Anti-tampering: jerry-triggered bot CANNOT rebind alice's claimed workspace to a third party or release it
+    const thirdPartyBlocked = await byName.get("bot_assign_workspace")!.execute(
+      {
+        workspaceId: "wks_created_1",
+        memberId: "jerry",
+        handoffFromMemberId: "alice",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(thirdPartyBlocked.isError).toBe(true);
+    expect(thirdPartyBlocked.text).toContain("triggeredByMemberId === 'alice'");
+    expect(
+      (workspacesById.get("wks_created_1")?.metadata["team-collab.owner"] as { id?: string })?.id,
+    ).toBe("alice");
+
+    // Unattended bot (triggeredByMemberId = null) ALSO cannot rebind alice's workspace
+    const unattendedTools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      usageLedger,
+      attributionGuard,
+      triggeredByMemberId: null,
+      getPolicies: () => ({ enforceWorktreeOnCreate: false }),
+    });
+    const unattendedAssign = unattendedTools.find((t) => t.name === "bot_assign_workspace")!;
+    const noTriggerBlocked = await unattendedAssign.execute(
+      { workspaceId: "wks_created_1", memberId: null, confirmed: true },
+      ctx,
+    );
+    expect(noTriggerBlocked.isError).toBe(true);
+    expect(noTriggerBlocked.text).toContain("current trigger: none");
 
     const auditActions = usageLedger
       .queryAuditEvents({ limit: 20, offset: 0 })

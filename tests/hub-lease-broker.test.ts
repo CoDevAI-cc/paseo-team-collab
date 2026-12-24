@@ -1549,4 +1549,114 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       code: "TOO_MANY_PENDING_APPROVALS",
     });
   });
+
+  it("enforces Option A for team bots and scheduled runs: never falls back to ownerMemberId for leaseMemberId", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        status: "issued",
+        lease_id: "lease_should_not_issue",
+        ephemeral_token: "eph_should_not_issue",
+        expires_at: "2026-12-22T01:00:00.000Z",
+        granted_scopes: ["knowledge"],
+      }),
+    );
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+    const { botStore, memoryStore, runtime } = createRuntimeWithBroker(broker);
+
+    const teamBot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "team-opt-a",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        hubBinding: makeBinding(),
+        knowledgePolicy: {
+          ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+          mode: "hybrid",
+          externalMcpIds: [],
+          includeHostShared: true,
+        },
+        mcpBindings: [
+          {
+            enabled: true,
+            inlineServer: {
+              id: "hub-knowledge",
+              name: "Hub Knowledge",
+              transport: "http",
+              url: `${HUB_URL}/mcp/knowledge`,
+              env: {},
+              headers: {},
+              secretRefs: {},
+              args: [],
+              role: "knowledge",
+              enabled: true,
+            },
+          },
+        ],
+      }),
+    );
+
+    // 1. Team bot thread with createdByMemberId === null -> MUST NOT fall back to ownerMemberId ("alice")
+    memoryStore.upsertThread({
+      threadId: "thr_no_trigger",
+      botId: teamBot.id,
+      agentId: "ag_no_trigger",
+      title: "Unattributed team thread",
+      isPrimary: false,
+      createdByMemberId: null,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:00:00.000Z",
+    });
+    const noTriggerOpen = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        agentId: "ag_no_trigger",
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_no_trigger",
+        },
+      }),
+      makeHookContext(),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((noTriggerOpen!.appendSystemPrompt ?? []).join("\n")).toContain(
+      "MISSING_TRIGGERED_BY_MEMBER",
+    );
+    const noTriggerMcps = noTriggerOpen!.mcpServers as Record<
+      string,
+      { headers?: Record<string, string> }
+    >;
+    expect(noTriggerMcps["hub-knowledge"]?.headers?.Authorization).toBeUndefined();
+
+    // 2. Unattended schedule thread (even with createdByMemberId stamped as ownerMemberId) -> MUST NOT fall back
+    memoryStore.upsertThread({
+      threadId: "thr_sched_1",
+      botId: teamBot.id,
+      agentId: "ag_sched_1",
+      title: "Scheduled · Nightly",
+      isPrimary: false,
+      kind: "schedule",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:00:00.000Z",
+    });
+    const schedOpen = await runtime.handleAgentOpenBefore(
+      makeOpenRequest({
+        agentId: "ag_sched_1",
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_sched_1",
+        },
+      }),
+      makeHookContext(),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((schedOpen!.appendSystemPrompt ?? []).join("\n")).toContain(
+      "MISSING_TRIGGERED_BY_MEMBER",
+    );
+  });
 });

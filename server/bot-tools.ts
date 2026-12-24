@@ -3077,6 +3077,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       input: z.object({
         workspaceId: z.string().trim().min(1),
         memberId: z.string().trim().min(1).nullable(),
+        handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
         confirmed: z.boolean().default(false),
       }),
       execute: async (input, context) => {
@@ -3104,10 +3105,36 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
         const previousOwner = parseWorkspaceOwnerMetadata(resolvedWs.wsLike.metadata);
-        const assigned = await attributionGuard.assignWorkspaceOwner(
-          { workspaceId: input.workspaceId, memberId: input.memberId },
-          context.paseo,
-        );
+        const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
+          if (!triggeredBy || triggeredBy !== previousOwner.id) {
+            return {
+              text: `Refusing to reassign workspace '${input.workspaceId}' owned by @${previousOwner.id}: bot_assign_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}). Rebinding another member's workspace to a third party is forbidden.`,
+              isError: true,
+            };
+          }
+        }
+        let assigned: Awaited<ReturnType<AttributionGuard["assignWorkspaceOwner"]>>;
+        try {
+          assigned = await attributionGuard.assignWorkspaceOwner(
+            {
+              workspaceId: input.workspaceId,
+              memberId: input.memberId,
+              actorMemberId: triggeredBy,
+              handoffFromMemberId:
+                previousOwner?.kind === "member" && previousOwner.id === triggeredBy
+                  ? (input.handoffFromMemberId ?? previousOwner.id)
+                  : undefined,
+              confirmed: input.confirmed,
+            },
+            context.paseo,
+          );
+        } catch (err) {
+          return {
+            text: err instanceof Error ? err.message : String(err),
+            isError: true,
+          };
+        }
         const prevId = previousOwner?.id ?? null;
         const nextId = assigned.owner?.id ?? null;
         if (prevId !== nextId) {
@@ -3126,16 +3153,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             // Ignore handoff persistence error
           }
         }
+        const triggerLabel = triggeredBy ? ` (triggered by @${triggeredBy})` : "";
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",
           action: "bot.assign_workspace",
-          riskLevel: "info",
+          riskLevel: prevId && prevId !== nextId ? "medium" : "info",
           workspaceId: input.workspaceId,
           targetOwnerId: nextId,
           targetOwnerName: assigned.owner?.name ?? null,
           summary: nextId
-            ? `Bot '${liveBot.id}' assigned workspace ${input.workspaceId} to @${nextId}`
-            : `Bot '${liveBot.id}' cleared owner of workspace ${input.workspaceId}`,
+            ? `Bot '${liveBot.id}' assigned workspace ${input.workspaceId} from ${prevId ? `@${prevId}` : "unclaimed"} to @${nextId}${triggerLabel}`
+            : `Bot '${liveBot.id}' cleared owner of workspace ${input.workspaceId} (was ${prevId ? `@${prevId}` : "unclaimed"})${triggerLabel}`,
         });
         onWorkspaceAssigned?.(input.workspaceId, context.paseo);
 

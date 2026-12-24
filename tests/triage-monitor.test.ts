@@ -714,7 +714,11 @@ describe("server/triage-monitor & index.server integration", () => {
     expect(turn3.stopKind).toBe("canceled");
 
     // Reassign ws_budget from Alice to Bob -> handoff brief records previousOwner=Alice, currentOwner=Bob
-    await callRpc(teamCollabWorkspaceAssignRpc, { workspaceId: "ws_budget", memberId: "bob" });
+    await callRpc(teamCollabWorkspaceAssignRpc, {
+      workspaceId: "ws_budget",
+      memberId: "bob",
+      actorMemberId: "alice",
+    });
 
     const triageSnap = await callRpc(teamCollabTriageSnapshotRpc, {
       memberId: "bob",

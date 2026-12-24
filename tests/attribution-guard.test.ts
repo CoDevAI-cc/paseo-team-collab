@@ -853,8 +853,11 @@ describe("AttributionGuard & command classifier", () => {
     expect(agents.get("ag_running")!.reloadCount).toBe(1);
     expect(await guard.handleAgentTurnAfterReloadIfNeeded("ag_running", ctx.paseo)).toBe(false);
 
-    // Now reassign workspace to Bob (no tokens, no SSH key) and reopen with Alice's stale env
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_swap", memberId: "bob" }, ctx.paseo);
+    // Now reassign workspace to Bob (no tokens, no SSH key) via Alice self-transfer and reopen with Alice's stale env
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_swap", memberId: "bob", actorMemberId: "alice" },
+      ctx.paseo,
+    );
 
     const aliceShimDir = path.join(dataDir, "shims", "alice");
     const reopenedForBob = await guard.handleAgentOpenBefore(
@@ -904,8 +907,11 @@ describe("AttributionGuard & command classifier", () => {
     expect(reopenedForBob?.env.GIT_SSH_COMMAND).toBeUndefined();
     expect(reopenedForBob?.env.PATH).toBe("/usr/bin");
 
-    // Unassign workspace -> strips all identity env vars as well
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_swap", memberId: null }, ctx.paseo);
+    // Unassign workspace (by current owner Bob) -> strips all identity env vars as well
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_swap", memberId: null, actorMemberId: "bob" },
+      ctx.paseo,
+    );
     const reopenedUnclaimed = await guard.handleAgentOpenBefore(
       {
         request: {
@@ -1030,12 +1036,23 @@ describe("AttributionGuard & command classifier", () => {
     await guard.assignWorkspaceOwner({ workspaceId: "wks_labeled", memberId: "alice" }, ctx.paseo);
     expect(workspaces.get("wks_labeled")!.labels).toEqual(["WT", "feature", "@alice"]);
 
-    // 2. Transfer to Bob -> removes @alice and adds @bob
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_labeled", memberId: "bob" }, ctx.paseo);
+    // 2. Transfer to Bob via explicit handoff -> removes @alice and adds @bob
+    await guard.assignWorkspaceOwner(
+      {
+        workspaceId: "wks_labeled",
+        memberId: "bob",
+        handoffFromMemberId: "alice",
+        confirmed: true,
+      },
+      ctx.paseo,
+    );
     expect(workspaces.get("wks_labeled")!.labels).toEqual(["WT", "feature", "@bob"]);
 
-    // 3. Unclaim -> removes @bob while preserving WT and feature
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_labeled", memberId: null }, ctx.paseo);
+    // 3. Unclaim by Bob -> removes @bob while preserving WT and feature
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_labeled", memberId: null, actorMemberId: "bob" },
+      ctx.paseo,
+    );
     expect(workspaces.get("wks_labeled")!.labels).toEqual(["WT", "feature"]);
   });
 
@@ -1805,8 +1822,11 @@ describe("AttributionGuard & command classifier", () => {
     await Promise.resolve();
     expect(writeLog1).toEqual([{ agentId: "ag_rebind", ownerId: "alice" }]);
 
-    // Unclaim workspace (null) -> invalidates alice writeback state
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_rebind", memberId: null }, ctx1.paseo);
+    // Unclaim workspace (null) by owner alice -> invalidates alice writeback state
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_rebind", memberId: null, actorMemberId: "alice" },
+      ctx1.paseo,
+    );
     expect(writeLog1).toEqual([
       { agentId: "ag_rebind", ownerId: "alice" },
       { agentId: "ag_rebind", ownerId: null },
@@ -1824,9 +1844,12 @@ describe("AttributionGuard & command classifier", () => {
       { agentId: "ag_rebind", ownerId: "alice" },
     ]);
 
-    // Direct switch to bob (simulate workspace updated without agent metadata written) -> signature changes member:alice -> member:bob
+    // Direct switch to bob (owner-authorized transfer) -> signature changes member:alice -> member:bob
     failNextPropagateSetMetadata = true;
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_rebind", memberId: "bob" }, ctx1.paseo);
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_rebind", memberId: "bob", actorMemberId: "alice" },
+      ctx1.paseo,
+    );
     await guard.handleAgentOpenBefore({ request: rebindOpenReq }, ctx1);
     await Promise.resolve();
     await Promise.resolve();
@@ -1940,7 +1963,7 @@ describe("AttributionGuard & command classifier", () => {
       }
 
       const assignPromise = guard.assignWorkspaceOwner(
-        { workspaceId: wsId, memberId: targetMemberId },
+        { workspaceId: wsId, memberId: targetMemberId, actorMemberId: "alice" },
         raceCtx.paseo,
       );
       // Wait until assignPromise is paused inside agents.list() (right before propagateOwnerToWorkspaceAgents updates token)
@@ -2044,7 +2067,7 @@ describe("AttributionGuard & command classifier", () => {
 
     // Switch workspace owner to bob -> assigns newer token T2 and writes bob
     await guard.assignWorkspaceOwner(
-      { workspaceId: "wks_reject_race", memberId: "bob" },
+      { workspaceId: "wks_reject_race", memberId: "bob", actorMemberId: "alice" },
       rejCtx.paseo,
     );
     expect(rejectWrites).toEqual(["alice", "bob"]);
@@ -2533,7 +2556,10 @@ describe("AttributionGuard & command classifier", () => {
     // Subsequent reassignment MUST NOT touch ag_stale_race or ag_internal_helper
     setMetadataCalls.length = 0;
     reloadCalls.length = 0;
-    await guard.assignWorkspaceOwner({ workspaceId: "wks_owned", memberId: null }, ctx.paseo);
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_owned", memberId: null, actorMemberId: "alice" },
+      ctx.paseo,
+    );
     expect(setMetadataCalls).toEqual(["ag_unclaimed_existing"]);
     expect(reloadCalls).toEqual(["ag_unclaimed_existing"]);
 

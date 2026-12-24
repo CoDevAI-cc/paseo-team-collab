@@ -833,6 +833,8 @@ export const teamCollabWorkspaceAssignRpc = definePermittedRpc({
     memberId: z.string().min(1).nullable(),
     actorMemberId: z.string().trim().min(1).nullable().optional(),
     deviceReaderId: z.string().trim().min(1).nullable().optional(),
+    handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
+    confirmed: z.boolean().optional(),
   }),
   output: z.object({
     workspaceId: z.string(),
