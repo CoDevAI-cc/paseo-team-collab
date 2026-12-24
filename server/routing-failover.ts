@@ -8,6 +8,7 @@ import {
   type BotTaskAcceptanceCriterionInput,
   type BotTaskDeliverable,
   type BotTaskStatus,
+  type RoutingCatalogEntry,
   type RoutingCircuitBreakerSettings,
 } from "../shared/contracts.js";
 import {
@@ -109,6 +110,42 @@ export function normalizeCircuitProviderKey(
   const split = splitBotProviderSpec(trimmed);
   const key = split.provider?.trim().toLowerCase() || trimmed.toLowerCase();
   return key || null;
+}
+
+export function normalizeModelSpecKey(providerSpec: string | null | undefined): string | null {
+  if (typeof providerSpec !== "string") {
+    return null;
+  }
+  const trimmed = providerSpec.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const split = splitBotProviderSpec(trimmed);
+  const providerKey = split.provider?.trim().toLowerCase() || "";
+  const modelKey = split.model?.trim().toLowerCase() || "";
+  if (providerKey && modelKey) {
+    return `${providerKey}/${modelKey}`;
+  }
+  return providerKey || trimmed.toLowerCase() || null;
+}
+
+export interface CandidateConcurrencySnapshot {
+  readonly providerKey: string;
+  readonly modelSpecKey: string;
+  readonly providerActive: number;
+  readonly providerHardLimit: number | null;
+  readonly modelActive: number;
+  readonly modelSoftLimit: number | null;
+  readonly modelHardLimit: number | null;
+  readonly hardLimited: boolean;
+  readonly softSaturated: boolean;
+  readonly occupancyRatio: number;
+}
+
+export interface ConcurrencyRuntimeSnapshot {
+  readonly concurrencyByProvider: Record<string, number>;
+  readonly concurrencyByModel: Record<string, number>;
+  readonly circuitStates: ProviderCircuitState[];
 }
 
 /** Tracks per-provider in-memory failure counts, cooldowns, half-open probes, and quota backoff. */
@@ -983,6 +1020,7 @@ export interface RoutingFailoverManagerOptions {
   readonly circuitBreaker?: ProviderCircuitBreaker;
   readonly getCircuitBreakerSettings?: () => RoutingCircuitBreakerSettings | undefined;
   readonly getProviderConcurrencyLimits?: () => Readonly<Record<string, number>> | undefined;
+  readonly getCatalog?: () => Readonly<Record<string, RoutingCatalogEntry>> | undefined;
   readonly now?: () => number;
   readonly probeTimeoutMs?: number;
 }
@@ -1134,18 +1172,32 @@ function hasCompletedFirstTurnSnapshot(snapshotRaw: unknown): boolean {
   return false;
 }
 
-/** Manages first-byte timeout watchdogs, in-flight relay deduplication, and bounded relayDepth tracking. */
+interface ActiveConcurrencySlot {
+  readonly providerKey: string;
+  readonly modelSpecKey: string;
+}
+
+function normalizePositiveLimit(raw: number | null | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) {
+    return null;
+  }
+  return Math.max(1, Math.trunc(raw));
+}
+
+/** Manages first-byte timeout watchdogs, in-flight relay deduplication, dual-layer concurrency, and bounded relayDepth tracking. */
 export class RoutingFailoverManager {
   private readonly circuitBreaker: ProviderCircuitBreaker;
   private readonly getProviderConcurrencyLimits: () => Readonly<Record<string, number>>;
+  private readonly getCatalog: () => Readonly<Record<string, RoutingCatalogEntry>>;
   private readonly now: () => number;
   private readonly watches = new Map<string, WatchEntry>();
   private readonly inFlightRelays = new Set<string>();
   private readonly relayDepthByAgentId = new Map<string, number>();
   private readonly relayDepthByThreadId = new Map<string, number>();
-  private readonly activeConcurrencyByAgentId = new Map<string, string>();
+  private readonly activeSlotByAgentId = new Map<string, ActiveConcurrencySlot>();
   private readonly concurrencyAcquiredAtByAgentId = new Map<string, number>();
   private readonly concurrencyCountByProvider = new Map<string, number>();
+  private readonly concurrencyCountByModel = new Map<string, number>();
   private readonly recentCompletedTurns = new Map<string, number>();
   private readonly probeTimeoutMs: number;
   private nextWatchToken = 1;
@@ -1161,6 +1213,7 @@ export class RoutingFailoverManager {
       });
     this.getProviderConcurrencyLimits = () =>
       options?.getProviderConcurrencyLimits?.() ?? DEFAULT_PROVIDER_CONCURRENCY_LIMITS;
+    this.getCatalog = () => options?.getCatalog?.() ?? {};
     this.probeTimeoutMs =
       typeof options?.probeTimeoutMs === "number" && Number.isFinite(options.probeTimeoutMs)
         ? Math.max(1, Math.trunc(options.probeTimeoutMs))
@@ -1171,12 +1224,48 @@ export class RoutingFailoverManager {
     return this.circuitBreaker;
   }
 
-  getConcurrencyLimit(providerSpec: string | null | undefined): number | null {
+  private lookupCatalogEntry(providerSpec: string): RoutingCatalogEntry | undefined {
+    const catalog = this.getCatalog();
+    const trimmed = providerSpec.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    const split = splitBotProviderSpec(trimmed);
+    const providerId = split.provider ?? trimmed;
+    if (catalog[trimmed]) {
+      return catalog[trimmed];
+    }
+    const modelSpecKey = normalizeModelSpecKey(trimmed);
+    const providerKey = normalizeCircuitProviderKey(trimmed);
+    if (modelSpecKey) {
+      for (const [key, entry] of Object.entries(catalog)) {
+        if (normalizeModelSpecKey(key) === modelSpecKey) {
+          return entry;
+        }
+      }
+    }
+    if (catalog[providerId]) {
+      return catalog[providerId];
+    }
+    if (providerKey) {
+      for (const [key, entry] of Object.entries(catalog)) {
+        if (!key.includes("/") && normalizeCircuitProviderKey(key) === providerKey) {
+          return entry;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  getConcurrencyLimit(
+    providerSpec: string | null | undefined,
+    providerLimitsOverride?: Readonly<Record<string, number>>,
+  ): number | null {
     const key = normalizeCircuitProviderKey(providerSpec);
     if (!key) {
       return null;
     }
-    const limits = this.getProviderConcurrencyLimits();
+    const limits = providerLimitsOverride ?? this.getProviderConcurrencyLimits();
     for (const [rawKey, rawLimit] of Object.entries(limits)) {
       if (
         rawKey.trim().toLowerCase() === key &&
@@ -1197,24 +1286,124 @@ export class RoutingFailoverManager {
     return this.concurrencyCountByProvider.get(key) ?? 0;
   }
 
+  getModelInFlightCount(providerSpec: string | null | undefined): number {
+    const key = normalizeModelSpecKey(providerSpec);
+    if (!key) {
+      return 0;
+    }
+    return this.concurrencyCountByModel.get(key) ?? 0;
+  }
+
+  getCandidateConcurrency(
+    providerSpec: string,
+    catalogEntry?: RoutingCatalogEntry | null,
+    excludeAgentId?: string | null,
+    providerLimitsOverride?: Readonly<Record<string, number>>,
+  ): CandidateConcurrencySnapshot {
+    const providerKey = normalizeCircuitProviderKey(providerSpec) ?? "";
+    const modelSpecKey = normalizeModelSpecKey(providerSpec) ?? providerKey;
+    const effectiveEntry =
+      catalogEntry === undefined
+        ? this.lookupCatalogEntry(providerSpec)
+        : (catalogEntry ?? undefined);
+
+    const providerHardLimit = providerKey
+      ? this.getConcurrencyLimit(providerKey, providerLimitsOverride)
+      : null;
+    const modelHardLimit = normalizePositiveLimit(effectiveEntry?.hardConcurrencyLimit);
+    const rawSoftLimit = normalizePositiveLimit(effectiveEntry?.softConcurrencyLimit);
+    let effectiveSoft: number | null = rawSoftLimit;
+    if (effectiveSoft !== null && modelHardLimit !== null) {
+      effectiveSoft = Math.min(effectiveSoft, modelHardLimit);
+    }
+
+    let providerActive = providerKey ? (this.concurrencyCountByProvider.get(providerKey) ?? 0) : 0;
+    let modelActive = modelSpecKey ? (this.concurrencyCountByModel.get(modelSpecKey) ?? 0) : 0;
+
+    const cleanExclude = excludeAgentId?.trim();
+    if (cleanExclude) {
+      const excludedSlot = this.activeSlotByAgentId.get(cleanExclude);
+      if (excludedSlot) {
+        if (providerKey && excludedSlot.providerKey === providerKey) {
+          providerActive = Math.max(0, providerActive - 1);
+        }
+        if (modelSpecKey && excludedSlot.modelSpecKey === modelSpecKey) {
+          modelActive = Math.max(0, modelActive - 1);
+        }
+      }
+    }
+
+    const hardLimited =
+      (providerHardLimit !== null && providerActive >= providerHardLimit) ||
+      (modelHardLimit !== null && modelActive >= modelHardLimit);
+    const softSaturated = effectiveSoft !== null && modelActive >= effectiveSoft;
+
+    const modelDenom = modelHardLimit ?? effectiveSoft;
+    let occupancyRatio: number;
+    if (modelDenom !== null || providerHardLimit !== null) {
+      occupancyRatio = Math.max(
+        modelDenom !== null ? modelActive / modelDenom : 0,
+        providerHardLimit !== null ? providerActive / providerHardLimit : 0,
+      );
+    } else {
+      occupancyRatio = modelActive === 0 ? 0 : modelActive / 100;
+    }
+
+    return {
+      providerKey,
+      modelSpecKey,
+      providerActive,
+      providerHardLimit,
+      modelActive,
+      modelSoftLimit: effectiveSoft,
+      modelHardLimit,
+      hardLimited,
+      softSaturated,
+      occupancyRatio,
+    };
+  }
+
+  getConcurrencyByProvider(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [key, count] of this.concurrencyCountByProvider.entries()) {
+      if (count > 0) {
+        out[key] = count;
+      }
+    }
+    return out;
+  }
+
+  getConcurrencyByModel(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [key, count] of this.concurrencyCountByModel.entries()) {
+      if (count > 0) {
+        out[key] = count;
+      }
+    }
+    return out;
+  }
+
+  getCircuitStates(nowMs?: number): ProviderCircuitState[] {
+    return this.circuitBreaker.snapshot(nowMs);
+  }
+
+  getConcurrencySnapshot(nowMs?: number): ConcurrencyRuntimeSnapshot {
+    return {
+      concurrencyByProvider: this.getConcurrencyByProvider(),
+      concurrencyByModel: this.getConcurrencyByModel(),
+      circuitStates: this.getCircuitStates(nowMs),
+    };
+  }
+
   hasConcurrencyCapacity(
     providerSpec: string | null | undefined,
     excludeAgentId?: string | null,
+    catalogEntry?: RoutingCatalogEntry | null,
   ): boolean {
-    const key = normalizeCircuitProviderKey(providerSpec);
-    if (!key) {
+    if (!providerSpec || !normalizeCircuitProviderKey(providerSpec)) {
       return true;
     }
-    const limit = this.getConcurrencyLimit(key);
-    if (limit === null) {
-      return true;
-    }
-    let active = this.concurrencyCountByProvider.get(key) ?? 0;
-    const cleanExclude = excludeAgentId?.trim();
-    if (cleanExclude && this.activeConcurrencyByAgentId.get(cleanExclude) === key) {
-      active = Math.max(0, active - 1);
-    }
-    return active < limit;
+    return !this.getCandidateConcurrency(providerSpec, catalogEntry, excludeAgentId).hardLimited;
   }
 
   private recordCompletedTurnTimestamp(agentId: string, endedAtMs: number): void {
@@ -1258,26 +1447,41 @@ export class RoutingFailoverManager {
   acquireConcurrencySlot(
     agentId: string | null | undefined,
     providerSpec: string | null | undefined,
-    options?: { enforceLimit?: boolean },
+    options?: { enforceLimit?: boolean; catalogEntry?: RoutingCatalogEntry | null },
   ): boolean {
     const cleanId = agentId?.trim();
-    const key = normalizeCircuitProviderKey(providerSpec);
-    if (!cleanId || !key || this.disposed) {
+    const providerKey = normalizeCircuitProviderKey(providerSpec);
+    const modelSpecKey = normalizeModelSpecKey(providerSpec);
+    if (!cleanId || !providerKey || !modelSpecKey || this.disposed) {
       return false;
     }
-    const prevKey = this.activeConcurrencyByAgentId.get(cleanId);
-    if (prevKey === key) {
+    const prevSlot = this.activeSlotByAgentId.get(cleanId);
+    if (
+      prevSlot &&
+      prevSlot.providerKey === providerKey &&
+      prevSlot.modelSpecKey === modelSpecKey
+    ) {
       return true;
     }
-    if (options?.enforceLimit !== false && !this.hasConcurrencyCapacity(key, cleanId)) {
-      return false;
+    if (options?.enforceLimit !== false) {
+      const snap = this.getCandidateConcurrency(providerSpec!, options?.catalogEntry, cleanId);
+      if (snap.hardLimited) {
+        return false;
+      }
     }
-    if (prevKey) {
+    if (prevSlot) {
       this.releaseConcurrencySlot(cleanId);
     }
-    this.activeConcurrencyByAgentId.set(cleanId, key);
+    this.activeSlotByAgentId.set(cleanId, { providerKey, modelSpecKey });
     this.concurrencyAcquiredAtByAgentId.set(cleanId, this.now());
-    this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
+    this.concurrencyCountByProvider.set(
+      providerKey,
+      (this.concurrencyCountByProvider.get(providerKey) ?? 0) + 1,
+    );
+    this.concurrencyCountByModel.set(
+      modelSpecKey,
+      (this.concurrencyCountByModel.get(modelSpecKey) ?? 0) + 1,
+    );
     return true;
   }
 
@@ -1291,8 +1495,8 @@ export class RoutingFailoverManager {
     if (!cleanFrom || !cleanTo || this.disposed) {
       return false;
     }
-    const key = this.activeConcurrencyByAgentId.get(cleanFrom);
-    if (!key) {
+    const slot = this.activeSlotByAgentId.get(cleanFrom);
+    if (!slot) {
       return false;
     }
     if (cleanFrom === cleanTo) {
@@ -1309,9 +1513,16 @@ export class RoutingFailoverManager {
     }
     this.releaseConcurrencySlot(cleanFrom);
     this.releaseConcurrencySlot(cleanTo);
-    this.activeConcurrencyByAgentId.set(cleanTo, key);
+    this.activeSlotByAgentId.set(cleanTo, slot);
     this.concurrencyAcquiredAtByAgentId.set(cleanTo, acquiredAtMs || this.now());
-    this.concurrencyCountByProvider.set(key, (this.concurrencyCountByProvider.get(key) ?? 0) + 1);
+    this.concurrencyCountByProvider.set(
+      slot.providerKey,
+      (this.concurrencyCountByProvider.get(slot.providerKey) ?? 0) + 1,
+    );
+    this.concurrencyCountByModel.set(
+      slot.modelSpecKey,
+      (this.concurrencyCountByModel.get(slot.modelSpecKey) ?? 0) + 1,
+    );
     return true;
   }
 
@@ -1320,17 +1531,23 @@ export class RoutingFailoverManager {
     if (!cleanId) {
       return false;
     }
-    const key = this.activeConcurrencyByAgentId.get(cleanId);
-    if (!key) {
+    const slot = this.activeSlotByAgentId.get(cleanId);
+    if (!slot) {
       return false;
     }
-    this.activeConcurrencyByAgentId.delete(cleanId);
+    this.activeSlotByAgentId.delete(cleanId);
     this.concurrencyAcquiredAtByAgentId.delete(cleanId);
-    const next = (this.concurrencyCountByProvider.get(key) ?? 1) - 1;
-    if (next <= 0) {
-      this.concurrencyCountByProvider.delete(key);
+    const nextProvider = (this.concurrencyCountByProvider.get(slot.providerKey) ?? 1) - 1;
+    if (nextProvider <= 0) {
+      this.concurrencyCountByProvider.delete(slot.providerKey);
     } else {
-      this.concurrencyCountByProvider.set(key, next);
+      this.concurrencyCountByProvider.set(slot.providerKey, nextProvider);
+    }
+    const nextModel = (this.concurrencyCountByModel.get(slot.modelSpecKey) ?? 1) - 1;
+    if (nextModel <= 0) {
+      this.concurrencyCountByModel.delete(slot.modelSpecKey);
+    } else {
+      this.concurrencyCountByModel.set(slot.modelSpecKey, nextModel);
     }
     return true;
   }
@@ -1530,9 +1747,10 @@ export class RoutingFailoverManager {
     this.inFlightRelays.clear();
     this.relayDepthByAgentId.clear();
     this.relayDepthByThreadId.clear();
-    this.activeConcurrencyByAgentId.clear();
+    this.activeSlotByAgentId.clear();
     this.concurrencyAcquiredAtByAgentId.clear();
     this.concurrencyCountByProvider.clear();
+    this.concurrencyCountByModel.clear();
     this.recentCompletedTurns.clear();
   }
 }
