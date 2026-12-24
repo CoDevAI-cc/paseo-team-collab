@@ -1659,7 +1659,11 @@ export default function contribute(client: PluginClientContext) {
                 null,
               );
             }
-            if (cleaned !== SYSTEM_BOT_MEMBER_ID) {
+            const prevDefaultMember = getDefaultMemberId();
+            if (
+              cleaned !== SYSTEM_BOT_MEMBER_ID &&
+              (!prevDefaultMember || prevDefaultMember === cleaned)
+            ) {
               setDefaultMemberId(cleaned);
             }
             void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});

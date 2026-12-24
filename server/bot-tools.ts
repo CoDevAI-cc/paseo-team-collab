@@ -2681,6 +2681,21 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
         const { wsLike } = resolvedWs;
+        const previousOwner = parseWorkspaceOwnerMetadata(wsLike.metadata);
+        const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        const mutatesMemberOwnership =
+          previousOwner?.kind === "member" &&
+          (input.targetKind === "team" || input.targetMemberId !== previousOwner.id);
+        if (mutatesMemberOwnership && (!triggeredBy || triggeredBy !== previousOwner.id)) {
+          const targetDesc =
+            input.targetKind === "team"
+              ? `@team:${input.targetTeamSlug}`
+              : `@${input.targetMemberId}`;
+          return {
+            text: `Refusing to hand off workspace '${input.workspaceId}' owned by @${previousOwner.id} to ${targetDesc}: bot_handoff_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}). Rebinding or releasing another member's workspace via bot tools is forbidden.`,
+            isError: true,
+          };
+        }
 
         const sharedExecutor =
           executeWorkspaceHandoff ??
@@ -2698,18 +2713,27 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : null);
 
         if (sharedExecutor) {
-          const execRes = await sharedExecutor(
-            {
-              workspaceId: input.workspaceId,
-              targetKind: input.targetKind,
-              targetMemberId: input.targetMemberId ?? null,
-              targetTeamId: input.targetTeamSlug ?? null,
-              note: input.note ?? null,
-              interruptRunning: input.interruptRunning,
-              actorBot: { id: liveBot.id, name: liveBot.name },
-            },
-            context.paseo,
-          );
+          let execRes: Awaited<ReturnType<typeof runSharedWorkspaceHandoff>>;
+          try {
+            execRes = await sharedExecutor(
+              {
+                workspaceId: input.workspaceId,
+                targetKind: input.targetKind,
+                targetMemberId: input.targetMemberId ?? null,
+                targetTeamId: input.targetTeamSlug ?? null,
+                note: input.note ?? null,
+                actorMemberId: triggeredBy,
+                interruptRunning: input.interruptRunning,
+                actorBot: { id: liveBot.id, name: liveBot.name },
+              },
+              context.paseo,
+            );
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
           if (!execRes.ok) {
             return {
               text: `Handoff blocked: ${execRes.conflict?.message ?? "running agents or lock conflict"}`,
@@ -2753,28 +2777,36 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
         }
 
-        const previousOwner = parseWorkspaceOwnerMetadata(wsLike.metadata);
         const preservedFromOwnerId =
           previousOwner?.id && !previousOwner.id.startsWith("bot:") ? previousOwner.id : null;
         const preservedFromOwnerName = preservedFromOwnerId
           ? (previousOwner?.name ?? preservedFromOwnerId)
           : null;
         const handoffId = `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-        const guardRes = await attributionGuard.handoffWorkspace(
-          {
-            workspaceId: input.workspaceId,
-            targetKind: input.targetKind,
-            targetMemberId: input.targetMemberId ?? null,
-            targetTeamId: input.targetTeamSlug ?? null,
-            status: "handed_off",
-            handoffId,
-            fromOwnerId: preservedFromOwnerId,
-            fromOwnerName: preservedFromOwnerName,
-            fromTeamId: liveBot.teamSlug ?? null,
-            interruptRunning: input.interruptRunning,
-          },
-          context.paseo,
-        );
+        let guardRes: Awaited<ReturnType<AttributionGuard["handoffWorkspace"]>>;
+        try {
+          guardRes = await attributionGuard.handoffWorkspace(
+            {
+              workspaceId: input.workspaceId,
+              targetKind: input.targetKind,
+              targetMemberId: input.targetMemberId ?? null,
+              targetTeamId: input.targetTeamSlug ?? null,
+              status: "handed_off",
+              handoffId,
+              fromOwnerId: preservedFromOwnerId,
+              fromOwnerName: preservedFromOwnerName,
+              fromTeamId: liveBot.teamSlug ?? null,
+              actorMemberId: triggeredBy,
+              interruptRunning: input.interruptRunning,
+            },
+            context.paseo,
+          );
+        } catch (err) {
+          return {
+            text: err instanceof Error ? err.message : String(err),
+            isError: true,
+          };
+        }
         if (!guardRes.ok) {
           return {
             text: `Handoff blocked: ${guardRes.conflict?.message ?? "running agents or lock conflict"}`,
@@ -3077,6 +3109,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       input: z.object({
         workspaceId: z.string().trim().min(1),
         memberId: z.string().trim().min(1).nullable(),
+        handoffFromMemberId: z.string().trim().min(1).nullable().optional(),
         confirmed: z.boolean().default(false),
       }),
       execute: async (input, context) => {
@@ -3104,10 +3137,36 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           return resolvedWs.error;
         }
         const previousOwner = parseWorkspaceOwnerMetadata(resolvedWs.wsLike.metadata);
-        const assigned = await attributionGuard.assignWorkspaceOwner(
-          { workspaceId: input.workspaceId, memberId: input.memberId },
-          context.paseo,
-        );
+        const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
+          if (!triggeredBy || triggeredBy !== previousOwner.id) {
+            return {
+              text: `Refusing to reassign workspace '${input.workspaceId}' owned by @${previousOwner.id}: bot_assign_workspace requires triggeredByMemberId === '${previousOwner.id}' (current trigger: ${triggeredBy ? `@${triggeredBy}` : "none"}). Rebinding another member's workspace to a third party is forbidden.`,
+              isError: true,
+            };
+          }
+        }
+        let assigned: Awaited<ReturnType<AttributionGuard["assignWorkspaceOwner"]>>;
+        try {
+          assigned = await attributionGuard.assignWorkspaceOwner(
+            {
+              workspaceId: input.workspaceId,
+              memberId: input.memberId,
+              actorMemberId: triggeredBy,
+              handoffFromMemberId:
+                previousOwner?.kind === "member" && previousOwner.id === triggeredBy
+                  ? (input.handoffFromMemberId ?? previousOwner.id)
+                  : undefined,
+              confirmed: input.confirmed,
+            },
+            context.paseo,
+          );
+        } catch (err) {
+          return {
+            text: err instanceof Error ? err.message : String(err),
+            isError: true,
+          };
+        }
         const prevId = previousOwner?.id ?? null;
         const nextId = assigned.owner?.id ?? null;
         if (prevId !== nextId) {
@@ -3126,16 +3185,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             // Ignore handoff persistence error
           }
         }
+        const triggerLabel = triggeredBy ? ` (triggered by @${triggeredBy})` : "";
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",
           action: "bot.assign_workspace",
-          riskLevel: "info",
+          riskLevel: prevId && prevId !== nextId ? "medium" : "info",
           workspaceId: input.workspaceId,
           targetOwnerId: nextId,
           targetOwnerName: assigned.owner?.name ?? null,
           summary: nextId
-            ? `Bot '${liveBot.id}' assigned workspace ${input.workspaceId} to @${nextId}`
-            : `Bot '${liveBot.id}' cleared owner of workspace ${input.workspaceId}`,
+            ? `Bot '${liveBot.id}' assigned workspace ${input.workspaceId} from ${prevId ? `@${prevId}` : "unclaimed"} to @${nextId}${triggerLabel}`
+            : `Bot '${liveBot.id}' cleared owner of workspace ${input.workspaceId} (was ${prevId ? `@${prevId}` : "unclaimed"})${triggerLabel}`,
         });
         onWorkspaceAssigned?.(input.workspaceId, context.paseo);
 

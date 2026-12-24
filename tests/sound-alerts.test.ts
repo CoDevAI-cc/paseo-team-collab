@@ -1224,6 +1224,7 @@ describe("shared/sound-alerts", () => {
           workspaceId: "ws_1",
           targetKind: "member",
           targetMemberId: "bob",
+          actorMemberId: "alice",
           actionKind: "handoff",
           note: "Ready for QA",
           checklist: [],

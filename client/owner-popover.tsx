@@ -460,6 +460,8 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         const fallbackRes = await assignWorkspace({
           workspaceId,
           memberId,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setLiveWorkspaceOwner(workspaceId, fallbackRes.owner, {
           isWorktree: fallbackRes.isWorktree,

@@ -947,12 +947,13 @@ export default function contribute(
       usageLedger.registerRepoDirectory(cwd);
     }
   };
-  const attributionGuard = new AttributionGuard({
+  const attributionGuard: AttributionGuard = new AttributionGuard({
     secretStore,
     gitConfigurator,
     getPolicies,
     getSettingsMembers: () => cachedSettings.members,
     onKnownRepoDirectory: (cwd) => trackRepoDir(cwd),
+    resolveManagedBotActor: (params) => botRuntime.resolvePermissionActorInfo(params),
     onPermissionBlocked: (info) => {
       if (info.requestId) {
         if (blockedPermissionRequestIds.size >= 500) {
@@ -1065,7 +1066,7 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
   });
   routingEscalationRef = routingEscalation;
-  const botRuntime = new BotRuntime({
+  const botRuntime: BotRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
     secretStore,
@@ -1520,6 +1521,14 @@ export default function contribute(
     const prevId = previousOwner?.id ?? null;
     const nextId = assigned.owner?.id ?? null;
     if (prevId !== nextId) {
+      const isExplicitHandoff = Boolean(
+        previousOwner?.kind === "member" &&
+        input.handoffFromMemberId?.trim() === previousOwner.id &&
+        input.confirmed === true,
+      );
+      const handoffSuffix = isExplicitHandoff
+        ? ` (confirmed handoff from @${previousOwner!.id})`
+        : "";
       try {
         usageLedger.recordWorkspaceHandoff({
           workspaceId: input.workspaceId,
@@ -1532,7 +1541,7 @@ export default function contribute(
         usageLedger.recordAuditEvent({
           category: "workspace_lifecycle",
           action: nextId ? "workspace.assign" : "workspace.release",
-          riskLevel: "info",
+          riskLevel: isExplicitHandoff ? "medium" : "info",
           actorSource: "plugin_rpc",
           actorId: input.actorMemberId ?? null,
           deviceReaderId: input.deviceReaderId ?? null,
@@ -1540,8 +1549,8 @@ export default function contribute(
           targetOwnerName: assigned.owner?.name ?? null,
           workspaceId: input.workspaceId,
           summary: nextId
-            ? `Assigned workspace ${input.workspaceId} from ${prevId ? `@${prevId}` : "unclaimed"} to @${nextId}`
-            : `Released workspace ${input.workspaceId} owner (was ${prevId ? `@${prevId}` : "unclaimed"})`,
+            ? `Assigned workspace ${input.workspaceId} from ${prevId ? `@${prevId}` : "unclaimed"} to @${nextId}${handoffSuffix}`
+            : `Released workspace ${input.workspaceId} owner (was ${prevId ? `@${prevId}` : "unclaimed"})${handoffSuffix}`,
         });
       } catch {
         // Ignore handoff persistence errors
@@ -1952,6 +1961,8 @@ export default function contribute(
         checklist: input.checklist,
         actorMemberId: input.actorMemberId ?? null,
         actorTeamId: input.actorTeamId ?? null,
+        handoffFromMemberId: input.handoffFromMemberId ?? null,
+        confirmed: input.confirmed,
         expectedHandoffId: input.expectedHandoffId ?? null,
         interruptRunning: input.interruptRunning,
         auditActorSource: "plugin_rpc",
@@ -3530,10 +3541,9 @@ export default function contribute(
       if (payload.agent?.id) {
         routingFailover.markProgress(payload.agent.id);
       }
-      if (
-        payload.agent?.id &&
-        (isManagedBotMetadata(payload.agent.metadata) || isManagedBotDirectory(payload.agent.cwd))
-      ) {
+      const isManagedBot =
+        isManagedBotMetadata(payload.agent?.metadata) || isManagedBotDirectory(payload.agent?.cwd);
+      if (isManagedBot && payload.agent?.id) {
         botDelegation.handleBotPermissionRequested(payload.agent.id);
         const permSummary = payload.request
           ? buildTriagePermissionSummary(payload.request as PermissionRequestLike)
@@ -3544,15 +3554,29 @@ export default function contribute(
         void botRuntime
           .handleScheduledRunPermissionRequested(payload.agent.id, permDetail)
           .catch(() => {});
-        return;
       }
       if (
-        payload.agent?.background ||
-        isInternalOptimizerAgentRecord(payload.agent) ||
-        isInternalDecisionProxyAgentRecord(payload.agent) ||
-        isManagedBotMetadata(payload.agent?.metadata) ||
-        namingManager.isInternalAgent(payload.agent)
+        !isManagedBot &&
+        (payload.agent?.background ||
+          isInternalOptimizerAgentRecord(payload.agent) ||
+          isInternalDecisionProxyAgentRecord(payload.agent) ||
+          namingManager.isInternalAgent(payload.agent))
       ) {
+        return;
+      }
+      if (isManagedBot) {
+        const effectivePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx.paseo;
+        const guardDecision = await attributionGuard.handleAgentPermissionBefore(
+          payload,
+          { ...ctx, paseo: effectivePaseo },
+          { blockingDecision: supportsBlockingPermissionHook },
+        );
+        if (payload.request?.id) {
+          blockedPermissionRequestIds.delete(payload.request.id);
+        }
+        if (supportsBlockingPermissionHook && guardDecision) {
+          return guardDecision as unknown as void;
+        }
         return;
       }
       if (payload.agent?.id) {

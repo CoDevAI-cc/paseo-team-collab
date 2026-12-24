@@ -139,6 +139,7 @@ interface MemberFormState {
   id: string;
   name: string;
   email: string;
+  hubUserId: string;
   teams: string[];
   teamInput: string;
   enabled: boolean;
@@ -149,6 +150,7 @@ const EMPTY_MEMBER_FORM: MemberFormState = {
   id: "",
   name: "",
   email: "",
+  hubUserId: "",
   teams: [],
   teamInput: "",
   enabled: true,
@@ -1589,6 +1591,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       id: member.id,
       name: member.name,
       email: member.email,
+      hubUserId: member.hubUserId !== undefined ? String(member.hubUserId) : "",
       teams: normalizedTeams,
       teamInput: "",
       enabled: member.enabled !== false,
@@ -1964,6 +1967,21 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       return;
     }
 
+    const trimmedHubUserId = form.hubUserId.trim();
+    let parsedHubUserId: number | undefined;
+    if (trimmedHubUserId.length > 0) {
+      if (!/^[1-9]\d*$/.test(trimmedHubUserId)) {
+        setFormError(t("settings.validationHubUserIdInvalid"));
+        return;
+      }
+      const candidate = Number(trimmedHubUserId);
+      if (!Number.isSafeInteger(candidate) || candidate <= 0) {
+        setFormError(t("settings.validationHubUserIdInvalid"));
+        return;
+      }
+      parsedHubUserId = candidate;
+    }
+
     const platformInputs: PlatformCredentialInput[] = [];
     for (const draft of form.platformCredentials) {
       const trimmedServerUrl = draft.serverUrl.trim();
@@ -2044,6 +2062,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           id: trimmedId,
           name: trimmedName,
           email: trimmedEmail,
+          hubUserId: parsedHubUserId,
           teams: form.teams,
           gitProvider: primaryDraft?.provider,
           gitUsername: primaryDraft?.username.trim() || undefined,
@@ -3866,6 +3885,32 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 </FormField>
               </View>
             </View>
+
+            <FormField
+              label={t("settings.fieldHubUserId")}
+              hint={t("settings.fieldHubUserIdHint")}
+              theme={theme}
+            >
+              <TextInput
+                editable={!savingMember}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="number-pad"
+                value={form.hubUserId}
+                onChangeText={(text) => setForm((prev) => ({ ...prev, hubUserId: text }))}
+                placeholder={t("settings.fieldHubUserIdPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    color: theme.colors.foreground,
+                    fontFamily: mono,
+                  },
+                ]}
+              />
+            </FormField>
 
             <FormField
               label={t("settings.fieldTeams")}
