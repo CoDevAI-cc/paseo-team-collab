@@ -5005,6 +5005,13 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
 
     let replacementSeq = 0;
     const sweepPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
       agents: {
         create: async () => ({ id: `ag_sweep_repl_${++replacementSeq}` }),
         list: async () => ({
@@ -5201,6 +5208,13 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
 
       // Replacement thread creation failure throws loudly instead of falling back to primary
       const brokenCreatePaseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+            ],
+          }),
+        },
         agents: {
           create: async () => ({}),
           ref: () => ({ send: async () => {} }),

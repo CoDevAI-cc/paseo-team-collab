@@ -225,9 +225,11 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     expect(parsed.retentionDays).toBe(45);
     expect(parsed.modelRouting.enabled).toBe(true);
     expect(parsed.modelRouting.catalog["claude/sonnet"]).toEqual({
+      enabled: true,
       family: "anthropic",
-      tier: "standard",
+      tier: undefined,
       caps: { vision: undefined },
+      excludePresets: [],
     });
     expect(parsed.modelRouting.triggerRules).toEqual({
       scheduledTier: "fast",
@@ -526,17 +528,33 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     const settings: HostModelRoutingSettings = cloneDefaultHostModelRoutingSettings();
     settings.catalog = {
       "claude/opus": {
+        enabled: true,
         family: "anthropic",
         tier: "plan",
         caps: { tools: true, longContext: true },
+        excludePresets: [],
       },
       "claude/sonnet": {
+        enabled: true,
         family: "anthropic",
         tier: "standard",
         caps: { tools: true, vision: false },
+        excludePresets: [],
       },
-      "codex/gpt-5": { family: "openai", tier: "review", caps: { tools: true, vision: true } },
-      "gemini/flash": { family: "google", tier: "fast", caps: { tools: true, vision: true } },
+      "codex/gpt-5": {
+        enabled: true,
+        family: "openai",
+        tier: "review",
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+      },
+      "gemini/flash": {
+        enabled: true,
+        family: "google",
+        tier: "fast",
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+      },
     };
     settings.presets.review = {
       ...settings.presets.review!,
@@ -712,9 +730,11 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       },
       catalog: {
         "claude/sonnet": {
+          enabled: true,
           family: "anthropic",
           tier: "standard",
           caps: { tools: true, vision: false },
+          excludePresets: [],
         },
       },
     };
@@ -1258,9 +1278,27 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
 
     const settings = cloneDefaultHostModelRoutingSettings();
     settings.catalog = {
-      "claude/sonnet": { family: "anthropic", tier: "standard", caps: { tools: true } },
-      "codex/gpt-5": { family: "openai", tier: "review", caps: { tools: true } },
-      "pi/pi-fast": { family: "pi", tier: "standard", caps: { tools: true } },
+      "claude/sonnet": {
+        enabled: true,
+        family: "anthropic",
+        tier: "standard",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "codex/gpt-5": {
+        enabled: true,
+        family: "openai",
+        tier: "review",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "pi/pi-fast": {
+        enabled: true,
+        family: "pi",
+        tier: "standard",
+        caps: { tools: true },
+        excludePresets: [],
+      },
     };
     settings.presets.review = {
       ...settings.presets.review!,
@@ -1695,6 +1733,287 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       ).toEqual({ count: 8, exceeded: false });
     } finally {
       clearDispatchToolCallBudget(multiPermAgentId);
+    }
+  });
+
+  it("12. PR-2: resolves cold-start pool without refresh(), enforces preferredModels order, excludePresets, thinkingOptionId inheritance, and removes claude fallback", async () => {
+    const emptySettings = cloneDefaultHostModelRoutingSettings();
+    const botNoProvider = makeBotDefinition({
+      id: "cold-start-bot",
+      ownerMemberId: "alex",
+      provider: undefined,
+      model: undefined,
+      thinkingOptionId: undefined,
+    });
+
+    // No candidates at all -> capability_unavailable (never fabricates "claude")
+    const emptyRouter = new ModelRouter({ getHostModelRoutingSettings: () => emptySettings });
+    const noCandRes = await emptyRouter.resolve({ bot: botNoProvider, profile: "impl" });
+    expect(noCandRes).toMatchObject({ ok: false, reason: "capability_unavailable" });
+
+    // Cold-start recommended pool with pricing (hot path never calls providers.refresh())
+    const refreshSpy = vi.fn();
+    const snapFn = vi.fn().mockResolvedValue({
+      entries: [
+        {
+          provider: "alpha",
+          enabled: true,
+          status: "ready",
+          modes: [{ id: "auto", isUnattended: true }],
+          models: [
+            {
+              id: "alpha-mini",
+              label: "Alpha Mini",
+              thinkingOptions: [{ id: "low", label: "Low", isDefault: true }],
+            },
+            {
+              id: "alpha-pro",
+              label: "Alpha Pro",
+              defaultThinkingOptionId: "high",
+              thinkingOptions: [
+                { id: "medium", label: "Medium" },
+                { id: "high", label: "High", isDefault: true },
+              ],
+            },
+          ],
+        },
+        {
+          provider: "beta",
+          enabled: true,
+          status: "ready",
+          modes: [{ id: "auto", isUnattended: true }],
+          models: [
+            {
+              id: "beta-reason",
+              label: "Beta Reason",
+              thinkingOptions: [{ id: "max", label: "Max", isDefault: true }],
+            },
+          ],
+        },
+      ],
+    });
+    const fakePricing = {
+      getLastFetchedAt: () => "2026-12-24T00:00:00.000Z",
+      resolve: (prov?: string | null, model?: string | null) => {
+        if (prov === "alpha" && model === "alpha-mini") {
+          return {
+            source: "models_dev" as const,
+            matchKind: "exact_provider_model" as const,
+            entry: {
+              providerId: "alpha",
+              providerName: "Alpha",
+              modelId: "alpha-mini",
+              name: "Alpha Mini",
+              inputPerMillionUsd: 0.2,
+              outputPerMillionUsd: 0.8,
+              cacheReadPerMillionUsd: null,
+              cacheWritePerMillionUsd: null,
+              reasoningPerMillionUsd: null,
+              contextWindow: 128_000,
+              maxOutput: 8192,
+              supportsTools: true,
+              supportsVision: false,
+              supportsReasoning: false,
+              family: "alpha-fam",
+            },
+          };
+        }
+        if (prov === "alpha" && model === "alpha-pro") {
+          return {
+            source: "models_dev" as const,
+            matchKind: "exact_provider_model" as const,
+            entry: {
+              providerId: "alpha",
+              providerName: "Alpha",
+              modelId: "alpha-pro",
+              name: "Alpha Pro",
+              inputPerMillionUsd: 3,
+              outputPerMillionUsd: 12,
+              cacheReadPerMillionUsd: null,
+              cacheWritePerMillionUsd: null,
+              reasoningPerMillionUsd: null,
+              contextWindow: 200_000,
+              maxOutput: 16384,
+              supportsTools: true,
+              supportsVision: true,
+              supportsReasoning: true,
+              family: "alpha-fam",
+            },
+          };
+        }
+        if (prov === "beta" && model === "beta-reason") {
+          return {
+            source: "models_dev" as const,
+            matchKind: "exact_provider_model" as const,
+            entry: {
+              providerId: "beta",
+              providerName: "Beta",
+              modelId: "beta-reason",
+              name: "Beta Reason",
+              inputPerMillionUsd: 5,
+              outputPerMillionUsd: 15,
+              cacheReadPerMillionUsd: null,
+              cacheWritePerMillionUsd: null,
+              reasoningPerMillionUsd: null,
+              contextWindow: 200_000,
+              maxOutput: 32768,
+              supportsTools: true,
+              supportsVision: false,
+              supportsReasoning: true,
+              family: "beta-fam",
+            },
+          };
+        }
+        return null;
+      },
+    };
+    const coldRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => emptySettings,
+      modelsDevPricing: fakePricing,
+    });
+    const coldPaseo = { providers: { snapshot: snapFn, refresh: refreshSpy } };
+
+    const fastRes = await coldRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "scout",
+    });
+    expect(fastRes.ok).toBe(true);
+    if (fastRes.ok) {
+      expect(fastRes.decision.actualProvider).toBe("alpha/alpha-mini");
+    }
+    const planRes = await coldRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "plan",
+    });
+    expect(planRes.ok).toBe(true);
+    if (planRes.ok) {
+      expect(planRes.decision.actualProvider).toBe("beta/beta-reason");
+      expect(planRes.decision.thinkingOptionId).toBe("max");
+    }
+    // Cold-start review prefers cross-family model
+    const revRes = await coldRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "review",
+      producerProvider: "alpha/alpha-pro",
+    });
+    expect(revRes.ok).toBe(true);
+    if (revRes.ok) {
+      expect(revRes.decision.actualProvider).toBe("beta/beta-reason");
+    }
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(emptySettings.catalog).toEqual({});
+
+    // preferredModels strict order + excludePresets + catalog.thinkingOptionId inheritance
+    const configuredSettings = cloneDefaultHostModelRoutingSettings();
+    configuredSettings.catalog = {
+      "alpha/alpha-mini": {
+        enabled: true,
+        family: "alpha-fam",
+        tiers: ["fast", "standard"],
+        caps: { tools: true },
+        excludePresets: ["review"],
+        thinkingOptionId: "low",
+        source: "manual",
+      },
+      "alpha/alpha-pro": {
+        enabled: true,
+        family: "alpha-fam",
+        tiers: ["standard", "plan", "review"],
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+        thinkingOptionId: "medium",
+        source: "manual",
+      },
+      "beta/beta-reason": {
+        enabled: true,
+        family: "beta-fam",
+        tiers: ["plan", "review"],
+        caps: { tools: true },
+        excludePresets: [],
+        source: "manual",
+      },
+    };
+    configuredSettings.tierModels = {
+      fast: ["alpha/alpha-mini"],
+      standard: ["alpha/alpha-pro", "alpha/alpha-mini"],
+      plan: ["beta/beta-reason", "alpha/alpha-pro"],
+      review: ["alpha/alpha-mini", "beta/beta-reason"],
+      max: ["beta/beta-reason"],
+    };
+    configuredSettings.presets.impl = {
+      ...configuredSettings.presets.impl!,
+      preferredModels: ["beta-reason", "alpha-pro"],
+    };
+    const configuredRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => configuredSettings,
+    });
+
+    // preferredModels strictly orders beta-reason before alpha-pro even though alpha appears first in snapshot
+    const orderRes = await configuredRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "impl",
+    });
+    expect(orderRes.ok).toBe(true);
+    if (orderRes.ok) {
+      expect(orderRes.decision.actualProvider).toBe("beta/beta-reason");
+      // Snapshot defaultThinkingOptionId inherited when preset and catalog omit it
+      expect(orderRes.decision.thinkingOptionId).toBe("max");
+    }
+
+    // excludePresets removes alpha/alpha-mini from review even though it is first in tierModels.review
+    const exclRes = await configuredRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "review",
+      producerProvider: "alpha/alpha-pro",
+    });
+    expect(exclRes.ok).toBe(true);
+    if (exclRes.ok) {
+      expect(exclRes.decision.actualProvider).toBe("beta/beta-reason");
+    }
+
+    // catalog.thinkingOptionId inherited over snapshot default ("high" -> "medium")
+    const thinkRes = await configuredRouter.resolve({
+      bot: botNoProvider,
+      paseo: coldPaseo,
+      profile: "impl",
+      explicitProvider: "alpha/alpha-pro",
+    });
+    expect(thinkRes.ok).toBe(true);
+    if (thinkRes.ok) {
+      expect(thinkRes.decision.thinkingOptionId).toBe("medium");
+    }
+
+    // BotRuntime resolves missing bot.provider from snapshot owner instead of fabricating "claude/"
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const rtMemoryStore = new BotMemoryStore(botStore);
+    const rtSecretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore: rtMemoryStore,
+      secretStore: rtSecretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => [],
+    });
+    try {
+      const resolveProviderSpec = (
+        runtime as unknown as {
+          resolveProviderSpec: (
+            bot: { provider?: string; model?: string },
+            paseo: unknown,
+          ) => Promise<string>;
+        }
+      ).resolveProviderSpec.bind(runtime);
+      expect(await resolveProviderSpec({ model: "beta-reason" }, coldPaseo)).toBe(
+        "beta/beta-reason",
+      );
+      expect(await resolveProviderSpec({ model: "orphan-model" }, null)).toBe("");
+    } finally {
+      rtMemoryStore.close();
     }
   });
 

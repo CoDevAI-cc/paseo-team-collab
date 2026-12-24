@@ -94,6 +94,35 @@ export function parseModelsDevApiPayload(raw: unknown): ModelPriceEntry[] {
         modObj.limit && typeof modObj.limit === "object" && !Array.isArray(modObj.limit)
           ? (modObj.limit as Record<string, unknown>)
           : null;
+      const modalitiesObj =
+        modObj.modalities &&
+        typeof modObj.modalities === "object" &&
+        !Array.isArray(modObj.modalities)
+          ? (modObj.modalities as Record<string, unknown>)
+          : null;
+      const inputModalities = Array.isArray(modalitiesObj?.input)
+        ? modalitiesObj.input.filter((m): m is string => typeof m === "string")
+        : null;
+      const supportsTools = typeof modObj.tool_call === "boolean" ? modObj.tool_call : null;
+      let supportsVision: boolean | null = null;
+      if (modObj.attachment === true || inputModalities?.some((m) => m.toLowerCase() === "image")) {
+        supportsVision = true;
+      } else if (inputModalities && inputModalities.length > 0 && modObj.attachment !== true) {
+        supportsVision = false;
+      } else if (modObj.attachment === false) {
+        supportsVision = false;
+      }
+      const reasoningRate = toFiniteNonNeg(costObj.reasoning);
+      let supportsReasoning: boolean | null = null;
+      if (modObj.reasoning === true || reasoningRate !== null) {
+        supportsReasoning = true;
+      } else if (modObj.reasoning === false) {
+        supportsReasoning = false;
+      }
+      const family =
+        typeof modObj.family === "string" && modObj.family.trim()
+          ? modObj.family.trim()
+          : providerId;
 
       entries.push({
         providerId,
@@ -104,9 +133,13 @@ export function parseModelsDevApiPayload(raw: unknown): ModelPriceEntry[] {
         outputPerMillionUsd: outputRate,
         cacheReadPerMillionUsd: toFiniteNonNeg(costObj.cache_read),
         cacheWritePerMillionUsd: toFiniteNonNeg(costObj.cache_write),
-        reasoningPerMillionUsd: toFiniteNonNeg(costObj.reasoning),
+        reasoningPerMillionUsd: reasoningRate,
         contextWindow: limitObj ? toFiniteNonNegInt(limitObj.context) : null,
         maxOutput: limitObj ? toFiniteNonNegInt(limitObj.output) : null,
+        supportsTools,
+        supportsVision,
+        supportsReasoning,
+        family,
       });
     }
   }
@@ -276,6 +309,14 @@ export class ModelsDevPricingService {
 
     this.inflightRefresh = run;
     return run;
+  }
+
+  getLastFetchedAt(): string | null {
+    return this.lastFetchedAtIso;
+  }
+
+  getLastFetchedAtMs(): number | null {
+    return this.fetchedAtMs;
   }
 
   resolve(provider?: string | null, model?: string | null): ResolvedModelPricing | null {

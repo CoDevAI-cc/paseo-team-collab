@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import {
   cloneDefaultRoutingPresets,
+  cloneEmptyTierModels,
   DEFAULT_ROUTING_PRESETS,
   HostModelRoutingSettingsSchema,
   resolveDefaultFirstByteTimeoutSec,
@@ -58,6 +59,7 @@ function clonePreset(id: string, preset: RoutingPreset): RoutingPreset {
   return {
     id,
     tier: preset.tier,
+    loadBalanceMode: preset.loadBalanceMode ?? "priority",
     ...(preset.primary !== undefined ? { primary: preset.primary } : {}),
     ...(preset.preferredModels !== undefined
       ? { preferredModels: [...preset.preferredModels] }
@@ -100,15 +102,37 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
   Object.entries(src.catalog ?? {}).forEach(([key, entry]) => {
     if (entry) {
       catalog[key] = {
+        enabled: entry.enabled !== false,
         family: entry.family,
-        tier: entry.tier,
+        ...(entry.tier !== undefined ? { tier: entry.tier } : {}),
+        ...(entry.tiers !== undefined ? { tiers: [...entry.tiers] } : {}),
         caps: { ...entry.caps },
+        ...(entry.softConcurrencyLimit !== undefined
+          ? { softConcurrencyLimit: entry.softConcurrencyLimit }
+          : {}),
+        ...(entry.hardConcurrencyLimit !== undefined
+          ? { hardConcurrencyLimit: entry.hardConcurrencyLimit }
+          : {}),
+        excludePresets: [...(entry.excludePresets ?? [])],
+        ...(entry.thinkingOptionId !== undefined
+          ? { thinkingOptionId: entry.thinkingOptionId }
+          : {}),
+        ...(entry.source !== undefined ? { source: entry.source } : {}),
       };
     }
   });
+  const tierModels = cloneEmptyTierModels();
+  if (src.tierModels) {
+    tierModels.fast = [...(src.tierModels.fast ?? [])];
+    tierModels.standard = [...(src.tierModels.standard ?? [])];
+    tierModels.plan = [...(src.tierModels.plan ?? [])];
+    tierModels.review = [...(src.tierModels.review ?? [])];
+    tierModels.max = [...(src.tierModels.max ?? [])];
+  }
   return {
     enabled: Boolean(src.enabled),
     catalog,
+    tierModels,
     presets,
     triggerRules: {
       scheduledTier: src.triggerRules?.scheduledTier ?? "fast",
@@ -424,6 +448,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       normalizedPresets[id] = {
         id,
         tier: preset.tier,
+        loadBalanceMode: preset.loadBalanceMode ?? "priority",
         ...(primary ? { primary } : {}),
         ...(preset.preferredModels !== undefined
           ? { preferredModels: [...preset.preferredModels] }
@@ -784,7 +809,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       testID="model-routing-preset-primary-input"
                       editable={!controlsDisabled}
                       value={activePreset.primary ?? ""}
-                      placeholder="antigravity/gemini-4-hydrogen"
+                      placeholder="provider/model"
                       placeholderTextColor={theme.colors.foregroundMuted}
                       onChangeText={(text) =>
                         updateActivePreset((prev) => ({ ...prev, primary: text }))

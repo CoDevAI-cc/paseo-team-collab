@@ -24,6 +24,10 @@ export const ModelPriceEntrySchema = z.object({
   reasoningPerMillionUsd: z.number().min(0).nullable(),
   contextWindow: z.number().int().min(0).nullable(),
   maxOutput: z.number().int().min(0).nullable(),
+  supportsTools: z.boolean().nullable().optional().catch(null),
+  supportsVision: z.boolean().nullable().optional().catch(null),
+  supportsReasoning: z.boolean().nullable().optional().catch(null),
+  family: z.string().nullable().optional().catch(null),
 });
 
 export type ModelPriceEntry = z.infer<typeof ModelPriceEntrySchema>;

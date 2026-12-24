@@ -71,12 +71,48 @@ function makeTestRoutingSettings(
   return {
     ...base,
     catalog: {
-      "claude/sonnet": { family: "anthropic", tier: "standard", caps: { tools: true } },
-      "claude/opus": { family: "anthropic", tier: "plan", caps: { tools: true } },
-      "codex/gpt-5": { family: "openai", tier: "standard", caps: { tools: true } },
-      "pi/deepseek": { family: "deepseek", tier: "standard", caps: { tools: true } },
-      "gemini/flash": { family: "google", tier: "fast", caps: { tools: true } },
-      "codex/gpt-5-mini": { family: "openai", tier: "fast", caps: { tools: true } },
+      "claude/sonnet": {
+        enabled: true,
+        family: "anthropic",
+        tier: "standard",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "claude/opus": {
+        enabled: true,
+        family: "anthropic",
+        tier: "plan",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "codex/gpt-5": {
+        enabled: true,
+        family: "openai",
+        tier: "standard",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "pi/deepseek": {
+        enabled: true,
+        family: "deepseek",
+        tier: "standard",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "gemini/flash": {
+        enabled: true,
+        family: "google",
+        tier: "fast",
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "codex/gpt-5-mini": {
+        enabled: true,
+        family: "openai",
+        tier: "fast",
+        caps: { tools: true },
+        excludePresets: [],
+      },
     },
     presets: {
       ...base.presets,
@@ -1585,6 +1621,22 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     usageLedger = new UsageLedger({ dataDir: tmpDir });
 
     const defaultSettings = cloneDefaultHostModelRoutingSettings();
+    defaultSettings.providerConcurrencyLimits = { pi: 2 };
+    defaultSettings.presets.plan = {
+      ...defaultSettings.presets.plan!,
+      preferredModels: ["gemini-4-neon"],
+      fallbackChain: [{ provider: "orchestrator-neon", strategy: "tier_down" }],
+    };
+    defaultSettings.presets.impl = {
+      ...defaultSettings.presets.impl!,
+      preferredModels: ["gemini-4-hydrogen"],
+    };
+    defaultSettings.presets.review = {
+      ...defaultSettings.presets.review!,
+      preferredModels: ["pi/custom/glm-5.4"],
+      fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+      disallowedFallbacks: ["orchestrator-neon"],
+    };
     const failover = new RoutingFailoverManager({
       getCircuitBreakerSettings: () => defaultSettings.circuitBreaker,
       getProviderConcurrencyLimits: () => defaultSettings.providerConcurrencyLimits,
@@ -1877,6 +1929,13 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
 
     let nowMs = 1_000;
     const defaultSettings = cloneDefaultHostModelRoutingSettings();
+    defaultSettings.providerConcurrencyLimits = { pi: 2 };
+    defaultSettings.presets.review = {
+      ...defaultSettings.presets.review!,
+      preferredModels: ["pi/custom/glm-5.4"],
+      fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+      disallowedFallbacks: ["orchestrator-neon"],
+    };
     const failover = new RoutingFailoverManager({
       now: () => nowMs,
       getCircuitBreakerSettings: () => defaultSettings.circuitBreaker,

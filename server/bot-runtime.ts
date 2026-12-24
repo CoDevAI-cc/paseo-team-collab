@@ -1175,6 +1175,21 @@ export class BotRuntime {
         const entries = extractProviderSnapshotEntries(
           snap as Parameters<typeof extractProviderSnapshotEntries>[0],
         );
+        if (bot.model) {
+          const modelOwner =
+            entries.find(
+              (e) =>
+                e.provider &&
+                e.enabled !== false &&
+                e.status !== "unavailable" &&
+                e.models?.some((m) => m?.id === bot.model),
+            ) ?? entries.find((e) => e.provider && e.models?.some((m) => m?.id === bot.model));
+          if (modelOwner?.provider) {
+            return modelOwner.provider.includes("/")
+              ? modelOwner.provider
+              : `${modelOwner.provider}/${bot.model}`;
+          }
+        }
         const availableEntry =
           entries.find((e) => e.provider && e.enabled !== false && e.status !== "unavailable") ??
           entries.find((e) => Boolean(e.provider));
@@ -1185,11 +1200,11 @@ export class BotRuntime {
             : availableEntry.provider;
         }
       } catch {
-        // Fall through to default provider string
+        // Fall through to empty provider string
       }
     }
 
-    return bot.model ? `claude/${bot.model}` : "claude";
+    return "";
   }
 
   private async resolveProviderAvailableModeIds(
@@ -1420,8 +1435,28 @@ export class BotRuntime {
         } else {
           normalizedBotSpec = split.provider ?? bot.provider;
         }
-      } else if (bot.model) {
-        normalizedBotSpec = `claude/${bot.model}`;
+      } else if (bot.model && paseo?.providers?.snapshot) {
+        try {
+          const snap = await paseo.providers.snapshot();
+          const entries = extractProviderSnapshotEntries(
+            snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+          );
+          const owner =
+            entries.find(
+              (e) =>
+                e.provider &&
+                e.enabled !== false &&
+                e.status !== "unavailable" &&
+                e.models?.some((m) => m?.id === bot.model),
+            ) ?? entries.find((e) => e.provider && e.models?.some((m) => m?.id === bot.model));
+          if (owner?.provider) {
+            normalizedBotSpec = owner.provider.includes("/")
+              ? owner.provider
+              : `${owner.provider}/${bot.model}`;
+          }
+        } catch {
+          // Leave normalizedBotSpec undefined when snapshot lookup fails
+        }
       }
       const triedProviders: string[] = [...(params.excludeProviders ?? [])];
       let plannedProvider: string | null = params.plannedProviderOverride?.trim() || null;
@@ -1588,6 +1623,11 @@ export class BotRuntime {
     }
 
     const providerSpec = await this.resolveProviderSpec(bot, paseo);
+    if (!providerSpec) {
+      throw new Error(
+        "No available provider found for bot thread creation. Configure a provider or ensure the host reports available providers.",
+      );
+    }
     const availableModeIds = await this.resolveProviderAvailableModeIds(providerSpec, paseo);
     const modeCandidates = resolveBotAgentModeCandidates(
       bot.guardrails.writePolicy,

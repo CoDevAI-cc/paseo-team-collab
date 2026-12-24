@@ -41,6 +41,14 @@ export const REPO_REVIEW_GATE_MODES = ["off", "pr-only", "risk-based", "strict"]
 export const RepoReviewGateModeSchema = z.enum(REPO_REVIEW_GATE_MODES);
 export type RepoReviewGateMode = z.infer<typeof RepoReviewGateModeSchema>;
 
+export const ROUTING_LOAD_BALANCE_MODES = ["priority", "overflow", "least_loaded"] as const;
+export const RoutingLoadBalanceModeSchema = z.enum(ROUTING_LOAD_BALANCE_MODES);
+export type RoutingLoadBalanceMode = z.infer<typeof RoutingLoadBalanceModeSchema>;
+
+export const ROUTING_CATALOG_SOURCES = ["auto", "manual"] as const;
+export const RoutingCatalogSourceSchema = z.enum(ROUTING_CATALOG_SOURCES);
+export type RoutingCatalogSource = z.infer<typeof RoutingCatalogSourceSchema>;
+
 export const RoutingModelCapabilitiesSchema = z.object({
   vision: z.boolean().optional().catch(undefined),
   tools: z.boolean().optional().catch(undefined),
@@ -49,11 +57,117 @@ export const RoutingModelCapabilitiesSchema = z.object({
 export type RoutingModelCapabilities = z.infer<typeof RoutingModelCapabilitiesSchema>;
 
 export const RoutingCatalogEntrySchema = z.object({
+  enabled: z.boolean().catch(true).default(true),
   family: z.string().trim().min(1).max(64).catch("unknown").default("unknown"),
-  tier: RoutingTierSchema.catch("standard").default("standard"),
+  tier: RoutingTierSchema.optional().catch(undefined),
+  tiers: z.array(RoutingTierSchema).max(5).optional().catch(undefined),
   caps: RoutingModelCapabilitiesSchema.catch(() => ({})).default(() => ({})),
+  softConcurrencyLimit: z.number().int().min(1).max(100).optional().catch(undefined),
+  hardConcurrencyLimit: z.number().int().min(1).max(100).optional().catch(undefined),
+  excludePresets: z
+    .array(z.string().trim().min(1).max(64))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
+  source: RoutingCatalogSourceSchema.optional().catch(undefined),
 });
 export type RoutingCatalogEntry = z.infer<typeof RoutingCatalogEntrySchema>;
+
+export const RoutingTierModelsSchema = z.object({
+  fast: z
+    .array(z.string().trim().min(1).max(160))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  standard: z
+    .array(z.string().trim().min(1).max(160))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  plan: z
+    .array(z.string().trim().min(1).max(160))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  review: z
+    .array(z.string().trim().min(1).max(160))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  max: z
+    .array(z.string().trim().min(1).max(160))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+});
+export type RoutingTierModels = z.infer<typeof RoutingTierModelsSchema>;
+
+export function cloneEmptyTierModels(): RoutingTierModels {
+  return {
+    fast: [],
+    standard: [],
+    plan: [],
+    review: [],
+    max: [],
+  };
+}
+
+/** Resolves effective tiers for a catalog entry while preserving legacy single-tier compatibility. */
+export function resolveCatalogEntryTiers(entry: RoutingCatalogEntry): RoutingTier[] {
+  if (Array.isArray(entry.tiers)) {
+    const seen = new Set<RoutingTier>();
+    const out: RoutingTier[] = [];
+    for (const tier of entry.tiers) {
+      if (!seen.has(tier)) {
+        seen.add(tier);
+        out.push(tier);
+      }
+    }
+    return out;
+  }
+  if (entry.tier) {
+    return [entry.tier];
+  }
+  return ["standard"];
+}
+
+/** Resolves ordered candidate specs for a tier from `tierModels` plus matching enabled catalog entries. */
+export function resolveOrderedTierModels(
+  tier: RoutingTier,
+  settings: Pick<HostModelRoutingSettings, "catalog" | "tierModels">,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const catalog = settings.catalog ?? {};
+  const explicitList = settings.tierModels?.[tier] ?? [];
+
+  for (const rawSpec of explicitList) {
+    const spec = rawSpec.trim();
+    if (!spec || seen.has(spec)) {
+      continue;
+    }
+    const entry = catalog[spec];
+    if (entry && entry.enabled === false) {
+      continue;
+    }
+    seen.add(spec);
+    out.push(spec);
+  }
+
+  for (const [rawKey, entry] of Object.entries(catalog)) {
+    const spec = rawKey.trim();
+    if (!spec || seen.has(spec) || !entry || entry.enabled === false) {
+      continue;
+    }
+    if (resolveCatalogEntryTiers(entry).includes(tier)) {
+      seen.add(spec);
+      out.push(spec);
+    }
+  }
+
+  return out;
+}
 
 export const RoutingFallbackCandidateSchema = z.object({
   provider: z.string().trim().min(1).max(160),
@@ -62,9 +176,9 @@ export const RoutingFallbackCandidateSchema = z.object({
 });
 export type RoutingFallbackCandidate = z.infer<typeof RoutingFallbackCandidateSchema>;
 
-export const DEFAULT_PROVIDER_CONCURRENCY_LIMITS: Readonly<Record<string, number>> = Object.freeze({
-  pi: 2,
-});
+export const DEFAULT_PROVIDER_CONCURRENCY_LIMITS: Readonly<Record<string, number>> = Object.freeze(
+  {},
+);
 
 export function resolveDefaultFirstByteTimeoutSec(presetId?: string | null): number {
   return presetId?.trim() === "review" ? 45 : 60;
@@ -74,6 +188,7 @@ export const RoutingPresetSchema = z
   .object({
     id: z.string().trim().min(1).max(64),
     tier: RoutingTierSchema.catch("standard").default("standard"),
+    loadBalanceMode: RoutingLoadBalanceModeSchema.catch("priority").default("priority"),
     primary: z.string().trim().min(1).max(160).optional().catch(undefined),
     preferredModels: z.array(z.string().trim().min(1).max(160)).max(16).optional().catch(undefined),
     thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
@@ -106,49 +221,14 @@ export type RoutingPreset = z.infer<typeof RoutingPresetSchema>;
 
 function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
   const defaultPreset = DEFAULT_ROUTING_PRESETS[preset.id];
-  if (!defaultPreset) {
-    return {
-      ...preset,
-      firstByteTimeoutSec:
-        preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id),
-    };
-  }
-
-  const isUntouchedLegacyReview =
-    preset.id === "review" &&
-    (preset.firstByteTimeoutSec === undefined || preset.firstByteTimeoutSec === 60) &&
-    preset.primary === undefined &&
-    preset.preferredModels === undefined &&
-    preset.maxToolCalls === undefined &&
-    preset.disallowedFallbacks === undefined &&
-    (!preset.fallbackChain || preset.fallbackChain.length === 0);
-
-  const firstByteTimeoutSec = isUntouchedLegacyReview
-    ? defaultPreset.firstByteTimeoutSec
-    : (preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id));
-
-  const fallbackChain = isUntouchedLegacyReview
-    ? defaultPreset.fallbackChain.map((cand) => ({ ...cand }))
-    : preset.fallbackChain;
-
-  let preferredModels = preset.preferredModels;
-  if (preferredModels === undefined && defaultPreset.preferredModels) {
-    preferredModels = [...defaultPreset.preferredModels];
-  }
-
+  const firstByteTimeoutSec =
+    preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id);
   const maxToolCalls =
-    preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset.maxToolCalls;
-
-  let disallowedFallbacks = preset.disallowedFallbacks;
-  if (disallowedFallbacks === undefined && defaultPreset.disallowedFallbacks) {
-    disallowedFallbacks = [...defaultPreset.disallowedFallbacks];
-  }
+    preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset?.maxToolCalls;
 
   return {
     ...preset,
-    ...(preferredModels !== undefined ? { preferredModels } : {}),
-    fallbackChain,
-    ...(disallowedFallbacks !== undefined ? { disallowedFallbacks } : {}),
+    loadBalanceMode: preset.loadBalanceMode ?? "priority",
     firstByteTimeoutSec,
     ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
   };
@@ -156,11 +236,22 @@ function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
 
 export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
   return {
+    coordinator: {
+      id: "coordinator",
+      tier: "standard",
+      loadBalanceMode: "priority",
+      fallbackChain: [],
+      readonly: false,
+      leaf: false,
+      requiredCaps: [],
+      heterogeneous: false,
+      firstByteTimeoutSec: 60,
+    },
     plan: {
       id: "plan",
       tier: "plan",
-      preferredModels: ["gemini-4-neon"],
-      fallbackChain: [{ provider: "orchestrator-neon", strategy: "tier_down" }],
+      loadBalanceMode: "priority",
+      fallbackChain: [],
       readonly: false,
       leaf: true,
       requiredCaps: [],
@@ -171,8 +262,8 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     architect: {
       id: "architect",
       tier: "plan",
-      preferredModels: ["gemini-4-neon"],
-      fallbackChain: [{ provider: "orchestrator-neon", strategy: "tier_down" }],
+      loadBalanceMode: "priority",
+      fallbackChain: [],
       readonly: false,
       leaf: true,
       requiredCaps: [],
@@ -183,9 +274,8 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     review: {
       id: "review",
       tier: "review",
-      preferredModels: ["pi/custom/glm-5.4"],
-      fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
-      disallowedFallbacks: ["orchestrator-neon"],
+      loadBalanceMode: "overflow",
+      fallbackChain: [],
       readonly: true,
       leaf: true,
       requiredCaps: [],
@@ -196,7 +286,7 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     impl: {
       id: "impl",
       tier: "standard",
-      preferredModels: ["gemini-4-hydrogen"],
+      loadBalanceMode: "overflow",
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -207,6 +297,7 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     scout: {
       id: "scout",
       tier: "fast",
+      loadBalanceMode: "least_loaded",
       fallbackChain: [],
       readonly: true,
       leaf: true,
@@ -217,6 +308,7 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     scheduled: {
       id: "scheduled",
       tier: "fast",
+      loadBalanceMode: "least_loaded",
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -227,6 +319,7 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
     peak: {
       id: "peak",
       tier: "max",
+      loadBalanceMode: "priority",
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -288,6 +381,9 @@ export const HostModelRoutingSettingsSchema = z.object({
     .record(z.string(), RoutingCatalogEntrySchema)
     .catch(() => ({}))
     .default(() => ({})),
+  tierModels: RoutingTierModelsSchema.catch(() => cloneEmptyTierModels()).default(() =>
+    cloneEmptyTierModels(),
+  ),
   presets: z
     .record(z.string(), RoutingPresetSchema)
     .catch(() => cloneDefaultRoutingPresets())
@@ -314,6 +410,7 @@ export function cloneDefaultHostModelRoutingSettings(): HostModelRoutingSettings
   return {
     enabled: true,
     catalog: {},
+    tierModels: cloneEmptyTierModels(),
     presets: cloneDefaultRoutingPresets(),
     triggerRules: { ...DEFAULT_TRIGGER_RULES },
     circuitBreaker: { ...DEFAULT_CIRCUIT_BREAKER_SETTINGS },
@@ -329,6 +426,7 @@ export const DEFAULT_HOST_MODEL_ROUTING_SETTINGS: Readonly<HostModelRoutingSetti
 
 export const BotRoutingPresetOverrideSchema = z.object({
   tier: RoutingTierSchema.optional().catch(undefined),
+  loadBalanceMode: RoutingLoadBalanceModeSchema.optional().catch(undefined),
   primary: z.string().trim().min(1).max(160).optional().catch(undefined),
   preferredModels: z.array(z.string().trim().min(1).max(160)).max(16).optional().catch(undefined),
   thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),

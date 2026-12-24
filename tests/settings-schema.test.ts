@@ -26,7 +26,10 @@ import {
   HostModelRoutingSettingsSchema,
   isThreadTaskCooldownElapsed,
   MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  resolveCatalogEntryTiers,
   resolveEffectiveTaskAutoArchiveHours,
+  resolveOrderedTierModels,
+  RoutingCatalogEntrySchema,
   RoutingPresetSchema,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
@@ -1003,32 +1006,49 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedLegacyNode.hidden).toBe(false);
   });
 
-  it("sets tiered routing defaults, pi concurrency limits, review 45s/25-tool cap, and parses legacy presets backward-compatibly at v1", () => {
+  it("keeps built-in routing skeletons vendor-neutral (8 stages, Decision 1B) while preserving legacy v1 configs verbatim", () => {
     expect(teamCollabSettings.version).toBe(1);
     expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual(
       DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
     );
-    expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual({ pi: 2 });
+    expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual({});
+    expect(Object.keys(DEFAULT_ROUTING_PRESETS).sort()).toEqual([
+      "architect",
+      "coordinator",
+      "impl",
+      "peak",
+      "plan",
+      "review",
+      "scheduled",
+      "scout",
+    ]);
 
-    expect(DEFAULT_ROUTING_PRESETS.plan?.preferredModels).toEqual(["gemini-4-neon"]);
-    expect(DEFAULT_ROUTING_PRESETS.plan?.fallbackChain).toEqual([
-      { provider: "orchestrator-neon", strategy: "tier_down" },
-    ]);
-    expect(DEFAULT_ROUTING_PRESETS.architect?.preferredModels).toEqual(["gemini-4-neon"]);
-    expect(DEFAULT_ROUTING_PRESETS.architect?.fallbackChain).toEqual([
-      { provider: "orchestrator-neon", strategy: "tier_down" },
-    ]);
-    expect(DEFAULT_ROUTING_PRESETS.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
-    expect(DEFAULT_ROUTING_PRESETS.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    for (const preset of Object.values(DEFAULT_ROUTING_PRESETS)) {
+      expect(preset.primary).toBeUndefined();
+      expect(preset.preferredModels).toBeUndefined();
+      expect(preset.fallbackChain).toEqual([]);
+      expect(preset.disallowedFallbacks).toBeUndefined();
+    }
+
+    // Decision 1B defaults for freshly generated skeletons
+    expect(DEFAULT_ROUTING_PRESETS.coordinator?.leaf).toBe(false);
+    expect(DEFAULT_ROUTING_PRESETS.coordinator?.loadBalanceMode).toBe("priority");
+    expect(DEFAULT_ROUTING_PRESETS.scout?.loadBalanceMode).toBe("least_loaded");
+    expect(DEFAULT_ROUTING_PRESETS.scheduled?.loadBalanceMode).toBe("least_loaded");
+    expect(DEFAULT_ROUTING_PRESETS.impl?.loadBalanceMode).toBe("overflow");
+    expect(DEFAULT_ROUTING_PRESETS.review?.loadBalanceMode).toBe("overflow");
     expect(DEFAULT_ROUTING_PRESETS.review?.firstByteTimeoutSec).toBe(45);
     expect(DEFAULT_ROUTING_PRESETS.review?.maxToolCalls).toBe(25);
-    expect(DEFAULT_ROUTING_PRESETS.review?.fallbackChain).toEqual([
-      { provider: "gemini-4-neon", strategy: "peer_first" },
-    ]);
-    expect(DEFAULT_ROUTING_PRESETS.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
+    expect(DEFAULT_ROUTING_PRESETS.plan?.loadBalanceMode).toBe("priority");
+    expect(DEFAULT_ROUTING_PRESETS.architect?.loadBalanceMode).toBe("priority");
+    expect(DEFAULT_ROUTING_PRESETS.peak?.loadBalanceMode).toBe("priority");
 
+    // Legacy persisted presets missing loadBalanceMode stay "priority" (no surprise behavior change)
     expect(RoutingPresetSchema.parse({ id: "review" }).firstByteTimeoutSec).toBe(45);
+    expect(RoutingPresetSchema.parse({ id: "review" }).loadBalanceMode).toBe("priority");
     expect(RoutingPresetSchema.parse({ id: "impl" }).firstByteTimeoutSec).toBe(60);
+    expect(RoutingPresetSchema.parse({ id: "impl" }).loadBalanceMode).toBe("priority");
+    expect(RoutingPresetSchema.parse({ id: "scout" }).loadBalanceMode).toBe("priority");
 
     const legacyRouting = HostModelRoutingSettingsSchema.parse({
       presets: {
@@ -1037,36 +1057,49 @@ describe("persisted settings schemas & evolution guards", () => {
       providerConcurrencyLimits: "invalid" as never,
     });
     expect(legacyRouting.presets.review?.firstByteTimeoutSec).toBe(45);
-    expect(legacyRouting.providerConcurrencyLimits).toEqual({ pi: 2 });
+    expect(legacyRouting.presets.review?.maxToolCalls).toBe(25);
+    expect(legacyRouting.presets.review?.loadBalanceMode).toBe("priority");
+    expect(legacyRouting.providerConcurrencyLimits).toEqual({});
 
-    // Untouched UI-persisted legacy presets migrate review (60s, []) -> 45s/25/defaults while backfilling preferredModels
-    const uiSavedLegacy = HostModelRoutingSettingsSchema.parse({
+    // Existing team-collab.json saved values are preserved verbatim without vendor rewrite
+    const legacySaved = HostModelRoutingSettingsSchema.parse({
+      catalog: {
+        "vendor-a/legacy-model": { family: "alpha", tier: "plan", caps: { tools: true } },
+        "vendor-b/multi-model": {
+          enabled: true,
+          family: "beta",
+          tiers: ["standard", "plan", "review", "plan"],
+          caps: { tools: true, vision: true },
+          softConcurrencyLimit: 2,
+          hardConcurrencyLimit: 4,
+          excludePresets: ["scout"],
+          thinkingOptionId: "high",
+          source: "manual",
+        },
+        "vendor-c/paused-model": {
+          enabled: false,
+          family: "gamma",
+          tiers: ["standard"],
+          caps: {},
+        },
+        "vendor-d/empty-tiers": {
+          family: "delta",
+          tiers: [],
+          caps: {},
+        },
+      },
+      tierModels: {
+        standard: ["vendor-b/multi-model", "vendor-c/paused-model"],
+        plan: ["vendor-a/legacy-model"],
+      },
+      providerConcurrencyLimits: { pi: 2 },
       presets: {
-        plan: {
-          id: "plan",
-          tier: "plan",
-          fallbackChain: [],
-          readonly: false,
-          leaf: true,
-          requiredCaps: [],
-          heterogeneous: false,
-          firstByteTimeoutSec: 60,
-          stepDownOnPlanApprove: "impl",
-        },
-        impl: {
-          id: "impl",
-          tier: "standard",
-          fallbackChain: [],
-          readonly: false,
-          leaf: true,
-          requiredCaps: [],
-          heterogeneous: false,
-          firstByteTimeoutSec: 60,
-        },
         review: {
           id: "review",
           tier: "review",
-          fallbackChain: [],
+          preferredModels: ["custom/reviewer-v1"],
+          fallbackChain: [{ provider: "custom/reviewer-v2", strategy: "peer_first" }],
+          disallowedFallbacks: ["custom/forbidden"],
           readonly: true,
           leaf: true,
           requiredCaps: [],
@@ -1075,40 +1108,38 @@ describe("persisted settings schemas & evolution guards", () => {
         },
       },
     });
-    expect(uiSavedLegacy.presets.plan?.preferredModels).toEqual(["gemini-4-neon"]);
-    expect(uiSavedLegacy.presets.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
-    expect(uiSavedLegacy.presets.review?.firstByteTimeoutSec).toBe(45);
-    expect(uiSavedLegacy.presets.review?.maxToolCalls).toBe(25);
-    expect(uiSavedLegacy.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
-    expect(uiSavedLegacy.presets.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
-    expect(uiSavedLegacy.presets.review?.fallbackChain).toEqual([
-      { provider: "gemini-4-neon", strategy: "peer_first" },
+    expect(legacySaved.providerConcurrencyLimits).toEqual({ pi: 2 });
+    expect(legacySaved.presets.review?.preferredModels).toEqual(["custom/reviewer-v1"]);
+    expect(legacySaved.presets.review?.fallbackChain).toEqual([
+      { provider: "custom/reviewer-v2", strategy: "peer_first" },
     ]);
+    expect(legacySaved.presets.review?.disallowedFallbacks).toEqual(["custom/forbidden"]);
+    expect(legacySaved.presets.review?.firstByteTimeoutSec).toBe(60);
+    expect(legacySaved.presets.review?.maxToolCalls).toBe(25);
+    expect(legacySaved.presets.review?.loadBalanceMode).toBe("priority");
 
-    // Explicitly customized review keeps 60s and custom fallbackChain while only filling undefined new fields
-    const customizedLegacyReview = HostModelRoutingSettingsSchema.parse({
-      presets: {
-        review: {
-          id: "review",
-          tier: "review",
-          fallbackChain: [{ provider: "claude/sonnet", strategy: "peer_first" }],
-          readonly: true,
-          leaf: true,
-          requiredCaps: [],
-          heterogeneous: true,
-          firstByteTimeoutSec: 60,
-        },
-      },
-    });
-    expect(customizedLegacyReview.presets.review?.firstByteTimeoutSec).toBe(60);
-    expect(customizedLegacyReview.presets.review?.fallbackChain).toEqual([
-      { provider: "claude/sonnet", strategy: "peer_first" },
+    // Multi-tier catalog helpers
+    expect(resolveCatalogEntryTiers(legacySaved.catalog["vendor-a/legacy-model"]!)).toEqual([
+      "plan",
     ]);
-    expect(customizedLegacyReview.presets.review?.maxToolCalls).toBe(25);
-    expect(customizedLegacyReview.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
-    expect(customizedLegacyReview.presets.review?.disallowedFallbacks).toEqual([
-      "orchestrator-neon",
+    expect(resolveCatalogEntryTiers(legacySaved.catalog["vendor-b/multi-model"]!)).toEqual([
+      "standard",
+      "plan",
+      "review",
     ]);
+    expect(resolveCatalogEntryTiers(legacySaved.catalog["vendor-d/empty-tiers"]!)).toEqual([]);
+    expect(resolveCatalogEntryTiers(RoutingCatalogEntrySchema.parse({}))).toEqual(["standard"]);
+
+    expect(resolveOrderedTierModels("standard", legacySaved)).toEqual(["vendor-b/multi-model"]);
+    expect(resolveOrderedTierModels("plan", legacySaved)).toEqual([
+      "vendor-a/legacy-model",
+      "vendor-b/multi-model",
+    ]);
+    expect(resolveOrderedTierModels("review", legacySaved)).toEqual(["vendor-b/multi-model"]);
+    expect(resolveOrderedTierModels("fast", legacySaved)).toEqual([]);
+
+    // JSON Schema generation must succeed without transform/preprocess errors
+    expect(() => z.toJSONSchema(teamCollabSettings.schema)).not.toThrow();
   });
 
   it("supports backward-compatible optional hubUserId on TeamMemberProfileSchema at v1", () => {
