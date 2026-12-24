@@ -1018,14 +1018,22 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(DEFAULT_ROUTING_PRESETS.architect?.fallbackChain).toEqual([
       { provider: "orchestrator-neon", strategy: "tier_down" },
     ]);
-    expect(DEFAULT_ROUTING_PRESETS.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
-    expect(DEFAULT_ROUTING_PRESETS.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    expect(DEFAULT_ROUTING_PRESETS.impl?.preferredModels).toEqual(["gemini-helium"]);
+    expect(DEFAULT_ROUTING_PRESETS.review?.preferredModels).toEqual([
+      "glm-acp-agent/glm-5.4",
+      "pi/custom/glm-5.4",
+    ]);
     expect(DEFAULT_ROUTING_PRESETS.review?.firstByteTimeoutSec).toBe(45);
     expect(DEFAULT_ROUTING_PRESETS.review?.maxToolCalls).toBe(25);
     expect(DEFAULT_ROUTING_PRESETS.review?.fallbackChain).toEqual([
+      { provider: "pi/custom/glm-5.4", strategy: "peer_first" },
+      { provider: "antigravity/claude-sonnet-5-5", strategy: "peer_first" },
       { provider: "gemini-4-neon", strategy: "peer_first" },
     ]);
-    expect(DEFAULT_ROUTING_PRESETS.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
+    expect(DEFAULT_ROUTING_PRESETS.review?.disallowedFallbacks).toEqual([
+      "orchestrator-neon",
+      "gemini-pro-orchestrator",
+    ]);
 
     expect(RoutingPresetSchema.parse({ id: "review" }).firstByteTimeoutSec).toBe(45);
     expect(RoutingPresetSchema.parse({ id: "impl" }).firstByteTimeoutSec).toBe(60);
@@ -1076,14 +1084,83 @@ describe("persisted settings schemas & evolution guards", () => {
       },
     });
     expect(uiSavedLegacy.presets.plan?.preferredModels).toEqual(["gemini-4-neon"]);
-    expect(uiSavedLegacy.presets.impl?.preferredModels).toEqual(["gemini-4-hydrogen"]);
+    expect(uiSavedLegacy.presets.impl?.preferredModels).toEqual(["gemini-helium"]);
     expect(uiSavedLegacy.presets.review?.firstByteTimeoutSec).toBe(45);
     expect(uiSavedLegacy.presets.review?.maxToolCalls).toBe(25);
-    expect(uiSavedLegacy.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
-    expect(uiSavedLegacy.presets.review?.disallowedFallbacks).toEqual(["orchestrator-neon"]);
+    expect(uiSavedLegacy.presets.review?.preferredModels).toEqual([
+      "glm-acp-agent/glm-5.4",
+      "pi/custom/glm-5.4",
+    ]);
+    expect(uiSavedLegacy.presets.review?.disallowedFallbacks).toEqual([
+      "orchestrator-neon",
+      "gemini-pro-orchestrator",
+    ]);
     expect(uiSavedLegacy.presets.review?.fallbackChain).toEqual([
+      { provider: "pi/custom/glm-5.4", strategy: "peer_first" },
+      { provider: "antigravity/claude-sonnet-5-5", strategy: "peer_first" },
       { provider: "gemini-4-neon", strategy: "peer_first" },
     ]);
+
+    // Untouched previous-default v1 review migrates cleanly to the new defaults
+    const previousDefaultReview = HostModelRoutingSettingsSchema.parse({
+      presets: {
+        review: {
+          id: "review",
+          tier: "review",
+          preferredModels: ["pi/custom/glm-5.4"],
+          fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+          disallowedFallbacks: ["orchestrator-neon"],
+          readonly: true,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: true,
+          firstByteTimeoutSec: 45,
+          maxToolCalls: 25,
+        },
+      },
+    });
+    expect(previousDefaultReview.presets.review?.preferredModels).toEqual([
+      "glm-acp-agent/glm-5.4",
+      "pi/custom/glm-5.4",
+    ]);
+    expect(previousDefaultReview.presets.review?.fallbackChain).toEqual([
+      { provider: "pi/custom/glm-5.4", strategy: "peer_first" },
+      { provider: "antigravity/claude-sonnet-5-5", strategy: "peer_first" },
+      { provider: "gemini-4-neon", strategy: "peer_first" },
+    ]);
+    expect(previousDefaultReview.presets.review?.disallowedFallbacks).toEqual([
+      "orchestrator-neon",
+      "gemini-pro-orchestrator",
+    ]);
+
+    // Explicitly customized previous-default review keeps user-configured fields
+    const customizedPrevDefaultReview = HostModelRoutingSettingsSchema.parse({
+      presets: {
+        review: {
+          id: "review",
+          tier: "review",
+          preferredModels: ["pi/custom/glm-5.4"],
+          fallbackChain: [{ provider: "gemini-4-neon", strategy: "peer_first" }],
+          disallowedFallbacks: ["orchestrator-neon"],
+          readonly: true,
+          leaf: true,
+          requiredCaps: [],
+          heterogeneous: true,
+          firstByteTimeoutSec: 90,
+          maxToolCalls: 25,
+        },
+      },
+    });
+    expect(customizedPrevDefaultReview.presets.review?.preferredModels).toEqual([
+      "pi/custom/glm-5.4",
+    ]);
+    expect(customizedPrevDefaultReview.presets.review?.fallbackChain).toEqual([
+      { provider: "gemini-4-neon", strategy: "peer_first" },
+    ]);
+    expect(customizedPrevDefaultReview.presets.review?.disallowedFallbacks).toEqual([
+      "orchestrator-neon",
+    ]);
+    expect(customizedPrevDefaultReview.presets.review?.firstByteTimeoutSec).toBe(90);
 
     // Explicitly customized review keeps 60s and custom fallbackChain while only filling undefined new fields
     const customizedLegacyReview = HostModelRoutingSettingsSchema.parse({
@@ -1105,9 +1182,13 @@ describe("persisted settings schemas & evolution guards", () => {
       { provider: "claude/sonnet", strategy: "peer_first" },
     ]);
     expect(customizedLegacyReview.presets.review?.maxToolCalls).toBe(25);
-    expect(customizedLegacyReview.presets.review?.preferredModels).toEqual(["pi/custom/glm-5.4"]);
+    expect(customizedLegacyReview.presets.review?.preferredModels).toEqual([
+      "glm-acp-agent/glm-5.4",
+      "pi/custom/glm-5.4",
+    ]);
     expect(customizedLegacyReview.presets.review?.disallowedFallbacks).toEqual([
       "orchestrator-neon",
+      "gemini-pro-orchestrator",
     ]);
   });
 });

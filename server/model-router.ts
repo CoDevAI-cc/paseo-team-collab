@@ -1288,9 +1288,17 @@ export class ModelRouter {
         }
         continue;
       }
-      // Skip bare model preference names (no "/") when host snapshot/catalog already reports providers
-      if (!fbClean.includes("/") && snapshotState.catalog.length > 0) {
-        continue;
+      // Skip unmatched fallback entries when the host snapshot already enumerates providers/models
+      // (still allow provider/model when that provider is available with no enumerated model list).
+      if (snapshotState.catalog.length > 0) {
+        if (!fbClean.includes("/")) {
+          continue;
+        }
+        const fbProviderId = splitBotProviderSpec(fbClean).provider ?? fbClean;
+        const snapEntry = snapshotState.catalog.find((entry) => entry.provider === fbProviderId);
+        if (!snapEntry || !snapEntry.available || snapEntry.models.length > 0) {
+          continue;
+        }
       }
       pushCandidate({
         provider: fbClean,
