@@ -1946,24 +1946,28 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
 
   const handleSaveMember = useCallback(async () => {
     if (savingMember) return;
+    const failValidation = (message: string) => {
+      setFormError(message);
+      toast.error(message);
+    };
     const trimmedId = (editingMember ? editingMember.id : form.id).trim();
     const trimmedName = form.name.trim();
     const trimmedEmail = form.email.trim();
 
     if (!MEMBER_ID_PATTERN.test(trimmedId)) {
-      setFormError(t("settings.validationIdInvalid"));
+      failValidation(t("settings.validationIdInvalid"));
       return;
     }
     if (trimmedId === SYSTEM_BOT_MEMBER_ID) {
-      setFormError(t("settings.validationIdReserved"));
+      failValidation(t("settings.validationIdReserved"));
       return;
     }
     if (!trimmedName) {
-      setFormError(t("settings.validationNameRequired"));
+      failValidation(t("settings.validationNameRequired"));
       return;
     }
     if (trimmedEmail.length < 3 || !trimmedEmail.includes("@") || /\s/.test(trimmedEmail)) {
-      setFormError(t("settings.validationEmailInvalid"));
+      failValidation(t("settings.validationEmailInvalid"));
       return;
     }
 
@@ -1971,12 +1975,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     let parsedHubUserId: number | undefined;
     if (trimmedHubUserId.length > 0) {
       if (!/^[1-9]\d*$/.test(trimmedHubUserId)) {
-        setFormError(t("settings.validationHubUserIdInvalid"));
+        failValidation(t("settings.validationHubUserIdInvalid"));
         return;
       }
       const candidate = Number(trimmedHubUserId);
       if (!Number.isSafeInteger(candidate) || candidate <= 0) {
-        setFormError(t("settings.validationHubUserIdInvalid"));
+        failValidation(t("settings.validationHubUserIdInvalid"));
         return;
       }
       parsedHubUserId = candidate;
@@ -1996,7 +2000,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           validUrl = false;
         }
         if (!validUrl) {
-          setFormError(t("settings.validationServerUrlInvalid"));
+          failValidation(t("settings.validationServerUrlInvalid"));
           return;
         }
       }
@@ -2007,8 +2011,10 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       const willHaveSsh =
         !draft.clearSshKey &&
         Boolean(draft.sshKeyPath.trim() || draft.useDiscoveredLogin || draft.hasStoredSshKey);
-      if (!willHaveToken && !willHaveSsh) {
-        setFormError(t("settings.validationCredentialEmpty"));
+      const isMetadataOnlyGitea =
+        draft.provider === "gitea" && Boolean(trimmedServerUrl || draft.username.trim());
+      if (!willHaveToken && !willHaveSsh && !isMetadataOnlyGitea) {
+        failValidation(t("settings.validationCredentialEmpty"));
         return;
       }
 
@@ -2087,6 +2093,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       setFormError(msg);
+      toast.error(t("settings.toastSaveFailed", { error: msg }));
     } finally {
       setSavingMember(false);
     }
@@ -3676,22 +3683,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           style={{ backgroundColor: theme.colors.surface0 }}
           contentContainerStyle={styles.modalContent}
         >
-          {formError ? (
-            <View
-              style={[
-                styles.errorBanner,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.statusDanger,
-                },
-              ]}
-            >
-              <Text style={[styles.errorBannerText, { color: theme.colors.statusDanger }]}>
-                {formError}
-              </Text>
-            </View>
-          ) : null}
-
           {/* Optional Top Quick-Fill Bar from Host Discovered Accounts */}
           {discoveredAccounts.length > 0 ? (
             <View
@@ -4509,6 +4500,23 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               />
             </View>
           </View>
+
+          {formError ? (
+            <View
+              testID="member-modal-error"
+              style={[
+                styles.errorBanner,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.statusDanger,
+                },
+              ]}
+            >
+              <Text style={[styles.errorBannerText, { color: theme.colors.statusDanger }]}>
+                {formError}
+              </Text>
+            </View>
+          ) : null}
 
           <View style={styles.modalActionsRow}>
             <ActionButton
