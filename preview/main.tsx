@@ -103,6 +103,7 @@ const graphTaskIdParam = search.get("taskId")?.trim() || null;
 const focusTaskIdParam = search.get("focusTaskId")?.trim() || null;
 const hostIdParam = search.get("hostId")?.trim() || null;
 const proposalIdParam = search.get("proposalId")?.trim() || null;
+const learningModeParam = search.get("mode")?.trim() === "history" ? "history" : null;
 const groupByParam = search.get("groupBy")?.trim() || null;
 if (view === "sidebar") {
   updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
@@ -303,6 +304,7 @@ function SingleView({
             ...(hostIdParam ? { hostId: hostIdParam } : {}),
             ...(botIdParam ? { botId: botIdParam } : {}),
             ...(proposalIdParam ? { proposalId: proposalIdParam } : {}),
+            ...(learningModeParam ? { mode: learningModeParam } : {}),
           }}
           navigation={hostNavigation}
         />
