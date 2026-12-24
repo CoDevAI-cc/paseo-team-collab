@@ -809,6 +809,16 @@ export interface FocusBotTaskRequest {
   readonly seq: number;
 }
 
+export interface WorkbenchNavigationRequest {
+  readonly hostId: string;
+  readonly botId: string;
+  readonly threadId?: string;
+  readonly inspectorTab?: BotWorkbenchInspectorTab;
+  readonly tasksDirection?: BotTaskListDirection;
+  readonly focusTaskId?: string;
+  readonly seq: number;
+}
+
 export interface OpenBotInboxRequest {
   readonly focusInterventionKey?: string | null;
 }
@@ -835,6 +845,8 @@ interface GlobalRegistryV1State {
   botTaskChangeListeners?: Set<() => void>;
   focusBotTaskListeners?: Set<(req: FocusBotTaskRequest) => void>;
   pendingFocusBotTask?: FocusBotTaskRequest | null;
+  workbenchNavListeners?: Set<(req: WorkbenchNavigationRequest) => void>;
+  lastWorkbenchNavByBot?: Map<string, WorkbenchNavigationRequest>;
   openBotInboxListeners?: Set<(req: OpenBotInboxRequest) => void>;
   sharedBotSummaries?: readonly BotRuntimeSummary[];
   sharedBotSummariesUpdatedAtMs?: number;
@@ -935,6 +947,12 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (!(container.v1.focusBotTaskListeners instanceof Set)) {
       container.v1.focusBotTaskListeners = new Set();
+    }
+    if (!(container.v1.workbenchNavListeners instanceof Set)) {
+      container.v1.workbenchNavListeners = new Set();
+    }
+    if (!(container.v1.lastWorkbenchNavByBot instanceof Map)) {
+      container.v1.lastWorkbenchNavByBot = new Map();
     }
     if (!(container.v1.openBotInboxListeners instanceof Set)) {
       container.v1.openBotInboxListeners = new Set();
@@ -2391,6 +2409,72 @@ export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => vo
   };
 }
 
+export function notifyBotWorkbenchNavigation(params: {
+  hostId?: string;
+  botId: string;
+  threadId?: string;
+  inspectorTab?: BotWorkbenchInspectorTab;
+  tasksDirection?: BotTaskListDirection;
+  focusTaskId?: string;
+}): WorkbenchNavigationRequest | null {
+  const botId = params.botId.trim();
+  if (!botId) return null;
+  const hostId = (params.hostId ?? "").trim();
+  const threadId = params.threadId?.trim() || undefined;
+  const focusTaskId = params.focusTaskId?.trim() || undefined;
+  const state = getRegistryState();
+  state.nextSeq += 1;
+  const req: WorkbenchNavigationRequest = Object.freeze({
+    hostId,
+    botId,
+    ...(threadId ? { threadId } : {}),
+    ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+    ...(params.tasksDirection ? { tasksDirection: params.tasksDirection } : {}),
+    ...(focusTaskId ? { focusTaskId } : {}),
+    seq: state.nextSeq,
+  });
+  if (!(state.lastWorkbenchNavByBot instanceof Map)) {
+    state.lastWorkbenchNavByBot = new Map();
+  }
+  state.lastWorkbenchNavByBot.set(`${hostId}:${botId}`, req);
+  const listeners = state.workbenchNavListeners;
+  if (listeners && listeners.size > 0) {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener(req);
+      } catch {
+        // Ignore workbench navigation listener errors
+      }
+    }
+  }
+  return req;
+}
+
+export function getLatestBotWorkbenchNavigation(
+  hostId: string,
+  botId: string,
+): WorkbenchNavigationRequest | null {
+  const cleanBotId = botId.trim();
+  if (!cleanBotId) return null;
+  const cleanHostId = hostId.trim();
+  const map = getRegistryState().lastWorkbenchNavByBot;
+  if (!(map instanceof Map)) return null;
+  return map.get(`${cleanHostId}:${cleanBotId}`) ?? map.get(`:${cleanBotId}`) ?? null;
+}
+
+export function subscribeBotWorkbenchNavigation(
+  listener: (req: WorkbenchNavigationRequest) => void,
+): () => void {
+  const state = getRegistryState();
+  if (!(state.workbenchNavListeners instanceof Set)) {
+    state.workbenchNavListeners = new Set();
+  }
+  state.workbenchNavListeners.add(listener);
+  return () => {
+    state.workbenchNavListeners?.delete(listener);
+  };
+}
+
 export function requestOpenBotInbox(req: OpenBotInboxRequest = {}): boolean {
   const listeners = getRegistryState().openBotInboxListeners;
   if (!listeners || listeners.size === 0) {
@@ -2551,6 +2635,7 @@ export function openHostBotWorkbench(params: {
   if (params.botName?.trim()) {
     cacheBotName(params.hostId, params.botId, params.botName);
   }
+  notifyBotWorkbenchNavigation(params);
   const entry = getTeamCollabHostEntry(params.hostId);
   const bridgeFocusTask = () => {
     const cleanTaskId = params.focusTaskId?.trim();
@@ -3033,6 +3118,8 @@ export function resetTeamCollabHostRegistry(): void {
     state.botTaskChangeListeners?.clear();
     state.focusBotTaskListeners?.clear();
     state.pendingFocusBotTask = null;
+    state.workbenchNavListeners?.clear();
+    state.lastWorkbenchNavByBot?.clear();
     state.openBotInboxListeners?.clear();
     state.sharedBotSummaries = EMPTY_BOT_SUMMARIES;
     state.sharedBotSummariesUpdatedAtMs = 0;

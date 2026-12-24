@@ -50,11 +50,13 @@ import {
   cacheBotName,
   consumePendingFocusBotTaskRequest,
   getActiveTeamCollabBot,
+  getLatestBotWorkbenchNavigation,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotTasks,
   setActiveTeamCollabBot,
   subscribeBotTasksChanged,
+  subscribeBotWorkbenchNavigation,
   subscribeFocusBotTask,
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
@@ -172,14 +174,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const botId = params.botId || "";
   const workbenchBotKey = makeBotDockKey(targetHostId, botId);
   const requestedThreadId = typeof params.threadId === "string" ? params.threadId.trim() : "";
-  const prevParamsRef = useRef(params);
-  const navSeqRef = useRef(0);
-  if (prevParamsRef.current !== params) {
-    prevParamsRef.current = params;
-    navSeqRef.current += 1;
-  }
-  const navSeq = navSeqRef.current;
-  const handledNavResetSeqRef = useRef(0);
+  const initialNavSeqRef = useRef<number>(
+    getLatestBotWorkbenchNavigation(targetHostId, botId)?.seq ?? 0,
+  );
+  const [navSeq, setNavSeq] = useState<number>(() => initialNavSeqRef.current);
+  const handledNavResetSeqRef = useRef<number>(initialNavSeqRef.current);
+  const prevRequestedThreadIdRef = useRef<string>(requestedThreadId);
   const requestedRoute = useMemo(
     () => resolveBotWorkbenchRoute(params.inspectorTab),
     [params.inspectorTab],
@@ -398,17 +398,32 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }, []);
 
   useEffect(() => {
+    return subscribeBotWorkbenchNavigation((req) => {
+      if (req.botId !== botId) return;
+      if (
+        req.hostId &&
+        req.hostId !== targetHostId &&
+        (!resolvedHostId || req.hostId !== resolvedHostId)
+      ) {
+        return;
+      }
+      setNavSeq(req.seq);
+    });
+  }, [botId, resolvedHostId, targetHostId]);
+
+  useEffect(() => {
     appliedReqThreadRef.current = "";
-    if (navSeq > 0 && handledNavResetSeqRef.current !== navSeq) {
-      handledNavResetSeqRef.current = navSeq;
-      if (requestedThreadId) {
-        pendingSwitchThreadIdRef.current = null;
-        if (requestedRoute?.kind !== "settings") {
-          setSettingsOpen(false);
-        }
-        if (!requestedFocusTaskId && requestedRoute?.kind !== "tasks") {
-          setMobileTab("chat");
-        }
+    const navTriggered = navSeq > handledNavResetSeqRef.current;
+    const threadParamChanged = prevRequestedThreadIdRef.current !== requestedThreadId;
+    handledNavResetSeqRef.current = navSeq;
+    prevRequestedThreadIdRef.current = requestedThreadId;
+    if ((navTriggered || threadParamChanged) && requestedThreadId) {
+      pendingSwitchThreadIdRef.current = null;
+      if (requestedRoute?.kind !== "settings") {
+        setSettingsOpen(false);
+      }
+      if (!requestedFocusTaskId && requestedRoute?.kind !== "tasks") {
+        setMobileTab("chat");
       }
     }
   }, [targetKey, requestedThreadId, navSeq, requestedFocusTaskId, requestedRoute?.kind]);
@@ -641,12 +656,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           !reqInActive &&
           (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === requestedThreadId);
         setSelectedThreadId((prev) => {
-          if (
-            isSameLoadedTarget &&
-            !hasUnconsumedReqThread &&
-            prev &&
-            brainRes.threads.some((thr) => thr.threadId === prev)
-          ) {
+          if (reqInActive) {
+            return requestedThreadId;
+          }
+          if (isSameLoadedTarget && prev && brainRes.threads.some((thr) => thr.threadId === prev)) {
             return prev;
           }
           return (
@@ -1415,9 +1428,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     if (!hostEntry) {
       const isHostConnecting = Boolean(
         targetHostSummary &&
-        (targetHostSummary.status === "connecting" ||
-          targetHostSummary.status === "idle" ||
-          targetHostSummary.status === "online"),
+        (targetHostSummary.status === "connecting" || targetHostSummary.status === "idle"),
       );
       if (isHostConnecting) {
         return (

@@ -95,6 +95,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
   const brainSeqRef = useRef(0);
+  const [brainRefreshSeq, setBrainRefreshSeq] = useState(0);
   const prevParamHostIdRef = useRef(paramHostId);
   const prevParamBotIdRef = useRef(paramBotId);
   const prevParamDirectionRef = useRef(paramDirection);
@@ -248,14 +249,27 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     };
   }, [loadBots]);
 
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const readBotBrainRef = useRef(activeHostEntry?.readBotBrain);
+  readBotBrainRef.current = activeHostEntry?.readBotBrain;
+
+  const botsBrainSyncKey = useMemo(() => {
+    if (!resolvedHostId || botsLoadedHostId !== resolvedHostId || bots.length === 0) {
+      return "";
+    }
+    return `${resolvedHostId}:${effectiveActorMemberId ?? ""}:${bots
+      .map((item) => {
+        const threadSig = (item.threads ?? []).map((thr) => thr.threadId).join(",");
+        return `${item.bot.id}@${item.activeThreadCount ?? 0}:${threadSig}`;
+      })
+      .join("|")}`;
+  }, [bots, botsLoadedHostId, effectiveActorMemberId, resolvedHostId]);
+
+  const hasReadBotBrain = Boolean(activeHostEntry?.readBotBrain);
   useEffect(() => {
-    const readBotBrain = activeHostEntry?.readBotBrain;
-    if (
-      !readBotBrain ||
-      !resolvedHostId ||
-      botsLoadedHostId !== resolvedHostId ||
-      bots.length === 0
-    ) {
+    const readBotBrain = readBotBrainRef.current;
+    if (!readBotBrain || !botsBrainSyncKey) {
       if (!readBotBrain) {
         setArchivedThreadsByBot({});
         setBrainThreadsByBot({});
@@ -264,8 +278,9 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
     }
     const seq = ++brainSeqRef.current;
     const capturedHostId = resolvedHostId;
+    const targetBots = botsRef.current;
     void Promise.allSettled(
-      bots.map(async (item) => {
+      targetBots.map(async (item) => {
         const res = await readBotBrain({
           botId: item.bot.id,
           actorMemberId: effectiveActorMemberId ?? undefined,
@@ -287,20 +302,17 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
       const nextArchived: Record<string, BotThreadSummary[]> = {};
       const nextThreads: Record<string, BotThreadSummary[]> = {};
       results.forEach((entry) => {
-        if (entry.status !== "fulfilled") return;
+        if (entry.status === "rejected") {
+          console.warn("[team-collab] Failed to read bot brain in BotTasksScreen:", entry.reason);
+          return;
+        }
         nextArchived[entry.value.botId] = entry.value.archivedThreads;
         nextThreads[entry.value.botId] = entry.value.threads;
       });
       setArchivedThreadsByBot(nextArchived);
       setBrainThreadsByBot(nextThreads);
     });
-  }, [
-    activeHostEntry?.readBotBrain,
-    bots,
-    botsLoadedHostId,
-    effectiveActorMemberId,
-    resolvedHostId,
-  ]);
+  }, [botsBrainSyncKey, brainRefreshSeq, effectiveActorMemberId, hasReadBotBrain, resolvedHostId]);
 
   const selectedBotSummary = useMemo(
     () => (selectedBotId ? (bots.find((item) => item.bot.id === selectedBotId) ?? null) : null),
@@ -432,6 +444,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
 
   const handleRefresh = useCallback(() => {
     void loadBots();
+    setBrainRefreshSeq((n) => n + 1);
     notifyBotTasksChanged();
   }, [loadBots]);
 
@@ -733,9 +746,7 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
             const isHostConnecting = Boolean(
               resolvedHostId &&
               targetHostSummary &&
-              (targetHostSummary.status === "connecting" ||
-                targetHostSummary.status === "idle" ||
-                targetHostSummary.status === "online"),
+              (targetHostSummary.status === "connecting" || targetHostSummary.status === "idle"),
             );
             if (isHostConnecting) {
               return (
