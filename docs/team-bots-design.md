@@ -35,7 +35,7 @@ dataDir/                                # 插件宿主机数据目录
 
 ### 2.2 Paseo 运行时与现有模块衔接
 
-1. **防重复展示与命名干扰**：Bot 创建的 Paseo Agent 与目录携带 `team-collab.bot-id` 元数据；侧栏列表过滤、自动命名（`NamingManager`）、巡检（`TriageMonitor`）与工作树防误拦守卫（`AttributionGuard`）识别该标记后自动放行并从下方普通任务列表隐藏，保证 Bot 仅悬停在任务列表上方。
+1. **防重复展示与写操作守卫**：Bot 创建的 Paseo Agent 与目录携带 `team-collab.bot-id` 元数据；侧栏列表过滤、自动命名（`NamingManager`）与巡检（`TriageMonitor`）识别该标记后将其从普通任务列表隐藏，保证 Bot 仅悬停在任务列表上方；而权限拦截阶段托管 Bot 仍必须经过 `AttributionGuard` 校验（对 Gitea `git.ezcloud.cc` 写操作执行三方一致强校验与选项 A 触发人门禁，严禁绕过或回落 `ownerMemberId`）。
 2. **按次唤醒注入（`agent.open.before`）**：
    - `appendSystemPrompt`：拼接 `SOUL.md`、`MEMORY.md` 摘要、记忆策略提示、已挂载 Skills 索引、作用域约束；
    - `tools`：通过 `defineAgentTool` 注入当前 Bot 启用的记忆工具及内置工具组；

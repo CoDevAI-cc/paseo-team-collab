@@ -19,6 +19,7 @@
 
 - **Member ID**：小写标识，匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`（用于 `/iam` 认领、Worktree 隔离及 SQLite 用量台账归因）。
 - **Name & Email**：认领工作区时写入该 Worktree 局部的 Git `user.name` 与 `user.email`。
+- **Hub 用户 ID（`hubUserId`，可选）**：正整数 Hub 用户 ID（保持 settings `version: 1` 向后兼容），用于 Gitea（`git.ezcloud.cc`）L1/L2 归属强校验与短期租约绑定；仅 GitHub 仓库不受此项限制。
 - **职能团队（Teams）**：逗号分隔的团队标识（如 `fe`、`be`、`qa`、`ops`），用于 `@team:<slug>` 团队待领池交接与流转看板分组。
 - **Git 凭据（`secrets.json`，权限 `0600`）**：可为成员配置独立的 SSH 私钥路径（`core.sshCommand`）与只写 GitHub / Gitea / GitLab Token（在 `agent.open.before` 时注入 `GH_TOKEN`、`GITEA_TOKEN`、`GITEA_INSTANCE_URL`、`GITEA_CLI_CONFIG_DIR`、`GITLAB_TOKEN` 与成员专属 `gt`/`tea` CLI 包装器 `PATH`）。所有读取 RPC 仅返回掩码预览，不回传明文。
 - **从宿主机导入账号**：自动扫描宿主机 `~/.ssh/*`、本机 `gt`（`gitea-cli/{config.yml,hosts.yml}`，`file` 存储或异步 `gt auth token` keyring 读取）、兼容旧版 `tea`、`gh` 配置及 `~/.gitconfig`，辅助快速录入成员信息。
@@ -43,7 +44,8 @@
 - **新建工作区**：在 New Workspace 界面通过 **Workspace Owner** 选择成员或 `system-bot`。若项目为已有提交的 Git 仓库且开启 `enforceWorktreeOnCreate`，将自动创建独立 `worktree` 并启用 `extensions.worktreeConfig`。
 - **已有工作区**：
   - 点击工作区顶栏归属徽章或未认领 Composer 提示胶囊完成认领；
-  - 或使用斜杠命令 `/iam @alice` 认领，使用 `/iam clear` / `/iam none` 取消归属。
+  - 或使用斜杠命令 `/iam @alice` 认领，使用 `/iam clear` / `/iam none` 取消归属。工作区已被真实成员认领后（`owner.kind === "member"`），`/iam`、`team_collab.workspace.assign.request` 与 `bot_assign_workspace` 默认拒绝跨人覆盖或代释放，仅允许归属本人（`actorMemberId === owner.id`）操作或显式传入 `handoffFromMemberId === owner.id` + `confirmed: true`（或使用 `/handoff`）并记录交接审计。
+- **Gitea（`git.ezcloud.cc`）L1 强校验与托管 Bot 守卫**：托管 Bot 的权限请求不再跳过 `AttributionGuard`。对 Gitea（`git.ezcloud.cc`）的 `git commit` / `git push` / `gt` / `tea` 写操作，强制校验三方一致（`actorMemberId === workspaceOwner.id === gitAuthorAndCommitter`，核验 `--worktree` 配置与命令内联署名）、禁止 `SYSTEM_BOT` 代提、未绑定 `hubUserId` 一律 fail-closed；`team` Bot 与无人值守定时任务采用选项 A（仅取 `triggeredByMemberId`，严禁回落 `ownerMemberId`）。GitHub 仓库维持原有边界不受影响。
 - **子代理继承与无人值守任务**：工作区内派生的子代理自动继承工作区归属成员；`gitea-workflow` 等自动任务先按 Assignee 匹配成员名录，未匹配时回退为 `system-bot`。
 - **运行中切换归属**：若切换工作区归属时存在正在运行的 Turn，插件会等待 `agent.turn.after` 结束后再刷新会话上下文，避免中断当前输出。
 
