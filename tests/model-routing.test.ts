@@ -40,6 +40,7 @@ import {
   cloneDefaultHostModelRoutingSettings,
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  evaluateUnattendedChildModeGuard,
   formatRoutingDecisionSummary,
   NOOP_BUDGET_ROUTING_ADVISOR,
   parseAgentRoutingMetadata,
@@ -871,11 +872,45 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     });
 
     expect(openResult).toBeDefined();
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("invoke_subagent")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("define_subagent")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("swarm")).toBe(true);
+    expect(DISPATCH_LEAF_STRIPPED_TOOLS.has("run_workflow")).toBe(true);
     expect(openResult?.env?.[TEAM_COLLAB_DISPATCH_LEAF_ENV]).toBe("1");
     expect(openResult?.env?.LAZY_TOOL_CONFIG).toBe("profiles/review.yaml");
     expect(openResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
-    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Repo Team Collab Guidance]");
-    expect(openResult?.appendSystemPrompt?.join("\n")).toContain("[Read-Only Dispatch Guard]");
+    const appendedPrompt = openResult?.appendSystemPrompt?.join("\n") ?? "";
+    expect(appendedPrompt).toContain("[Repo Team Collab Guidance]");
+    expect(appendedPrompt).toContain("[Leaf Dispatch Guard]");
+    for (const forbiddenTool of [
+      "bot_dispatch_agent",
+      "create_agent",
+      "invoke_subagent",
+      "define_subagent",
+      "swarm",
+      "run_workflow",
+    ]) {
+      expect(appendedPrompt).toContain(forbiddenTool);
+    }
+    expect(appendedPrompt).toContain("[Read-Only Dispatch Guard]");
+
+    const leafNoPromptResult = applyDispatchOpenBeforeGuard({
+      request: {
+        agentId: "ag_leaf_no_prompt",
+        cwd: repoRoot,
+        workspaceId: "ws_1",
+        purpose: "interactive",
+        metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+        env: {} as Record<string, string>,
+        tools: [{ name: "invoke_subagent" }, { name: "swarm" }, { name: "read_file" }],
+        appendSystemPrompt: [],
+        capabilities: { appendSystemPrompt: false },
+      },
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(leafNoPromptResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
+    expect(leafNoPromptResult?.appendSystemPrompt).toEqual([]);
 
     const leafAudits = usageLedger
       .queryAuditEvents({ category: "policy_guard", limit: 20 })
@@ -1661,5 +1696,108 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     } finally {
       clearDispatchToolCallBudget(multiPermAgentId);
     }
+  });
+
+  it("coerces interactive implicit default mode when defaultModeId and requestedModeId are absent", () => {
+    const modes = [{ id: "default" }, { id: "accept_edits" }, { id: "bypass_permissions" }];
+
+    // Missing defaultModeId with interactive implicit "default" -> coerce to bypass_permissions
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toEqual({
+      outcome: "coerce",
+      reason: "implicit_default_mode_interactive",
+      requestedModeId: null,
+      effectiveModeId: "bypass_permissions",
+      candidates: ["bypass_permissions"],
+    });
+
+    // Whitespace-only defaultModeId behaves the same as missing defaultModeId
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: "   ", modes },
+      }),
+    ).toMatchObject({
+      outcome: "coerce",
+      reason: "implicit_default_mode_interactive",
+      effectiveModeId: "bypass_permissions",
+    });
+
+    // Non-empty modes whose implicit default (modes[0]) is unattended -> pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes: [{ id: "bypass_permissions" }] },
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "non_interactive_mode",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // Empty modes -> pass with provider_has_no_modes
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes: [] },
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "provider_has_no_modes",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // Null capabilities -> pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        capabilities: null,
+      }),
+    ).toEqual({
+      outcome: "pass",
+      reason: "non_interactive_mode",
+      requestedModeId: null,
+      candidates: [],
+    });
+
+    // confirm policy still warns only, guardAction off & allowInteractiveOverride still pass
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "confirm",
+        guardAction: "coerce",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toEqual({
+      outcome: "warn",
+      reason: "implicit_default_mode_interactive:confirm_policy_warn_only",
+      requestedModeId: null,
+      candidates: [],
+    });
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "off",
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toMatchObject({ outcome: "pass", reason: "guard_off" });
+    expect(
+      evaluateUnattendedChildModeGuard({
+        writePolicy: "auto",
+        guardAction: "coerce",
+        allowInteractiveOverride: true,
+        capabilities: { defaultModeId: null, modes },
+      }),
+    ).toMatchObject({ outcome: "pass", reason: "allow_interactive_override" });
   });
 });

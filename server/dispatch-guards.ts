@@ -29,6 +29,10 @@ export const DISPATCH_LEAF_STRIPPED_TOOLS: ReadonlySet<string> = new Set([
   "bot_switch_model_tier",
   "bot_escalate_task",
   "create_agent",
+  "invoke_subagent",
+  "define_subagent",
+  "swarm",
+  "run_workflow",
 ]);
 
 const WRITE_TOOL_NAME_TOKENS: ReadonlySet<string> = new Set([
@@ -540,6 +544,11 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
     const repoBlock = formatRepoGuidanceBlock(repoConfig);
     if (repoBlock) {
       guidanceBlocks.push(repoBlock);
+    }
+    if (isLeaf) {
+      guidanceBlocks.push(
+        "[Leaf Dispatch Guard]\nThis session is a leaf worker. Nested agent dispatch is strictly forbidden (including bot_dispatch_agent, create_agent, invoke_subagent, define_subagent, swarm, and run_workflow). Complete the assigned task directly in this session and return your result.",
+      );
     }
     if (isReadonly) {
       guidanceBlocks.push(

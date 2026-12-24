@@ -1428,13 +1428,22 @@ export class BotRuntime {
       let lastCreateErr: unknown = null;
       let fallthroughToLegacy = false;
 
+      const triggerSource = params.triggerSource ?? "manual";
+      const preferBotExplicitProvider =
+        (triggerSource === "manual" || triggerSource === "delegation") &&
+        !bot.routingPolicy?.defaultPresetId?.trim() &&
+        Boolean(normalizedBotSpec);
+
       for (let hop = 0; hop <= 2; hop += 1) {
         const routeRes = await this.modelRouter.resolve({
           bot,
           paseo: paseo as never,
-          triggerSource: params.triggerSource ?? "manual",
+          triggerSource,
           leaf: false,
           fallbackDefaultProvider: normalizedBotSpec,
+          ...(preferBotExplicitProvider && hop === 0 && normalizedBotSpec
+            ? { explicitProvider: normalizedBotSpec }
+            : {}),
           ...(triedProviders.length > 0 ? { excludeProviders: triedProviders } : {}),
           ...(plannedProvider ? { plannedProviderOverride: plannedProvider } : {}),
         });
