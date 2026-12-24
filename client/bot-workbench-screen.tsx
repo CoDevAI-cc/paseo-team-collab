@@ -23,7 +23,6 @@ import {
   BOT_SETTINGS_SECTIONS,
   isBotFrontstageVisible,
   makeBotDockKey,
-  resolveBotThreadKind,
   resolveBotWorkbenchRoute,
   resolveDefaultBotThreadId,
   type BotRuntimeStatus,
@@ -1211,26 +1210,30 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
     const mutation = beginThreadMutation();
     try {
+      const nextPrimary = !thread.isPrimary;
       const res = await hostEntry.updateBotThread({
         botId: summary.bot.id,
         threadId: thread.threadId,
         actorMemberId: effectiveActorMemberId,
-        setPrimary: true,
+        setPrimary: nextPrimary,
       });
       if (!mutation.isCurrent()) {
         return;
       }
-      if (!res?.ok || res.thread?.isPrimary !== true) {
+      if (!res?.ok || res.thread?.isPrimary !== nextPrimary) {
         toast.error(t("bots.threadSetPrimaryUnsupported"));
         return;
       }
       mutation.commitLocalEpoch();
+      const nextPrimaryAgentId = nextPrimary
+        ? res.thread.agentId
+        : (res.activeThreads.find((item) => item.isPrimary)?.agentId ?? null);
       updateBotWorkbenchLastThread(workbenchBotKey, res.thread.threadId);
       setBrain((prev) =>
         prev
           ? {
               ...prev,
-              bot: { ...prev.bot, primaryAgentId: res.thread.agentId },
+              bot: { ...prev.bot, primaryAgentId: nextPrimaryAgentId },
               threads: mergeThreadSummarySnapshot(prev.threads, res.activeThreads),
               archivedThreads: res.archivedThreads,
             }
@@ -1240,15 +1243,20 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         prev
           ? {
               ...prev,
-              bot: { ...prev.bot, primaryAgentId: res.thread.agentId },
+              bot: { ...prev.bot, primaryAgentId: nextPrimaryAgentId },
               threads: mergeThreadSummarySnapshot(prev.threads, res.activeThreads),
               activeThreadCount: res.activeThreads.length,
             }
           : prev,
       );
-      toast.show(t("bots.toastThreadPrimarySet", { title: res.thread.title }), {
-        variant: "success",
-      });
+      toast.show(
+        nextPrimary
+          ? t("bots.toastThreadPrimarySet", { title: res.thread.title })
+          : t("bots.toastThreadPrimaryUnset", { title: res.thread.title }),
+        {
+          variant: "success",
+        },
+      );
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
@@ -3911,14 +3919,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             </Pressable>
             {activeThread && !viewingArchivedThread ? (
               <>
-                {brain.canEdit && resolveBotThreadKind(activeThread) === "human" ? (
+                {brain.canEdit ? (
                   <Pressable
                     testID="bot-workbench-set-primary-action"
                     accessibilityRole="button"
-                    accessibilityState={{ disabled: threadBusy || activeThread.isPrimary }}
-                    disabled={threadBusy || activeThread.isPrimary}
+                    accessibilityState={{ disabled: threadBusy }}
+                    disabled={threadBusy}
                     onPress={() => {
-                      if (activeThread.isPrimary) return;
                       setThreadActionsOpen(false);
                       void handleSetPrimaryThread(activeThread);
                     }}
@@ -3929,7 +3936,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                         borderColor: activeThread.isPrimary
                           ? theme.colors.border
                           : theme.colors.accent,
-                        opacity: threadBusy || activeThread.isPrimary ? 0.5 : 1,
+                        opacity: threadBusy ? 0.5 : 1,
                       },
                     ]}
                   >
@@ -3942,15 +3949,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     />
                     <Text
                       style={{
-                        color: activeThread.isPrimary
-                          ? theme.colors.foregroundMuted
-                          : theme.colors.foreground,
+                        color: theme.colors.foreground,
                         fontSize: 14,
                         fontWeight: "500",
                       }}
                     >
                       {activeThread.isPrimary
-                        ? t("bots.threadAlreadyPrimaryLabel")
+                        ? t("bots.threadUnsetPrimaryAction")
                         : t("bots.threadSetPrimaryAction")}
                     </Text>
                   </Pressable>

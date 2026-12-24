@@ -71,6 +71,7 @@ import {
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
+  collectTextContent,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -2139,7 +2140,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         lastActivityAt: "2026-12-17T03:00:00.000Z",
       },
     ];
-    let primaryAgentId = "ag_bot_1";
+    let primaryAgentId: string | null = "ag_bot_1";
 
     const buildSummary = (): BotRuntimeSummary => ({
       ...SAMPLE_BOT_SUMMARY,
@@ -2198,13 +2199,13 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       },
       updateBotThread: async (input) => {
         updateCalls.push(input as unknown as Record<string, unknown>);
-        if (input.setPrimary) {
+        if (input.setPrimary !== undefined) {
           threads = threads.map((thr) => ({
             ...thr,
-            isPrimary: thr.threadId === input.threadId,
+            isPrimary: input.setPrimary ? thr.threadId === input.threadId : false,
           }));
           const nextPrimary = threads.find((thr) => thr.threadId === input.threadId)!;
-          primaryAgentId = nextPrimary.agentId;
+          primaryAgentId = input.setPrimary ? nextPrimary.agentId : null;
         }
         const updated = threads.find((thr) => thr.threadId === input.threadId)!;
         return { ok: true, thread: updated, activeThreads: threads, archivedThreads: [] };
@@ -2275,22 +2276,40 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         variant: "success",
       });
 
-      // 2. Active thread is now Primary -> action renders disabled
+      // 2. Active thread is now Primary -> action renders enabled as Unset Primary and clears primary on press
       await openThreadActions();
-      const disabledBtn = renderer!.root.find(
+      const unsetBtn = renderer!.root.find(
         (n) =>
           n.props?.testID === "bot-workbench-set-primary-action" &&
           n.parent?.props?.testID !== "bot-workbench-set-primary-action",
       );
-      expect(disabledBtn.props.disabled).toBe(true);
+      expect(unsetBtn.props.disabled).toBe(false);
+      await act(async () => {
+        await unsetBtn.props.onPress();
+      });
+      expect(updateCalls).toContainEqual(
+        expect.objectContaining({
+          botId: "conductor-1",
+          threadId: "thr_work",
+          actorMemberId: "jerry",
+          setPrimary: false,
+        }),
+      );
+      expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadPrimaryUnset", {
+        variant: "success",
+      });
+      expect(primaryAgentId).toBeNull();
       expect(collectNativeViolations(renderer!.root)).toEqual([]);
 
-      // 3. Non-human (delegation) thread -> Set Primary action hidden
+      // 3. Non-human (delegation) thread -> Set Primary action visible and enabled
       await mountWithThread("thr_del");
       await openThreadActions();
-      expect(
-        renderer!.root.findAll((n) => n.props?.testID === "bot-workbench-set-primary-action"),
-      ).toHaveLength(0);
+      const delSetPrimaryBtn = renderer!.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-set-primary-action" &&
+          n.parent?.props?.testID !== "bot-workbench-set-primary-action",
+      );
+      expect(delSetPrimaryBtn.props.disabled).toBe(false);
 
       // 4. Read-only user (canEdit=false) on non-primary human thread -> Set Primary action hidden
       canEdit = false;
@@ -2783,15 +2802,19 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await vi.advanceTimersByTimeAsync(20);
       });
 
-      // Check UI state in ThreadPicker: thr_p3 MUST still be Primary (disabled), thr_p1 & thr_p2 must NOT be Primary
+      // Check UI state in ThreadPicker: thr_p3 MUST still be Primary (enabled with Unset label), thr_p1 & thr_p2 must NOT be Primary
       await act(async () => {
         findUnique("thread-row-more-thr_p3")!.props.onPress();
       });
-      expect(findUnique("thread-set-primary-thr_p3")?.props.disabled).toBe(true);
+      const p3Btn = findUnique("thread-set-primary-thr_p3");
+      expect(p3Btn?.props.disabled).toBe(false);
+      expect(collectTextContent(p3Btn!).join("")).toContain("bots.threadUnsetPrimaryAction");
       await act(async () => {
         findUnique("thread-row-more-thr_p1")!.props.onPress();
       });
-      expect(findUnique("thread-set-primary-thr_p1")?.props.disabled).toBe(false);
+      const p1Btn = findUnique("thread-set-primary-thr_p1");
+      expect(p1Btn?.props.disabled).toBe(false);
+      expect(collectTextContent(p1Btn!).join("")).toContain("bots.threadSetPrimaryAction");
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());

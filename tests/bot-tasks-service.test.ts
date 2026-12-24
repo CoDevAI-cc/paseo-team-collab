@@ -3726,10 +3726,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           if (probeOnly) {
             continue;
           }
-          const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
-          if (res.reopened && res.promotedToPrimary && res.thread) {
-            botStore.upsertBot({ ...h2Bot, primaryAgentId: res.thread.agentId });
-          }
+          memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
         }
         return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
       },

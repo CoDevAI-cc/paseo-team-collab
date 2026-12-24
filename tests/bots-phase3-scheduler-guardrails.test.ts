@@ -6298,4 +6298,142 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(s3.notified).toBe(true);
     expect(notifications.length).toBeGreaterThanOrEqual(3);
   });
+
+  it("executes dedicated schedule/event when its thread is primary, and skips primary-mode schedule/event fail-closed when 0 primary exists", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    let seq = 0;
+    const hostPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_sched_unbind_${++seq}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          setTitle: async () => {},
+          refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botId = "sched-unbind-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Sched Unbind Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "sched-ded",
+            name: "Ded Run",
+            kind: "interval",
+            intervalMinutes: 5,
+            prompt: "Dedicated check",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+          {
+            id: "sched-pri",
+            name: "Pri Run",
+            kind: "interval",
+            intervalMinutes: 5,
+            prompt: "Primary check",
+            threadMode: "primary",
+            enabled: true,
+          },
+        ],
+        eventSubscriptions: [
+          {
+            id: "evt-ded",
+            eventKind: "turn.failed",
+            promptTemplate: "Ded evt {{summary}}",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+          {
+            id: "evt-pri",
+            eventKind: "turn.failed",
+            promptTemplate: "Pri evt {{summary}}",
+            threadMode: "primary",
+            enabled: true,
+          },
+        ],
+      },
+      hostPaseo,
+    );
+
+    const initPrimary = memoryStore.listThreads(botId).find((t) => t.isPrimary)!;
+    // Unset initial primary -> 0 primary
+    await runtime.updateThread(
+      { botId, threadId: initPrimary.threadId, actorMemberId: "jerry", setPrimary: false },
+      hostPaseo,
+    );
+
+    // Ensure dedicated schedule thread exists and set it as primary
+    const dedSchedThr = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(botId)!,
+      botStore.getBot(botId)!.schedules[0]!,
+      hostPaseo,
+    );
+    await runtime.updateThread(
+      { botId, threadId: dedSchedThr.threadId, actorMemberId: "jerry", setPrimary: true },
+      hostPaseo,
+    );
+    // Both sched-ded (dedicated) and sched-pri (primary -> routes to dedSchedThr) succeed while dedSchedThr is primary
+    const t0 = Date.parse("2026-12-24T01:00:00.000Z");
+    const runsWithDedPri = await scheduler.tick(hostPaseo, t0);
+    const dedRun = runsWithDedPri.find((r) => r.triggerId === "sched-ded")!;
+    expect(dedRun.status).toBe("queued");
+    expect(dedRun.delivery).toBe("dedicated");
+    const priAtT0 = runsWithDedPri.find((r) => r.triggerId === "sched-pri")!;
+    expect(priAtT0.status).toBe("queued");
+    expect(priAtT0.delivery).toBe("primary");
+    expect(priAtT0.threadId).toBe(dedSchedThr.threadId);
+    expect(sentMessages.some((m) => m.agentId === dedSchedThr.agentId)).toBe(true);
+    expect(
+      sentMessages.some(
+        (m) => m.agentId === dedSchedThr.agentId && m.text.includes("Primary check"),
+      ),
+    ).toBe(true);
+
+    // Clear primary -> 0 primary
+    await runtime.updateThread(
+      { botId, threadId: dedSchedThr.threadId, actorMemberId: "jerry", setPrimary: false },
+      hostPaseo,
+    );
+    const sentCountBeforeFail = sentMessages.length;
+    const t1 = Date.parse("2026-12-24T01:05:00.000Z");
+    const runsZeroPri = await scheduler.tick(hostPaseo, t1);
+    const priFailed = runsZeroPri.find((r) => r.triggerId === "sched-pri")!;
+    expect(priFailed.status).toBe("failed");
+    expect(priFailed.summary).toMatch(/primary|dedicated/i);
+
+    const evtRuns = await scheduler.handlePluginEvent(
+      {
+        hostId: "m4",
+        kind: "turn.failed",
+        summary: "boom",
+        entityKey: "turn-1",
+      },
+      hostPaseo,
+      t1,
+    );
+    const evtDedRun = evtRuns.find((r) => r.triggerId === "evt-ded")!;
+    const evtPriRun = evtRuns.find((r) => r.triggerId === "evt-pri")!;
+    expect(evtDedRun.status).toBe("queued");
+    expect(evtPriRun.status).toBe("failed");
+    expect(evtPriRun.summary).toMatch(/primary|dedicated/i);
+    // Neither sched-pri nor evt-pri sent to initPrimary
+    expect(sentMessages.filter((m) => m.agentId === initPrimary.agentId)).toHaveLength(0);
+    expect(sentMessages.length).toBe(sentCountBeforeFail + 2); // sched-ded + evt-ded only
+  });
 });

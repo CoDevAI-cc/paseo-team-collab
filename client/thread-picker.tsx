@@ -187,9 +187,7 @@ export function ThreadPickerBody({
     const showCreator = Boolean((isTeamBot || thr.createdByMemberId) && thr.createdByMemberId);
     const pendingCount = thr.pendingPermissions ?? 0;
     const isMenuExpanded = !multiSelect && expandedMenuThreadId === thr.threadId;
-    const canManagePrimary = Boolean(
-      canEdit && onSetPrimaryThread && !thr.archivedAt && kind === "human",
-    );
+    const canManagePrimary = Boolean(canEdit && onSetPrimaryThread && !thr.archivedAt);
 
     let rowBorderColor = theme.colors.border;
     let rowBackground = theme.colors.surface1;
@@ -419,13 +417,12 @@ export function ThreadPickerBody({
                 accessibilityRole="button"
                 accessibilityLabel={
                   thr.isPrimary
-                    ? t("bots.threadAlreadyPrimaryLabel")
+                    ? t("bots.threadUnsetPrimaryAction")
                     : t("bots.threadSetPrimaryAction")
                 }
-                accessibilityState={{ disabled: busy || thr.isPrimary }}
-                disabled={busy || thr.isPrimary}
+                accessibilityState={{ disabled: busy }}
+                disabled={busy}
                 onPress={() => {
-                  if (thr.isPrimary) return;
                   setExpandedMenuThreadId(null);
                   onSetPrimaryThread?.(thr);
                 }}
@@ -434,7 +431,7 @@ export function ThreadPickerBody({
                   {
                     backgroundColor: theme.colors.surface0,
                     borderColor: thr.isPrimary ? theme.colors.border : theme.colors.accent,
-                    opacity: busy || thr.isPrimary ? 0.5 : 1,
+                    opacity: busy ? 0.5 : 1,
                   },
                 ]}
               >
@@ -447,12 +444,12 @@ export function ThreadPickerBody({
                   style={[
                     styles.expandedActionText,
                     {
-                      color: thr.isPrimary ? theme.colors.foregroundMuted : theme.colors.foreground,
+                      color: theme.colors.foreground,
                     },
                   ]}
                 >
                   {thr.isPrimary
-                    ? t("bots.threadAlreadyPrimaryLabel")
+                    ? t("bots.threadUnsetPrimaryAction")
                     : t("bots.threadSetPrimaryAction")}
                 </Text>
               </Pressable>

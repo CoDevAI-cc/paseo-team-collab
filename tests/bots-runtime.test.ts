@@ -796,7 +796,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(renamed.thread.title).toBe("Release 0.6.4");
     expect(setTitleCalls).toEqual([{ agentId: thr2.agentId, title: "Release 0.6.4" }]);
 
-    // 2. Soft-archive promotes next active thread and NEVER calls Paseo agent archive()
+    // 2. Soft-archive clears primaryAgentId (no forced fallback) and NEVER calls Paseo agent archive()
     const softArchived = await runtime.updateThread(
       { botId, threadId: thr1.threadId, archived: true, actorMemberId: "jerry" },
       mockPaseo,
@@ -805,7 +805,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(softArchived.activeThreads.map((t) => t.threadId)).toEqual([thr2.threadId]);
     expect(softArchived.archivedThreads.map((t) => t.threadId)).toEqual([thr1.threadId]);
     expect(softArchived.archivedThreads[0]?.archivedReason).toBe("user");
-    expect(botStore.getBot(botId)?.primaryAgentId).toBe(thr2.agentId);
+    expect(botStore.getBot(botId)?.primaryAgentId).toBeNull();
 
     // 3. Restoring user-archived thread returns it to activeThreads
     const restored = await runtime.updateThread(
@@ -4391,7 +4391,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       }),
     ).toBe(tThr2.threadId);
 
-    // 3. Rejects archived, archived+setPrimary combo, delegation/schedule, and externally archived/deleted agents
+    // 3. Supports setting delegation/schedule as primary & unsetting, while rejecting archived/deleted
     const delThread = await runtime.ensureDelegationThread({
       bot: botStore.getBot(teamBot.id)!,
       callerAgentId: "ag_caller_x",
@@ -4414,28 +4414,56 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       },
       mockPaseo,
     );
-    await expect(
-      runtime.updateThread(
-        {
-          botId: teamBot.id,
-          threadId: delThread.threadId,
-          actorMemberId: "jerry",
-          setPrimary: true,
-        },
-        mockPaseo,
-      ),
-    ).rejects.toThrow(/human/i);
-    await expect(
-      runtime.updateThread(
-        {
-          botId: teamBot.id,
-          threadId: schedThread.threadId,
-          actorMemberId: "jerry",
-          setPrimary: true,
-        },
-        mockPaseo,
-      ),
-    ).rejects.toThrow(/human/i);
+    const delPrimary = await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: delThread.threadId,
+        actorMemberId: "jerry",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+    expect(delPrimary.thread.isPrimary).toBe(true);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(delThread.agentId);
+
+    const schedPrimary = await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: schedThread.threadId,
+        actorMemberId: "jerry",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+    expect(schedPrimary.thread.isPrimary).toBe(true);
+    expect(memoryStore.getThread(delThread.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(schedThread.agentId);
+
+    // Unsetting primary clears primaryAgentId without promoting any fallback
+    const unsetSched = await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: schedThread.threadId,
+        actorMemberId: "jerry",
+        setPrimary: false,
+      },
+      mockPaseo,
+    );
+    expect(unsetSched.thread.isPrimary).toBe(false);
+    expect(unsetSched.activeThreads.some((t) => t.isPrimary)).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
+
+    // Restore tThr2 as primary for subsequent inbound & dispatch checks
+    await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: tThr2.threadId,
+        actorMemberId: "jerry",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+
     await expect(
       runtime.updateThread(
         {
@@ -4561,16 +4589,24 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).rejects.toThrow(/deleted|archived/i);
     expect(memoryStore.getThread(tThr2.threadId)?.archivedReason).toBe("paseo_archived");
 
-    // Archive current Primary tThr1 -> falls back to tThrPinnedOlder (only remaining human, ignores delThread/schedThread)
+    // Archive current Primary tThr1 -> leaves 0 primary (no fallback promotion to tThrPinnedOlder)
     const archFallback = await runtime.updateThread(
       { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", archived: true },
       mockPaseo,
     );
-    expect(archFallback.activeThreads.filter((t) => t.isPrimary).map((t) => t.threadId)).toEqual([
-      tThrPinnedOlder.threadId,
-    ]);
+    expect(archFallback.activeThreads.filter((t) => t.isPrimary)).toEqual([]);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
 
-    // Delete remaining human thread tThrPinnedOlder -> primaryAgentId clears to null; next sendMessage creates new human Primary
+    // Unscoped sendMessage with existing human thread reuses recent human thread WITHOUT promoting it to primary
+    const sentReuse = await runtime.sendMessage(
+      { botId: teamBot.id, actorMemberId: "jerry", text: "Reuse human without primary" },
+      mockPaseo,
+    );
+    expect(sentReuse.threadId).toBe(tThrPinnedOlder.threadId);
+    expect(memoryStore.getThread(tThrPinnedOlder.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
+
+    // Delete remaining human thread tThrPinnedOlder -> primaryAgentId stays null; next sendMessage creates new non-primary human thread
     const delLast = runtime.handleManagedThreadDeleted(teamBot.id, tThrPinnedOlder.threadId);
     expect(delLast.deleted).toBe(true);
     expect(delLast.nextPrimary).toBeNull();
@@ -4583,7 +4619,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(sentAfterClear.threadId).not.toBe(delThread.threadId);
     expect(sentAfterClear.threadId).not.toBe(schedThread.threadId);
     expect(memoryStore.getThread(sentAfterClear.threadId)?.kind).toBe("human");
-    expect(memoryStore.getThread(sentAfterClear.threadId)?.isPrimary).toBe(true);
+    expect(memoryStore.getThread(sentAfterClear.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
   });
 
   it("handles refresh() null/{agent:null}, idle reload fail-closed, bots.json compensation rollback, drift alignment, and batch/dispatch primary guards", async () => {
@@ -4683,16 +4720,21 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).rejects.toThrow(/deleted|archived/i);
     expect(memoryStore.getThread(thr2.threadId)?.archivedReason).toBe("paseo_archived");
 
-    // Transient network error on thr3 must NOT mark thr3 archived; { agent: null } on current Primary thr1 MUST archive & fallback to thr3
+    // Transient network error on thr3 must NOT mark thr3 archived; { agent: null } on current Primary thr1 MUST archive & leave 0 primary (no forced fallback)
     transientErrorAgents.add(thr3.agentId);
     emptyAgentEnvelopeAgents.add(thr1.agentId);
     await runtime.reconcileArchivedThreads(teamBot.id, mockPaseo);
     expect(memoryStore.getThread(thr3.threadId)?.archivedAt).toBeNull();
     expect(memoryStore.getThread(thr1.threadId)?.archivedReason).toBe("paseo_archived");
-    expect(memoryStore.getThread(thr3.threadId)?.isPrimary).toBe(true);
-    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+    expect(memoryStore.getThread(thr3.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
     transientErrorAgents.clear();
     emptyAgentEnvelopeAgents.clear();
+    // Re-promote thr3 as primary for subsequent drift/rollback tests
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: thr3.threadId, actorMemberId: "jerry", setPrimary: true },
+      mockPaseo,
+    );
 
     // 3. Item #3: Idempotent reconcile/handleManagedAgentArchived with drifted historical primaryAgentId repairs rather than nulling
     const thr4 = (
@@ -4798,7 +4840,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         .some((r) => r.triggerId === `dispatch:${dspClosed.dispatchId}` && r.status === "failed"),
     ).toBe(true);
 
-    // Artificially archive thr3 without fallback -> batchArchiveThreads repairs missing Primary by promoting thr5
+    // Artificially archive thr3 -> batchArchiveThreads leaves 0 primary (no fallback promotion to thr5) and clears primaryAgentId
     const thr6 = (
       await runtime.createThread(
         { botId: teamBot.id, actorMemberId: "jerry", title: "Human 6" },
@@ -4816,8 +4858,222 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       mockPaseo,
     );
     expect(batchFallbackRes.archivedThreadIds).toEqual([thr6.threadId]);
-    expect(memoryStore.getThread(thr5.threadId)?.isPrimary).toBe(true);
-    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr5.agentId);
+    expect(memoryStore.getThread(thr5.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
+  });
+
+  it("supports 0-primary persistence, primary-unset on any thread kind, dedicated triggers when schedule/event thread is primary, and fail-closed primary-mode triggers", async () => {
+    let seq = 0;
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_unbind_${seq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          setTitle: async () => {},
+          refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+          reload: async () => {},
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const scheduleItem = {
+      id: "sched_unbind_1",
+      name: "Unbind Check",
+      kind: "interval" as const,
+      intervalMinutes: 30,
+      threadMode: "dedicated" as const,
+      enabled: true,
+      prompt: "Check status",
+    };
+    const eventSub = {
+      id: "evt_unbind_1",
+      eventKind: "turn.failed" as const,
+      promptTemplate: "Analyze failure: {{summary}}",
+      threadMode: "dedicated" as const,
+      enabled: true,
+    };
+
+    const created = await runtime.createBot(
+      {
+        id: "unbind-bot",
+        name: "Unbind Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [scheduleItem],
+        eventSubscriptions: [eventSub],
+      },
+      mockPaseo,
+    );
+    const initialThr = memoryStore.listThreads(created.summary.bot.id)[0]!;
+    expect(initialThr.isPrimary).toBe(true);
+
+    // 1. Unset initial primary -> 0 primary persists across reopening BotMemoryStore & BotStore
+    const unsetRes = await runtime.updateThread(
+      {
+        botId: "unbind-bot",
+        threadId: initialThr.threadId,
+        actorMemberId: "jerry",
+        setPrimary: false,
+      },
+      mockPaseo,
+    );
+    expect(unsetRes.thread.isPrimary).toBe(false);
+    expect(unsetRes.activeThreads.some((t) => t.isPrimary)).toBe(false);
+    expect(botStore.getBot("unbind-bot")?.primaryAgentId).toBeNull();
+
+    // Creating a new thread when 0 primary exists does NOT force isPrimary=true
+    const secondary = await runtime.createThread(
+      { botId: "unbind-bot", actorMemberId: "jerry", title: "Secondary Topic" },
+      mockPaseo,
+    );
+    expect(secondary.thread.isPrimary).toBe(false);
+    expect(botStore.getBot("unbind-bot")?.primaryAgentId).toBeNull();
+
+    // Reopen stores to confirm 0 primary persists on disk
+    memoryStore.close();
+    const reopenedSecretStore = new SecretStore({ dataDir: tmpDir });
+    const reopenedBotStore = new BotStore({ dataDir: tmpDir });
+    const reopenedMemory = new BotMemoryStore(reopenedBotStore);
+    try {
+      expect(reopenedBotStore.getBot("unbind-bot")?.primaryAgentId).toBeNull();
+      expect(reopenedMemory.listThreads("unbind-bot").some((t) => t.isPrimary)).toBe(false);
+    } finally {
+      reopenedMemory.close();
+    }
+    const mem2 = new BotMemoryStore(reopenedBotStore);
+    const rt2 = new BotRuntime({
+      botStore: reopenedBotStore,
+      memoryStore: mem2,
+      secretStore: reopenedSecretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@example.com", teams: ["core"], enabled: true },
+      ],
+    });
+    try {
+      const botLive = reopenedBotStore.getBot("unbind-bot")!;
+
+      // 2. threadMode === "primary" with 0 primary fails closed across schedule, event, manual, and sendAutomatedMessage
+      const countBeforeFailClosed = mem2.listThreads(botLive.id).length;
+      await expect(
+        rt2.resolveScheduleTargetThread(
+          botLive,
+          { ...scheduleItem, threadMode: "primary" },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/primary.*dedicated|dedicated.*primary/i);
+      await expect(
+        rt2.resolveEventTargetThread(botLive, { ...eventSub, threadMode: "primary" }, mockPaseo),
+      ).rejects.toThrow(/primary.*dedicated|dedicated.*primary/i);
+      await expect(
+        rt2.resolveManualRunTargetThread(
+          botLive,
+          { ...scheduleItem, threadMode: "primary" },
+          "jerry",
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/primary.*dedicated|dedicated.*primary/i);
+      await expect(
+        rt2.resolveManualRunTargetThread(botLive, null, "jerry", mockPaseo, {
+          threadMode: "primary",
+        }),
+      ).rejects.toThrow(/primary.*dedicated|dedicated.*primary/i);
+      await expect(
+        rt2.sendAutomatedMessage(botLive.id, "Hello", mockPaseo, {
+          schedule: { ...scheduleItem, threadMode: "primary" },
+        }),
+      ).rejects.toThrow(/primary.*dedicated|dedicated.*primary/i);
+      expect(mem2.listThreads(botLive.id)).toHaveLength(countBeforeFailClosed);
+      expect(sentMessages).toHaveLength(0);
+
+      // 3. Set dedicated schedule thread (thr_sched_*) and event thread (thr_evt_*) as primary -> dedicated triggers still succeed!
+      const schedDedicated = await rt2.ensureDedicatedScheduleThread(
+        botLive,
+        scheduleItem,
+        mockPaseo,
+      );
+      expect(schedDedicated.threadId.startsWith("thr_sched_")).toBe(true);
+      await rt2.updateThread(
+        {
+          botId: botLive.id,
+          threadId: schedDedicated.threadId,
+          actorMemberId: "jerry",
+          setPrimary: true,
+        },
+        mockPaseo,
+      );
+      const schedTarget = await rt2.resolveScheduleTargetThread(
+        reopenedBotStore.getBot(botLive.id)!,
+        scheduleItem,
+        mockPaseo,
+      );
+      expect(schedTarget.delivery).toBe("dedicated");
+      expect(schedTarget.thread.threadId).toBe(schedDedicated.threadId);
+      expect(schedTarget.thread.isPrimary).toBe(true);
+
+      const manualDedTarget = await rt2.resolveManualRunTargetThread(
+        reopenedBotStore.getBot(botLive.id)!,
+        scheduleItem,
+        "jerry",
+        mockPaseo,
+      );
+      expect(manualDedTarget.delivery).toBe("dedicated");
+      expect(manualDedTarget.thread.threadId).toBe(schedDedicated.threadId);
+
+      const autoSent = await rt2.sendAutomatedMessage(botLive.id, "Run dedicated", mockPaseo, {
+        schedule: scheduleItem,
+      });
+      expect(autoSent.delivery).toBe("dedicated");
+      expect(autoSent.threadId).toBe(schedDedicated.threadId);
+
+      const evtDedicated = await rt2.ensureDedicatedEventThread(botLive, eventSub, mockPaseo);
+      expect(evtDedicated.threadId.startsWith("thr_evt_")).toBe(true);
+      await rt2.updateThread(
+        {
+          botId: botLive.id,
+          threadId: evtDedicated.threadId,
+          actorMemberId: "jerry",
+          setPrimary: true,
+        },
+        mockPaseo,
+      );
+      const evtTarget = await rt2.resolveEventTargetThread(
+        reopenedBotStore.getBot(botLive.id)!,
+        eventSub,
+        mockPaseo,
+      );
+      expect(evtTarget.delivery).toBe("dedicated");
+      expect(evtTarget.thread.threadId).toBe(evtDedicated.threadId);
+      expect(evtTarget.thread.isPrimary).toBe(true);
+
+      // 4. Unset event primary back to 0 primary; sendMessage without threadId does not promote any thread to primary
+      await rt2.updateThread(
+        {
+          botId: botLive.id,
+          threadId: evtDedicated.threadId,
+          actorMemberId: "jerry",
+          setPrimary: false,
+        },
+        mockPaseo,
+      );
+      const msgRes = await rt2.sendMessage(
+        { botId: botLive.id, actorMemberId: "jerry", text: "Ping with 0 primary" },
+        mockPaseo,
+      );
+      expect(mem2.getThread(msgRes.threadId)?.kind).toBe("human");
+      expect(mem2.getThread(msgRes.threadId)?.isPrimary).toBe(false);
+      expect(reopenedBotStore.getBot(botLive.id)?.primaryAgentId).toBeNull();
+    } finally {
+      mem2.close();
+    }
   });
 
   it("rejects invalid schedule timezone values in createBot and updateBot without mutating store", async () => {

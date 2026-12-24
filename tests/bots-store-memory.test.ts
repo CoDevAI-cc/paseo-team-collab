@@ -224,7 +224,7 @@ describe("BotStore and BotMemoryStore", () => {
     expect(memoryStore.listArchivedThreads("bot-a").map((t) => t.threadId)).toEqual(["thr_1"]);
     expect(memoryStore.listThreads("bot-a", { includeArchived: true })).toHaveLength(2);
 
-    memoryStore.promotePrimaryThread("bot-a", "thr_2");
+    memoryStore.setPrimaryThread("bot-a", "thr_2");
     expect(memoryStore.getThread("thr_2")?.isPrimary).toBe(true);
 
     memoryStore.setThreadArchived("thr_1", false, "user", "2026-12-15T03:00:00.000Z");
@@ -655,14 +655,23 @@ describe("BotStore and BotMemoryStore", () => {
       ).toThrow(/UNIQUE/i);
       verifyDb.close();
 
-      // Atomic setPrimaryThread switches cleanly and rejects invalid targets
+      // Atomic setPrimaryThread switches across all kinds, clearPrimaryThread allows 0 primary, and invalid targets still reject
       const switchRes = mem.setPrimaryThread("bot-v5", "thr_old_pri");
       expect(switchRes.previousPrimaryThreadId).toBe("thr_new_pri");
       expect(switchRes.thread.isPrimary).toBe(true);
       expect(mem.getThread("thr_new_pri")?.isPrimary).toBe(false);
       expect(() => mem.setPrimaryThread("bot-v5", "thr_arch_pri")).toThrow(/archived/i);
-      expect(() => mem.setPrimaryThread("bot-v5", "thr_del_pri")).toThrow(/human/i);
       expect(() => mem.setPrimaryThread("bot-other", "thr_new_pri")).toThrow(/not found/i);
+      // Delegation thread can be set as primary and cleared back to 0 primary
+      const delSwitch = mem.setPrimaryThread("bot-v5", "thr_del_pri");
+      expect(delSwitch.thread.isPrimary).toBe(true);
+      expect(mem.getThread("thr_old_pri")?.isPrimary).toBe(false);
+      const delCleared = mem.clearPrimaryThread("bot-v5", "thr_del_pri");
+      expect(delCleared.previousPrimaryThreadId).toBe("thr_del_pri");
+      expect(delCleared.thread.isPrimary).toBe(false);
+      expect(mem.listThreads("bot-v5").filter((t) => t.isPrimary)).toEqual([]);
+      // Restore thr_old_pri as primary for archive/delete assertions
+      mem.setPrimaryThread("bot-v5", "thr_old_pri");
       expect(
         mem
           .listThreads("bot-v5")
@@ -670,7 +679,7 @@ describe("BotStore and BotMemoryStore", () => {
           .map((t) => t.threadId),
       ).toEqual(["thr_old_pri"]);
 
-      // Add a newer non-pinned human thread and a newer schedule thread; archive primary falls back by lastActivityAt (human only)
+      // Add a newer non-pinned human thread and a newer schedule thread; archive/delete primary does NOT force fallback
       mem.upsertThread({
         threadId: "thr_pinned_older",
         botId: "bot-v5",
@@ -702,20 +711,25 @@ describe("BotStore and BotMemoryStore", () => {
       });
       expect(archRes.wasPrimary).toBe(true);
       expect(archRes.thread?.isPrimary).toBe(false);
-      // Must pick thr_new_pri (2026-12-11) over thr_pinned_older (2026-12-10) and thr_del_pri/thr_sched_newest
-      expect(archRes.nextPrimary?.threadId).toBe("thr_new_pri");
-      expect(mem.getThread("thr_new_pri")?.isPrimary).toBe(true);
+      expect(archRes.nextPrimary).toBeNull();
+      expect(mem.getThread("thr_new_pri")?.isPrimary).toBe(false);
 
-      // Delete current primary -> promotes thr_pinned_older (last remaining human)
+      // Schedule thread can be set primary, then deleted -> leaves 0 primary without promoting human threads
+      mem.setPrimaryThread("bot-v5", "thr_sched_newest");
+      const delSched = mem.deleteThreadWithPrimaryFallback("bot-v5", "thr_sched_newest");
+      expect(delSched.deleted).toBe(true);
+      expect(delSched.wasPrimary).toBe(true);
+      expect(delSched.nextPrimary).toBeNull();
+      expect(mem.listThreads("bot-v5").some((t) => t.isPrimary)).toBe(false);
+
+      // Delete non-primary human threads keeps 0 primary
       const del1 = mem.deleteThreadWithPrimaryFallback("bot-v5", "thr_new_pri");
       expect(del1.deleted).toBe(true);
-      expect(del1.wasPrimary).toBe(true);
-      expect(del1.nextPrimary?.threadId).toBe("thr_pinned_older");
-
-      // Delete last human thread -> nextPrimary is null even though delegation/schedule remain
+      expect(del1.wasPrimary).toBe(false);
+      expect(del1.nextPrimary).toBeNull();
       const del2 = mem.deleteThreadWithPrimaryFallback("bot-v5", "thr_pinned_older");
       expect(del2.deleted).toBe(true);
-      expect(del2.wasPrimary).toBe(true);
+      expect(del2.wasPrimary).toBe(false);
       expect(del2.nextPrimary).toBeNull();
       expect(mem.listThreads("bot-v5").some((t) => t.isPrimary)).toBe(false);
 
@@ -790,7 +804,7 @@ describe("BotStore and BotMemoryStore", () => {
       expect(idempForcedWithExisting.wasPrimary).toBe(true);
       expect(idempForcedWithExisting.nextPrimary?.threadId).toBe("thr_active_keep");
 
-      // When no active primary exists at all, forceFallback=true promotes fallback human thread
+      // When no active primary exists at all, forceFallback=true leaves 0 primary without promoting human threads
       mem.upsertThread({
         threadId: "thr_orphan_human",
         botId: "bot-v5b",
@@ -821,8 +835,8 @@ describe("BotStore and BotMemoryStore", () => {
         true,
       );
       expect(idempPromoted.wasPrimary).toBe(true);
-      expect(idempPromoted.nextPrimary?.threadId).toBe("thr_orphan_human");
-      expect(mem.getThread("thr_orphan_human")?.isPrimary).toBe(true);
+      expect(idempPromoted.nextPrimary).toBeNull();
+      expect(mem.getThread("thr_orphan_human")?.isPrimary).toBe(false);
 
       mem.close();
     } finally {
@@ -1675,11 +1689,10 @@ describe("BotStore and BotMemoryStore", () => {
       timestamp: "2026-12-20T01:00:00.000Z",
     });
     expect(reopenWithPri.reopened).toBe(true);
-    expect(reopenWithPri.promotedToPrimary).toBe(false);
     expect(reopenWithPri.thread?.isPrimary).toBe(false);
     expect(reopenWithPri.thread?.archivedAt).toBeNull();
 
-    // Reopen when no active primary exists -> atomically promotes human thread to primary
+    // Reopen when no active primary exists -> stays isPrimary = false (allows 0 primary)
     memoryStore.setThreadArchived("thr_pri", true, "user", "2026-12-20T01:10:00.000Z");
     memoryStore.setThreadArchived(
       "thr_closed",
@@ -1692,8 +1705,7 @@ describe("BotStore and BotMemoryStore", () => {
       timestamp: "2026-12-20T01:20:00.000Z",
     });
     expect(reopenNoPri.reopened).toBe(true);
-    expect(reopenNoPri.promotedToPrimary).toBe(true);
-    expect(reopenNoPri.thread?.isPrimary).toBe(true);
+    expect(reopenNoPri.thread?.isPrimary).toBe(false);
 
     // paseo_archived is never reopened even if mistakenly passed in allowedReasons
     memoryStore.setThreadArchived("thr_cycle", true, "paseo_archived", "2026-12-20T01:30:00.000Z");

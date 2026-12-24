@@ -571,7 +571,7 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
 
     let canEdit = true;
     let simulateOldDaemon = true;
-    let primaryAgentId = "ag_p1";
+    let primaryAgentId: string | null = "ag_p1";
     let activeThreads: BotThreadSummary[] = [
       {
         threadId: "thr_p1",
@@ -679,17 +679,17 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       },
       updateBotThread: async (input) => {
         updateCalls.push(input as unknown as Record<string, unknown>);
-        if (input.setPrimary) {
+        if (input.setPrimary !== undefined) {
           if (simulateOldDaemon) {
             const unchanged = activeThreads.find((t) => t.threadId === input.threadId)!;
             return { ok: true, thread: unchanged, activeThreads, archivedThreads: [] };
           }
           activeThreads = activeThreads.map((t) => ({
             ...t,
-            isPrimary: t.threadId === input.threadId,
+            isPrimary: input.setPrimary ? t.threadId === input.threadId : false,
           }));
           const updated = activeThreads.find((t) => t.threadId === input.threadId)!;
-          primaryAgentId = updated.agentId;
+          primaryAgentId = input.setPrimary ? updated.agentId : null;
           return { ok: true, thread: updated, activeThreads, archivedThreads: [] };
         }
         const fallback = activeThreads.find((t) => t.threadId === input.threadId)!;
@@ -732,15 +732,16 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       await openPicker();
       expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
 
-      // 1. Primary row more menu -> Set Primary button visible and disabled
+      // 1. Primary row more menu -> Unset Primary button visible and enabled
       await act(async () => {
         findUniqueTestId("thread-row-more-thr_p1")!.props.onPress();
       });
       const currentPrimaryAction = findUniqueTestId("thread-set-primary-thr_p1");
       expect(currentPrimaryAction).toBeDefined();
-      expect(currentPrimaryAction!.props.disabled).toBe(true);
+      expect(currentPrimaryAction!.props.disabled).toBe(false);
+      expect(collectLocalText(currentPrimaryAction!)).toContain("bots.threadUnsetPrimaryAction");
 
-      // 2. Delegation row more menu -> Set Primary button omitted
+      // 2. Delegation row more menu -> Set Primary button visible & enabled; expanding collapses previous row
       const delToggle = wbRenderer!.root
         .findAll((n) => typeof n.props?.onPress === "function")
         .find((n) => collectLocalText(n).includes("bots.threadPickerGroupDelegation"))!;
@@ -750,7 +751,10 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       await act(async () => {
         findUniqueTestId("thread-row-more-thr_del")!.props.onPress();
       });
-      expect(findUniqueTestId("thread-set-primary-thr_del")).toBeUndefined();
+      const delPrimaryAction = findUniqueTestId("thread-set-primary-thr_del");
+      expect(delPrimaryAction).toBeDefined();
+      expect(delPrimaryAction!.props.disabled).toBe(false);
+      expect(collectLocalText(delPrimaryAction!)).toContain("bots.threadSetPrimaryAction");
       // Expanding another row collapses previous row's inline strip
       expect(findUniqueTestId("thread-set-primary-thr_p1")).toBeUndefined();
 
@@ -803,11 +807,46 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       expect(idxPinned).toBeGreaterThan(idxFeature);
       expect(idxOldPrimary).toBeGreaterThan(idxPinned);
 
-      // New Primary is now disabled; old Primary is now enabled
+      // New Primary is enabled (shows Unset); clicking it unsets Primary to 0 primary; delegation can also be set primary while staying in Delegation group
       await act(async () => {
         findUniqueTestId("thread-row-more-thr_p2")!.props.onPress();
       });
-      expect(findUniqueTestId("thread-set-primary-thr_p2")?.props.disabled).toBe(true);
+      const p2UnsetBtn = findUniqueTestId("thread-set-primary-thr_p2");
+      expect(p2UnsetBtn?.props.disabled).toBe(false);
+      expect(collectLocalText(p2UnsetBtn!)).toContain("bots.threadUnsetPrimaryAction");
+      await act(async () => {
+        await p2UnsetBtn!.props.onPress();
+      });
+      expect(updateCalls).toContainEqual(
+        expect.objectContaining({
+          botId: bot.id,
+          threadId: "thr_p2",
+          actorMemberId: "jerry",
+          setPrimary: false,
+        }),
+      );
+      expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadPrimaryUnset", {
+        variant: "success",
+      });
+      expect(primaryAgentId).toBeNull();
+
+      // Set delegation thread as primary -> stays under Delegation group with primary badge
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_del")!.props.onPress();
+      });
+      await act(async () => {
+        await findUniqueTestId("thread-set-primary-thr_del")!.props.onPress();
+      });
+      expect(primaryAgentId).toBe("ag_del");
+      const modalTextWithDelPrimary = wbRenderer!.root
+        .findAll((n) => n.props?.testID === "modal")
+        .map((n) => collectLocalText(n))
+        .join("");
+      const delGroupIdx = modalTextWithDelPrimary.indexOf("bots.threadPickerGroupDelegation");
+      const delRowIdx = modalTextWithDelPrimary.indexOf("Delegate · Task");
+      expect(delGroupIdx).toBeGreaterThanOrEqual(0);
+      expect(delRowIdx).toBeGreaterThan(delGroupIdx);
+
       await act(async () => {
         findUniqueTestId("thread-row-more-thr_p1")!.props.onPress();
       });

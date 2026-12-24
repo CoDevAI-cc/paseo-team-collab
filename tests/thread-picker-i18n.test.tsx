@@ -361,4 +361,100 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       runtime.dispose();
     }
   });
+
+  it("renders Chinese and English set/unset primary actions across human, delegation, and schedule rows", async () => {
+    const controller = createControllableLocaleSource("zh-CN");
+    const runtime = new PluginTranslationRuntime(controller.source);
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+
+    const findUnique = (id: string) =>
+      renderer!.root.findAll((n) => n.props?.testID === id && n.parent?.props?.testID !== id)[0];
+
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <PluginTranslationProvider runtime={runtime}>
+            <ThreadPickerModal
+              open={true}
+              onOpenChange={() => {}}
+              theme={TEST_BOT_THEME as unknown as PluginTheme}
+              threads={SAMPLE_THREADS}
+              archivedCount={0}
+              activeThreadId="thr_primary"
+              viewingArchivedThread={null}
+              isTeamBot={false}
+              canEdit={true}
+              busy={false}
+              hasBatchArchive={false}
+              onSelectThread={() => {}}
+              onCreateThread={() => {}}
+              onTogglePin={() => {}}
+              onSetPrimaryThread={() => {}}
+              onRenameThread={() => {}}
+              onArchiveThread={() => {}}
+              onBatchArchiveIds={() => {}}
+              onBatchArchiveSettled={() => {}}
+              onOpenArchived={() => {}}
+            />
+          </PluginTranslationProvider>,
+        );
+      });
+
+      // Expand primary human row -> Chinese unset label
+      await act(async () => {
+        findUnique("thread-row-more-thr_primary")!.props.onPress();
+      });
+      expect(collectTextContent(findUnique("thread-set-primary-thr_primary")!).join("")).toContain(
+        "取消主话题",
+      );
+
+      // Expand delegation & schedule sections and inspect set-primary action in Chinese
+      const delHeader = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectTextContent(n).join("").includes("委派任务"))!;
+      await act(async () => {
+        delHeader.props.onPress();
+      });
+      await act(async () => {
+        findUnique("thread-row-more-thr_del_1")!.props.onPress();
+      });
+      expect(collectTextContent(findUnique("thread-set-primary-thr_del_1")!).join("")).toContain(
+        "设为主话题",
+      );
+
+      const schedHeader = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectTextContent(n).join("").includes("定时任务"))!;
+      await act(async () => {
+        schedHeader.props.onPress();
+      });
+      await act(async () => {
+        findUnique("thread-row-more-thr_sched_1")!.props.onPress();
+      });
+      expect(collectTextContent(findUnique("thread-set-primary-thr_sched_1")!).join("")).toContain(
+        "设为主话题",
+      );
+
+      // Switch to English -> verify English labels
+      await act(async () => {
+        setLanguageOverride("en");
+      });
+      expect(collectTextContent(findUnique("thread-set-primary-thr_sched_1")!).join("")).toContain(
+        "Set as primary thread",
+      );
+      await act(async () => {
+        findUnique("thread-row-more-thr_primary")!.props.onPress();
+      });
+      expect(collectTextContent(findUnique("thread-set-primary-thr_primary")!).join("")).toContain(
+        "Unset primary thread",
+      );
+    } finally {
+      if (renderer) {
+        await act(async () => {
+          renderer!.unmount();
+        });
+      }
+      runtime.dispose();
+    }
+  });
 });
