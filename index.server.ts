@@ -1053,6 +1053,7 @@ export default function contribute(
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     circuitBreaker,
     routingFailover,
+    modelsDevPricing,
   });
   const routingEscalation = new RoutingEscalationService({
     botStore,

@@ -19,6 +19,8 @@ import {
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
   resolveDefaultFirstByteTimeoutSec,
+  resolveOrderedTierModels,
+  ROUTING_TIERS,
   splitBotProviderSpec,
   TEAM_COLLAB_ROUTING_META_KEY,
   type AgentRoutingMetadata,
@@ -31,13 +33,20 @@ import {
   type HostModelRoutingSettings,
   type RepoTeamCollabConfig,
   type RoutingCapabilityRequirement,
+  type RoutingCatalogEntry,
   type RoutingFallbackCandidate,
   type RoutingPreset,
   type RoutingRiskLevel,
   type RoutingTier,
+  type RoutingTierModels,
   type RoutingTriggerSource,
   type UnattendedChildModeGuardResult,
 } from "../shared/contracts.js";
+import {
+  recommendModelPool,
+  type PricingResolverLike,
+  type RecommendModelPoolResult,
+} from "./model-pool-recommender.js";
 import {
   normalizeCircuitProviderKey,
   ProviderCircuitBreaker,
@@ -542,12 +551,17 @@ async function withTimeoutResult<T>(
   }
 }
 
+export interface ModelRouterPricingService extends PricingResolverLike {
+  getLastFetchedAt?: () => string | null;
+}
+
 export interface ModelRouterOptions {
   readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   readonly budgetAdvisor?: BudgetRoutingAdvisor;
   readonly repoConfigLoader?: RepoTeamCollabConfigLoader;
   readonly circuitBreaker?: ProviderCircuitBreaker;
   readonly routingFailover?: RoutingFailoverManager;
+  readonly modelsDevPricing?: ModelRouterPricingService;
   readonly hasConcurrencyCapacity?: (
     providerSpec: string,
     excludeAgentId?: string | null,
@@ -657,6 +671,7 @@ function mergePresetWithOverride(
   return {
     id: base.id,
     tier: override.tier ?? base.tier,
+    loadBalanceMode: override.loadBalanceMode ?? base.loadBalanceMode ?? "priority",
     ...(primary !== undefined ? { primary } : {}),
     ...(preferredModels !== undefined ? { preferredModels: [...preferredModels] } : {}),
     ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
@@ -747,12 +762,8 @@ function matchesAnyModelPattern(
   return false;
 }
 
-function isOrchestratorNeonSpec(candidateSpec: string): boolean {
-  return candidateSpec.trim().toLowerCase().includes("orchestrator-neon");
-}
-
 function collectKnownAvailableSpecs(
-  hostSettings: HostModelRoutingSettings,
+  catalog: Readonly<Record<string, RoutingCatalogEntry>>,
   snapshotCatalog: readonly BotProviderCatalogEntry[],
 ): string[] {
   const availabilityByProvider = new Map<string, boolean>();
@@ -770,7 +781,10 @@ function collectKnownAvailableSpecs(
     specs.push(clean);
   };
 
-  for (const catalogKey of Object.keys(hostSettings.catalog)) {
+  for (const [catalogKey, entry] of Object.entries(catalog)) {
+    if (!entry || entry.enabled === false) {
+      continue;
+    }
     const provId = splitBotProviderSpec(catalogKey).provider ?? catalogKey;
     if (availabilityByProvider.get(provId) === false) {
       continue;
@@ -782,13 +796,18 @@ function collectKnownAvailableSpecs(
       continue;
     }
     if (entry.models.length === 0) {
+      if (catalog[entry.provider]?.enabled === false) continue;
       pushSpec(entry.provider);
       continue;
     }
     for (const modelId of entry.models) {
       const cleanModel = modelId.trim();
       if (!cleanModel) continue;
-      pushSpec(entry.provider.includes("/") ? entry.provider : `${entry.provider}/${cleanModel}`);
+      const spec = entry.provider.includes("/")
+        ? entry.provider
+        : `${entry.provider}/${cleanModel}`;
+      if (catalog[spec]?.enabled === false) continue;
+      pushSpec(spec);
     }
   }
   return specs;
@@ -801,41 +820,70 @@ function findMatchingKnownSpecs(
   if (!patterns || patterns.length === 0 || knownSpecs.length === 0) {
     return [];
   }
-  const scored: Array<{ spec: string; score: number; index: number }> = [];
-  for (let idx = 0; idx < knownSpecs.length; idx += 1) {
-    const spec = knownSpecs[idx]!;
-    let best = 0;
-    for (const pattern of patterns) {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const pattern of patterns) {
+    const matches: Array<{ spec: string; score: number; index: number }> = [];
+    for (let idx = 0; idx < knownSpecs.length; idx += 1) {
+      const spec = knownSpecs[idx]!;
+      if (seen.has(spec)) continue;
       const s = scorePreferredPatternMatch(pattern, spec);
-      if (s > best) {
-        best = s;
+      if (s > 0) {
+        matches.push({ spec, score: s, index: idx });
       }
     }
-    if (best > 0) {
-      scored.push({ spec, score: best, index: idx });
+    matches.sort((a, b) => b.score - a.score || a.index - b.index);
+    for (const item of matches) {
+      seen.add(item.spec);
+      out.push(item.spec);
     }
   }
-  scored.sort((a, b) => b.score - a.score || a.index - b.index);
-  return scored.map((item) => item.spec);
+  return out;
+}
+
+function lookupCatalogEntry(
+  providerSpec: string,
+  catalog: Readonly<Record<string, RoutingCatalogEntry>>,
+): RoutingCatalogEntry | undefined {
+  const trimmed = providerSpec.trim();
+  const providerId = splitBotProviderSpec(trimmed).provider ?? trimmed;
+  return catalog[trimmed] ?? catalog[providerId];
 }
 
 function lookupCatalogCaps(
   providerSpec: string,
-  catalog: HostModelRoutingSettings["catalog"],
+  catalog: Readonly<Record<string, RoutingCatalogEntry>>,
 ): { found: boolean; caps: Record<string, boolean | undefined> } {
-  const trimmed = providerSpec.trim();
-  const providerId = splitBotProviderSpec(trimmed).provider ?? trimmed;
-  const entry = catalog[trimmed] ?? catalog[providerId];
+  const entry = lookupCatalogEntry(providerSpec, catalog);
   if (!entry) {
     return { found: false, caps: {} };
   }
   return { found: true, caps: entry.caps as Record<string, boolean | undefined> };
 }
 
+function isCatalogPresetExcluded(
+  providerSpec: string,
+  presetId: string,
+  catalog: Readonly<Record<string, RoutingCatalogEntry>>,
+): boolean {
+  const entry = lookupCatalogEntry(providerSpec, catalog);
+  if (!entry || !entry.excludePresets || entry.excludePresets.length === 0) {
+    return false;
+  }
+  return entry.excludePresets.includes(presetId);
+}
+
+function isPoolSettingsEmpty(hostSettings: HostModelRoutingSettings): boolean {
+  if (Object.keys(hostSettings.catalog ?? {}).length > 0) {
+    return false;
+  }
+  return ROUTING_TIERS.every((tier) => (hostSettings.tierModels?.[tier]?.length ?? 0) === 0);
+}
+
 function matchesRequiredCaps(
   providerSpec: string,
   requiredCaps: readonly RoutingCapabilityRequirement[],
-  catalog: HostModelRoutingSettings["catalog"],
+  catalog: Readonly<Record<string, RoutingCatalogEntry>>,
 ): boolean {
   if (requiredCaps.length === 0) {
     return true;
@@ -883,6 +931,7 @@ export class ModelRouter {
   private readonly budgetAdvisor: BudgetRoutingAdvisor;
   private readonly repoConfigLoader: RepoTeamCollabConfigLoader;
   private readonly circuitBreaker: ProviderCircuitBreaker;
+  private readonly modelsDevPricing?: ModelRouterPricingService;
   private readonly hasConcurrencyCapacity: (
     providerSpec: string,
     excludeAgentId?: string | null,
@@ -890,6 +939,11 @@ export class ModelRouter {
   private readonly snapshotTtlMs: number;
   private readonly snapshotTimeoutMs: number;
   private snapshotCache: ProviderSnapshotCacheEntry | null = null;
+  private recommendedPoolCache: {
+    snapshotFetchedAtMs: number;
+    pricingFetchedAt: string | null;
+    pool: RecommendModelPoolResult;
+  } | null = null;
   private readonly activeRoutingByAgentId = new Map<string, AgentRoutingMetadata>();
 
   constructor(options?: ModelRouterOptions) {
@@ -897,6 +951,7 @@ export class ModelRouter {
       options?.getHostModelRoutingSettings?.() ?? cloneDefaultHostModelRoutingSettings();
     this.budgetAdvisor = options?.budgetAdvisor ?? NOOP_BUDGET_ROUTING_ADVISOR;
     this.repoConfigLoader = options?.repoConfigLoader ?? new RepoTeamCollabConfigLoader();
+    this.modelsDevPricing = options?.modelsDevPricing;
     this.circuitBreaker =
       options?.circuitBreaker ??
       options?.routingFailover?.getCircuitBreaker() ??
@@ -935,6 +990,7 @@ export class ModelRouter {
     const fallbackBase: RoutingPreset = {
       id: cleanId,
       tier: hostSettings.presets.impl?.tier ?? "standard",
+      loadBalanceMode: "priority",
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -978,19 +1034,103 @@ export class ModelRouter {
 
   clear(): void {
     this.snapshotCache = null;
+    this.recommendedPoolCache = null;
     this.activeRoutingByAgentId.clear();
     this.repoConfigLoader.clear();
     this.circuitBreaker.clear();
   }
 
+  private resolveCandidateFamily(
+    providerSpec: string,
+    catalog: Readonly<Record<string, RoutingCatalogEntry>>,
+  ): string {
+    const trimmed = providerSpec.trim();
+    if (!trimmed) {
+      return "unknown";
+    }
+    const split = splitBotProviderSpec(trimmed);
+    const providerId = split.provider ?? trimmed;
+    const modelId = split.model ?? "";
+    const exactEntry = catalog[trimmed];
+    if (exactEntry?.family?.trim() && exactEntry.family.trim().toLowerCase() !== "unknown") {
+      return exactEntry.family.trim().toLowerCase();
+    }
+    const providerEntry = catalog[providerId];
+    if (providerEntry?.family?.trim() && providerEntry.family.trim().toLowerCase() !== "unknown") {
+      return providerEntry.family.trim().toLowerCase();
+    }
+    const pricingEntry = modelId
+      ? this.modelsDevPricing?.resolve(providerId, modelId)?.entry
+      : undefined;
+    if (pricingEntry?.family?.trim()) {
+      return pricingEntry.family.trim().toLowerCase();
+    }
+    if (pricingEntry?.providerId?.trim()) {
+      return pricingEntry.providerId.trim().toLowerCase();
+    }
+    return inferProviderFamily(trimmed, catalog);
+  }
+
+  private resolveEffectivePool(
+    hostSettings: HostModelRoutingSettings,
+    snapshotState: {
+      catalog: BotProviderCatalogEntry[];
+      fetchedAtMs: number;
+    },
+  ): {
+    catalog: Readonly<Record<string, RoutingCatalogEntry>>;
+    tierModels: RoutingTierModels;
+    usingRecommendedPool: boolean;
+  } {
+    if (!isPoolSettingsEmpty(hostSettings) || snapshotState.catalog.length === 0) {
+      return {
+        catalog: hostSettings.catalog,
+        tierModels: hostSettings.tierModels,
+        usingRecommendedPool: false,
+      };
+    }
+
+    const pricingFetchedAt = this.modelsDevPricing?.getLastFetchedAt?.() ?? null;
+    if (
+      this.recommendedPoolCache &&
+      snapshotState.fetchedAtMs > 0 &&
+      this.recommendedPoolCache.snapshotFetchedAtMs === snapshotState.fetchedAtMs &&
+      this.recommendedPoolCache.pricingFetchedAt === pricingFetchedAt
+    ) {
+      return {
+        catalog: this.recommendedPoolCache.pool.catalog,
+        tierModels: this.recommendedPoolCache.pool.tierModels,
+        usingRecommendedPool: true,
+      };
+    }
+
+    const pool = recommendModelPool({
+      snapshotCatalog: snapshotState.catalog,
+      pricingResolver: this.modelsDevPricing,
+    });
+    if (snapshotState.fetchedAtMs > 0) {
+      this.recommendedPoolCache = {
+        snapshotFetchedAtMs: snapshotState.fetchedAtMs,
+        pricingFetchedAt,
+        pool,
+      };
+    }
+    return {
+      catalog: pool.catalog,
+      tierModels: pool.tierModels,
+      usingRecommendedPool: true,
+    };
+  }
+
   private async readSnapshotCache(paseo: ModelRouteResolveInput["paseo"]): Promise<{
     catalog: BotProviderCatalogEntry[];
     modesByProvider: Map<string, ProviderModeCapabilities>;
+    fetchedAtMs: number;
   }> {
     const providersObj = paseo?.providers;
     const snapshotFn = providersObj?.snapshot;
     if (!paseo || !providersObj || typeof snapshotFn !== "function") {
-      return { catalog: [], modesByProvider: new Map() };
+      return { catalog: [], modesByProvider: new Map(), fetchedAtMs: 0 };
     }
     const nowMs = Date.now();
     if (
@@ -1001,6 +1141,7 @@ export class ModelRouter {
       return {
         catalog: this.snapshotCache.catalog,
         modesByProvider: this.snapshotCache.modesByProvider,
+        fetchedAtMs: this.snapshotCache.fetchedAtMs,
       };
     }
 
@@ -1009,7 +1150,7 @@ export class ModelRouter {
       this.snapshotTimeoutMs,
     );
     if (snapRes.timedOut || !snapRes.value) {
-      return { catalog: [], modesByProvider: new Map() };
+      return { catalog: [], modesByProvider: new Map(), fetchedAtMs: 0 };
     }
 
     const rawSnapshot = snapRes.value as RawHostProviderSnapshot;
@@ -1022,16 +1163,18 @@ export class ModelRouter {
       modesByProvider.set(providerId, extractProviderModeCapabilities(entry));
     }
 
+    let fetchedAtMs = 0;
     if (catalog.length > 0 || modesByProvider.size > 0) {
+      fetchedAtMs = Date.now();
       this.snapshotCache = {
         paseo,
-        fetchedAtMs: Date.now(),
+        fetchedAtMs,
         catalog,
         modesByProvider,
       };
     }
 
-    return { catalog, modesByProvider };
+    return { catalog, modesByProvider, fetchedAtMs };
   }
 
   async resolve(input: ModelRouteResolveInput): Promise<ModelRouteResolveResult> {
@@ -1070,6 +1213,7 @@ export class ModelRouter {
     const fallbackBasePreset: RoutingPreset = {
       id: presetId,
       tier: hostSettings.presets.impl?.tier ?? "standard",
+      loadBalanceMode: "priority",
       fallbackChain: [],
       readonly: false,
       leaf: true,
@@ -1168,7 +1312,10 @@ export class ModelRouter {
     }
 
     const snapshotState = await this.readSnapshotCache(input.paseo);
-    const knownAvailableSpecs = collectKnownAvailableSpecs(hostSettings, snapshotState.catalog);
+    const effectivePool = this.resolveEffectivePool(hostSettings, snapshotState);
+    const effectiveCatalog = effectivePool.catalog;
+    const effectiveTierModels = effectivePool.tierModels;
+    const knownAvailableSpecs = collectKnownAvailableSpecs(effectiveCatalog, snapshotState.catalog);
 
     const candidates: CandidateSpec[] = [];
     const seenProviders = new Set<string>();
@@ -1195,6 +1342,11 @@ export class ModelRouter {
       }
     };
 
+    const orderedTierSpecs = resolveOrderedTierModels(effectiveTier, {
+      catalog: effectiveCatalog,
+      tierModels: effectiveTierModels,
+    });
+
     const addTierMatchedCandidates = () => {
       const matchingTierPresets: RoutingPreset[] = [];
       for (const preset of Object.values(hostSettings.presets)) {
@@ -1213,16 +1365,14 @@ export class ModelRouter {
           }
         }
       }
-      const catalogTierKeys = Object.entries(hostSettings.catalog)
-        .filter(([, entry]) => entry.tier === effectiveTier)
-        .map(([catalogKey]) => catalogKey);
       const tierPreferredPatterns = matchingTierPresets.flatMap((p) => p.preferredModels ?? []);
       const catalogHasExplicitOverride =
-        catalogTierKeys.length > 0 &&
-        !catalogTierKeys.some((key) => matchesAnyModelPattern(key, tierPreferredPatterns));
+        !effectivePool.usingRecommendedPool &&
+        orderedTierSpecs.length > 0 &&
+        !orderedTierSpecs.some((key) => matchesAnyModelPattern(key, tierPreferredPatterns));
 
       if (catalogHasExplicitOverride) {
-        for (const catalogKey of catalogTierKeys) {
+        for (const catalogKey of orderedTierSpecs) {
           pushCandidate({ provider: catalogKey, source: "tier_match" });
         }
         for (const preset of matchingTierPresets) {
@@ -1232,7 +1382,7 @@ export class ModelRouter {
         for (const preset of matchingTierPresets) {
           pushPreferredMatchesForPreset(preset);
         }
-        for (const catalogKey of catalogTierKeys) {
+        for (const catalogKey of orderedTierSpecs) {
           pushCandidate({ provider: catalogKey, source: "tier_match" });
         }
       }
@@ -1249,13 +1399,11 @@ export class ModelRouter {
         source: "preset_primary",
       });
     } else if (effectiveTier === mergedPreset.tier && !explicitProvider) {
-      const activeTierCatalogKeys = Object.entries(hostSettings.catalog)
-        .filter(([, entry]) => entry.tier === effectiveTier)
-        .map(([catalogKey]) => catalogKey);
       const presetPreferredPatterns = mergedPreset.preferredModels ?? [];
       const catalogExplicitlyOverridesPreset =
-        activeTierCatalogKeys.length > 0 &&
-        !activeTierCatalogKeys.some((key) => matchesAnyModelPattern(key, presetPreferredPatterns));
+        !effectivePool.usingRecommendedPool &&
+        orderedTierSpecs.length > 0 &&
+        !orderedTierSpecs.some((key) => matchesAnyModelPattern(key, presetPreferredPatterns));
 
       if (!catalogExplicitlyOverridesPreset) {
         pushPreferredMatchesForPreset(mergedPreset);
@@ -1322,29 +1470,32 @@ export class ModelRouter {
       });
     }
     if (candidates.length === 0) {
-      pushCandidate({ provider: "claude", source: "default" });
+      return {
+        ok: false,
+        reason: "capability_unavailable",
+        message: `No provider candidates available for preset '${presetId}'. Configure the model pool or ensure the host reports available providers.`,
+      };
     }
 
-    // Keep orchestrator-neon strictly as an ultimate fallback unless explicitly requested.
-    const nonOrchestrator: CandidateSpec[] = [];
-    const orchestratorFallbacks: CandidateSpec[] = [];
-    for (const cand of candidates) {
-      if (cand.source !== "explicit" && isOrchestratorNeonSpec(cand.provider)) {
-        orchestratorFallbacks.push(cand);
-      } else {
-        nonOrchestrator.push(cand);
-      }
-    }
-    const orderedCandidates = [...nonOrchestrator, ...orchestratorFallbacks];
-
-    // Filter out preset disallowedFallbacks (e.g. review forbids orchestrator-neon)
+    // Filter out disabled catalog entries (except explicit overrides) and preset excludePresets / disallowedFallbacks
     const disallowedPatterns = mergedPreset.disallowedFallbacks ?? [];
-    const allowedCandidates =
-      disallowedPatterns.length > 0
-        ? orderedCandidates.filter(
-            (cand) => !matchesAnyModelPattern(cand.provider, disallowedPatterns),
-          )
-        : orderedCandidates;
+    const allowedCandidates = candidates.filter((cand) => {
+      if (cand.source !== "explicit") {
+        if (effectiveCatalog[cand.provider]?.enabled === false) {
+          return false;
+        }
+        if (isCatalogPresetExcluded(cand.provider, presetId, effectiveCatalog)) {
+          return false;
+        }
+      }
+      if (
+        disallowedPatterns.length > 0 &&
+        matchesAnyModelPattern(cand.provider, disallowedPatterns)
+      ) {
+        return false;
+      }
+      return true;
+    });
     if (allowedCandidates.length === 0) {
       return {
         ok: false,
@@ -1361,7 +1512,7 @@ export class ModelRouter {
 
     // 1. Capability hard filter
     const capFiltered = allowedCandidates.filter((cand) =>
-      matchesRequiredCaps(cand.provider, requiredCaps, hostSettings.catalog),
+      matchesRequiredCaps(cand.provider, requiredCaps, effectiveCatalog),
     );
     if (requiredCaps.length > 0 && capFiltered.length === 0) {
       return {
@@ -1430,7 +1581,9 @@ export class ModelRouter {
     const producerProvider = input.producerProvider?.trim() || undefined;
     const producerFamily =
       input.producerFamily?.trim().toLowerCase() ||
-      (producerProvider ? inferProviderFamily(producerProvider, hostSettings.catalog) : undefined);
+      (producerProvider
+        ? this.resolveCandidateFamily(producerProvider, effectiveCatalog)
+        : undefined);
 
     let selected: CandidateSpec;
     let heterogeneousDegraded = false;
@@ -1447,7 +1600,7 @@ export class ModelRouter {
           splitBotProviderSpec(cand.provider).provider ?? cand.provider
         ).toLowerCase();
         const candLower = cand.provider.toLowerCase();
-        const candFamily = inferProviderFamily(cand.provider, hostSettings.catalog);
+        const candFamily = this.resolveCandidateFamily(cand.provider, effectiveCatalog);
         const diffProvider = !producerProvider
           ? true
           : candProviderId !== producerProviderId && candLower !== producerLower;
@@ -1458,7 +1611,13 @@ export class ModelRouter {
         selected = heteroPool[0]!;
         reasonParts.push("heterogeneous_selected");
       } else if (hostSettings.allowHeterogeneousDegradation !== false) {
-        selected = pool[0]!;
+        const diffFamilyFallback = producerFamily
+          ? pool.filter(
+              (cand) =>
+                this.resolveCandidateFamily(cand.provider, effectiveCatalog) !== producerFamily,
+            )
+          : [];
+        selected = diffFamilyFallback[0] ?? pool[0]!;
         heterogeneousDegraded = true;
         reasonParts.push("heterogeneous_degraded");
       } else {
@@ -1495,14 +1654,23 @@ export class ModelRouter {
       reasonParts.push("fallback");
     }
 
-    const selectedProviderId =
-      splitBotProviderSpec(selected.provider).provider ?? selected.provider;
+    const selectedSplit = splitBotProviderSpec(selected.provider);
+    const selectedProviderId = selectedSplit.provider ?? selected.provider;
+    const selectedModelId = selectedSplit.model;
     const selectedModeCaps = snapshotState.modesByProvider.get(selectedProviderId) ?? null;
+    const selectedModelOption = selectedModelId
+      ? findProviderModelOption(snapshotState.catalog, selectedProviderId, selectedModelId)
+      : null;
+    const snapshotDefaultThinking =
+      selectedModelOption?.defaultThinkingOptionId?.trim() ||
+      selectedModelOption?.thinkingOptions?.find((opt) => opt.isDefault)?.id?.trim() ||
+      undefined;
     const requestedThinking =
       input.explicitThinkingOptionId?.trim() ||
       selected.thinkingOptionId ||
       mergedPreset.thinkingOptionId ||
-      undefined;
+      lookupCatalogEntry(selected.provider, effectiveCatalog)?.thinkingOptionId ||
+      snapshotDefaultThinking;
 
     const adapted = adaptProviderParams({
       providerSpec: selected.provider,
@@ -1531,7 +1699,7 @@ export class ModelRouter {
       tier: effectiveTier,
       plannedProvider,
       actualProvider: selected.provider,
-      providerFamily: inferProviderFamily(selected.provider, hostSettings.catalog),
+      providerFamily: this.resolveCandidateFamily(selected.provider, effectiveCatalog),
       ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
       ...(adapted.modeId ? { modeId: adapted.modeId } : {}),
       readonly: readonlyFlag,

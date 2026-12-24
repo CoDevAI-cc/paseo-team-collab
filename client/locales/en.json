@@ -1925,7 +1925,7 @@
     "teamLabel": "Team",
     "hostLabel": "Target host",
     "providerLabel": "Provider / model",
-    "providerPlaceholder": "Optional, e.g. antigravity/gemini-4-hydrogen",
+    "providerPlaceholder": "Optional, e.g. provider/model",
     "memorySection": "Memory & MCP",
     "enablePeriodicLearningCheckbox": "Enable periodic learning (weekdays 23:00, drafts proposals for review)",
     "memoryModeLocal": "Local files",
