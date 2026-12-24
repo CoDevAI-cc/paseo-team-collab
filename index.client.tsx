@@ -44,6 +44,7 @@ import {
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionBatchDecideRpc,
   teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
@@ -341,20 +342,27 @@ export default function contribute(client: PluginClientContext) {
 
   const openBotLearning = (params?: {
     hostId?: string | null;
+    botId?: string | null;
     actorMemberId?: string | null;
     target?: string;
+    proposalId?: string | null;
   }) => {
+    const cleanHostId = typeof params?.hostId === "string" ? params.hostId.trim() : "";
+    const cleanBotId = typeof params?.botId === "string" ? params.botId.trim() : "";
+    const cleanActorMemberId =
+      typeof params?.actorMemberId === "string" ? params.actorMemberId.trim() : "";
+    const cleanTarget = typeof params?.target === "string" ? params.target.trim() : "";
+    const cleanProposalId = typeof params?.proposalId === "string" ? params.proposalId.trim() : "";
+    const nextParams: Record<string, string> = {
+      ...(cleanHostId ? { hostId: cleanHostId } : {}),
+      ...(cleanBotId ? { botId: cleanBotId } : {}),
+      ...(cleanActorMemberId ? { actorMemberId: cleanActorMemberId } : {}),
+      ...(cleanTarget ? { target: cleanTarget } : {}),
+      ...(cleanProposalId ? { proposalId: cleanProposalId } : {}),
+    };
     client.openScreen?.({
       screenId: TEAM_BOT_LEARNING_SCREEN_ID,
-      ...(params
-        ? {
-            params: {
-              ...(params.hostId ? { hostId: params.hostId } : {}),
-              ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
-              ...(params.target ? { target: params.target } : {}),
-            },
-          }
-        : {}),
+      ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
     });
   };
 
@@ -774,6 +782,7 @@ export default function contribute(client: PluginClientContext) {
     listPendingBotEvolutions: (input) =>
       client.rpc(teamCollabBotsEvolutionListPendingRpc, input ?? {}),
     batchAcceptBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchAcceptRpc, input),
+    batchDecideBotEvolutions: (input) => client.rpc(teamCollabBotsEvolutionBatchDecideRpc, input),
     previewHubBlueprint: (input) => client.rpc(teamCollabBotsHubBlueprintPreviewRpc, input),
     applyHubBlueprint: (input) => client.rpc(teamCollabBotsHubBlueprintApplyRpc, input),
     detachHubBinding: (input) => client.rpc(teamCollabBotsHubDetachRpc, input),

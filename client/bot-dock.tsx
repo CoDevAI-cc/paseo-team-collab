@@ -22,7 +22,7 @@ import {
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
-import { pickReadableForeground } from "./appearance.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
@@ -32,6 +32,7 @@ import {
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotGraph,
+  openHostBotLearning,
   openHostBotTasks,
   openHostBotWorkbench,
   publishSharedBotSummaries,
@@ -1424,6 +1425,29 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               </Pressable>
 
               <Pressable
+                testID="bot-dock-menu-open-learning"
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  openHostBotLearning(actorMemberId ? { actorMemberId } : undefined);
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={14}
+                  color={
+                    alertSummary.evolutionCount > 0 ? theme.colors.accent : theme.colors.foreground
+                  }
+                />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {alertSummary.evolutionCount > 0
+                    ? `${t("bots.dockOpenLearningAction")} (${alertSummary.evolutionCount})`
+                    : t("bots.dockOpenLearningAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
                 testID="bot-dock-menu-open-tasks"
                 accessibilityRole="button"
                 onPress={() => {
@@ -2088,6 +2112,46 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         <View style={styles.dockHeaderRight}>
           {capableHosts.length > 0 ? (
             <Pressable
+              testID="bot-dock-open-learning-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.dockOpenLearningA11y", {
+                count: alertSummary.evolutionCount,
+              })}
+              onPress={() => openHostBotLearning(actorMemberId ? { actorMemberId } : undefined)}
+              hitSlop={4}
+              style={[
+                styles.iconActionBtnPlain,
+                styles.learningHeaderBtn,
+                alertSummary.evolutionCount > 0
+                  ? { backgroundColor: withColorAlpha(theme.colors.accent, 0.14) }
+                  : null,
+              ]}
+            >
+              <Icon
+                name="Sparkles"
+                size={13}
+                color={
+                  alertSummary.evolutionCount > 0
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              {alertSummary.evolutionCount > 0 ? (
+                <View
+                  testID="bot-dock-open-learning-badge"
+                  style={[
+                    styles.learningHeaderDot,
+                    {
+                      backgroundColor: theme.colors.statusDanger,
+                      borderColor: theme.colors.surface0,
+                    },
+                  ]}
+                />
+              ) : null}
+            </Pressable>
+          ) : null}
+          {capableHosts.length > 0 ? (
+            <Pressable
               testID="bot-dock-open-tasks-btn"
               accessibilityRole="button"
               accessibilityLabel={t("bots.openAllTasksAction")}
@@ -2421,6 +2485,18 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
+  },
+  learningHeaderBtn: {
+    position: "relative",
+  },
+  learningHeaderDot: {
+    position: "absolute",
+    top: 2,
+    right: 2,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    borderWidth: 1,
   },
   tilesRow: {
     flexDirection: "row",

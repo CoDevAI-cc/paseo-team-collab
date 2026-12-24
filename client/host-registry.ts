@@ -30,6 +30,8 @@ import type {
   TeamCollabBotsEnsurePrimaryOutput,
   TeamCollabBotsEvolutionBatchAcceptInput,
   TeamCollabBotsEvolutionBatchAcceptOutput,
+  TeamCollabBotsEvolutionBatchDecideInput,
+  TeamCollabBotsEvolutionBatchDecideOutput,
   TeamCollabBotsEvolutionListPendingInput,
   TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabBotsEvolutionResolveInput,
@@ -416,6 +418,9 @@ export interface TeamCollabHostEntry {
   batchAcceptBotEvolutions?(
     input: TeamCollabBotsEvolutionBatchAcceptInput,
   ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
+  batchDecideBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchDecideInput,
+  ): Promise<TeamCollabBotsEvolutionBatchDecideOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -441,8 +446,10 @@ export interface TeamCollabHostEntry {
   }): void;
   openBotLearning?(params?: {
     hostId?: string | null;
+    botId?: string | null;
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
+    proposalId?: string | null;
   }): void;
   openBotTasks?(params?: {
     hostId?: string | null;
@@ -678,6 +685,9 @@ export interface RegisterTeamCollabHostInput {
   batchAcceptBotEvolutions?(
     input: TeamCollabBotsEvolutionBatchAcceptInput,
   ): Promise<TeamCollabBotsEvolutionBatchAcceptOutput>;
+  batchDecideBotEvolutions?(
+    input: TeamCollabBotsEvolutionBatchDecideInput,
+  ): Promise<TeamCollabBotsEvolutionBatchDecideOutput>;
   optimizeText?(input: TeamCollabTextOptimizeInput): Promise<TeamCollabTextOptimizeOutput>;
   listProviders?(): Promise<HostProviderOption[]>;
   listProviderModels?(provider: string): Promise<BotProviderModelOption[]>;
@@ -703,8 +713,10 @@ export interface RegisterTeamCollabHostInput {
   }): void;
   openBotLearning?(params?: {
     hostId?: string | null;
+    botId?: string | null;
     actorMemberId?: string | null;
     target?: BotEvolutionTarget;
+    proposalId?: string | null;
   }): void;
   openBotTasks?(params?: {
     hostId?: string | null;
@@ -819,6 +831,15 @@ export interface WorkbenchNavigationRequest {
   readonly seq: number;
 }
 
+export interface LearningNavigationRequest {
+  readonly hostId?: string | null;
+  readonly botId?: string | null;
+  readonly actorMemberId?: string | null;
+  readonly target?: BotEvolutionTarget;
+  readonly proposalId?: string | null;
+  readonly seq: number;
+}
+
 export interface OpenBotInboxRequest {
   readonly focusInterventionKey?: string | null;
 }
@@ -847,6 +868,8 @@ interface GlobalRegistryV1State {
   pendingFocusBotTask?: FocusBotTaskRequest | null;
   workbenchNavListeners?: Set<(req: WorkbenchNavigationRequest) => void>;
   lastWorkbenchNavByBot?: Map<string, WorkbenchNavigationRequest>;
+  learningNavListeners?: Set<(req: LearningNavigationRequest) => void>;
+  lastLearningNav?: LearningNavigationRequest | null;
   openBotInboxListeners?: Set<(req: OpenBotInboxRequest) => void>;
   sharedBotSummaries?: readonly BotRuntimeSummary[];
   sharedBotSummariesUpdatedAtMs?: number;
@@ -1128,6 +1151,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
       : {}),
     ...(entry.batchAcceptBotEvolutions
       ? { batchAcceptBotEvolutions: entry.batchAcceptBotEvolutions }
+      : {}),
+    ...(entry.batchDecideBotEvolutions
+      ? { batchDecideBotEvolutions: entry.batchDecideBotEvolutions }
       : {}),
     ...(entry.optimizeText ? { optimizeText: entry.optimizeText } : {}),
     ...(entry.listProviders ? { listProviders: entry.listProviders } : {}),
@@ -1685,6 +1711,9 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.batchAcceptBotEvolutions
       ? { batchAcceptBotEvolutions: (i) => input.batchAcceptBotEvolutions!(i) }
+      : {}),
+    ...(input.batchDecideBotEvolutions
+      ? { batchDecideBotEvolutions: (i) => input.batchDecideBotEvolutions!(i) }
       : {}),
     ...(input.optimizeText ? { optimizeText: (i) => input.optimizeText!(i) } : {}),
     ...(input.listProviders ? { listProviders: () => input.listProviders!() } : {}),
@@ -2475,6 +2504,66 @@ export function subscribeBotWorkbenchNavigation(
   };
 }
 
+export function notifyBotLearningNavigation(params?: {
+  hostId?: string | null;
+  botId?: string | null;
+  actorMemberId?: string | null;
+  target?: BotEvolutionTarget;
+  proposalId?: string | null;
+}): LearningNavigationRequest {
+  const state = getRegistryState();
+  state.nextSeq += 1;
+  const hostId =
+    typeof params?.hostId === "string" && params.hostId.trim() ? params.hostId.trim() : null;
+  const botId =
+    typeof params?.botId === "string" && params.botId.trim() ? params.botId.trim() : null;
+  const actorMemberId =
+    typeof params?.actorMemberId === "string" && params.actorMemberId.trim()
+      ? params.actorMemberId.trim()
+      : null;
+  const proposalId =
+    typeof params?.proposalId === "string" && params.proposalId.trim()
+      ? params.proposalId.trim()
+      : null;
+  const req: LearningNavigationRequest = Object.freeze({
+    hostId,
+    botId,
+    actorMemberId,
+    ...(params?.target ? { target: params.target } : {}),
+    proposalId,
+    seq: state.nextSeq,
+  });
+  state.lastLearningNav = req;
+  const listeners = state.learningNavListeners;
+  if (listeners && listeners.size > 0) {
+    Array.from(listeners).forEach((listener) => {
+      try {
+        listener(req);
+      } catch {
+        // Ignore learning navigation listener errors
+      }
+    });
+  }
+  return req;
+}
+
+export function getLatestBotLearningNavigation(): LearningNavigationRequest | null {
+  return getRegistryState().lastLearningNav ?? null;
+}
+
+export function subscribeBotLearningNavigation(
+  listener: (req: LearningNavigationRequest) => void,
+): () => void {
+  const state = getRegistryState();
+  if (!(state.learningNavListeners instanceof Set)) {
+    state.learningNavListeners = new Set();
+  }
+  state.learningNavListeners.add(listener);
+  return () => {
+    state.learningNavListeners?.delete(listener);
+  };
+}
+
 export function requestOpenBotInbox(req: OpenBotInboxRequest = {}): boolean {
   const listeners = getRegistryState().openBotInboxListeners;
   if (!listeners || listeners.size === 0) {
@@ -2687,9 +2776,12 @@ export function openHostBotGraph(params: {
 
 export function openHostBotLearning(params?: {
   hostId?: string | null;
+  botId?: string | null;
   actorMemberId?: string | null;
   target?: BotEvolutionTarget;
+  proposalId?: string | null;
 }): boolean {
+  notifyBotLearningNavigation(params);
   const entry = params?.hostId
     ? getTeamCollabHostEntry(params.hostId)
     : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);

@@ -39,6 +39,7 @@ export interface BotKnowledgePanelProps {
   skills?: readonly BotSkillSummary[];
   onRefreshBrain(): Promise<void>;
   onResolveEvolution(proposal: BotEvolutionProposal, decision: "accept" | "reject"): Promise<void>;
+  onOpenEvolutionCenter?: () => void;
 }
 
 const SCOPE_GROUP_ORDER: readonly BotKnowledgeScope[] = ["host", "team", "member", "bot"];
@@ -105,6 +106,7 @@ export function BotKnowledgePanel({
   skills,
   onRefreshBrain,
   onResolveEvolution,
+  onOpenEvolutionCenter,
 }: BotKnowledgePanelProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -660,6 +662,7 @@ export function BotKnowledgePanel({
         canEdit={canEdit}
         busy={busy}
         onResolve={(proposal, decision) => void onResolveEvolution(proposal, decision)}
+        onOpenEvolutionCenter={onOpenEvolutionCenter}
       />
 
       {promotableKnowledgeProposals.length > 0 ? (
