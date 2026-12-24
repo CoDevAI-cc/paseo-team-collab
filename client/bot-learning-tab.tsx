@@ -138,6 +138,8 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   const [highRiskModalOpen, setHighRiskModalOpen] = useState(false);
   const [batchRejectModalOpen, setBatchRejectModalOpen] = useState(false);
   const [batchRejectNote, setBatchRejectNote] = useState("");
+  const [batchSupersedeModalOpen, setBatchSupersedeModalOpen] = useState(false);
+  const [batchSupersedeNote, setBatchSupersedeNote] = useState("");
   const [singleRejectTarget, setSingleRejectTarget] = useState<HostBotEvolutionPendingItem | null>(
     null,
   );
@@ -227,13 +229,22 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
     actorMemberId: effectiveActorMemberId,
   });
 
-  // Merge fresh server items with any live CAS conflict snapshots discovered during an action
+  // Merge fresh server items with any live CAS conflict snapshots discovered during an action.
+  // Drop stale overrides once the server reports non-conflicted state or a newer disk SHA.
   const allItems = useMemo<HostBotEvolutionPendingItem[]>(
     () =>
       rawItems.map((item) => {
         const key = makeEvolutionItemKey(item.hostId, item.proposalId);
         const override = conflictOverrides[key];
         if (!override) return item;
+        const serverResolved =
+          item.conflictState !== undefined && item.conflictState !== "conflicted";
+        const shaChanged =
+          typeof item.currentContentSha256 === "string" &&
+          item.currentContentSha256 !== override.currentSha256;
+        if (serverResolved || shaChanged) {
+          return item;
+        }
         return {
           ...item,
           conflictState: "conflicted",
@@ -244,6 +255,37 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       }),
     [conflictOverrides, rawItems],
   );
+
+  // Prune resolved or superseded conflictOverrides when rawItems refresh
+  useEffect(() => {
+    setConflictOverrides((prev) => {
+      const prevEntries = Object.entries(prev);
+      if (prevEntries.length === 0) return prev;
+      const byKey = new Map(
+        rawItems.map((item) => [makeEvolutionItemKey(item.hostId, item.proposalId), item]),
+      );
+      let changed = false;
+      const next: Record<string, BotEvolutionConflictDetail> = {};
+      prevEntries.forEach(([key, override]) => {
+        const live = byKey.get(key);
+        if (!live) {
+          changed = true;
+          return;
+        }
+        const serverResolved =
+          live.conflictState !== undefined && live.conflictState !== "conflicted";
+        const shaChanged =
+          typeof live.currentContentSha256 === "string" &&
+          live.currentContentSha256 !== override.currentSha256;
+        if (serverResolved || shaChanged) {
+          changed = true;
+          return;
+        }
+        next[key] = override;
+      });
+      return changed ? next : prev;
+    });
+  }, [rawItems]);
 
   // Scoped items for single-bot vs all-bots mode
   const scopedItems = useMemo(
@@ -303,7 +345,12 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   // Reconcile pending focus proposal or auto-select in split mode
   useEffect(() => {
     if (pendingFocusProposalId) {
-      const match = filteredItems.find((item) => item.proposalId === pendingFocusProposalId);
+      const match =
+        (scopeHostId
+          ? filteredItems.find(
+              (item) => item.proposalId === pendingFocusProposalId && item.hostId === scopeHostId,
+            )
+          : undefined) ?? filteredItems.find((item) => item.proposalId === pendingFocusProposalId);
       if (match) {
         setActiveKey(makeEvolutionItemKey(match.hostId, match.proposalId));
         setPendingFocusProposalId(null);
@@ -328,7 +375,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         setActiveKey(null);
       }
     }
-  }, [activeKey, allItems, filteredItems, layoutMode, pendingFocusProposalId]);
+  }, [activeKey, allItems, filteredItems, layoutMode, pendingFocusProposalId, scopeHostId]);
 
   const activeItem = useMemo(() => {
     if (!activeKey) return null;
@@ -522,6 +569,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
           if (mountedRef.current) {
             toast.error(t("bots.learningConflictBlockedToast", { path: item.relPath }));
           }
+          await reload();
           return;
         }
 
@@ -574,6 +622,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       const opKey = `batch:${decision}:${selectedItems.length}`;
       inFlightOpRef.current = opKey;
       setBusyKey(opKey);
+      let shouldReload = false;
       try {
         const decidedKeys: string[] = [];
         const newConflicts: Record<string, BotEvolutionConflictDetail> = {};
@@ -581,69 +630,95 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
 
         await Promise.all(
           hostGroups.map(async (group) => {
-            const hostEntry = getTeamCollabHostEntry(group.hostId);
-            if (!hostEntry) {
-              errors.push(`${group.hostId}: host unavailable`);
-              return;
-            }
-            if (hostEntry.batchDecideBotEvolutions) {
-              const res = await hostEntry.batchDecideBotEvolutions({
-                items: group.items.map((entry) => ({
-                  botId: entry.botId,
-                  proposalId: entry.proposalId,
-                  ...(typeof entry.currentContentSha256 === "string"
-                    ? { expectedCurrentSha256: entry.currentContentSha256 }
+            try {
+              const hostEntry = getTeamCollabHostEntry(group.hostId);
+              if (!hostEntry) {
+                errors.push(`${group.hostId}: host unavailable`);
+                return;
+              }
+              if (hostEntry.batchDecideBotEvolutions) {
+                const res = await hostEntry.batchDecideBotEvolutions({
+                  items: group.items.map((entry) => ({
+                    botId: entry.botId,
+                    proposalId: entry.proposalId,
+                    ...(typeof entry.currentContentSha256 === "string"
+                      ? { expectedCurrentSha256: entry.currentContentSha256 }
+                      : {}),
+                  })),
+                  actorMemberId: effectiveActorMemberId,
+                  decision,
+                  ...(options?.confirmHighRisk ? { confirmHighRisk: true } : {}),
+                  ...(options?.decisionNote?.trim()
+                    ? { decisionNote: options.decisionNote.trim() }
                     : {}),
-                })),
-                actorMemberId: effectiveActorMemberId,
-                decision,
-                ...(options?.confirmHighRisk ? { confirmHighRisk: true } : {}),
-                ...(options?.decisionNote?.trim()
-                  ? { decisionNote: options.decisionNote.trim() }
-                  : {}),
-              });
-              if (!res.ok) {
-                (res.conflicts ?? []).forEach((conflict) => {
-                  newConflicts[makeEvolutionItemKey(group.hostId, conflict.proposalId)] = conflict;
+                });
+                if (!res.ok) {
+                  (res.conflicts ?? []).forEach((conflict) => {
+                    newConflicts[makeEvolutionItemKey(group.hostId, conflict.proposalId)] =
+                      conflict;
+                  });
+                  if ((res.conflicts ?? []).length === 0) {
+                    errors.push(`${group.hostId}: batch decide rejected`);
+                  }
+                  return;
+                }
+                (res.decided ?? []).forEach((decidedProposal) => {
+                  decidedKeys.push(makeEvolutionItemKey(group.hostId, decidedProposal.proposalId));
                 });
                 return;
               }
-              (res.decided ?? []).forEach((decidedProposal) => {
-                decidedKeys.push(makeEvolutionItemKey(group.hostId, decidedProposal.proposalId));
-              });
-              return;
-            }
 
-            // Fallback only for single-bot low-risk knowledge if host entry only exposes legacy batchAccept
-            if (
-              decision === "accept" &&
-              hostEntry.batchAcceptBotEvolutions &&
-              group.items.every((entry) => entry.target === "knowledge")
-            ) {
-              const byBot = new Map<string, HostBotEvolutionPendingItem[]>();
-              group.items.forEach((entry) => {
-                const list = byBot.get(entry.botId);
-                if (list) list.push(entry);
-                else byBot.set(entry.botId, [entry]);
-              });
-              await Promise.all(
-                Array.from(byBot.entries()).map(async ([bId, botItems]) => {
-                  const res = await hostEntry.batchAcceptBotEvolutions!({
-                    botId: bId,
-                    proposalIds: botItems.map((entry) => entry.proposalId),
-                    actorMemberId: effectiveActorMemberId,
-                  });
-                  (res.accepted ?? []).forEach((accepted) => {
-                    decidedKeys.push(makeEvolutionItemKey(group.hostId, accepted.proposalId));
-                  });
-                }),
+              // Fallback only for single-bot low-risk knowledge if host entry only exposes legacy batchAccept
+              if (
+                decision === "accept" &&
+                hostEntry.batchAcceptBotEvolutions &&
+                group.items.every((entry) => entry.target === "knowledge")
+              ) {
+                const byBot = new Map<string, HostBotEvolutionPendingItem[]>();
+                group.items.forEach((entry) => {
+                  const list = byBot.get(entry.botId);
+                  if (list) list.push(entry);
+                  else byBot.set(entry.botId, [entry]);
+                });
+                await Promise.all(
+                  Array.from(byBot.entries()).map(async ([bId, botItems]) => {
+                    try {
+                      const res = await hostEntry.batchAcceptBotEvolutions!({
+                        botId: bId,
+                        proposalIds: botItems.map((entry) => entry.proposalId),
+                        actorMemberId: effectiveActorMemberId,
+                      });
+                      const accepted = res.accepted ?? [];
+                      if (!res.ok || accepted.length !== botItems.length) {
+                        errors.push(
+                          `${group.hostId}/${bId}: accepted ${accepted.length}/${botItems.length}`,
+                        );
+                      }
+                      accepted.forEach((entry) => {
+                        decidedKeys.push(makeEvolutionItemKey(group.hostId, entry.proposalId));
+                      });
+                    } catch (botErr) {
+                      errors.push(
+                        `${group.hostId}/${bId}: ${
+                          botErr instanceof Error ? botErr.message : String(botErr)
+                        }`,
+                      );
+                    }
+                  }),
+                );
+                return;
+              }
+
+              errors.push(`${group.hostId}: batch decide RPC unavailable`);
+            } catch (hostErr) {
+              errors.push(
+                `${group.hostId}: ${hostErr instanceof Error ? hostErr.message : String(hostErr)}`,
               );
-              return;
             }
-
-            errors.push(`${group.hostId}: batch decide RPC unavailable`);
           }),
         );
+
+        shouldReload = true;
 
         const conflictEntries = Object.entries(newConflicts);
         if (conflictEntries.length > 0 && mountedRef.current) {
@@ -672,18 +747,27 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         if (mountedRef.current) {
           setHighRiskModalOpen(false);
           setBatchRejectModalOpen(false);
+          setBatchSupersedeModalOpen(false);
           if (decidedKeys.length > 0) {
             setBatchRejectNote("");
+            setBatchSupersedeNote("");
           }
         }
-        await reload();
       } catch (err) {
+        shouldReload = true;
         if (mountedRef.current) {
           toast.error(
             t("bots.toastError", { error: err instanceof Error ? err.message : String(err) }),
           );
         }
       } finally {
+        if (shouldReload) {
+          try {
+            await reload();
+          } catch {
+            // reload updates hook error state
+          }
+        }
         if (inFlightOpRef.current === opKey) {
           inFlightOpRef.current = null;
         }
@@ -737,6 +821,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
       disabled:
         highRiskModalOpen ||
         batchRejectModalOpen ||
+        batchSupersedeModalOpen ||
         singleRejectTarget !== null ||
         filteredItems.length === 0,
       onNext: () => {
@@ -779,6 +864,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         if (resolvePendingConflictState(activeItem) === "conflicted") return;
         const itemKey = makeEvolutionItemKey(activeItem.hostId, activeItem.proposalId);
         const draft = draftByKey[itemKey] ?? activeItem.proposedMarkdown;
+        if (!draft.trim()) return;
         const edited = draft !== activeItem.proposedMarkdown;
         void handleResolveSingle(activeItem, "accept", {
           ...(edited ? { editedMarkdown: draft } : {}),
@@ -798,6 +884,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
   }, [
     activeItem,
     batchRejectModalOpen,
+    batchSupersedeModalOpen,
     busyKey,
     draftByKey,
     effectiveActorMemberId,
@@ -1443,7 +1530,7 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
             testID="bot-learning-batch-supersede-btn"
             accessibilityRole="button"
             disabled={!effectiveActorMemberId || !selectionSummary.allEditable || busyKey !== null}
-            onPress={() => void executeBatchDecide("supersede")}
+            onPress={() => setBatchSupersedeModalOpen(true)}
             style={[
               styles.batchSecondaryBtn,
               webNoOutlineStyle,
@@ -1720,6 +1807,99 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
               >
                 <Text style={{ color: dangerFg, fontSize: 12, fontWeight: "600" }}>
                   {t("bots.learningBatchRejectConfirmAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Batch Supersede Confirmation Modal */}
+      <Modal
+        open={batchSupersedeModalOpen}
+        onOpenChange={setBatchSupersedeModalOpen}
+        title={t("bots.learningBatchSupersedeModalTitle", { count: selectionSummary.totalCount })}
+        icon={<Icon name="Ban" size={16} color={theme.colors.statusWarning} />}
+      >
+        <Modal.Content>
+          <View testID="bot-learning-batch-supersede-modal" style={styles.modalBody}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              {t("bots.learningBatchSupersedeModalDesc", {
+                count: selectionSummary.totalCount,
+                bots: selectionSummary.botCount,
+              })}
+            </Text>
+            <View style={styles.modalSummaryList}>
+              {selectedItems.map((item) => {
+                const riskColor = resolveEvolutionRiskColor(item.riskTier, theme);
+                return (
+                  <View
+                    key={`bs:${item.hostId}:${item.proposalId}`}
+                    style={[
+                      styles.modalSummaryRow,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderLeftWidth: 3,
+                        borderLeftColor: riskColor,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
+                    >
+                      {item.botName} · {item.relPath}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                    >
+                      {item.title}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+            <TextInput
+              testID="bot-learning-batch-supersede-note-input"
+              multiline
+              value={batchSupersedeNote}
+              onChangeText={setBatchSupersedeNote}
+              placeholder={t("bots.learningSupersedeNotePlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.modalNoteInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setBatchSupersedeModalOpen(false)}
+                style={[styles.modalCancelBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                  {t("bots.cancelAction")}
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="bot-learning-batch-supersede-confirm-btn"
+                accessibilityRole="button"
+                disabled={busyKey !== null}
+                onPress={() =>
+                  void executeBatchDecide("supersede", { decisionNote: batchSupersedeNote })
+                }
+                style={[
+                  styles.modalConfirmBtn,
+                  { backgroundColor: theme.colors.accent, opacity: busyKey !== null ? 0.55 : 1 },
+                ]}
+              >
+                <Text style={{ color: accentFg, fontSize: 12, fontWeight: "600" }}>
+                  {t("bots.learningBatchSupersedeConfirmAction")}
                 </Text>
               </Pressable>
             </View>

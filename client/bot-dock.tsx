@@ -2140,13 +2140,17 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                 <View
                   testID="bot-dock-open-learning-badge"
                   style={[
-                    styles.learningHeaderDot,
+                    styles.learningHeaderBadge,
                     {
                       backgroundColor: theme.colors.statusDanger,
                       borderColor: theme.colors.surface0,
                     },
                   ]}
-                />
+                >
+                  <Text style={[styles.learningHeaderBadgeText, { color: dangerFg }]}>
+                    {alertSummary.evolutionCount > 9 ? "9+" : alertSummary.evolutionCount}
+                  </Text>
+                </View>
               ) : null}
             </Pressable>
           ) : null}
@@ -2402,14 +2406,15 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 4,
   },
   dockHeaderLeft: {
     flex: 1,
     minWidth: 0,
+    overflow: "hidden",
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
   },
   dockHeaderTitle: {
     fontSize: 11,
@@ -2419,19 +2424,20 @@ const styles = StyleSheet.create({
   dockHeaderRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 3,
+    paddingRight: 2,
     flexShrink: 0,
   },
   alertPillsRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 3,
     flexShrink: 0,
   },
   alertPill: {
     flexDirection: "row",
-    gap: 3,
-    paddingHorizontal: 6,
+    gap: 2,
+    paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 999,
     borderWidth: 1,
@@ -2480,23 +2486,32 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   iconActionBtnPlain: {
-    width: 24,
-    height: 24,
+    width: 22,
+    height: 22,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
   learningHeaderBtn: {
     position: "relative",
+    overflow: "visible",
   },
-  learningHeaderDot: {
+  learningHeaderBadge: {
     position: "absolute",
-    top: 2,
-    right: 2,
-    width: 7,
-    height: 7,
-    borderRadius: 4,
+    top: -3,
+    right: -4,
+    minWidth: 14,
+    height: 14,
+    paddingHorizontal: 3,
+    borderRadius: 7,
     borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  learningHeaderBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    lineHeight: 11,
   },
   tilesRow: {
     flexDirection: "row",

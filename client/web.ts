@@ -5083,6 +5083,39 @@ export function setWebElementTitle(node: unknown, title?: string): void {
   }
 }
 
+export function isInteractiveDomElement(target: unknown): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  const el = target as {
+    tagName?: string;
+    getAttribute?: (attr: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "BUTTON" || tag === "A" || tag === "SELECT") {
+    return true;
+  }
+  const role = el.getAttribute?.("role")?.toLowerCase();
+  if (
+    role === "button" ||
+    role === "link" ||
+    role === "checkbox" ||
+    role === "switch" ||
+    role === "tab"
+  ) {
+    return true;
+  }
+  if (typeof el.closest === "function") {
+    return Boolean(
+      el.closest(
+        'button,a,[role="button"],[role="link"],[role="checkbox"],[role="switch"],[role="tab"]',
+      ),
+    );
+  }
+  return false;
+}
+
 export function subscribeEvolutionCenterShortcuts(options: {
   disabled?: boolean;
   onNext: () => void;
@@ -5118,6 +5151,9 @@ export function subscribeEvolutionCenterShortcuts(options: {
       return;
     }
     if (event.key === " ") {
+      if (isInteractiveDomElement(event.target) || isInteractiveDomElement(doc?.activeElement)) {
+        return;
+      }
       event.preventDefault();
       options.onToggleSelect();
       return;
