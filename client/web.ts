@@ -5082,3 +5082,64 @@ export function setWebElementTitle(node: unknown, title?: string): void {
     el.removeAttribute("title");
   }
 }
+
+export function subscribeEvolutionCenterShortcuts(options: {
+  disabled?: boolean;
+  onNext: () => void;
+  onPrev: () => void;
+  onToggleSelect: () => void;
+  onEdit: () => void;
+  onAccept: () => void;
+  onReject: () => void;
+}): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+
+  const onKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
+    if (options.disabled || event.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
+    if (isEditableEventTarget(event.target) || isEditableEventTarget(doc?.activeElement)) {
+      return;
+    }
+    if (event.key === "j" || event.key === "ArrowDown") {
+      event.preventDefault();
+      options.onNext();
+      return;
+    }
+    if (event.key === "k" || event.key === "ArrowUp") {
+      event.preventDefault();
+      options.onPrev();
+      return;
+    }
+    if (event.key === " ") {
+      event.preventDefault();
+      options.onToggleSelect();
+      return;
+    }
+    if (event.key === "e") {
+      event.preventDefault();
+      options.onEdit();
+      return;
+    }
+    if (event.key === "a") {
+      event.preventDefault();
+      options.onAccept();
+      return;
+    }
+    if (event.key === "r") {
+      event.preventDefault();
+      options.onReject();
+    }
+  };
+
+  win.addEventListener("keydown", onKeyDown, false);
+  return () => {
+    win.removeEventListener("keydown", onKeyDown, false);
+  };
+}
