@@ -466,6 +466,7 @@ export interface BotEvolutionProposalsCardProps {
   busy: boolean;
   getCurrentMarkdown?: (proposal: BotEvolutionProposal) => string | undefined;
   onResolve: (proposal: BotEvolutionProposal, decision: "accept" | "reject") => void;
+  onOpenEvolutionCenter?: () => void;
 }
 
 export function BotEvolutionProposalsCard({
@@ -475,6 +476,7 @@ export function BotEvolutionProposalsCard({
   busy,
   getCurrentMarkdown,
   onResolve,
+  onOpenEvolutionCenter,
 }: BotEvolutionProposalsCardProps) {
   const { t } = useTeamCollabTranslation();
   if (proposals.length === 0) {
@@ -488,9 +490,25 @@ export function BotEvolutionProposalsCard({
         { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 },
       ]}
     >
-      <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-        {t("bots.evolutionSectionTitle", { count: proposals.length })}
-      </Text>
+      <View style={styles.sectionHeaderRow}>
+        <Text style={[styles.sectionTitle, { color: theme.colors.foreground, flex: 1 }]}>
+          {t("bots.evolutionSectionTitle", { count: proposals.length })}
+        </Text>
+        {onOpenEvolutionCenter ? (
+          <Pressable
+            testID="bot-inspector-open-learning-btn"
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={onOpenEvolutionCenter}
+            style={styles.openCenterLink}
+          >
+            <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+              {t("bots.openInEvolutionCenterAction")}
+            </Text>
+            <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+          </Pressable>
+        ) : null}
+      </View>
       {proposals.map((proposal) => (
         <EvolutionProposalItem
           key={proposal.proposalId}
@@ -569,6 +587,18 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     padding: 10,
     gap: 8,
+  },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  openCenterLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
   },
   sectionTitle: {
     fontSize: 12,

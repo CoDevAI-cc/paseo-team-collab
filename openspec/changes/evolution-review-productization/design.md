@@ -60,5 +60,5 @@ CREATE INDEX IF NOT EXISTS idx_bot_evolution_status_decided
 
 ## 5. PR-3b / PR-3c 后续衔接
 
-- **PR-3b**：前端 Workbench 与 `BotLearningTab` 接入 `evolution_batch_decide`、`evolution_list_history`、`evolution_rollback` 与冲突合并视图，补充 i18n 文案与 `preview/showcase.ts` 截图校验。
-- **PR-3c**：更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`，跑通全量验证并执行 `openspec archive evolution-review-productization`。
+- **PR-3b**：前端 `BotDock` / Workbench / Inspector 与 `BotLearningTab` 接入 `evolution_batch_decide` 与冲突手动合并视图、三端待审角标及单/全 Bot 双视角互跳，补充 i18n 文案与 `preview/showcase.ts` 截图校验。
+- **PR-3c**：接入 `evolution_list_history` 与 `evolution_rollback` 历史筛选及一键回滚 UI，更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`，跑通全量验证并执行 `openspec archive evolution-review-productization`。

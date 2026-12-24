@@ -9,12 +9,14 @@
 - [x] 在 `server/bot-tools.ts` 新增只读 MCP `bot_evolution_list`（严格限定当前 Bot 自身且不暴露写工具）。
 - [x] 补充 8 大核心场景单测并跑通 OpenSpec、`typecheck`、`lint`、`format:check`、全量 Vitest、`preview` build 与 `pack:check`。
 
-## PR-3b：前端统一批复、冲突合并与历史回滚 UI（后续 PR）
+## PR-3b：前端统一批复中心、三端角标、双视角互跳与冲突合并 UI
 
-- [ ] 在 `client/` Workbench 与 Learning Tab 接入批量决策（含高风险二次确认）、冲突 diff 手动合并、历史筛选与一键回滚交互。
-- [ ] 更新 `client/locales/*` 与 `preview/showcase.ts`，通过 `npm run preview:verify`。
+- [x] 打通 `evolution_batch_decide` RPC 与 `openHostBotLearning` 单/全 Bot 路由参数（`client/host-registry.ts`、`index.client.tsx`），实现三端待审红点角标（`BotDock` 顶栏紧凑入口、Workbench 设置红点与 Inspector/设置页跳转）。
+- [x] 在 `client/bot-learning-tab.tsx`、`client/bot-evolution-detail-pane.tsx` 与 `client/bot-evolution-hooks.ts` 实现去框化主从分栏 / 窄屏下钻队列、多维筛选、跨 Bot 批量同意/拒绝/标为过时（含中/高风险 Diff 门禁与二次确认弹窗、批量拒绝/标为过时确认弹窗）、行内编辑/实时 Diff、基线冲突查看/手动合并、来源线程/任务直跳与 Web 快捷键。
+- [x] 更新 `client/locales/*`、`preview/showcase.ts`、`preview/host.tsx` 与 `scripts/capture-screenshots.mjs`，跑通 `npm run preview:verify`（含 280px 侧栏与 Dark/Light/窄屏截图）及 `tests/bots-learning-tab-ui.test.tsx`。
 
-## PR-3c：文档与归档（后续 PR）
+## PR-3c：历史筛选、一键回滚 UI、文档与归档（后续 PR）
 
+- [ ] 在 `client/` 接入 `evolution_list_history` 与 `evolution_rollback` 历史筛选抽屉与一键快照回滚 UI。
 - [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`。
 - [ ] 完成全链路回归并执行 `openspec archive evolution-review-productization`。
