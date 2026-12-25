@@ -126,7 +126,7 @@ describe("evolution review productization (PR-3a)", () => {
     const check1 = new DatabaseSync(dbPath);
     expect(
       (check1.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-    ).toBe(15);
+    ).toBe(16);
 
     const evoCols = (
       check1.prepare(`PRAGMA table_info(bot_evolution_proposals)`).all() as Array<{ name: string }>
@@ -182,7 +182,7 @@ describe("evolution review productization (PR-3a)", () => {
     const check2 = new DatabaseSync(dbPath);
     expect(
       (check2.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-    ).toBe(15);
+    ).toBe(16);
     expect(mem2.getEvolutionProposal("evo_legacy_v14")?.title).toBe("Legacy Proposal");
     check2.close();
     mem2.close();

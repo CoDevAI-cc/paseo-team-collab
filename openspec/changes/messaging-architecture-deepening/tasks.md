@@ -19,18 +19,21 @@
 - [x] 新增定向单测覆盖优先级、Markdown 保留、全量脱敏、溢出往返、路径穿越、降级与 `v15` 零变更断言
 - [x] 通过完整验证门禁（`typecheck`、`lint`、`format:check`、`test:agent`、`vite build`、`pack:check`）
 
-> 范围外后续跟进项（Wave 2）：`server/bot-scheduler.ts:982,1136,1170` 与 `server/bot-notifier.ts:381` 存在未脱敏 `.slice(0, 240|400)`，留待 Wave 2 一并收拢（PR-A 不改动这两个文件）。
+> 范围外后续跟进项（Wave 3+）：`server/bot-scheduler.ts:982,1136,1170` 与 `server/bot-notifier.ts:381` 存在未脱敏 `.slice(0, 240|400)`，PR-A 与 PR-B 均不改动这两个文件，留待后续通知/调度收拢 PR 统一处理。
 
-## Wave 2 PR-B — `#2` Callback delivery outbox（v15 -> v16 高危迁移）
+## Wave 2 PR-B — `#5` 离散委派状态替换字符串前缀协议 + 观测列一次性升 `v16`
 
-- [ ] 设计并评审 `v15 -> v16` 迁移方案与回滚脚本（**合入前停下请示人工确认并备份实库**）
-- [ ] 持久化投递队列、退避状态与幂等键
-- [ ] 隔离库升级演练与回归测试
+- [x] `BOT_MEMORY_SCHEMA_VERSION` 由 `15` 升级至 `16`：在 `bot_delegations` 建表 DDL 与 `PRAGMA table_info` + `ALTER TABLE` 幂等迁移中一次性增补 5 列（`outcome_kind`、`callback_retryability`、`callback_delivered_at`、`callback_next_retry_at`、`sync_fallback`）
+- [x] 迁移事务内幂等回填存量前缀：`result_summary LIKE 'TIMEOUT:%'` → `outcome_kind = 'timeout'`、`callback_last_error LIKE '[permanent]%'` → `callback_retryability = 'permanent'`（仅在目标列为 `NULL` 时写入）
+- [x] 清理写路径字符串前缀协议（`server/bot-delegation.ts` 不再写入 `[permanent] ` 与 `TIMEOUT: still in progress` 机器状态前缀），读路径与 SQL 优先读离散列并保留带删除期限注释的只读兼容兜底（发版 1 周后删除）
+- [x] 同步写入 `callback_delivered_at`（`callback_delivered` 置真时落盘、失败释放重试时清空）、`callback_next_retry_at`（可重试失败观测值）与 `sync_fallback`（`sync`/`auto` 回落异步/暂停时置 `1`）；不提前搬迁 `claim*` 或独立退避定时器（留给 PR-C/D）
+- [x] 在 `/tmp` 隔离副本完成实库 `v15 -> v16` 双次幂等升级演练与全量回归单测
+- [ ] **人工确认与备份实库后再合入主干**
 
 ## Wave 3+ PR-C ~ PR-G
 
-- [ ] PR-C：`#3` Turn ownership 与并发归属收拢
-- [ ] PR-D：`#4` Dispatch wake-up 与重试退避统一
-- [ ] PR-E：`#5` Delegation / task 终态联动去重
+- [ ] PR-C：`#2` Callback delivery outbox / `claim*` 搬迁与独立退避定时器（复用 v16 观测列）
+- [ ] PR-D：`#3` Turn ownership 与并发归属收拢、`#4` Dispatch wake-up 与重试退避统一
+- [ ] PR-E：Delegation / task 终态联动去重（含 `server/bot-scheduler.ts:982,1136,1170`、`server/bot-notifier.ts:381` 遗留 `.slice` 收拢）
 - [ ] PR-F：`#6` Thread / caller 上下文与溢出正文回读工具
 - [ ] PR-G：`#7` 指标复测（对照 `baseline.md`）、回归护栏与 OpenSpec 归档

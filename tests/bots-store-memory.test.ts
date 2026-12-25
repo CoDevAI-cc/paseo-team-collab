@@ -442,7 +442,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -558,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -644,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       expect(() =>
         verifyDb
           .prepare(
@@ -934,7 +934,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1068,7 +1068,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath);
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1142,7 +1142,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -1279,7 +1279,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const indexes = (
         checkDb
           .prepare(
@@ -1448,7 +1448,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const indexes = (
         checkDb
           .prepare(
@@ -1815,7 +1815,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1824,9 +1824,13 @@ describe("BotStore and BotMemoryStore", () => {
           "callback_attempts",
           "callback_last_error",
           "last_notified_task_status",
+          "outcome_kind",
+          "callback_retryability",
+          "callback_delivered_at",
+          "callback_next_retry_at",
+          "sync_fallback",
         ]),
       );
-      expect(delCols).not.toContain("callback_next_retry_at");
       expect(delCols).not.toContain("task_milestone_notify_count");
       const dspIndexes = (
         checkDb
@@ -1902,7 +1906,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const trigCols = (
         checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2024,7 +2028,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const prIndexes = (
         checkDb
           .prepare(
@@ -2139,7 +2143,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2753,7 +2757,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb1 = new DatabaseSync(dbPath);
       expect(
         (checkDb1.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const delCols = (
         checkDb1.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2786,7 +2790,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb2 = new DatabaseSync(dbPath);
       expect(
         (checkDb2.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const prRowCount = (
         checkDb2.prepare(`SELECT COUNT(*) AS cnt FROM bot_emitted_pr_events`).get() as {
           cnt: number;
@@ -3190,6 +3194,258 @@ describe("BotStore and BotMemoryStore", () => {
       mem.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("initializes fresh bots.sqlite at v16 with discrete delegation columns, migrates v15 idempotently, and enforces discrete-first read precedence with legacy fallback", () => {
+    // 1. Fresh DB straight to v16
+    const freshDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-fresh-v16-"));
+    try {
+      const freshStore = new BotStore({ dataDir: freshDir });
+      const freshMem = new BotMemoryStore(freshStore);
+      freshMem.close();
+
+      const freshDb = new DatabaseSync(path.join(freshStore.botsRootDir, "bots.sqlite"), {
+        readOnly: true,
+      });
+      expect(
+        (freshDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(16);
+      const colRows = freshDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+        dflt_value: string | null;
+      }>;
+      const colByName = new Map(colRows.map((c) => [c.name, c]));
+      expect(colByName.get("outcome_kind")).toMatchObject({
+        type: "TEXT",
+        notnull: 0,
+        dflt_value: null,
+      });
+      expect(colByName.get("callback_retryability")).toMatchObject({
+        type: "TEXT",
+        notnull: 0,
+        dflt_value: null,
+      });
+      expect(colByName.get("callback_delivered_at")).toMatchObject({
+        type: "TEXT",
+        notnull: 0,
+        dflt_value: null,
+      });
+      expect(colByName.get("callback_next_retry_at")).toMatchObject({
+        type: "TEXT",
+        notnull: 0,
+        dflt_value: null,
+      });
+      expect(colByName.get("sync_fallback")).toMatchObject({
+        type: "INTEGER",
+        notnull: 1,
+        dflt_value: "0",
+      });
+      freshDb.close();
+    } finally {
+      fs.rmSync(freshDir, { recursive: true, force: true });
+    }
+
+    // 2. v15 -> v16 migration backfill & double-open idempotency
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v15-v16-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      fs.mkdirSync(migStore.botsRootDir, { recursive: true });
+      const dbPath = path.join(migStore.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          caller_thread_id TEXT,
+          caller_task_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          callback_attempts INTEGER NOT NULL DEFAULT 0,
+          callback_last_error TEXT,
+          last_notified_task_status TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          task_summary, intent, mode, status, result_summary, callback_delivered,
+          callback_attempts, callback_last_error, created_at, updated_at, completed_at
+        ) VALUES
+          ('del_v15_timeout', 'ag_c', 'b1', 'Bot 1', 'thr_1', 'ag_b1', 'Long job', 'task', 'async', 'completed', 'TIMEOUT: still in progress\nTask ID: tsk_1', 1, 1, NULL, '2026-12-20T00:00:00.000Z', '2026-12-20T02:00:00.000Z', '2026-12-20T02:00:00.000Z'),
+          ('del_v15_perm', 'ag_c', 'b1', 'Bot 1', 'thr_2', 'ag_b2', 'Perm fail', 'task', 'async', 'completed', 'Done', 0, 1, '[permanent] Agent not found', '2026-12-20T00:00:00.000Z', '2026-12-20T00:05:00.000Z', '2026-12-20T00:05:00.000Z'),
+          ('del_v15_retry', 'ag_c', 'b1', 'Bot 1', 'thr_3', 'ag_b3', 'Transient', 'task', 'async', 'completed', 'Done', 0, 1, 'connection closed', '2026-12-20T00:00:00.000Z', '2026-12-20T00:05:00.000Z', '2026-12-20T00:05:00.000Z');
+        PRAGMA user_version = 15;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(migStore);
+      expect(mem1.getDelegation("del_v15_timeout")?.outcomeKind).toBe("timeout");
+      expect(mem1.getDelegation("del_v15_perm")?.callbackRetryability).toBe("permanent");
+      expect(mem1.getDelegation("del_v15_retry")?.callbackRetryability).toBeNull();
+      expect(mem1.getDelegation("del_v15_timeout")?.syncFallback).toBe(false);
+      // listUndeliveredTerminalDelegations excludes permanent backfilled row
+      expect(
+        mem1
+          .listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 20 })
+          .map((d) => d.delegationId),
+      ).toEqual(["del_v15_retry"]);
+      mem1.close();
+
+      // Re-open (2nd pass) -> idempotent
+      const mem2 = new BotMemoryStore(new BotStore({ dataDir: migDir }));
+      expect(mem2.getDelegation("del_v15_timeout")?.outcomeKind).toBe("timeout");
+      expect(mem2.getDelegation("del_v15_perm")?.callbackRetryability).toBe("permanent");
+      expect(mem2.getDelegation("del_v15_retry")?.callbackRetryability).toBeNull();
+
+      // Discrete callback_retryability takes precedence over legacy prefix; legacy prefix fallback still works when retryability IS NULL
+      mem2.createDelegation({
+        delegationId: "del_disc_perm",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: null,
+        botId: "b1",
+        botName: "Bot 1",
+        botThreadId: "thr_dp",
+        botAgentId: "ag_dp",
+        actorMemberId: "alice",
+        taskSummary: "Discrete permanent without prefix",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "Done",
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "Agent not found",
+        callbackRetryability: "permanent",
+        createdAt: "2026-12-20T01:00:00.000Z",
+        updatedAt: "2026-12-20T01:01:00.000Z",
+        completedAt: "2026-12-20T01:01:00.000Z",
+      });
+      mem2.createDelegation({
+        delegationId: "del_legacy_perm_null_col",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: null,
+        botId: "b1",
+        botName: "Bot 1",
+        botThreadId: "thr_lp",
+        botAgentId: "ag_lp",
+        actorMemberId: "alice",
+        taskSummary: "Legacy prefix without retryability",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "Done",
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "[permanent] Agent archived",
+        callbackRetryability: null,
+        createdAt: "2026-12-20T01:02:00.000Z",
+        updatedAt: "2026-12-20T01:03:00.000Z",
+        completedAt: "2026-12-20T01:03:00.000Z",
+      });
+      mem2.createDelegation({
+        delegationId: "del_disc_retryable_override",
+        callerAgentId: "ag_c",
+        callerWorkspaceId: null,
+        callerTitle: null,
+        botId: "b1",
+        botName: "Bot 1",
+        botThreadId: "thr_dr",
+        botAgentId: "ag_dr",
+        actorMemberId: "alice",
+        taskSummary: "Discrete retryable overrides text",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "Done",
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "[permanent] literal text but retryable",
+        callbackRetryability: "retryable",
+        createdAt: "2026-12-20T01:04:00.000Z",
+        updatedAt: "2026-12-20T01:05:00.000Z",
+        completedAt: "2026-12-20T01:05:00.000Z",
+      });
+      expect(
+        mem2
+          .listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 20 })
+          .map((d) => d.delegationId),
+      ).toEqual(["del_v15_retry", "del_disc_retryable_override"]);
+
+      // callback_delivered_at & callback_next_retry_at & sync_fallback lifecycle
+      expect(mem2.markDelegationSyncFallback("del_v15_retry")).toBe(true);
+      expect(mem2.markDelegationSyncFallback("del_v15_retry")).toBe(false);
+      expect(mem2.getDelegation("del_v15_retry")?.syncFallback).toBe(true);
+      expect(mem2.getDelegation("del_v15_retry")?.updatedAt).toBe("2026-12-20T00:05:00.000Z");
+
+      expect(mem2.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:00:00.000Z")).toBe(true);
+      expect(mem2.getDelegation("del_v15_retry")?.callbackDeliveredAt).toBe(
+        "2026-12-20T02:00:00.000Z",
+      );
+      expect(
+        mem2.releaseDelegationDeliveryForRetry("del_v15_retry", {
+          attempts: 2,
+          lastError: "socket closed",
+          retryability: "retryable",
+          nextRetryAt: "2026-12-20T02:01:00.000Z",
+          updatedAt: "2026-12-20T02:00:01.000Z",
+        }),
+      ).toBe(true);
+      const released = mem2.getDelegation("del_v15_retry")!;
+      expect(released.callbackDelivered).toBe(false);
+      expect(released.callbackDeliveredAt).toBeNull();
+      expect(released.callbackRetryability).toBe("retryable");
+      expect(released.callbackNextRetryAt).toBe("2026-12-20T02:01:00.000Z");
+
+      expect(mem2.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:01:05.000Z")).toBe(true);
+      mem2.recordDelegationDeliverySuccess("del_v15_retry", {
+        attempts: 3,
+        deliveredAt: "2026-12-20T02:01:06.000Z",
+        updatedAt: "2026-12-20T02:01:06.000Z",
+      });
+      const succeeded = mem2.getDelegation("del_v15_retry")!;
+      expect(succeeded.callbackDelivered).toBe(true);
+      expect(succeeded.callbackDeliveredAt).toBe("2026-12-20T02:01:06.000Z");
+      expect(succeeded.callbackLastError).toBeNull();
+      expect(succeeded.callbackRetryability).toBeNull();
+      expect(succeeded.callbackNextRetryAt).toBeNull();
+      mem2.close();
+
+      const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(16);
+      expect(
+        (verifyDb.prepare(`PRAGMA integrity_check`).get() as { integrity_check: string })
+          .integrity_check,
+      ).toBe("ok");
+      verifyDb.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
     }
   });
 });
