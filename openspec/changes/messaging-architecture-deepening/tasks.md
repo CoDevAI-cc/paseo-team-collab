@@ -40,7 +40,7 @@
 
 > 范围说明：独立退避定时器不纳入 PR-C，已在 PR-D 实施。
 
-## Wave 2 PR-D — `#3` Callback delivery channel 深模块 + 独立指数退避定时器（零 schema 改动，保持 `v16`）
+## Wave 2 PR-D — `#3` Callback delivery channel 深模块 + 独立指数退避定时器（已合入 `#124` / `d631ddf`，零 schema 改动，保持 `v16`）
 
 - [x] 新增 `server/callback-delivery-channel.ts`（`CallbackDeliveryChannel`），通过 `CallbackDeliveryAdapter` seam 注入生产 `createPaseoCallbackDeliveryAdapter` 与测试 `createMemoryCallbackDeliveryAdapter`
 - [x] 移除 `server/bot-delegation.ts` 中的 `PERMANENT_CALLBACK_ERROR_RE` 正则判定，内部状态机与重试调度完全依赖结构化 `retryability: "retryable" | "permanent"` 与 v16 `callback_retryability` 列（生产 adapter 仅基于 `isArchivedCallerBotThread`、缓存/刷新 `archivedAt` 快照、错误 `code` 与 HTTP `404`/`410` 返回 `permanent`）
@@ -51,6 +51,8 @@
 
 ## Wave 3+ PR-E ~ PR-G
 
-- [ ] PR-E：Turn ownership / 并发归属、`agent.turn.after` 收拢与 delegation / task 终态联动去重（含 `server/bot-scheduler.ts:982,1136,1170`、`server/bot-notifier.ts:381` 遗留 `.slice` 收拢）
-- [ ] PR-F：`#6` Thread / caller 上下文与溢出正文回读工具
-- [ ] PR-G：`#7` 指标复测（对照 `baseline.md`）、回归护栏与 OpenSpec 归档
+- [x] PR-E：`#4` 瘦身 `agent.turn.after` hook（编排逻辑下沉至独立可测模块 `server/agent-turn-after.ts`，`index.server.ts` 仅保留极薄依赖注入 adapter；零 schema 变更，保持 `v16`）
+  - [x] 核查并收拢遗留 `.slice`：`server/bot-scheduler.ts:986,1140,1174` 改走 `settleResultText(..., { surface: "triggerEventSummary" })`，`server/bot-notifier.ts:381` 改走 `settleResultText(..., { surface: "triggerRunSummary", singleLine: false })`（保留换行并在截断前脱敏）
+  - [x] 新增 `tests/agent-turn-after.test.ts`（跳过条件、步骤调用顺序、分支优先级与 `relayedAfterTurn` 门控、异常隔离与 `finally` `clearTurnMutatedTasks`、以及 `bot-scheduler` / `bot-notifier` 脱敏+截断回归）
+- [ ] PR-F：`turn-ownership` & `thread routing`（含溢出正文回读 helper 与线程/caller 上下文收拢）
+- [ ] PR-G：`ensureTaskFor*` 接口收窄、`docs/team-bots-2026-architecture.md` 统一对齐、指标复测（对照 `baseline.md`）与 OpenSpec 归档
