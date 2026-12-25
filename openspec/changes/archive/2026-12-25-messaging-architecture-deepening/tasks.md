@@ -59,9 +59,9 @@
   - [x] 收拢 3 处调用点且保留领域有意差异：`server/agent-turn-after.ts`（消除 `sourceThreadId` 与 `activeThreadId` 兜底链漂移并复用 `isChildSubagentAgent`）、`server/bot-delegation.ts`（`resolveManagedCallerContext` 复用 `resolveManagedThreadContext`、`handleBotTurnAfterInner` 复用 `isTurnStaleForRecord`；保留 `parentDel`/`pendingOpenContext`/`settledDelegationFallback`/`actorMemberId` 与 reload 兜底）、`server/bot-runtime.ts`（`handleDispatchedAgentTurnAfter` 复用 `isTurnStaleForRecord`；保留 `dispatchId` > `turnId` > `queuedBehindTurnId` > `eligible[0]` 与 `resolveDispatchCallbackThread` 拒绝回退 primary 策略）
   - [x] 新增 `tests/turn-routing.test.ts`（单元测试 + `agent-turn-after` / `bot-runtime` / `bot-delegation` 跨路径一致性回归）
   - [ ] 后续二期按需项（不在 PR-F/PR-G 扩面）：`readResultOverflow`（`server/result-overflow-store.ts:111`）当前零生产调用（仅 `tests/result-settlement.test.ts` 覆盖），留二期按需接入生产 UI/RPC
-- [ ] PR-G：`#7` `ensureTaskFor*` 接口收窄 + PR-F LOW-4 + 文档对齐（实施完成，待 PR-G 合入后执行实库指标复测与 `openspec archive`）
+- [x] PR-G：`#7` `ensureTaskFor*` 接口收窄 + PR-F LOW-4 + 文档对齐（已合入 `#127` / `b3641bc`）
   - [x] 收窄 `server/bot-task-service.ts` 三个浅接口并同步全部调用点（`server/bot-delegation.ts`、`server/bot-tools.ts`、`tests/bot-tasks-service.test.ts`）：`ensureTaskForDispatch`（9 -> 5，从 `bot_dispatches` 内部解析线程/目标/工作区/`taskId`）、`ensureTaskForDelegation`（23 -> 6 顶层，从 `bot_delegations`/`bot_threads`/`botStore` 内部解析身份与线程并移除 `onCallerTaskCreated` 改复用 `botTaskTurnMutatedHook`，分组为 `taskContent`/`taskRef`/`callerBackfill`）、`ensureTaskForHandoff`（9 -> 5 顶层，归并 `handoff` 子对象与 `targetLabel`）
-  - [x] 收口 PR-F 复审 LOW-4：`server/agent-turn-after.ts:706-707` `soundAlertHub.emitTurnStopAlert` 的 `isSubagent` 替换为 `isChildSubagentAgent(agent, snapshot.snapLabels)`（保留仅读 `snapshot.snapLabels` 语义）并补单测
+  - [x] 收口 PR-F 复审 LOW-4：`server/agent-turn-after.ts:730`（`emitTurnStopAlert` 调用位于 `:713`，`isSubagent` 行位于 `:730`）`soundAlertHub.emitTurnStopAlert` 的 `isSubagent` 替换为 `isChildSubagentAgent(agent, snapshot.snapLabels)`（保留仅读 `snapshot.snapLabels` 语义）并补单测
   - [x] 对齐过期文档：`docs/team-bots-2026-architecture.md`、`openspec/changes/messaging-architecture-deepening/design.md`、`openspec/changes/messaging-architecture-deepening/tasks.md`（标明 `readResultOverflow` 留二期与 `LEGACY_DELEGATION_*` 只读兼容兜底）
-  - [ ] 实库指标复测（对照 `baseline.md`）：本 PR 未执行实库指标复测，留待上线观察后补录
-  - [ ] `openspec archive messaging-architecture-deepening`（**暂不执行**，留待 PR-G 合入后统一归档）
+  - [x] 实库指标复测（对照 `baseline.md`）：OPS 上线后实库核验通过 — `user_version=16`、`integrity_check=ok`、`daemon.log` 就绪后 0 报错；上线后 `bot_dispatches` 摘要 `>240` 字占比从 `0/130 (0.0%)` 升至 `25/26 (96.2%，p50/p90/max=2000)`；`bot_delegations` 终态 `18/18 (100%)` 一次送达（平均 `callback_attempts=1.00`，`sync_fallback=1`，无新超时）
+  - [x] `openspec archive messaging-architecture-deepening`（本 PR 完成归档）
