@@ -721,10 +721,38 @@ describe("Batch 3b: three-part task progress model and unified rollup", () => {
         runtimeStatus: "completed",
         timestampMs: null,
       },
+      {
+        kind: "agent",
+        targetBotId: null,
+        targetId: "ag_failed_worker",
+        runtimeStatus: "failed",
+        timestampMs: Date.parse("2026-12-25T10:00:00.000Z"),
+      },
+      {
+        kind: "agent",
+        targetBotId: null,
+        targetId: "ag_other_worker",
+        runtimeStatus: "completed",
+        timestampMs: Date.parse("2026-12-25T10:05:00.000Z"),
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-d",
+        runtimeStatus: "failed",
+        timestampMs: null,
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-d",
+        runtimeStatus: "completed",
+        timestampMs: Date.parse("2026-12-25T10:05:00.000Z"),
+      },
     ]);
     expect(supersededIdx.has(0)).toBe(true); // bot-a later completed
     expect(supersededIdx.has(1)).toBe(false); // bot-b never completed
     expect(supersededIdx.has(3)).toBe(false); // both null timestamps -> keep active
+    expect(supersededIdx.has(5)).toBe(false); // same kind, no targetBotId, different targetId -> keep active
+    expect(supersededIdx.has(7)).toBe(false); // asymmetric missing fail timestamp -> keep active
 
     // 3. computeTaskProgress suppresses failures on terminal tasks & superseded links
     const doneWithFailedLink = computeTaskProgress({

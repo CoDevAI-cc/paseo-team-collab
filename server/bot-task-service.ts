@@ -2317,6 +2317,7 @@ export class BotTaskService {
         const execCandidates: Array<{
           kind: BotTaskLink["kind"];
           targetBotId: string | null;
+          targetId: string;
           runtimeStatus: BotTaskLinkRuntimeStatus;
           timestampMs: number | null;
         }> = [];
@@ -2414,6 +2415,7 @@ export class BotTaskService {
           execCandidates.push({
             kind: link.kind,
             targetBotId: linkTargetBotId,
+            targetId: link.targetId,
             runtimeStatus: rt,
             timestampMs: resolveExecLinkTimestampMs({
               lastTerminalAt: linkTerminalIso,
@@ -2557,7 +2559,7 @@ export class BotTaskService {
     const seenOpenspecKeys = new Set<string>();
     const childTaskIds = new Set<string>();
     for (const row of subtreeRows) {
-      if (row.taskId !== params.rootTask.taskId) {
+      if (row.parentTaskId === params.rootTask.taskId) {
         childTaskIds.add(row.taskId);
       }
     }
@@ -2889,7 +2891,6 @@ export class BotTaskService {
             delegation?.callbackLastError ??
             delegation?.resultSummary ??
             dispatch?.resultSummary ??
-            delegation?.verdict ??
             null;
 
           if (live) {
@@ -2983,7 +2984,7 @@ export class BotTaskService {
             if (!linkTargetBotId && del.botId) linkTargetBotId = del.botId;
             startedAtIso = del.createdAt;
             lastActivityIso = del.updatedAt;
-            rawFailureReason = del.callbackLastError ?? del.resultSummary ?? del.verdict ?? null;
+            rawFailureReason = del.callbackLastError ?? del.resultSummary ?? null;
             if (
               del.status === "running" ||
               del.status === "waiting_permission" ||
@@ -3081,6 +3082,7 @@ export class BotTaskService {
         execLinkSummaries.map((item) => ({
           kind: item.kind,
           targetBotId: item.targetBotId,
+          targetId: item.targetId,
           runtimeStatus: item.runtimeStatus,
           timestampMs: resolveExecLinkTimestampMs({
             lastTerminalAt: item.lastTerminalAt,

@@ -6239,7 +6239,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-sort-hint"),
       ).toHaveLength(0);
 
-      // Expand supersededTask -> History collapsed by default, expanding reveals superseded failure
+      // Expand supersededTask -> History & Tech Details collapsed by default; expanding History reveals superseded failure
       await act(async () => {
         panelRenderer.root
           .find(
@@ -6249,6 +6249,14 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
           .props.onPress();
       });
       await flushUi();
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-tech-toggle-tsk_ui_superseded"),
+      ).toHaveLength(1);
+      expect(
+        panelRenderer.root.findAll(
+          (n) => n.props?.testID === "bot-task-detail-tech-tsk_ui_superseded",
+        ),
+      ).toHaveLength(0);
       expect(
         findAllByTestIdUnique(panelRenderer.root, "bot-task-history-toggle-tsk_ui_superseded"),
       ).toHaveLength(1);

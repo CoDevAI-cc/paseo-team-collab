@@ -2814,25 +2814,29 @@ export function BotTasksPanel({
             </Pressable>
             {isHistoryExpanded ? (
               <View style={styles.detailListGap}>
-                {supersededExecLinks.map((link) => (
-                  <View
-                    key={`hist-link:${link.linkId}`}
-                    style={[
-                      styles.noteRow,
-                      { backgroundColor: withColorAlpha(theme.colors.surface0, 0.68) },
-                    ]}
-                  >
-                    <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foregroundMuted }}>
-                      {`${link.label ?? link.targetId} · ${link.runtimeStatus}`}
-                      {link.failureReason
-                        ? ` · ${t("bots.tasksFailureReasonPrefix", { reason: link.failureReason })}`
-                        : ""}
-                    </Text>
-                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                      {t("bots.tasksHistorySupersededTag")}
-                    </Text>
-                  </View>
-                ))}
+                {supersededExecLinks.map((link) => {
+                  const linkStatusKey = getAnyBotOrTaskStatusLabelKey(link.runtimeStatus);
+                  const linkStatusLabel = linkStatusKey ? t(linkStatusKey) : link.runtimeStatus;
+                  return (
+                    <View
+                      key={`hist-link:${link.linkId}`}
+                      style={[
+                        styles.noteRow,
+                        { backgroundColor: withColorAlpha(theme.colors.surface0, 0.68) },
+                      ]}
+                    >
+                      <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foregroundMuted }}>
+                        {`${link.label ?? link.targetId} · ${linkStatusLabel}`}
+                        {link.failureReason
+                          ? ` · ${t("bots.tasksFailureReasonPrefix", { reason: link.failureReason })}`
+                          : ""}
+                      </Text>
+                      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                        {t("bots.tasksHistorySupersededTag")}
+                      </Text>
+                    </View>
+                  );
+                })}
                 {supersededInboundRuns.length > 0
                   ? renderDelegationRunList(
                       supersededInboundRuns,
@@ -2880,7 +2884,6 @@ export function BotTasksPanel({
 
         {/* Collapsible Technical Details (internal IDs, secondary executors, depth limit, delegation runs) */}
         <View
-          testID={`bot-task-detail-tech-${task.taskId}`}
           style={[
             styles.detailSection,
             styles.detailSectionSeparated,
@@ -2910,7 +2913,7 @@ export function BotTasksPanel({
             </Text>
           </Pressable>
           {isTechExpanded ? (
-            <View style={styles.detailListGap}>
+            <View testID={`bot-task-detail-tech-${task.taskId}`} style={styles.detailListGap}>
               <View style={styles.chipLineRow}>
                 <View
                   style={[

@@ -1508,8 +1508,17 @@ export function compactBotTaskFailureReason(
 export interface BotTaskExecLinkSupersedeInput {
   readonly kind: BotTaskLinkKind;
   readonly targetBotId?: string | null;
+  readonly targetId?: string | null;
   readonly runtimeStatus: BotTaskLinkRuntimeStatus;
   readonly timestampMs?: number | null;
+}
+
+function resolveExecLinkScopeKey(link: BotTaskExecLinkSupersedeInput): string {
+  const cleanTargetBotId = link.targetBotId?.trim() || "";
+  if (cleanTargetBotId) return `bot:${cleanTargetBotId}`;
+  const cleanTargetId = link.targetId?.trim() || "";
+  if (cleanTargetId) return `target:${link.kind}:${cleanTargetId}`;
+  return `kind:${link.kind}`;
 }
 
 function parseOptionalIsoMs(iso: string | null | undefined): number | null {
@@ -1536,8 +1545,8 @@ export function resolveExecLinkTimestampMs(input: {
 
 /**
  * Returns indices of failed execution links superseded by a later `completed` link
- * for the same task and matching scope (`targetBotId` when present, otherwise `kind`).
- * When both timestamps are absent, conservatively keeps the failure active.
+ * for the same task and matching scope (`targetBotId` -> `targetId` -> `kind`).
+ * When either timestamp is absent, conservatively keeps the failure active.
  */
 export function computeSupersededFailedLinkIndices(
   links: readonly BotTaskExecLinkSupersedeInput[],
@@ -1547,8 +1556,7 @@ export function computeSupersededFailedLinkIndices(
 
   links.forEach((link, index) => {
     if (link.runtimeStatus !== "completed") return;
-    const cleanTargetBotId = link.targetBotId?.trim() || "";
-    const scopeKey = cleanTargetBotId ? `bot:${cleanTargetBotId}` : `kind:${link.kind}`;
+    const scopeKey = resolveExecLinkScopeKey(link);
     const ms =
       typeof link.timestampMs === "number" && Number.isFinite(link.timestampMs)
         ? link.timestampMs
@@ -1564,19 +1572,14 @@ export function computeSupersededFailedLinkIndices(
 
   links.forEach((link, index) => {
     if (!isBotTaskLinkFailureRuntimeStatus(link.runtimeStatus)) return;
-    const cleanTargetBotId = link.targetBotId?.trim() || "";
-    const scopeKey = cleanTargetBotId ? `bot:${cleanTargetBotId}` : `kind:${link.kind}`;
+    const scopeKey = resolveExecLinkScopeKey(link);
     const bestSuccess = latestSuccessByScope.get(scopeKey);
     if (!bestSuccess) return;
     const failMs =
       typeof link.timestampMs === "number" && Number.isFinite(link.timestampMs)
         ? link.timestampMs
         : null;
-    if (bestSuccess.ms === null) {
-      return;
-    }
-    if (failMs === null) {
-      superseded.add(index);
+    if (bestSuccess.ms === null || failMs === null) {
       return;
     }
     if (bestSuccess.ms > failMs || (bestSuccess.ms === failMs && bestSuccess.index > index)) {
@@ -1597,6 +1600,7 @@ export function markSupersededFailedDelegationRuns(
   const supersedeInputs: BotTaskExecLinkSupersedeInput[] = runs.map((run) => ({
     kind: "delegation",
     targetBotId: run.botId,
+    targetId: run.botAgentId,
     runtimeStatus: run.status,
     timestampMs: resolveExecLinkTimestampMs({
       completedAt: run.completedAt,
@@ -1608,7 +1612,7 @@ export function markSupersededFailedDelegationRuns(
   return runs.map((run, idx) => {
     const isFailed = isBotTaskLinkFailureRuntimeStatus(run.status);
     const failureReason = isFailed
-      ? compactBotTaskFailureReason(run.callbackLastError ?? run.resultSummary ?? run.verdict)
+      ? compactBotTaskFailureReason(run.callbackLastError ?? run.resultSummary)
       : null;
     return {
       ...run,
