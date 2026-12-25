@@ -7,7 +7,6 @@ import {
   isManagedBotDirectory,
   isManagedBotMetadata,
   parseAgentRoutingMetadata,
-  parseManagedBotMetadata,
   parseWorkspaceSoundOverrideMetadata,
   resolveEffectiveAgentTitle,
   type BotDefinition,
@@ -44,6 +43,7 @@ import {
 import type { SecretStore } from "./secret-store.js";
 import type { SoundAlertHub } from "./sound-alert-hub.js";
 import type { TriageMonitor } from "./triage-monitor.js";
+import { isChildSubagentAgent, resolveManagedThreadContext } from "./turn-routing.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 export type AgentTurnAfterPayload = PluginHookPayload<"agent.turn.after">;
@@ -182,8 +182,8 @@ interface AgentTurnAfterOwnership {
   branch: string | null;
   workspaceRemoteUrls: string[];
   isManagedBotAfter: boolean;
-  managedBotMeta: ReturnType<typeof parseManagedBotMetadata>;
-  threadByAgentAfter: ReturnType<BotMemoryStore["getThreadByAgentId"]>;
+  managedThread: ReturnType<BotMemoryStore["getThreadByAgentId"]>;
+  managedThreadId: string | null;
   managedBot: BotDefinition | null;
 }
 
@@ -330,14 +330,18 @@ async function resolveOwnershipAndGitContext(params: {
   );
 
   const isManagedBotAfter = isManagedBot || isManagedBotMetadata(snapshot.snapMetadata);
-  const managedBotMeta = isManagedBotAfter
-    ? parseManagedBotMetadata(snapshot.snapMetadata ?? agent.metadata)
+  const managedThreadContext = isManagedBotAfter
+    ? resolveManagedThreadContext({
+        agentId: agent.id,
+        metadata: snapshot.snapMetadata ?? agent.metadata,
+        getThreadByAgentId: (id) => deps.botMemoryStore.getThreadByAgentId(id),
+        getThread: (id) => deps.botMemoryStore.getThread(id),
+        listThreadsForBot: (id) => deps.botMemoryStore.listThreads(id),
+      })
+    : { thread: null, threadId: null, botId: null };
+  const managedBot = managedThreadContext.botId
+    ? deps.botStore.getBot(managedThreadContext.botId)
     : null;
-  const threadByAgentAfter = isManagedBotAfter
-    ? deps.botMemoryStore.getThreadByAgentId(agent.id)
-    : null;
-  const resolvedAfterBotId = managedBotMeta?.botId ?? threadByAgentAfter?.botId ?? null;
-  const managedBot = resolvedAfterBotId ? deps.botStore.getBot(resolvedAfterBotId) : null;
 
   let effectiveOwner = owner;
   let effectiveWorkspaceId = workspaceId ?? agent.workspaceId;
@@ -384,8 +388,8 @@ async function resolveOwnershipAndGitContext(params: {
     branch,
     workspaceRemoteUrls,
     isManagedBotAfter,
-    managedBotMeta,
-    threadByAgentAfter,
+    managedThread: managedThreadContext.thread,
+    managedThreadId: managedThreadContext.threadId,
     managedBot,
   };
 }
@@ -471,15 +475,12 @@ async function evaluateCircuitBreakerAndRelay(params: {
 
   const afterLabelsRelay =
     snapshot.snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
-  const isChildRelay = Boolean(
-    agent.parentAgentId?.trim() || afterLabelsRelay?.["paseo.parent-agent-id"]?.trim(),
-  );
+  const isChildRelay = isChildSubagentAgent(agent, afterLabelsRelay);
   if (ownership.managedBot && !isChildRelay) {
     const relayRes = await deps.botRuntime
       .rolloverThreadForProviderRelay({
         botId: ownership.managedBot.id,
-        sourceThreadId:
-          ownership.threadByAgentAfter?.threadId ?? ownership.managedBotMeta?.threadId ?? null,
+        sourceThreadId: ownership.managedThreadId,
         sourceAgentId: agent.id,
         failedProvider: effectiveRoutingProvider,
         reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
@@ -554,16 +555,9 @@ async function settleManagedBotTurnAfter(params: {
 
   const afterLabels =
     snapshot.snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
-  const isChildSubagent = Boolean(
-    agent.parentAgentId?.trim() || afterLabels?.["paseo.parent-agent-id"]?.trim(),
-  );
+  const isChildSubagent = isChildSubagentAgent(agent, afterLabels);
   if (!isChildSubagent) {
-    const activeThreadId =
-      ownership.threadByAgentAfter?.threadId ??
-      ownership.managedBotMeta?.threadId ??
-      deps.botMemoryStore.listThreads(managedBot.id).find((t) => t.agentId === agent.id)
-        ?.threadId ??
-      null;
+    const activeThreadId = ownership.managedThreadId;
     if (activeThreadId) {
       try {
         deps.botMemoryStore.recordThreadTurnCompletion(activeThreadId, {

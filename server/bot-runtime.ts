@@ -88,6 +88,7 @@ import {
   type RoutingFailoverManager,
 } from "./routing-failover.js";
 import type { SecretStore } from "./secret-store.js";
+import { isTurnStaleForRecord } from "./turn-routing.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -8231,13 +8232,12 @@ export class BotRuntime {
           if (
             !d.turnId &&
             d.action === "send" &&
-            typeof params.turnStartedAtMs === "number" &&
-            Number.isFinite(params.turnStartedAtMs)
+            isTurnStaleForRecord({
+              turnStartedAtMs: params.turnStartedAtMs,
+              recordCreatedAt: d.createdAt,
+            })
           ) {
-            const createdMs = Date.parse(d.createdAt);
-            if (Number.isFinite(createdMs) && params.turnStartedAtMs < createdMs) {
-              return false;
-            }
+            return false;
           }
           return true;
         });

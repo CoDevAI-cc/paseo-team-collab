@@ -51,8 +51,12 @@
 
 ## Wave 3+ PR-E ~ PR-G
 
-- [x] PR-E：`#4` 瘦身 `agent.turn.after` hook（编排逻辑下沉至独立可测模块 `server/agent-turn-after.ts`，`index.server.ts` 仅保留极薄依赖注入 adapter；零 schema 变更，保持 `v16`）
+- [x] PR-E：`#4` 瘦身 `agent.turn.after` hook（已合入 `#125` / `2b6b30e`；编排逻辑下沉至独立可测模块 `server/agent-turn-after.ts`，`index.server.ts` 仅保留极薄依赖注入 adapter；零 schema 变更，保持 `v16`）
   - [x] 核查并收拢遗留 `.slice`：`server/bot-scheduler.ts:986,1140,1174` 改走 `settleResultText(..., { surface: "triggerEventSummary" })`，`server/bot-notifier.ts:381` 改走 `settleResultText(..., { surface: "triggerRunSummary", singleLine: false })`（保留换行并在截断前脱敏）
   - [x] 新增 `tests/agent-turn-after.test.ts`（跳过条件、步骤调用顺序、分支优先级与 `relayedAfterTurn` 门控、异常隔离与 `finally` `clearTurnMutatedTasks`、以及 `bot-scheduler` / `bot-notifier` 脱敏+截断回归）
-- [ ] PR-F：`turn-ownership` & `thread routing`（含溢出正文回读 helper 与线程/caller 上下文收拢）
+- [x] PR-F：`#6` 收窄版 — 统一真漂移的 `turn-ownership` 身份解析与 stale-turn 守卫（零 schema 变更，保持 `v16`）
+  - [x] 新增纯模块 `server/turn-routing.ts`（零 `node:*`、依赖注入 lookup）：`resolveManagedThreadContext`、`isTurnStaleForRecord`、`isChildSubagentAgent`
+  - [x] 收拢 3 处调用点且保留领域有意差异：`server/agent-turn-after.ts`（消除 `sourceThreadId` 与 `activeThreadId` 兜底链漂移并复用 `isChildSubagentAgent`）、`server/bot-delegation.ts`（`resolveManagedCallerContext` 复用 `resolveManagedThreadContext`、`handleBotTurnAfterInner` 复用 `isTurnStaleForRecord`；保留 `parentDel`/`pendingOpenContext`/`settledDelegationFallback`/`actorMemberId` 与 reload 兜底）、`server/bot-runtime.ts`（`handleDispatchedAgentTurnAfter` 复用 `isTurnStaleForRecord`；保留 `dispatchId` > `turnId` > `queuedBehindTurnId` > `eligible[0]` 与 `resolveDispatchCallbackThread` 拒绝回退 primary 策略）
+  - [x] 新增 `tests/turn-routing.test.ts`（单元测试 + `agent-turn-after` / `bot-runtime` / `bot-delegation` 跨路径一致性回归）
+  - [ ] 后续按需项（不在 PR-F 扩面）：`readResultOverflow`（`server/result-overflow-store.ts:111`）当前零生产调用（仅 `tests/result-settlement.test.ts` 覆盖），暂不新增生产 UI/RPC
 - [ ] PR-G：`ensureTaskFor*` 接口收窄、`docs/team-bots-2026-architecture.md` 统一对齐、指标复测（对照 `baseline.md`）与 OpenSpec 归档
