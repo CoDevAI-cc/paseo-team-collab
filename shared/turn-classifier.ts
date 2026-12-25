@@ -98,6 +98,8 @@ export function redactSecrets(raw: string): string {
     );
 }
 
+export const TURN_PREVIEW_LIMIT = 240;
+
 export function truncateCodePoints(text: string, maxCodePoints: number): string {
   const chars = Array.from(text);
   if (chars.length <= maxCodePoints) {
@@ -1616,7 +1618,9 @@ export function extractTurnArtifacts(
     promptPreview: sanitizeTextPreview(latestUserText, 100),
     promptExtractText: sanitizeTextPreview(latestUserText, 400),
     assistantText: finalAssistantText,
-    resultSummary: sanitizeTextPreview(finalAssistantText, 240, { stripMarkdown: true }),
+    resultSummary: sanitizeTextPreview(finalAssistantText, TURN_PREVIEW_LIMIT, {
+      stripMarkdown: true,
+    }),
     changedFiles,
     toolCallCount,
     hasAssistantMessage: assistantTexts.length > 0,
