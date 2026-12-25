@@ -17,19 +17,19 @@
 
 ```mermaid
 flowchart LR
-  A["PR-A: #1 Result-settlement pipeline (v15)"] --> B["PR-B: #2 Callback outbox (v15 -> v16)"]
-  A --> C["PR-C: #3 Turn ownership"]
-  B --> D["PR-D: #4 Wake-up & retry unification"]
+  A["PR-A: #1 Result-settlement pipeline (v15)"] --> B["PR-B: #5 Discrete delegation state + obs cols (v15 -> v16)"]
+  B --> C["PR-C: #2 Callback outbox & backoff timers"]
+  A --> D["PR-D: #3 Turn ownership & #4 Wake-up"]
   C --> D
-  D --> E["PR-E: #5 Delegation/task terminal dedup"]
+  D --> E["PR-E: Terminal dedup & remaining slices"]
   A --> F["PR-F: #6 Overflow read helper & context"]
   E --> G["PR-G: #7 Metrics & archive"]
   F --> G
 ```
 
-- **#1 Result-settlement（PR-A）**：零 schema 变更，先收敛正文优先级、脱敏顺序、长度上限与溢出指针。
-- **#2 Callback outbox（PR-B）**：高危节点，涉及 `bots.sqlite` `v15 -> v16` 实库迁移，合入前必须停下由人工确认并先备份实库。
-- **#3 ~ #7（PR-C ~ PR-G）**：基于 `#1` 统一结算产物与 `#2` 持久化投递表逐步收拢并发归属、重试退避、终态联动与回读工具。
+- **#1 Result-settlement（PR-A，Wave 1 已合入）**：零 schema 变更，先收敛正文优先级、脱敏顺序、长度上限与溢出指针。
+- **#5 Discrete delegation state + 观测列一次性升 v16（PR-B，Wave 2）**：高危实库迁移节点。一次性在 `bot_delegations` 增补 `outcome_kind`、`callback_retryability`、`callback_delivered_at`、`callback_next_retry_at`、`sync_fallback` 5 列，将 `TIMEOUT:` 与 `[permanent]` 字符串前缀协议切换为离散列（保留发版 1 周后删除的只读兜底），并同步落盘 `callback_delivered_at`、`callback_next_retry_at`、`sync_fallback`，不提前搬迁 `claim*` 或独立退避定时器。合入前必须停下由人工确认并先备份实库。
+- **PR-C ~ PR-G（Wave 3+）**：复用 v16 离散列与观测列继续搬迁 `claim*` / 退避定时器、收拢并发归属与遗留截断、补齐溢出回读与指标复测。
 
 ## 3. PR-A 深模块设计：`result-settlement`
 
@@ -88,6 +88,5 @@ flowchart LR
 
 ## 4. 向后兼容性与回滚方式
 
-- **零 schema 变更**：`bots.sqlite` `user_version` 维持 `15`；`usage.sqlite` 表结构与 `turn_events.result_summary`（240 纯文本预览）不变。
-- **兼容历史记录**：既有 `bot_delegations` 中末尾为 `...[truncated]` 的旧记录仍可正常读取展示，不会触发指针解析报错。
-- **回滚方式**：本 PR 无数据库迁移、无设置字段变化，直接 `git revert` 对应提交即可完整回滚。已生成的 `bots/result-overflow/*.md` 均为脱敏文本，留在磁盘不影响旧版代码运行（可按需清理）。
+- **PR-A（Wave 1）零 schema 变更**：`bots.sqlite` `user_version` 维持 `15`；`usage.sqlite` 表结构与 `turn_events.result_summary`（240 纯文本预览）不变；既有 `bot_delegations` 末尾为 `...[truncated]` 的旧记录仍可正常读取。
+- **PR-B（Wave 2）`v15 -> v16` 增量加列与过渡兜底**：`bot_delegations` 仅通过幂等 `ALTER TABLE ADD COLUMN` 增补 5 列并在事务内仅对目标列为 `NULL` 的历史前缀行回填，不破坏现有列与历史数据；读路径与 SQL 优先读离散列并保留发版 1 周后删除的只读兼容兜底。合入前需人工确认并备份 `bots/bots.sqlite*`；若需紧急回滚，直接用备份恢复实库并 `git revert` PR-B。

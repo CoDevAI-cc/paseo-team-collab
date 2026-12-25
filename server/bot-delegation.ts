@@ -24,6 +24,7 @@ import {
   canBotDelegateToTarget,
   canMemberViewBot,
   isBotTaskActiveStatus,
+  isDelegationPermanentCallbackFailure,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isPrimaryPersonalBotDefaultDelegateScope,
@@ -51,8 +52,10 @@ import {
   type AuditActorSource,
   type BotAttachmentRole,
   type BotDefinition,
+  type BotDelegationCallbackRetryability,
   type BotDelegationIntent,
   type BotDelegationMode,
+  type BotDelegationOutcomeKind,
   type BotDelegationRecord,
   type BotDelegationStatus,
   type BotDelegationThreadMode,
@@ -144,7 +147,6 @@ const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
 const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
 const PERMANENT_CALLBACK_ERROR_RE =
   /\b(?:(?:unknown|invalid)\s+agent(?:\s+id)?|agent_not_found|(?:agent|thread)(?:\s+(?:['"`][^\s'"`]+['"`]|(?=[a-z0-9_.:-]*[\d_-])[a-z0-9_.:-]+))?\s+(?:(?:is|was|has\s+been)\s+)?(?:not\s+found|does\s+not\s+exist|archived|deleted))\b/i;
-const PERMANENT_ERROR_PREFIX = "[permanent] ";
 const DELEGATION_SUSPEND_STALL_TTL_MS = 45 * 60_000;
 const DELEGATION_MAX_LIFETIME_MS = 2 * 60 * 60_000;
 const DELEGATION_MILESTONE_STATUSES = new Set<string>(["waiting", "blocked", "done"]);
@@ -671,15 +673,28 @@ export class BotDelegationCoordinator {
       if (sendRes.ok) {
         this.memoryStore.recordDelegationDeliverySuccess(latest.delegationId, {
           attempts: nextAttempts,
+          deliveredAt: nowIso,
           updatedAt: nowIso,
         });
         return true;
       }
 
       const errorReason = sendRes.reason.slice(0, 500);
-      const persistedError = sendRes.retryable
-        ? errorReason
-        : `${PERMANENT_ERROR_PREFIX}${errorReason}`.slice(0, 500);
+      const retryability: BotDelegationCallbackRetryability = sendRes.retryable
+        ? "retryable"
+        : "permanent";
+      const parsedNowMs = Date.parse(nowIso);
+      const nextRetryAt =
+        sendRes.retryable &&
+        nextAttempts < MAX_CALLBACK_DELIVERY_ATTEMPTS &&
+        Number.isFinite(parsedNowMs)
+          ? new Date(
+              parsedNowMs +
+                CALLBACK_RETRY_BACKOFF_MS[
+                  Math.min(nextAttempts - 1, CALLBACK_RETRY_BACKOFF_MS.length - 1)
+                ],
+            ).toISOString()
+          : null;
       console.warn(
         `[TeamCollab] Delegation callback delivery failed (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable}): ${errorReason}`,
       );
@@ -693,7 +708,7 @@ export class BotDelegationCoordinator {
           action: "bot.delegation.callback_failed",
           riskLevel: "medium",
           summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
-          detail: persistedError,
+          detail: errorReason,
         });
       } else {
         try {
@@ -707,7 +722,7 @@ export class BotDelegationCoordinator {
             targetOwnerName: latest.botName,
             agentId: latest.callerAgentId,
             summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
-            detail: persistedError,
+            detail: errorReason,
           });
         } catch {
           // Ignore ledger audit failure
@@ -716,7 +731,9 @@ export class BotDelegationCoordinator {
 
       this.memoryStore.releaseDelegationDeliveryForRetry(latest.delegationId, {
         attempts: nextAttempts,
-        lastError: persistedError,
+        lastError: errorReason,
+        retryability,
+        nextRetryAt,
         updatedAt: nowIso,
       });
       if (
@@ -787,7 +804,7 @@ export class BotDelegationCoordinator {
       if (this.inFlightCallbackDeliveries.has(del.delegationId)) {
         continue;
       }
-      if (del.callbackLastError?.startsWith(PERMANENT_ERROR_PREFIX)) {
+      if (isDelegationPermanentCallbackFailure(del)) {
         continue;
       }
       const attempts = del.callbackAttempts ?? 0;
@@ -2232,6 +2249,7 @@ export class BotDelegationCoordinator {
         }
 
         if (outcome.kind === "paused") {
+          this.memoryStore.markDelegationSyncFallback(delegationId);
           const reasonLabel =
             outcome.status === "waiting_permission"
               ? "waiting for user approval"
@@ -2256,6 +2274,7 @@ export class BotDelegationCoordinator {
           };
         }
 
+        this.memoryStore.markDelegationSyncFallback(delegationId);
         return {
           text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).${reparentSuffix}`,
           structuredContent: {
@@ -2965,11 +2984,13 @@ export class BotDelegationCoordinator {
     summary: string,
     nowIso: string,
     paseo: PaseoApi,
+    outcomeKind: BotDelegationOutcomeKind | null = null,
   ): Promise<void> {
     this.memoryStore.updateDelegationStatus(del.delegationId, {
       status,
       verdict: null,
       resultSummary: summary,
+      outcomeKind,
       completedAt: nowIso,
       updatedAt: nowIso,
     });
@@ -2990,7 +3011,14 @@ export class BotDelegationCoordinator {
       });
       return;
     }
-    await this.deliverTerminalDelegationCallback(del, status, null, summary, nowIso, paseo);
+    await this.deliverTerminalDelegationCallback(
+      { ...del, status, outcomeKind, resultSummary: summary },
+      status,
+      null,
+      summary,
+      nowIso,
+      paseo,
+    );
   }
 
   async sweepActiveDelegations(
@@ -3170,7 +3198,7 @@ export class BotDelegationCoordinator {
 
         if (Number.isFinite(createdMs) && nowMs - createdMs >= DELEGATION_MAX_LIFETIME_MS) {
           const lines = [
-            "TIMEOUT: still in progress",
+            "Delegation timed out while still in progress.",
             `Task ID: ${del.taskId ?? "(none)"}`,
             "Delegation exceeded the 2-hour max wait window while work may still be running.",
             "后续 waiting/blocked/done 进展将以 [Bot Task Update] 回传。",
@@ -3184,6 +3212,7 @@ export class BotDelegationCoordinator {
             this.settleDelegationSummary(lines.join("\n"), del.delegationId).text,
             nowIso,
             paseo,
+            "timeout",
           );
           settled += 1;
           continue;

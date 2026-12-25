@@ -38,6 +38,7 @@ import {
   isBotTaskTerminalStatus,
   isBotThreadPlaceholderTitle,
   isBotWithinQuietHours,
+  isDelegationTimeoutOutcome,
   isInternalBotAgentRecord,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
@@ -7640,10 +7641,7 @@ export class BotTaskService {
   }): string | null {
     const { delegation, resultSummary } = params;
     if (delegation.status !== "completed") return null;
-    if (
-      delegation.resultSummary?.startsWith("TIMEOUT: still in progress") ||
-      resultSummary?.startsWith("TIMEOUT: still in progress")
-    ) {
+    if (isDelegationTimeoutOutcome(delegation, resultSummary)) {
       return null;
     }
     const callerTaskId = delegation.callerTaskId?.trim() || null;
@@ -7689,10 +7687,7 @@ export class BotTaskService {
     if (delegation.status !== "completed") {
       return { addedPrUrls: [], prLinkReminder: null };
     }
-    if (
-      delegation.resultSummary?.startsWith("TIMEOUT: still in progress") ||
-      resultSummary?.startsWith("TIMEOUT: still in progress")
-    ) {
+    if (isDelegationTimeoutOutcome(delegation, resultSummary)) {
       return { addedPrUrls: [], prLinkReminder: null };
     }
     const nowIso = params.nowIso?.trim() || new Date().toISOString();
@@ -7768,7 +7763,7 @@ export class BotTaskService {
     if (!taskId) {
       return { completed: false, taskId: null, reason: "missing_task_id" };
     }
-    if (delegation.resultSummary?.startsWith("TIMEOUT: still in progress")) {
+    if (isDelegationTimeoutOutcome(delegation)) {
       return { completed: false, taskId, reason: "timeout_summary" };
     }
     const effectiveVerdict =

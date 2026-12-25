@@ -292,11 +292,11 @@ describe("result-settlement pipeline", () => {
     });
 
     try {
-      // Zero schema changes: user_version stays 15
+      // PR-A adds no overflow_path column; PR-B upgraded schema to v16
       const db = new DatabaseSync(memoryStore.dbPath, { readOnly: true });
       const userVersion = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(userVersion).toBe(15);
+      expect(userVersion).toBe(16);
       const delegationCols = (
         db.prepare("PRAGMA table_info(bot_delegations)").all() as Array<{ name: string }>
       ).map((c) => c.name);
