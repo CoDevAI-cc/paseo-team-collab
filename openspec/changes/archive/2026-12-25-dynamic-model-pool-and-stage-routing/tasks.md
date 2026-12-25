@@ -47,4 +47,4 @@
   - 区块 ③ 顶部实时路由试算预览条（250ms 防抖 + 单调 `requestSeqRef` 防乱序、草稿态即时试算、候选过滤轨迹展开）。
 - [x] 更新 `client/locales/en.json` 与 `client/locales/zh-CN.json`（清除旧厂商模型示例文案，遵循 `useTeamCollabTranslation()`），并更新 `preview/showcase.ts` 脱敏示例数据。
 - [x] 新增前端与契约测试（`tests/model-routing-settings-ui.test.tsx`），运行 `npm run check:agent` 与 `npm run preview:verify`（280px 窄屏深浅色 + Workbench，0 console error）。
-- [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`（已完成），待独立复审 `APPROVE` 后执行 `openspec archive dynamic-model-pool-and-stage-routing`。
+- [x] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`（已完成），已通过独立异构复审 `b00dc093` `APPROVE` 并执行 `openspec archive dynamic-model-pool-and-stage-routing`。
