@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
-import path from "node:path";
 import type {
   PluginHookContext,
   PluginHookResult,
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
 import {
+  applyGiteaShimToEnv,
   DEFAULT_GITEA_STRICT_HOST,
   formatGitLeaseResultAuthPrompt,
   mapLatestGitLeaseStatusCode,
@@ -61,7 +61,12 @@ import {
   type ApplyBlueprintForBotResult,
   type PreviewBlueprintForBotResult,
 } from "./hub-blueprint-sync.js";
-import type { GitLeaseResult, HubLeaseBroker, HubLeaseResult } from "./hub-lease-broker.js";
+import {
+  DEFAULT_GIT_LEASE_TTL_SEC,
+  type GitLeaseResult,
+  type HubLeaseBroker,
+  type HubLeaseResult,
+} from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import {
   appendToolCallBudgetSystemPrompt,
@@ -83,12 +88,14 @@ import {
   type RoutingFailoverManager,
 } from "./routing-failover.js";
 import type { SecretStore } from "./secret-store.js";
+import { isTurnStaleForRecord } from "./turn-routing.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { isManagedBotDirectory, normalizeHubBaseUrl } from "../shared/bots.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import {
   extractMessageText,
   readTimelineEntries,
@@ -316,12 +323,14 @@ export function formatSettledTriggerRunSummary(
   detail?: string | null,
   source: BotTriggerSource = "schedule",
 ): string {
-  const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
+  const cleaned = settleResultText(detail, { surface: "triggerRunSummary" }) ?? "";
   const label = source === "manual" ? "Manual run" : "Scheduled run";
   const prefix = `${label} '${scheduleName}' · ${status}`;
-  return cleaned
-    ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
-    : truncateCodePoints(prefix, 400);
+  return (
+    settleResultText(cleaned ? `${prefix}: ${cleaned}` : prefix, {
+      surface: "triggerRunSummary",
+    }) ?? prefix
+  );
 }
 
 function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): string {
@@ -2683,7 +2692,10 @@ export class BotRuntime {
     const delegationActivities: BotInboxActivityItem[] = delegations.map((del) => {
       const botName = botById.get(del.botId)?.name ?? del.botId;
       const activeIds = activeThreadIdSetByBot.get(del.botId);
-      const summaryText = (del.resultSummary?.trim() || del.taskSummary).slice(0, 240);
+      const summaryText =
+        settleResultText(del.resultSummary?.trim() || del.taskSummary, {
+          surface: "triggerEventSummary",
+        }) ?? "";
       return {
         id: del.delegationId,
         botId: del.botId,
@@ -6753,7 +6765,7 @@ export class BotRuntime {
             eventKind: "updated",
             actorKind: "system",
             actorId: `bot:${bot.id}`,
-            summary: headline.slice(0, 400),
+            summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
             detailJson,
             createdAt: nowIso,
           });
@@ -7293,7 +7305,7 @@ export class BotRuntime {
               eventKind: "updated",
               actorKind: "system",
               actorId: `bot:${bot.id}`,
-              summary: headline.slice(0, 400),
+              summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
               detailJson,
               createdAt: nowIso,
             });
@@ -7649,7 +7661,7 @@ export class BotRuntime {
             eventKind: "updated",
             actorKind: "system",
             actorId: `bot:${bot.id}`,
-            summary: headline.slice(0, 400),
+            summary: settleResultText(headline, { surface: "triggerRunSummary" }) ?? "",
             detailJson,
             createdAt: nowIso,
           });
@@ -8220,13 +8232,12 @@ export class BotRuntime {
           if (
             !d.turnId &&
             d.action === "send" &&
-            typeof params.turnStartedAtMs === "number" &&
-            Number.isFinite(params.turnStartedAtMs)
+            isTurnStaleForRecord({
+              turnStartedAtMs: params.turnStartedAtMs,
+              recordCreatedAt: d.createdAt,
+            })
           ) {
-            const createdMs = Date.parse(d.createdAt);
-            if (Number.isFinite(createdMs) && params.turnStartedAtMs < createdMs) {
-              return false;
-            }
+            return false;
           }
           return true;
         });
@@ -8299,11 +8310,13 @@ export class BotRuntime {
       );
       return;
     }
-    if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+    if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
       return;
     }
     const filesList = (params.changedFiles ?? []).slice(0, 8);
     const workspaceId = params.workspaceId ?? dispatch.workspaceId;
+    const settledCallbackSummary =
+      settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? "(no summary)";
     const lines = [
       "[Dispatched Agent Result]",
       `Dispatch ID: ${dispatch.dispatchId}`,
@@ -8313,7 +8326,7 @@ export class BotRuntime {
       `Status: ${nextStatus}`,
       ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
       ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
-      `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
+      `Summary:\n${settledCallbackSummary}`,
     ];
     const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
     if (callbackTarget.kind === "missing") {
@@ -8325,7 +8338,9 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "failed",
-          summary: errMsg.slice(0, 240),
+          summary:
+            settleResultText(errMsg, { surface: "triggerEventSummary" }) ??
+            "Dispatch callback missing source thread",
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         },
@@ -8353,10 +8368,13 @@ export class BotRuntime {
         source: "event",
         triggerId,
         status: "queued",
-        summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
-          0,
-          240,
-        ),
+        summary:
+          settleResultText(
+            `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`,
+            {
+              surface: "triggerEventSummary",
+            },
+          ) ?? "",
         threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,
@@ -8370,7 +8388,7 @@ export class BotRuntime {
         source: "event",
         triggerId,
         status: "failed",
-        summary: errMsg.slice(0, 240),
+        summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
         threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,
@@ -8459,7 +8477,7 @@ export class BotRuntime {
         );
         continue;
       }
-      if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+      if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
         continue;
       }
       const lines = [
@@ -8481,7 +8499,7 @@ export class BotRuntime {
             source: "event",
             triggerId,
             status: "failed",
-            summary: errMsg.slice(0, 240),
+            summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
             ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
             createdAt: nowIso,
           },
@@ -8504,7 +8522,10 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "queued",
-          summary: `Dispatched agent ${dispatch.targetAgentId} closed/archived`.slice(0, 240),
+          summary:
+            settleResultText(`Dispatched agent ${dispatch.targetAgentId} closed/archived`, {
+              surface: "triggerEventSummary",
+            }) ?? "",
           threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
@@ -8518,7 +8539,7 @@ export class BotRuntime {
           source: "event",
           triggerId,
           status: "failed",
-          summary: errMsg.slice(0, 240),
+          summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
           threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
@@ -8675,7 +8696,7 @@ export class BotRuntime {
             completedAt: nowIso,
             updatedAt: nowIso,
           });
-          this.memoryStore.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
+          this.memoryStore.deliveryGate.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
           this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
           recovered += 1;
           silent += 1;
@@ -8912,7 +8933,7 @@ export class BotRuntime {
     if (targetMemberIds.length === 0) {
       return { notified: false };
     }
-    if (!this.memoryStore.claimTriggerRunNotification(params.runId, nowIso)) {
+    if (!this.memoryStore.deliveryGate.claimTriggerRunNotification(params.runId, nowIso)) {
       return { notified: false };
     }
 
@@ -10443,11 +10464,7 @@ export class BotRuntime {
               this.secretStore.getMemberSecrets(member.id),
             );
             const shimDir = shims?.cliShimDir ?? shims?.teaShimDir;
-            if (shimDir) {
-              const basePath = nextEnv.PATH || process.env.PATH || "";
-              const parts = basePath.split(path.delimiter).filter(Boolean);
-              nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
-            }
+            applyGiteaShimToEnv(nextEnv, this.secretStore.dataDir, shimDir, shims?.zdotdir);
             nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
 
             if (this.giteaUdsServer && reqAgentId) {
@@ -10550,6 +10567,7 @@ export class BotRuntime {
                       hubUrl: latest?.hubUrl ?? hubUrlFallback,
                       approvalId: latest?.approvalId,
                       expiresAt: latest?.expiresAt,
+                      ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
                       detail: latest?.message,
                     }).message,
                   );

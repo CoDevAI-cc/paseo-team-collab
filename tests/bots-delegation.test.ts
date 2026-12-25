@@ -369,8 +369,8 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(memoryStore.getOldestActiveDelegationByBotAgentId("ag_bot_1")).toBeNull();
 
     // Only the first atomic claim wins
-    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(true);
-    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(false);
+    expect(memoryStore.deliveryGate.claimDelegationDelivery("del_1")).toBe(true);
+    expect(memoryStore.deliveryGate.claimDelegationDelivery("del_1")).toBe(false);
     expect(memoryStore.getDelegation("del_1")?.callbackDelivered).toBe(true);
 
     // countAutoRunsSince includes "delegation"
@@ -827,6 +827,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       (timedOutResult as { structuredContent?: { mode?: string } }).structuredContent?.mode,
     ).toBe("async_fallback");
     const delA = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+    expect(delA.syncFallback).toBe(true);
 
     await coordinator.handleBotTurnAfter({
       botAgentId: delA.botAgentId,
@@ -836,6 +837,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       resultText: "Finished after timeout",
       paseo: harness.paseo,
     });
+    expect(memoryStore.getDelegation(delA.delegationId)?.callbackDeliveredAt).toBeTruthy();
     expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(1);
     expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)[0]?.text).toContain(
       "Finished after timeout",
@@ -855,6 +857,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     const delB = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
     coordinator.handleBotPermissionRequested(delB.botAgentId);
     const pausedOut = await permPromise;
+    expect(memoryStore.getDelegation(delB.delegationId)?.syncFallback).toBe(true);
     expect(pausedOut.text).toContain("waiting for user approval");
     expect(
       (pausedOut as { structuredContent?: { status?: string } }).structuredContent?.status,
@@ -4327,6 +4330,17 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       if (id !== callerId) return handle;
       return {
         ...handle,
+        refresh: async () => {
+          if (mode === "permanent") {
+            return {
+              agent: {
+                id: callerId,
+                archivedAt: "2026-12-25T10:00:00.000Z",
+              },
+            } as never;
+          }
+          return handle.refresh();
+        },
         send: async (text: string, options?: unknown) => {
           sendCallCount += 1;
           if (mode === "transient") {
@@ -4403,11 +4417,14 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       expect(sendCallCount - beforeConcurrent).toBe(1);
       const deliveredDel = memoryStore.getDelegation("del_retry_ok")!;
       expect(deliveredDel.callbackDelivered).toBe(true);
+      expect(deliveredDel.callbackDeliveredAt).toBeTruthy();
       expect(deliveredDel.callbackAttempts).toBe(3);
       expect(deliveredDel.callbackLastError).toBeNull();
+      expect(deliveredDel.callbackRetryability).toBeNull();
+      expect(deliveredDel.callbackNextRetryAt).toBeNull();
       expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(1);
 
-      // 2. Permanent error keeps callbackDelivered=false and is skipped on future retries
+      // 2. Permanent error keeps callbackDelivered=false, writes discrete callbackRetryability='permanent' (no [permanent] prefix), and is skipped on future retries
       mode = "permanent";
       seedDel("del_retry_perm");
       await retryCoordinator.handleBotTurnAfter({
@@ -4420,9 +4437,43 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       });
       const permDel = memoryStore.getDelegation("del_retry_perm")!;
       expect(permDel.callbackDelivered).toBe(false);
+      expect(permDel.callbackDeliveredAt).toBeNull();
       expect(permDel.callbackAttempts).toBe(1);
-      expect(permDel.callbackLastError).toContain("[permanent]");
+      expect(permDel.callbackRetryability).toBe("permanent");
+      expect(permDel.callbackNextRetryAt).toBeNull();
+      expect(permDel.callbackLastError).toBe("Agent ag_retry_caller was archived");
+      expect(permDel.callbackLastError).not.toContain("[permanent]");
       vi.setSystemTime(baseMs + 10 * 60_000);
+      expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now())).toEqual({
+        retried: 0,
+        delivered: 0,
+      });
+
+      // 2b. Legacy pre-v16 row with callbackRetryability=null and [permanent] prefix is still skipped by read-only fallback
+      memoryStore.createDelegation({
+        delegationId: "del_retry_legacy_perm",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        botId: "retry-bot",
+        botName: "Retry Bot",
+        botThreadId: "thr_legacy_perm",
+        botAgentId: "ag_legacy_perm",
+        actorMemberId: "jerry",
+        taskSummary: "Legacy permanent",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "Legacy output",
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "[permanent] Agent archived",
+        callbackRetryability: null,
+        createdAt: new Date(baseMs).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+        completedAt: new Date(baseMs).toISOString(),
+      });
       expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now())).toEqual({
         retried: 0,
         delivered: 0,
@@ -4575,17 +4626,28 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         return { parentThr, childThr };
       };
 
-      const errByAgentId = new Map<string, string>();
+      const errByAgentId = new Map<string, Error>();
+      const refreshProbeByAgentId = new Map<
+        string,
+        () => Promise<{ agent: { archivedAt: string | null } | null } | null>
+      >();
       const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
       vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
         const agentId = typeof id === "string" ? id : id.id;
         const handle = origRef(id);
         return {
           ...handle,
+          refresh: async () => {
+            const probe = refreshProbeByAgentId.get(agentId);
+            if (probe) {
+              return probe() as never;
+            }
+            return handle.refresh();
+          },
           send: async (text: string, options?: unknown) => {
-            const errMsg = errByAgentId.get(agentId);
-            if (errMsg) {
-              throw new Error(errMsg);
+            const err = errByAgentId.get(agentId);
+            if (err) {
+              throw err;
             }
             harness.sentMessages.push({ agentId, text, options });
           },
@@ -4602,7 +4664,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         ["msg_closed", "Agent message delivery is closed"],
       ] as const) {
         const { parentThr, childThr } = await seedPair(suffix);
-        errByAgentId.set(parentThr.agentId, message);
+        errByAgentId.set(parentThr.agentId, new Error(message));
         await localCoord.handleBotTurnAfter({
           botAgentId: childThr.agentId,
           outcomeKind: "completed",
@@ -4613,19 +4675,27 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         });
         const childRec = memoryStore.getDelegation(`del_child_${suffix}`)!;
         expect(childRec.callbackDelivered).toBe(false);
+        expect(childRec.callbackDeliveredAt).toBeNull();
         expect(childRec.callbackAttempts).toBe(1);
         expect(childRec.callbackLastError).toBe(message);
         expect(childRec.callbackLastError).not.toContain("[permanent]");
+        expect(childRec.callbackRetryability).toBe("retryable");
+        expect(childRec.callbackNextRetryAt).toBeTruthy();
         expect(memoryStore.getDelegation(`del_parent_${suffix}`)?.status).toBe("running");
       }
 
-      // 2. Anchored "Agent not found" and "Agent <id> was archived" are permanent and fail deferred parent immediately
-      for (const [suffix, message] of [
-        ["perm", "Agent not found"],
-        ["perm_arch", "Agent ag_x was archived"],
+      // 2. Real Paseo SDK permanent signals (refresh() -> null or archivedAt) fail deferred parent immediately
+      for (const [suffix, message, probe] of [
+        ["perm", "Agent not found", async () => null],
+        [
+          "perm_arch",
+          "Agent ag_x was archived",
+          async () => ({ agent: { archivedAt: "2026-12-20T18:00:00.000Z" } }),
+        ],
       ] as const) {
         const { parentThr: permParentThr, childThr: permChildThr } = await seedPair(suffix);
-        errByAgentId.set(permParentThr.agentId, message);
+        errByAgentId.set(permParentThr.agentId, new Error(message));
+        refreshProbeByAgentId.set(permParentThr.agentId, probe);
         await localCoord.handleBotTurnAfter({
           botAgentId: permChildThr.agentId,
           outcomeKind: "completed",
@@ -4636,10 +4706,15 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         });
         const permChildRec = memoryStore.getDelegation(`del_child_${suffix}`)!;
         expect(permChildRec.callbackDelivered).toBe(false);
-        expect(permChildRec.callbackLastError).toContain("[permanent]");
+        expect(permChildRec.callbackDeliveredAt).toBeNull();
+        expect(permChildRec.callbackRetryability).toBe("permanent");
+        expect(permChildRec.callbackNextRetryAt).toBeNull();
+        expect(permChildRec.callbackLastError).toBe(message);
+        expect(permChildRec.callbackLastError).not.toContain("[permanent]");
         const permParentRec = memoryStore.getDelegation(`del_parent_${suffix}`)!;
         expect(permParentRec.status).toBe("failed");
         expect(permParentRec.callbackDelivered).toBe(true);
+        expect(permParentRec.callbackDeliveredAt).toBeTruthy();
       }
     } finally {
       warnSpy.mockRestore();
@@ -5029,7 +5104,8 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       );
       const longAfter2h = memoryStore.getDelegation("del_long_worker")!;
       expect(longAfter2h.status).toBe("completed");
-      expect(longAfter2h.resultSummary?.startsWith("TIMEOUT: still in progress")).toBe(true);
+      expect(longAfter2h.outcomeKind).toBe("timeout");
+      expect(longAfter2h.resultSummary).not.toMatch(/^TIMEOUT:/);
       expect(longAfter2h.resultSummary).toContain("tsk_long_1");
       expect(longAfter2h.resultSummary).toContain("[Bot Task Update]");
 
@@ -8243,9 +8319,9 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         harness.paseo,
         Date.parse("2026-12-23T04:00:00.000Z"),
       );
-      expect(memoryStore.getDelegation("del_ad_timeout")?.resultSummary).toMatch(
-        /^TIMEOUT: still in progress/,
-      );
+      const adTimeoutDel = memoryStore.getDelegation("del_ad_timeout")!;
+      expect(adTimeoutDel.outcomeKind).toBe("timeout");
+      expect(adTimeoutDel.resultSummary).not.toMatch(/^TIMEOUT:/);
       expect(memoryStore.getTask(cTimeout.task.taskId)?.status).toBe("in_progress");
     } finally {
       taskService.setDelegationTaskTransitionHook(null);

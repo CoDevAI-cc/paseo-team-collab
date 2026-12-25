@@ -2101,6 +2101,7 @@ export const CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 const MAX_CROSS_HOST_FRAME_HEADER_BYTES = 64 * 1024;
 
 export const CrossHostErrorCodeSchema = z.enum([
+  "workspace_not_found",
   "not_git_repository",
   "empty_repository_without_commits",
   "repo_mismatch",

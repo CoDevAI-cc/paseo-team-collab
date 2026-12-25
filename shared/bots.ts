@@ -389,6 +389,14 @@ export const BotDelegationThreadModeSchema = z.enum([
 ]);
 export type BotDelegationThreadMode = z.infer<typeof BotDelegationThreadModeSchema>;
 
+export const BotDelegationOutcomeKindSchema = z.enum(["timeout"]);
+export type BotDelegationOutcomeKind = z.infer<typeof BotDelegationOutcomeKindSchema>;
+
+export const BotDelegationCallbackRetryabilitySchema = z.enum(["permanent", "retryable"]);
+export type BotDelegationCallbackRetryability = z.infer<
+  typeof BotDelegationCallbackRetryabilitySchema
+>;
+
 export const BotDelegationRecordSchema = z.object({
   delegationId: z.string().min(1),
   callerAgentId: z.string().min(1),
@@ -414,9 +422,14 @@ export const BotDelegationRecordSchema = z.object({
   status: BotDelegationStatusSchema.catch("running").default("running"),
   verdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
   resultSummary: z.string().nullable().default(null),
+  outcomeKind: BotDelegationOutcomeKindSchema.nullable().catch(null).optional(),
   callbackDelivered: z.boolean().default(false),
+  callbackDeliveredAt: z.string().nullable().catch(null).optional(),
   callbackAttempts: z.number().int().min(0).catch(0).optional(),
   callbackLastError: z.string().nullable().catch(null).optional(),
+  callbackRetryability: BotDelegationCallbackRetryabilitySchema.nullable().catch(null).optional(),
+  callbackNextRetryAt: z.string().nullable().catch(null).optional(),
+  syncFallback: z.boolean().catch(false).optional(),
   lastNotifiedTaskStatus: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
@@ -424,6 +437,42 @@ export const BotDelegationRecordSchema = z.object({
   completedAt: z.string().nullable().default(null),
 });
 export type BotDelegationRecord = z.infer<typeof BotDelegationRecordSchema>;
+
+// Transitional read-only prefix fallbacks for pre-v16 rows; remove 1 week after release.
+export const LEGACY_DELEGATION_TIMEOUT_PREFIX = "TIMEOUT: still in progress";
+export const LEGACY_DELEGATION_PERMANENT_ERROR_PREFIX = "[permanent]";
+
+export function isDelegationTimeoutOutcome(
+  delegation: Pick<BotDelegationRecord, "outcomeKind" | "resultSummary">,
+  resultSummary?: string | null,
+): boolean {
+  if (delegation.outcomeKind === "timeout") {
+    return true;
+  }
+  if (delegation.outcomeKind !== null && delegation.outcomeKind !== undefined) {
+    return false;
+  }
+  // Transitional read-only fallback for pre-v16 rows without outcome_kind; remove 1 week after release.
+  return Boolean(
+    delegation.resultSummary?.startsWith(LEGACY_DELEGATION_TIMEOUT_PREFIX) ||
+    resultSummary?.startsWith(LEGACY_DELEGATION_TIMEOUT_PREFIX),
+  );
+}
+
+export function isDelegationPermanentCallbackFailure(
+  delegation: Pick<BotDelegationRecord, "callbackRetryability" | "callbackLastError">,
+): boolean {
+  if (delegation.callbackRetryability === "permanent") {
+    return true;
+  }
+  if (delegation.callbackRetryability === "retryable") {
+    return false;
+  }
+  // Transitional read-only fallback for pre-v16 rows without callback_retryability; remove 1 week after release.
+  return Boolean(
+    delegation.callbackLastError?.startsWith(LEGACY_DELEGATION_PERMANENT_ERROR_PREFIX),
+  );
+}
 
 export const BotTriggerRunStatusSchema = z.enum([
   "queued",

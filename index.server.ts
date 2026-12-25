@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { createAgentTurnAfterHandler } from "./server/agent-turn-after.js";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { BotDelegationCoordinator } from "./server/bot-delegation.js";
 import { BotGraphService } from "./server/bot-graph-service.js";
@@ -52,15 +53,11 @@ import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
 import { ModelRouter } from "./server/model-router.js";
 import { RoutingEscalationService } from "./server/routing-escalation.js";
-import {
-  classifyFailoverError,
-  inspectTurnSideEffects,
-  ProviderCircuitBreaker,
-  RoutingFailoverManager,
-} from "./server/routing-failover.js";
+import { ProviderCircuitBreaker, RoutingFailoverManager } from "./server/routing-failover.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
+import { resolveResultOverflowDir } from "./server/result-overflow-store.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -76,7 +73,6 @@ import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   evaluateUnattendedChildModeGuard,
-  extractDurablePreferenceCandidate,
   getBotModePermissivenessRank,
   groupsSettings,
   isInternalBotWorkspaceRecord,
@@ -223,7 +219,6 @@ import {
   type PermissionRequestLike,
 } from "./shared/permission-view.js";
 import {
-  classifyTurnStop,
   extractTurnArtifacts,
   hasTurnIdInTimeline,
   readTimelineEntries,
@@ -280,30 +275,6 @@ async function fetchTimelineForTurn(
 }
 
 const execFileAsync = promisify(execFile);
-
-function parseOptionalTurnTimestampMs(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return undefined;
-    const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
-  }
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
-  }
-  return undefined;
-}
-
-function parseOptionalTurnDurationMs(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    return Math.round(value);
-  }
-  return null;
-}
 
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
 const WORKSPACE_LIST_PAGE_LIMIT = 200;
@@ -514,6 +485,7 @@ export default function contribute(
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
     }
     if (wasMissing && botDelegationRef) {
+      botDelegationRef.startCallbackRetry(paseo);
       void botDelegationRef.sweepActiveDelegations(paseo).catch((err) => {
         console.warn("[TeamCollab] Startup delegation sweep failed:", err);
       });
@@ -1219,11 +1191,6 @@ export default function contribute(
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
       try {
-        await botDelegation.retryPendingCallbacks(paseo, nowMs);
-      } catch (err) {
-        console.warn("[TeamCollab] Delegation callback retry failed:", err);
-      }
-      try {
         await botDelegation.sweepActiveDelegations(paseo, nowMs);
       } catch (err) {
         console.warn("[TeamCollab] Delegation active sweep failed:", err);
@@ -1325,11 +1292,17 @@ export default function contribute(
     botNotifier,
     modelRouter,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    overflowDir: resolveResultOverflowDir(botStore.botsRootDir),
     daemonStartedAtMs,
+    getPaseo: () => resolveServicePaseo(),
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
   botDelegationRef = botDelegation;
+  const initialCallbackPaseo = resolveServicePaseo();
+  if (initialCallbackPaseo) {
+    botDelegation.startCallbackRetry(initialCallbackPaseo);
+  }
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });
@@ -1502,10 +1475,11 @@ export default function contribute(
 
   // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialLegacyCleanupReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
     for (const importedId of synced.importedIds) {
-      await attributionGuard.refreshMemberWorktrees(importedId, paseo);
+      await attributionGuard.refreshMemberWorktrees(importedId, servicePaseo);
     }
     if (synced.importedIds.length > 0) {
       try {
@@ -1533,8 +1507,9 @@ export default function contribute(
 
   // 2. Member Upsert RPC (atomic profile + masked credentials + full workspace discovery & refresh)
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     const updated = await secretStore.upsertMemberAsync(input.member, input.credentials);
-    await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
+    await attributionGuard.refreshMemberWorktrees(updated.id, servicePaseo);
     const credFields: string[] = [];
     if (input.credentials) {
       for (const [k, v] of Object.entries(input.credentials)) {
@@ -1595,10 +1570,11 @@ export default function contribute(
 
   // 4. Workspace Owner Assignment RPC
   server.handle(teamCollabWorkspaceAssignRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     let previousOwner: WorkspaceOwnerMetadata | null = null;
-    if (paseo?.workspaces?.ref) {
+    if (servicePaseo?.workspaces?.ref) {
       try {
-        const wsHandle = paseo.workspaces.ref(input.workspaceId);
+        const wsHandle = servicePaseo.workspaces.ref(input.workspaceId);
         const prevSnap =
           wsHandle.current?.() ?? (await wsHandle.refresh().catch(() => null)) ?? null;
         previousOwner = parseWorkspaceOwnerMetadata(prevSnap?.metadata);
@@ -1606,7 +1582,7 @@ export default function contribute(
         // Ignore pre-assign owner lookup errors
       }
     }
-    const assigned = await attributionGuard.assignWorkspaceOwner(input, paseo);
+    const assigned = await attributionGuard.assignWorkspaceOwner(input, servicePaseo);
     const prevId = previousOwner?.id ?? null;
     const nextId = assigned.owner?.id ?? null;
     if (prevId !== nextId) {
@@ -1649,7 +1625,7 @@ export default function contribute(
     invalidateSnapshotCache();
     if (prevId !== nextId) {
       void namingManager
-        .syncWorkspaceOwnershipTitle(input.workspaceId, resolveServicePaseo(paseo))
+        .syncWorkspaceOwnershipTitle(input.workspaceId, servicePaseo)
         .catch(() => {});
     }
     return assigned;
@@ -1658,6 +1634,7 @@ export default function contribute(
   // 4b. Sidebar Aggregated Snapshot RPC
   server.handle(teamCollabSidebarSnapshotRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     const requestedWorkspaceIds = input?.workspaceIds;
     const isUnfiltered = requestedWorkspaceIds === undefined;
 
@@ -1694,7 +1671,7 @@ export default function contribute(
         }
       }
       if (snapshotCache && snapshotGeneration === genAtCacheRead) {
-        await resolveHostId(paseo);
+        await resolveHostId(servicePaseo);
         reconcileInitialMemberPrimaryBotsIfReady();
         const cachedWorkspacesById = new Map(
           snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
@@ -1708,7 +1685,7 @@ export default function contribute(
             workspaceIds: requestedWorkspaceIds,
             workspacesById: cachedWorkspacesById,
             actorMemberId: input?.actorMemberId ?? null,
-            paseo,
+            paseo: servicePaseo,
           });
         } catch {
           botBriefs = null;
@@ -1731,7 +1708,7 @@ export default function contribute(
     const genAtStart = snapshotGeneration;
     await initialSeedReady;
 
-    const effectiveHostId = await resolveHostId(paseo);
+    const effectiveHostId = await resolveHostId(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
 
     const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
@@ -1745,7 +1722,7 @@ export default function contribute(
     }> = [];
 
     try {
-      const entries = await listAllWorkspaces(paseo);
+      const entries = await listAllWorkspaces(servicePaseo);
       if (!legacyWorktreeSweepStarted) {
         triggerStartupLegacyWorktreeSweepFromList(async () => entries);
       }
@@ -1822,7 +1799,7 @@ export default function contribute(
             workspaceIds: requestedWorkspaceIds,
             workspacesById,
             actorMemberId: input?.actorMemberId ?? null,
-            paseo,
+            paseo: servicePaseo,
           });
           return {
             workspaceBots: botBriefs.workspaceBots,
@@ -1873,7 +1850,7 @@ export default function contribute(
   // 4d. Member-Scoped Read Receipt / Ack / Snooze RPC
   server.handle(teamCollabTriageMarkReadRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return triageMonitor.markRead(input, paseo);
+    return triageMonitor.markRead(input, resolveServicePaseo(paseo));
   });
 
   // Handoff helpers
@@ -2059,13 +2036,14 @@ export default function contribute(
         interruptRunning: input.interruptRunning,
         auditActorSource: "plugin_rpc",
       },
-      paseo,
+      resolveServicePaseo(paseo),
     );
   });
 
   // 4f. Handoff Claim RPC (claim workspace from @team:<slug> pending pool)
   server.handle(teamCollabHandoffClaimRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
       const roster = secretStore.getEffectiveRoster(cachedSettings.members);
@@ -2082,7 +2060,7 @@ export default function contribute(
           currentHandoffId: latestBefore?.handoffId ?? null,
           assignedAt,
         },
-        paseo,
+        servicePaseo,
       );
 
       if (!claimResult.claimed) {
@@ -2140,7 +2118,7 @@ export default function contribute(
         createdAt: assignedAt,
       });
 
-      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo, {
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, servicePaseo, {
         workspaceDir: claimResult.workspaceCwd,
       });
 
@@ -2164,7 +2142,6 @@ export default function contribute(
 
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
-      const servicePaseo = resolveServicePaseo(paseo);
       void namingManager
         .syncWorkspaceOwnershipTitle(input.workspaceId, servicePaseo)
         .catch(() => {});
@@ -2219,8 +2196,9 @@ export default function contribute(
 
   // 4g. Handoff Detail RPC (events, annotations, suggestedReturnTarget, changedFiles)
   server.handle(teamCollabHandoffDetailRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    const wsSnap = await fetchWorkspaceSnapshot(input.workspaceId, paseo);
+    const wsSnap = await fetchWorkspaceSnapshot(input.workspaceId, servicePaseo);
     const workspaceDir = wsSnap?.workspaceDirectory ?? wsSnap?.projectRootPath ?? null;
     const owner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
     const pendingTeam = parseWorkspacePendingTeamMetadata(wsSnap?.metadata);
@@ -2231,7 +2209,7 @@ export default function contribute(
     const annCounts = usageLedger
       .getAnnotationCountsByWorkspaceIds([input.workspaceId])
       .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
-    const effectiveHostId = await resolveHostId(paseo);
+    const effectiveHostId = await resolveHostId(servicePaseo);
     const suggestedReturnTarget = usageLedger.deriveSuggestedReturnTarget(input.workspaceId, {
       actorMemberId: input.actorMemberId ?? null,
       currentHostId: effectiveHostId,
@@ -2283,12 +2261,13 @@ export default function contribute(
         authorTeamId: input.authorTeamId ?? null,
         auditActorSource: "plugin_rpc",
       },
-      paseo,
+      resolveServicePaseo(paseo),
     );
   });
 
   // 4i. Handoff Resolve / Reopen Annotation RPC
   server.handle(teamCollabHandoffResolveAnnotationRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
       const roster = secretStore.getEffectiveRoster(cachedSettings.members);
@@ -2311,7 +2290,7 @@ export default function contribute(
         .getAnnotationCountsByWorkspaceIds([input.workspaceId])
         .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
 
-      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo);
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, servicePaseo);
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
 
@@ -2328,11 +2307,11 @@ export default function contribute(
   // 4j. Cross-Host Handoff RPCs
   server.handle(teamCollabHandoffCrossHostProbeRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.probe(input, paseo);
+    return crossHostHandoff.probe(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostPreflightRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.preflight(input, paseo);
+    return crossHostHandoff.preflight(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostExportStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
@@ -2368,11 +2347,11 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostCommitSourceRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.commitSource(input, paseo);
+    return crossHostHandoff.commitSource(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostUnlockRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    const res = await crossHostHandoff.unlock(input, paseo);
+    const res = await crossHostHandoff.unlock(input, resolveServicePaseo(paseo));
     if (res.unlocked) {
       try {
         usageLedger.recordAuditEvent({
@@ -4277,651 +4256,41 @@ export default function contribute(
     }
   });
 
-  const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
-    const servicePaseo = resolveServicePaseo(context?.paseo) ?? context.paseo;
-    const { agent, turnId, outcome } = payload;
-    if (!agent) return;
-    if (
-      isInternalOptimizerAgentRecord(agent) ||
-      isInternalDecisionProxyAgentRecord(agent) ||
-      namingManager.isInternalAgent(agent)
-    ) {
-      return;
-    }
-    routingFailover.onTurnEnd(agent.id);
-    const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
-    if (!isManagedBot && agent.background) {
-      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
-        await botTaskService.handleLinkedAgentTurnAfter({
-          agentId: agent.id,
-          workspaceId: agent.workspaceId ?? null,
-          outcomeKind: outcome?.kind ?? "completed",
-          paseo: servicePaseo,
-        });
-      }
-      return;
-    }
-    try {
-      const nowMs = Date.now();
-      const rawTurnAfterPayload = payload as { startedAt?: unknown; durationMs?: unknown };
-      const parsedStartedAtMs = parseOptionalTurnTimestampMs(rawTurnAfterPayload.startedAt);
-      const payloadDurationMs = parseOptionalTurnDurationMs(rawTurnAfterPayload.durationMs);
-      const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
-      const activeStartKey = `${agent.id}:__active__`;
-      const recordedStartMs =
-        turnStartedAtMsByKey.get(exactStartKey) ?? turnStartedAtMsByKey.get(activeStartKey);
-      turnStartedAtMsByKey.delete(exactStartKey);
-      turnStartedAtMsByKey.delete(activeStartKey);
-      let turnDurationMs: number | null = null;
-      let explicitTurnDurationMs: number | null = null;
-      if (payloadDurationMs !== null) {
-        turnDurationMs = payloadDurationMs;
-        explicitTurnDurationMs = payloadDurationMs;
-      } else if (parsedStartedAtMs !== undefined) {
-        turnDurationMs = Math.max(0, Math.round(nowMs - parsedStartedAtMs));
-        explicitTurnDurationMs = turnDurationMs;
-      } else if (recordedStartMs !== undefined) {
-        turnDurationMs = Math.max(0, Math.round(nowMs - recordedStartMs));
-      }
-      const explicitTurnStartMs = parsedStartedAtMs;
-
-      if (!isManagedBot) {
-        triageMonitor.markAgentLive(agent.id);
-        triageMonitor.clearLiveIssueForAgent(agent.id);
-      }
-      const userInterrupted = isManagedBot
-        ? false
-        : triageMonitor.consumeRecentUserInterrupt(agent.id);
-
-      let currentUsage = undefined;
-      let model: string | null = null;
-      let snapProvider: string | null = null;
-      let timelinePage: unknown = null;
-      let snapLabels: Readonly<Record<string, string>> | null = null;
-      let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
-      let snapTitle: string | null = agent.title;
-      let snapSystemPrompt: string | null = null;
-
-      if (context.paseo?.agents?.ref) {
-        try {
-          const handle = context.paseo.agents.ref(agent.id);
-          const [refreshed, fetchedTimeline] = await Promise.all([
-            handle.refresh().catch(() => null),
-            fetchTimelineForTurn(handle, turnId),
-          ]);
-          const snap = refreshed?.agent ?? handle.current?.() ?? null;
-          currentUsage = snap?.lastUsage ?? undefined;
-          model = snap?.model ?? snap?.runtimeInfo?.model ?? null;
-          snapProvider =
-            typeof snap?.provider === "string" && snap.provider.trim().length > 0
-              ? snap.provider.trim()
-              : null;
-          if (snap?.labels && Object.keys(snap.labels).length > 0) {
-            snapLabels = snap.labels;
-          }
-          if (snap?.metadata && Object.keys(snap.metadata).length > 0) {
-            snapMetadata = snap.metadata;
-          }
-          if (snap?.title) {
-            snapTitle = snap.title;
-          }
-          const rawSysPrompt = (snap as { config?: { systemPrompt?: unknown } } | null)?.config
-            ?.systemPrompt;
-          if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
-            snapSystemPrompt = rawSysPrompt.trim();
-          }
-          timelinePage = fetchedTimeline;
-        } catch {
-          // Ignore snapshot/timeline inspection errors
-        }
-      }
-
-      if (context.paseo) {
-        capturePaseo(context.paseo);
-      }
-      const { owner, workspaceId, cwd } = await attributionGuard.resolveAgentEffectiveOwner(
-        {
-          id: agent.id,
-          workspaceId: agent.workspaceId,
-          cwd: agent.cwd,
-          title: snapTitle,
-          parentAgentId: agent.parentAgentId,
-          metadata: snapMetadata,
-          labels: snapLabels,
-        },
-        context.paseo,
-      );
-
-      const isManagedBotAfter = isManagedBot || isManagedBotMetadata(snapMetadata);
-      const managedBotMeta = isManagedBotAfter
-        ? parseManagedBotMetadata(snapMetadata ?? agent.metadata)
-        : null;
-      const threadByAgentAfter = isManagedBotAfter
-        ? botMemoryStore.getThreadByAgentId(agent.id)
-        : null;
-      const resolvedAfterBotId = managedBotMeta?.botId ?? threadByAgentAfter?.botId ?? null;
-      const managedBot = resolvedAfterBotId ? botStore.getBot(resolvedAfterBotId) : null;
-
-      let effectiveOwner = owner;
-      let effectiveWorkspaceId = workspaceId ?? agent.workspaceId;
-      if (managedBot) {
-        effectiveWorkspaceId = `bot:${managedBot.id}`;
-        if (managedBot.scope === "team") {
-          effectiveOwner = {
-            kind: "bot",
-            id: `bot:${managedBot.id}`,
-            name: managedBot.name,
-            email: `${managedBot.id}@bot.local`,
-            assignedAt: managedBot.createdAt,
-          };
-        } else {
-          const roster = secretStore.getEffectiveRoster(cachedSettings.members);
-          const ownerMember = roster.find((m) => m.id === managedBot.ownerMemberId);
-          effectiveOwner = {
-            kind: "member",
-            id: managedBot.ownerMemberId,
-            name: ownerMember?.name ?? managedBot.ownerMemberId,
-            email: ownerMember?.email?.trim() || `${managedBot.ownerMemberId}@team.local`,
-            assignedAt: managedBot.createdAt,
-          };
-        }
-      }
-
-      const effectiveCwd = cwd || agent.cwd;
-      let branch: string | null = null;
-      let workspaceRemoteUrls: string[] = [];
-      if (effectiveCwd && !isManagedBotAfter) {
-        usageLedger.registerRepoDirectory(effectiveCwd);
-        const [gitInfo, remotes] = await Promise.all([
-          gitConfigurator.inspectGitDirectory(effectiveCwd),
-          gitConfigurator.listRemoteUrls(effectiveCwd).catch(() => []),
-        ]);
-        branch = gitInfo.currentBranch;
-        workspaceRemoteUrls = remotes;
-      }
-
-      const artifacts = extractTurnArtifacts(
-        timelinePage,
-        turnId,
-        effectiveCwd,
-        workspaceRemoteUrls.length > 0 ? { workspaceRemoteUrls } : undefined,
-      );
-      const effectiveTurnRoutingMeta =
-        parseAgentRoutingMetadata(snapMetadata ?? agent.metadata) ??
-        modelRouter.getActiveRouting(agent.id);
-      if (effectiveTurnRoutingMeta?.maxToolCalls !== undefined) {
-        recordObservedTurnToolCalls({
-          agentId: agent.id,
-          turnId,
-          toolCallCount: artifacts.toolCallCount,
-          maxToolCalls: effectiveTurnRoutingMeta.maxToolCalls,
-          workspaceId: effectiveWorkspaceId ?? null,
-          usageLedger,
-        });
-      }
-      const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
-      if (timelineMissing) {
-        console.warn(
-          `[TeamCollab] Timeline turn '${turnId}' not found for agent '${agent.id}' after tail window expansion; skipping silent fallback.`,
-        );
-      }
-      const outcomeKind = outcome?.kind ?? "completed";
-      const outcomeErrorMessage =
-        outcome && outcome.kind === "failed"
-          ? (outcome.error?.message ?? null)
-          : artifacts.errorMessage;
-      const classification = classifyTurnStop({
-        outcomeKind,
-        errorMessage: outcomeErrorMessage,
-        assistantText: artifacts.assistantText,
-        toolCallCount: artifacts.toolCallCount,
-        hasAssistantMessage: artifacts.hasAssistantMessage,
-        timelineMissing,
-        userInterrupted,
-      });
-
-      const effectiveRoutingProvider =
-        parseAgentRoutingMetadata(snapMetadata ?? agent.metadata)?.actualProvider ??
-        modelRouter.getActiveRouting(agent.id)?.actualProvider ??
-        snapProvider ??
-        (typeof agent.provider === "string" && agent.provider.trim().length > 0
-          ? agent.provider.trim()
-          : null);
-
-      let relayedAfterTurn = false;
-      if (
-        outcomeKind === "completed" &&
-        classification.stopKind !== "quota" &&
-        classification.stopKind !== "failed"
-      ) {
-        circuitBreaker.recordSuccess(effectiveRoutingProvider);
-      } else if (
-        classification.stopKind === "quota" ||
-        (outcomeKind === "failed" && classification.stopKind !== "canceled" && !userInterrupted)
-      ) {
-        const failoverErr = classifyFailoverError(outcomeErrorMessage, artifacts.assistantText);
-        let failureKind: "quota" | "availability" | "timeout" | null = null;
-        if (classification.stopKind === "quota") {
-          failureKind = "quota";
-        } else if (failoverErr.retryable && failoverErr.kind !== "non_retryable") {
-          failureKind = failoverErr.kind;
-        }
-        if (failureKind && effectiveRoutingProvider) {
-          circuitBreaker.recordFailure(effectiveRoutingProvider, {
-            kind: failureKind,
-            errorMessage: outcomeErrorMessage || artifacts.assistantText,
-            quotaResetAt: classification.quotaResetAt ?? failoverErr.quotaResetAt,
-          });
-          if (cachedSettings.modelRouting?.enabled !== false) {
-            const sideEffects = inspectTurnSideEffects(timelinePage, turnId, artifacts, {
-              turnMatched: artifacts.turnMatched,
-              timelineMissing,
-            });
-            if (!sideEffects.safeToRetry) {
-              console.info(
-                `[TeamCollab] Skipped automatic failover for agent '${agent.id}' (${failureKind}): side effects guard blocked (${sideEffects.reason ?? "unsafe"}).`,
-              );
-            } else {
-              const afterLabelsRelay =
-                snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
-              const isChildRelay = Boolean(
-                agent.parentAgentId?.trim() || afterLabelsRelay?.["paseo.parent-agent-id"]?.trim(),
-              );
-              if (managedBot && !isChildRelay) {
-                const relayRes = await botRuntime
-                  .rolloverThreadForProviderRelay({
-                    botId: managedBot.id,
-                    sourceThreadId:
-                      threadByAgentAfter?.threadId ?? managedBotMeta?.threadId ?? null,
-                    sourceAgentId: agent.id,
-                    failedProvider: effectiveRoutingProvider,
-                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
-                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
-                    rawTimeline: timelinePage,
-                    sourceMetadata: snapMetadata ?? agent.metadata,
-                    paseo: servicePaseo,
-                  })
-                  .catch((err) => {
-                    console.warn(`[TeamCollab] Thread relay failed for agent '${agent.id}':`, err);
-                    return { relayed: false as const };
-                  });
-                relayedAfterTurn = relayRes.relayed;
-              } else if (!isManagedBotAfter) {
-                const relayRes = await botRuntime
-                  .relayDispatchedChildAgent({
-                    agentId: agent.id,
-                    workspaceId: effectiveWorkspaceId ?? null,
-                    failedProvider: effectiveRoutingProvider,
-                    reason: `${failureKind}:${(outcomeErrorMessage || classification.stopKind).slice(0, 80)}`,
-                    interruptedPrompt: artifacts.promptExtractText ?? artifacts.promptPreview,
-                    rawTimeline: timelinePage,
-                    metadata: snapMetadata ?? agent.metadata,
-                    labels: afterLabelsRelay ?? null,
-                    title: snapTitle,
-                    systemPrompt: snapSystemPrompt,
-                    turnId: turnId ?? null,
-                    paseo: servicePaseo,
-                  })
-                  .catch((err) => {
-                    console.warn(
-                      `[TeamCollab] Dispatched child relay failed for agent '${agent.id}':`,
-                      err,
-                    );
-                    return { relayed: false as const };
-                  });
-                relayedAfterTurn = relayRes.relayed;
-              }
-            }
-          }
-        }
-      }
-
-      try {
-        usageLedger.recordTurnEnd({
-          agentId: agent.id,
-          turnId,
-          ...(explicitTurnStartMs !== undefined ? { startedAtMs: explicitTurnStartMs } : {}),
-          ...(explicitTurnDurationMs !== null ? { durationMs: explicitTurnDurationMs } : {}),
-          owner: effectiveOwner,
-          workspaceId: effectiveWorkspaceId,
-          branch,
-          provider: agent.provider,
-          model,
-          currentUsage,
-          outcome: outcomeKind,
-          promptPreview: artifacts.promptPreview,
-          resultSummary: artifacts.resultSummary,
-          changedFiles: artifacts.changedFiles,
-          toolCallCount: artifacts.toolCallCount,
-          prUrl: artifacts.prUrl,
-          stopKind: classification.stopKind,
-          asksUser: classification.asksUser,
-          nudgeKind: classification.nudgeKind,
-          nudgeQuote: classification.nudgeQuote,
-          quotaResetAt: classification.quotaResetAt,
-        });
-      } catch (error) {
-        console.error("[TeamCollab] Failed to record turn usage:", error);
-      }
-
-      if (managedBot) {
-        const afterLabels =
-          snapLabels ?? (agent as { labels?: Readonly<Record<string, string>> }).labels;
-        const isChildSubagent = Boolean(
-          agent.parentAgentId?.trim() || afterLabels?.["paseo.parent-agent-id"]?.trim(),
-        );
-        if (!isChildSubagent) {
-          const activeThreadId =
-            threadByAgentAfter?.threadId ??
-            managedBotMeta?.threadId ??
-            botMemoryStore.listThreads(managedBot.id).find((t) => t.agentId === agent.id)
-              ?.threadId ??
-            null;
-          if (activeThreadId) {
-            try {
-              botMemoryStore.recordThreadTurnCompletion(activeThreadId, {
-                stopKind: classification.stopKind,
-                asksUser: classification.asksUser,
-              });
-            } catch {
-              // Ignore thread turn completion persistence errors
-            }
-            try {
-              const activeThread = botMemoryStore.getThread(activeThreadId);
-              if (activeThread) {
-                const named = await botRuntime.maybeAutoNameThreadFromMessage({
-                  bot: managedBot,
-                  thread: activeThread,
-                  messageText: artifacts.promptExtractText ?? artifacts.promptPreview,
-                  paseo: servicePaseo,
-                });
-                botRuntime.maybeAdoptHostThreadTitle({
-                  bot: managedBot,
-                  thread: named ?? activeThread,
-                  hostTitle: snapTitle,
-                });
-              }
-            } catch {
-              // Ignore auto-naming / host title adoption errors
-            }
-          }
-          const resolvedProvider =
-            snapProvider ??
-            (typeof agent.provider === "string" && agent.provider.trim().length > 0
-              ? agent.provider.trim()
-              : null);
-          try {
-            const liveBot = botStore.getBot(managedBot.id) ?? managedBot;
-            if (!liveBot.provider && agent.id === liveBot.primaryAgentId && resolvedProvider) {
-              botStore.upsertBot({
-                ...liveBot,
-                provider: resolvedProvider,
-                ...(model ? { model } : {}),
-                updatedAt: new Date().toISOString(),
-              });
-            }
-            if (
-              liveBot.memoryPolicy.autoExtractMemory &&
-              liveBot.memoryPolicy.mode !== "mcp" &&
-              outcomeKind === "completed"
-            ) {
-              const candidate = extractDurablePreferenceCandidate(
-                artifacts.promptExtractText ?? artifacts.promptPreview,
-              );
-              if (candidate) {
-                botMemoryStore.appendLearnedPreferenceIfNovel(liveBot.id, candidate);
-              }
-            }
-          } catch {
-            // Ignore provider sync / auto-extract failure
-          }
-          if (!relayedAfterTurn) {
-            await botDelegation.handleBotTurnAfter({
-              botAgentId: agent.id,
-              outcomeKind,
-              stopKind: classification.stopKind,
-              asksUser: classification.asksUser,
-              resultText: artifacts.assistantText || artifacts.resultSummary,
-              errorMessage: outcomeErrorMessage,
-              turnId: turnId ?? null,
-              turnStartedAtMs: recordedStartMs ?? null,
-              paseo: servicePaseo,
-            });
-            try {
-              await botRuntime.handleScheduledRunTurnAfter({
-                botId: managedBot.id,
-                botAgentId: agent.id,
-                threadId: activeThreadId,
-                outcomeKind,
-                stopKind: classification.stopKind,
-                asksUser: classification.asksUser,
-                promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
-                resultSummary: artifacts.assistantText || artifacts.resultSummary,
-                errorMessage: outcomeErrorMessage,
-              });
-            } catch (error) {
-              console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
-            }
-          }
-        }
-        void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
-      }
-
-      if (!isManagedBotAfter) {
-        await botDelegation.handleCallerTurnAfter(agent.id, servicePaseo);
-      }
-
-      // Async budget threshold evaluation (non-blocking)
-      if (!isManagedBotAfter) {
-        try {
-          triageMonitor.evaluateAndNotifyBudgets({
-            ownerId: effectiveOwner?.id ?? null,
-            ownerName: effectiveOwner?.name ?? null,
-            workspaceId: effectiveWorkspaceId ?? null,
-          });
-        } catch {
-          // Ignore budget alert evaluation failure
-        }
-      }
-
-      // Real-time sound alert emission (non-bot agents only; bots notify via BotNotifier)
-      let resolvedWsSnap: Awaited<ReturnType<typeof fetchWorkspaceSnapshot>> = null;
-      if (!isManagedBotAfter && effectiveWorkspaceId) {
-        resolvedWsSnap = await fetchWorkspaceSnapshot(effectiveWorkspaceId, context.paseo).catch(
-          () => null,
-        );
-      }
-      if (!isManagedBotAfter) {
-        try {
-          const host = await ensureHostIdentity(context.paseo);
-          const wsSnap = resolvedWsSnap;
-          const harness = extractAgentHarnessSnapshot(snapMetadata);
-          const parentAgentId =
-            agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
-          let wsSoundOverride: WorkspaceSoundOverride | null = null;
-          if (wsSnap) {
-            wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
-          } else if (effectiveWorkspaceId) {
-            wsSoundOverride =
-              workspaceSoundMetaCache.get(effectiveWorkspaceId)?.workspaceOverride ?? null;
-          }
-          soundAlertHub.emitTurnStopAlert({
-            agentId: agent.id,
-            turnId,
-            stopKind: classification.stopKind,
-            prUrl: artifacts.prUrl,
-            nudgeKind: classification.nudgeKind,
-            durationMs: turnDurationMs,
-            hostId: host.hostId,
-            hostLabel: host.hostLabel,
-            workspaceId: effectiveWorkspaceId ?? null,
-            workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
-            projectName: wsSnap?.projectName ?? null,
-            branch: branch ?? wsSnap?.branch ?? null,
-            workspaceLabels: wsSnap?.labels ?? [],
-            workspaceOverride: wsSoundOverride,
-            hostSettingsRevision: cachedSoundSettingsRevision,
-            agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
-            isSubagent: Boolean(parentAgentId),
-            isBackground: Boolean(agent.background),
-            agentHarnessRole: harness?.role ?? null,
-            owner: effectiveOwner,
-          });
-        } catch {
-          // Ignore sound alert emission failure
-        }
-      }
-
-      if (!isManagedBotAfter) {
-        triageMonitor.bumpRevision();
-        markSnapshotBriefsDirty();
-
-        const cachedMeta = effectiveWorkspaceId
-          ? workspaceSoundMetaCache.get(effectiveWorkspaceId)
-          : undefined;
-        const eventProjectName = resolvedWsSnap?.projectName ?? cachedMeta?.projectName ?? null;
-        const eventWorkspaceName =
-          resolvedWsSnap?.name ?? resolvedWsSnap?.title ?? cachedMeta?.workspaceName ?? snapTitle;
-        const eventWorkspaceDir =
-          resolvedWsSnap?.workspaceDirectory ??
-          resolvedWsSnap?.projectRootPath ??
-          cachedMeta?.workspaceDir ??
-          effectiveCwd ??
-          null;
-
-        if (outcomeKind === "failed" && !relayedAfterTurn) {
-          void botScheduler
-            .handlePluginEvent(
-              {
-                kind: "turn.failed",
-                hostId: cachedHostId ?? "local",
-                projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
-                projectName: eventProjectName,
-                workspaceId: effectiveWorkspaceId ?? null,
-                workspaceName: eventWorkspaceName,
-                workspaceDir: eventWorkspaceDir,
-                agentId: agent.id,
-                memberId: effectiveOwner?.id ?? null,
-                summary: outcomeErrorMessage || `Agent ${agent.id} turn failed`,
-                isBotOrigin: false,
-              },
-              servicePaseo,
-            )
-            .catch(() => {});
-        } else if (artifacts.createdPrUrl && artifacts.createdPrKey) {
-          let claimed = false;
-          try {
-            claimed = botMemoryStore.claimEmittedPrEvent({
-              prKey: artifacts.createdPrKey,
-              canonicalUrl: artifacts.createdPrUrl,
-              workspaceId: effectiveWorkspaceId ?? null,
-              agentId: agent.id,
-              turnId: turnId ?? null,
-            });
-          } catch (error) {
-            console.error("[TeamCollab] Failed to claim emitted PR event:", error);
-            claimed = false;
-          }
-          if (claimed) {
-            void botScheduler
-              .handlePluginEvent(
-                {
-                  kind: "turn.pr_created",
-                  hostId: cachedHostId ?? "local",
-                  projectKey: eventProjectName ?? effectiveWorkspaceId ?? effectiveCwd,
-                  projectName: eventProjectName,
-                  workspaceId: effectiveWorkspaceId ?? null,
-                  workspaceName: eventWorkspaceName,
-                  workspaceDir: eventWorkspaceDir,
-                  agentId: agent.id,
-                  memberId: effectiveOwner?.id ?? null,
-                  summary: `Created PR: ${artifacts.createdPrUrl}`,
-                  prUrl: artifacts.createdPrUrl,
-                  entityKey: artifacts.createdPrKey,
-                  isBotOrigin: false,
-                },
-                servicePaseo,
-              )
-              .catch(() => {});
-          }
-        }
-
-        if (!relayedAfterTurn) {
-          await botRuntime.handleDispatchedAgentTurnAfter({
-            agentId: agent.id,
-            workspaceId: effectiveWorkspaceId ?? null,
-            outcomeKind,
-            stopKind: classification.stopKind,
-            asksUser: classification.asksUser,
-            resultSummary: artifacts.resultSummary || artifacts.assistantText,
-            errorMessage: outcomeErrorMessage,
-            prUrl: artifacts.prUrl,
-            changedFiles: artifacts.changedFiles?.files ?? [],
-            turnId: turnId ?? null,
-            turnStartedAtMs: recordedStartMs ?? null,
-            paseo: servicePaseo,
-          });
-        }
-        invalidateSnapshotCache();
-        triageMonitor.bumpRevision();
-
-        // If workspace owner changed while this turn was running, reload session now for the next turn
-        await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
-
-        // Trigger deferred naming for blank-created workspace/agent on first captured user prompt
-        namingManager.handleAgentTurnPrompt({
-          agent: {
-            id: agent.id,
-            workspaceId: effectiveWorkspaceId ?? null,
-            parentAgentId: agent.parentAgentId,
-            cwd: effectiveCwd || agent.cwd,
-            title: snapTitle,
-            background: Boolean(agent.background),
-            metadata: (snapMetadata ?? {}) as Record<string, unknown>,
-          },
-          prompt: artifacts.promptPreview,
-          paseo: servicePaseo,
-        });
-      }
-
-      if (!relayedAfterTurn && botTaskService.hasLinkedTaskForAgent(agent.id)) {
-        await botTaskService.handleLinkedAgentTurnAfter({
-          agentId: agent.id,
-          workspaceId: effectiveWorkspaceId ?? null,
-          outcomeKind,
-          prUrl: artifacts.prUrl,
-          paseo: servicePaseo,
-        });
-      }
-      if (!relayedAfterTurn) {
-        try {
-          await routingEscalation.handleOuterTaskTurnOutcome({
-            agentId: agent.id,
-            workspaceId: effectiveWorkspaceId ?? null,
-            cwd: effectiveCwd || agent.cwd || null,
-            outcomeKind,
-            stopKind: classification.stopKind,
-            errorMessage: outcomeErrorMessage,
-            resultSummary: artifacts.resultSummary || artifacts.assistantText,
-            metadata: snapMetadata ?? agent.metadata,
-            provider: effectiveRoutingProvider,
-            relayedAfterTurn,
-            userInterrupted,
-            paseo: servicePaseo,
-          });
-        } catch (escErr) {
-          console.warn(
-            `[TeamCollab] Routing escalation outer turn check failed for '${agent.id}':`,
-            escErr,
-          );
-        }
-      }
-    } finally {
-      if (isManagedBot) {
-        botDelegation.clearTurnMutatedTasks(agent.id);
-      }
-    }
+  const handleAgentTurnAfter = createAgentTurnAfterHandler({
+    resolveServicePaseo,
+    capturePaseo,
+    fetchTimelineForTurn,
+    fetchWorkspaceSnapshot,
+    ensureHostIdentity,
+    getCachedHostId: () => cachedHostId,
+    getCachedSettings: () => cachedSettings,
+    getCachedSoundSettingsRevision: () => cachedSoundSettingsRevision,
+    getWorkspaceSoundMeta: (workspaceId) => workspaceSoundMetaCache.get(workspaceId),
+    turnStartedAtMsByKey,
+    markSnapshotBriefsDirty,
+    invalidateSnapshotCache,
+    recordObservedTurnToolCalls: (params) =>
+      recordObservedTurnToolCalls({ ...params, usageLedger }),
+    routingFailover,
+    botTaskService,
+    triageMonitor,
+    attributionGuard,
+    botMemoryStore,
+    botStore,
+    secretStore,
+    usageLedger,
+    gitConfigurator,
+    modelRouter,
+    circuitBreaker,
+    botRuntime,
+    botDelegation,
+    botScheduler,
+    soundAlertHub,
+    namingManager,
+    routingEscalation,
   });
+
+  const removeAgentTurnAfter = server.addHook("agent.turn.after", handleAgentTurnAfter);
 
   const clearAgentTurnTiming = (agentId: string) => {
     const prefix = `${agentId}:`;

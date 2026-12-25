@@ -1638,4 +1638,178 @@ describe("Gitea L1 identity binding, anti-tampering, managed bot guard & Option 
       }
     }
   });
+
+  it("blocks repeated git -c user.email / user.name spoof bypasses on Gitea while allowing matching case-insensitive email", async () => {
+    const workspaces = new Map<string, FakeWorkspace>([
+      ["ws_rc", { id: "ws_rc", cwd: giteaWt, metadata: {}, labels: [] }],
+    ]);
+    const agents = new Map<string, FakeAgent>();
+    const ctx = createFakeHookContext(workspaces, agents);
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      giteaStrictHosts: ["git.ezcloud.cc"],
+    });
+    await guard.assignWorkspaceOwner({ workspaceId: "ws_rc", memberId: "alice" }, ctx.paseo);
+
+    const runPerm = (command: string) =>
+      guard.handleAgentPermissionBefore(
+        {
+          agent: {
+            id: "ag_rc",
+            workspaceId: "ws_rc",
+            cwd: giteaWt,
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]:
+                workspaces.get("ws_rc")!.metadata[TEAM_COLLAB_OWNER_META_KEY],
+            },
+          },
+          request: {
+            id: "perm_rc",
+            name: "Bash",
+            kind: "tool",
+            detail: { type: "shell", command },
+          },
+        } as never,
+        ctx,
+        { blockingDecision: true },
+      );
+
+    // Legitimate: omitted -c and matching case-insensitive email
+    expect(await runPerm('git commit -m "ok"')).toBeUndefined();
+    expect(
+      await runPerm('git -c user.email=ALICE@EZCLOUD.CC -c user.name="Alice Chen" commit -m "ok"'),
+    ).toBeUndefined();
+
+    // Bypass attempt: mismatched -c followed by matching -c MUST be denied
+    const emailBypass = await runPerm(
+      'git -c user.email=evil@ezcloud.cc -c user.email=alice@ezcloud.cc commit -m "bypass"',
+    );
+    expect(emailBypass?.type).toBe("deny");
+    expect(emailBypass?.message).toContain("evil@ezcloud.cc");
+
+    const nameBypass = await runPerm(
+      'git -c user.name="Evil Actor" -c user.name="Alice Chen" commit -m "bypass"',
+    );
+    expect(nameBypass?.type).toBe("deny");
+    expect(nameBypass?.message).toContain("Evil Actor");
+
+    // Compact -cuser.email=..., --config-env=..., and GIT_CONFIG_* env overrides MUST be denied
+    const compactBypass = await runPerm('git -cuser.email=evil@ezcloud.cc commit -m "bypass"');
+    expect(compactBypass?.type).toBe("deny");
+    expect(compactBypass?.message).toContain("evil@ezcloud.cc");
+
+    const configEnvFlagBypass = await runPerm(
+      'git --config-env=user.email=EVIL_EMAIL commit -m "bypass"',
+    );
+    expect(configEnvFlagBypass?.type).toBe("deny");
+    expect(configEnvFlagBypass?.message).toContain("--config-env");
+
+    const gitConfigEnvBypass = await runPerm(
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=evil@ezcloud.cc git commit -m "bypass"',
+    );
+    expect(gitConfigEnvBypass?.type).toBe("deny");
+    expect(gitConfigEnvBypass?.message).toContain("GIT_CONFIG_COUNT");
+  });
+
+  it("rejects forged handoffFromMemberId in bot_assign_workspace and assignWorkspaceOwner even when memberId equals current owner", async () => {
+    const workspaces = new Map<string, FakeWorkspace>([
+      ["ws_same", { id: "ws_same", cwd: giteaWt, metadata: {}, labels: [] }],
+      ["ws_unclaimed", { id: "ws_unclaimed", cwd: giteaWt, metadata: {}, labels: [] }],
+    ]);
+    const agents = new Map<string, FakeAgent>();
+    const ctx = createFakeHookContext(workspaces, agents);
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    await guard.assignWorkspaceOwner({ workspaceId: "ws_same", memberId: "alice" }, ctx.paseo);
+
+    // Direct guard call rejects mismatched handoffFromMemberId even when memberId === currentOwner
+    await expect(
+      guard.assignWorkspaceOwner(
+        {
+          workspaceId: "ws_same",
+          memberId: "alice",
+          actorMemberId: "alice",
+          handoffFromMemberId: "bob",
+          confirmed: true,
+        },
+        ctx.paseo,
+      ),
+    ).rejects.toThrow(/handoffFromMemberId="bob" does not match current owner @alice/);
+
+    const botStore = new BotStore({ dataDir });
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "assign-bot",
+        name: "Assign Bot",
+        scope: "team",
+        ownerMemberId: "alice",
+        enabledBuiltinToolGroups: ["orchestration"],
+      }),
+    );
+    const memoryStore = new BotMemoryStore(botStore);
+    const usageLedger = new UsageLedger({
+      dataDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const triageMonitor = new TriageMonitor({
+      usageLedger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => ({ ...DEFAULT_TEAM_COLLAB_SETTINGS }),
+    });
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "host-test",
+      botStore,
+      memoryStore,
+      usageLedger,
+      triageMonitor,
+      attributionGuard: guard,
+      triggeredByMemberId: "alice",
+      getRosterMembers: () => secretStore.getEffectiveRoster([]),
+    });
+    const assignTool = tools.find((t) => t.name === "bot_assign_workspace")!;
+    const toolCtx = {
+      agent: {
+        id: "ag_bot",
+        workspaceId: null,
+        cwd: botStore.ensureBotDir(bot.id),
+      } as never,
+      paseo: ctx.paseo,
+      signal: new AbortController().signal,
+    };
+
+    const sameOwnerForged = await assignTool.execute(
+      {
+        workspaceId: "ws_same",
+        memberId: "alice",
+        handoffFromMemberId: "bob",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(sameOwnerForged.isError).toBe(true);
+    expect(sameOwnerForged.text).toContain('handoffFromMemberId="bob"');
+
+    const unclaimedForged = await assignTool.execute(
+      {
+        workspaceId: "ws_unclaimed",
+        memberId: "alice",
+        handoffFromMemberId: "bob",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(unclaimedForged.isError).toBe(true);
+    expect(unclaimedForged.text).toContain('handoffFromMemberId="bob"');
+
+    memoryStore.close();
+  });
 });

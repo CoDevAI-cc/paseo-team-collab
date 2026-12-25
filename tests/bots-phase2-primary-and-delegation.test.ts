@@ -1226,8 +1226,15 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
       if (id === parentDel.botAgentId) {
         return {
           ...handle,
+          refresh: async () =>
+            ({
+              agent: {
+                id: parentDel.botAgentId,
+                archivedAt: "2026-12-25T10:00:00.000Z",
+              },
+            }) as never,
           send: async () => {
-            throw new Error("Parent agent was archived");
+            throw new Error("Agent is archived: " + parentDel.botAgentId);
           },
         };
       }

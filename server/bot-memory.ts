@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { formatKnowledgeIndexBlock } from "./bot-knowledge-access.js";
+import { OneShotDeliveryGate } from "./delivery-gate.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
@@ -24,8 +26,10 @@ import {
   sanitizeDecisionText,
   validateTaskParentReparenting,
   type BotDefinition,
+  type BotDelegationCallbackRetryability,
   type BotDelegationIntent,
   type BotDelegationMode,
+  type BotDelegationOutcomeKind,
   type BotDelegationRecord,
   type BotDelegationStatus,
   type BotEvolutionProposal,
@@ -98,9 +102,14 @@ type BotDelegationRow = {
   status: string;
   verdict: string | null;
   result_summary: string | null;
+  outcome_kind: string | null;
   callback_delivered: number;
+  callback_delivered_at: string | null;
   callback_attempts: number | null;
   callback_last_error: string | null;
+  callback_retryability: string | null;
+  callback_next_retry_at: string | null;
+  sync_fallback: number | null;
   last_notified_task_status: string | null;
   task_id: string | null;
   created_at: string;
@@ -111,9 +120,10 @@ type BotDelegationRow = {
 const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace_id, caller_title,
                 caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
                 bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
-                task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
-                callback_attempts, callback_last_error, last_notified_task_status,
-                task_id, created_at, updated_at, completed_at`;
+                task_summary, intent, mode, status, verdict, result_summary, outcome_kind,
+                callback_delivered, callback_delivered_at, callback_attempts, callback_last_error,
+                callback_retryability, callback_next_retry_at, sync_fallback,
+                last_notified_task_status, task_id, created_at, updated_at, completed_at`;
 import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
 
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
@@ -137,16 +147,6 @@ export interface BotTriggerRunSettlementMeta {
   settlementStatus?: BotScheduleRunSettlementStatus | null;
   settledAt?: string | null;
   cooldownKey?: string | null;
-}
-
-export interface ClaimEmittedPrEventInput {
-  prKey: string;
-  canonicalUrl: string;
-  workspaceId?: string | null;
-  agentId?: string | null;
-  turnId?: string | null;
-  nowIso?: string;
-  retentionDays?: number;
 }
 
 export interface BotTrackedTriggerRunRow {
@@ -556,10 +556,11 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 15;
+export const BOT_MEMORY_SCHEMA_VERSION = 16;
 
 export class BotMemoryStore {
   readonly dbPath: string;
+  readonly deliveryGate: OneShotDeliveryGate;
   private readonly db: DatabaseSync;
   private readonly botStore: BotStore;
   private ftsEnabled = false;
@@ -569,6 +570,7 @@ export class BotMemoryStore {
     this.botStore = botStore;
     this.dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     this.db = new DatabaseSync(this.dbPath);
+    this.deliveryGate = new OneShotDeliveryGate(this.db, () => this.closed);
 
     try {
       fs.chmodSync(this.dbPath, 0o600);
@@ -695,9 +697,14 @@ export class BotMemoryStore {
         status TEXT NOT NULL,
         verdict TEXT,
         result_summary TEXT,
+        outcome_kind TEXT,
         callback_delivered INTEGER NOT NULL DEFAULT 0,
+        callback_delivered_at TEXT,
         callback_attempts INTEGER NOT NULL DEFAULT 0,
         callback_last_error TEXT,
+        callback_retryability TEXT,
+        callback_next_retry_at TEXT,
+        sync_fallback INTEGER NOT NULL DEFAULT 0,
         last_notified_task_status TEXT,
         task_id TEXT,
         created_at TEXT NOT NULL,
@@ -953,6 +960,29 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_task_id TEXT`);
       addedCallerCols = true;
     }
+    let addedV16DelegationCols = false;
+    if (!existingDelegationCols.has("outcome_kind")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN outcome_kind TEXT`);
+      addedV16DelegationCols = true;
+    }
+    if (!existingDelegationCols.has("callback_retryability")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN callback_retryability TEXT`);
+      addedV16DelegationCols = true;
+    }
+    if (!existingDelegationCols.has("callback_delivered_at")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN callback_delivered_at TEXT`);
+      addedV16DelegationCols = true;
+    }
+    if (!existingDelegationCols.has("callback_next_retry_at")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN callback_next_retry_at TEXT`);
+      addedV16DelegationCols = true;
+    }
+    if (!existingDelegationCols.has("sync_fallback")) {
+      this.db.exec(
+        `ALTER TABLE bot_delegations ADD COLUMN sync_fallback INTEGER NOT NULL DEFAULT 0`,
+      );
+      addedV16DelegationCols = true;
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_id
         ON bot_delegations(task_id) WHERE task_id IS NOT NULL;
@@ -1204,6 +1234,7 @@ export class BotMemoryStore {
       addedScheduleSettlementCols ||
       addedCooldownCol ||
       addedCallerCols ||
+      addedV16DelegationCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -1298,6 +1329,20 @@ export class BotMemoryStore {
 
         if (addedCallerCols || currentUserVersion < 13) {
           this.backfillLegacyOrphanDelegationsInner();
+        }
+
+        if (addedV16DelegationCols || currentUserVersion < 16) {
+          this.db.exec(`
+            UPDATE bot_delegations
+            SET outcome_kind = 'timeout'
+            WHERE outcome_kind IS NULL
+              AND result_summary LIKE 'TIMEOUT:%';
+
+            UPDATE bot_delegations
+            SET callback_retryability = 'permanent'
+            WHERE callback_retryability IS NULL
+              AND callback_last_error LIKE '[permanent]%';
+          `);
         }
 
         this.db.exec(`PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION};`);
@@ -3564,7 +3609,7 @@ export class BotMemoryStore {
     }
     if (patch.resultSummary !== undefined) {
       sets.push("result_summary = ?");
-      args.push(patch.resultSummary ? patch.resultSummary.slice(0, 2000) : null);
+      args.push(settleResultText(patch.resultSummary, { surface: "dispatchRecordSummary" }));
     }
     if (patch.completedAt !== undefined) {
       sets.push("completed_at = ?");
@@ -3578,19 +3623,6 @@ export class BotMemoryStore {
       .prepare(`UPDATE bot_dispatches SET ${sets.join(", ")} WHERE dispatch_id = ?`)
       .run(...args);
     return this.getBotDispatch(dispatchId);
-  }
-
-  claimBotDispatchDelivery(dispatchId: string, nowIso?: string): boolean {
-    if (this.closed || !dispatchId.trim()) return false;
-    const updatedAt = nowIso?.trim() || new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_dispatches
-         SET callback_delivered = 1, updated_at = ?
-         WHERE dispatch_id = ? AND callback_delivered = 0`,
-      )
-      .run(updatedAt, dispatchId.trim());
-    return Number(res.changes ?? 0) > 0;
   }
 
   createEvolutionProposal(
@@ -4164,19 +4196,6 @@ export class BotMemoryStore {
     return Number(res.changes ?? 0) > 0;
   }
 
-  claimTriggerRunNotification(runId: string, nowIso?: string): boolean {
-    if (this.closed || !runId.trim()) return false;
-    const claimedAt = nowIso?.trim() || new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_trigger_runs
-         SET notified_at = ?
-         WHERE run_id = ? AND notified_at IS NULL`,
-      )
-      .run(claimedAt, runId.trim());
-    return Number(res.changes ?? 0) > 0;
-  }
-
   listTriggerRuns(botId: string, limit = 25): BotTriggerRunRecord[] {
     if (this.closed) return [];
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
@@ -4267,6 +4286,14 @@ export class BotMemoryStore {
     ) {
       verdict = row.verdict;
     }
+    let outcomeKind: BotDelegationOutcomeKind | null = null;
+    if (row.outcome_kind === "timeout") {
+      outcomeKind = row.outcome_kind;
+    }
+    let callbackRetryability: BotDelegationCallbackRetryability | null = null;
+    if (row.callback_retryability === "permanent" || row.callback_retryability === "retryable") {
+      callbackRetryability = row.callback_retryability;
+    }
     let delegationChain: string[] = [];
     if (typeof row.delegation_chain === "string" && row.delegation_chain.trim().length > 0) {
       try {
@@ -4301,9 +4328,14 @@ export class BotMemoryStore {
       status,
       verdict,
       resultSummary: row.result_summary,
+      outcomeKind,
       callbackDelivered: row.callback_delivered === 1,
+      callbackDeliveredAt: row.callback_delivered_at ?? null,
       callbackAttempts: Number(row.callback_attempts ?? 0),
       callbackLastError: row.callback_last_error ?? null,
+      callbackRetryability,
+      callbackNextRetryAt: row.callback_next_retry_at ?? null,
+      syncFallback: row.sync_fallback === 1,
       lastNotifiedTaskStatus: row.last_notified_task_status ?? null,
       ...(row.task_id ? { taskId: row.task_id } : {}),
       createdAt: row.created_at,
@@ -4316,15 +4348,23 @@ export class BotMemoryStore {
     if (this.closed) {
       throw new Error("BotMemoryStore is closed");
     }
+    let callbackDeliveredAt: string | null = null;
+    if (record.callbackDeliveredAt !== undefined) {
+      callbackDeliveredAt = record.callbackDeliveredAt;
+    } else if (record.callbackDelivered) {
+      callbackDeliveredAt = record.updatedAt;
+    }
     this.db
       .prepare(
         `INSERT INTO bot_delegations (
            delegation_id, caller_agent_id, caller_workspace_id, caller_title,
            caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
            bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
-           task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
+           task_summary, intent, mode, status, verdict, result_summary, outcome_kind,
+           callback_delivered, callback_delivered_at, callback_attempts, callback_last_error,
+           callback_retryability, callback_next_retry_at, sync_fallback,
            task_id, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.delegationId,
@@ -4347,7 +4387,14 @@ export class BotMemoryStore {
         record.status,
         record.verdict ?? null,
         record.resultSummary ?? null,
+        record.outcomeKind ?? null,
         record.callbackDelivered ? 1 : 0,
+        callbackDeliveredAt,
+        Math.max(0, Math.floor(record.callbackAttempts ?? 0)),
+        record.callbackLastError ?? null,
+        record.callbackRetryability ?? null,
+        record.callbackNextRetryAt ?? null,
+        record.syncFallback ? 1 : 0,
         record.taskId ?? null,
         record.createdAt,
         record.updatedAt,
@@ -4669,6 +4716,7 @@ export class BotMemoryStore {
              status,
              verdict,
              result_summary,
+             outcome_kind,
              completed_at,
              ROW_NUMBER() OVER (
                PARTITION BY task_id
@@ -4691,7 +4739,9 @@ export class BotMemoryStore {
            AND TRIM(ls.completed_at) != ''
            AND ls.completed_at <= ?
            AND (ls.verdict IS NULL OR ls.verdict NOT IN ('revise', 'escalate_to_user'))
-           AND COALESCE(ls.result_summary, '') NOT LIKE 'TIMEOUT: still in progress%'
+           AND COALESCE(ls.outcome_kind, '') != 'timeout'
+           -- Transitional read-only fallback for pre-v16 rows without outcome_kind; remove 1 week after release.
+           AND (ls.outcome_kind IS NOT NULL OR COALESCE(ls.result_summary, '') NOT LIKE 'TIMEOUT: still in progress%')
            AND NOT EXISTS (
              SELECT 1
              FROM bot_delegations ad
@@ -4740,22 +4790,6 @@ export class BotMemoryStore {
       .run(status, delegationId.trim());
   }
 
-  claimDelegationTaskMilestoneNotification(
-    delegationId: string,
-    nextStatus: string,
-    updatedAt: string = new Date().toISOString(),
-  ): boolean {
-    if (this.closed || !delegationId.trim()) return false;
-    const res = this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET last_notified_task_status = ?, updated_at = ?
-         WHERE delegation_id = ? AND COALESCE(last_notified_task_status, '') != ?`,
-      )
-      .run(nextStatus, updatedAt, delegationId.trim(), nextStatus);
-    return Number(res.changes) > 0;
-  }
-
   touchActiveDelegationUpdatedAtByThread(
     threadId: string,
     updatedAt: string = new Date().toISOString(),
@@ -4776,6 +4810,7 @@ export class BotMemoryStore {
       status: BotDelegationStatus;
       verdict?: BotReviewVerdict | null;
       resultSummary?: string | null;
+      outcomeKind?: BotDelegationOutcomeKind | null;
       completedAt?: string | null;
       updatedAt?: string;
     },
@@ -4792,6 +4827,10 @@ export class BotMemoryStore {
       sets.push("result_summary = ?");
       args.push(patch.resultSummary);
     }
+    if (patch.outcomeKind !== undefined) {
+      sets.push("outcome_kind = ?");
+      args.push(patch.outcomeKind);
+    }
     if (patch.completedAt !== undefined) {
       sets.push("completed_at = ?");
       args.push(patch.completedAt);
@@ -4803,67 +4842,16 @@ export class BotMemoryStore {
     return this.getDelegation(delegationId);
   }
 
-  claimDelegationDelivery(
-    delegationId: string,
-    updatedAt: string = new Date().toISOString(),
-  ): boolean {
-    if (this.closed) return false;
+  markDelegationSyncFallback(delegationId: string): boolean {
+    if (this.closed || !delegationId.trim()) return false;
     const res = this.db
       .prepare(
         `UPDATE bot_delegations
-         SET callback_delivered = 1, updated_at = ?
-         WHERE delegation_id = ? AND callback_delivered = 0`,
+         SET sync_fallback = 1
+         WHERE delegation_id = ? AND sync_fallback = 0`,
       )
-      .run(updatedAt, delegationId);
+      .run(delegationId.trim());
     return Number(res.changes) > 0;
-  }
-
-  releaseDelegationDeliveryForRetry(
-    delegationId: string,
-    params: {
-      attempts: number;
-      lastError: string;
-      updatedAt?: string;
-    },
-  ): boolean {
-    if (this.closed) return false;
-    const updatedAt = params.updatedAt ?? new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET callback_delivered = 0,
-             callback_attempts = ?,
-             callback_last_error = ?,
-             updated_at = ?
-         WHERE delegation_id = ? AND callback_delivered = 1`,
-      )
-      .run(
-        Math.max(0, Math.floor(params.attempts)),
-        params.lastError.slice(0, 500),
-        updatedAt,
-        delegationId,
-      );
-    return Number(res.changes) > 0;
-  }
-
-  recordDelegationDeliverySuccess(
-    delegationId: string,
-    params: {
-      attempts: number;
-      updatedAt?: string;
-    },
-  ): void {
-    if (this.closed) return;
-    const updatedAt = params.updatedAt ?? new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET callback_attempts = ?,
-             callback_last_error = NULL,
-             updated_at = ?
-         WHERE delegation_id = ?`,
-      )
-      .run(Math.max(0, Math.floor(params.attempts)), updatedAt, delegationId);
   }
 
   listUndeliveredTerminalDelegations(options?: {
@@ -4880,8 +4868,14 @@ export class BotMemoryStore {
            WHERE status IN ('completed', 'failed', 'canceled')
              AND callback_delivered = 0
              AND callback_attempts < ?
-             AND (callback_last_error IS NULL OR callback_last_error NOT LIKE '[permanent]%')
-           ORDER BY updated_at ASC, rowid ASC
+             AND COALESCE(callback_retryability, '') != 'permanent'
+             -- Transitional read-only fallback for pre-v16 rows without callback_retryability; remove 1 week after release.
+             AND (
+               callback_retryability IS NOT NULL
+               OR callback_last_error IS NULL
+               OR callback_last_error NOT LIKE '[permanent]%'
+             )
+           ORDER BY COALESCE(callback_next_retry_at, updated_at) ASC, updated_at ASC, rowid ASC
            LIMIT ?`,
         )
         .all(Math.max(1, Math.floor(options.maxAttempts)), bounded) as BotDelegationRow[];
@@ -4964,41 +4958,6 @@ export class BotMemoryStore {
       .prepare(`SELECT 1 FROM bot_emitted_pr_events WHERE pr_key = ? LIMIT 1`)
       .get(normalizedKey);
     return Boolean(row);
-  }
-
-  claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {
-    if (this.closed) return false;
-    const normalizedKey = input.prKey.trim().toLowerCase();
-    const normalizedUrl = input.canonicalUrl.trim();
-    if (!normalizedKey || !normalizedUrl) {
-      return false;
-    }
-    const parsedNowMs = input.nowIso ? Date.parse(input.nowIso) : Number.NaN;
-    const effectiveNowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now();
-    const createdAt = new Date(effectiveNowMs).toISOString();
-    const retentionDays = input.retentionDays ?? 90;
-
-    return this.runInImmediateTx(() => {
-      if (Number.isFinite(retentionDays) && retentionDays > 0) {
-        const cutoffIso = new Date(effectiveNowMs - retentionDays * 86_400_000).toISOString();
-        this.db.prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`).run(cutoffIso);
-      }
-      const res = this.db
-        .prepare(
-          `INSERT OR IGNORE INTO bot_emitted_pr_events (
-             pr_key, canonical_url, workspace_id, agent_id, turn_id, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          normalizedKey,
-          normalizedUrl,
-          input.workspaceId?.trim() || null,
-          input.agentId?.trim() || null,
-          input.turnId?.trim() || null,
-          createdAt,
-        );
-      return Number(res.changes ?? 0) > 0;
-    });
   }
 
   listPendingEvolutionProposalsForBots(
@@ -6873,21 +6832,6 @@ export class BotMemoryStore {
       .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
       .run(terminalAtIso.trim(), kind, targetId.trim());
     return Number(res.changes ?? 0);
-  }
-
-  claimTaskReconcileNudge(taskId: string, fingerprint: string, nowIso: string): boolean {
-    if (this.closed || !taskId.trim() || !fingerprint.trim()) return false;
-    const res = this.db
-      .prepare(
-        `UPDATE bot_tasks
-         SET last_reconcile_fingerprint = ?,
-             last_reconcile_nudged_at = ?
-         WHERE task_id = ?
-           AND status = 'in_progress'
-           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
-      )
-      .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
-    return Number(res.changes ?? 0) === 1;
   }
 
   appendTaskEvent(input: {

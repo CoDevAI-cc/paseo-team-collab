@@ -1752,7 +1752,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
         nowIso: `2026-12-20T09:0${i}:05.000Z`,
       });
     }
-    memoryStore.releaseDelegationDeliveryForRetry("del_out_0", {
+    memoryStore.deliveryGate.releaseDelegationDeliveryForRetry("del_out_0", {
       attempts: 2,
       lastError: "timeout",
     });

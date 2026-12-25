@@ -1,0 +1,943 @@
+// @vitest-environment node
+import { describe, expect, it, vi } from "vitest";
+import {
+  handleAgentTurnAfter,
+  parseOptionalTurnDurationMs,
+  parseOptionalTurnTimestampMs,
+  resolveTurnTiming,
+  type AgentTurnAfterContext,
+  type AgentTurnAfterDeps,
+  type AgentTurnAfterPayload,
+} from "../server/agent-turn-after.js";
+import { BotNotifier } from "../server/bot-notifier.js";
+import { BotScheduler } from "../server/bot-scheduler.js";
+import type { SecretStore } from "../server/secret-store.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_META_KEY,
+  TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+} from "../shared/contracts.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+
+function makeTimelineForTurn(params: {
+  turnId: string;
+  prompt?: string;
+  assistantText?: string;
+  prUrl?: string;
+  errorMessage?: string;
+}) {
+  const entries: Array<{ turnId: string; item: Record<string, unknown> }> = [
+    {
+      turnId: params.turnId,
+      item: {
+        type: "user_message",
+        text: params.prompt ?? "Run task",
+      },
+    },
+  ];
+  if (params.prUrl) {
+    entries.push({
+      turnId: params.turnId,
+      item: {
+        type: "tool_call",
+        callId: "c_pr",
+        name: "bash",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "shell",
+          command: "gh pr create --title 'PR'",
+          output: params.prUrl,
+          exitCode: 0,
+        },
+      },
+    });
+  }
+  if (params.assistantText !== undefined) {
+    entries.push({
+      turnId: params.turnId,
+      item: {
+        type: "assistant_message",
+        text: params.assistantText,
+      },
+    });
+  }
+  if (params.errorMessage) {
+    entries.push({
+      turnId: params.turnId,
+      item: {
+        type: "error",
+        message: params.errorMessage,
+      },
+    });
+  }
+  return {
+    entries,
+    pageInfo: { hasMore: false },
+  };
+}
+
+function createDepsHarness(overrides?: Partial<AgentTurnAfterDeps>) {
+  const calls: string[] = [];
+  const turnStartedAtMsByKey = new Map<string, number>();
+  const servicePaseo = { tag: "service-paseo" } as unknown as AgentTurnAfterContext["paseo"];
+  const contextPaseo = {
+    tag: "context-paseo",
+    agents: {
+      ref: vi.fn(() => ({
+        refresh: vi.fn().mockResolvedValue({
+          agent: {
+            provider: "codex",
+            model: "gpt-5",
+            title: "Snap Title",
+            labels: {},
+            metadata: {},
+            lastUsage: { inputTokens: 10, outputTokens: 20 },
+          },
+        }),
+        current: vi.fn().mockReturnValue(null),
+      })),
+    },
+  } as unknown as AgentTurnAfterContext["paseo"];
+
+  const deps: AgentTurnAfterDeps = {
+    resolveServicePaseo: vi.fn(() => servicePaseo),
+    capturePaseo: vi.fn(() => {
+      calls.push("capturePaseo");
+    }),
+    fetchTimelineForTurn: vi.fn(async (_handle, turnId) => {
+      calls.push("fetchTimelineForTurn");
+      return makeTimelineForTurn({
+        turnId: turnId ?? "turn_1",
+        prompt: "Implement PR-E",
+        assistantText: "Done implementing PR-E.",
+      });
+    }),
+    fetchWorkspaceSnapshot: vi.fn(async () => {
+      calls.push("fetchWorkspaceSnapshot");
+      return {
+        id: "ws_1",
+        name: "ws-main",
+        title: "Workspace Main",
+        projectName: "team-collab",
+        labels: [],
+        workspaceDirectory: "/repo",
+        projectRootPath: "/repo",
+        branch: "main",
+        metadata: {},
+      };
+    }),
+    ensureHostIdentity: vi.fn(async () => {
+      calls.push("ensureHostIdentity");
+      return { hostId: "host_1", hostLabel: "Host One" };
+    }),
+    getCachedHostId: vi.fn(() => "host_1"),
+    getCachedSettings: vi.fn(() => DEFAULT_TEAM_COLLAB_SETTINGS),
+    getCachedSoundSettingsRevision: vi.fn(() => "rev_1"),
+    getWorkspaceSoundMeta: vi.fn(() => undefined),
+    turnStartedAtMsByKey,
+    markSnapshotBriefsDirty: vi.fn(() => {
+      calls.push("markSnapshotBriefsDirty");
+    }),
+    invalidateSnapshotCache: vi.fn(() => {
+      calls.push("invalidateSnapshotCache");
+    }),
+    recordObservedTurnToolCalls: vi.fn(() => {
+      calls.push("recordObservedTurnToolCalls");
+      return { count: 0, exceeded: false };
+    }),
+    routingFailover: {
+      onTurnEnd: vi.fn(() => {
+        calls.push("routingFailover.onTurnEnd");
+        return false;
+      }),
+    },
+    botTaskService: {
+      hasLinkedTaskForAgent: vi.fn(() => false),
+      handleLinkedAgentTurnAfter: vi.fn(async () => {
+        calls.push("botTaskService.handleLinkedAgentTurnAfter");
+      }),
+    },
+    triageMonitor: {
+      markAgentLive: vi.fn(() => {
+        calls.push("triageMonitor.markAgentLive");
+      }),
+      clearLiveIssueForAgent: vi.fn(() => {
+        calls.push("triageMonitor.clearLiveIssueForAgent");
+      }),
+      consumeRecentUserInterrupt: vi.fn(() => {
+        calls.push("triageMonitor.consumeRecentUserInterrupt");
+        return false;
+      }),
+      evaluateAndNotifyBudgets: vi.fn(() => {
+        calls.push("triageMonitor.evaluateAndNotifyBudgets");
+      }),
+      bumpRevision: vi.fn(() => {
+        calls.push("triageMonitor.bumpRevision");
+        return "rev_next";
+      }),
+    },
+    attributionGuard: {
+      resolveAgentEffectiveOwner: vi.fn(async () => {
+        calls.push("attributionGuard.resolveAgentEffectiveOwner");
+        return {
+          owner: {
+            kind: "member" as const,
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            assignedAt: "2026-12-01T00:00:00.000Z",
+          },
+          workspaceId: "ws_1",
+          cwd: "/repo",
+        };
+      }),
+      handleAgentTurnAfterReloadIfNeeded: vi.fn(async () => {
+        calls.push("attributionGuard.handleAgentTurnAfterReloadIfNeeded");
+        return false;
+      }),
+    },
+    botMemoryStore: {
+      getThreadByAgentId: vi.fn(() => null),
+      listThreads: vi.fn(() => []),
+      recordThreadTurnCompletion: vi.fn(() => {
+        calls.push("botMemoryStore.recordThreadTurnCompletion");
+        return null;
+      }),
+      getThread: vi.fn(() => null),
+      appendLearnedPreferenceIfNovel: vi.fn(() => ({ appended: false, relPath: "" })),
+      deliveryGate: {
+        claimEmittedPrEvent: vi.fn(() => {
+          calls.push("deliveryGate.claimEmittedPrEvent");
+          return true;
+        }),
+      },
+    },
+    botStore: {
+      getBot: vi.fn(() => null),
+      upsertBot: vi.fn(),
+    },
+    secretStore: {
+      getEffectiveRoster: vi.fn(() => []),
+    },
+    usageLedger: {
+      registerRepoDirectory: vi.fn(() => {
+        calls.push("usageLedger.registerRepoDirectory");
+      }),
+      recordTurnEnd: vi.fn(() => {
+        calls.push("usageLedger.recordTurnEnd");
+      }),
+    },
+    gitConfigurator: {
+      inspectGitDirectory: vi.fn(async () => {
+        calls.push("gitConfigurator.inspectGitDirectory");
+        return { isGitRepo: true, currentBranch: "main" } as Awaited<
+          ReturnType<AgentTurnAfterDeps["gitConfigurator"]["inspectGitDirectory"]>
+        >;
+      }),
+      listRemoteUrls: vi.fn(async () => []),
+    },
+    modelRouter: {
+      getActiveRouting: vi.fn(() => null),
+    },
+    circuitBreaker: {
+      recordSuccess: vi.fn(() => {
+        calls.push("circuitBreaker.recordSuccess");
+      }),
+      recordFailure: vi.fn(() => {
+        calls.push("circuitBreaker.recordFailure");
+        return null;
+      }),
+    },
+    botRuntime: {
+      rolloverThreadForProviderRelay: vi.fn(async () => {
+        calls.push("botRuntime.rolloverThreadForProviderRelay");
+        return { relayed: false as const };
+      }),
+      relayDispatchedChildAgent: vi.fn(async () => {
+        calls.push("botRuntime.relayDispatchedChildAgent");
+        return { relayed: false as const };
+      }),
+      maybeAutoNameThreadFromMessage: vi.fn(async () => {
+        calls.push("botRuntime.maybeAutoNameThreadFromMessage");
+        return null;
+      }),
+      maybeAdoptHostThreadTitle: vi.fn(() => {
+        calls.push("botRuntime.maybeAdoptHostThreadTitle");
+        return null;
+      }),
+      handleScheduledRunTurnAfter: vi.fn(async () => {
+        calls.push("botRuntime.handleScheduledRunTurnAfter");
+        return { settledRunId: null, notified: false };
+      }),
+      handleDispatchedAgentTurnAfter: vi.fn(async () => {
+        calls.push("botRuntime.handleDispatchedAgentTurnAfter");
+      }),
+    },
+    botDelegation: {
+      handleBotTurnAfter: vi.fn(async () => {
+        calls.push("botDelegation.handleBotTurnAfter");
+      }),
+      handleCallerTurnAfter: vi.fn(async () => {
+        calls.push("botDelegation.handleCallerTurnAfter");
+      }),
+      clearTurnMutatedTasks: vi.fn(() => {
+        calls.push("botDelegation.clearTurnMutatedTasks");
+      }),
+    },
+    botScheduler: {
+      evaluatePostTurnBudget: vi.fn(async () => {
+        calls.push("botScheduler.evaluatePostTurnBudget");
+        return false;
+      }),
+      handlePluginEvent: vi.fn(async () => {
+        calls.push("botScheduler.handlePluginEvent");
+        return [];
+      }),
+    },
+    soundAlertHub: {
+      emitTurnStopAlert: vi.fn(() => {
+        calls.push("soundAlertHub.emitTurnStopAlert");
+        return null;
+      }),
+    },
+    namingManager: {
+      isInternalAgent: vi.fn(() => false),
+      handleAgentTurnPrompt: vi.fn(() => {
+        calls.push("namingManager.handleAgentTurnPrompt");
+      }),
+    },
+    routingEscalation: {
+      handleOuterTaskTurnOutcome: vi.fn(async () => {
+        calls.push("routingEscalation.handleOuterTaskTurnOutcome");
+      }),
+    },
+    now: () => 1_700_000_010_000,
+    ...overrides,
+  };
+
+  const context: AgentTurnAfterContext = {
+    paseo: contextPaseo,
+    signal: new AbortController().signal,
+  };
+
+  return { deps, calls, context, servicePaseo, contextPaseo, turnStartedAtMsByKey };
+}
+
+function makePayload(overrides?: Partial<AgentTurnAfterPayload>): AgentTurnAfterPayload {
+  return {
+    agent: {
+      id: "ag_1",
+      workspaceId: "ws_1",
+      parentAgentId: null,
+      cwd: "/repo",
+      title: "Agent One",
+      provider: "codex",
+      background: false,
+      metadata: {},
+    } as NonNullable<AgentTurnAfterPayload["agent"]>,
+    turnId: "turn_1",
+    outcome: { kind: "completed" },
+    ...overrides,
+  };
+}
+
+describe("server/agent-turn-after.ts", () => {
+  it("early-exits for missing, internal optimizer, decision proxy, and naming-internal agents without hitting downstream deps", async () => {
+    const cases: AgentTurnAfterPayload[] = [
+      {
+        agent: undefined,
+        turnId: "t0",
+        outcome: { kind: "completed" },
+      } as unknown as AgentTurnAfterPayload,
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          metadata: { [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE },
+        },
+      }),
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          metadata: { [TEAM_COLLAB_INTERNAL_META_KEY]: "decision-proxy" },
+        },
+      }),
+    ];
+
+    for (const payload of cases) {
+      const h = createDepsHarness();
+      await handleAgentTurnAfter(payload, h.context, h.deps);
+      expect(h.calls).toEqual([]);
+    }
+
+    const namingInternal = createDepsHarness({
+      namingManager: {
+        isInternalAgent: vi.fn(() => true),
+        handleAgentTurnPrompt: vi.fn(),
+      },
+    });
+    await handleAgentTurnAfter(makePayload(), namingInternal.context, namingInternal.deps);
+    expect(namingInternal.calls).toEqual([]);
+  });
+
+  it("handles non-bot background agent via linked task hook only and skips full settlement pipeline", async () => {
+    const h = createDepsHarness();
+    vi.mocked(h.deps.botTaskService.hasLinkedTaskForAgent).mockReturnValue(true);
+
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: { ...makePayload().agent!, background: true },
+        outcome: { kind: "failed", error: { message: "boom" } } as AgentTurnAfterPayload["outcome"],
+      }),
+      h.context,
+      h.deps,
+    );
+
+    expect(h.calls).toEqual([
+      "routingFailover.onTurnEnd",
+      "botTaskService.handleLinkedAgentTurnAfter",
+    ]);
+    expect(h.deps.botTaskService.handleLinkedAgentTurnAfter).toHaveBeenCalledWith({
+      agentId: "ag_1",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      paseo: h.servicePaseo,
+    });
+  });
+
+  it("resolves turn timing precedence and clears exact and __active__ keys", () => {
+    expect(parseOptionalTurnTimestampMs(1234.6)).toBe(1235);
+    expect(parseOptionalTurnTimestampMs("invalid")).toBeUndefined();
+    expect(parseOptionalTurnDurationMs(456.4)).toBe(456);
+    expect(parseOptionalTurnDurationMs(-1)).toBeNull();
+
+    const map = new Map<string, number>([
+      ["ag_1:t1", 1000],
+      ["ag_1:__active__", 500],
+    ]);
+    const fromDuration = resolveTurnTiming({
+      payload: {
+        ...makePayload({ turnId: "t1" }),
+        durationMs: 250,
+        startedAt: 900,
+      } as AgentTurnAfterPayload,
+      agentId: "ag_1",
+      turnId: "t1",
+      turnStartedAtMsByKey: map,
+      nowMs: 2000,
+    });
+    expect(fromDuration).toEqual({
+      turnDurationMs: 250,
+      explicitTurnDurationMs: 250,
+      explicitTurnStartMs: 900,
+      recordedStartMs: 1000,
+    });
+    expect(map.size).toBe(0);
+
+    map.set("ag_1:__active__", 1200);
+    const fromMap = resolveTurnTiming({
+      payload: makePayload({ turnId: "t2" }),
+      agentId: "ag_1",
+      turnId: "t2",
+      turnStartedAtMsByKey: map,
+      nowMs: 2000,
+    });
+    expect(fromMap).toEqual({
+      turnDurationMs: 800,
+      explicitTurnDurationMs: null,
+      explicitTurnStartMs: undefined,
+      recordedStartMs: 1200,
+    });
+    expect(map.size).toBe(0);
+  });
+
+  it("executes normal human turn settlement steps in exact order", async () => {
+    const h = createDepsHarness();
+    vi.mocked(h.deps.botTaskService.hasLinkedTaskForAgent).mockReturnValue(true);
+
+    await handleAgentTurnAfter(makePayload(), h.context, h.deps);
+
+    expect(h.calls).toEqual([
+      "routingFailover.onTurnEnd",
+      "triageMonitor.markAgentLive",
+      "triageMonitor.clearLiveIssueForAgent",
+      "triageMonitor.consumeRecentUserInterrupt",
+      "fetchTimelineForTurn",
+      "capturePaseo",
+      "attributionGuard.resolveAgentEffectiveOwner",
+      "usageLedger.registerRepoDirectory",
+      "gitConfigurator.inspectGitDirectory",
+      "circuitBreaker.recordSuccess",
+      "usageLedger.recordTurnEnd",
+      "botDelegation.handleCallerTurnAfter",
+      "triageMonitor.evaluateAndNotifyBudgets",
+      "fetchWorkspaceSnapshot",
+      "ensureHostIdentity",
+      "soundAlertHub.emitTurnStopAlert",
+      "triageMonitor.bumpRevision",
+      "markSnapshotBriefsDirty",
+      "botRuntime.handleDispatchedAgentTurnAfter",
+      "invalidateSnapshotCache",
+      "triageMonitor.bumpRevision",
+      "attributionGuard.handleAgentTurnAfterReloadIfNeeded",
+      "namingManager.handleAgentTurnPrompt",
+      "botTaskService.handleLinkedAgentTurnAfter",
+      "routingEscalation.handleOuterTaskTurnOutcome",
+    ]);
+    expect(h.deps.botDelegation.clearTurnMutatedTasks).not.toHaveBeenCalled();
+  });
+
+  it("runs managed bot settlement, skips human-only steps, and clears turn-mutated tasks in finally", async () => {
+    const bot = makeBotDefinition({
+      id: "bot_alpha",
+      name: "Alpha",
+      primaryAgentId: "ag_bot_1",
+      provider: "codex",
+    });
+    const thread = {
+      threadId: "thr_1",
+      botId: "bot_alpha",
+      agentId: "ag_bot_1",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      lastActivityAt: "2026-12-01T00:00:00.000Z",
+    };
+    const h = createDepsHarness();
+    vi.mocked(h.deps.botStore.getBot).mockReturnValue(bot);
+    vi.mocked(h.deps.botMemoryStore.getThreadByAgentId).mockReturnValue(thread as never);
+    vi.mocked(h.deps.botMemoryStore.getThread).mockReturnValue(thread as never);
+    vi.mocked(h.deps.botTaskService.hasLinkedTaskForAgent).mockReturnValue(true);
+
+    const longAssistant = `${"x".repeat(300)} full-markdown-marker`;
+    vi.mocked(h.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+      makeTimelineForTurn({
+        turnId: "turn_bot",
+        prompt: "Do work",
+        assistantText: longAssistant,
+      }),
+    );
+
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_bot_1",
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "bot_alpha",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_1",
+          },
+        },
+        turnId: "turn_bot",
+      }),
+      h.context,
+      h.deps,
+    );
+
+    expect(h.deps.botDelegation.handleBotTurnAfter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botAgentId: "ag_bot_1",
+        resultText: longAssistant,
+        paseo: h.servicePaseo,
+      }),
+    );
+    expect(h.deps.botRuntime.handleScheduledRunTurnAfter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: "bot_alpha",
+        threadId: "thr_1",
+        resultSummary: longAssistant,
+      }),
+    );
+    expect(h.deps.botDelegation.handleCallerTurnAfter).not.toHaveBeenCalled();
+    expect(h.deps.soundAlertHub.emitTurnStopAlert).not.toHaveBeenCalled();
+    expect(h.deps.botRuntime.handleDispatchedAgentTurnAfter).not.toHaveBeenCalled();
+    expect(h.deps.botScheduler.evaluatePostTurnBudget).toHaveBeenCalledWith("bot_alpha");
+    expect(h.deps.botDelegation.clearTurnMutatedTasks).toHaveBeenCalledWith("ag_bot_1");
+    expect(h.calls.at(-1)).toBe("botDelegation.clearTurnMutatedTasks");
+  });
+
+  it("gates downstream settlement when provider relay succeeds (managed bot and dispatched child)", async () => {
+    const bot = makeBotDefinition({ id: "bot_relay", primaryAgentId: "ag_relay_bot" });
+    const hBot = createDepsHarness();
+    vi.mocked(hBot.deps.botStore.getBot).mockReturnValue(bot);
+    vi.mocked(hBot.deps.botRuntime.rolloverThreadForProviderRelay).mockResolvedValue({
+      relayed: true,
+    } as never);
+    vi.mocked(hBot.deps.botTaskService.hasLinkedTaskForAgent).mockReturnValue(true);
+    vi.mocked(hBot.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+      makeTimelineForTurn({
+        turnId: "turn_fail",
+        prompt: "Read only check",
+        errorMessage: "429 rate limit exceeded",
+      }),
+    );
+
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_relay_bot",
+          provider: "codex",
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot_relay" },
+        },
+        turnId: "turn_fail",
+        outcome: {
+          kind: "failed",
+          error: { message: "429 rate limit exceeded" },
+        } as AgentTurnAfterPayload["outcome"],
+      }),
+      hBot.context,
+      hBot.deps,
+    );
+
+    expect(hBot.deps.circuitBreaker.recordFailure).toHaveBeenCalledTimes(1);
+    expect(hBot.deps.usageLedger.recordTurnEnd).toHaveBeenCalledTimes(1);
+    expect(hBot.deps.botDelegation.handleBotTurnAfter).not.toHaveBeenCalled();
+    expect(hBot.deps.botRuntime.handleScheduledRunTurnAfter).not.toHaveBeenCalled();
+    expect(hBot.deps.botTaskService.handleLinkedAgentTurnAfter).not.toHaveBeenCalled();
+    expect(hBot.deps.routingEscalation.handleOuterTaskTurnOutcome).not.toHaveBeenCalled();
+    expect(hBot.deps.botScheduler.evaluatePostTurnBudget).toHaveBeenCalledWith("bot_relay");
+    expect(hBot.deps.botDelegation.clearTurnMutatedTasks).toHaveBeenCalledWith("ag_relay_bot");
+
+    const hChild = createDepsHarness();
+    vi.mocked(hChild.deps.botRuntime.relayDispatchedChildAgent).mockResolvedValue({
+      relayed: true,
+    } as never);
+    vi.mocked(hChild.deps.botTaskService.hasLinkedTaskForAgent).mockReturnValue(true);
+    vi.mocked(hChild.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+      makeTimelineForTurn({
+        turnId: "turn_child_fail",
+        prompt: "Inspect code",
+        errorMessage: "503 service unavailable",
+      }),
+    );
+
+    await handleAgentTurnAfter(
+      makePayload({
+        turnId: "turn_child_fail",
+        outcome: {
+          kind: "failed",
+          error: { message: "503 service unavailable" },
+        } as AgentTurnAfterPayload["outcome"],
+      }),
+      hChild.context,
+      hChild.deps,
+    );
+
+    expect(hChild.deps.botScheduler.handlePluginEvent).not.toHaveBeenCalled();
+    expect(hChild.deps.botRuntime.handleDispatchedAgentTurnAfter).not.toHaveBeenCalled();
+    expect(hChild.deps.botTaskService.handleLinkedAgentTurnAfter).not.toHaveBeenCalled();
+    expect(hChild.deps.routingEscalation.handleOuterTaskTurnOutcome).not.toHaveBeenCalled();
+  });
+
+  it("isolates step exceptions and always runs clearTurnMutatedTasks in finally", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const bot = makeBotDefinition({ id: "bot_iso", primaryAgentId: "ag_iso" });
+      const h = createDepsHarness();
+      vi.mocked(h.deps.botStore.getBot).mockReturnValue(bot);
+      vi.mocked(h.deps.usageLedger.recordTurnEnd).mockImplementation(() => {
+        throw new Error("ledger boom");
+      });
+      vi.mocked(h.deps.botRuntime.handleScheduledRunTurnAfter).mockRejectedValue(
+        new Error("scheduled boom"),
+      );
+      vi.mocked(h.deps.routingEscalation.handleOuterTaskTurnOutcome).mockRejectedValue(
+        new Error("escalation boom"),
+      );
+
+      await expect(
+        handleAgentTurnAfter(
+          makePayload({
+            agent: {
+              ...makePayload().agent!,
+              id: "ag_iso",
+              metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot_iso" },
+            },
+          }),
+          h.context,
+          h.deps,
+        ),
+      ).resolves.toBeUndefined();
+
+      expect(h.deps.botDelegation.handleBotTurnAfter).toHaveBeenCalledTimes(1);
+      expect(h.deps.botScheduler.evaluatePostTurnBudget).toHaveBeenCalledWith("bot_iso");
+      expect(h.deps.botDelegation.clearTurnMutatedTasks).toHaveBeenCalledWith("ag_iso");
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[TeamCollab] Failed to record turn usage:",
+        expect.any(Error),
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[TeamCollab] Failed to settle scheduled run after turn:",
+        expect.any(Error),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[TeamCollab] Routing escalation outer turn check failed for 'ag_iso':",
+        expect.any(Error),
+      );
+
+      // Even if an earlier unguarded step throws, finally still clears mutated tasks for managed bot.
+      const hThrow = createDepsHarness();
+      vi.mocked(hThrow.deps.attributionGuard.resolveAgentEffectiveOwner).mockRejectedValue(
+        new Error("owner boom"),
+      );
+      await expect(
+        handleAgentTurnAfter(
+          makePayload({
+            agent: {
+              ...makePayload().agent!,
+              id: "ag_throw",
+              metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot_iso" },
+            },
+          }),
+          hThrow.context,
+          hThrow.deps,
+        ),
+      ).rejects.toThrow("owner boom");
+      expect(hThrow.deps.botDelegation.clearTurnMutatedTasks).toHaveBeenCalledWith("ag_throw");
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("gates turn.pr_created via deliveryGate and continues safely when claimEmittedPrEvent throws", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const prUrl = "https://github.com/acme/repo/pull/42";
+      const hClaimed = createDepsHarness();
+      vi.mocked(hClaimed.deps.gitConfigurator.listRemoteUrls).mockResolvedValue([
+        "git@github.com:acme/repo.git",
+      ]);
+      vi.mocked(hClaimed.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+        makeTimelineForTurn({
+          turnId: "turn_pr_ok",
+          prompt: "Open PR",
+          prUrl,
+        }),
+      );
+      await handleAgentTurnAfter(
+        makePayload({ turnId: "turn_pr_ok" }),
+        hClaimed.context,
+        hClaimed.deps,
+      );
+      expect(hClaimed.deps.botMemoryStore.deliveryGate.claimEmittedPrEvent).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(hClaimed.deps.botScheduler.handlePluginEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "turn.pr_created", prUrl }),
+        hClaimed.servicePaseo,
+      );
+
+      const hDup = createDepsHarness();
+      vi.mocked(hDup.deps.gitConfigurator.listRemoteUrls).mockResolvedValue([
+        "git@github.com:acme/repo.git",
+      ]);
+      vi.mocked(hDup.deps.botMemoryStore.deliveryGate.claimEmittedPrEvent).mockReturnValue(false);
+      vi.mocked(hDup.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+        makeTimelineForTurn({
+          turnId: "turn_pr_dup",
+          prompt: "Open PR",
+          prUrl,
+        }),
+      );
+      await handleAgentTurnAfter(makePayload({ turnId: "turn_pr_dup" }), hDup.context, hDup.deps);
+      expect(hDup.deps.botScheduler.handlePluginEvent).not.toHaveBeenCalled();
+
+      const h = createDepsHarness();
+      vi.mocked(h.deps.gitConfigurator.listRemoteUrls).mockResolvedValue([
+        "git@github.com:acme/repo.git",
+      ]);
+      vi.mocked(h.deps.fetchTimelineForTurn).mockResolvedValueOnce(
+        makeTimelineForTurn({
+          turnId: "turn_pr",
+          prompt: "Open PR",
+          prUrl,
+        }),
+      );
+      vi.mocked(h.deps.botMemoryStore.deliveryGate.claimEmittedPrEvent).mockImplementation(() => {
+        throw new Error("sqlite busy");
+      });
+
+      await expect(
+        handleAgentTurnAfter(makePayload({ turnId: "turn_pr" }), h.context, h.deps),
+      ).resolves.toBeUndefined();
+
+      expect(h.deps.botScheduler.handlePluginEvent).not.toHaveBeenCalled();
+      expect(h.deps.botRuntime.handleDispatchedAgentTurnAfter).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[TeamCollab] Failed to claim emitted PR event:",
+        expect.any(Error),
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("redacts secrets before truncating in BotNotifier.sendInAppNotification while preserving newlines", async () => {
+    const sent: Array<{ title: string; body: string }> = [];
+    const notifier = new BotNotifier({
+      secretStore: {} as SecretStore,
+      notifications: {
+        send: async (msg) => {
+          sent.push({ title: msg.title, body: msg.body });
+          return { status: "sent", notificationId: "notif_1" };
+        },
+      },
+    });
+    const secret = "sk-live1234567890abcdefghijklmnop";
+    const ok = await notifier.sendInAppNotification({
+      hostId: "host_1",
+      botId: "bot_1",
+      botName: "Helper",
+      title: "Alert",
+      body: `Line 1\nToken=${secret}\n${"a".repeat(420)}`,
+      targetMemberIds: ["alice"],
+    });
+    expect(ok).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.body).toContain("\n");
+    expect(sent[0]!.body).not.toContain(secret);
+    expect(sent[0]!.body.length).toBeLessThanOrEqual(400);
+  });
+
+  it("redacts secrets before truncating in BotScheduler.handlePluginEvent queued and failed summaries", async () => {
+    const recorded: Array<{ status: string; summary: string }> = [];
+    const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    const bot = makeBotDefinition({
+      id: "bot_sched",
+      eventSubscriptions: [
+        {
+          id: "sub_1",
+          enabled: true,
+          eventKind: "turn.failed",
+          promptTemplate: "Check {summary}",
+          threadMode: "dedicated",
+        },
+      ],
+      guardrails: {
+        dailyBudgetUsd: 10,
+        maxAutoRunsPerHour: 10,
+        eventCooldownSec: 0,
+        writePolicy: "confirm",
+        allowedProjectKeys: [],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+    });
+
+    const scheduler = new BotScheduler({
+      botStore: { listBots: () => [bot], getBot: () => bot } as never,
+      memoryStore: {
+        getLastTriggerRunAtForCooldown: () => null,
+        countAutoRunsSince: () => 0,
+        recordTriggerRun: (rec: { status: string; summary: string }) => {
+          recorded.push({ status: rec.status, summary: rec.summary });
+        },
+        markTriggerRunDispatchFailed: (_id: string, patch: { summary: string }) => {
+          recorded.push({ status: "failed", summary: patch.summary });
+        },
+        patchTriggerRunDispatch: vi.fn(),
+      } as never,
+      botRuntime: {
+        resolveEventTargetThread: vi.fn(async () => ({
+          thread: { threadId: "thr_ev", title: "Event", agentId: "ag_ev" },
+          delivery: "dedicated" as const,
+        })),
+        registerActiveRunTarget: vi.fn(),
+        refreshActiveRunTarget: vi.fn(),
+        sendAutomatedMessage: vi.fn(async () => {
+          throw new Error(`send failed Bearer ${secret} ${"x".repeat(300)}`);
+        }),
+      } as never,
+      getHostId: () => "host_1",
+    });
+
+    const runs = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "host_1",
+        summary: `Boom token=${secret} ${"y".repeat(300)}`,
+        isBotOrigin: false,
+      },
+      {} as never,
+      1_700_000_000_000,
+    );
+
+    expect(runs).toHaveLength(1);
+    expect(recorded.length).toBeGreaterThanOrEqual(2);
+    for (const rec of recorded) {
+      expect(rec.summary).not.toContain(secret);
+      expect(rec.summary.length).toBeLessThanOrEqual(240);
+    }
+  });
+
+  it("reuses isChildSubagentAgent(agent, snapshot.snapLabels) for soundAlertHub isSubagent", async () => {
+    const emitTurnStopAlert = vi.fn(() => null);
+    const { deps, context, contextPaseo } = createDepsHarness({
+      soundAlertHub: { emitTurnStopAlert },
+    });
+
+    // 1. snapLabels carrying paseo.parent-agent-id -> isSubagent: true
+    (contextPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      refresh: vi.fn().mockResolvedValue({
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          title: "Child",
+          labels: { "paseo.parent-agent-id": "ag_parent_1" },
+          metadata: {},
+        },
+      }),
+      current: vi.fn().mockReturnValue(null),
+    });
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_child_snap",
+          parentAgentId: null,
+        },
+      }),
+      context,
+      deps,
+    );
+    expect(emitTurnStopAlert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentId: "ag_child_snap", isSubagent: true }),
+    );
+
+    // 2. Empty snapLabels preserves exact snapLabels-only semantics (does not read agent.labels)
+    (contextPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      refresh: vi.fn().mockResolvedValue({
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          title: "Top",
+          labels: {},
+          metadata: {},
+        },
+      }),
+      current: vi.fn().mockReturnValue(null),
+    });
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_top_empty_snap",
+          parentAgentId: null,
+          labels: { "paseo.parent-agent-id": "ag_parent_ignored" },
+        } as unknown as NonNullable<AgentTurnAfterPayload["agent"]>,
+      }),
+      context,
+      deps,
+    );
+    expect(emitTurnStopAlert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentId: "ag_top_empty_snap", isSubagent: false }),
+    );
+  });
+});

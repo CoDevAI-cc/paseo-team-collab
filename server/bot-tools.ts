@@ -1984,13 +1984,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             botTaskService && dispatch
               ? await botTaskService.ensureTaskForDispatch({
                   bot: liveBot,
-                  sourceThreadId: sourceThreadId ?? null,
-                  targetAgentId: input.agentId,
-                  workspaceId: ag?.workspaceId ?? null,
                   dispatchId: dispatch.dispatchId,
-                  requestedTaskId: input.taskId,
-                  requestedTitle: input.taskTitle ?? input.title ?? null,
                   promptPreview: input.prompt,
+                  requestedTitle: input.taskTitle ?? input.title ?? null,
                   paseo: context.paseo as never,
                 })
               : null;
@@ -2524,13 +2520,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           botTaskService && dispatch
             ? await botTaskService.ensureTaskForDispatch({
                 bot: liveBot,
-                sourceThreadId: sourceThreadId ?? null,
-                targetAgentId: handle.id,
-                workspaceId: input.workspaceId,
                 dispatchId: dispatch.dispatchId,
-                requestedTaskId: input.taskId,
-                requestedTitle: input.taskTitle ?? input.title ?? null,
                 promptPreview: input.prompt,
+                requestedTitle: input.taskTitle ?? input.title ?? null,
                 paseo: context.paseo as never,
               })
             : null;
@@ -2746,11 +2738,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             ? await botTaskService.ensureTaskForHandoff({
                 bot: liveBot,
                 sourceThreadId: sourceThreadId ?? null,
-                workspaceId: input.workspaceId,
-                handoffId: finalHandoffId,
-                targetMemberId: input.targetMemberId ?? null,
-                targetTeam: input.targetTeamSlug ?? null,
-                summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+                handoff: {
+                  workspaceId: input.workspaceId,
+                  handoffId: finalHandoffId,
+                  targetLabel: input.targetMemberId || input.targetTeamSlug || null,
+                  summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+                },
                 requestedTaskId: input.taskId,
                 paseo: context.paseo as never,
               })
@@ -2848,11 +2841,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           ? await botTaskService.ensureTaskForHandoff({
               bot: liveBot,
               sourceThreadId: sourceThreadId ?? null,
-              workspaceId: input.workspaceId,
-              handoffId,
-              targetMemberId: input.targetMemberId ?? null,
-              targetTeam: input.targetTeamSlug ?? null,
-              summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+              handoff: {
+                workspaceId: input.workspaceId,
+                handoffId,
+                targetLabel: input.targetMemberId || input.targetTeamSlug || null,
+                summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+              },
               requestedTaskId: input.taskId,
               paseo: context.paseo as never,
             })
@@ -3138,6 +3132,22 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const previousOwner = parseWorkspaceOwnerMetadata(resolvedWs.wsLike.metadata);
         const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        const explicitHandoffFrom = input.handoffFromMemberId?.trim() || null;
+        if (explicitHandoffFrom !== null) {
+          if (previousOwner?.kind === "member" && explicitHandoffFrom !== previousOwner.id) {
+            return {
+              text: `Refusing to assign workspace '${input.workspaceId}' owned by @${previousOwner.id}: handoffFromMemberId="${explicitHandoffFrom}" does not match current owner @${previousOwner.id}.`,
+              isError: true,
+            };
+          }
+          if (!previousOwner || previousOwner.kind !== "member") {
+            const currentLabel = previousOwner ? `@${previousOwner.id}` : "unclaimed";
+            return {
+              text: `Refusing to assign workspace '${input.workspaceId}': handoffFromMemberId="${explicitHandoffFrom}" does not match current owner (${currentLabel}).`,
+              isError: true,
+            };
+          }
+        }
         if (previousOwner?.kind === "member" && previousOwner.id !== input.memberId) {
           if (!triggeredBy || triggeredBy !== previousOwner.id) {
             return {

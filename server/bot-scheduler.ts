@@ -28,6 +28,7 @@ import {
 
 export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import { parseCanonicalPrUrl } from "../shared/forge-links.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
@@ -897,7 +898,11 @@ export class BotScheduler {
       this.inFlightTriggerKeys.add(lockKey);
       try {
         const claimed = batch.tasks.filter((task) =>
-          this.memoryStore.claimTaskReconcileNudge(task.taskId, task.terminalFingerprint, nowIso),
+          this.memoryStore.deliveryGate.claimTaskReconcileNudge(
+            task.taskId,
+            task.terminalFingerprint,
+            nowIso,
+          ),
         );
         if (claimed.length === 0) {
           continue;
@@ -979,7 +984,7 @@ export class BotScheduler {
             source: "event",
             triggerId,
             status: "failed",
-            summary: msg.slice(0, 240),
+            summary: settleResultText(msg, { surface: "triggerEventSummary" }) ?? "",
             taskId: claimed[0]!.taskId,
             createdAt: nowIso,
           };
@@ -1133,7 +1138,10 @@ export class BotScheduler {
             source: "event",
             triggerId: sub.id,
             status: "queued",
-            summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
+            summary:
+              settleResultText(`Queued on ${event.kind}: ${event.summary}`, {
+                surface: "triggerEventSummary",
+              }) ?? `Queued on ${event.kind}`,
             delivery: resolvedDelivery,
             threadId: resolvedThreadId,
             createdAt: nowIso,
@@ -1167,7 +1175,7 @@ export class BotScheduler {
           results.push(rec);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          const failedSummary = errMsg.slice(0, 240);
+          const failedSummary = settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "";
           const failedRec: BotTriggerRunRecord = {
             runId,
             botId: bot.id,

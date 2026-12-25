@@ -170,6 +170,7 @@ export function formatHandoffConflictMessage(
 }
 
 export type CrossHostErrorMessageKey =
+  | "handoffPanel.crossHostError_workspace_not_found"
   | "handoffPanel.crossHostError_not_git_repository"
   | "handoffPanel.crossHostError_empty_repository_without_commits"
   | "handoffPanel.crossHostError_repo_mismatch"
@@ -193,6 +194,8 @@ export function formatCrossHostErrorMessage(
 ): string {
   const detail = rawMessage?.trim() || "Unknown error";
   switch (errorCode) {
+    case "workspace_not_found":
+      return translate("handoffPanel.crossHostError_workspace_not_found");
     case "not_git_repository":
       return translate("handoffPanel.crossHostError_not_git_repository");
     case "empty_repository_without_commits":

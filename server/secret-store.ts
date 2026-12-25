@@ -664,14 +664,22 @@ export class SecretStore {
         firstGithubWithToken ?? resolvedEntries.find((e) => e.provider === "github");
       const firstWithSsh = resolvedEntries.find((e) => Boolean(e.sshKeyPath));
 
-      const primaryEntry =
-        firstNonGithubWithToken ??
-        firstGithubWithToken ??
-        firstNonGithub ??
-        firstGithub ??
-        resolvedEntries[0];
-
       const firstGitea = firstGiteaWithToken ?? resolvedEntries.find((e) => e.provider === "gitea");
+      const preferredProvider =
+        member.gitProvider ?? prevSecret?.gitProvider ?? existingMember?.gitProvider;
+      const preserveGiteaPrimary =
+        preferredProvider === "gitea" &&
+        Boolean(firstGitea) &&
+        !resolvedEntries.some(
+          (e) => e.provider !== "github" && e.provider !== "gitea" && Boolean(e.token),
+        );
+      const primaryEntry = preserveGiteaPrimary
+        ? firstGitea
+        : (firstNonGithubWithToken ??
+          firstGithubWithToken ??
+          firstNonGithub ??
+          firstGithub ??
+          resolvedEntries[0]);
       const nextProfile: TeamMemberProfile = {
         ...member,
         ...(primaryEntry ? { gitProvider: primaryEntry.provider } : {}),
