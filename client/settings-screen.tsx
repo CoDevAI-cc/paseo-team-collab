@@ -2639,6 +2639,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         <ModelRoutingSettingsSection
           theme={theme}
           layout={layout}
+          hostId={host?.id}
           hostModelRoutingSettings={effectiveModelRoutingSettings}
           hostEditable={policiesEditable}
           hostSaving={settings.status === "ready" ? settings.saving : false}
