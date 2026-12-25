@@ -2059,8 +2059,10 @@ export function formatGitLeaseResultAuthPrompt(params: {
   repoSlug: string | null;
   targetHost: string;
   hubUrlFallback: string | null;
+  nowMs?: number;
 }): string | null {
-  const { result, memberId, workspaceOwnerId, repoSlug, targetHost, hubUrlFallback } = params;
+  const { result, memberId, workspaceOwnerId, repoSlug, targetHost, hubUrlFallback, nowMs } =
+    params;
   if (result.status === "active") {
     return null;
   }
@@ -2073,20 +2075,22 @@ export function formatGitLeaseResultAuthPrompt(params: {
       targetHost,
       hubUrl: result.hubUrl ?? hubUrlFallback,
       approvalId: result.approvalId,
+      approvalExpiresAt: result.approvalExpiresAt,
       expiresAt: result.expiresAt,
       ttlSec: result.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+      ...(nowMs !== undefined ? { nowMs } : {}),
     }).message;
   }
   if (result.status === "expired") {
     return formatGiteaLeaseAuthPrompt({
-      code: "LEASE_EXPIRED",
+      code: result.code === "APPROVAL_EXPIRED" ? "APPROVAL_EXPIRED" : "LEASE_EXPIRED",
       memberId,
       workspaceOwnerId,
       repoSlug,
       targetHost,
       hubUrl: result.hubUrl ?? hubUrlFallback,
-      approvalId: result.approvalId,
       ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
+      ...(nowMs !== undefined ? { nowMs } : {}),
       detail: result.message,
     }).message;
   }
@@ -2098,8 +2102,8 @@ export function formatGitLeaseResultAuthPrompt(params: {
       repoSlug,
       targetHost,
       hubUrl: result.hubUrl ?? hubUrlFallback,
-      approvalId: result.approvalId,
       ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
+      ...(nowMs !== undefined ? { nowMs } : {}),
       detail: result.message,
     }).message;
   }
@@ -4373,13 +4377,12 @@ export class AttributionGuard {
             } else {
               const active = this.hubLeaseBroker.getActiveGitLease({
                 memberUserId: member.hubUserId,
-                botId: leaseBotId,
                 ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
               });
               if (!active) {
                 const latest = this.hubLeaseBroker.getLatestGitLeaseStatus({
                   memberUserId: member.hubUserId,
-                  botId: leaseBotId,
+                  ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
                 });
                 const code = mapLatestGitLeaseStatusCode(latest);
                 authPromptMsg = formatGiteaLeaseAuthPrompt({
@@ -4390,6 +4393,7 @@ export class AttributionGuard {
                   targetHost: giteaStrictTargetHost,
                   hubUrl: latest?.hubUrl ?? hubUrlFallback,
                   approvalId: latest?.approvalId,
+                  approvalExpiresAt: latest?.approvalExpiresAt,
                   expiresAt: latest?.expiresAt,
                   ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
                   detail: latest?.message,

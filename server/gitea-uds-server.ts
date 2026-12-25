@@ -93,6 +93,7 @@ export interface GiteaUdsServerOptions {
   getRoster: () => readonly TeamMemberProfile[];
   giteaStrictHosts?: readonly string[];
   getHubUrl?: () => string | null;
+  getHostId?: () => string;
   resolveRepoSlugFromCwd?: (cwd: string, host: string) => Promise<string | null> | string | null;
   requestTimeoutMs?: number;
   maxRequestBytes?: number;
@@ -427,6 +428,7 @@ export class GiteaUdsServer {
   private readonly getRoster: () => readonly TeamMemberProfile[];
   private readonly giteaStrictHosts: ReadonlySet<string>;
   private readonly getHubUrl: () => string | null;
+  private readonly getHostId?: () => string;
   private readonly resolveRepoSlugFromCwd: (
     cwd: string,
     host: string,
@@ -460,6 +462,7 @@ export class GiteaUdsServer {
     this.getRoster = options.getRoster;
     this.giteaStrictHosts = buildStrictHostSet(options.giteaStrictHosts);
     this.getHubUrl = options.getHubUrl ?? (() => null);
+    this.getHostId = options.getHostId;
     this.resolveRepoSlugFromCwd = options.resolveRepoSlugFromCwd ?? defaultResolveRepoSlugFromCwd;
     this.requestTimeoutMs = Math.max(
       50,
@@ -1034,18 +1037,15 @@ export class GiteaUdsServer {
       return { ok: false, ...prompt };
     }
 
-    // 5. Look up active git lease in broker memory and verify holder + repo scope + expiry.
-    const botId = resolveEffectiveBotId(session);
+    // 5. Look up active git lease in broker memory across sessions for the same verified member + repo.
     const activeLease = this.hubLeaseBroker.getActiveGitLease({
       memberUserId: member.hubUserId,
-      ...(botId ? { botId } : {}),
       repoSlug: resolvedRepoSlug,
     });
 
     if (!activeLease) {
       const otherActive = this.hubLeaseBroker.getActiveGitLease({
         memberUserId: member.hubUserId,
-        ...(botId ? { botId } : {}),
       });
       if (otherActive) {
         const prompt = formatGiteaLeaseAuthPrompt({
@@ -1060,14 +1060,29 @@ export class GiteaUdsServer {
           ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
           expiresAtScope: otherActive.expiresAtScope,
           forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
+          nowMs: this.now(),
         });
         return { ok: false, ...prompt };
       }
 
       const latestStatus = this.hubLeaseBroker.getLatestGitLeaseStatus({
         memberUserId: member.hubUserId,
-        ...(botId ? { botId } : {}),
+        repoSlug: resolvedRepoSlug,
       });
+      if (latestStatus?.status === "expired") {
+        const reopened = await this.tryReopenExpiredGitLease({
+          session,
+          memberId: member.id,
+          memberUserId: member.hubUserId,
+          repoSlug: resolvedRepoSlug,
+          normalizedHost,
+          operation: req.kind,
+          hubUrlFallback,
+        });
+        if (reopened) {
+          return reopened;
+        }
+      }
       const mappedCode = mapStatusToPromptCode(latestStatus);
       const prompt = formatGiteaLeaseAuthPrompt({
         code: mappedCode,
@@ -1076,8 +1091,10 @@ export class GiteaUdsServer {
         targetHost: normalizedHost,
         hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
         approvalId: latestStatus?.approvalId,
+        approvalExpiresAt: latestStatus?.approvalExpiresAt,
         expiresAt: latestStatus?.expiresAt,
         ttlSec: latestStatus?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: this.now(),
         expiresAtScope: latestStatus?.expiresAtScope,
         forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
         detail: latestStatus?.message,
@@ -1124,15 +1141,27 @@ export class GiteaUdsServer {
         code: "LEASE_EXPIRED",
         source: "uds_server",
       });
+      const reopened = await this.tryReopenExpiredGitLease({
+        session,
+        memberId: member.id,
+        memberUserId: member.hubUserId,
+        repoSlug: resolvedRepoSlug,
+        normalizedHost,
+        operation: req.kind,
+        hubUrlFallback: activeLease.hubUrl ?? hubUrlFallback,
+      });
+      if (reopened) {
+        return reopened;
+      }
       const prompt = formatGiteaLeaseAuthPrompt({
         code: "LEASE_EXPIRED",
         memberId: member.id,
         repoSlug: resolvedRepoSlug,
         targetHost: normalizedHost,
         hubUrl: activeLease.hubUrl,
-        approvalId: activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
         ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: this.now(),
         expiresAtScope: activeLease.expiresAtScope,
         forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
       });
@@ -1159,6 +1188,20 @@ export class GiteaUdsServer {
         code: redeemed.code,
         source: "uds_server",
       });
+      if (redeemed.code === "LEASE_EXPIRED") {
+        const reopened = await this.tryReopenExpiredGitLease({
+          session,
+          memberId: member.id,
+          memberUserId: member.hubUserId,
+          repoSlug: resolvedRepoSlug,
+          normalizedHost,
+          operation: req.kind,
+          hubUrlFallback: redeemed.hubUrl ?? activeLease.hubUrl ?? hubUrlFallback,
+        });
+        if (reopened) {
+          return reopened;
+        }
+      }
       const prompt = formatGiteaLeaseAuthPrompt({
         code: redeemed.code,
         memberId: member.id,
@@ -1169,6 +1212,7 @@ export class GiteaUdsServer {
         approvalId: redeemed.approvalId ?? activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
         ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: this.now(),
         expiresAtScope: redeemed.expiresAtScope ?? activeLease.expiresAtScope,
         forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry ?? activeLease.forgeEnforcedExpiry,
         detail: redeemed.message,
@@ -1187,6 +1231,93 @@ export class GiteaUdsServer {
         : {}),
     };
   }
+
+  private async tryReopenExpiredGitLease(params: {
+    session: GiteaUdsSessionSnapshot;
+    memberId: string;
+    memberUserId: number;
+    repoSlug: string;
+    normalizedHost: string;
+    operation: GiteaUdsRequest["kind"];
+    hubUrlFallback: string | null;
+  }): Promise<GiteaUdsResponse | null> {
+    if (!this.getHostId) {
+      return null;
+    }
+    const hostId = this.getHostId().trim();
+    if (!hostId) {
+      return null;
+    }
+    const botId = resolveEffectiveBotId(params.session) ?? `agent:${params.session.agentId}`;
+    let reopened: Awaited<ReturnType<HubLeaseBroker["resolveGitLease"]>>;
+    try {
+      reopened = await this.hubLeaseBroker.resolveGitLease({
+        botId,
+        memberUserId: params.memberUserId,
+        hostId,
+        repoSlugs: [params.repoSlug],
+        purpose: "gitea_uds_reopen",
+      });
+    } catch {
+      return null;
+    }
+
+    if (reopened.status === "pending_approval") {
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: "LEASE_PENDING_APPROVAL",
+        memberId: params.memberId,
+        repoSlug: params.repoSlug,
+        targetHost: params.normalizedHost,
+        hubUrl: reopened.hubUrl ?? params.hubUrlFallback,
+        approvalId: reopened.approvalId,
+        approvalExpiresAt: reopened.approvalExpiresAt,
+        expiresAt: reopened.expiresAt,
+        ttlSec: reopened.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: this.now(),
+      });
+      return { ok: false, ...prompt };
+    }
+
+    if (reopened.status === "active") {
+      const redeemed = await this.hubLeaseBroker.redeemGitCredential({
+        leaseId: reopened.leaseId,
+        repoSlug: params.repoSlug,
+        operation: params.operation,
+      });
+      if (redeemed.ok) {
+        return {
+          ok: true,
+          username: redeemed.username,
+          token: redeemed.token,
+          expiresAt: redeemed.expiresAt,
+          ...(redeemed.expiresAtScope !== undefined
+            ? { expiresAtScope: redeemed.expiresAtScope }
+            : {}),
+          ...(redeemed.forgeEnforcedExpiry !== undefined
+            ? { forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry }
+            : {}),
+        };
+      }
+      const prompt = formatGiteaLeaseAuthPrompt({
+        code: redeemed.code,
+        memberId: params.memberId,
+        repoSlug: params.repoSlug,
+        allowedRepoSlugs: reopened.repoScopes,
+        targetHost: params.normalizedHost,
+        hubUrl: redeemed.hubUrl ?? reopened.hubUrl ?? params.hubUrlFallback,
+        approvalId: redeemed.approvalId ?? reopened.approvalId,
+        expiresAt: reopened.expiresAt,
+        ttlSec: reopened.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: this.now(),
+        expiresAtScope: redeemed.expiresAtScope ?? reopened.expiresAtScope,
+        forgeEnforcedExpiry: redeemed.forgeEnforcedExpiry ?? reopened.forgeEnforcedExpiry,
+        detail: redeemed.message,
+      });
+      return { ok: false, ...prompt };
+    }
+
+    return null;
+  }
 }
 
 function mapStatusToPromptCode(
@@ -1199,7 +1330,7 @@ function mapStatusToPromptCode(
     return "LEASE_PENDING_APPROVAL";
   }
   if (status.status === "expired") {
-    return "LEASE_EXPIRED";
+    return status.code === "APPROVAL_EXPIRED" ? "APPROVAL_EXPIRED" : "LEASE_EXPIRED";
   }
   if (status.status === "revoked") {
     return "LEASE_REVOKED";
@@ -1345,23 +1476,14 @@ export function createGiteaLeaseVerifier(
       return { ok: false, code: prompt.code, message: prompt.message };
     }
 
-    const botId = session
-      ? resolveEffectiveBotId(session)
-      : resolveEffectiveBotId({
-          workspaceId: context.workspaceId,
-          agentId: context.agentId,
-        });
-
     const activeLease = options.hubLeaseBroker.getActiveGitLease({
       memberUserId: context.hubUserId,
-      ...(botId ? { botId } : {}),
       repoSlug: resolvedRepoSlug,
     });
 
     if (!activeLease) {
       const otherActive = options.hubLeaseBroker.getActiveGitLease({
         memberUserId: context.hubUserId,
-        ...(botId ? { botId } : {}),
       });
       if (otherActive) {
         const prompt = formatGiteaLeaseAuthPrompt({
@@ -1374,6 +1496,7 @@ export function createGiteaLeaseVerifier(
           approvalId: otherActive.approvalId,
           expiresAt: otherActive.expiresAt,
           ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+          nowMs: now(),
           expiresAtScope: otherActive.expiresAtScope,
           forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
         });
@@ -1382,7 +1505,7 @@ export function createGiteaLeaseVerifier(
 
       const latestStatus = options.hubLeaseBroker.getLatestGitLeaseStatus({
         memberUserId: context.hubUserId,
-        ...(botId ? { botId } : {}),
+        repoSlug: resolvedRepoSlug,
       });
       const mappedCode = mapStatusToPromptCode(latestStatus);
       const prompt = formatGiteaLeaseAuthPrompt({
@@ -1392,8 +1515,10 @@ export function createGiteaLeaseVerifier(
         targetHost: normalizedHost,
         hubUrl: latestStatus?.hubUrl ?? hubUrlFallback,
         approvalId: latestStatus?.approvalId,
+        approvalExpiresAt: latestStatus?.approvalExpiresAt,
         expiresAt: latestStatus?.expiresAt,
         ttlSec: latestStatus?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: now(),
         expiresAtScope: latestStatus?.expiresAtScope,
         forgeEnforcedExpiry: latestStatus?.forgeEnforcedExpiry,
         detail: latestStatus?.message,
@@ -1435,9 +1560,9 @@ export function createGiteaLeaseVerifier(
         repoSlug: resolvedRepoSlug,
         targetHost: normalizedHost,
         hubUrl: activeLease.hubUrl,
-        approvalId: activeLease.approvalId,
         expiresAt: activeLease.expiresAt,
         ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        nowMs: now(),
         expiresAtScope: activeLease.expiresAtScope,
         forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
       });

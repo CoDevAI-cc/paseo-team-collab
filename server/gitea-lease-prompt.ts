@@ -5,6 +5,7 @@ export type GiteaLeaseErrorCode =
   | "HUB_USER_UNBOUND"
   | "LEASE_MISSING"
   | "LEASE_PENDING_APPROVAL"
+  | "APPROVAL_EXPIRED"
   | "LEASE_EXPIRED"
   | "LEASE_REVOKED"
   | "REPO_SCOPE_DENIED"
@@ -33,8 +34,11 @@ export interface GiteaLeaseAuthPromptInput {
   targetHost?: string | null;
   hubUrl?: string | null;
   approvalId?: string | null;
+  approvalExpiresAt?: string | null;
+  approvalTtlSec?: number | null;
   expiresAt?: string | null;
   ttlSec?: number | null;
+  nowMs?: number;
   expiresAtScope?: string | null;
   forgeEnforcedExpiry?: boolean | null;
   detail?: string | null;
@@ -59,6 +63,23 @@ export function formatLeaseTtlLabel(ttlSec: number | null | undefined): string |
     return `${roundedSec / 60}m / ${roundedSec}s`;
   }
   return `${roundedSec}s`;
+}
+
+function formatApprovalRemainingLabel(remainingSec: number): string {
+  const roundedSec = Math.max(1, Math.round(remainingSec));
+  if (roundedSec % 3600 === 0 || roundedSec % 60 === 0 || roundedSec < 60) {
+    return formatLeaseTtlLabel(roundedSec) ?? `${roundedSec}s`;
+  }
+  const hours = Math.floor(roundedSec / 3600);
+  const minutes = Math.floor((roundedSec % 3600) / 60);
+  const seconds = roundedSec % 60;
+  if (hours > 0) {
+    const parts = [`${hours}h`];
+    if (minutes > 0) parts.push(`${minutes}m`);
+    if (seconds > 0) parts.push(`${seconds}s`);
+    return `${parts.join("")} / ${roundedSec}s`;
+  }
+  return `${minutes}m${seconds}s / ${roundedSec}s`;
 }
 
 export function buildHubApprovalUrl(
@@ -97,7 +118,11 @@ export function formatGiteaLeaseAuthPrompt(
   const repoLabel = input.repoSlug?.trim() ? `仓库 ${input.repoSlug.trim()}` : "目标仓库";
   const hostLabel = input.targetHost?.trim() ? `（${input.targetHost.trim()}）` : "";
   const normalizedHub = input.hubUrl ? normalizeHubBaseUrl(input.hubUrl) : null;
-  const approvalUrl = buildHubApprovalUrl(input.hubUrl, input.approvalId);
+  const suppressStaleApprovalUrl =
+    code === "LEASE_EXPIRED" || code === "APPROVAL_EXPIRED" || code === "LEASE_REVOKED";
+  let approvalUrl = suppressStaleApprovalUrl
+    ? undefined
+    : buildHubApprovalUrl(input.hubUrl, input.approvalId);
   const leaseAdvisoryNote = formatLeaseAdvisoryNote(
     input.expiresAtScope,
     input.forgeEnforcedExpiry,
@@ -108,6 +133,8 @@ export function formatGiteaLeaseAuthPrompt(
   const ttlLabel = formatLeaseTtlLabel(input.ttlSec);
   const ttlInline = ttlLabel ? `，TTL ${ttlLabel}` : "";
   const defaultTtlInline = ttlLabel ? `（默认 TTL ${ttlLabel}）` : "";
+  const nowMs =
+    typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
 
   let body: string;
   switch (code) {
@@ -136,16 +163,57 @@ export function formatGiteaLeaseAuthPrompt(
       break;
     }
     case "LEASE_PENDING_APPROVAL": {
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约正在等待审批（LEASE_PENDING_APPROVAL${ttlInline}）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}`;
+      const effectiveApprovalExpiresAt =
+        input.approvalExpiresAt?.trim() || input.expiresAt?.trim() || null;
+      const parsedApprovalExpiresAtMs = effectiveApprovalExpiresAt
+        ? Date.parse(effectiveApprovalExpiresAt)
+        : Number.NaN;
+      const approvalTtlLabel = formatLeaseTtlLabel(input.approvalTtlSec);
+      const postApprovalTtlNote = ttlLabel ? `批准后租约有效期 ${ttlLabel}` : null;
+
+      let approvalWindowNote: string;
+      let isApprovalWindowExpired = false;
+      if (effectiveApprovalExpiresAt && Number.isFinite(parsedApprovalExpiresAtMs)) {
+        const remainingMs = parsedApprovalExpiresAtMs - nowMs;
+        if (remainingMs <= 0) {
+          isApprovalWindowExpired = true;
+          approvalWindowNote = `待审批窗口已过期，需重新发起审批（截止 ${effectiveApprovalExpiresAt}）`;
+        } else {
+          const remainingSec = Math.max(1, Math.round(remainingMs / 1000));
+          approvalWindowNote = `待审批窗口剩余 ${formatApprovalRemainingLabel(remainingSec)}（截止 ${effectiveApprovalExpiresAt}）`;
+        }
+      } else if (approvalTtlLabel) {
+        approvalWindowNote = `待审批窗口有效期 ${approvalTtlLabel}`;
+      } else {
+        approvalWindowNote = "待审批链接有时效（过期需重新发起申请）";
+      }
+
+      const detailParts = [
+        "LEASE_PENDING_APPROVAL",
+        approvalWindowNote,
+        ...(postApprovalTtlNote ? [postApprovalTtlNote] : []),
+      ];
+      if (isApprovalWindowExpired) {
+        approvalUrl = undefined;
+        body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的${approvalWindowNote}（${detailParts.join("；")}）。旧审批链接已失效，请重新触发操作或重新打开会话以发起新审批。`;
+      } else {
+        body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约正在等待审批（${detailParts.join("；")}）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}`;
+      }
+      break;
+    }
+    case "APPROVAL_EXPIRED": {
+      const expiredAt = input.approvalExpiresAt?.trim() || input.expiresAt?.trim();
+      const expiryInfo = expiredAt ? `（已于 ${expiredAt} 过期）` : "";
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的待审批窗口已过期${expiryInfo}（APPROVAL_EXPIRED${ttlInline}）。旧审批链接已失效，请由 ${memberLabel} 本人重新触发操作或重新打开会话以发起新审批。`;
       break;
     }
     case "LEASE_EXPIRED": {
       const expiryInfo = input.expiresAt?.trim() ? `（已于 ${input.expiresAt.trim()} 过期）` : "";
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已过期${expiryInfo}（LEASE_EXPIRED${ttlInline}）。请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请/续签该仓库租约，并在${hubHint}审批页确认后重试。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已过期${expiryInfo}（LEASE_EXPIRED${ttlInline}）。旧审批链接已失效，请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请/续签该仓库租约，并在${hubHint}确认新的审批单后重试。`;
       break;
     }
     case "LEASE_REVOKED": {
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已被吊销（LEASE_REVOKED${ttlInline}）。如需继续，请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请并审批租约。${approvalHint}`;
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约已被吊销（LEASE_REVOKED${ttlInline}）。如需继续，请由 ${memberLabel} 本人使用本人 Hub JWT 重新申请并审批新租约。`;
       break;
     }
     case "LEASE_MISSING":
