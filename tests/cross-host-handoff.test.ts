@@ -289,10 +289,144 @@ describe("CrossHostHandoffCoordinator", () => {
       terminals: { list: async () => ({ entries: [], requestId: "t1" }) },
     } as unknown as Parameters<CrossHostHandoffCoordinator["probe"]>[1];
 
-    // 1. Probe non-git vs valid git
+    // 1. Probe non-git vs valid git vs missing workspace vs refresh error
     const nonGitProbe = await coord.probe({ workspaceId: "ws_nongit" }, mockPaseo);
     expect(nonGitProbe.ok).toBe(false);
     expect(nonGitProbe.errorCode).toBe("not_git_repository");
+
+    const missingProbe = await coord.probe({ workspaceId: "ws_does_not_exist" }, mockPaseo);
+    expect(missingProbe.ok).toBe(false);
+    expect(missingProbe.errorCode).toBe("workspace_not_found");
+    expect(missingProbe.message).toBe("Workspace not found: ws_does_not_exist");
+
+    const missingExport = await coord.startExport(
+      {
+        workspaceId: "ws_does_not_exist",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+      },
+      mockPaseo,
+    );
+    expect(missingExport.ok).toBe(false);
+    expect(missingExport.errorCode).toBe("workspace_not_found");
+
+    const missingCommit = await coord.commitSource(
+      {
+        workspaceId: "ws_does_not_exist",
+        transferId: "xfr_missing",
+        lineageId: "lin_missing",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetWorkspaceId: "ws_b",
+        targetBranch: "main",
+        targetCommitSha: "0".repeat(40),
+        expectedSourceDigest: {
+          sourceHeadSha: "0".repeat(40),
+          sourceBranch: "main",
+          workingTreeDigest: "sha256:0",
+        },
+        archiveSource: false,
+      },
+      mockPaseo,
+    );
+    expect(missingCommit.ok).toBe(false);
+    expect(missingCommit.errorCode).toBe("workspace_not_found");
+
+    const missingUnlock = await coord.unlock({ workspaceId: "ws_does_not_exist" }, mockPaseo);
+    expect(missingUnlock.ok).toBe(false);
+    expect(missingUnlock.errorCode).toBe("workspace_not_found");
+
+    const missingTransfer = await coord.startTransfer(
+      {
+        workspaceId: "ws_does_not_exist",
+        targetHostId: "host_b",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "member",
+        targetMemberId: "alice",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      mockPaseo,
+    );
+    expect(missingTransfer.ok).toBe(false);
+    expect(missingTransfer.errorCode).toBe("workspace_not_found");
+
+    const errPaseo = {
+      ...mockPaseo,
+      workspaces: {
+        ...mockPaseo.workspaces,
+        ref: (id: string) => ({
+          id,
+          current: () => null,
+          refresh: async () => {
+            throw new Error("transport disconnected");
+          },
+        }),
+      },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["probe"]>[1];
+
+    const errProbe = await coord.probe({ workspaceId: "ws_err" }, errPaseo);
+    expect(errProbe.ok).toBe(false);
+    expect(errProbe.errorCode).toBe("transfer_failed");
+    expect(errProbe.message).toBe("Failed to inspect workspace ws_err: transport disconnected");
+
+    const errExport = await coord.startExport(
+      {
+        workspaceId: "ws_err",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+      },
+      errPaseo,
+    );
+    expect(errExport.ok).toBe(false);
+    expect(errExport.errorCode).toBe("transfer_failed");
+    expect(errExport.message).toBe("Failed to inspect workspace ws_err: transport disconnected");
+
+    const errCommit = await coord.commitSource(
+      {
+        workspaceId: "ws_err",
+        transferId: "xfr_err",
+        lineageId: "lin_err",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetWorkspaceId: "ws_b",
+        targetBranch: "main",
+        targetCommitSha: "0".repeat(40),
+        expectedSourceDigest: {
+          sourceHeadSha: "0".repeat(40),
+          sourceBranch: "main",
+          workingTreeDigest: "sha256:0",
+        },
+        archiveSource: false,
+      },
+      errPaseo,
+    );
+    expect(errCommit.ok).toBe(false);
+    expect(errCommit.errorCode).toBe("transfer_failed");
+    expect(errCommit.message).toBe("Failed to inspect workspace ws_err: transport disconnected");
+
+    const errUnlock = await coord.unlock({ workspaceId: "ws_err" }, errPaseo);
+    expect(errUnlock.ok).toBe(false);
+    expect(errUnlock.errorCode).toBe("transfer_failed");
+    expect(errUnlock.message).toBe("Failed to inspect workspace ws_err: transport disconnected");
+
+    const errTransfer = await coord.startTransfer(
+      {
+        workspaceId: "ws_err",
+        targetHostId: "host_b",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "member",
+        targetMemberId: "alice",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      errPaseo,
+    );
+    expect(errTransfer.ok).toBe(false);
+    expect(errTransfer.errorCode).toBe("transfer_failed");
+    expect(errTransfer.message).toBe("Failed to inspect workspace ws_err: transport disconnected");
 
     const okProbe = await coord.probe({ workspaceId: "ws_src" }, mockPaseo);
     expect(okProbe.ok).toBe(true);

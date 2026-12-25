@@ -110,6 +110,10 @@ import { syncHandoffFileMirror } from "./handoff-file-mirror.js";
 import { ensurePrivateDir, type SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { LatestTurnSummaryRecord, UsageLedger } from "./usage-ledger.js";
+import {
+  inspectWorkspaceSnapshotById,
+  type WorkspaceSnapshotLookupResult,
+} from "./workspace-snapshot.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
 
@@ -507,23 +511,22 @@ export class CrossHostHandoffCoordinator {
     Object.assign(job, patch, { updatedAt: new Date(this.now()).toISOString() });
   }
 
+  private inspectWorkspaceSnapshot(
+    workspaceId: string,
+    paseo: PaseoApiType | null | undefined,
+  ): Promise<WorkspaceSnapshotLookupResult<RawWorkspaceSnapshot>> {
+    return inspectWorkspaceSnapshotById<RawWorkspaceSnapshot>(
+      workspaceId,
+      paseo as Parameters<typeof inspectWorkspaceSnapshotById<RawWorkspaceSnapshot>>[1],
+    );
+  }
+
   private async fetchWorkspaceSnapshot(
     workspaceId: string,
     paseo: PaseoApiType | null | undefined,
   ): Promise<RawWorkspaceSnapshot | null> {
-    if (!paseo?.workspaces?.ref) {
-      return null;
-    }
-    try {
-      const handle = paseo.workspaces.ref(workspaceId);
-      const raw = (await handle.refresh?.().catch(() => null)) ?? handle.current?.() ?? null;
-      if (!raw || typeof raw !== "object") {
-        return null;
-      }
-      return raw as unknown as RawWorkspaceSnapshot;
-    } catch {
-      return null;
-    }
+    const lookup = await this.inspectWorkspaceSnapshot(workspaceId, paseo);
+    return lookup.status === "found" ? lookup.snapshot : null;
   }
 
   private async listAllWorkspaces(
@@ -1091,17 +1094,21 @@ export class CrossHostHandoffCoordinator {
       return base;
     }
 
-    const snap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
-    if (!snap) {
+    const lookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+    if (lookup.status !== "found") {
       return {
         ...base,
         ok: false,
         workspaceId: input.workspaceId,
         eligible: false,
-        errorCode: "not_git_repository",
-        message: `Workspace not found: ${input.workspaceId}`,
+        errorCode: lookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+        message:
+          lookup.status === "not_found"
+            ? `Workspace not found: ${input.workspaceId}`
+            : lookup.message,
       };
     }
+    const snap = lookup.snapshot;
 
     const lineageId = parseWorkspaceLineageId(snap.metadata);
     const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
@@ -1296,18 +1303,22 @@ export class CrossHostHandoffCoordinator {
     this.cleanupExpiredTmpEntriesIfNeeded();
     const transferId =
       input.transferId?.trim() || `xfr_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-    const snap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
-    if (!snap) {
+    const lookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+    if (lookup.status !== "found") {
       return {
         ok: false,
         jobId: null,
         exportId: null,
         transferId,
-        errorCode: "not_git_repository",
-        message: `Workspace not found: ${input.workspaceId}`,
+        errorCode: lookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+        message:
+          lookup.status === "not_found"
+            ? `Workspace not found: ${input.workspaceId}`
+            : lookup.message,
         blockedByRunningAgents: [],
       };
     }
+    const snap = lookup.snapshot;
 
     if (parseWorkspaceMigratedToMetadata(snap.metadata)) {
       return {
@@ -3397,8 +3408,8 @@ export class CrossHostHandoffCoordinator {
       };
     }
 
-    const snap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
-    if (!snap) {
+    const lookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+    if (lookup.status !== "found") {
       return {
         ok: false,
         workspaceId: input.workspaceId,
@@ -3407,10 +3418,14 @@ export class CrossHostHandoffCoordinator {
         archiveWarnings: [],
         migratedTo: null,
         event: null,
-        errorCode: "not_git_repository",
-        message: `Workspace not found: ${input.workspaceId}`,
+        errorCode: lookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+        message:
+          lookup.status === "not_found"
+            ? `Workspace not found: ${input.workspaceId}`
+            : lookup.message,
       };
     }
+    const snap = lookup.snapshot;
 
     const existingMigratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
     if (existingMigratedTo && existingMigratedTo.transferId !== input.transferId) {
@@ -3465,7 +3480,25 @@ export class CrossHostHandoffCoordinator {
           };
         }
 
-        const latestSnap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
+        const latestLookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+        if (latestLookup.status !== "found") {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            transferId: input.transferId,
+            archived: false,
+            archiveWarnings: [],
+            migratedTo: null,
+            event: null,
+            errorCode:
+              latestLookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+            message:
+              latestLookup.status === "not_found"
+                ? `Workspace not found: ${input.workspaceId}`
+                : latestLookup.message,
+          };
+        }
+        const latestSnap = latestLookup.snapshot;
         const latestMigratedTo = parseWorkspaceMigratedToMetadata(latestSnap?.metadata);
         if (latestMigratedTo && latestMigratedTo.transferId !== input.transferId) {
           return {
@@ -3672,17 +3705,21 @@ export class CrossHostHandoffCoordinator {
     input: TeamCollabHandoffCrossHostUnlockInput,
     paseo: PaseoApiType,
   ): Promise<TeamCollabHandoffCrossHostUnlockOutput> {
-    const snap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
-    if (!snap) {
+    const lookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+    if (lookup.status !== "found") {
       return {
         ok: false,
         workspaceId: input.workspaceId,
         unlocked: false,
         previousMigratedTo: null,
-        errorCode: "not_git_repository",
-        message: `Workspace not found: ${input.workspaceId}`,
+        errorCode: lookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+        message:
+          lookup.status === "not_found"
+            ? `Workspace not found: ${input.workspaceId}`
+            : lookup.message,
       };
     }
+    const snap = lookup.snapshot;
 
     const res = await this.attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
       const unlockRes = await this.attributionGuard.unlockWorkspaceMigrationUnlocked(
@@ -3730,17 +3767,21 @@ export class CrossHostHandoffCoordinator {
     const transferId =
       input.transferId?.trim() || `xfr_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
-    const snap = await this.fetchWorkspaceSnapshot(input.workspaceId, paseo);
-    if (!snap) {
+    const lookup = await this.inspectWorkspaceSnapshot(input.workspaceId, paseo);
+    if (lookup.status !== "found") {
       return {
         ok: false,
         jobId: null,
         transferId,
-        errorCode: "not_git_repository",
-        message: `Workspace not found: ${input.workspaceId}`,
+        errorCode: lookup.status === "not_found" ? "workspace_not_found" : "transfer_failed",
+        message:
+          lookup.status === "not_found"
+            ? `Workspace not found: ${input.workspaceId}`
+            : lookup.message,
         blockedByRunningAgents: [],
       };
     }
+    const snap = lookup.snapshot;
 
     if (parseWorkspaceMigratedToMetadata(snap.metadata)) {
       return {

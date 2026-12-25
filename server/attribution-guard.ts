@@ -54,6 +54,7 @@ import {
   type HubLeaseBroker,
 } from "./hub-lease-broker.js";
 import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-store.js";
+import { requireWorkspaceSnapshot } from "./workspace-snapshot.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
 type PermissionRequestType = PluginHookPayload<"agent.permission.before">["request"];
@@ -3104,10 +3105,7 @@ export class AttributionGuard {
   }> {
     return this.runWorkspaceMutation(input.workspaceId, async () => {
       const handle = paseo.workspaces.ref(input.workspaceId);
-      const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-      if (!snap) {
-        throw new Error(`Workspace not found: ${input.workspaceId}`);
-      }
+      const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
       const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath;
       const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
       if (migratedTo) {
@@ -3225,10 +3223,7 @@ export class AttributionGuard {
     paseo: PaseoApiType,
   ): Promise<HandoffWorkspaceResult> {
     const handle = paseo.workspaces.ref(input.workspaceId);
-    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-    if (!snap) {
-      throw new Error(`Workspace not found: ${input.workspaceId}`);
-    }
+    const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
     const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
@@ -3462,10 +3457,7 @@ export class AttributionGuard {
     paseo: PaseoApiType,
   ): Promise<ClaimWorkspaceHandoffResult> {
     const handle = paseo.workspaces.ref(input.workspaceId);
-    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-    if (!snap) {
-      throw new Error(`Workspace not found: ${input.workspaceId}`);
-    }
+    const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
     const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
@@ -3970,10 +3962,7 @@ export class AttributionGuard {
     paseo: PaseoApiType,
   ): Promise<{ workspaceCwd: string; labels?: readonly unknown[] }> {
     const handle = paseo.workspaces.ref(input.workspaceId);
-    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-    if (!snap) {
-      throw new Error(`Workspace not found: ${input.workspaceId}`);
-    }
+    const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     await handle.setMetadata({
       [TEAM_COLLAB_MIGRATED_TO_META_KEY]: input.migratedTo,
@@ -4005,10 +3994,7 @@ export class AttributionGuard {
     paseo: PaseoApiType,
   ): Promise<{ unlocked: boolean; previousMigratedTo: MigratedToMetadata | null }> {
     const handle = paseo.workspaces.ref(input.workspaceId);
-    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-    if (!snap) {
-      throw new Error(`Workspace not found: ${input.workspaceId}`);
-    }
+    const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const previousMigratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
     if (!previousMigratedTo) {
@@ -4042,10 +4028,7 @@ export class AttributionGuard {
     paseo: PaseoApiType,
   ): Promise<void> {
     const handle = paseo.workspaces.ref(input.workspaceId);
-    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
-    if (!snap) {
-      throw new Error(`Workspace not found: ${input.workspaceId}`);
-    }
+    const snap = await requireWorkspaceSnapshot(input.workspaceId, handle);
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const patch: Record<string, unknown> = {
       [TEAM_COLLAB_MIGRATED_TO_META_KEY]: null,
