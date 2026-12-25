@@ -3326,6 +3326,7 @@ export const teamCollabModelRoutingPreviewRpc = definePermittedRpc({
     summary: z.string().optional(),
     failureReason: z
       .enum([
+        "bot_not_found",
         "heterogeneous_unavailable",
         "invalid_lazy_tool_config",
         "capability_unavailable",

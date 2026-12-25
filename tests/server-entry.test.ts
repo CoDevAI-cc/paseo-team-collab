@@ -2169,6 +2169,23 @@ describe("index.server.ts entry point", () => {
     );
     expect(previewOut.trace.length).toBeGreaterThanOrEqual(2);
 
+    // 2b. preview with explicit unknown botId returns explicit bot_not_found instead of synthetic fallback
+    const missingBotPreview = teamCollabModelRoutingPreviewRpc.output.parse(
+      await previewHandler!(
+        {
+          draftSettings,
+          presetId: "impl",
+          botId: "bot_does_not_exist",
+        },
+        { paseo: {} },
+      ),
+    );
+    expect(missingBotPreview.ok).toBe(false);
+    expect(missingBotPreview.failureReason).toBe("bot_not_found");
+    expect(missingBotPreview.failureMessage).toContain("bot_does_not_exist");
+    expect(missingBotPreview.loadBalanceMode).toBe("overflow");
+    expect(missingBotPreview.trace).toEqual([]);
+
     // Verify zero side effects after preview: concurrency & audit ledger unchanged
     const inspectAfterPreview = teamCollabModelRoutingPoolInspectRpc.output.parse(
       await inspectHandler!({ refresh: false }, { paseo: {} }),

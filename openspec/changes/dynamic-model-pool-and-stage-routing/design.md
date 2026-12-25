@@ -292,6 +292,7 @@ export const RoutingTierModelsSchema = z.object({
 3. `mergedPreset.thinkingOptionId`
 4. `catalog[selected.provider]?.thinkingOptionId`（模型池条目默认思考档位）
 5. 快照中该模型的 `defaultThinkingOptionId`
+6. `candidateThinking`（非 `fallbackChain` 候选项自带的 `thinkingOptionId`，例如 Bot 默认思考档位）
 
 ---
 
