@@ -6,6 +6,7 @@ import {
   type BotWebhookChannel,
   type BotWebhookProvider,
 } from "../shared/contracts.js";
+import { settleResultText } from "../shared/result-settlement.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { SecretStore } from "./secret-store.js";
 import type { SoundAlertHub } from "./sound-alert-hub.js";
@@ -378,7 +379,11 @@ export class BotNotifier {
       const targetLine = targets.length > 0 ? `${targets.join(" ")} · ` : "";
       const res = await this.notifications.send({
         title: `${params.botName}: ${params.title}`.slice(0, 120),
-        body: `${targetLine}${params.body}`.slice(0, 400),
+        body:
+          settleResultText(`${targetLine}${params.body}`, {
+            surface: "triggerRunSummary",
+            singleLine: false,
+          }) ?? "",
         key: `bot_notify:${params.botId}:${params.title}:${Date.now()}`,
         open,
         data: {
