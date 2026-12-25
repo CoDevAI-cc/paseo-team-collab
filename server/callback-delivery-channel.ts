@@ -1,0 +1,792 @@
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import {
+  isDelegationPermanentCallbackFailure,
+  type BotDelegationCallbackRetryability,
+  type BotDelegationRecord,
+  type BotDelegationStatus,
+  type BotReviewVerdict,
+} from "../shared/contracts.js";
+import type { BotMemoryStore } from "./bot-memory.js";
+
+export type PaseoApi = PluginHookContext["paseo"];
+
+export const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
+export const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
+export const MIN_CALLBACK_RETRY_TIMER_DELAY_MS = 10;
+export const MAX_CALLBACK_RETRY_TIMER_DELAY_MS = 60 * 60_000;
+const PASEO_REFRESH_CHECK_TIMEOUT_MS = 2_000;
+
+/**
+ * Structured error codes (when supplied by a host SDK or adapter) that denote
+ * a permanently unreachable caller target and must not be retried.
+ */
+const PERMANENT_CALLBACK_ERROR_CODES = new Set<string>([
+  "AGENT_NOT_FOUND",
+  "AGENT_ARCHIVED",
+  "AGENT_DELETED",
+  "THREAD_ARCHIVED",
+  "UNKNOWN_AGENT",
+  "INVALID_AGENT",
+]);
+
+const PERMANENT_CALLBACK_HTTP_STATUSES = new Set<number>([404, 410]);
+
+export type CallbackRetryability = BotDelegationCallbackRetryability;
+
+export type CallbackSendResult =
+  | { ok: true }
+  | { ok: false; reason: string; retryability: CallbackRetryability };
+
+export interface CallbackDeliverySendRequest {
+  callerAgentId: string;
+  callerBotId?: string | null;
+  text: string;
+  delegationId?: string;
+  paseo?: PaseoApi | null;
+}
+
+export interface CallbackDeliveryAdapter {
+  isAvailable(paseo?: PaseoApi | null): boolean;
+  send(request: CallbackDeliverySendRequest): Promise<CallbackSendResult>;
+}
+
+export interface CallbackTimerAdapter {
+  setTimeout(fn: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void;
+}
+
+export interface PaseoCallbackDeliveryAdapterOptions {
+  isArchivedCallerBotThread: (
+    callerBotId: string | null | undefined,
+    callerAgentId: string,
+  ) => boolean;
+  getPaseo?: () => PaseoApi | null | undefined;
+  refreshCheckTimeoutMs?: number;
+}
+
+export interface MemoryCallbackDeliveryAdapterOptions {
+  available?: boolean | ((paseo?: PaseoApi | null) => boolean);
+  handler?: (
+    request: CallbackDeliverySendRequest,
+  ) => Promise<CallbackSendResult | void> | CallbackSendResult | void;
+}
+
+export interface MemoryCallbackDeliveryAdapter extends CallbackDeliveryAdapter {
+  readonly sent: Array<{
+    callerAgentId: string;
+    callerBotId: string | null;
+    delegationId: string | null;
+    text: string;
+  }>;
+  setAvailable(available: boolean): void;
+  setHandler(
+    handler:
+      | ((
+          request: CallbackDeliverySendRequest,
+        ) => Promise<CallbackSendResult | void> | CallbackSendResult | void)
+      | undefined,
+  ): void;
+  clear(): void;
+}
+
+export interface CallbackFailureAuditEvent {
+  delegation: BotDelegationRecord;
+  attempt: number;
+  maxAttempts: number;
+  retryability: CallbackRetryability;
+  reason: string;
+}
+
+export interface CallbackDeliveryChannelOptions {
+  memoryStore: BotMemoryStore;
+  adapter: CallbackDeliveryAdapter;
+  getPaseo?: () => PaseoApi | null | undefined;
+  buildPrLinkReminder?: (params: {
+    delegation: BotDelegationRecord;
+    resultSummary: string | null;
+  }) => string | null;
+  recordFailureAudit?: (event: CallbackFailureAuditEvent) => void;
+  onPermanentOrExhaustedFailure?: (params: {
+    delegation: BotDelegationRecord;
+    nowIso: string;
+    paseo: PaseoApi | null | undefined;
+    visited?: Set<string>;
+  }) => Promise<void>;
+  now?: () => number;
+  timers?: CallbackTimerAdapter;
+  maxAttempts?: number;
+  backoffMs?: readonly number[];
+  minDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+export interface DeliverTerminalCallbackParams {
+  record: BotDelegationRecord;
+  status: BotDelegationStatus;
+  verdict: BotReviewVerdict | null;
+  resultSummary: string | null;
+  nowIso: string;
+  paseo: PaseoApi | null | undefined;
+  visited?: Set<string>;
+  prLinkReminder?: string | null;
+}
+
+function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("activeTurnBehavior");
+}
+
+function extractStructuredErrorRetryability(err: unknown): CallbackRetryability | null {
+  if (!err || typeof err !== "object") {
+    return null;
+  }
+  const record = err as Record<string, unknown>;
+  const rawCode = record.code;
+  if (typeof rawCode === "string" && rawCode.trim()) {
+    const normalized = rawCode.trim().toUpperCase().replace(/-/g, "_");
+    if (PERMANENT_CALLBACK_ERROR_CODES.has(normalized)) {
+      return "permanent";
+    }
+  }
+  const rawStatus = record.status ?? record.statusCode;
+  if (typeof rawStatus === "number" && PERMANENT_CALLBACK_HTTP_STATUSES.has(rawStatus)) {
+    return "permanent";
+  }
+  return null;
+}
+
+type AgentTerminalProbeState = "archived" | "not_found" | "unknown";
+
+const REFRESH_PROBE_TIMEOUT = Symbol("refresh_probe_timeout");
+
+/**
+ * Three-state post-failure probe built on real `@getpaseo/client` semantics:
+ * - `fetchAgent` resolves `null` when daemon reports `{ agent: null, error: null }` -> `"not_found"`
+ * - `fetchAgent` resolves `{ agent: { archivedAt: string } }` -> `"archived"`
+ * - unavailable `refresh`, thrown/rejected error, or timeout -> `"unknown"` (stays retryable)
+ */
+async function probeAgentTerminalState(
+  ref: { refresh?: () => Promise<{ agent?: { archivedAt?: string | null } | null } | null> },
+  timeoutMs: number,
+): Promise<AgentTerminalProbeState> {
+  if (typeof ref.refresh !== "function") {
+    return "unknown";
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<typeof REFRESH_PROBE_TIMEOUT>((resolve) => {
+      timer = setTimeout(() => resolve(REFRESH_PROBE_TIMEOUT), Math.max(10, timeoutMs));
+    });
+    const refreshed = await Promise.race([
+      Promise.resolve().then(() => ref.refresh!()),
+      timeoutPromise,
+    ]);
+    if (refreshed === REFRESH_PROBE_TIMEOUT) {
+      return "unknown";
+    }
+    if (refreshed === null || (typeof refreshed === "object" && refreshed.agent === null)) {
+      return "not_found";
+    }
+    if (refreshed && typeof refreshed === "object" && refreshed.agent?.archivedAt) {
+      return "archived";
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function classifyPaseoSendError(
+  err: unknown,
+  ref: { refresh?: () => Promise<{ agent?: { archivedAt?: string | null } | null } | null> },
+  refreshTimeoutMs: number,
+): Promise<CallbackSendResult> {
+  const reason = err instanceof Error ? err.message : String(err);
+  const structured = extractStructuredErrorRetryability(err);
+  if (structured) {
+    return {
+      ok: false,
+      reason: reason || "Unknown send error",
+      retryability: structured,
+    };
+  }
+  const probe = await probeAgentTerminalState(ref, refreshTimeoutMs);
+  return {
+    ok: false,
+    reason: reason || "Unknown send error",
+    retryability: probe === "archived" || probe === "not_found" ? "permanent" : "retryable",
+  };
+}
+
+export function buildDelegationCallbackMessage(
+  del: BotDelegationRecord,
+  status: BotDelegationStatus,
+  verdict: BotReviewVerdict | null,
+  resultSummary: string | null,
+  prLinkReminder?: string | null,
+): string {
+  const body = resultSummary?.trim() || "(no output recorded)";
+  const lines = [
+    `[Bot Result · ${del.botName} (${del.botId})]`,
+    `Delegation ID: ${del.delegationId}`,
+    ...(del.taskId ? [`Task ID: ${del.taskId}`] : []),
+    `Thread ID: ${del.botThreadId}`,
+    `Status: ${status}`,
+  ];
+  if (verdict) {
+    lines.push(`Verdict: ${verdict.toUpperCase()}`);
+  }
+  lines.push(`Task: ${del.taskSummary}`, "", "Summary:", body);
+  if (prLinkReminder?.trim()) {
+    lines.push("", prLinkReminder.trim());
+  }
+  return lines.join("\n");
+}
+
+export function computeCallbackBackoffMs(
+  attempts: number,
+  backoffMs: readonly number[] = CALLBACK_RETRY_BACKOFF_MS,
+): number {
+  if (attempts <= 0 || backoffMs.length === 0) {
+    return 0;
+  }
+  return backoffMs[Math.min(attempts - 1, backoffMs.length - 1)] ?? 0;
+}
+
+export function computeNextRetryAtIso(
+  attempts: number,
+  nowMs: number,
+  maxAttempts: number = MAX_CALLBACK_DELIVERY_ATTEMPTS,
+  backoffMs: readonly number[] = CALLBACK_RETRY_BACKOFF_MS,
+): string | null {
+  if (attempts >= maxAttempts || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  return new Date(nowMs + computeCallbackBackoffMs(attempts, backoffMs)).toISOString();
+}
+
+export function resolveCandidateNextRetryMs(
+  del: Pick<BotDelegationRecord, "callbackAttempts" | "callbackNextRetryAt" | "updatedAt">,
+  backoffMs: readonly number[] = CALLBACK_RETRY_BACKOFF_MS,
+): number {
+  const attempts = del.callbackAttempts ?? 0;
+  if (attempts <= 0 && !del.callbackNextRetryAt) {
+    return 0;
+  }
+  if (del.callbackNextRetryAt) {
+    const parsedNext = Date.parse(del.callbackNextRetryAt);
+    if (Number.isFinite(parsedNext)) {
+      return parsedNext;
+    }
+  }
+  const lastAttemptMs = Date.parse(del.updatedAt);
+  if (!Number.isFinite(lastAttemptMs)) {
+    return 0;
+  }
+  return lastAttemptMs + computeCallbackBackoffMs(attempts, backoffMs);
+}
+
+/**
+ * Production callback adapter backed by Paseo `agents.ref(...).send(...)`.
+ *
+ * Classifies permanent failures strictly from structured signals (no error-string regexes):
+ * - archived/missing managed bot thread in `memoryStore`
+ * - `archivedAt` on the cached agent snapshot
+ * - structured error `code` or HTTP `status` / `statusCode` (404 / 410) when present
+ * - bounded three-state post-failure `ref.refresh()` probe matching real Paseo SDK behavior:
+ *   `null` / `{ agent: null }` -> `"not_found"` (permanent),
+ *   `{ agent: { archivedAt } }` -> `"archived"` (permanent),
+ *   throw / timeout / active snapshot -> `"unknown"` (stays retryable)
+ */
+export function createPaseoCallbackDeliveryAdapter(
+  options: PaseoCallbackDeliveryAdapterOptions,
+): CallbackDeliveryAdapter {
+  const refreshTimeoutMs = options.refreshCheckTimeoutMs ?? PASEO_REFRESH_CHECK_TIMEOUT_MS;
+  return {
+    isAvailable(paseo?: PaseoApi | null): boolean {
+      const effectivePaseo = paseo ?? options.getPaseo?.();
+      return Boolean(effectivePaseo?.agents?.ref);
+    },
+    async send(request: CallbackDeliverySendRequest): Promise<CallbackSendResult> {
+      if (options.isArchivedCallerBotThread(request.callerBotId, request.callerAgentId)) {
+        return {
+          ok: false,
+          reason: "Caller bot thread is archived or missing",
+          retryability: "permanent",
+        };
+      }
+      const effectivePaseo = request.paseo ?? options.getPaseo?.();
+      if (!effectivePaseo?.agents?.ref) {
+        return {
+          ok: false,
+          reason: "Paseo agents API unavailable",
+          retryability: "retryable",
+        };
+      }
+      const ref = effectivePaseo.agents.ref(request.callerAgentId);
+      const cachedSnap = typeof ref.current === "function" ? ref.current() : null;
+      if (cachedSnap?.archivedAt) {
+        return {
+          ok: false,
+          reason: "Caller agent is archived",
+          retryability: "permanent",
+        };
+      }
+      try {
+        await ref.send(request.text, { activeTurnBehavior: "queue" } as never);
+        return { ok: true };
+      } catch (err) {
+        if (isUnsupportedActiveTurnBehaviorError(err)) {
+          try {
+            await ref.send(request.text);
+            return { ok: true };
+          } catch (fallbackErr) {
+            return classifyPaseoSendError(fallbackErr, ref, refreshTimeoutMs);
+          }
+        }
+        return classifyPaseoSendError(err, ref, refreshTimeoutMs);
+      }
+    },
+  };
+}
+
+/**
+ * In-memory fake adapter used by tests and local harnesses to exercise the
+ * exact `CallbackDeliveryChannel` state machine and backoff timer without a
+ * live Paseo daemon.
+ */
+export function createMemoryCallbackDeliveryAdapter(
+  options: MemoryCallbackDeliveryAdapterOptions = {},
+): MemoryCallbackDeliveryAdapter {
+  let availableOverride: boolean | ((paseo?: PaseoApi | null) => boolean) =
+    options.available ?? true;
+  let handler = options.handler;
+  const sent: MemoryCallbackDeliveryAdapter["sent"] = [];
+
+  return {
+    sent,
+    isAvailable(paseo?: PaseoApi | null): boolean {
+      return typeof availableOverride === "function" ? availableOverride(paseo) : availableOverride;
+    },
+    async send(request: CallbackDeliverySendRequest): Promise<CallbackSendResult> {
+      if (handler) {
+        const res = await handler(request);
+        if (res && !res.ok) {
+          return res;
+        }
+      }
+      sent.push({
+        callerAgentId: request.callerAgentId,
+        callerBotId: request.callerBotId ?? null,
+        delegationId: request.delegationId ?? null,
+        text: request.text,
+      });
+      return { ok: true };
+    },
+    setAvailable(available: boolean): void {
+      availableOverride = available;
+    },
+    setHandler(nextHandler): void {
+      handler = nextHandler;
+    },
+    clear(): void {
+      sent.length = 0;
+    },
+  };
+}
+
+const DEFAULT_TIMERS: CallbackTimerAdapter = {
+  setTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
+  clearTimeout: (handle) => clearTimeout(handle),
+};
+
+/**
+ * Deep module unifying delegation callback delivery, atomic SQLite claim/release/
+ * succeed via `memoryStore.deliveryGate`, structured retryability transitions,
+ * failure audit recording, and an independent exponential-backoff retry timer.
+ *
+ * Replaces the old 60s `botScheduler.onTick` polling hook and removes all
+ * regex-based error-string retry classification.
+ */
+export class CallbackDeliveryChannel {
+  private readonly memoryStore: BotMemoryStore;
+  private readonly adapter: CallbackDeliveryAdapter;
+  private readonly getPaseo?: () => PaseoApi | null | undefined;
+  private readonly buildPrLinkReminder?: CallbackDeliveryChannelOptions["buildPrLinkReminder"];
+  private readonly recordFailureAudit?: CallbackDeliveryChannelOptions["recordFailureAudit"];
+  private readonly onPermanentOrExhaustedFailure?: CallbackDeliveryChannelOptions["onPermanentOrExhaustedFailure"];
+  private readonly now: () => number;
+  private readonly timers: CallbackTimerAdapter;
+  private readonly maxAttempts: number;
+  private readonly backoffMs: readonly number[];
+  private readonly minDelayMs: number;
+  private readonly maxDelayMs: number;
+
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimerDueMs: number | null = null;
+  private timerSweepInFlight = false;
+  private rescheduleRequested = false;
+  private disposed = false;
+
+  constructor(options: CallbackDeliveryChannelOptions) {
+    this.memoryStore = options.memoryStore;
+    this.adapter = options.adapter;
+    this.getPaseo = options.getPaseo;
+    this.buildPrLinkReminder = options.buildPrLinkReminder;
+    this.recordFailureAudit = options.recordFailureAudit;
+    this.onPermanentOrExhaustedFailure = options.onPermanentOrExhaustedFailure;
+    this.now = options.now ?? (() => Date.now());
+    this.timers = options.timers ?? DEFAULT_TIMERS;
+    this.maxAttempts = options.maxAttempts ?? MAX_CALLBACK_DELIVERY_ATTEMPTS;
+    this.backoffMs = options.backoffMs ?? CALLBACK_RETRY_BACKOFF_MS;
+    this.minDelayMs = Math.max(0, options.minDelayMs ?? MIN_CALLBACK_RETRY_TIMER_DELAY_MS);
+    this.maxDelayMs = Math.max(
+      this.minDelayMs,
+      options.maxDelayMs ?? MAX_CALLBACK_RETRY_TIMER_DELAY_MS,
+    );
+  }
+
+  /**
+   * Sends a message directly through the underlying adapter without modifying
+   * `bot_delegations` callback state (used for non-terminal milestone updates).
+   */
+  sendDirect(request: CallbackDeliverySendRequest): Promise<CallbackSendResult> {
+    return this.adapter.send(request);
+  }
+
+  /**
+   * Scans persisted undelivered terminal delegations in SQLite and arms the
+   * independent backoff timer to the earliest eligible `callback_next_retry_at`.
+   */
+  start(paseo?: PaseoApi | null): number | null {
+    if (this.disposed) {
+      return null;
+    }
+    return this.scheduleNextRetry(paseo);
+  }
+
+  /**
+   * Recomputes the earliest eligible retry timestamp from SQLite and resets
+   * the single independent `setTimeout` accordingly.
+   */
+  scheduleNextRetry(paseo?: PaseoApi | null): number | null {
+    if (this.disposed) {
+      this.clearRetryTimer();
+      return null;
+    }
+    const effectivePaseo = paseo ?? this.getPaseo?.();
+    if (!this.adapter.isAvailable(effectivePaseo)) {
+      this.clearRetryTimer();
+      return null;
+    }
+    const candidates = this.listEligibleCandidates();
+    if (candidates.length === 0) {
+      this.clearRetryTimer();
+      return null;
+    }
+    let earliestDueMs = Number.POSITIVE_INFINITY;
+    for (const del of candidates) {
+      const dueMs = resolveCandidateNextRetryMs(del, this.backoffMs);
+      if (dueMs < earliestDueMs) {
+        earliestDueMs = dueMs;
+      }
+    }
+    if (!Number.isFinite(earliestDueMs)) {
+      this.clearRetryTimer();
+      return null;
+    }
+    const nowMs = this.now();
+    const rawDelayMs = earliestDueMs - nowMs;
+    const clampedDelayMs = Math.min(this.maxDelayMs, Math.max(this.minDelayMs, rawDelayMs));
+    const targetFireMs = nowMs + clampedDelayMs;
+
+    if (this.retryTimer !== null && this.retryTimerDueMs === targetFireMs) {
+      return clampedDelayMs;
+    }
+
+    this.clearRetryTimer();
+    this.retryTimerDueMs = targetFireMs;
+    const handle = this.timers.setTimeout(() => {
+      if (this.disposed) {
+        return;
+      }
+      this.retryTimer = null;
+      this.retryTimerDueMs = null;
+      if (this.timerSweepInFlight) {
+        this.rescheduleRequested = true;
+        return;
+      }
+      void this.runTimerSweep();
+    }, clampedDelayMs);
+    if (
+      handle &&
+      typeof handle === "object" &&
+      "unref" in handle &&
+      typeof (handle as { unref?: unknown }).unref === "function"
+    ) {
+      (handle as { unref: () => void }).unref();
+    }
+    this.retryTimer = handle;
+    return clampedDelayMs;
+  }
+
+  private async runTimerSweep(): Promise<void> {
+    if (this.disposed || this.timerSweepInFlight) {
+      return;
+    }
+    this.timerSweepInFlight = true;
+    try {
+      await this.retryPending(this.getPaseo?.(), this.now());
+    } catch (err) {
+      console.warn("[TeamCollab] Delegation callback retry timer failed:", err);
+    } finally {
+      this.timerSweepInFlight = false;
+      const shouldReschedule = this.rescheduleRequested;
+      this.rescheduleRequested = false;
+      if (!this.disposed && (shouldReschedule || this.retryTimer === null)) {
+        this.scheduleNextRetry();
+      }
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      this.timers.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.retryTimerDueMs = null;
+    }
+  }
+
+  private listEligibleCandidates(): BotDelegationRecord[] {
+    const raw = this.memoryStore.listUndeliveredTerminalDelegations({
+      maxAttempts: this.maxAttempts,
+      limit: 100,
+    });
+    return raw.filter((del) => {
+      if (del.delegationId.startsWith("del_pg_")) {
+        return false;
+      }
+      if (isDelegationPermanentCallbackFailure(del)) {
+        return false;
+      }
+      return (del.callbackAttempts ?? 0) < this.maxAttempts;
+    });
+  }
+
+  async deliverTerminalCallback(
+    params: DeliverTerminalCallbackParams,
+  ): Promise<{ claimed: boolean; delivered: boolean }> {
+    const { record, status, verdict, resultSummary, nowIso, paseo, visited, prLinkReminder } =
+      params;
+    // Claim atomically in SQLite (v16 discrete columns; no in-memory Set or lease column)
+    // before any await. A crash between claim and send keeps callback_delivered = 1
+    // (at-most-once across restarts); in-process send failures and pre-send exceptions
+    // release for retry below, while post-send errors never release the claim.
+    if (!this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso)) {
+      return { claimed: false, delivered: false };
+    }
+    let latest = record;
+    let nextAttempts = (record.callbackAttempts ?? 0) + 1;
+    let sendCompletedOk = false;
+    let sendRes: CallbackSendResult;
+    try {
+      latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
+      nextAttempts = (latest.callbackAttempts ?? 0) + 1;
+      let effectivePrReminder: string | null = null;
+      if (prLinkReminder !== undefined) {
+        effectivePrReminder = prLinkReminder;
+      } else if (status === "completed" && this.buildPrLinkReminder) {
+        effectivePrReminder = this.buildPrLinkReminder({
+          delegation: latest,
+          resultSummary,
+        });
+      }
+      const text = buildDelegationCallbackMessage(
+        latest,
+        status,
+        verdict,
+        resultSummary,
+        effectivePrReminder,
+      );
+      sendRes = await this.adapter.send({
+        callerAgentId: latest.callerAgentId,
+        callerBotId: latest.callerBotId ?? null,
+        delegationId: latest.delegationId,
+        text,
+        paseo,
+      });
+      if (sendRes.ok) {
+        sendCompletedOk = true;
+      }
+    } catch (err) {
+      if (sendCompletedOk) {
+        console.error(
+          `[TeamCollab] Delegation callback failed after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+        return { claimed: true, delivered: true };
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errorReason = (errMsg || "Pre-send callback preparation error").slice(0, 500);
+      await this.handleDeliveryFailure({
+        latest,
+        nextAttempts,
+        retryability: "retryable",
+        errorReason,
+        nowIso,
+        paseo,
+        visited,
+        phaseLabel: "pre-send failed; releasing claim for retry",
+      });
+      return { claimed: true, delivered: false };
+    }
+
+    if (sendRes.ok) {
+      try {
+        this.memoryStore.deliveryGate.recordDelegationDeliverySuccess(latest.delegationId, {
+          attempts: nextAttempts,
+          deliveredAt: nowIso,
+          updatedAt: nowIso,
+        });
+      } catch (err) {
+        console.error(
+          `[TeamCollab] Failed to record delegation callback success after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+      }
+      if (this.retryTimer !== null) {
+        this.scheduleNextRetry(paseo);
+      }
+      return { claimed: true, delivered: true };
+    }
+
+    const errorReason = sendRes.reason.slice(0, 500);
+    await this.handleDeliveryFailure({
+      latest,
+      nextAttempts,
+      retryability: sendRes.retryability,
+      errorReason,
+      nowIso,
+      paseo,
+      visited,
+      phaseLabel: "delivery failed",
+    });
+    return { claimed: true, delivered: false };
+  }
+
+  private async handleDeliveryFailure(params: {
+    latest: BotDelegationRecord;
+    nextAttempts: number;
+    retryability: CallbackRetryability;
+    errorReason: string;
+    nowIso: string;
+    paseo: PaseoApi | null | undefined;
+    visited?: Set<string>;
+    phaseLabel: string;
+  }): Promise<void> {
+    const { latest, nextAttempts, retryability, errorReason, nowIso, paseo, visited, phaseLabel } =
+      params;
+    const isRetryable = retryability === "retryable";
+    const parsedNowMs = Date.parse(nowIso);
+    const nextRetryAt = isRetryable
+      ? computeNextRetryAtIso(nextAttempts, parsedNowMs, this.maxAttempts, this.backoffMs)
+      : null;
+
+    console.warn(
+      `[TeamCollab] Delegation callback ${phaseLabel} (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${this.maxAttempts}, retryable=${isRetryable}): ${errorReason}`,
+    );
+    this.recordFailureAudit?.({
+      delegation: latest,
+      attempt: nextAttempts,
+      maxAttempts: this.maxAttempts,
+      retryability,
+      reason: errorReason,
+    });
+
+    this.memoryStore.deliveryGate.releaseDelegationDeliveryForRetry(latest.delegationId, {
+      attempts: nextAttempts,
+      lastError: errorReason,
+      retryability,
+      nextRetryAt,
+      updatedAt: nowIso,
+    });
+
+    if (isRetryable && nextAttempts < this.maxAttempts) {
+      this.scheduleNextRetry(paseo);
+    } else {
+      if (this.retryTimer !== null) {
+        this.scheduleNextRetry(paseo);
+      }
+      if (latest.callerBotId && this.onPermanentOrExhaustedFailure) {
+        await this.onPermanentOrExhaustedFailure({
+          delegation: latest,
+          nowIso,
+          paseo,
+          visited,
+        });
+      }
+    }
+  }
+
+  /**
+   * Executes one due pass over persisted undelivered terminal delegations.
+   * Respects `callback_next_retry_at` (with `updated_at` + backoff fallback for
+   * legacy rows) and re-arms the independent timer for any remaining retries.
+   */
+  async retryPending(
+    paseo: PaseoApi | null | undefined = this.getPaseo?.(),
+    nowMs: number = this.now(),
+  ): Promise<{ retried: number; delivered: number }> {
+    if (this.disposed || !this.adapter.isAvailable(paseo)) {
+      return { retried: 0, delivered: 0 };
+    }
+    const candidates = this.listEligibleCandidates();
+    let retried = 0;
+    let delivered = 0;
+    const nowIso = new Date(nowMs).toISOString();
+    for (const del of candidates) {
+      if (this.disposed) {
+        break;
+      }
+      const dueMs = resolveCandidateNextRetryMs(del, this.backoffMs);
+      if (dueMs > nowMs) {
+        continue;
+      }
+      try {
+        const res = await this.deliverTerminalCallback({
+          record: del,
+          status: del.status,
+          verdict: del.verdict ?? null,
+          resultSummary: del.resultSummary,
+          nowIso,
+          paseo,
+        });
+        if (res.claimed) {
+          retried += 1;
+        }
+        if (res.delivered) {
+          delivered += 1;
+        }
+      } catch (err) {
+        console.warn(
+          `[TeamCollab] Unexpected error retrying delegation callback (delegationId=${del.delegationId}):`,
+          err,
+        );
+      }
+    }
+    if (!this.disposed && !this.timerSweepInFlight) {
+      this.scheduleNextRetry(paseo);
+    }
+    return { retried, delivered };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.rescheduleRequested = false;
+    this.clearRetryTimer();
+  }
+}

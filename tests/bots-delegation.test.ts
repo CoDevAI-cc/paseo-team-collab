@@ -4330,6 +4330,17 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       if (id !== callerId) return handle;
       return {
         ...handle,
+        refresh: async () => {
+          if (mode === "permanent") {
+            return {
+              agent: {
+                id: callerId,
+                archivedAt: "2026-12-25T10:00:00.000Z",
+              },
+            } as never;
+          }
+          return handle.refresh();
+        },
         send: async (text: string, options?: unknown) => {
           sendCallCount += 1;
           if (mode === "transient") {
@@ -4615,17 +4626,28 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         return { parentThr, childThr };
       };
 
-      const errByAgentId = new Map<string, string>();
+      const errByAgentId = new Map<string, Error>();
+      const refreshProbeByAgentId = new Map<
+        string,
+        () => Promise<{ agent: { archivedAt: string | null } | null } | null>
+      >();
       const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
       vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
         const agentId = typeof id === "string" ? id : id.id;
         const handle = origRef(id);
         return {
           ...handle,
+          refresh: async () => {
+            const probe = refreshProbeByAgentId.get(agentId);
+            if (probe) {
+              return probe() as never;
+            }
+            return handle.refresh();
+          },
           send: async (text: string, options?: unknown) => {
-            const errMsg = errByAgentId.get(agentId);
-            if (errMsg) {
-              throw new Error(errMsg);
+            const err = errByAgentId.get(agentId);
+            if (err) {
+              throw err;
             }
             harness.sentMessages.push({ agentId, text, options });
           },
@@ -4642,7 +4664,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         ["msg_closed", "Agent message delivery is closed"],
       ] as const) {
         const { parentThr, childThr } = await seedPair(suffix);
-        errByAgentId.set(parentThr.agentId, message);
+        errByAgentId.set(parentThr.agentId, new Error(message));
         await localCoord.handleBotTurnAfter({
           botAgentId: childThr.agentId,
           outcomeKind: "completed",
@@ -4662,13 +4684,18 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         expect(memoryStore.getDelegation(`del_parent_${suffix}`)?.status).toBe("running");
       }
 
-      // 2. Anchored "Agent not found" and "Agent <id> was archived" are permanent and fail deferred parent immediately
-      for (const [suffix, message] of [
-        ["perm", "Agent not found"],
-        ["perm_arch", "Agent ag_x was archived"],
+      // 2. Real Paseo SDK permanent signals (refresh() -> null or archivedAt) fail deferred parent immediately
+      for (const [suffix, message, probe] of [
+        ["perm", "Agent not found", async () => null],
+        [
+          "perm_arch",
+          "Agent ag_x was archived",
+          async () => ({ agent: { archivedAt: "2026-12-20T18:00:00.000Z" } }),
+        ],
       ] as const) {
         const { parentThr: permParentThr, childThr: permChildThr } = await seedPair(suffix);
-        errByAgentId.set(permParentThr.agentId, message);
+        errByAgentId.set(permParentThr.agentId, new Error(message));
+        refreshProbeByAgentId.set(permParentThr.agentId, probe);
         await localCoord.handleBotTurnAfter({
           botAgentId: permChildThr.agentId,
           outcomeKind: "completed",

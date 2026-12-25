@@ -4875,7 +4875,7 @@ export class BotMemoryStore {
                OR callback_last_error IS NULL
                OR callback_last_error NOT LIKE '[permanent]%'
              )
-           ORDER BY updated_at ASC, rowid ASC
+           ORDER BY COALESCE(callback_next_retry_at, updated_at) ASC, updated_at ASC, rowid ASC
            LIMIT ?`,
         )
         .all(Math.max(1, Math.floor(options.maxAttempts)), bounded) as BotDelegationRow[];

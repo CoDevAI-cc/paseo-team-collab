@@ -509,6 +509,7 @@ export default function contribute(
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
     }
     if (wasMissing && botDelegationRef) {
+      botDelegationRef.startCallbackRetry(paseo);
       void botDelegationRef.sweepActiveDelegations(paseo).catch((err) => {
         console.warn("[TeamCollab] Startup delegation sweep failed:", err);
       });
@@ -1213,11 +1214,6 @@ export default function contribute(
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
       try {
-        await botDelegation.retryPendingCallbacks(paseo, nowMs);
-      } catch (err) {
-        console.warn("[TeamCollab] Delegation callback retry failed:", err);
-      }
-      try {
         await botDelegation.sweepActiveDelegations(paseo, nowMs);
       } catch (err) {
         console.warn("[TeamCollab] Delegation active sweep failed:", err);
@@ -1321,10 +1317,15 @@ export default function contribute(
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     overflowDir: resolveResultOverflowDir(botStore.botsRootDir),
     daemonStartedAtMs,
+    getPaseo: () => resolveServicePaseo(),
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
   botDelegationRef = botDelegation;
+  const initialCallbackPaseo = resolveServicePaseo();
+  if (initialCallbackPaseo) {
+    botDelegation.startCallbackRetry(initialCallbackPaseo);
+  }
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });

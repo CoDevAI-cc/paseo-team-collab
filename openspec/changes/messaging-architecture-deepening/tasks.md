@@ -30,7 +30,7 @@
 - [x] 在 `/tmp` 隔离副本完成实库 `v15 -> v16` 双次幂等升级演练与全量回归单测
 - [x] **人工确认与备份实库后再合入主干**
 
-## Wave 2 PR-C — `#2` Unify the one-shot delivery gate（零 schema 改动，保持 `v16`）
+## Wave 2 PR-C — `#2` Unify the one-shot delivery gate（已合入 `#123` / `a919d7f`，零 schema 改动，保持 `v16`）
 
 - [x] 收拢单一深模块 `server/delivery-gate.ts`（`OneShotDeliveryGate`），集中管理 6 处 `claim*` 与委派回调 `release` / `succeed` 原子 SQLite 语义
 - [x] 移除 `server/bot-delegation.ts` 中的易失内存 Set `inFlightCallbackDeliveries`，完全依托 SQLite `deliveryGate`（v16 离散列，无新增租约列）保证并发互斥与重启不重投
@@ -38,11 +38,19 @@
 - [x] 修正 `tests/bots-store-memory.test.ts:441` 陈旧 `user_version = 13` 注释并明确断言 `callback_delivered_at` 粘性语义
 - [x] 补充 `tests/delivery-gate.test.ts` 覆盖双连接并发双抢、失败释放重试 / `permanent` 过滤、重启不重投、`callback_delivered_at` 粘性及 `user_version === 16` / 33 列零变更断言
 
-> 范围说明：独立退避定时器不纳入 PR-C，留待 PR-D 统一处理。
+> 范围说明：独立退避定时器不纳入 PR-C，已在 PR-D 实施。
 
-## Wave 3+ PR-D ~ PR-G
+## Wave 2 PR-D — `#3` Callback delivery channel 深模块 + 独立指数退避定时器（零 schema 改动，保持 `v16`）
 
-- [ ] PR-D：`#3` Turn ownership 与并发归属收拢、`#4` Dispatch wake-up 与独立退避定时器统一
-- [ ] PR-E：Delegation / task 终态联动去重（含 `server/bot-scheduler.ts:982,1136,1170`、`server/bot-notifier.ts:381` 遗留 `.slice` 收拢）
+- [x] 新增 `server/callback-delivery-channel.ts`（`CallbackDeliveryChannel`），通过 `CallbackDeliveryAdapter` seam 注入生产 `createPaseoCallbackDeliveryAdapter` 与测试 `createMemoryCallbackDeliveryAdapter`
+- [x] 移除 `server/bot-delegation.ts` 中的 `PERMANENT_CALLBACK_ERROR_RE` 正则判定，内部状态机与重试调度完全依赖结构化 `retryability: "retryable" | "permanent"` 与 v16 `callback_retryability` 列（生产 adapter 仅基于 `isArchivedCallerBotThread`、缓存/刷新 `archivedAt` 快照、错误 `code` 与 HTTP `404`/`410` 返回 `permanent`）
+- [x] 将 `index.server.ts` `botScheduler` 60s `onTick` 中的 `retryPendingCallbacks` 移除，改为 `CallbackDeliveryChannel` 内置独立指数退避定时器（按最早 `callback_next_retry_at` 动态调度、最小/最大延迟钳制、并发重入防护、`dispose()` 干净清理、启动时恢复未投递队列）
+- [x] `pre-send catch` 与发送失败路径统一走 `handleDeliveryFailure`（补齐 `bot.delegation.callback_failed` 审计与耗尽后 `failDeferredParentOnCallbackFailure` 回调）并保留 `sendCompletedOk` 防二次释放保护
+- [x] 里程碑 `sendDirect` 现经生产 `createPaseoCallbackDeliveryAdapter` 执行，新增已归档 caller 前置检查（`isArchivedCallerBotThread` / 缓存 `archivedAt`）
+- [x] 新增 `tests/callback-delivery-channel.test.ts` 覆盖独立指数退避、`permanent` 停投、成功清错、重启恢复、`dispose()` 清理、`v16`/33 列零变更与无正则重试判定
+
+## Wave 3+ PR-E ~ PR-G
+
+- [ ] PR-E：Turn ownership / 并发归属、`agent.turn.after` 收拢与 delegation / task 终态联动去重（含 `server/bot-scheduler.ts:982,1136,1170`、`server/bot-notifier.ts:381` 遗留 `.slice` 收拢）
 - [ ] PR-F：`#6` Thread / caller 上下文与溢出正文回读工具
 - [ ] PR-G：`#7` 指标复测（对照 `baseline.md`）、回归护栏与 OpenSpec 归档
