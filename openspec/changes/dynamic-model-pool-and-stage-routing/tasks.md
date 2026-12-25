@@ -41,10 +41,10 @@
 > 建议标题：`feat(settings): redesign model routing pool and preview ui`
 > 目标：交付 Web / Desktop / Mobile 三区块模型路由设置界面，补齐中英文档并完成 OpenSpec 归档。
 
-- [ ] 重设计 `client/model-routing-settings-section.tsx` 与 `client/settings-screen.tsx`：
+- [x] 重设计 `client/model-routing-settings-section.tsx` 与 `client/settings-screen.tsx`：
   - 区块 ① 动态宿主模型池管理（重新探测、应用推荐、多档位勾选、并发软硬上限、排除阶段、默认思考档位、手工添加自定义模型、供应商级硬上限折叠区）。
   - 区块 ② 档位队列排序与 8 阶段预设编排（有序模型选择器、上下移动排序、`loadBalanceMode` 切换、回退链选择器，移除手写模型名占位符）。
   - 区块 ③ 顶部实时路由试算预览条（250ms 防抖 + 单调 `requestSeqRef` 防乱序、草稿态即时试算、候选过滤轨迹展开）。
-- [ ] 更新 `client/locales/en.json` 与 `client/locales/zh-CN.json`（清除旧厂商模型示例文案，遵循 `useTeamCollabTranslation()`），并更新 `preview/showcase.ts` 脱敏示例数据。
-- [ ] 新增前端与契约测试（`tests/model-routing-settings-ui.test.tsx`），运行 `npm run check:agent` 与 `npm run preview:verify`（280px 窄屏深浅色 + Workbench，0 console error）。
-- [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`，执行 `openspec archive dynamic-model-pool-and-stage-routing`。
+- [x] 更新 `client/locales/en.json` 与 `client/locales/zh-CN.json`（清除旧厂商模型示例文案，遵循 `useTeamCollabTranslation()`），并更新 `preview/showcase.ts` 脱敏示例数据。
+- [x] 新增前端与契约测试（`tests/model-routing-settings-ui.test.tsx`），运行 `npm run check:agent` 与 `npm run preview:verify`（280px 窄屏深浅色 + Workbench，0 console error）。
+- [ ] 更新 `docs/guide.md` 与 `docs/guide.zh-CN.md`（已完成），待独立复审 `APPROVE` 后执行 `openspec archive dynamic-model-pool-and-stage-routing`。
