@@ -1628,4 +1628,234 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(reopened2.message).not.toContain("eka_fresh_2");
     }
   });
+
+  it("suppresses UDS auto-reopen on revoked-vs-expired shadowing, LEASE_REVOKED, REPO_SCOPE_DENIED, and ACTOR_OWNER_MISMATCH, and maps APPROVAL_EXPIRED accurately", async () => {
+    let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+    let postCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        postCount += 1;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        const slugs = body.repo_slugs as string[];
+        if (slugs[0] === "acme/rev-shadow") {
+          if (body.bot_id === "workspace:ws_a") {
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_a_revoked",
+              approval_id: "eka_a_revoked",
+              redeem_token: "rt_a_revoked",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              repo_scopes: ["acme/rev-shadow"],
+            });
+          }
+          // Bot B inserts an expired status after Bot A was revoked
+          return jsonResponse({
+            status: "active",
+            lease_id: "ekl_b_expired",
+            approval_id: "eka_b_expired",
+            redeem_token: "rt_b_expired",
+            expires_at: new Date(nowMs - 1_000).toISOString(),
+            repo_scopes: ["acme/rev-shadow"],
+          });
+        }
+        if (slugs[0] === "acme/scoped-only") {
+          return jsonResponse({
+            status: "active",
+            lease_id: "ekl_scoped_only",
+            approval_id: "eka_scoped_only",
+            redeem_token: "rt_scoped_only",
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            repo_scopes: ["acme/scoped-only"],
+          });
+        }
+        return jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "eka_pend_to_expire",
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        );
+      }
+      if (init?.method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    // Bot A revoked on acme/rev-shadow, then Bot B inserts expired later
+    await broker.resolveGitLease({
+      botId: "workspace:ws_a",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/rev-shadow"],
+      purpose: "agent.open.before",
+    });
+    await broker.revokeGitLease("ekl_a_revoked");
+
+    nowMs += 5_000;
+    await broker.resolveGitLease({
+      botId: "workspace:ws_b",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/rev-shadow"],
+      purpose: "agent.open.before",
+    });
+
+    // Separate active lease for Bob (hubUserId=202) on acme/scoped-only to test REPO_SCOPE_DENIED
+    await broker.resolveGitLease({
+      botId: "workspace:ws_bob_scoped",
+      memberUserId: 202,
+      hostId: "host-m4",
+      repoSlugs: ["acme/scoped-only"],
+      purpose: "agent.open.before",
+    });
+
+    const udsWithReopen = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        getHostId: () => "host-m4",
+        now: () => nowMs,
+        pid: 71724,
+      }),
+    );
+    const socketPath = await udsWithReopen.start();
+
+    const aliceReg = udsWithReopen.registerSession({
+      agentId: "ag_alice_rev_check",
+      workspaceId: "ws_b",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+    const bobReg = udsWithReopen.registerSession({
+      agentId: "ag_bob_scope_check",
+      workspaceId: "ws_bob_scoped",
+      workspaceOwnerId: "bob",
+      actorMemberId: "bob",
+    });
+    const mismatchReg = udsWithReopen.registerSession({
+      agentId: "ag_mismatch_check",
+      workspaceId: "ws_alice_owned",
+      workspaceOwnerId: "alice",
+      actorMemberId: "bob",
+    });
+
+    const postCountBeforeChecks = postCount;
+
+    // 1. A-revoked + B-expired (B inserted later): UDS returns LEASE_REVOKED and MUST NOT reopen
+    const revShadowRes = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/rev-shadow",
+    });
+    expect(revShadowRes).toMatchObject({ ok: false, code: "LEASE_REVOKED" });
+    expect(postCount).toBe(postCountBeforeChecks);
+
+    // 2. REPO_SCOPE_DENIED MUST NOT trigger reopen
+    const scopeDeniedRes = await sendUdsRequest(socketPath, {
+      ipcToken: bobReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/other-repo",
+    });
+    expect(scopeDeniedRes).toMatchObject({ ok: false, code: "REPO_SCOPE_DENIED" });
+    expect(postCount).toBe(postCountBeforeChecks);
+
+    // 3. ACTOR_OWNER_MISMATCH MUST NOT trigger reopen
+    const mismatchRes = await sendUdsRequest(socketPath, {
+      ipcToken: mismatchReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/rev-shadow",
+    });
+    expect(mismatchRes).toMatchObject({ ok: false, code: "ACTOR_OWNER_MISMATCH" });
+    expect(postCount).toBe(postCountBeforeChecks);
+
+    // 4. LOW-2: expired pending approval maps to APPROVAL_EXPIRED (without stale approvalUrl)
+    await broker.resolveGitLease({
+      botId: "workspace:ws_bob_pend",
+      memberUserId: 202,
+      hostId: "host-m4",
+      repoSlugs: ["acme/pending-exp"],
+      purpose: "agent.open.before",
+    });
+    nowMs += 305_000;
+
+    // Read-only verifier maps expired pending to APPROVAL_EXPIRED
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+    // Revoke Bob's other active lease so verifier falls through to latestStatus for acme/pending-exp
+    await broker.revokeGitLease("ekl_scoped_only");
+    const verifierRes = await verifier({
+      actorMemberId: "bob",
+      workspaceOwnerId: "bob",
+      hubUserId: 202,
+      workspaceId: "ws_bob_pend",
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      command: "gt -R acme/pending-exp pr create",
+      agentId: "ag_bob_pend",
+    });
+    expect(verifierRes.ok).toBe(false);
+    if (!verifierRes.ok) {
+      expect(verifierRes.code).toBe("APPROVAL_EXPIRED");
+      expect(verifierRes.message).not.toContain("eka_pend_to_expire");
+    }
+
+    // UDS without getHostId also maps expired pending to APPROVAL_EXPIRED with no approvalUrl
+    const udsReadOnly = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        now: () => nowMs,
+        pid: 71725,
+      }),
+    );
+    const roSocketPath = await udsReadOnly.start();
+    const bobPendReg = udsReadOnly.registerSession({
+      agentId: "ag_bob_pend_ro",
+      workspaceId: "ws_bob_pend",
+      workspaceOwnerId: "bob",
+      actorMemberId: "bob",
+    });
+    const roRes = await sendUdsRequest(roSocketPath, {
+      ipcToken: bobPendReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/pending-exp",
+    });
+    expect(roRes.ok).toBe(false);
+    if (!roRes.ok) {
+      expect(roRes.code).toBe("APPROVAL_EXPIRED");
+      expect(roRes.approvalUrl).toBeUndefined();
+      expect(roRes.message).not.toContain("eka_pend_to_expire");
+    }
+  });
 });

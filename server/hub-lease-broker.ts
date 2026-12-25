@@ -807,6 +807,8 @@ export class HubLeaseBroker {
   private readonly gitPollBotIds = new Map<string, string>();
   private readonly gitRevocationVersionByKey = new Map<string, number>();
   private readonly lastGitStatuses = new Map<string, GitLeaseStatusSummaryEntry>();
+  private readonly lastGitStatusSeq = new Map<string, number>();
+  private gitStatusSeqCounter = 0;
 
   private readonly offlineUntilByHub = new Map<
     string,
@@ -1244,6 +1246,7 @@ export class HubLeaseBroker {
         hubEnvKeysToClear.add(buildHubEnvKey(lastGitStatus.hubUrl, lastGitStatus.envId));
       }
       this.lastGitStatuses.delete(key);
+      this.lastGitStatusSeq.delete(key);
     }
     for (const hubEnvKey of hubEnvKeysToClear) {
       this.offlineUntilByHub.delete(hubEnvKey);
@@ -1333,6 +1336,7 @@ export class HubLeaseBroker {
     this.gitPollBotIds.clear();
     this.gitRevocationVersionByKey.clear();
     this.lastGitStatuses.clear();
+    this.lastGitStatusSeq.clear();
 
     this.offlineUntilByHub.clear();
 
@@ -1783,7 +1787,14 @@ export class HubLeaseBroker {
     const cleanBotId = query.botId?.trim();
     const cleanLeaseId = query.leaseId?.trim();
 
-    let latest: GitLeaseStatusSummaryEntry | null = null;
+    const isNewer = (aTs: number, aSeq: number, bTs: number, bSeq: number): boolean =>
+      aTs > bTs || (aTs === bTs && aSeq > bSeq);
+
+    type RankedStatus = { entry: GitLeaseStatusSummaryEntry; ts: number; seq: number };
+    let latest: RankedStatus | null = null;
+    let latestRevoked: RankedStatus | null = null;
+    let latestActiveOrPending: RankedStatus | null = null;
+
     for (const entry of Array.from(this.lastGitStatuses.values())) {
       if (cleanLeaseId && entry.leaseId !== cleanLeaseId) continue;
       if (query.memberUserId !== undefined && entry.memberUserId !== query.memberUserId) continue;
@@ -1791,13 +1802,38 @@ export class HubLeaseBroker {
       if (normalizedHubUrl && entry.hubUrl !== normalizedHubUrl) continue;
       if (query.envId !== undefined && entry.envId !== query.envId) continue;
       if (normalizedRepoSlug && !entry.repoSlugs.includes(normalizedRepoSlug)) continue;
-      latest = normalizeEntry(entry);
+      const rawTs = Date.parse(entry.updatedAt);
+      const ts = Number.isFinite(rawTs) ? rawTs : 0;
+      const seq = this.lastGitStatusSeq.get(entry.cacheKey) ?? 0;
+      const normalized = normalizeEntry(entry);
+      const candidate: RankedStatus = { entry: normalized, ts, seq };
+      if (!latest || isNewer(candidate.ts, candidate.seq, latest.ts, latest.seq)) {
+        latest = candidate;
+      }
+      if (
+        normalized.status === "revoked" &&
+        (!latestRevoked ||
+          isNewer(candidate.ts, candidate.seq, latestRevoked.ts, latestRevoked.seq))
+      ) {
+        latestRevoked = candidate;
+      }
+      if (
+        (normalized.status === "active" || normalized.status === "pending_approval") &&
+        (!latestActiveOrPending ||
+          isNewer(candidate.ts, candidate.seq, latestActiveOrPending.ts, latestActiveOrPending.seq))
+      ) {
+        latestActiveOrPending = candidate;
+      }
     }
 
-    // If an older session's lease expired lazily after a newer session started a live pending approval,
-    // surface the live pending approval rather than shadowing it with the older expired record.
-    if (!latest || latest.status === "expired") {
-      let bestLivePending: PendingGitApprovalRecord | null = null;
+    // Check live (unexpired) pending approvals before deciding expired vs revoked fallback.
+    let bestLivePending: {
+      rec: PendingGitApprovalRecord;
+      ts: number;
+      seq: number;
+      updatedAt: string;
+    } | null = null;
+    if (!latest || latest.entry.status === "expired") {
       for (const rec of Array.from(this.gitPendingApprovals.values())) {
         if (rec.expiresAtMs <= nowMs) {
           this.expireLocalPendingGitApproval(rec, "status_check");
@@ -1809,34 +1845,67 @@ export class HubLeaseBroker {
         if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) continue;
         if (query.envId !== undefined && rec.envId !== query.envId) continue;
         if (normalizedRepoSlug && !rec.repoSlugs.includes(normalizedRepoSlug)) continue;
-        if (!bestLivePending || rec.expiresAtMs > bestLivePending.expiresAtMs) {
-          bestLivePending = rec;
+        const stored = this.lastGitStatuses.get(rec.cacheKey);
+        const updatedAt = stored?.updatedAt ?? new Date(nowMs).toISOString();
+        const rawTs = Date.parse(updatedAt);
+        const ts = Number.isFinite(rawTs) ? rawTs : nowMs;
+        const seq = this.lastGitStatusSeq.get(rec.cacheKey) ?? 0;
+        if (
+          !bestLivePending ||
+          rec.expiresAtMs > bestLivePending.rec.expiresAtMs ||
+          (rec.expiresAtMs === bestLivePending.rec.expiresAtMs &&
+            isNewer(ts, seq, bestLivePending.ts, bestLivePending.seq))
+        ) {
+          bestLivePending = { rec, ts, seq, updatedAt };
         }
-      }
-      if (bestLivePending) {
-        const stored = this.lastGitStatuses.get(bestLivePending.cacheKey);
-        return {
-          cacheKey: bestLivePending.cacheKey,
-          hubUrl: bestLivePending.hubUrl,
-          envId: bestLivePending.envId,
-          botId: bestLivePending.botId,
-          memberUserId: bestLivePending.memberUserId,
-          repoSlugs: [...bestLivePending.repoSlugs],
-          status: "pending_approval",
-          approvalId: bestLivePending.approvalId,
-          ...(bestLivePending.leaseId ? { leaseId: bestLivePending.leaseId } : {}),
-          expiresAt: bestLivePending.expiresAt,
-          ...(bestLivePending.approvalExpiresAt
-            ? { approvalExpiresAt: bestLivePending.approvalExpiresAt }
-            : {}),
-          ttlSec: bestLivePending.requestedTtlSec,
-          provider: bestLivePending.provider,
-          updatedAt: stored?.updatedAt ?? new Date(nowMs).toISOString(),
-        };
       }
     }
 
-    return latest;
+    const hasActiveOrPendingNewerThanRevoked =
+      latestRevoked !== null &&
+      ((latestActiveOrPending !== null &&
+        isNewer(
+          latestActiveOrPending.ts,
+          latestActiveOrPending.seq,
+          latestRevoked.ts,
+          latestRevoked.seq,
+        )) ||
+        (bestLivePending !== null &&
+          isNewer(bestLivePending.ts, bestLivePending.seq, latestRevoked.ts, latestRevoked.seq)));
+
+    // Fail-closed: if a revoked status exists and no newer active/pending approval superseded it,
+    // never allow a later-inserted expired status from another session to shadow revoked.
+    if (
+      latestRevoked &&
+      !hasActiveOrPendingNewerThanRevoked &&
+      (!latest || latest.entry.status === "expired")
+    ) {
+      return latestRevoked.entry;
+    }
+
+    // If an older session's lease expired lazily after a newer session started a live pending approval,
+    // surface the live pending approval rather than shadowing it with the older expired record.
+    if (bestLivePending && (!latest || latest.entry.status === "expired")) {
+      const { rec, updatedAt } = bestLivePending;
+      return {
+        cacheKey: rec.cacheKey,
+        hubUrl: rec.hubUrl,
+        envId: rec.envId,
+        botId: rec.botId,
+        memberUserId: rec.memberUserId,
+        repoSlugs: [...rec.repoSlugs],
+        status: "pending_approval",
+        approvalId: rec.approvalId,
+        ...(rec.leaseId ? { leaseId: rec.leaseId } : {}),
+        expiresAt: rec.expiresAt,
+        ...(rec.approvalExpiresAt ? { approvalExpiresAt: rec.approvalExpiresAt } : {}),
+        ttlSec: rec.requestedTtlSec,
+        provider: rec.provider,
+        updatedAt,
+      };
+    }
+
+    return latest ? latest.entry : null;
   }
 
   getGitStatusSummary(): GitLeaseStatusSummaryEntry[] {
@@ -3149,8 +3218,11 @@ export class HubLeaseBroker {
       const oldestKey = this.lastGitStatuses.keys().next().value;
       if (oldestKey !== undefined) {
         this.lastGitStatuses.delete(oldestKey);
+        this.lastGitStatusSeq.delete(oldestKey);
       }
     }
+    this.gitStatusSeqCounter += 1;
+    this.lastGitStatusSeq.set(meta.cacheKey, this.gitStatusSeqCounter);
     this.lastGitStatuses.set(meta.cacheKey, {
       cacheKey: meta.cacheKey,
       hubUrl: meta.hubUrl,

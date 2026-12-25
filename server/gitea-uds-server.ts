@@ -1330,7 +1330,7 @@ function mapStatusToPromptCode(
     return "LEASE_PENDING_APPROVAL";
   }
   if (status.status === "expired") {
-    return "LEASE_EXPIRED";
+    return status.code === "APPROVAL_EXPIRED" ? "APPROVAL_EXPIRED" : "LEASE_EXPIRED";
   }
   if (status.status === "revoked") {
     return "LEASE_REVOKED";
