@@ -4336,7 +4336,9 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
             throw new Error("Temporary network reset");
           }
           if (mode === "permanent") {
-            throw new Error("Agent ag_retry_caller was archived");
+            throw Object.assign(new Error("Agent ag_retry_caller was archived"), {
+              code: "AGENT_ARCHIVED",
+            });
           }
           if (mode === "slow_succeed") {
             await new Promise<void>((resolve) => {
@@ -4615,7 +4617,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         return { parentThr, childThr };
       };
 
-      const errByAgentId = new Map<string, string>();
+      const errByAgentId = new Map<string, Error>();
       const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
       vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
         const agentId = typeof id === "string" ? id : id.id;
@@ -4623,9 +4625,9 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         return {
           ...handle,
           send: async (text: string, options?: unknown) => {
-            const errMsg = errByAgentId.get(agentId);
-            if (errMsg) {
-              throw new Error(errMsg);
+            const err = errByAgentId.get(agentId);
+            if (err) {
+              throw err;
             }
             harness.sentMessages.push({ agentId, text, options });
           },
@@ -4642,7 +4644,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         ["msg_closed", "Agent message delivery is closed"],
       ] as const) {
         const { parentThr, childThr } = await seedPair(suffix);
-        errByAgentId.set(parentThr.agentId, message);
+        errByAgentId.set(parentThr.agentId, new Error(message));
         await localCoord.handleBotTurnAfter({
           botAgentId: childThr.agentId,
           outcomeKind: "completed",
@@ -4662,13 +4664,13 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         expect(memoryStore.getDelegation(`del_parent_${suffix}`)?.status).toBe("running");
       }
 
-      // 2. Anchored "Agent not found" and "Agent <id> was archived" are permanent and fail deferred parent immediately
-      for (const [suffix, message] of [
-        ["perm", "Agent not found"],
-        ["perm_arch", "Agent ag_x was archived"],
+      // 2. Structured permanent errors (e.g. AGENT_NOT_FOUND / AGENT_ARCHIVED) fail deferred parent immediately
+      for (const [suffix, message, code] of [
+        ["perm", "Agent not found", "AGENT_NOT_FOUND"],
+        ["perm_arch", "Agent ag_x was archived", "AGENT_ARCHIVED"],
       ] as const) {
         const { parentThr: permParentThr, childThr: permChildThr } = await seedPair(suffix);
-        errByAgentId.set(permParentThr.agentId, message);
+        errByAgentId.set(permParentThr.agentId, Object.assign(new Error(message), { code }));
         await localCoord.handleBotTurnAfter({
           botAgentId: permChildThr.agentId,
           outcomeKind: "completed",

@@ -1227,7 +1227,9 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         return {
           ...handle,
           send: async () => {
-            throw new Error("Parent agent was archived");
+            throw Object.assign(new Error("Parent agent was archived"), {
+              code: "AGENT_ARCHIVED",
+            });
           },
         };
       }
