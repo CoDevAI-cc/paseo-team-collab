@@ -1629,7 +1629,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     }
   });
 
-  it("suppresses UDS auto-reopen on revoked-vs-expired shadowing, LEASE_REVOKED, REPO_SCOPE_DENIED, and ACTOR_OWNER_MISMATCH, and maps APPROVAL_EXPIRED accurately", async () => {
+  it("suppresses UDS auto-reopen on LEASE_REVOKED, REPO_SCOPE_DENIED, and ACTOR_OWNER_MISMATCH, allows reopen after re-approved lease expires, and maps APPROVAL_EXPIRED accurately", async () => {
     let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
     let postCount = 0;
 
@@ -1640,6 +1640,17 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         const slugs = body.repo_slugs as string[];
         if (slugs[0] === "acme/rev-shadow") {
+          if (body.bot_id === "workspace:ws_b" && body.purpose === "agent.open.before") {
+            // Bot B expired earlier at T1
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_b_expired",
+              approval_id: "eka_b_expired",
+              redeem_token: "rt_b_expired",
+              expires_at: new Date(nowMs - 1_000).toISOString(),
+              repo_scopes: ["acme/rev-shadow"],
+            });
+          }
           if (body.bot_id === "workspace:ws_a") {
             return jsonResponse({
               status: "active",
@@ -1650,15 +1661,28 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
               repo_scopes: ["acme/rev-shadow"],
             });
           }
-          // Bot B inserts an expired status after Bot A was revoked
-          return jsonResponse({
-            status: "active",
-            lease_id: "ekl_b_expired",
-            approval_id: "eka_b_expired",
-            redeem_token: "rt_b_expired",
-            expires_at: new Date(nowMs - 1_000).toISOString(),
-            repo_scopes: ["acme/rev-shadow"],
-          });
+          if (body.bot_id === "workspace:ws_c") {
+            // Re-approved new lease at T3 with short 10m TTL
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_c_reapproved",
+              approval_id: "eka_c_reapproved",
+              redeem_token: "rt_c_reapproved",
+              expires_at: new Date(nowMs + 600_000).toISOString(),
+              repo_scopes: ["acme/rev-shadow"],
+            });
+          }
+          // Auto-reopen after the re-approved lease expires at T4
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "eka_reopened_after_reapprove",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+              provider: "builtin_web",
+            },
+            202,
+          );
         }
         if (slugs[0] === "acme/scoped-only") {
           return jsonResponse({
@@ -1701,7 +1725,16 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       }),
     );
 
-    // Bot A revoked on acme/rev-shadow, then Bot B inserts expired later
+    // Bot B expired earlier at T1, then Bot A acquired and was revoked later at T2
+    await broker.resolveGitLease({
+      botId: "workspace:ws_b",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/rev-shadow"],
+      purpose: "agent.open.before",
+    });
+
+    nowMs += 5_000;
     await broker.resolveGitLease({
       botId: "workspace:ws_a",
       memberUserId: 101,
@@ -1710,15 +1743,6 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       purpose: "agent.open.before",
     });
     await broker.revokeGitLease("ekl_a_revoked");
-
-    nowMs += 5_000;
-    await broker.resolveGitLease({
-      botId: "workspace:ws_b",
-      memberUserId: 101,
-      hostId: "host-m4",
-      repoSlugs: ["acme/rev-shadow"],
-      purpose: "agent.open.before",
-    });
 
     // Separate active lease for Bob (hubUserId=202) on acme/scoped-only to test REPO_SCOPE_DENIED
     await broker.resolveGitLease({
@@ -1763,7 +1787,7 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
 
     const postCountBeforeChecks = postCount;
 
-    // 1. A-revoked + B-expired (B inserted later): UDS returns LEASE_REVOKED and MUST NOT reopen
+    // 1. B-expired@T1 then A-revoked@T2: UDS returns LEASE_REVOKED and MUST NOT reopen
     const revShadowRes = await sendUdsRequest(socketPath, {
       ipcToken: aliceReg.ipcToken,
       kind: "git_http",
@@ -1793,7 +1817,36 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     expect(mismatchRes).toMatchObject({ ok: false, code: "ACTOR_OWNER_MISMATCH" });
     expect(postCount).toBe(postCountBeforeChecks);
 
-    // 4. LOW-2: expired pending approval maps to APPROVAL_EXPIRED (without stale approvalUrl)
+    // 4. Counterexample: revoked@T2 -> member re-approves active@T3 -> new lease expires@T4
+    // UDS MUST trigger auto-reopen (+1 Hub POST) instead of being wedged on stale LEASE_REVOKED
+    nowMs += 5_000; // T3
+    const reapproved = await broker.resolveGitLease({
+      botId: "workspace:ws_c",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/rev-shadow"],
+      purpose: "agent.open.before",
+    });
+    expect(reapproved).toMatchObject({ status: "active", leaseId: "ekl_c_reapproved" });
+
+    nowMs += 605_000; // T4: newly approved lease expires
+    const postCountBeforeReopen = postCount;
+    const reopenedAfterRevokeAndReapprove = await sendUdsRequest(socketPath, {
+      ipcToken: aliceReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/rev-shadow",
+    });
+    expect(postCount).toBe(postCountBeforeReopen + 1);
+    expect(reopenedAfterRevokeAndReapprove.ok).toBe(false);
+    if (!reopenedAfterRevokeAndReapprove.ok) {
+      expect(reopenedAfterRevokeAndReapprove.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(reopenedAfterRevokeAndReapprove.approvalUrl).toBe(
+        `${HUB_URL}/#/team-bots/approvals?approvalId=eka_reopened_after_reapprove`,
+      );
+    }
+
+    // 5. LOW-2: expired pending approval maps to APPROVAL_EXPIRED (without stale approvalUrl)
     await broker.resolveGitLease({
       botId: "workspace:ws_bob_pend",
       memberUserId: 202,

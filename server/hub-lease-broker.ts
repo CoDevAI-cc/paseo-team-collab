@@ -1792,8 +1792,6 @@ export class HubLeaseBroker {
 
     type RankedStatus = { entry: GitLeaseStatusSummaryEntry; ts: number; seq: number };
     let latest: RankedStatus | null = null;
-    let latestRevoked: RankedStatus | null = null;
-    let latestActiveOrPending: RankedStatus | null = null;
 
     for (const entry of Array.from(this.lastGitStatuses.values())) {
       if (cleanLeaseId && entry.leaseId !== cleanLeaseId) continue;
@@ -1810,30 +1808,18 @@ export class HubLeaseBroker {
       if (!latest || isNewer(candidate.ts, candidate.seq, latest.ts, latest.seq)) {
         latest = candidate;
       }
-      if (
-        normalized.status === "revoked" &&
-        (!latestRevoked ||
-          isNewer(candidate.ts, candidate.seq, latestRevoked.ts, latestRevoked.seq))
-      ) {
-        latestRevoked = candidate;
-      }
-      if (
-        (normalized.status === "active" || normalized.status === "pending_approval") &&
-        (!latestActiveOrPending ||
-          isNewer(candidate.ts, candidate.seq, latestActiveOrPending.ts, latestActiveOrPending.seq))
-      ) {
-        latestActiveOrPending = candidate;
-      }
     }
 
-    // Check live (unexpired) pending approvals before deciding expired vs revoked fallback.
-    let bestLivePending: {
-      rec: PendingGitApprovalRecord;
-      ts: number;
-      seq: number;
-      updatedAt: string;
-    } | null = null;
+    // If an older session's lease expired lazily after a newer session started a live pending approval,
+    // surface the live pending approval rather than shadowing it with the older expired record.
+    // Note: never entered when `latest` is `revoked` (or any non-expired status).
     if (!latest || latest.entry.status === "expired") {
+      let bestLivePending: {
+        rec: PendingGitApprovalRecord;
+        ts: number;
+        seq: number;
+        updatedAt: string;
+      } | null = null;
       for (const rec of Array.from(this.gitPendingApprovals.values())) {
         if (rec.expiresAtMs <= nowMs) {
           this.expireLocalPendingGitApproval(rec, "status_check");
@@ -1859,50 +1845,25 @@ export class HubLeaseBroker {
           bestLivePending = { rec, ts, seq, updatedAt };
         }
       }
-    }
-
-    const hasActiveOrPendingNewerThanRevoked =
-      latestRevoked !== null &&
-      ((latestActiveOrPending !== null &&
-        isNewer(
-          latestActiveOrPending.ts,
-          latestActiveOrPending.seq,
-          latestRevoked.ts,
-          latestRevoked.seq,
-        )) ||
-        (bestLivePending !== null &&
-          isNewer(bestLivePending.ts, bestLivePending.seq, latestRevoked.ts, latestRevoked.seq)));
-
-    // Fail-closed: if a revoked status exists and no newer active/pending approval superseded it,
-    // never allow a later-inserted expired status from another session to shadow revoked.
-    if (
-      latestRevoked &&
-      !hasActiveOrPendingNewerThanRevoked &&
-      (!latest || latest.entry.status === "expired")
-    ) {
-      return latestRevoked.entry;
-    }
-
-    // If an older session's lease expired lazily after a newer session started a live pending approval,
-    // surface the live pending approval rather than shadowing it with the older expired record.
-    if (bestLivePending && (!latest || latest.entry.status === "expired")) {
-      const { rec, updatedAt } = bestLivePending;
-      return {
-        cacheKey: rec.cacheKey,
-        hubUrl: rec.hubUrl,
-        envId: rec.envId,
-        botId: rec.botId,
-        memberUserId: rec.memberUserId,
-        repoSlugs: [...rec.repoSlugs],
-        status: "pending_approval",
-        approvalId: rec.approvalId,
-        ...(rec.leaseId ? { leaseId: rec.leaseId } : {}),
-        expiresAt: rec.expiresAt,
-        ...(rec.approvalExpiresAt ? { approvalExpiresAt: rec.approvalExpiresAt } : {}),
-        ttlSec: rec.requestedTtlSec,
-        provider: rec.provider,
-        updatedAt,
-      };
+      if (bestLivePending) {
+        const { rec, updatedAt } = bestLivePending;
+        return {
+          cacheKey: rec.cacheKey,
+          hubUrl: rec.hubUrl,
+          envId: rec.envId,
+          botId: rec.botId,
+          memberUserId: rec.memberUserId,
+          repoSlugs: [...rec.repoSlugs],
+          status: "pending_approval",
+          approvalId: rec.approvalId,
+          ...(rec.leaseId ? { leaseId: rec.leaseId } : {}),
+          expiresAt: rec.expiresAt,
+          ...(rec.approvalExpiresAt ? { approvalExpiresAt: rec.approvalExpiresAt } : {}),
+          ttlSec: rec.requestedTtlSec,
+          provider: rec.provider,
+          updatedAt,
+        };
+      }
     }
 
     return latest ? latest.entry : null;
@@ -3214,6 +3175,7 @@ export class HubLeaseBroker {
     }
     if (this.lastGitStatuses.has(meta.cacheKey)) {
       this.lastGitStatuses.delete(meta.cacheKey);
+      this.lastGitStatusSeq.delete(meta.cacheKey);
     } else if (this.lastGitStatuses.size >= MAX_STATUS_SUMMARY_ENTRIES) {
       const oldestKey = this.lastGitStatuses.keys().next().value;
       if (oldestKey !== undefined) {

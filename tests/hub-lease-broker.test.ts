@@ -3060,7 +3060,7 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       expect(broker.getActiveGitLease({ memberUserId: 101, repoSlug: "acme/shared" })).toBeNull();
     });
 
-    it("prioritizes revoked over later-inserted expired status across sessions unless superseded by a newer active/pending status", async () => {
+    it("orders cross-session statuses by (updatedAt, seq) so later revoke beats earlier expire and newly approved lease expiry beats stale revoke", async () => {
       let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
       let postSeq = 0;
 
@@ -3069,31 +3069,43 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
           postSeq += 1;
           if (postSeq === 1) {
+            // Bot B receives an already-expired status at T1
             return jsonResponse({
               status: "active",
-              lease_id: "ekl_bot_a_rev",
-              approval_id: "eka_bot_a_rev",
-              redeem_token: "rt_bot_a_rev",
-              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              lease_id: "ekl_bot_b_exp_t1",
+              approval_id: "eka_bot_b_exp_t1",
+              redeem_token: "rt_bot_b_exp_t1",
+              expires_at: new Date(nowMs - 1_000).toISOString(),
               repo_scopes: ["acme/web"],
             });
           }
           if (postSeq === 2) {
-            // Bot B receives an already-expired response -> inserts an expired status AFTER Bot A's revoked status
+            // Bot A acquires an active lease and is revoked at T2 (> T1)
             return jsonResponse({
               status: "active",
-              lease_id: "ekl_bot_b_exp",
-              approval_id: "eka_bot_b_exp",
-              redeem_token: "rt_bot_b_exp",
-              expires_at: new Date(nowMs - 1_000).toISOString(),
+              lease_id: "ekl_bot_a_rev_t2",
+              approval_id: "eka_bot_a_rev_t2",
+              redeem_token: "rt_bot_a_rev_t2",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              repo_scopes: ["acme/web"],
+            });
+          }
+          if (postSeq === 3) {
+            // Bot C re-approves a brand-new active lease at T3 (> T2) with 10m TTL
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_bot_c_act_t3",
+              approval_id: "eka_bot_c_act_t3",
+              redeem_token: "rt_bot_c_act_t3",
+              expires_at: new Date(nowMs + 600_000).toISOString(),
               repo_scopes: ["acme/web"],
             });
           }
           return jsonResponse(
             {
               status: "approval_pending",
-              approval_id: "eka_bot_c_live",
-              lease_id: "ekl_bot_c_live",
+              approval_id: "eka_bot_d_pend_t5",
+              lease_id: "ekl_bot_d_pend_t5",
               expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
               approval_expires_at: new Date(nowMs + 300_000).toISOString(),
               provider: "builtin_web",
@@ -3121,19 +3133,7 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         }),
       );
 
-      // 1. Bot A acquires and is explicitly revoked
-      const aRes = await broker.resolveGitLease({
-        botId: "workspace:ws-bot-a",
-        memberUserId: 101,
-        hostId: "host-m4",
-        repoSlugs: ["acme/web"],
-        purpose: "agent.open.before",
-      });
-      expect(aRes.status).toBe("active");
-      await broker.revokeGitLease("ekl_bot_a_rev");
-
-      // 2. Bot B later inserts an expired status for the same (memberUserId, repoSlug)
-      nowMs += 10_000;
+      // 1. Chronological order: B expired@T1 (earlier), then A revoked@T2 (later) -> returns revoked
       const bRes = await broker.resolveGitLease({
         botId: "workspace:ws-bot-b",
         memberUserId: 101,
@@ -3143,17 +3143,28 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       });
       expect(bRes.status).toBe("expired");
 
-      // Cross-session status query MUST still return revoked (fail-closed) rather than expired
+      nowMs += 10_000; // T2
+      const aRes = await broker.resolveGitLease({
+        botId: "workspace:ws-bot-a",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(aRes.status).toBe("active");
+      await broker.revokeGitLease("ekl_bot_a_rev_t2");
+
       expect(
         broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/web" }),
       ).toMatchObject({
         status: "revoked",
         code: "LEASE_REVOKED",
-        leaseId: "ekl_bot_a_rev",
+        leaseId: "ekl_bot_a_rev_t2",
       });
 
-      // 3. Once a newer live pending approval is opened by Bot C, it supersedes revoked
-      nowMs += 10_000;
+      // 2. Regression counterexample: revoked@T2 -> re-approved active@T3 -> expires at T4
+      // MUST return expired (NOT regress back to stale revoked@T2)!
+      nowMs += 10_000; // T3
       const cRes = await broker.resolveGitLease({
         botId: "workspace:ws-bot-c",
         memberUserId: 101,
@@ -3161,12 +3172,34 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         repoSlugs: ["acme/web"],
         purpose: "agent.open.before",
       });
-      expect(cRes).toMatchObject({ status: "pending_approval", approvalId: "eka_bot_c_live" });
+      expect(cRes).toMatchObject({ status: "active", leaseId: "ekl_bot_c_act_t3" });
+
+      nowMs += 605_000; // T4: Bot C's newly approved lease expires lazily
       expect(
         broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/web" }),
       ).toMatchObject({
-        status: "pending_approval",
-        approvalId: "eka_bot_c_live",
+        status: "expired",
+        code: "LEASE_EXPIRED",
+        leaseId: "ekl_bot_c_act_t3",
+      });
+
+      // 3. Same counterexample for pending_approval@T5 -> expires at T6 -> APPROVAL_EXPIRED (not stale revoked)
+      const dRes = await broker.resolveGitLease({
+        botId: "workspace:ws-bot-d",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(dRes).toMatchObject({ status: "pending_approval", approvalId: "eka_bot_d_pend_t5" });
+
+      nowMs += 305_000; // T6: pending window expires
+      expect(
+        broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/web" }),
+      ).toMatchObject({
+        status: "expired",
+        code: "APPROVAL_EXPIRED",
+        approvalId: "eka_bot_d_pend_t5",
       });
     });
   });
