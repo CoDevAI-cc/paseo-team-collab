@@ -402,7 +402,7 @@ const failWithPrompt = (code, message, approvalUrl) => {
 if (!sockPath || !ipcToken) {
   failWithPrompt(
     "MISSING_SESSION_IPC",
-    "缺少有效的 Team Collab Gitea UDS 会话令牌（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。请在已认领成员身份并完成本人 Hub JWT 租约授权的会话中重试。",
+    "当前会话未注入 Gitea UDS IPC 环境变量（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。常见原因：会话未归属到已认领成员、属于定时任务/无人值守或未在已认领 Gitea 工作区打开（如 Bot 数据目录），或创建于插件重载之前（请在重载后新建/重启会话）。注意：这与「尚未完成本人 Hub JWT 租约审批」不同，当前尚未连接到凭证 socket。",
   );
 }
 
@@ -813,7 +813,7 @@ const ipcToken = (process.env.TEAM_COLLAB_CRED_IPC_TOKEN || "").trim();
 if (!sockPath || !ipcToken) {
   failWithPrompt(
     "MISSING_SESSION_IPC",
-    "缺少有效的 Team Collab Gitea UDS 会话令牌（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。请在已认领成员身份并完成本人 Hub JWT 租约授权的会话中重试。",
+    "当前会话未注入 Gitea UDS IPC 环境变量（TEAM_COLLAB_CRED_SOCK / TEAM_COLLAB_CRED_IPC_TOKEN）。常见原因：会话未归属到已认领成员、属于定时任务/无人值守或未在已认领 Gitea 工作区打开（如 Bot 数据目录），或创建于插件重载之前（请在重载后新建/重启会话）。注意：这与「尚未完成本人 Hub JWT 租约审批」不同，当前尚未连接到凭证 socket。",
   );
 }
 

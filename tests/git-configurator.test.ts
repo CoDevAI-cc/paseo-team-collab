@@ -447,6 +447,9 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     }
     expect(errOutput).not.toContain("gta_mallory_secret_9999");
     expect(errOutput).toContain("MISSING_SESSION_IPC");
+    expect(errOutput).toContain("未注入 Gitea UDS IPC 环境变量");
+    expect(errOutput).toContain("新建/重启会话");
+    expect(errOutput).toContain("尚未完成本人 Hub JWT 租约审批");
   });
 
   it("preserves custom SSH user and Gitea subpath in pushInsteadOf, cleans main checkout worktree config, and reports git failures", async () => {
