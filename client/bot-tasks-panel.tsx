@@ -3,11 +3,17 @@ import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "rea
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  compareBotTasksBySortMode,
+  compareChildTasksStable,
   countBotTaskPendingPermissions,
   deriveBotTaskThreadLifecycleState,
   filterBotTasksForThread,
   filterLegacyDelegationsForThread,
+  formatBotTaskDurationCompact,
+  formatBotTaskShortTime,
   isBotTaskActiveStatus,
+  isBotTaskLinkFailureRuntimeStatus,
+  isBotTaskTerminalStatus,
   normalizeAcceptanceCriteria,
   resolveBotThreadKind,
   type BotDefinition,
@@ -23,6 +29,8 @@ import {
   type BotTaskLingeringAgent,
   type BotTaskListCounts,
   type BotTaskRecord,
+  type BotTaskSiblingSummary,
+  type BotTaskSortMode,
   type BotTaskThreadBrief,
   type BotThreadSummary,
 } from "../shared/contracts.js";
@@ -306,6 +314,9 @@ function resolveRuntimeChip(
     | "bots.tasksRuntimeBadgeSettled";
   count: number;
 } | null {
+  if (isBotTaskTerminalStatus(task.status)) {
+    return null;
+  }
   const exec = task.progress?.execution;
   const pendingPerms = Math.max(
     exec?.pendingPermissions ?? 0,
@@ -318,10 +329,13 @@ function resolveRuntimeChip(
       count: pendingPerms,
     };
   }
-  const failedCount = Math.max(
-    task.executionSummary.failedCount,
-    exec ? exec.agentFailed + exec.delegationFailed : 0,
-  );
+  const hasExecLinks = (task.executionSummary.links?.length ?? 0) > 0;
+  const failedCount = hasExecLinks
+    ? task.executionSummary.failedCount
+    : Math.max(
+        task.executionSummary.failedCount,
+        exec ? exec.agentFailed + exec.delegationFailed : 0,
+      );
   if (failedCount > 0) {
     return {
       color: theme.colors.statusDanger,
@@ -366,14 +380,64 @@ function formatDurationMs(durationMs: number | null | undefined): string | null 
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
-function formatShortTime(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+function formatShortTime(iso: string | null | undefined, nowMs: number = Date.now()): string {
+  return formatBotTaskShortTime(iso, nowMs);
+}
+
+function formatTaskTimeText(
+  task: Pick<
+    BotTaskRecord | BotTaskSiblingSummary,
+    "status" | "createdAt" | "startedAt" | "completedAt" | "updatedAt" | "nextRunAt"
+  >,
+  t: ReturnType<typeof useTeamCollabTranslation>["t"],
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (task.status === "in_progress") {
+    const startIso = task.startedAt ?? task.createdAt;
+    const startLabel = formatBotTaskShortTime(startIso, nowMs);
+    const startMs = startIso ? Date.parse(startIso) : Number.NaN;
+    const dur = Number.isFinite(startMs)
+      ? formatBotTaskDurationCompact(Math.max(0, nowMs - startMs))
+      : null;
+    if (startLabel) {
+      parts.push(
+        dur
+          ? t("bots.tasksTimeRunning", { start: startLabel, duration: dur })
+          : t("bots.tasksTimeRunningNoDur", { start: startLabel }),
+      );
+    }
+  } else if (task.status === "done" || task.status === "cancelled") {
+    const startIso = task.startedAt ?? task.createdAt;
+    const endIso = task.completedAt ?? task.updatedAt;
+    const startLabel = formatBotTaskShortTime(startIso, nowMs);
+    const endLabel = formatBotTaskShortTime(endIso, nowMs);
+    const startMs = startIso ? Date.parse(startIso) : Number.NaN;
+    const endMs = endIso ? Date.parse(endIso) : Number.NaN;
+    const dur =
+      Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+        ? formatBotTaskDurationCompact(endMs - startMs)
+        : null;
+    if (startLabel && endLabel && dur) {
+      parts.push(
+        t("bots.tasksTimeRangeDuration", { start: startLabel, end: endLabel, duration: dur }),
+      );
+    } else if (endLabel) {
+      parts.push(t("bots.tasksTimeUpdated", { time: endLabel }));
+    }
+  } else {
+    const createdLabel = formatBotTaskShortTime(task.createdAt, nowMs);
+    if (createdLabel) {
+      parts.push(t("bots.tasksTimeCreated", { time: createdLabel }));
+    }
+  }
+  if (task.nextRunAt) {
+    const nextLabel = formatBotTaskShortTime(task.nextRunAt, nowMs);
+    if (nextLabel) {
+      parts.push(t("bots.tasksTimeNextRun", { time: nextLabel }));
+    }
+  }
+  return parts.join(" · ");
 }
 
 function isReopenEvent(ev: BotTaskEvent): boolean {
@@ -604,6 +668,7 @@ export function BotTasksPanel({
     hasThreadContext ? "thread" : "all",
   );
   const [filter, setFilter] = useState<BotTasksFilterKind>("active");
+  const [sortMode, setSortMode] = useState<BotTaskSortMode>("default");
   const [searchDraft, setSearchDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [isComposing, setIsComposing] = useState(false);
@@ -629,6 +694,12 @@ export function BotTasksPanel({
   const [legacyGroupExpanded, setLegacyGroupExpanded] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [techDetailsExpandedByTaskId, setTechDetailsExpandedByTaskId] = useState<
+    Record<string, boolean>
+  >({});
+  const [historyExpandedByTaskId, setHistoryExpandedByTaskId] = useState<Record<string, boolean>>(
+    {},
+  );
   const [taskDetailById, setTaskDetailById] = useState<Record<string, BotTaskDetail>>({});
   const [taskCanEditById, setTaskCanEditById] = useState<Record<string, boolean>>({});
   const [detailLoadingTaskId, setDetailLoadingTaskId] = useState<string | null>(null);
@@ -721,6 +792,8 @@ export function BotTasksPanel({
       setLegacyGroupExpanded(false);
       setExpandedTaskId(null);
       setSelectedTaskId(null);
+      setTechDetailsExpandedByTaskId({});
+      setHistoryExpandedByTaskId({});
       setTaskDetailById({});
       setTaskCanEditById({});
       setDetailLoadingTaskId(null);
@@ -1305,7 +1378,10 @@ export function BotTasksPanel({
 
   const receivedGroups = useMemo<ThreadTaskGroup[]>(() => {
     const grouped = new Map<string, ThreadTaskGroup>();
-    visibleTasks.forEach((task) => {
+    const sortedVisible = [...visibleTasks].sort((a, b) =>
+      compareBotTasksBySortMode(a, b, sortMode),
+    );
+    sortedVisible.forEach((task) => {
       const preferred = resolvePreferredThreadForTask(
         task,
         effectiveThreads,
@@ -1333,10 +1409,19 @@ export function BotTasksPanel({
     });
     const out = Array.from(grouped.values());
     out.forEach((group) => {
+      group.tasks.sort((a, b) => compareBotTasksBySortMode(a, b, sortMode));
       group.triggerSource = deriveTriggerSource(group.primaryThread, group.tasks);
     });
+    out.sort((a, b) => {
+      const aTop = a.tasks[0];
+      const bTop = b.tasks[0];
+      if (!aTop && !bTop) return 0;
+      if (!aTop) return 1;
+      if (!bTop) return -1;
+      return compareBotTasksBySortMode(aTop, bTop, sortMode);
+    });
     return out;
-  }, [archivedThreads, effectiveThreads, t, threadSummaryById, visibleTasks]);
+  }, [archivedThreads, effectiveThreads, sortMode, t, threadSummaryById, visibleTasks]);
 
   const outboundPartitions = useMemo<{
     rootGroups: RootTaskGroup[];
@@ -1344,7 +1429,10 @@ export function BotTasksPanel({
   }>(() => {
     const unattachedLegacy: BotTaskRecord[] = [];
     const byRoot = new Map<string, RootTaskGroup>();
-    visibleTasks.forEach((task) => {
+    const sortedVisible = [...visibleTasks].sort((a, b) =>
+      compareBotTasksBySortMode(a, b, sortMode),
+    );
+    sortedVisible.forEach((task) => {
       if (task.outboundGroupKind === "unattached_legacy") {
         unattachedLegacy.push(task);
         return;
@@ -1368,12 +1456,21 @@ export function BotTasksPanel({
     });
     const rootGroups = Array.from(byRoot.values());
     rootGroups.forEach((group) => {
+      group.tasks.sort((a, b) => compareBotTasksBySortMode(a, b, sortMode));
       if (group.title === t("bots.tasksRootGroupFallbackTitle") && group.tasks.length > 0) {
         group.title = group.tasks[0]!.rootTaskTitle ?? group.tasks[0]!.title;
       }
     });
+    rootGroups.sort((a, b) => {
+      const aTop = a.tasks[0];
+      const bTop = b.tasks[0];
+      if (!aTop && !bTop) return 0;
+      if (!aTop) return 1;
+      if (!bTop) return -1;
+      return compareBotTasksBySortMode(aTop, bTop, sortMode);
+    });
     return { rootGroups, unattachedLegacy };
-  }, [t, visibleTasks]);
+  }, [sortMode, t, visibleTasks]);
 
   useEffect(() => {
     if (focusedTaskId) {
@@ -2024,11 +2121,13 @@ export function BotTasksPanel({
   const renderDelegationRunList = (
     runs: readonly BotTaskDelegationRun[],
     labelKey: "bots.tasksDelegationInboundLabel" | "bots.tasksDelegationOutboundLabel",
+    taskClosed = false,
   ) =>
     runs.map((run) => {
       const statusKey = getAnyBotOrTaskStatusLabelKey(run.status);
       const durText = formatDurationMs(run.durationMs);
-      const isFailed = run.status === "failed" || run.status === "canceled";
+      const isRawFailed = run.status === "failed" || run.status === "canceled";
+      const isActiveFailed = !taskClosed && !run.superseded && isRawFailed;
       const canJumpBot = Boolean(hostEntry.hostId && run.botId && run.botId !== activeBotId);
       return (
         <View
@@ -2037,7 +2136,7 @@ export function BotTasksPanel({
             styles.delegationRunCard,
             {
               backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
-              ...(isFailed
+              ...(isActiveFailed
                 ? { borderLeftWidth: 2, borderLeftColor: theme.colors.statusDanger }
                 : {}),
             },
@@ -2052,19 +2151,31 @@ export function BotTasksPanel({
                 styles.metaChip,
                 {
                   backgroundColor: theme.colors.surface1,
-                  borderColor: isFailed ? theme.colors.statusDanger : theme.colors.border,
+                  borderColor: isActiveFailed ? theme.colors.statusDanger : theme.colors.border,
                 },
               ]}
             >
               <Text
                 style={{
                   fontSize: 10,
-                  color: isFailed ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                  color: isActiveFailed ? theme.colors.statusDanger : theme.colors.foregroundMuted,
                 }}
               >
                 {statusKey ? t(statusKey) : run.status}
               </Text>
             </View>
+            {run.superseded ? (
+              <View
+                style={[
+                  styles.metaChip,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("bots.tasksHistorySupersededTag")}
+                </Text>
+              </View>
+            ) : null}
             {run.verdict ? (
               <View
                 style={[
@@ -2100,7 +2211,17 @@ export function BotTasksPanel({
               {run.botName}
             </Text>
           ) : null}
-          {run.resultSummary ? (
+          {isActiveFailed && run.failureReason ? (
+            <Text numberOfLines={2} style={{ fontSize: 10, color: theme.colors.statusDanger }}>
+              {t("bots.tasksFailureReasonPrefix", { reason: run.failureReason })}
+            </Text>
+          ) : null}
+          {run.resultSummary &&
+          !(
+            isActiveFailed &&
+            run.failureReason &&
+            run.resultSummary.trim() === run.failureReason.trim()
+          ) ? (
             <Text numberOfLines={2} style={{ fontSize: 11, color: theme.colors.foreground }}>
               {run.resultSummary}
             </Text>
@@ -2142,8 +2263,60 @@ export function BotTasksPanel({
     );
     const reopenEvents = (detail?.events ?? []).filter(isReopenEvent);
     const inboundRuns = detail?.delegations ?? [];
-    const outboundRuns = detail?.outboundDelegations ?? [];
-    const completedItems = detail?.completedItems ?? [];
+    const inboundRunIdSet = new Set(inboundRuns.map((run) => run.delegationId));
+    const outboundRuns = (detail?.outboundDelegations ?? []).filter(
+      (run) => !inboundRunIdSet.has(run.delegationId),
+    );
+    const allRunIdSet = new Set<string>([
+      ...inboundRuns.map((run) => run.delegationId),
+      ...outboundRuns.map((run) => run.delegationId),
+    ]);
+    const taskClosed = isBotTaskTerminalStatus(task.status);
+    const allCompletedItems = detail?.completedItems ?? [];
+    const completedItems = allCompletedItems.filter((item) => !item.isPriorAttempt);
+    const priorCompletedItems = allCompletedItems.filter((item) => Boolean(item.isPriorAttempt));
+    const activeFailedInboundRuns = taskClosed
+      ? []
+      : inboundRuns.filter(
+          (run) => !run.superseded && isBotTaskLinkFailureRuntimeStatus(run.status),
+        );
+    const activeFailedOutboundRuns = taskClosed
+      ? []
+      : outboundRuns.filter(
+          (run) => !run.superseded && isBotTaskLinkFailureRuntimeStatus(run.status),
+        );
+    const supersededInboundRuns = inboundRuns.filter(
+      (run) =>
+        Boolean(run.superseded) || (taskClosed && isBotTaskLinkFailureRuntimeStatus(run.status)),
+    );
+    const supersededOutboundRuns = outboundRuns.filter(
+      (run) =>
+        Boolean(run.superseded) || (taskClosed && isBotTaskLinkFailureRuntimeStatus(run.status)),
+    );
+    const supersededExecLinks = (task.executionSummary.links ?? []).filter(
+      (link) =>
+        (Boolean(link.superseded) ||
+          (taskClosed && isBotTaskLinkFailureRuntimeStatus(link.runtimeStatus))) &&
+        !(link.kind === "delegation" && allRunIdSet.has(link.targetId)),
+    );
+    const historyCount =
+      reopenEvents.length +
+      priorCompletedItems.length +
+      supersededInboundRuns.length +
+      supersededOutboundRuns.length +
+      supersededExecLinks.length;
+    const isHistoryExpanded = Boolean(historyExpandedByTaskId[task.taskId]);
+    const isTechExpanded = Boolean(techDetailsExpandedByTaskId[task.taskId]);
+    const primaryExecutorKind: BotTaskExecutorKind = task.executorKind ?? "self";
+    const secondaryExecutorKinds = (task.executorKinds ?? []).filter(
+      (kind) => kind !== primaryExecutorKind && kind !== "self",
+    );
+    const depthLimitReached = Boolean(
+      task.delegationDepthLimitReached || (task.delegationDepth ?? 0) >= 2,
+    );
+    const delegationRunCount = task.delegationRunCount ?? 0;
+    const stableChildTasks = detail ? [...detail.childTasks].sort(compareChildTasksStable) : [];
+    const nowMs = Date.now();
     const noteDraft = progressNoteDraftByTaskId[task.taskId] ?? "";
 
     return (
@@ -2318,7 +2491,7 @@ export function BotTasksPanel({
                     {ev.summary}
                   </Text>
                   <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {formatShortTime(ev.createdAt)}
+                    {formatShortTime(ev.createdAt, nowMs)}
                   </Text>
                 </View>
               ))}
@@ -2336,7 +2509,7 @@ export function BotTasksPanel({
                 {progress.self.lastNote.text}
               </Text>
               <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {formatShortTime(progress.self.lastNote.at)}
+                {formatShortTime(progress.self.lastNote.at, nowMs)}
               </Text>
             </View>
           ) : null}
@@ -2460,30 +2633,60 @@ export function BotTasksPanel({
             </Text>
           ) : null}
 
-          {detail && detail.childTasks.length > 0 ? (
+          {stableChildTasks.length > 0 ? (
             <View style={styles.detailListGap}>
-              {detail.childTasks.map((child) => {
-                const childTone = getBotTaskStatusTone(child.status, theme);
+              {stableChildTasks.map((child) => {
+                const childTerminal = isBotTaskTerminalStatus(child.status);
+                const childHasActiveFailure =
+                  !childTerminal &&
+                  ((child.failedCount ?? 0) > 0 || child.driftState === "needs_review");
+                const childTone = childHasActiveFailure
+                  ? theme.colors.statusDanger
+                  : getBotTaskStatusTone(child.status, theme);
+                const childTimeText = formatTaskTimeText(child, t, nowMs);
                 const canJumpChild = Boolean(
                   hostEntry.hostId && child.ownerBotId !== (activeBotId ?? task.ownerBotId),
                 );
                 return (
                   <View
                     key={child.taskId}
+                    testID={`bot-task-child-row-${child.taskId}`}
                     style={[
                       styles.childRow,
                       {
                         backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
+                        ...(childHasActiveFailure
+                          ? { borderLeftWidth: 2, borderLeftColor: theme.colors.statusDanger }
+                          : {}),
                       },
                     ]}
                   >
                     <View style={[styles.statusDot, { backgroundColor: childTone }]} />
-                    <Text
-                      numberOfLines={1}
-                      style={{ flex: 1, fontSize: 11, color: theme.colors.foreground }}
-                    >
-                      {child.title}
-                    </Text>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 11, color: theme.colors.foreground }}
+                      >
+                        {child.title}
+                      </Text>
+                      {childTimeText ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                        >
+                          {childTimeText}
+                        </Text>
+                      ) : null}
+                      {childHasActiveFailure && child.failureReason ? (
+                        <Text
+                          testID={`bot-task-child-failure-${child.taskId}`}
+                          numberOfLines={2}
+                          style={{ fontSize: 10, color: theme.colors.statusDanger }}
+                        >
+                          {t("bots.tasksFailureReasonPrefix", { reason: child.failureReason })}
+                        </Text>
+                      ) : null}
+                    </View>
                     <Text style={{ fontSize: 10, color: childTone }}>
                       {t(getBotTaskStatusLabelKey(child.status))}
                     </Text>
@@ -2515,6 +2718,39 @@ export function BotTasksPanel({
           )}
         </View>
 
+        {/* Active Unsuperseded Failure Runs */}
+        {activeFailedInboundRuns.length > 0 || activeFailedOutboundRuns.length > 0 ? (
+          <View
+            testID={`bot-task-detail-active-failures-${task.taskId}`}
+            style={[
+              styles.detailSection,
+              styles.detailSectionSeparated,
+              { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
+            ]}
+          >
+            <View style={styles.detailSectionHeader}>
+              <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusDanger }}>
+                {t("bots.tasksRuntimeBadgeFailed", {
+                  count: activeFailedInboundRuns.length + activeFailedOutboundRuns.length,
+                })}
+              </Text>
+            </View>
+            <View style={styles.detailListGap}>
+              {renderDelegationRunList(
+                activeFailedInboundRuns,
+                "bots.tasksDelegationInboundLabel",
+                false,
+              )}
+              {renderDelegationRunList(
+                activeFailedOutboundRuns,
+                "bots.tasksDelegationOutboundLabel",
+                false,
+              )}
+            </View>
+          </View>
+        ) : null}
+
         {/* Section 3: Completed Items */}
         <View
           testID={`bot-task-detail-completed-${task.taskId}`}
@@ -2542,67 +2778,235 @@ export function BotTasksPanel({
           )}
         </View>
 
-        {/* Delegation Runs */}
-        {inboundRuns.length > 0 || outboundRuns.length > 0 ? (
+        {/* Collapsible History (reopens, prior attempts, superseded failures) */}
+        {historyCount > 0 ? (
           <View
-            testID={`bot-task-detail-delegations-${task.taskId}`}
+            testID={`bot-task-detail-history-${task.taskId}`}
             style={[
               styles.detailSection,
               styles.detailSectionSeparated,
               { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
             ]}
           >
-            <View style={styles.detailSectionHeader}>
-              <Icon name="ArrowRightLeft" size={11} color={theme.colors.accent} />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                {t("bots.tasksDelegationRunsSection")}
+            <Pressable
+              testID={`bot-task-history-toggle-${task.taskId}`}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: isHistoryExpanded }}
+              onPress={() =>
+                setHistoryExpandedByTaskId((prev) => ({
+                  ...prev,
+                  [task.taskId]: !prev[task.taskId],
+                }))
+              }
+              style={styles.detailSectionHeader}
+            >
+              <Icon
+                name={isHistoryExpanded ? "ChevronDown" : "ChevronRight"}
+                size={11}
+                color={theme.colors.foregroundMuted}
+              />
+              <Icon name="RotateCcw" size={11} color={theme.colors.foregroundMuted} />
+              <Text
+                style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}
+              >
+                {t("bots.tasksHistoryToggle", { count: historyCount })}
               </Text>
-            </View>
-            <View style={styles.detailListGap}>
-              {renderDelegationRunList(inboundRuns, "bots.tasksDelegationInboundLabel")}
-              {renderDelegationRunList(outboundRuns, "bots.tasksDelegationOutboundLabel")}
-            </View>
+            </Pressable>
+            {isHistoryExpanded ? (
+              <View style={styles.detailListGap}>
+                {supersededExecLinks.map((link) => (
+                  <View
+                    key={`hist-link:${link.linkId}`}
+                    style={[
+                      styles.noteRow,
+                      { backgroundColor: withColorAlpha(theme.colors.surface0, 0.68) },
+                    ]}
+                  >
+                    <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foregroundMuted }}>
+                      {`${link.label ?? link.targetId} · ${link.runtimeStatus}`}
+                      {link.failureReason
+                        ? ` · ${t("bots.tasksFailureReasonPrefix", { reason: link.failureReason })}`
+                        : ""}
+                    </Text>
+                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                      {t("bots.tasksHistorySupersededTag")}
+                    </Text>
+                  </View>
+                ))}
+                {supersededInboundRuns.length > 0
+                  ? renderDelegationRunList(
+                      supersededInboundRuns,
+                      "bots.tasksDelegationInboundLabel",
+                      true,
+                    )
+                  : null}
+                {supersededOutboundRuns.length > 0
+                  ? renderDelegationRunList(
+                      supersededOutboundRuns,
+                      "bots.tasksDelegationOutboundLabel",
+                      true,
+                    )
+                  : null}
+                {priorCompletedItems.map(renderCompletedItemRow)}
+                {reopenEvents.length > 0 ? (
+                  <View
+                    testID={`bot-task-detail-reopens-${task.taskId}`}
+                    style={styles.detailListGap}
+                  >
+                    {reopenEvents.map((ev) => (
+                      <View
+                        key={ev.eventId}
+                        style={[
+                          styles.noteRow,
+                          {
+                            backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
+                          },
+                        ]}
+                      >
+                        <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foreground }}>
+                          {ev.summary}
+                        </Text>
+                        <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                          {formatShortTime(ev.createdAt, nowMs)}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </View>
         ) : null}
 
-        {/* Reopen History */}
-        {reopenEvents.length > 0 ? (
-          <View
-            testID={`bot-task-detail-reopens-${task.taskId}`}
-            style={[
-              styles.detailSection,
-              styles.detailSectionSeparated,
-              { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
-            ]}
+        {/* Collapsible Technical Details (internal IDs, secondary executors, depth limit, delegation runs) */}
+        <View
+          testID={`bot-task-detail-tech-${task.taskId}`}
+          style={[
+            styles.detailSection,
+            styles.detailSectionSeparated,
+            { borderTopColor: withColorAlpha(theme.colors.border, 0.5) },
+          ]}
+        >
+          <Pressable
+            testID={`bot-task-tech-toggle-${task.taskId}`}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: isTechExpanded }}
+            onPress={() =>
+              setTechDetailsExpandedByTaskId((prev) => ({
+                ...prev,
+                [task.taskId]: !prev[task.taskId],
+              }))
+            }
+            style={styles.detailSectionHeader}
           >
-            <View style={styles.detailSectionHeader}>
-              <Icon name="RotateCcw" size={11} color={theme.colors.statusWarning} />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                {t("bots.tasksSectionReopenHistory")}
-              </Text>
-            </View>
+            <Icon
+              name={isTechExpanded ? "ChevronDown" : "ChevronRight"}
+              size={11}
+              color={theme.colors.foregroundMuted}
+            />
+            <Icon name="Terminal" size={11} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              {t("bots.tasksTechDetailsToggle")}
+            </Text>
+          </Pressable>
+          {isTechExpanded ? (
             <View style={styles.detailListGap}>
-              {reopenEvents.map((ev) => (
+              <View style={styles.chipLineRow}>
                 <View
-                  key={ev.eventId}
                   style={[
-                    styles.noteRow,
-                    {
-                      backgroundColor: withColorAlpha(theme.colors.surface0, 0.68),
-                    },
+                    styles.metaChip,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                   ]}
                 >
-                  <Text style={{ flex: 1, fontSize: 10, color: theme.colors.foreground }}>
-                    {ev.summary}
-                  </Text>
                   <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                    {formatShortTime(ev.createdAt)}
+                    {task.taskId}
                   </Text>
                 </View>
-              ))}
+                {secondaryExecutorKinds.map((kind) => {
+                  const labelKey = getSecondaryExecutorLabelKey(kind);
+                  if (!labelKey) return null;
+                  return (
+                    <View
+                      key={`${task.taskId}:sec:${kind}`}
+                      style={[
+                        styles.metaChip,
+                        styles.metaChipBorderless,
+                        { backgroundColor: withColorAlpha(theme.colors.surface0, 0.72) },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "500",
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {t(labelKey)}
+                      </Text>
+                    </View>
+                  );
+                })}
+                {depthLimitReached ? (
+                  <View
+                    testID={`bot-task-depth-limit-${task.taskId}`}
+                    style={[
+                      styles.metaChip,
+                      styles.metaChipBorderless,
+                      { backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.14) },
+                    ]}
+                  >
+                    <Icon name="ShieldAlert" size={10} color={theme.colors.statusWarning} />
+                    <Text
+                      style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}
+                    >
+                      {t("bots.tasksDepthLimitBadge")}
+                    </Text>
+                  </View>
+                ) : null}
+                {delegationRunCount > 0 ? (
+                  <View
+                    style={[
+                      styles.metaChip,
+                      styles.metaChipBorderless,
+                      { backgroundColor: withColorAlpha(theme.colors.surface0, 0.72) },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                      {translateCount(
+                        t,
+                        delegationRunCount,
+                        "bots.tasksDelegationRunCountBadgeOne",
+                        "bots.tasksDelegationRunCountBadge",
+                      )}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              {inboundRuns.length > 0 || outboundRuns.length > 0 ? (
+                <View
+                  testID={`bot-task-detail-delegations-${task.taskId}`}
+                  style={styles.detailListGap}
+                >
+                  <Text
+                    style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}
+                  >
+                    {t("bots.tasksDelegationRunsSection")}
+                  </Text>
+                  {renderDelegationRunList(
+                    inboundRuns,
+                    "bots.tasksDelegationInboundLabel",
+                    taskClosed,
+                  )}
+                  {renderDelegationRunList(
+                    outboundRuns,
+                    "bots.tasksDelegationOutboundLabel",
+                    taskClosed,
+                  )}
+                </View>
+              ) : null}
             </View>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
       </>
     );
   };
@@ -2986,14 +3390,8 @@ export function BotTasksPanel({
     const executorTargetLabelKey = task.executorTargetLabel
       ? getExecutorTargetLabelKey(primaryExecutorKind)
       : null;
-    const secondaryExecutorKinds = (task.executorKinds ?? []).filter(
-      (kind) => kind !== primaryExecutorKind && kind !== "self",
-    );
-    const depthLimitReached = Boolean(
-      task.delegationDepthLimitReached || (task.delegationDepth ?? 0) >= 2,
-    );
-    const delegationRunCount = task.delegationRunCount ?? 0;
     const reopenCount = task.reopenCount ?? 0;
+    const cardTimeText = formatTaskTimeText(task, t, Date.now());
 
     const progress = task.progress;
     const subtree = progress?.subtree;
@@ -3223,58 +3621,18 @@ export function BotTasksPanel({
             </Text>
           </View>
 
-          {secondaryExecutorKinds.map((kind) => {
-            const labelKey = getSecondaryExecutorLabelKey(kind);
-            if (!labelKey) return null;
-            return (
-              <View
-                key={`${task.taskId}:sec:${kind}`}
-                style={[
-                  styles.metaChip,
-                  styles.metaChipBorderless,
-                  { backgroundColor: subtleChipBg },
-                ]}
-              >
-                <Text
-                  style={{ fontSize: 10, fontWeight: "500", color: theme.colors.foregroundMuted }}
-                >
-                  {t(labelKey)}
-                </Text>
-              </View>
-            );
-          })}
-
-          {depthLimitReached ? (
+          {cardTimeText ? (
             <View
-              testID={`bot-task-depth-limit-${task.taskId}`}
-              style={[
-                styles.metaChip,
-                styles.metaChipBorderless,
-                { backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.14) },
-              ]}
-            >
-              <Icon name="ShieldAlert" size={10} color={theme.colors.statusWarning} />
-              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}>
-                {t("bots.tasksDepthLimitBadge")}
-              </Text>
-            </View>
-          ) : null}
-
-          {delegationRunCount > 0 ? (
-            <View
+              testID={`bot-task-time-${task.taskId}`}
               style={[
                 styles.metaChip,
                 styles.metaChipBorderless,
                 { backgroundColor: subtleChipBg },
               ]}
             >
-              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {translateCount(
-                  t,
-                  delegationRunCount,
-                  "bots.tasksDelegationRunCountBadgeOne",
-                  "bots.tasksDelegationRunCountBadge",
-                )}
+              <Icon name="Clock" size={10} color={theme.colors.foregroundMuted} />
+              <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {cardTimeText}
               </Text>
             </View>
           ) : null}
@@ -4364,6 +4722,60 @@ export function BotTasksPanel({
             </Pressable>
           );
         })}
+      </View>
+
+      {/* Compact sort switcher & current rule hint */}
+      <View testID="bot-tasks-sort-bar" style={styles.sortBar}>
+        <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+          {t("bots.tasksSortLabel")}
+        </Text>
+        {(
+          [
+            { id: "default" as const, labelKey: "bots.tasksSortDefault" as const },
+            { id: "updated" as const, labelKey: "bots.tasksSortUpdated" as const },
+            { id: "created" as const, labelKey: "bots.tasksSortCreated" as const },
+            { id: "priority" as const, labelKey: "bots.tasksSortPriority" as const },
+          ] as const
+        ).map((item) => {
+          const active = sortMode === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              testID={`bot-tasks-sort-${item.id}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => setSortMode(item.id)}
+              style={[
+                styles.sortChipBtn,
+                webNoOutlineStyle,
+                {
+                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 10,
+                  fontWeight: active ? "600" : "400",
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                }}
+              >
+                {t(item.labelKey)}
+              </Text>
+            </Pressable>
+          );
+        })}
+        {sortMode === "default" ? (
+          <Text
+            testID="bot-tasks-sort-hint"
+            numberOfLines={1}
+            style={{ fontSize: 10, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+          >
+            {t("bots.tasksSortDefaultHint")}
+          </Text>
+        ) : null}
       </View>
 
       {showSearchBox ? (
@@ -5661,6 +6073,18 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 8,
     paddingVertical: 4,
+  },
+  sortBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+  },
+  sortChipBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
   },
   searchBox: {
     flexDirection: "row",

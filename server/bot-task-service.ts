@@ -22,9 +22,15 @@ import {
   canBotDelegateToTarget,
   canMemberEditBot,
   canMemberViewBot,
+  compactBotTaskFailureReason,
+  compareBotTasksBySortMode,
+  compareChildTasksStable,
+  computeScheduleNextRunAt,
+  computeSupersededFailedLinkIndices,
   computeTaskProgress,
   computeThreadAutoArchiveAt,
   countBotTaskPendingPermissions,
+  deduplicateBotTaskCompletedItems,
   deriveBotTaskExecutorKind,
   deriveBotTaskThreadLifecycleState,
   deriveConciseDelegationTitle,
@@ -42,11 +48,13 @@ import {
   isInternalBotAgentRecord,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
+  markSupersededFailedDelegationRuns,
   normalizeDelegationTitle,
   parseWorkspaceDispatchedBotMetadata,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   resolveEffectiveTaskAutoArchiveHours,
+  resolveExecLinkTimestampMs,
   type BotDefinition,
   type BotDelegationIntent,
   type BotDelegationRecord,
@@ -2208,7 +2216,7 @@ export class BotTaskService {
       if (cmp !== 0) return cmp;
       return a.delegationId.localeCompare(b.delegationId);
     });
-    return sorted.map((rec, idx) => {
+    const rawRuns: BotTaskDelegationRun[] = sorted.map((rec, idx) => {
       let durationMs: number | null = null;
       if (rec.completedAt) {
         const startMs = Date.parse(rec.createdAt);
@@ -2223,6 +2231,23 @@ export class BotTaskService {
         durationMs,
       };
     });
+    const byTaskId = new Map<string, BotTaskDelegationRun[]>();
+    for (const run of rawRuns) {
+      const bucketKey = run.taskId?.trim() || `__no_task__:${run.delegationId}`;
+      let list = byTaskId.get(bucketKey);
+      if (!list) {
+        list = [];
+        byTaskId.set(bucketKey, list);
+      }
+      list.push(run);
+    }
+    const annotatedById = new Map<string, BotTaskDelegationRun>();
+    for (const list of byTaskId.values()) {
+      for (const annotated of markSupersededFailedDelegationRuns(list)) {
+        annotatedById.set(annotated.delegationId, annotated);
+      }
+    }
+    return rawRuns.map((run) => annotatedById.get(run.delegationId) ?? run);
   }
 
   private hydrateProgressForTree(params: {
@@ -2287,18 +2312,27 @@ export class BotTaskService {
         }
 
         const rowLinks = linksMap.get(row.taskId) ?? [];
+        const rowIsTerminal = isBotTaskTerminalStatus(row.status);
         let activeCount = 0;
-        let failedCount = 0;
+        const execCandidates: Array<{
+          kind: BotTaskLink["kind"];
+          targetBotId: string | null;
+          runtimeStatus: BotTaskLinkRuntimeStatus;
+          timestampMs: number | null;
+        }> = [];
         for (const link of rowLinks) {
           if (link.relation !== "executes" && link.relation !== "delegates") continue;
           if (link.kind !== "agent" && link.kind !== "dispatch" && link.kind !== "delegation") {
             continue;
           }
           let rt: BotTaskLinkRuntimeStatus = "unknown";
+          let linkTargetBotId: string | null = link.targetBotId ?? null;
+          let linkTerminalIso: string | null = link.lastTerminalAt ?? null;
           if (link.kind === "agent") {
             const live = params.liveMap?.get(link.targetId) ?? null;
             const dispatch = latestDispatchByAgent.get(link.targetId) ?? null;
             const delegation = latestDelegationByAgent.get(link.targetId) ?? null;
+            if (!linkTargetBotId && delegation?.botId) linkTargetBotId = delegation.botId;
             if (live) {
               rt = this.mapLiveAgentToRuntimeStatus(live);
               if (rt === "idle") {
@@ -2329,6 +2363,14 @@ export class BotTaskService {
             } else if (params.liveMap) {
               rt = "closed";
             }
+            linkTerminalIso =
+              link.lastTerminalAt ??
+              dispatch?.completedAt ??
+              dispatch?.updatedAt ??
+              delegation?.completedAt ??
+              delegation?.updatedAt ??
+              live?.lastActivityAt ??
+              null;
           } else if (link.kind === "dispatch") {
             const dispatch = dispatchById.get(link.targetId);
             if (dispatch) {
@@ -2342,10 +2384,12 @@ export class BotTaskService {
               } else {
                 rt = dispatch.status;
               }
+              linkTerminalIso = dispatch.completedAt ?? dispatch.updatedAt ?? link.lastTerminalAt;
             }
           } else if (link.kind === "delegation") {
             const del = delegationById.get(link.targetId);
             if (del) {
+              if (!linkTargetBotId && del.botId) linkTargetBotId = del.botId;
               if (
                 del.status === "running" ||
                 del.status === "waiting_permission" ||
@@ -2361,13 +2405,33 @@ export class BotTaskService {
               } else {
                 rt = del.status;
               }
+              linkTerminalIso = del.completedAt ?? del.updatedAt ?? link.lastTerminalAt;
             }
           }
           if (isBotTaskLinkActiveRuntimeStatus(rt)) {
             activeCount += 1;
-          } else if (isBotTaskLinkFailureRuntimeStatus(rt)) {
-            failedCount += 1;
           }
+          execCandidates.push({
+            kind: link.kind,
+            targetBotId: linkTargetBotId,
+            runtimeStatus: rt,
+            timestampMs: resolveExecLinkTimestampMs({
+              lastTerminalAt: linkTerminalIso,
+              createdAt: link.createdAt,
+            }),
+          });
+        }
+        const supersededIndices = computeSupersededFailedLinkIndices(execCandidates);
+        let failedCount = 0;
+        if (!rowIsTerminal) {
+          execCandidates.forEach((candidate, idx) => {
+            if (
+              !supersededIndices.has(idx) &&
+              isBotTaskLinkFailureRuntimeStatus(candidate.runtimeStatus)
+            ) {
+              failedCount += 1;
+            }
+          });
         }
         const isFailed = row.status === "in_progress" && activeCount === 0 && failedCount > 0;
         if (isFailed) {
@@ -2491,13 +2555,31 @@ export class BotTaskService {
 
     const items: BotTaskCompletedItem[] = [];
     const seenOpenspecKeys = new Set<string>();
+    const childTaskIds = new Set<string>();
+    for (const row of subtreeRows) {
+      if (row.taskId !== params.rootTask.taskId) {
+        childTaskIds.add(row.taskId);
+      }
+    }
+    const deliverableAgentKeys = new Set<string>();
+    const deliverableRefsText = new Map<string, string>();
+    const tasksWithNonOpenspecDeliverable = new Set<string>();
+    const delegationVerdictById = new Map<string, string | null>();
 
     for (const row of subtreeRows) {
+      const refParts: string[] = [];
       for (const d of deliverablesMap.get(row.taskId) ?? []) {
         if (d.kind === "openspec") {
           seenOpenspecKeys.add(`${row.taskId}:${d.ref}`);
           seenOpenspecKeys.add(d.ref);
+        } else {
+          tasksWithNonOpenspecDeliverable.add(row.taskId);
         }
+        if (d.agentId) {
+          deliverableAgentKeys.add(`${row.taskId}:${d.agentId}`);
+        }
+        if (d.ref) refParts.push(d.ref);
+        if (d.label) refParts.push(d.label);
         items.push({
           id: `deliv:${d.deliverableId}`,
           source: "deliverable",
@@ -2511,6 +2593,9 @@ export class BotTaskService {
           ...(isPrior(d.createdAt) ? { isPriorAttempt: true } : {}),
         });
       }
+      if (refParts.length > 0) {
+        deliverableRefsText.set(row.taskId, refParts.join(" "));
+      }
     }
 
     for (const row of subtreeRows) {
@@ -2520,6 +2605,7 @@ export class BotTaskService {
         if (del.callerBotId && !params.canViewBot(del.callerBotId)) continue;
         const targetName = botNameById.get(del.botId) ?? del.botName ?? del.botId;
         const createdAt = del.completedAt ?? del.updatedAt ?? del.createdAt;
+        delegationVerdictById.set(del.delegationId, del.verdict ?? null);
         items.push({
           id: `del:${del.delegationId}`,
           source: "delegation",
@@ -2527,6 +2613,7 @@ export class BotTaskService {
           label: `${targetName} · ${del.verdict ?? del.status}`,
           ref: del.delegationId,
           taskId: row.taskId,
+          agentId: del.botAgentId ?? null,
           createdAt,
           ...(isPrior(createdAt) ? { isPriorAttempt: true } : {}),
         });
@@ -2551,12 +2638,19 @@ export class BotTaskService {
       });
     }
 
-    items.sort((a, b) => {
+    const deduped = deduplicateBotTaskCompletedItems(items, {
+      childTaskIds,
+      deliverableAgentKeys,
+      deliverableRefsText,
+      tasksWithNonOpenspecDeliverable,
+      delegationVerdictById,
+    });
+    deduped.sort((a, b) => {
       const cmp = b.createdAt.localeCompare(a.createdAt);
       if (cmp !== 0) return cmp;
       return a.id.localeCompare(b.id);
     });
-    return items;
+    return deduped;
   }
 
   private hydrateTaskRecords(params: {
@@ -2706,6 +2800,32 @@ export class BotTaskService {
         })
       : null;
 
+    const scheduleNextRunCache = new Map<string, string | null>();
+    const botByIdMap = new Map<string, BotDefinition>();
+    for (const bot of this.botStore.listBots()) {
+      botByIdMap.set(bot.id, bot);
+    }
+    const resolveScheduleNextRunAtForRow = (row: BotTaskDbRow): string | null => {
+      const scheduleId = row.sourceScheduleId?.trim();
+      if (!scheduleId) return null;
+      const cacheKey = `${row.ownerBotId}:${scheduleId}`;
+      if (scheduleNextRunCache.has(cacheKey)) {
+        return scheduleNextRunCache.get(cacheKey) ?? null;
+      }
+      const bot = botByIdMap.get(row.ownerBotId);
+      const schedule = bot?.schedules.find((s) => s.id === scheduleId) ?? null;
+      let nextRunAt: string | null = null;
+      if (schedule && schedule.enabled) {
+        try {
+          nextRunAt = computeScheduleNextRunAt(schedule, { nowMs });
+        } catch {
+          nextRunAt = null;
+        }
+      }
+      scheduleNextRunCache.set(cacheKey, nextRunAt);
+      return nextRunAt;
+    };
+
     return rows.map((row) => {
       const dependsOn = depsMap.get(row.taskId) ?? [];
       const unmetDependencies: BotTaskUnmetDependency[] = [];
@@ -2742,21 +2862,35 @@ export class BotTaskService {
         : rawLinks;
       const deliverables = deliverablesMap.get(row.taskId) ?? [];
       const execLinkSummaries: BotTaskExecutionLinkSummary[] = [];
+      const rowIsTerminal = isBotTaskTerminalStatus(row.status);
       let activeCount = 0;
       let terminalCount = 0;
-      let failedCount = 0;
       let latestTerminalMs = 0;
 
       const hydratedLinks: BotTaskLink[] = visibleRawLinks.map((link) => {
         let runtimeStatus: BotTaskLinkRuntimeStatus = "unknown";
         let pendingPermissions = 0;
         let terminalAtIso: string | null = null;
+        let startedAtIso: string | null = null;
+        let lastActivityIso: string | null = null;
+        let linkTargetBotId: string | null = link.targetBotId ?? null;
+        let rawFailureReason: string | null = null;
 
         if (link.kind === "agent") {
           const live = liveMap?.get(link.targetId) ?? null;
           const dispatch = latestDispatchByAgent.get(link.targetId) ?? null;
           const delegation = latestDelegationByAgent.get(link.targetId) ?? null;
           const cachedTermAt = this.terminalAtByTargetId.get(link.targetId) ?? null;
+          if (!linkTargetBotId && delegation?.botId) linkTargetBotId = delegation.botId;
+          startedAtIso = dispatch?.createdAt ?? delegation?.createdAt ?? link.createdAt;
+          lastActivityIso =
+            live?.lastActivityAt ?? dispatch?.updatedAt ?? delegation?.updatedAt ?? null;
+          rawFailureReason =
+            delegation?.callbackLastError ??
+            delegation?.resultSummary ??
+            dispatch?.resultSummary ??
+            delegation?.verdict ??
+            null;
 
           if (live) {
             runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
@@ -2811,11 +2945,15 @@ export class BotTaskService {
         } else if (link.kind === "dispatch") {
           const dispatch = dispatchById.get(link.targetId);
           if (dispatch) {
+            startedAtIso = dispatch.createdAt;
+            lastActivityIso = dispatch.updatedAt;
+            rawFailureReason = dispatch.resultSummary ?? null;
             if (dispatch.status === "running") {
               const live = liveMap?.get(dispatch.targetAgentId);
               if (live) {
                 runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
                 pendingPermissions = live.pendingPermissions;
+                if (live.lastActivityAt) lastActivityIso = live.lastActivityAt;
                 if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
                   terminalAtIso =
                     this.terminalAtByTargetId.get(dispatch.targetAgentId) ??
@@ -2842,6 +2980,10 @@ export class BotTaskService {
         } else if (link.kind === "delegation") {
           const del = delegationById.get(link.targetId);
           if (del) {
+            if (!linkTargetBotId && del.botId) linkTargetBotId = del.botId;
+            startedAtIso = del.createdAt;
+            lastActivityIso = del.updatedAt;
+            rawFailureReason = del.callbackLastError ?? del.resultSummary ?? del.verdict ?? null;
             if (
               del.status === "running" ||
               del.status === "waiting_permission" ||
@@ -2852,6 +2994,7 @@ export class BotTaskService {
                 const liveSt = this.mapLiveAgentToRuntimeStatus(live);
                 runtimeStatus = liveSt === "idle" ? del.status : liveSt;
                 pendingPermissions = live.pendingPermissions;
+                if (live.lastActivityAt) lastActivityIso = live.lastActivityAt;
                 if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
                   terminalAtIso =
                     this.terminalAtByTargetId.get(del.botAgentId) ??
@@ -2898,24 +3041,31 @@ export class BotTaskService {
             activeCount += 1;
           } else if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
             terminalCount += 1;
-            if (isBotTaskLinkFailureRuntimeStatus(runtimeStatus)) {
-              failedCount += 1;
-            }
             const parsedMs = terminalAtIso ? Date.parse(terminalAtIso) : Date.parse(link.createdAt);
             if (Number.isFinite(parsedMs) && parsedMs > latestTerminalMs) {
               latestTerminalMs = parsedMs;
             }
           }
+          const failureReason = isBotTaskLinkFailureRuntimeStatus(runtimeStatus)
+            ? compactBotTaskFailureReason(rawFailureReason)
+            : null;
           execLinkSummaries.push({
             linkId: link.linkId,
             kind: link.kind,
             targetId: link.targetId,
             relation: link.relation,
-            targetBotId: link.targetBotId ?? null,
+            targetBotId: linkTargetBotId,
             workspaceId: link.workspaceId ?? null,
             label: link.label ?? null,
             runtimeStatus,
             pendingPermissions,
+            createdAt: link.createdAt,
+            ...(startedAtIso ? { startedAt: startedAtIso } : {}),
+            ...(lastActivityIso || terminalAtIso
+              ? { lastActivityAt: terminalAtIso ?? lastActivityIso }
+              : {}),
+            ...(terminalAtIso ? { lastTerminalAt: terminalAtIso } : {}),
+            ...(failureReason ? { failureReason } : {}),
           });
         }
 
@@ -2927,7 +3077,29 @@ export class BotTaskService {
         };
       });
 
+      const supersededExecIndices = computeSupersededFailedLinkIndices(
+        execLinkSummaries.map((item) => ({
+          kind: item.kind,
+          targetBotId: item.targetBotId,
+          runtimeStatus: item.runtimeStatus,
+          timestampMs: resolveExecLinkTimestampMs({
+            lastTerminalAt: item.lastTerminalAt,
+            lastActivityAt: item.lastActivityAt,
+            createdAt: item.createdAt,
+          }),
+        })),
+      );
+      let failedCount = 0;
+      execLinkSummaries.forEach((item, idx) => {
+        if (supersededExecIndices.has(idx)) {
+          item.superseded = true;
+        } else if (!rowIsTerminal && isBotTaskLinkFailureRuntimeStatus(item.runtimeStatus)) {
+          failedCount += 1;
+        }
+      });
+
       const lastTerminalAt = latestTerminalMs > 0 ? new Date(latestTerminalMs).toISOString() : null;
+      const nextRunAt = resolveScheduleNextRunAtForRow(row);
 
       // Drift alert evaluation (only when business status === 'in_progress')
       let driftState: BotTaskDriftState = "none";
@@ -3244,6 +3416,7 @@ export class BotTaskService {
         ...row,
         sourceThreadId: safeSourceThreadId,
         ownerBotName: botNameById.get(row.ownerBotId) ?? row.ownerBotId,
+        ...(nextRunAt ? { nextRunAt } : {}),
         dependsOn,
         unmetDependencies,
         links: hydratedLinks,
@@ -4050,31 +4223,7 @@ export class BotTaskService {
   }
 
   private sortTaskRecordsForList(tasks: BotTaskRecord[]): BotTaskRecord[] {
-    const statusRank: Readonly<Record<BotTaskStatus, number>> = {
-      in_progress: 0,
-      blocked: 1,
-      waiting: 2,
-      pending: 3,
-      done: 4,
-      cancelled: 5,
-    };
-    const prioRank: Readonly<Record<BotTaskPriority, number>> = {
-      urgent: 0,
-      high: 1,
-      normal: 2,
-      low: 3,
-    };
-    return [...tasks].sort((a, b) => {
-      const sDiff = statusRank[a.status] - statusRank[b.status];
-      if (sDiff !== 0) return sDiff;
-      const pDiff = prioRank[a.priority] - prioRank[b.priority];
-      if (pDiff !== 0) return pDiff;
-      const uDiff = b.updatedAt.localeCompare(a.updatedAt);
-      if (uDiff !== 0) return uDiff;
-      const cDiff = b.createdAt.localeCompare(a.createdAt);
-      if (cDiff !== 0) return cDiff;
-      return a.taskId.localeCompare(b.taskId);
-    });
+    return [...tasks].sort((a, b) => compareBotTasksBySortMode(a, b, "default"));
   }
 
   // ======================== Member RPC Operations ========================
@@ -4464,13 +4613,33 @@ export class BotTaskService {
               ownerBotId: parentVisible.ownerBotId,
             }
           : null,
-        childTasks: childHydrated.map((c) => ({
-          taskId: c.taskId,
-          title: c.title,
-          status: c.status,
-          ownerBotId: c.ownerBotId,
-          driftState: c.driftState,
-        })),
+        childTasks: [...childHydrated].sort(compareChildTasksStable).map((c) => {
+          const activeFailLink =
+            c.executionSummary.failedCount > 0
+              ? c.executionSummary.links.find(
+                  (l) =>
+                    !l.superseded &&
+                    isBotTaskLinkFailureRuntimeStatus(l.runtimeStatus) &&
+                    Boolean(l.failureReason),
+                )
+              : undefined;
+          return {
+            taskId: c.taskId,
+            title: c.title,
+            status: c.status,
+            ownerBotId: c.ownerBotId,
+            driftState: c.driftState,
+            createdAt: c.createdAt,
+            startedAt: c.startedAt,
+            completedAt: c.completedAt,
+            updatedAt: c.updatedAt,
+            ...(c.nextRunAt ? { nextRunAt: c.nextRunAt } : {}),
+            failedCount: c.executionSummary.failedCount,
+            ...(activeFailLink?.failureReason
+              ? { failureReason: activeFailLink.failureReason }
+              : {}),
+          };
+        }),
         delegations: inboundDelegations,
         outboundDelegations,
         completedItems,
@@ -5351,13 +5520,31 @@ export class BotTaskService {
               ownerBotId: parentRaw.ownerBotId,
             }
           : null,
-      childTasks: childHydrated.map((c) => ({
-        taskId: c.taskId,
-        title: c.title,
-        status: c.status,
-        ownerBotId: c.ownerBotId,
-        driftState: c.driftState,
-      })),
+      childTasks: [...childHydrated].sort(compareChildTasksStable).map((c) => {
+        const activeFailLink =
+          c.executionSummary.failedCount > 0
+            ? c.executionSummary.links.find(
+                (l) =>
+                  !l.superseded &&
+                  isBotTaskLinkFailureRuntimeStatus(l.runtimeStatus) &&
+                  Boolean(l.failureReason),
+              )
+            : undefined;
+        return {
+          taskId: c.taskId,
+          title: c.title,
+          status: c.status,
+          ownerBotId: c.ownerBotId,
+          driftState: c.driftState,
+          createdAt: c.createdAt,
+          startedAt: c.startedAt,
+          completedAt: c.completedAt,
+          updatedAt: c.updatedAt,
+          ...(c.nextRunAt ? { nextRunAt: c.nextRunAt } : {}),
+          failedCount: c.executionSummary.failedCount,
+          ...(activeFailLink?.failureReason ? { failureReason: activeFailLink.failureReason } : {}),
+        };
+      }),
       completedItems,
       decisions: this.memoryStore.listTaskDecisions(
         raw.taskId,
