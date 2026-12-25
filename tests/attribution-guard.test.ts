@@ -2648,4 +2648,56 @@ describe("AttributionGuard & command classifier", () => {
     await guard.resolveAgentEffectiveOwner({ id: "ag_ext_3", cwd: unknownCwd }, ctx.paseo);
     expect(listCallCount).toBe(1);
   });
+
+  it("propagates refresh errors instead of masking them as Workspace not found", async () => {
+    const workspaces = new Map<string, FakeWorkspaceState>();
+    const agents = new Map<string, FakeAgentState>();
+    const ctx = createFakeHookContext(workspaces, agents);
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator: new GitConfigurator({ secretStore: store }),
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      getSettingsMembers: () => [],
+    });
+
+    const underlying = new Error("bridge timeout");
+    const origRef = ctx.paseo.workspaces.ref;
+    ctx.paseo.workspaces.ref = ((id: string) => {
+      if (id === "wks_refresh_err") {
+        return {
+          ...origRef(id),
+          current: () => null,
+          refresh: async () => {
+            throw underlying;
+          },
+        };
+      }
+      if (id === "wks_missing") {
+        return {
+          ...origRef(id),
+          current: () => null,
+          refresh: async () => null,
+        };
+      }
+      return origRef(id);
+    }) as typeof ctx.paseo.workspaces.ref;
+
+    await expect(
+      guard.assignWorkspaceOwner({ workspaceId: "wks_refresh_err", memberId: null }, ctx.paseo),
+    ).rejects.toMatchObject({
+      message: "Failed to inspect workspace wks_refresh_err: bridge timeout",
+      cause: underlying,
+    });
+    await expect(
+      guard.unlockWorkspaceMigrationUnlocked({ workspaceId: "wks_refresh_err" }, ctx.paseo),
+    ).rejects.toThrow("Failed to inspect workspace wks_refresh_err: bridge timeout");
+    await expect(
+      guard.assignWorkspaceOwner({ workspaceId: "wks_missing", memberId: null }, ctx.paseo),
+    ).rejects.toThrow("Workspace not found: wks_missing");
+  });
 });

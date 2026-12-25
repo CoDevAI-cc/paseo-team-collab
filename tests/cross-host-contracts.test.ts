@@ -122,6 +122,7 @@ describe("cross-host workspace metadata & lineage helpers", () => {
 
   it("validates cross-host error codes, git fingerprints, source digests, preflight matches, and extended handoff schemas", () => {
     expect(CrossHostErrorCodeSchema.options).toEqual([
+      "workspace_not_found",
       "not_git_repository",
       "empty_repository_without_commits",
       "repo_mismatch",

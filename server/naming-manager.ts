@@ -55,6 +55,7 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
+import { requireWorkspaceSnapshot } from "./workspace-snapshot.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1878,10 +1879,7 @@ export class NamingManager {
 
     return this.runWorkspaceMutation(workspaceId, async () => {
       const handle = paseo.workspaces.ref(workspaceId);
-      const snap = (await handle.refresh?.().catch(() => null)) ?? handle.current?.() ?? null;
-      if (!snap) {
-        throw new Error(`Workspace not found: ${workspaceId}`);
-      }
+      const snap = await requireWorkspaceSnapshot(workspaceId, handle);
       const existing = parseEntityNamingMetadata(snap.metadata);
       this.cancelWorkspaceRaceGuard(workspaceId);
 

@@ -1538,6 +1538,7 @@
     "progressReconciling": "连接中断，正在向目标主机对账...",
     "progressCommittingSource": "校验并锁定源工作区...",
     "progressRefreshing": "刷新双端状态...",
+    "crossHostError_workspace_not_found": "主机上未找到对应工作区",
     "crossHostError_not_git_repository": "当前工作区不是有效的 Git 仓库",
     "crossHostError_empty_repository_without_commits": "空 Git 仓库尚无任何提交记录，无法跨主机移交",
     "crossHostError_repo_mismatch": "所选目标项目与源仓库血缘不匹配",

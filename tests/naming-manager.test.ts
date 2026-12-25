@@ -1995,4 +1995,39 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
 
     manager.dispose();
   });
+
+  it("propagates refresh errors in lockWorkspaceTitle instead of reporting Workspace not found", async () => {
+    const manager = new NamingManager({
+      getNamingSettings: () => cloneDefaultHostNamingSettings(),
+      getRoster: () => [],
+      runWorkspaceMutation: async (_workspaceId, fn) => fn(),
+    });
+    const underlying = new Error("daemon RPC reset");
+    const mockPaseo = {
+      workspaces: {
+        ref: (id: string) => ({
+          id,
+          current: () => null,
+          refresh: async () => {
+            if (id === "ws_err") {
+              throw underlying;
+            }
+            return null;
+          },
+          setMetadata: async () => {},
+        }),
+      },
+    } as unknown as Parameters<NamingManager["lockWorkspaceTitle"]>[0]["paseo"];
+
+    await expect(
+      manager.lockWorkspaceTitle({ workspaceId: "ws_err", locked: true, paseo: mockPaseo }),
+    ).rejects.toMatchObject({
+      message: "Failed to inspect workspace ws_err: daemon RPC reset",
+      cause: underlying,
+    });
+    await expect(
+      manager.lockWorkspaceTitle({ workspaceId: "ws_missing", locked: true, paseo: mockPaseo }),
+    ).rejects.toThrow("Workspace not found: ws_missing");
+    manager.dispose();
+  });
 });

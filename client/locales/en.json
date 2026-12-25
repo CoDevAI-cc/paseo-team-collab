@@ -1538,6 +1538,7 @@
     "progressReconciling": "Connection lost; reconciling transfer state on target...",
     "progressCommittingSource": "Verifying and locking source workspace...",
     "progressRefreshing": "Refreshing host snapshots...",
+    "crossHostError_workspace_not_found": "Workspace not found on host",
     "crossHostError_not_git_repository": "Workspace is not a valid Git repository",
     "crossHostError_empty_repository_without_commits": "Empty Git repository has no commits yet",
     "crossHostError_repo_mismatch": "Selected target project does not match the source repository",
