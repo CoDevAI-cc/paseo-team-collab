@@ -20,6 +20,8 @@ import {
   teamCollabBotsTopologyRpc,
   teamCollabHandoffCrossHostProbeRpc,
   teamCollabHandoffDetailRpc,
+  teamCollabModelRoutingPoolInspectRpc,
+  teamCollabModelRoutingPreviewRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabTriageSnapshotRpc,
   teamCollabUsageQueryRpc,
@@ -32,6 +34,8 @@ import {
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseEvolutionHistory,
+  buildShowcaseModelRoutingPoolInspect,
+  buildShowcaseModelRoutingPreview,
   buildShowcasePendingEvolutions,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
@@ -308,6 +312,18 @@ describe("manifest, assets, version, and overview compliance", () => {
 
     expect(() =>
       HostModelRoutingSettingsSchema.parse(SHOWCASE_HOST_MODEL_ROUTING_SETTINGS),
+    ).not.toThrow();
+    expect(() =>
+      teamCollabModelRoutingPoolInspectRpc.output.parse(buildShowcaseModelRoutingPoolInspect()),
+    ).not.toThrow();
+    expect(() =>
+      teamCollabModelRoutingPreviewRpc.output.parse(
+        buildShowcaseModelRoutingPreview({
+          draftSettings: SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
+          presetId: "review",
+          producerProvider: "acme-cloud/nova-pro",
+        }),
+      ),
     ).not.toThrow();
     const routedShowcaseBots = SHOWCASE_BOTS.filter((b) => Boolean(b.bot.routingPolicy));
     expect(routedShowcaseBots.length).toBeGreaterThanOrEqual(2);

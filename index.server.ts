@@ -72,6 +72,8 @@ import {
   BotDefinitionSchema,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
+  DEFAULT_ROUTING_PRESETS,
   evaluateUnattendedChildModeGuard,
   getBotModePermissivenessRank,
   groupsSettings,
@@ -2532,15 +2534,33 @@ export default function contribute(
   server.handle(teamCollabModelRoutingPreviewRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     const servicePaseo = resolveServicePaseo(paseo);
-    const targetBot =
-      (input.botId ? botStore.getBot(input.botId) : null) ??
-      BotDefinitionSchema.parse({
+    const requestedBotId = input.botId?.trim();
+    let targetBot: ReturnType<typeof BotDefinitionSchema.parse>;
+    if (requestedBotId) {
+      const foundBot = botStore.getBot(requestedBotId);
+      if (!foundBot) {
+        const effectiveSettings =
+          input.draftSettings ?? cachedSettings.modelRouting ?? DEFAULT_HOST_MODEL_ROUTING_SETTINGS;
+        const preset =
+          effectiveSettings.presets?.[input.presetId] ?? DEFAULT_ROUTING_PRESETS[input.presetId];
+        return {
+          ok: false,
+          failureReason: "bot_not_found" as const,
+          failureMessage: `Bot "${requestedBotId}" was not found on this host.`,
+          loadBalanceMode: preset?.loadBalanceMode ?? "priority",
+          trace: [],
+        };
+      }
+      targetBot = foundBot;
+    } else {
+      targetBot = BotDefinitionSchema.parse({
         id: "routing-preview",
         name: "Routing Preview",
         ownerMemberId: "preview",
         createdAt: "1970-01-01T00:00:00.000Z",
         updatedAt: "1970-01-01T00:00:00.000Z",
       });
+    }
     return modelRouter.resolvePreview({
       bot: targetBot,
       paseo: servicePaseo as never,

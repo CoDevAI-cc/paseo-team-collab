@@ -202,42 +202,49 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
 
 ## 9. Model Routing Policies and Dispatch Guardrails
 
-Dynamic model routing resolves provider, model, thinking option, and runtime guardrails for dispatched agents across three configuration layers without adding SQLite DDL or bumping `teamCollabSettings` beyond `version: 1`.
+Dynamic model routing resolves provider, model, thinking option, and runtime guardrails for dispatched agents across three configuration layers without adding SQLite DDL or bumping `teamCollabSettings` beyond `version: 1`. Built-in presets ship with **zero hardcoded vendor model names** and `providerConcurrencyLimits: {}`; clean hosts synthesize a vendor-agnostic cold-start model pool and ordered tier queues from the live `paseo.providers.snapshot()` catalog plus `models.dev` capability/pricing metadata.
 
 ### 9.1 Three-Layer Configuration
 
-| Layer    | Location                          | Scope & behavior                                                                                                                                                       |
-| :------- | :-------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Host** | `teamCollabSettings.modelRouting` | Global switches (`enabled`, `allowHeterogeneousDegradation`, `autoRolloverPrimaryThreads`), presets, `triggerRules`, `circuitBreaker`, `escalation`, and `catalog`.    |
-| **Bot**  | `BotDefinition.routingPolicy`     | Per-bot `defaultPresetId`, tri-state `escalationEnabled` / `allowCrossProviderRelay` / `autoRolloverPrimaryThreads`, and `presetOverrides` (`null` clears explicitly). |
-| **Repo** | `<repo>/.paseo/team-collab.json`  | Read-only repository config (`highRiskPaths`, `reviewGateMode`, `docsFocus`), cached by `cwd + mtimeMs` (<= 200 entries; missing/corrupt JSON returns `null`).         |
+| Layer    | Location                          | Scope & behavior                                                                                                                                                                                                                            |
+| :------- | :-------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Host** | `teamCollabSettings.modelRouting` | Global switches (`enabled`, `allowHeterogeneousDegradation`, `autoRolloverPrimaryThreads`), multi-tier `catalog`, ordered `tierModels`, 8 stage `presets`, `triggerRules`, `circuitBreaker`, `escalation`, and `providerConcurrencyLimits`. |
+| **Bot**  | `BotDefinition.routingPolicy`     | Per-bot `defaultPresetId`, tri-state `escalationEnabled` / `allowCrossProviderRelay` / `autoRolloverPrimaryThreads`, and `presetOverrides` (`null` clears explicitly).                                                                      |
+| **Repo** | `<repo>/.paseo/team-collab.json`  | Read-only repository config (`highRiskPaths`, `reviewGateMode`, `docsFocus`), cached by `cwd + mtimeMs` (<= 200 entries; missing/corrupt JSON returns `null`).                                                                              |
 
-Edit host defaults under **Settings → Plugins → Team Collab & Bots → Model routing & dispatch guardrails** (collapsed by default). Edit per-bot overrides and inspect live **Read-only**, **Heterogeneous · Degrade OK** / **Strict Heterogeneous**, and preserved `presetOverrides` badges inside the Bot Editor modal.
+Edit host defaults under **Settings → Plugins → Team Collab & Bots → Model routing & dispatch guardrails** (collapsed by default). The expanded card is organized into three responsive blocks (Web, Desktop, Mobile):
 
-![Host model routing settings card expanded with preset editor, trigger rules, circuit breaker, and auto-escalation controls](../assets/screenshots/model-routing-settings.png)
+1. **Live Routing Preview Bar**: Normal-flow card at the top for selecting stage, risk (`low`/`normal`/`high`), trigger source, and optional producer model (highlighted on heterogeneous `review`). Evaluates unsaved draft settings with a `250ms` debounce and monotonic request guard via `team_collab.model_routing.preview.request`, displaying the selected model, thinking option, live concurrency slots (`active/soft/hard`), auditable `reason` tags, and expandable `CandidateTraceEntry[]` filter trace.
+2. **Dynamic Host Model Pool**: Explicit **Re-detect** (`team_collab.model_routing.pool.inspect.request` with `refresh: true`, never triggered automatically), **Apply recommendations** (preserves `manual` entries unless explicitly rebuilt), **Add model**, provider/search/enabled filters, multi-tier assignment (`fast`..`max` synced to `tiers`, legacy `tier`, and `tierModels`), collapsible advanced settings (`family`, default `thinkingOptionId`, `caps`, `softConcurrencyLimit` / `hardConcurrencyLimit` validated with `soft <= hard`, `excludePresets`), and a collapsible `providerConcurrencyLimits` editor.
+3. **Tier Queues & 8-Stage Preset Orchestration**: Dual-view switcher between ordered **Tier queues** (reorder, add from pool, remove, live slot counts) and **Stage presets** (8 built-in stages + custom presets with `loadBalanceMode`, pool-ordered model selector, thinking selector, fallback chain, flags, `requiredCaps`, `firstByteTimeoutSec`, and `maxToolCalls`), followed by global switches, trigger rules, circuit breaker, and auto-escalation settings.
 
-### 9.2 Built-In Presets and Tier Resolution
+![Host model routing settings card expanded with live dry-run preview bar, dynamic host model pool, tier queues, 8-stage preset editor, trigger rules, circuit breaker, and auto-escalation controls](../assets/screenshots/model-routing-settings.png)
 
-Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`. When `risk === "high"` or `targetPaths` match repository `highRiskPaths` (with `triggerRules.highRiskBumpOneTier: true`), the resolved tier bumps by one step (capped at `max`).
+### 9.2 Built-In 8-Stage Presets and Tier Resolution (Decision 1B)
 
-| Preset      | Tier       | Read-only (`RO`) | Leaf | Heterogeneous | Default `stepDownOnPlanApprove` |
-| :---------- | :--------- | :--------------- | :--- | :------------ | :------------------------------ |
-| `plan`      | `plan`     | No               | Yes  | No            | `impl`                          |
-| `architect` | `plan`     | No               | Yes  | No            | `impl`                          |
-| `review`    | `review`   | Yes              | Yes  | Yes           | —                               |
-| `impl`      | `standard` | No               | Yes  | No            | —                               |
-| `scout`     | `fast`     | Yes              | Yes  | No            | —                               |
-| `scheduled` | `fast`     | No               | Yes  | No            | —                               |
-| `peak`      | `max`      | No               | Yes  | No            | —                               |
+Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`. When `hop === 0` on a `manual` or `delegation` thread and the bot has no `routingPolicy.defaultPresetId`, an explicit bot `provider`/`model` takes precedence before falling back on `hop > 0`. When `risk === "high"` or `targetPaths` match repository `highRiskPaths` (with `triggerRules.highRiskBumpOneTier: true`), the resolved tier bumps by one step (capped at `max`).
 
-Built-in tier preferences (when not overridden by host `catalog` or `primary`): `plan`/`architect` prefer `gemini-4-neon` (allowing `orchestrator-neon` only as ultimate fallback), `impl` prefers `gemini-4-hydrogen`, and `review` prefers `pi/custom/glm-5.4` with `firstByteTimeoutSec: 45s`, `maxToolCalls: 25`, `fallbackChain` to `gemini-4-neon`, and `disallowedFallbacks: ["orchestrator-neon"]`.
+| Preset        | Tier       | Default `loadBalanceMode` | Read-only (`RO`) | Leaf | Heterogeneous | Default `stepDownOnPlanApprove` |
+| :------------ | :--------- | :------------------------ | :--------------- | :--- | :------------ | :------------------------------ |
+| `coordinator` | `standard` | `priority`                | No               | No   | No            | —                               |
+| `plan`        | `plan`     | `priority`                | No               | Yes  | No            | `impl`                          |
+| `architect`   | `plan`     | `priority`                | No               | Yes  | No            | `impl`                          |
+| `review`      | `review`   | `overflow`                | Yes              | Yes  | Yes           | — (`45s`, `maxToolCalls: 25`)   |
+| `impl`        | `standard` | `overflow`                | No               | Yes  | No            | —                               |
+| `scout`       | `fast`     | `least_loaded`            | Yes              | Yes  | No            | —                               |
+| `scheduled`   | `fast`     | `least_loaded`            | No               | Yes  | No            | —                               |
+| `peak`        | `max`      | `priority`                | No               | Yes  | No            | —                               |
 
-### 9.3 Circuit Breaker, First-Byte Timeout, and Cross-Provider Rollover
+Legacy persisted presets that omit `loadBalanceMode` continue parsing as `"priority"`, and legacy saved model names or `providerConcurrencyLimits` are preserved verbatim without silent rewrite tables.
 
-- Each provider tracks in-memory failure streaks (`circuitBreaker.failureThreshold`, default `2`), normal cooldown (`cooldownSec`, default `300s`), quota backoff ceiling (`quotaMaxCooldownSec`, default `1800s`), and `providerConcurrencyLimits` (default `{ pi: 2 }`, skipping saturated providers along fallback). Concurrency slots are reserved with a pending key before `agents.create`, transferred to the created `agentId` while the first turn is active (or released immediately if `agent.turn.after` already completed before `create` resolved), and freed on `agent.turn.after`, `agent.close.after`, and `agent.archive.after`.
-- Exceeding a preset's `firstByteTimeoutSec` (default `60s`, `45s` for `review`, range `5–600`) counts as a failure and fails over along `fallbackChain` (`peer_first` before `tier_down`).
-- When a primary thread fails over across providers with `autoRolloverPrimaryThreads` enabled, original thread history stays intact and a continuation session starts with `[Routing] 原计划 X -> 实际 Y`.
-- For `heterogeneous: true` presets, the router prefers a different provider and family from the producer. When none is available, `allowHeterogeneousDegradation: true` falls back explicitly with `heterogeneous_degraded`; `false` blocks dispatch (`heterogeneous_unavailable`).
+### 9.3 Dual-Layer Concurrency, Four-Stage Pipeline, Circuit Breaker, and Read-Only RPCs
+
+- **Dual-Layer Concurrency Accounting**: `RoutingFailoverManager` enforces both provider-level hard limits (`providerConcurrencyLimits`, default `{}`) and exact `provider/model` limits (`softConcurrencyLimit` / `hardConcurrencyLimit`). Concurrency slots are reserved with a pending key before `agents.create`, transferred to the created `agentId` while the first turn is active (or released immediately if `agent.turn.after` already completed), and freed on `agent.turn.after`, `agent.close.after`, and `agent.archive.after`. Soft limits never block slot acquisition.
+- **Strict Four-Stage Pipeline & No Soft-Saturation Downgrade**: `ModelRouter.resolve()` filters candidates in fixed order: **(1)** `excludePresets`, `disallowedFallbacks`, `requiredCaps` → **(2)** live availability, hard concurrency limits, circuit breaker, `excludeProviders` (exact `provider/model` or bare `provider`) → **(3)** heterogeneous cross-family exclusion → **(4)** `loadBalanceMode` (`priority`, `overflow`, `least_loaded`). `overflow` and `least_loaded` distribute strictly within the same-tier candidate pool; when all same-tier candidates are soft-saturated (not hard-limited or circuit-open), the router picks the lowest-occupancy same-tier candidate and **never** downgrades to `tier_down` / `default` or raises a false `circuit_open`.
+- **Circuit Breaker, Timeout, and Rollover**: Each provider tracks in-memory failure streaks (`circuitBreaker.failureThreshold`, default `2`), normal cooldown (`cooldownSec`, default `300s`), and quota backoff ceiling (`quotaMaxCooldownSec`, default `1800s`). Exceeding `firstByteTimeoutSec` (default `60s`, `45s` for `review`, range `5–600`) counts as a failure and fails over along `fallbackChain` (`peer_first` before `tier_down`). With `autoRolloverPrimaryThreads` enabled, cross-provider rollover preserves history and starts a continuation session labeled `[Routing] 原计划 X -> 实际 Y`.
+- **Read-Only Inspection & Preview RPCs (`daemon.read`)**:
+  - `team_collab.model_routing.pool.inspect.request`: returns host provider catalog, discovered model metadata, vendor-agnostic recommendations, live `concurrencyByProvider` / `concurrencyByModel`, and `circuitStates` (`refresh: true` uses bounded provider timeouts).
+  - `team_collab.model_routing.preview.request`: evaluates unsaved `draftSettings` against live concurrency and circuit states with zero side effects (no slot mutation, no circuit update, no audit write). Returns `ok: false` with `failureReason: "bot_not_found"` if an explicit `botId` is missing on the host.
 
 ### 9.4 Plan Step-Down and Stuck Auto-Escalation
 
