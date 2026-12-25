@@ -47,6 +47,7 @@ const HubEphemeralKeyPendingResponseSchema = z.object({
   approval_id: z.string().trim().min(1),
   lease_id: z.string().trim().min(1).nullable().optional(),
   expires_at: z.string().trim().min(1),
+  approval_expires_at: z.string().trim().min(1).nullable().optional(),
   provider: z.string().trim().min(1).default("builtin_web"),
 });
 
@@ -57,6 +58,7 @@ const HubEphemeralKeyPollResponseSchema = z.discriminatedUnion("status", [
     approval_id: z.string().trim().min(1).optional(),
     lease_id: z.string().trim().min(1).nullable().optional(),
     expires_at: z.string().trim().min(1).optional(),
+    approval_expires_at: z.string().trim().min(1).nullable().optional(),
     provider: z.string().trim().min(1).optional(),
   }),
   z.object({
@@ -95,6 +97,7 @@ const GitLeasePollResponseSchema = z.discriminatedUnion("status", [
     approval_id: z.string().trim().min(1).optional(),
     lease_id: z.string().trim().min(1).nullable().optional(),
     expires_at: z.string().trim().min(1).optional(),
+    approval_expires_at: z.string().trim().min(1).nullable().optional(),
     provider: z.string().trim().min(1).optional(),
   }),
   z.object({
@@ -290,6 +293,7 @@ export type GitLeaseResult =
       approvalId: string;
       leaseId?: string;
       expiresAt: string;
+      approvalExpiresAt?: string;
       ttlSec?: number;
       provider: string;
       hubUrl: string;
@@ -315,6 +319,7 @@ export interface GitLeaseStatusSummaryEntry {
   leaseId?: string;
   approvalId?: string;
   expiresAt?: string;
+  approvalExpiresAt?: string;
   ttlSec?: number;
   expiresAtScope?: GitLeaseExpiresAtScope;
   forgeEnforcedExpiry?: boolean;
@@ -363,7 +368,7 @@ export type RedeemGitCredentialResult =
     };
 
 export interface LeaseAuditLogEvent {
-  event: "grant" | "redeem" | "revoke" | "expire";
+  event: "grant" | "reuse" | "redeem" | "revoke" | "expire";
   leaseKind: "hub" | "git_gitea";
   leaseId?: string;
   approvalId?: string;
@@ -496,6 +501,7 @@ interface PendingGitApprovalRecord extends GitCacheKeyMeta {
   approvalId: string;
   leaseId?: string;
   expiresAt: string;
+  approvalExpiresAt?: string;
   expiresAtMs: number;
   requestedTtlSec: number;
   provider: string;
@@ -796,6 +802,7 @@ export class HubLeaseBroker {
   private readonly gitInFlight = new Map<string, Promise<GitLeaseResult>>();
   private readonly gitInFlightControllers = new Map<string, AbortController>();
   private readonly gitInFlightBotIds = new Map<string, string>();
+  private readonly gitInFlightMeta = new Map<string, GitCacheKeyMeta>();
   private readonly gitPollControllers = new Map<string, AbortController>();
   private readonly gitPollBotIds = new Map<string, string>();
   private readonly gitRevocationVersionByKey = new Map<string, number>();
@@ -1321,6 +1328,7 @@ export class HubLeaseBroker {
     this.gitInFlight.clear();
     this.gitInFlightControllers.clear();
     this.gitInFlightBotIds.clear();
+    this.gitInFlightMeta.clear();
     this.gitPollControllers.clear();
     this.gitPollBotIds.clear();
     this.gitRevocationVersionByKey.clear();
@@ -1485,6 +1493,54 @@ export class HubLeaseBroker {
       }
     }
 
+    // Cross-session active reuse for same (hubUrl, envId, memberUserId) covering all requested repoSlugs.
+    // Strictly isolated by memberUserId; evict any expired active leases encountered along the way.
+    const expiredCrossActives: ActiveGitLeaseRecord[] = [];
+    let bestCrossActive: ActiveGitLeaseRecord | null = null;
+    for (const rec of this.gitActiveLeases.values()) {
+      if (rec.expiresAtMs <= nowMs) {
+        expiredCrossActives.push(rec);
+        continue;
+      }
+      if (rec.cacheKey === cacheKey) continue;
+      if (
+        rec.hubUrl !== credHubUrl ||
+        rec.envId !== credResult.hub.envId ||
+        rec.memberUserId !== request.memberUserId
+      ) {
+        continue;
+      }
+      if (!repoSlugs.every((slug) => rec.repoScopes.includes(slug))) {
+        continue;
+      }
+      const recRefreshThresholdMs = Math.min(
+        MAX_REFRESH_BUFFER_MS,
+        Math.floor(rec.totalTtlMs * 0.2),
+      );
+      if (rec.expiresAtMs - nowMs <= recRefreshThresholdMs) {
+        continue;
+      }
+      if (!bestCrossActive || rec.expiresAtMs > bestCrossActive.expiresAtMs) {
+        bestCrossActive = rec;
+      }
+    }
+    for (const expired of expiredCrossActives) {
+      this.expireLocalGitLease(expired);
+    }
+    if (bestCrossActive) {
+      this.emitAuditLog({
+        event: "reuse",
+        leaseKind: "git_gitea",
+        leaseId: bestCrossActive.leaseId,
+        ...(bestCrossActive.approvalId ? { approvalId: bestCrossActive.approvalId } : {}),
+        repoCount: repoSlugs.length,
+        ttlSec: Math.max(1, Math.round(bestCrossActive.totalTtlMs / 1000)),
+        ok: true,
+        source: "cross_session_active",
+      });
+      return toActiveGitLeaseResult(bestCrossActive);
+    }
+
     const existingPending = this.gitPendingApprovals.get(cacheKey);
     if (existingPending) {
       if (existingPending.expiresAtMs > nowMs) {
@@ -1496,13 +1552,59 @@ export class HubLeaseBroker {
           approvalId: existingPending.approvalId,
           ...(existingPending.leaseId ? { leaseId: existingPending.leaseId } : {}),
           expiresAt: existingPending.expiresAt,
+          ...(existingPending.approvalExpiresAt
+            ? { approvalExpiresAt: existingPending.approvalExpiresAt }
+            : {}),
           ttlSec: existingPending.requestedTtlSec,
           provider: existingPending.provider,
           hubUrl: existingPending.hubUrl,
         };
       }
-      this.abortGitPoll(cacheKey);
-      this.gitPendingApprovals.delete(cacheKey);
+      this.expireLocalPendingGitApproval(existingPending, "resolve_check");
+    }
+
+    // Cross-session pending deduplication for same (hubUrl, envId, memberUserId) covering all requested repoSlugs.
+    const expiredCrossPendings: PendingGitApprovalRecord[] = [];
+    let bestCrossPending: PendingGitApprovalRecord | null = null;
+    for (const rec of this.gitPendingApprovals.values()) {
+      if (rec.expiresAtMs <= nowMs) {
+        expiredCrossPendings.push(rec);
+        continue;
+      }
+      if (rec.cacheKey === cacheKey) continue;
+      if (
+        rec.hubUrl !== credHubUrl ||
+        rec.envId !== credResult.hub.envId ||
+        rec.memberUserId !== request.memberUserId
+      ) {
+        continue;
+      }
+      if (!repoSlugs.every((slug) => rec.repoSlugs.includes(slug))) {
+        continue;
+      }
+      if (!bestCrossPending || rec.expiresAtMs > bestCrossPending.expiresAtMs) {
+        bestCrossPending = rec;
+      }
+    }
+    for (const expired of expiredCrossPendings) {
+      this.expireLocalPendingGitApproval(expired, "resolve_check");
+    }
+    if (bestCrossPending) {
+      if (stillValidActive) {
+        return toActiveGitLeaseResult(stillValidActive);
+      }
+      return {
+        status: "pending_approval",
+        approvalId: bestCrossPending.approvalId,
+        ...(bestCrossPending.leaseId ? { leaseId: bestCrossPending.leaseId } : {}),
+        expiresAt: bestCrossPending.expiresAt,
+        ...(bestCrossPending.approvalExpiresAt
+          ? { approvalExpiresAt: bestCrossPending.approvalExpiresAt }
+          : {}),
+        ttlSec: bestCrossPending.requestedTtlSec,
+        provider: bestCrossPending.provider,
+        hubUrl: bestCrossPending.hubUrl,
+      };
     }
 
     const hubEnvKey = buildHubEnvKey(credHubUrl, credResult.hub.envId);
@@ -1532,6 +1634,20 @@ export class HubLeaseBroker {
       return existingInFlight;
     }
 
+    for (const [inFlightKey, inFlightMeta] of this.gitInFlightMeta.entries()) {
+      if (
+        inFlightMeta.hubUrl === credHubUrl &&
+        inFlightMeta.envId === credResult.hub.envId &&
+        inFlightMeta.memberUserId === request.memberUserId &&
+        repoSlugs.every((slug) => inFlightMeta.repoSlugs.includes(slug))
+      ) {
+        const sharedInFlight = this.gitInFlight.get(inFlightKey);
+        if (sharedInFlight) {
+          return sharedInFlight;
+        }
+      }
+    }
+
     const promise = this.acquireGitLeaseInternal({
       meta,
       hostId,
@@ -1542,6 +1658,7 @@ export class HubLeaseBroker {
     });
     this.gitInFlight.set(cacheKey, promise);
     this.gitInFlightBotIds.set(cacheKey, botId);
+    this.gitInFlightMeta.set(cacheKey, meta);
 
     try {
       return await promise;
@@ -1549,6 +1666,7 @@ export class HubLeaseBroker {
       if (this.gitInFlight.get(cacheKey) === promise) {
         this.gitInFlight.delete(cacheKey);
         this.gitInFlightBotIds.delete(cacheKey);
+        this.gitInFlightMeta.delete(cacheKey);
       }
     }
   }
@@ -1616,9 +1734,40 @@ export class HubLeaseBroker {
   }
 
   getLatestGitLeaseStatus(query: GitLeaseLookupQuery = {}): GitLeaseStatusSummaryEntry | null {
+    const nowMs = this.now();
+    const normalizeEntry = (entry: GitLeaseStatusSummaryEntry): GitLeaseStatusSummaryEntry => {
+      if (entry.status === "pending_approval") {
+        const expStr = entry.approvalExpiresAt ?? entry.expiresAt;
+        const expMs = expStr ? Date.parse(expStr) : Number.NaN;
+        if (Number.isFinite(expMs) && expMs <= nowMs) {
+          const pendingRec = this.gitPendingApprovals.get(entry.cacheKey);
+          if (pendingRec && pendingRec.approvalId === entry.approvalId) {
+            this.expireLocalPendingGitApproval(pendingRec, "status_check");
+          }
+          return {
+            ...entry,
+            repoSlugs: [...entry.repoSlugs],
+            status: "expired",
+            code: "APPROVAL_EXPIRED",
+          };
+        }
+      } else if (entry.status === "active") {
+        const expMs = entry.expiresAt ? Date.parse(entry.expiresAt) : Number.NaN;
+        if (Number.isFinite(expMs) && expMs <= nowMs) {
+          return {
+            ...entry,
+            repoSlugs: [...entry.repoSlugs],
+            status: "expired",
+            code: "LEASE_EXPIRED",
+          };
+        }
+      }
+      return { ...entry, repoSlugs: [...entry.repoSlugs] };
+    };
+
     if (query.cacheKey !== undefined) {
       const direct = this.lastGitStatuses.get(query.cacheKey);
-      return direct ? { ...direct, repoSlugs: [...direct.repoSlugs] } : null;
+      return direct ? normalizeEntry(direct) : null;
     }
 
     const normalizedRepoSlug =
@@ -1635,16 +1784,59 @@ export class HubLeaseBroker {
     const cleanLeaseId = query.leaseId?.trim();
 
     let latest: GitLeaseStatusSummaryEntry | null = null;
-    for (const entry of this.lastGitStatuses.values()) {
+    for (const entry of Array.from(this.lastGitStatuses.values())) {
       if (cleanLeaseId && entry.leaseId !== cleanLeaseId) continue;
       if (query.memberUserId !== undefined && entry.memberUserId !== query.memberUserId) continue;
       if (cleanBotId && entry.botId !== cleanBotId) continue;
       if (normalizedHubUrl && entry.hubUrl !== normalizedHubUrl) continue;
       if (query.envId !== undefined && entry.envId !== query.envId) continue;
       if (normalizedRepoSlug && !entry.repoSlugs.includes(normalizedRepoSlug)) continue;
-      latest = entry;
+      latest = normalizeEntry(entry);
     }
-    return latest ? { ...latest, repoSlugs: [...latest.repoSlugs] } : null;
+
+    // If an older session's lease expired lazily after a newer session started a live pending approval,
+    // surface the live pending approval rather than shadowing it with the older expired record.
+    if (!latest || latest.status === "expired") {
+      let bestLivePending: PendingGitApprovalRecord | null = null;
+      for (const rec of Array.from(this.gitPendingApprovals.values())) {
+        if (rec.expiresAtMs <= nowMs) {
+          this.expireLocalPendingGitApproval(rec, "status_check");
+          continue;
+        }
+        if (cleanLeaseId && rec.leaseId !== cleanLeaseId) continue;
+        if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) continue;
+        if (cleanBotId && rec.botId !== cleanBotId) continue;
+        if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) continue;
+        if (query.envId !== undefined && rec.envId !== query.envId) continue;
+        if (normalizedRepoSlug && !rec.repoSlugs.includes(normalizedRepoSlug)) continue;
+        if (!bestLivePending || rec.expiresAtMs > bestLivePending.expiresAtMs) {
+          bestLivePending = rec;
+        }
+      }
+      if (bestLivePending) {
+        const stored = this.lastGitStatuses.get(bestLivePending.cacheKey);
+        return {
+          cacheKey: bestLivePending.cacheKey,
+          hubUrl: bestLivePending.hubUrl,
+          envId: bestLivePending.envId,
+          botId: bestLivePending.botId,
+          memberUserId: bestLivePending.memberUserId,
+          repoSlugs: [...bestLivePending.repoSlugs],
+          status: "pending_approval",
+          approvalId: bestLivePending.approvalId,
+          ...(bestLivePending.leaseId ? { leaseId: bestLivePending.leaseId } : {}),
+          expiresAt: bestLivePending.expiresAt,
+          ...(bestLivePending.approvalExpiresAt
+            ? { approvalExpiresAt: bestLivePending.approvalExpiresAt }
+            : {}),
+          ttlSec: bestLivePending.requestedTtlSec,
+          provider: bestLivePending.provider,
+          updatedAt: stored?.updatedAt ?? new Date(nowMs).toISOString(),
+        };
+      }
+    }
+
+    return latest;
   }
 
   getGitStatusSummary(): GitLeaseStatusSummaryEntry[] {
@@ -1669,6 +1861,7 @@ export class HubLeaseBroker {
       this.gitActiveLeases.has(cleanKey) ||
       this.gitPendingApprovals.has(cleanKey) ||
       this.gitInFlight.has(cleanKey) ||
+      this.gitInFlightMeta.has(cleanKey) ||
       this.gitPollControllers.has(cleanKey) ||
       this.lastGitStatuses.has(cleanKey)
     ) {
@@ -2825,6 +3018,9 @@ export class HubLeaseBroker {
       controller.abort();
       this.gitInFlightControllers.delete(cacheKey);
     }
+    this.gitInFlight.delete(cacheKey);
+    this.gitInFlightBotIds.delete(cacheKey);
+    this.gitInFlightMeta.delete(cacheKey);
   }
 
   private abortGitPoll(cacheKey: string): void {
@@ -2888,6 +3084,31 @@ export class HubLeaseBroker {
     });
   }
 
+  private expireLocalPendingGitApproval(record: PendingGitApprovalRecord, source: string): void {
+    this.abortGitPoll(record.cacheKey);
+    if (this.gitPendingApprovals.get(record.cacheKey)?.approvalId === record.approvalId) {
+      this.gitPendingApprovals.delete(record.cacheKey);
+    }
+    this.recordGitStatus(record, {
+      status: "expired",
+      approvalId: record.approvalId,
+      ...(record.leaseId ? { leaseId: record.leaseId } : {}),
+      expiresAt: record.expiresAt,
+      ...(record.approvalExpiresAt ? { approvalExpiresAt: record.approvalExpiresAt } : {}),
+      ttlSec: record.requestedTtlSec,
+      code: "APPROVAL_EXPIRED",
+    });
+    this.emitAuditLog({
+      event: "expire",
+      leaseKind: "git_gitea",
+      ...(record.leaseId ? { leaseId: record.leaseId } : {}),
+      approvalId: record.approvalId,
+      ttlSec: record.requestedTtlSec,
+      code: "APPROVAL_EXPIRED",
+      source,
+    });
+  }
+
   private extractSafeGitErrorCode(
     body: unknown,
     envCredential: string,
@@ -2910,6 +3131,7 @@ export class HubLeaseBroker {
       leaseId?: string;
       approvalId?: string;
       expiresAt?: string;
+      approvalExpiresAt?: string;
       ttlSec?: number;
       expiresAtScope?: GitLeaseExpiresAtScope;
       forgeEnforcedExpiry?: boolean;
@@ -2940,6 +3162,9 @@ export class HubLeaseBroker {
       ...(patch.leaseId !== undefined ? { leaseId: patch.leaseId } : {}),
       ...(patch.approvalId !== undefined ? { approvalId: patch.approvalId } : {}),
       ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt } : {}),
+      ...(patch.approvalExpiresAt !== undefined
+        ? { approvalExpiresAt: patch.approvalExpiresAt }
+        : {}),
       ...(patch.ttlSec !== undefined ? { ttlSec: patch.ttlSec } : {}),
       ...(patch.expiresAtScope !== undefined ? { expiresAtScope: patch.expiresAtScope } : {}),
       ...(patch.forgeEnforcedExpiry !== undefined
@@ -3191,7 +3416,9 @@ export class HubLeaseBroker {
             hubUrl: meta.hubUrl,
           };
         }
-        const expiresAtMs = Date.parse(data.expires_at);
+        const rawApprovalExpiresAt = data.approval_expires_at ?? undefined;
+        const effectiveExpiresAt = rawApprovalExpiresAt ?? data.expires_at;
+        const expiresAtMs = Date.parse(effectiveExpiresAt);
         if (!Number.isFinite(expiresAtMs)) {
           this.recordGitStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
           return {
@@ -3201,11 +3428,39 @@ export class HubLeaseBroker {
             hubUrl: meta.hubUrl,
           };
         }
+        if (expiresAtMs <= this.now()) {
+          this.recordGitStatus(meta, {
+            status: "expired",
+            approvalId: data.approval_id,
+            ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+            expiresAt: effectiveExpiresAt,
+            ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
+            ttlSec: body.ttl_sec,
+            code: "APPROVAL_EXPIRED",
+          });
+          this.emitAuditLog({
+            event: "expire",
+            leaseKind: "git_gitea",
+            ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+            approvalId: data.approval_id,
+            ttlSec: body.ttl_sec,
+            code: "APPROVAL_EXPIRED",
+            source: "issue_pending",
+          });
+          return {
+            status: "expired",
+            code: "APPROVAL_EXPIRED",
+            message: "Hub returned an already-expired git approval window",
+            approvalId: data.approval_id,
+            hubUrl: meta.hubUrl,
+          };
+        }
         const pending: PendingGitApprovalRecord = {
           ...meta,
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           expiresAtMs,
           requestedTtlSec: body.ttl_sec,
           provider: data.provider,
@@ -3220,7 +3475,8 @@ export class HubLeaseBroker {
           status: "pending_approval",
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           ttlSec: body.ttl_sec,
           provider: data.provider,
         });
@@ -3228,7 +3484,8 @@ export class HubLeaseBroker {
           status: "pending_approval",
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           ttlSec: body.ttl_sec,
           provider: data.provider,
           hubUrl: meta.hubUrl,
@@ -3368,6 +3625,11 @@ export class HubLeaseBroker {
               status: "expired",
               approvalId: pending.approvalId,
               ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              expiresAt: pending.expiresAt,
+              ...(pending.approvalExpiresAt
+                ? { approvalExpiresAt: pending.approvalExpiresAt }
+                : {}),
+              ttlSec: pending.requestedTtlSec,
               code: "APPROVAL_EXPIRED",
             });
             return;
@@ -3596,6 +3858,11 @@ export class HubLeaseBroker {
                 status: "expired",
                 approvalId: pending.approvalId,
                 ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                expiresAt: pending.expiresAt,
+                ...(pending.approvalExpiresAt
+                  ? { approvalExpiresAt: pending.approvalExpiresAt }
+                  : {}),
+                ttlSec: pending.requestedTtlSec,
                 code: "APPROVAL_EXPIRED",
               });
               this.emitAuditLog({

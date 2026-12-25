@@ -945,6 +945,7 @@ export default function contribute(
     hubLeaseBroker,
     getRoster: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getHubUrl: resolveHostHubUrl,
+    getHostId: () => cachedHostId ?? "local",
   });
   try {
     gitConfigurator.ensureStaticUdsHelpers();

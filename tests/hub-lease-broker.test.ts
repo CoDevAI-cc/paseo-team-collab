@@ -2532,5 +2532,532 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         ),
       ).toBe(true);
     });
+
+    it("reuses active git_gitea lease across sessions for same member, isolates other members, checks repoScopes coverage, and refreshes near expiry", async () => {
+      let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+      const events: LeaseAuditLogEvent[] = [];
+      let postSeq = 0;
+      const postBodies: Array<Record<string, unknown>> = [];
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          postSeq += 1;
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          postBodies.push(body);
+          const slugs = body.repo_slugs as string[];
+          return jsonResponse({
+            status: "active",
+            lease_id: `ekl_reuse_${postSeq}`,
+            approval_id: `eka_reuse_${postSeq}`,
+            redeem_token: `rt_reuse_${postSeq}`,
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            repo_scopes: slugs,
+          });
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          onAuditLog: (entry) => events.push({ ...entry }),
+        }),
+      );
+
+      // 1. Session 1 acquires lease covering [acme/web, acme/api] for member 101
+      const first = await broker.resolveGitLease({
+        botId: "workspace:ws-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web", "acme/api"],
+        purpose: "agent.open.before",
+      });
+      expect(first.status).toBe("active");
+      expect(postBodies).toHaveLength(1);
+
+      // 2. Different botId (workspace:ws-2 and bot-a) for SAME member 101 & subset repoSlug reuses without POST
+      const reusedWs2 = await broker.resolveGitLease({
+        botId: "workspace:ws-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(reusedWs2).toMatchObject({ status: "active", leaseId: "ekl_reuse_1" });
+
+      const reusedBotA = await broker.resolveGitLease({
+        botId: "bot-a",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/api"],
+        purpose: "agent.open.before",
+      });
+      expect(reusedBotA).toMatchObject({ status: "active", leaseId: "ekl_reuse_1" });
+      expect(postBodies).toHaveLength(1);
+      expect(
+        events.filter(
+          (e) =>
+            e.event === "reuse" &&
+            e.leaseKind === "git_gitea" &&
+            e.leaseId === "ekl_reuse_1" &&
+            e.source === "cross_session_active",
+        ),
+      ).toHaveLength(2);
+
+      // 3. Different member (202) on same repoSlug MUST NOT reuse member 101's lease
+      const bobLease = await broker.resolveGitLease({
+        botId: "workspace:ws-bob",
+        memberUserId: 202,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(bobLease).toMatchObject({
+        status: "active",
+        leaseId: "ekl_reuse_2",
+        memberUserId: 202,
+      });
+      expect(postBodies).toHaveLength(2);
+
+      // 4. Superset repoSlugs for member 101 does NOT reuse subset lease and issues a new request
+      const supersetLease = await broker.resolveGitLease({
+        botId: "workspace:ws-3",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web", "acme/api", "acme/infra"],
+        purpose: "agent.open.before",
+      });
+      expect(supersetLease).toMatchObject({ status: "active", leaseId: "ekl_reuse_3" });
+      expect(postBodies).toHaveLength(3);
+
+      // 5. Near-expiry (remainingMs <= 60s refreshThresholdMs) does NOT reuse and triggers renewal POST
+      nowMs = Date.parse("2026-12-25T13:59:30.000Z"); // 30s remaining <= 60s MAX_REFRESH_BUFFER_MS
+      const renewed = await broker.resolveGitLease({
+        botId: "workspace:ws-4",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(renewed).toMatchObject({ status: "active", leaseId: "ekl_reuse_4" });
+      expect(postBodies).toHaveLength(4);
+    });
+
+    it("deduplicates concurrent in-flight resolveGitLease calls across sessions (single-flight) and cleans up on error", async () => {
+      const nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+      let postCount = 0;
+      let releaseFirstPost!: (resp: Response) => void;
+      let shouldFailNext = false;
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          postCount += 1;
+          if (shouldFailNext) {
+            throw new Error("simulated network drop");
+          }
+          if (postCount === 1) {
+            return new Promise<Response>((resolve) => {
+              releaseFirstPost = resolve;
+            });
+          }
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: `eka_sf_${postCount}`,
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        return jsonResponse({ status: "approval_pending" });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          maxPollAttempts: 1,
+          pollRetryDelayMs: 5,
+          offlineBackoffMs: 0,
+        }),
+      );
+
+      // 3 distinct sessions for same (memberUserId=101, repo=acme/web) fire concurrently -> only 1 POST
+      const p1 = broker.resolveGitLease({
+        botId: "workspace:ws-sf-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      const p2 = broker.resolveGitLease({
+        botId: "workspace:ws-sf-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      const p3 = broker.resolveGitLease({
+        botId: "bot-sf-3",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+
+      expect(postCount).toBe(1);
+      releaseFirstPost(
+        jsonResponse(
+          {
+            status: "approval_pending",
+            approval_id: "eka_single_flight_1",
+            lease_id: "ekl_single_flight_1",
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+            provider: "builtin_web",
+          },
+          202,
+        ),
+      );
+
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      expect(r1).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_single_flight_1",
+        approvalExpiresAt: new Date(nowMs + 300_000).toISOString(),
+      });
+      expect(r2).toEqual(r1);
+      expect(r3).toEqual(r1);
+      expect(postCount).toBe(1);
+
+      // Clean up error case: failed in-flight does not wedge subsequent calls for another repo
+      shouldFailNext = true;
+      const errRes = await broker.resolveGitLease({
+        botId: "workspace:ws-err-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/err"],
+        purpose: "agent.open.before",
+      });
+      expect(errRes.status).toBe("offline");
+      shouldFailNext = false;
+      const retryRes = await broker.resolveGitLease({
+        botId: "workspace:ws-err-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/err"],
+        purpose: "agent.open.before",
+      });
+      expect(retryRes).toMatchObject({ status: "pending_approval", approvalId: "eka_sf_3" });
+    });
+
+    it("reuses unexpired pending across sessions, prefers approval_expires_at over expires_at, rejects already-expired 202, and auto-reopens expired pending or active leases", async () => {
+      let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+      let postSeq = 0;
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          postSeq += 1;
+          if (postSeq === 1) {
+            // Pending with approval_expires_at (5m) much shorter than expires_at (4h)
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_pend_1",
+                lease_id: "ekl_pend_1",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (postSeq === 2) {
+            // Hub returns an already-expired 202 -> must NOT be stored as stuck pending
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_already_expired",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs - 1_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (postSeq === 3) {
+            // Reopened fresh pending approval
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_reopened_3",
+                lease_id: "ekl_reopened_3",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (postSeq === 4) {
+            // Active lease that will later fail redeem with 403 LEASE_EXPIRED
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_active_4",
+              approval_id: "eka_active_4",
+              redeem_token: "rt_active_4",
+              expires_at: new Date(nowMs + 3_600_000).toISOString(),
+              repo_scopes: ["acme/reopen-active"],
+            });
+          }
+          if (postSeq === 6) {
+            // Active lease that will expire locally by clock advance
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_active_6",
+              approval_id: "eka_active_6",
+              redeem_token: "rt_active_6",
+              expires_at: new Date(nowMs + 600_000).toISOString(),
+              repo_scopes: ["acme/reopen-local"],
+            });
+          }
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: `eka_after_active_${postSeq}`,
+              expires_at: new Date(nowMs + 300_000).toISOString(),
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        if (urlStr.endsWith("/ekl_active_4/redeem") && init?.method === "POST") {
+          return jsonResponse({ code: "LEASE_EXPIRED", error: "expired on hub" }, 403);
+        }
+        if (init?.method === "DELETE") {
+          return jsonResponse({ ok: true });
+        }
+        // Keep background polls pending until aborted
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            {
+              once: true,
+            },
+          );
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+
+      // 1. Session A gets pending approval with approval_expires_at = now + 5m
+      const pendA = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-a",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(pendA).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_pend_1",
+        expiresAt: new Date(nowMs + 300_000).toISOString(),
+        approvalExpiresAt: new Date(nowMs + 300_000).toISOString(),
+      });
+
+      // 2. Session B reuses same unexpired pending approval (no new POST)
+      nowMs += 60_000;
+      const pendB = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-b",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(pendB).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_pend_1",
+      });
+      expect(postSeq).toBe(1);
+
+      // 3. Advance past approval_expires_at (5m) even though raw expires_at was 4h -> auto-evicts & POSTs!
+      nowMs += 250_000; // total +310s > 300s
+      // 3a. postSeq=2 returns an already-expired 202 -> returns expired and does NOT cache stuck pending
+      const badPending = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-b",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(badPending).toMatchObject({ status: "expired", code: "APPROVAL_EXPIRED" });
+      expect(postSeq).toBe(2);
+
+      // 3b. Next resolveGitLease immediately opens fresh eka_reopened_3 (not stuck on eka_pend_1 or eka_already_expired)
+      const reopened = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-a",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(reopened).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_reopened_3",
+      });
+      expect(postSeq).toBe(3);
+
+      // 4. Active lease invalidated by redeem 403 LEASE_EXPIRED -> next resolveGitLease reopens fresh approval
+      const act4 = await broker.resolveGitLease({
+        botId: "workspace:ws-act-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/reopen-active"],
+        purpose: "agent.open.before",
+      });
+      expect(act4).toMatchObject({ status: "active", leaseId: "ekl_active_4" });
+
+      const redeemExp = await broker.redeemGitCredential({
+        leaseId: "ekl_active_4",
+        repoSlug: "acme/reopen-active",
+        operation: "git_http",
+      });
+      expect(redeemExp).toMatchObject({ ok: false, code: "LEASE_EXPIRED", leaseInvalidated: true });
+
+      const reopenedAfterRedeem = await broker.resolveGitLease({
+        botId: "workspace:ws-act-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/reopen-active"],
+        purpose: "agent.open.before",
+      });
+      expect(reopenedAfterRedeem).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_after_active_5",
+      });
+
+      // 5. Active lease expires locally by clock advance -> next resolveGitLease (from another session) auto-reopens
+      const act6 = await broker.resolveGitLease({
+        botId: "workspace:ws-local-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/reopen-local"],
+        purpose: "agent.open.before",
+      });
+      expect(act6).toMatchObject({ status: "active", leaseId: "ekl_active_6" });
+      nowMs += 601_000;
+      const reopenedAfterLocalExpiry = await broker.resolveGitLease({
+        botId: "workspace:ws-local-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/reopen-local"],
+        purpose: "agent.open.before",
+      });
+      expect(reopenedAfterLocalExpiry).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_after_active_7",
+      });
+    });
+
+    it("invalidates shared git_gitea lease across all sessions immediately on revokeGitLease or 403 LEASE_REVOKED", async () => {
+      const nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+      let issueSeq = 0;
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          issueSeq += 1;
+          return jsonResponse({
+            status: "active",
+            lease_id: `ekl_shared_rev_${issueSeq}`,
+            approval_id: `eka_shared_rev_${issueSeq}`,
+            redeem_token: `rt_shared_rev_${issueSeq}`,
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            repo_scopes: ["acme/shared"],
+          });
+        }
+        if (urlStr.endsWith("/ekl_shared_rev_2/redeem") && init?.method === "POST") {
+          return jsonResponse({ code: "LEASE_REVOKED", error: "revoked on hub" }, 403);
+        }
+        return jsonResponse({ ok: true });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+
+      // 1. Explicit revokeGitLease invalidates for both creator ws-1 and reuser ws-2
+      const a1 = await broker.resolveGitLease({
+        botId: "workspace:ws-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/shared"],
+        purpose: "agent.open.before",
+      });
+      const b1 = await broker.resolveGitLease({
+        botId: "workspace:ws-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/shared"],
+        purpose: "agent.open.before",
+      });
+      expect(a1).toMatchObject({ status: "active", leaseId: "ekl_shared_rev_1" });
+      expect(b1).toMatchObject({ status: "active", leaseId: "ekl_shared_rev_1" });
+
+      await broker.revokeGitLease("ekl_shared_rev_1");
+      expect(broker.getActiveGitLease({ memberUserId: 101, repoSlug: "acme/shared" })).toBeNull();
+      expect(
+        await broker.redeemGitCredential({
+          leaseId: "ekl_shared_rev_1",
+          repoSlug: "acme/shared",
+          operation: "git_http",
+        }),
+      ).toMatchObject({ ok: false, code: "LEASE_MISSING" });
+
+      // 2. Hub 403 LEASE_REVOKED during redeem invalidates shared lease immediately for all sessions
+      const a2 = await broker.resolveGitLease({
+        botId: "workspace:ws-1",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/shared"],
+        purpose: "agent.open.before",
+      });
+      const b2 = await broker.resolveGitLease({
+        botId: "workspace:ws-2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/shared"],
+        purpose: "agent.open.before",
+      });
+      expect(a2).toMatchObject({ status: "active", leaseId: "ekl_shared_rev_2" });
+      expect(b2).toMatchObject({ status: "active", leaseId: "ekl_shared_rev_2" });
+
+      const revRedeem = await broker.redeemGitCredential({
+        leaseId: "ekl_shared_rev_2",
+        repoSlug: "acme/shared",
+        operation: "git_http",
+      });
+      expect(revRedeem).toMatchObject({ ok: false, code: "LEASE_REVOKED", leaseInvalidated: true });
+      expect(broker.getActiveGitLease({ memberUserId: 101, repoSlug: "acme/shared" })).toBeNull();
+    });
   });
 });

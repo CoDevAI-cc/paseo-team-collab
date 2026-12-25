@@ -10653,13 +10653,12 @@ export class BotRuntime {
               } else {
                 const active = this.hubLeaseBroker.getActiveGitLease({
                   memberUserId: member.hubUserId,
-                  botId: bot.id,
                   ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
                 });
                 if (!active) {
                   const latest = this.hubLeaseBroker.getLatestGitLeaseStatus({
                     memberUserId: member.hubUserId,
-                    botId: bot.id,
+                    ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
                   });
                   appendAuthNotice(
                     formatGiteaLeaseAuthPrompt({
@@ -10670,6 +10669,7 @@ export class BotRuntime {
                       targetHost: targetHostForPrompt,
                       hubUrl: latest?.hubUrl ?? hubUrlFallback,
                       approvalId: latest?.approvalId,
+                      approvalExpiresAt: latest?.approvalExpiresAt,
                       expiresAt: latest?.expiresAt,
                       ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
                       detail: latest?.message,
