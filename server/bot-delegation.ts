@@ -634,46 +634,94 @@ export class BotDelegationCoordinator {
     paseo: PaseoApi | null | undefined,
     visited?: Set<string>,
     prLinkReminder?: string | null,
-  ): Promise<boolean> {
+  ): Promise<{ claimed: boolean; delivered: boolean }> {
     // Claim atomically in SQLite (v16 discrete columns; no in-memory Set or lease column)
     // before any await. A crash between claim and send keeps callback_delivered = 1
-    // (at-most-once across restarts); in-process send failures release for retry below.
+    // (at-most-once across restarts); in-process send failures and pre-send exceptions
+    // release for retry below, while post-send errors never release the claim.
     if (!this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso)) {
-      return false;
+      return { claimed: false, delivered: false };
     }
-    const latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
-    const nextAttempts = (latest.callbackAttempts ?? 0) + 1;
-    let effectivePrReminder: string | null = null;
-    if (prLinkReminder !== undefined) {
-      effectivePrReminder = prLinkReminder;
-    } else if (status === "completed" && this.botTaskService) {
-      effectivePrReminder = this.botTaskService.buildCallerPrLinkReminder({
-        delegation: latest,
+    let latest = record;
+    let nextAttempts = (record.callbackAttempts ?? 0) + 1;
+    let sendCompletedOk = false;
+    let sendRes: { ok: true } | { ok: false; reason: string; retryable: boolean };
+    try {
+      latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
+      nextAttempts = (latest.callbackAttempts ?? 0) + 1;
+      let effectivePrReminder: string | null = null;
+      if (prLinkReminder !== undefined) {
+        effectivePrReminder = prLinkReminder;
+      } else if (status === "completed" && this.botTaskService) {
+        effectivePrReminder = this.botTaskService.buildCallerPrLinkReminder({
+          delegation: latest,
+          resultSummary,
+        });
+      }
+      const text = this.buildDelegationCallbackMessage(
+        latest,
+        status,
+        verdict,
         resultSummary,
-      });
-    }
-    const text = this.buildDelegationCallbackMessage(
-      latest,
-      status,
-      verdict,
-      resultSummary,
-      effectivePrReminder,
-    );
-    const sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
-      ? ({
-          ok: false,
-          reason: "Caller bot thread is archived or missing",
-          retryable: false,
-        } as const)
-      : await this.sendMessageToCallerAgent(latest.callerAgentId, text, paseo);
-
-    if (sendRes.ok) {
-      this.memoryStore.deliveryGate.recordDelegationDeliverySuccess(latest.delegationId, {
+        effectivePrReminder,
+      );
+      sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
+        ? ({
+            ok: false,
+            reason: "Caller bot thread is archived or missing",
+            retryable: false,
+          } as const)
+        : await this.sendMessageToCallerAgent(latest.callerAgentId, text, paseo);
+      if (sendRes.ok) {
+        sendCompletedOk = true;
+      }
+    } catch (err) {
+      if (sendCompletedOk) {
+        console.error(
+          `[TeamCollab] Delegation callback failed after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+        return { claimed: true, delivered: true };
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errorReason = (errMsg || "Pre-send callback preparation error").slice(0, 500);
+      const parsedNowMs = Date.parse(nowIso);
+      const nextRetryAt =
+        nextAttempts < MAX_CALLBACK_DELIVERY_ATTEMPTS && Number.isFinite(parsedNowMs)
+          ? new Date(
+              parsedNowMs +
+                CALLBACK_RETRY_BACKOFF_MS[
+                  Math.min(nextAttempts - 1, CALLBACK_RETRY_BACKOFF_MS.length - 1)
+                ],
+            ).toISOString()
+          : null;
+      console.warn(
+        `[TeamCollab] Delegation callback pre-send failed; releasing claim for retry (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}): ${errorReason}`,
+      );
+      this.memoryStore.deliveryGate.releaseDelegationDeliveryForRetry(latest.delegationId, {
         attempts: nextAttempts,
-        deliveredAt: nowIso,
+        lastError: errorReason,
+        retryability: "retryable",
+        nextRetryAt,
         updatedAt: nowIso,
       });
-      return true;
+      return { claimed: true, delivered: false };
+    }
+
+    if (sendRes.ok) {
+      try {
+        this.memoryStore.deliveryGate.recordDelegationDeliverySuccess(latest.delegationId, {
+          attempts: nextAttempts,
+          deliveredAt: nowIso,
+          updatedAt: nowIso,
+        });
+      } catch (err) {
+        console.error(
+          `[TeamCollab] Failed to record delegation callback success after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+      }
+      return { claimed: true, delivered: true };
     }
 
     const errorReason = sendRes.reason.slice(0, 500);
@@ -739,7 +787,7 @@ export class BotDelegationCoordinator {
     ) {
       await this.failDeferredParentOnCallbackFailure(latest, nowIso, paseo, visited);
     }
-    return false;
+    return { claimed: true, delivered: false };
   }
 
   private async sendMessageToCallerAgent(
@@ -813,8 +861,7 @@ export class BotDelegationCoordinator {
       if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < delayMs) {
         continue;
       }
-      retried += 1;
-      const ok = await this.deliverTerminalDelegationCallback(
+      const res = await this.deliverTerminalDelegationCallback(
         del,
         del.status,
         del.verdict ?? null,
@@ -822,7 +869,10 @@ export class BotDelegationCoordinator {
         nowIso,
         paseo,
       );
-      if (ok) {
+      if (res.claimed) {
+        retried += 1;
+      }
+      if (res.delivered) {
         delivered += 1;
       }
     }

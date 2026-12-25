@@ -34,9 +34,11 @@ export interface RecordDelegationDeliverySuccessParams {
  *
  * Crash-window contract (no lease column): claims commit synchronously before any
  * async send. If the process dies between claim and send, the row remains claimed
- * (at-most-once; never double-delivered on restart). In-process send failures call
- * `releaseDelegationDeliveryForRetry` to clear `callback_delivered` and
- * `callback_delivered_at` and record retry metadata.
+ * (at-most-once; never double-delivered on restart). In-process send failures and
+ * pre-send exceptions call `releaseDelegationDeliveryForRetry` to clear
+ * `callback_delivered` and `callback_delivered_at` and record retry metadata;
+ * callers must wrap only the post-claim pre-send block and never release after a
+ * successful send.
  */
 export class OneShotDeliveryGate {
   constructor(
@@ -111,7 +113,8 @@ export class OneShotDeliveryGate {
     delegationId: string,
     updatedAt: string = new Date().toISOString(),
   ): boolean {
-    if (this.isClosed() || !delegationId.trim()) return false;
+    const id = delegationId.trim();
+    if (this.isClosed() || !id) return false;
     const res = this.db
       .prepare(
         `UPDATE bot_delegations
@@ -120,7 +123,7 @@ export class OneShotDeliveryGate {
              updated_at = ?
          WHERE delegation_id = ? AND callback_delivered = 0`,
       )
-      .run(updatedAt, updatedAt, delegationId);
+      .run(updatedAt, updatedAt, id);
     return Number(res.changes) > 0;
   }
 
@@ -133,7 +136,8 @@ export class OneShotDeliveryGate {
     delegationId: string,
     params: ReleaseDelegationDeliveryForRetryParams,
   ): boolean {
-    if (this.isClosed() || !delegationId.trim()) return false;
+    const id = delegationId.trim();
+    if (this.isClosed() || !id) return false;
     const updatedAt = params.updatedAt ?? new Date().toISOString();
     const res = this.db
       .prepare(
@@ -153,7 +157,7 @@ export class OneShotDeliveryGate {
         params.retryability ?? null,
         params.nextRetryAt ?? null,
         updatedAt,
-        delegationId,
+        id,
       );
     return Number(res.changes) > 0;
   }
@@ -168,7 +172,8 @@ export class OneShotDeliveryGate {
     delegationId: string,
     params: RecordDelegationDeliverySuccessParams,
   ): void {
-    if (this.isClosed() || !delegationId.trim()) return;
+    const id = delegationId.trim();
+    if (this.isClosed() || !id) return;
     const updatedAt = params.updatedAt ?? new Date().toISOString();
     const explicitDeliveredAt = params.deliveredAt ?? null;
     this.db
@@ -183,13 +188,7 @@ export class OneShotDeliveryGate {
              updated_at = ?
          WHERE delegation_id = ?`,
       )
-      .run(
-        Math.max(0, Math.floor(params.attempts)),
-        explicitDeliveredAt,
-        updatedAt,
-        updatedAt,
-        delegationId,
-      );
+      .run(Math.max(0, Math.floor(params.attempts)), explicitDeliveredAt, updatedAt, updatedAt, id);
   }
 
   claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {

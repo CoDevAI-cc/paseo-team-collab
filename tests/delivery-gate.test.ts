@@ -274,6 +274,255 @@ describe("OneShotDeliveryGate", () => {
         .listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 20 })
         .map((d) => d.delegationId),
     ).not.toContain("del_perm_1");
+
+    // Whitespace-padded delegationId is trimmed consistently across claim/release/succeed
+    seedDelegation(memA, "del_trim_1");
+    expect(memA.deliveryGate.claimDelegationDelivery("  del_trim_1  ", tClaim1)).toBe(true);
+    expect(memB.deliveryGate.claimDelegationDelivery("del_trim_1", tClaimDup)).toBe(false);
+    expect(
+      memA.deliveryGate.releaseDelegationDeliveryForRetry("  del_trim_1 ", {
+        attempts: 1,
+        lastError: "transient",
+        retryability: "retryable",
+        nextRetryAt: tNextRetry,
+        updatedAt: tRelease,
+      }),
+    ).toBe(true);
+    expect(memA.deliveryGate.claimDelegationDelivery("del_trim_1", tClaim2)).toBe(true);
+    memA.deliveryGate.recordDelegationDeliverySuccess("  del_trim_1  ", {
+      attempts: 2,
+      deliveredAt: tSucceed1,
+      updatedAt: tSucceed1,
+    });
+    expect(memA.getDelegation("del_trim_1")).toMatchObject({
+      callbackDelivered: true,
+      callbackDeliveredAt: tSucceed1,
+      callbackAttempts: 2,
+      callbackLastError: null,
+    });
+  });
+
+  it("enforces single-process in-flight mutex during concurrent retryPendingCallbacks", async () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-25T04:00:00.000Z");
+    vi.setSystemTime(baseMs);
+
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const sent: string[] = [];
+    let releaseSend!: () => void;
+    const sendDeferred = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    const paseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sent.push(`${agentId}:${text}`);
+            await sendDeferred;
+          },
+        }),
+      },
+    } as never;
+
+    let scheduler: BotScheduler | null = null;
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore: memA,
+      secretStore,
+      getHostId: () => "local",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@example.com",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore: memA,
+      botRuntime: runtime,
+      getHostId: () => "local",
+    });
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore: memA,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "local",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@example.com",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+    });
+    try {
+      seedDelegation(memA, "del_concurrent_1", {
+        updatedAt: new Date(baseMs).toISOString(),
+      });
+
+      const p1 = coordinator.retryPendingCallbacks(paseo, baseMs);
+      const p2 = coordinator.retryPendingCallbacks(paseo, baseMs);
+
+      // Flush microtasks until send is entered while deferred is still unresolved
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("del_concurrent_1");
+
+      releaseSend();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.retried + r2.retried).toBe(1);
+      expect(r1.delivered + r2.delivered).toBe(1);
+      expect(sent).toHaveLength(1);
+
+      const secondRound = await coordinator.retryPendingCallbacks(paseo, baseMs + 60_000);
+      expect(secondRound).toEqual({ retried: 0, delivered: 0 });
+      expect(sent).toHaveLength(1);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("releases claim on pre-send exception without aborting remaining candidates and never releases after successful send", async () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-25T05:00:00.000Z");
+    vi.setSystemTime(baseMs);
+
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const sent: string[] = [];
+    const paseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sent.push(`${agentId}:${text}`);
+          },
+        }),
+      },
+    } as never;
+
+    let scheduler: BotScheduler | null = null;
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore: memA,
+      secretStore,
+      getHostId: () => "local",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@example.com",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore: memA,
+      botRuntime: runtime,
+      getHostId: () => "local",
+    });
+    const fakeTaskService = {
+      setBotTaskTurnMutatedHook: () => {},
+      buildCallerPrLinkReminder: ({ delegation }: { delegation: { delegationId: string } }) => {
+        if (delegation.delegationId === "del_presend_throw") {
+          throw new Error("boom before send");
+        }
+        return null;
+      },
+    };
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore: memA,
+      botRuntime: runtime,
+      botTaskService: fakeTaskService as never,
+      getScheduler: () => scheduler,
+      getHostId: () => "local",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@example.com",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+    });
+    try {
+      // Case A: pre-send exception on candidate 1 releases its claim and still delivers candidate 2
+      seedDelegation(memA, "del_presend_throw", {
+        createdAt: new Date(baseMs).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+        completedAt: new Date(baseMs).toISOString(),
+      });
+      seedDelegation(memA, "del_presend_ok", {
+        createdAt: new Date(baseMs + 1).toISOString(),
+        updatedAt: new Date(baseMs + 1).toISOString(),
+        completedAt: new Date(baseMs + 1).toISOString(),
+      });
+
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const res = await coordinator.retryPendingCallbacks(paseo, baseMs + 10);
+        expect(res).toEqual({ retried: 2, delivered: 1 });
+
+        const failed = memA.getDelegation("del_presend_throw")!;
+        expect(failed.callbackDelivered).toBe(false);
+        expect(failed.callbackDeliveredAt).toBeNull();
+        expect(failed.callbackAttempts).toBe(1);
+        expect(failed.callbackRetryability).toBe("retryable");
+        expect(failed.callbackNextRetryAt).toBeTruthy();
+        expect(failed.callbackLastError).toContain("boom before send");
+
+        expect(memA.getDelegation("del_presend_ok")?.callbackDelivered).toBe(true);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toContain("del_presend_ok");
+
+        // Case B: post-send error after send already succeeded MUST NOT release claim
+        seedDelegation(memA, "del_postsend_throw", {
+          createdAt: new Date(baseMs + 2).toISOString(),
+          updatedAt: new Date(baseMs + 2).toISOString(),
+          completedAt: new Date(baseMs + 2).toISOString(),
+        });
+        const origSucceed = memA.deliveryGate.recordDelegationDeliverySuccess.bind(
+          memA.deliveryGate,
+        );
+        const succeedSpy = vi
+          .spyOn(memA.deliveryGate, "recordDelegationDeliverySuccess")
+          .mockImplementationOnce(() => {
+            throw new Error("sqlite write failed after send");
+          });
+        const releaseSpy = vi.spyOn(memA.deliveryGate, "releaseDelegationDeliveryForRetry");
+        releaseSpy.mockClear();
+
+        const resPost = await coordinator.retryPendingCallbacks(paseo, baseMs + 20);
+        expect(resPost).toEqual({ retried: 1, delivered: 1 });
+        expect(succeedSpy).toHaveBeenCalledTimes(1);
+        expect(releaseSpy).not.toHaveBeenCalled();
+        expect(memA.getDelegation("del_postsend_throw")?.callbackDelivered).toBe(true);
+        expect(memA.getDelegation("del_postsend_throw")?.callbackDeliveredAt).toBeTruthy();
+
+        succeedSpy.mockImplementation(origSucceed);
+        const resAfter = await coordinator.retryPendingCallbacks(paseo, baseMs + 30);
+        expect(resAfter).toEqual({ retried: 0, delivered: 0 });
+        expect(sent.filter((m) => m.includes("del_postsend_throw"))).toHaveLength(1);
+      } finally {
+        warnSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    } finally {
+      coordinator.dispose();
+    }
   });
 
   it("prevents duplicate callback delivery across process restart without in-memory Set", async () => {
