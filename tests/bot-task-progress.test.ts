@@ -10,8 +10,15 @@ import { BotTaskService } from "../server/bot-task-service.js";
 import {
   BOT_TASK_PROGRESS_MAX_TREE_ROWS,
   DEFAULT_BOT_GUARDRAILS,
+  compactBotTaskFailureReason,
+  compareBotTasksBySortMode,
+  compareChildTasksStable,
+  computeSupersededFailedLinkIndices,
   computeTaskProgress,
+  deduplicateBotTaskCompletedItems,
   formatAcceptanceCriteriaForPrompt,
+  formatBotTaskDurationCompact,
+  formatBotTaskShortTime,
   type BotDefinition,
   type ComputeTaskProgressNodeInput,
   type TeamMemberProfile,
@@ -671,5 +678,401 @@ describe("Batch 3b: three-part task progress model and unified rollup", () => {
       }),
     ).rejects.toThrow(/cycle/i);
     expect(threadProbed).toBe(false);
+  });
+
+  it("suppresses terminal and superseded failures, redacts failureReason, computes nextRunAt, sorts all 4 modes, and deduplicates completedItems", async () => {
+    // 1. Secret redaction & stack trace stripping
+    const redacted = compactBotTaskFailureReason(
+      "API failed with Bearer sk-test-1234567890abcdef\n  at runTask (/app/server.ts:42:10)\n  at main (/app/index.ts:1:1)",
+    );
+    expect(redacted).not.toContain("sk-test-1234567890abcdef");
+    expect(redacted).not.toContain("at runTask");
+    expect(redacted).toContain("API failed");
+
+    // 2. Superseded failure detection scopes by targetBotId and handles missing timestamps conservatively
+    const supersededIdx = computeSupersededFailedLinkIndices([
+      {
+        kind: "delegation",
+        targetBotId: "bot-a",
+        runtimeStatus: "failed",
+        timestampMs: Date.parse("2026-12-25T10:00:00.000Z"),
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-b",
+        runtimeStatus: "failed",
+        timestampMs: Date.parse("2026-12-25T10:01:00.000Z"),
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-a",
+        runtimeStatus: "completed",
+        timestampMs: Date.parse("2026-12-25T10:05:00.000Z"),
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-c",
+        runtimeStatus: "failed",
+        timestampMs: null,
+      },
+      {
+        kind: "delegation",
+        targetBotId: "bot-c",
+        runtimeStatus: "completed",
+        timestampMs: null,
+      },
+    ]);
+    expect(supersededIdx.has(0)).toBe(true); // bot-a later completed
+    expect(supersededIdx.has(1)).toBe(false); // bot-b never completed
+    expect(supersededIdx.has(3)).toBe(false); // both null timestamps -> keep active
+
+    // 3. computeTaskProgress suppresses failures on terminal tasks & superseded links
+    const doneWithFailedLink = computeTaskProgress({
+      task: {
+        taskId: "t_done",
+        status: "done",
+        executionSummary: {
+          links: [
+            {
+              kind: "delegation",
+              relation: "delegates",
+              targetId: "d1",
+              runtimeStatus: "failed",
+              pendingPermissions: 1,
+            },
+          ],
+        },
+      },
+      treeTasks: [
+        {
+          taskId: "c_done_fail",
+          parentTaskId: "t_done",
+          title: "Done child",
+          status: "done",
+          ownerBotId: "bot-a",
+          driftState: "needs_review",
+          executionSummary: { failedCount: 2 },
+        },
+      ],
+    });
+    expect(doneWithFailedLink.execution.delegationFailed).toBe(0);
+    expect(doneWithFailedLink.execution.pendingPermissions).toBe(0);
+    expect(doneWithFailedLink.subtree?.failed).toBe(0);
+    expect(doneWithFailedLink.subtree?.stuck).toBe(false);
+
+    const activeWithSuperseded = computeTaskProgress({
+      task: {
+        taskId: "t_active",
+        status: "in_progress",
+        executionSummary: {
+          links: [
+            {
+              kind: "delegation",
+              relation: "delegates",
+              targetId: "d_old",
+              runtimeStatus: "failed",
+              pendingPermissions: 0,
+              superseded: true,
+            },
+            {
+              kind: "delegation",
+              relation: "delegates",
+              targetId: "d_ok",
+              runtimeStatus: "completed",
+              pendingPermissions: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(activeWithSuperseded.execution.delegationFailed).toBe(0);
+
+    // 4. Time & duration formatting (same-day vs cross-day)
+    const nowLocal = new Date(2026, 11, 25, 14, 30, 0).getTime();
+    const sameDayIso = new Date(2026, 11, 25, 9, 5, 0).toISOString();
+    const prevDayIso = new Date(2026, 11, 24, 21, 15, 0).toISOString();
+    expect(formatBotTaskShortTime(sameDayIso, nowLocal)).toBe("09:05");
+    expect(formatBotTaskShortTime(prevDayIso, nowLocal)).toBe("12-24 21:15");
+    expect(formatBotTaskDurationCompact(30_000)).toBe("<1m");
+    expect(formatBotTaskDurationCompact(15 * 60_000)).toBe("15m");
+    expect(formatBotTaskDurationCompact(65 * 60_000)).toBe("1h 05m");
+    expect(formatBotTaskDurationCompact(120 * 60_000)).toBe("2h");
+
+    // 5. Sorting all 4 modes + stable child order
+    const items = [
+      {
+        taskId: "t_done",
+        status: "done" as const,
+        priority: "urgent" as const,
+        createdAt: "2026-12-25T10:00:00.000Z",
+        updatedAt: "2026-12-25T13:00:00.000Z",
+        executionSummary: { failedCount: 0 },
+      },
+      {
+        taskId: "t_pending",
+        status: "pending" as const,
+        priority: "high" as const,
+        createdAt: "2026-12-25T12:00:00.000Z",
+        updatedAt: "2026-12-25T12:00:00.000Z",
+        executionSummary: { failedCount: 0 },
+      },
+      {
+        taskId: "t_failed",
+        status: "in_progress" as const,
+        priority: "normal" as const,
+        createdAt: "2026-12-25T08:00:00.000Z",
+        updatedAt: "2026-12-25T11:00:00.000Z",
+        driftState: "needs_review" as const,
+        executionSummary: { failedCount: 1 },
+      },
+      {
+        taskId: "t_running",
+        status: "in_progress" as const,
+        priority: "low" as const,
+        createdAt: "2026-12-25T09:00:00.000Z",
+        updatedAt: "2026-12-25T12:30:00.000Z",
+        executionSummary: { failedCount: 0 },
+      },
+      {
+        taskId: "t_blocked",
+        status: "blocked" as const,
+        priority: "normal" as const,
+        createdAt: "2026-12-25T07:00:00.000Z",
+        updatedAt: "2026-12-25T10:30:00.000Z",
+        executionSummary: { failedCount: 0 },
+      },
+    ];
+    expect(
+      [...items].sort((a, b) => compareBotTasksBySortMode(a, b, "default")).map((t) => t.taskId),
+    ).toEqual(["t_blocked", "t_running", "t_failed", "t_pending", "t_done"]);
+    expect(
+      [...items].sort((a, b) => compareBotTasksBySortMode(a, b, "updated")).map((t) => t.taskId),
+    ).toEqual(["t_done", "t_running", "t_pending", "t_failed", "t_blocked"]);
+    expect(
+      [...items].sort((a, b) => compareBotTasksBySortMode(a, b, "created")).map((t) => t.taskId),
+    ).toEqual(["t_pending", "t_done", "t_running", "t_failed", "t_blocked"]);
+    expect(
+      [...items].sort((a, b) => compareBotTasksBySortMode(a, b, "priority")).map((t) => t.taskId),
+    ).toEqual(["t_done", "t_pending", "t_failed", "t_blocked", "t_running"]);
+
+    expect(
+      [
+        { taskId: "c_b", createdAt: "2026-12-25T10:00:00.000Z" },
+        { taskId: "c_a", createdAt: "2026-12-25T10:00:00.000Z" },
+        { taskId: "c_0", createdAt: "2026-12-25T09:00:00.000Z" },
+      ]
+        .sort(compareChildTasksStable)
+        .map((c) => c.taskId),
+    ).toEqual(["c_0", "c_a", "c_b"]);
+
+    // 6. Deduplicating redundant OPS · completed delegation items
+    const deduped = deduplicateBotTaskCompletedItems(
+      [
+        {
+          id: "d1",
+          source: "deliverable",
+          kind: "file",
+          label: "report.md",
+          ref: "docs/report.md",
+          taskId: "t_root",
+          agentId: "ag_1",
+          createdAt: "2026-12-25T10:00:00.000Z",
+        },
+        {
+          id: "del_dup_plain",
+          source: "delegation",
+          kind: "delegation",
+          label: "Ops · completed",
+          ref: "del_plain",
+          taskId: "t_root",
+          agentId: "ag_1",
+          createdAt: "2026-12-25T10:00:00.000Z",
+        },
+        {
+          id: "del_child_plain",
+          source: "delegation",
+          kind: "delegation",
+          label: "QA · completed",
+          ref: "del_child",
+          taskId: "t_child",
+          agentId: "ag_2",
+          createdAt: "2026-12-25T10:01:00.000Z",
+        },
+        {
+          id: "del_verdict_keep",
+          source: "delegation",
+          kind: "delegation",
+          label: "QA · approve",
+          ref: "del_verdict",
+          taskId: "t_child",
+          agentId: "ag_2",
+          createdAt: "2026-12-25T10:02:00.000Z",
+        },
+      ],
+      {
+        childTaskIds: new Set(["t_child"]),
+        deliverableAgentKeys: new Set(["t_root:ag_1"]),
+        tasksWithNonOpenspecDeliverable: new Set(["t_root"]),
+        delegationVerdictById: new Map([
+          ["del_plain", null],
+          ["del_child", null],
+          ["del_verdict", "approve"],
+        ]),
+      },
+    );
+    expect(deduped.map((i) => i.id)).toEqual(["d1", "del_verdict_keep"]);
+
+    // 7. End-to-end service: nextRunAt from cron schedule, superseded vs real failed child, child timestamps
+    const schedBot = makeTeamBot("bot-read", "Read Bot", "alice");
+    schedBot.schedules = [
+      {
+        id: "sched-daily",
+        name: "Daily Digest",
+        kind: "cron",
+        cronExpr: "0 9 * * *",
+        intervalMinutes: 1440,
+        timezone: "UTC",
+        prompt: "Run daily digest",
+        enabled: true,
+      },
+    ];
+    botStore.upsertBot(schedBot);
+    const parent = memoryStore.createTask({
+      taskId: "tsk_read_parent",
+      title: "Scheduled parent",
+      ownerBotId: schedBot.id,
+      requesterKind: "schedule",
+      requesterId: "sched-daily",
+      sourceScheduleId: "sched-daily",
+      status: "in_progress",
+      nowIso: "2026-12-25T08:00:00.000Z",
+    });
+    const childOk = memoryStore.createTask({
+      taskId: "tsk_read_child_ok",
+      parentTaskId: parent.taskId,
+      title: "Superseded child",
+      ownerBotId: schedBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${schedBot.id}`,
+      status: "in_progress",
+      nowIso: "2026-12-25T08:05:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_sup_1",
+      callerAgentId: "ag_bot-read",
+      callerWorkspaceId: null,
+      callerBotId: schedBot.id,
+      callerTaskId: parent.taskId,
+      callerTitle: "Parent",
+      botId: schedBot.id,
+      botName: schedBot.name,
+      botThreadId: "thr_r",
+      botAgentId: "ag_r",
+      actorMemberId: "alice",
+      taskSummary: "Try 1",
+      intent: "task",
+      mode: "auto",
+      status: "failed",
+      resultSummary: null,
+      callbackDelivered: true,
+      callbackLastError: "Timeout Bearer sk-secret-abcdef1234567890",
+      taskId: childOk.taskId,
+      createdAt: "2026-12-25T08:05:00.000Z",
+      updatedAt: "2026-12-25T08:06:00.000Z",
+      completedAt: "2026-12-25T08:06:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_sup_2",
+      callerAgentId: "ag_bot-read",
+      callerWorkspaceId: null,
+      callerBotId: schedBot.id,
+      callerTaskId: parent.taskId,
+      callerTitle: "Parent",
+      botId: schedBot.id,
+      botName: schedBot.name,
+      botThreadId: "thr_r",
+      botAgentId: "ag_r",
+      actorMemberId: "alice",
+      taskSummary: "Try 2",
+      intent: "task",
+      mode: "auto",
+      status: "completed",
+      resultSummary: null,
+      callbackDelivered: true,
+      taskId: childOk.taskId,
+      createdAt: "2026-12-25T08:10:00.000Z",
+      updatedAt: "2026-12-25T08:12:00.000Z",
+      completedAt: "2026-12-25T08:12:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: childOk.taskId,
+      kind: "delegation",
+      targetId: "del_sup_1",
+      relation: "delegates",
+      targetBotId: schedBot.id,
+    });
+    memoryStore.addTaskLink({
+      taskId: childOk.taskId,
+      kind: "delegation",
+      targetId: "del_sup_2",
+      relation: "delegates",
+      targetBotId: schedBot.id,
+    });
+
+    const childFail = memoryStore.createTask({
+      taskId: "tsk_read_child_fail",
+      parentTaskId: parent.taskId,
+      title: "Real fail child",
+      ownerBotId: schedBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${schedBot.id}`,
+      status: "in_progress",
+      nowIso: "2026-12-25T08:06:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_real_1",
+      callerAgentId: "ag_bot-read",
+      callerWorkspaceId: null,
+      callerBotId: schedBot.id,
+      callerTaskId: parent.taskId,
+      callerTitle: "Parent",
+      botId: schedBot.id,
+      botName: schedBot.name,
+      botThreadId: "thr_r",
+      botAgentId: "ag_r",
+      actorMemberId: "alice",
+      taskSummary: "Fail attempt",
+      intent: "task",
+      mode: "auto",
+      status: "failed",
+      resultSummary: null,
+      callbackDelivered: true,
+      callbackLastError: "HTTP 503 Bearer sk-secret-99999999999999",
+      taskId: childFail.taskId,
+      createdAt: "2026-12-25T08:06:00.000Z",
+      updatedAt: "2026-12-25T08:07:00.000Z",
+      completedAt: "2026-12-25T08:07:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: childFail.taskId,
+      kind: "delegation",
+      targetId: "del_real_1",
+      relation: "delegates",
+      targetBotId: schedBot.id,
+    });
+
+    const detail = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: parent.taskId,
+      nowMs: Date.parse("2026-12-25T08:30:00.000Z"),
+    });
+    expect(detail.detail?.task.nextRunAt).toBeTruthy();
+    const children = detail.detail!.childTasks;
+    expect(children.map((c) => c.taskId)).toEqual(["tsk_read_child_ok", "tsk_read_child_fail"]);
+    expect(children[0]!.failedCount).toBe(0);
+    expect(children[0]!.createdAt).toBe("2026-12-25T08:05:00.000Z");
+    expect(children[1]!.failedCount).toBe(1);
+    expect(children[1]!.failureReason).toContain("HTTP 503");
+    expect(children[1]!.failureReason).not.toContain("sk-secret-99999999999999");
   });
 });
