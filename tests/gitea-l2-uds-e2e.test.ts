@@ -2293,7 +2293,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(connectedNoLease.stderr).not.toContain("MISSING_SESSION_IPC");
     expect(connectedNoLease.stderr).toContain("POLL_ATTEMPTS_EXHAUSTED");
     expect(connectedNoLease.stderr).toContain(
-      "https://hub.ezcloud.test/team-bots/approvals?approvalId=appr_del_pending_1",
+      "https://hub.ezcloud.test/#/team-bots/approvals?approvalId=appr_del_pending_1",
     );
   });
 
