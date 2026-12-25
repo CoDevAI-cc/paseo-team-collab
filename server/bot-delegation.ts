@@ -16,6 +16,7 @@ import {
   parseSweepLiveAgentInfo,
   type SweepLiveAgentInfo,
 } from "./bot-sweep-helpers.js";
+import { isTurnStaleForRecord, resolveManagedThreadContext } from "./turn-routing.js";
 import {
   BotDelegationIntentSchema,
   BotDelegationThreadModeSchema,
@@ -36,7 +37,6 @@ import {
   parseAttachedBotRolesMetadata,
   parseAttachedBotsSyncNonce,
   parseBotReviewVerdict,
-  parseManagedBotMetadata,
   parseWorkspaceOwnerMetadata,
   resolveBotAutoAttachMode,
   resolveBotDefaultAttachmentRole,
@@ -745,11 +745,16 @@ export class BotDelegationCoordinator {
         currentChain: string[];
       }
     | { ok: false; reason: string } {
-    const meta = parseManagedBotMetadata(params.metadata);
-    const thread =
-      this.memoryStore.getThreadByAgentId(params.agentId) ??
-      (meta?.threadId ? this.memoryStore.getThread(meta.threadId) : null);
-    const botId = meta?.botId ?? thread?.botId ?? null;
+    const {
+      thread,
+      threadId: resolvedThreadId,
+      botId,
+    } = resolveManagedThreadContext({
+      agentId: params.agentId,
+      metadata: params.metadata,
+      getThreadByAgentId: (id) => this.memoryStore.getThreadByAgentId(id),
+      getThread: (id) => this.memoryStore.getThread(id),
+    });
     if (!botId) {
       return { ok: false, reason: "Unable to resolve managed caller bot identity." };
     }
@@ -765,7 +770,6 @@ export class BotDelegationCoordinator {
       ownedDel && this.isActiveDelegationStatus(ownedDel.status) ? ownedDel : null;
     const activeParentDel =
       activeOwnedDel ?? this.memoryStore.getOldestActiveDelegationByBotAgentId(params.agentId);
-    const resolvedThreadId = thread?.threadId ?? meta?.threadId ?? null;
     const pendingCtx = resolvedThreadId
       ? this.pendingOpenContextByThreadId.get(resolvedThreadId)
       : undefined;
@@ -3439,12 +3443,15 @@ export class BotDelegationCoordinator {
         // delegation turn started while an older turn's agent.turn.after was awaiting).
         return;
       }
-      if (typeof params.turnStartedAtMs === "number" && Number.isFinite(params.turnStartedAtMs)) {
-        const createdAtMs = Date.parse(oldest.createdAt);
-        if (Number.isFinite(createdAtMs) && params.turnStartedAtMs < createdAtMs) {
-          return;
-        }
-      } else {
+      if (
+        isTurnStaleForRecord({
+          turnStartedAtMs: params.turnStartedAtMs,
+          recordCreatedAt: oldest.createdAt,
+        })
+      ) {
+        return;
+      }
+      if (typeof params.turnStartedAtMs !== "number" || !Number.isFinite(params.turnStartedAtMs)) {
         // shortcut: after a plugin reload without turnOwner or turnStartedAtMs, fall back to
         // oldestActive; the pre-dispatch live running guard (B) prevents new delegations from
         // queuing behind an already-running turn.
