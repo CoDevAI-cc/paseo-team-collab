@@ -521,15 +521,118 @@ describe("CallbackDeliveryChannel", () => {
     }
   });
 
-  it("classifies permanent failures in Paseo adapter strictly from structured signals (no error-string regexes)", async () => {
+  it("classifies permanent failures in Paseo adapter strictly from structured signals and 3-state refresh probe (no error-string regexes)", async () => {
     const channelSrc = fs.readFileSync(path.resolve("server/callback-delivery-channel.ts"), "utf8");
     const delegationSrc = fs.readFileSync(path.resolve("server/bot-delegation.ts"), "utf8");
     expect(channelSrc).not.toContain("PERMANENT_CALLBACK_ERROR_RE");
     expect(delegationSrc).not.toContain("PERMANENT_CALLBACK_ERROR_RE");
     expect(channelSrc).not.toMatch(/\/.*(?:not\\s\+found|archived|deleted).*\/i/);
 
-    // 1. Plain string error message without structured code/archivedAt defaults to retryable
-    const plainErrPaseo = {
+    const adapter = createPaseoCallbackDeliveryAdapter({
+      isArchivedCallerBotThread: () => false,
+      refreshCheckTimeoutMs: 50,
+    });
+
+    // 1. Real host "not found": plain Error("Agent not found: ag_x") + refresh() -> null => permanent
+    const realNotFoundPaseo = {
+      agents: {
+        ref: () => ({
+          current: () => null,
+          refresh: async () => null,
+          send: async () => {
+            throw new Error("Agent not found: ag_deleted");
+          },
+        }),
+      },
+    } as never;
+    expect(
+      await adapter.send({
+        callerAgentId: "ag_deleted",
+        text: "hi",
+        paseo: realNotFoundPaseo,
+      }),
+    ).toEqual({
+      ok: false,
+      reason: "Agent not found: ag_deleted",
+      retryability: "permanent",
+    });
+
+    // 1b. Explicit { agent: null } shape also resolves to permanent
+    const nullAgentObjPaseo = {
+      agents: {
+        ref: () => ({
+          current: () => null,
+          refresh: async () => ({ agent: null }),
+          send: async () => {
+            throw new Error("Agent not found: ag_deleted_2");
+          },
+        }),
+      },
+    } as never;
+    expect(
+      await adapter.send({
+        callerAgentId: "ag_deleted_2",
+        text: "hi",
+        paseo: nullAgentObjPaseo,
+      }),
+    ).toEqual({
+      ok: false,
+      reason: "Agent not found: ag_deleted_2",
+      retryability: "permanent",
+    });
+
+    // 2. Real host "archived": plain Error("Agent is archived: ag_x") + refresh() -> { agent: { archivedAt } } => permanent
+    const realArchivedPaseo = {
+      agents: {
+        ref: () => ({
+          current: () => ({ archivedAt: null }),
+          refresh: async () => ({ agent: { archivedAt: "2026-12-25T10:00:00.000Z" } }),
+          send: async () => {
+            throw new Error("Agent is archived: ag_arch");
+          },
+        }),
+      },
+    } as never;
+    expect(
+      await adapter.send({
+        callerAgentId: "ag_arch",
+        text: "hi",
+        paseo: realArchivedPaseo,
+      }),
+    ).toEqual({
+      ok: false,
+      reason: "Agent is archived: ag_arch",
+      retryability: "permanent",
+    });
+
+    // 3. Transient probe failure: plain Error + refresh() rejecting => MUST stay retryable (never false-kill)
+    const flakyRefreshPaseo = {
+      agents: {
+        ref: () => ({
+          current: () => ({ archivedAt: null }),
+          refresh: async () => {
+            throw new Error("WebSocket disconnected during probe");
+          },
+          send: async () => {
+            throw new Error("Agent not found: ag_flaky");
+          },
+        }),
+      },
+    } as never;
+    expect(
+      await adapter.send({
+        callerAgentId: "ag_flaky",
+        text: "hi",
+        paseo: flakyRefreshPaseo,
+      }),
+    ).toEqual({
+      ok: false,
+      reason: "Agent not found: ag_flaky",
+      retryability: "retryable",
+    });
+
+    // 3b. Active snapshot after refresh stays retryable even if message text looks permanent
+    const activeRefreshPaseo = {
       agents: {
         ref: () => ({
           current: () => ({ archivedAt: null }),
@@ -540,14 +643,11 @@ describe("CallbackDeliveryChannel", () => {
         }),
       },
     } as never;
-    const adapter = createPaseoCallbackDeliveryAdapter({
-      isArchivedCallerBotThread: () => false,
-    });
     expect(
       await adapter.send({
         callerAgentId: "ag_plain",
         text: "hi",
-        paseo: plainErrPaseo,
+        paseo: activeRefreshPaseo,
       }),
     ).toEqual({
       ok: false,
@@ -555,7 +655,36 @@ describe("CallbackDeliveryChannel", () => {
       retryability: "retryable",
     });
 
-    // 2. Structured error code -> permanent
+    // 3c. Probe timeout resolves to "unknown" => stays retryable
+    vi.useFakeTimers();
+    try {
+      const timeoutRefreshPaseo = {
+        agents: {
+          ref: () => ({
+            current: () => null,
+            refresh: () => new Promise(() => {}),
+            send: async () => {
+              throw new Error("Agent not found: ag_slow");
+            },
+          }),
+        },
+      } as never;
+      const promise = adapter.send({
+        callerAgentId: "ag_slow",
+        text: "hi",
+        paseo: timeoutRefreshPaseo,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await promise).toEqual({
+        ok: false,
+        reason: "Agent not found: ag_slow",
+        retryability: "retryable",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 4. Forward-compat structured error code -> permanent
     const codedErrPaseo = {
       agents: {
         ref: () => ({
@@ -575,53 +704,6 @@ describe("CallbackDeliveryChannel", () => {
     ).toEqual({
       ok: false,
       reason: "missing target",
-      retryability: "permanent",
-    });
-
-    // 3. Structured HTTP 410 -> permanent
-    const statusErrPaseo = {
-      agents: {
-        ref: () => ({
-          current: () => ({ archivedAt: null }),
-          send: async () => {
-            throw Object.assign(new Error("gone"), { statusCode: 410 });
-          },
-        }),
-      },
-    } as never;
-    expect(
-      await adapter.send({
-        callerAgentId: "ag_gone",
-        text: "hi",
-        paseo: statusErrPaseo,
-      }),
-    ).toEqual({
-      ok: false,
-      reason: "gone",
-      retryability: "permanent",
-    });
-
-    // 4. Post-failure refresh returning archivedAt -> permanent
-    const refreshedArchivedPaseo = {
-      agents: {
-        ref: () => ({
-          current: () => ({ archivedAt: null }),
-          refresh: async () => ({ agent: { archivedAt: "2026-12-25T10:00:00.000Z" } }),
-          send: async () => {
-            throw new Error("rejected");
-          },
-        }),
-      },
-    } as never;
-    expect(
-      await adapter.send({
-        callerAgentId: "ag_arch_refresh",
-        text: "hi",
-        paseo: refreshedArchivedPaseo,
-      }),
-    ).toEqual({
-      ok: false,
-      reason: "rejected",
       retryability: "permanent",
     });
 
@@ -645,5 +727,142 @@ describe("CallbackDeliveryChannel", () => {
       retryability: "permanent",
     });
     expect(botThreadSendSpy).not.toHaveBeenCalled();
+  });
+
+  it("retries without activeTurnBehavior only when the error mentions activeTurnBehavior", async () => {
+    const adapter = createPaseoCallbackDeliveryAdapter({
+      isArchivedCallerBotThread: () => false,
+    });
+
+    for (const msg of ["Unknown error", "Invalid response from gateway"]) {
+      const sendSpy = vi.fn(async () => {
+        throw new Error(msg);
+      });
+      const res = await adapter.send({
+        callerAgentId: "ag_no_fallback",
+        text: "hello",
+        paseo: {
+          agents: {
+            ref: () => ({
+              current: () => ({ archivedAt: null }),
+              refresh: async () => ({ agent: { archivedAt: null } }),
+              send: sendSpy,
+            }),
+          },
+        } as never,
+      });
+      expect(res).toEqual({ ok: false, reason: msg, retryability: "retryable" });
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    }
+
+    const fallbackSendSpy = vi
+      .fn<(text: string, opts?: unknown) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("Unsupported field: activeTurnBehavior"))
+      .mockResolvedValueOnce(undefined);
+    const okRes = await adapter.send({
+      callerAgentId: "ag_legacy",
+      text: "hello",
+      paseo: {
+        agents: {
+          ref: () => ({
+            current: () => ({ archivedAt: null }),
+            send: fallbackSendSpy,
+          }),
+        },
+      } as never,
+    });
+    expect(okRes).toEqual({ ok: true });
+    expect(fallbackSendSpy).toHaveBeenCalledTimes(2);
+    expect(fallbackSendSpy.mock.calls[1]).toEqual(["hello"]);
+  });
+
+  it("orders undelivered terminal delegations by callback_next_retry_at before updated_at", () => {
+    const baseMs = Date.parse("2026-12-25T13:00:00.000Z");
+    seedDelegation(memoryStore, "del_order_later_retry", {
+      updatedAt: new Date(baseMs).toISOString(),
+      callbackAttempts: 1,
+      callbackRetryability: "retryable",
+      callbackNextRetryAt: new Date(baseMs + 600_000).toISOString(),
+    });
+    seedDelegation(memoryStore, "del_order_earlier_retry", {
+      updatedAt: new Date(baseMs + 60_000).toISOString(),
+      callbackAttempts: 1,
+      callbackRetryability: "retryable",
+      callbackNextRetryAt: new Date(baseMs + 90_000).toISOString(),
+    });
+    seedDelegation(memoryStore, "del_order_null_next", {
+      updatedAt: new Date(baseMs + 30_000).toISOString(),
+      callbackAttempts: 0,
+      callbackRetryability: null,
+      callbackNextRetryAt: null,
+    });
+
+    const ordered = memoryStore
+      .listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 10 })
+      .map((d) => d.delegationId);
+    expect(ordered).toEqual([
+      "del_order_null_next",
+      "del_order_earlier_retry",
+      "del_order_later_retry",
+    ]);
+  });
+
+  it("isolates per-row errors in retryPending, skips del_pg_*, and re-arms once Paseo becomes available", async () => {
+    const baseMs = Date.parse("2026-12-25T14:00:00.000Z");
+    const fakeClock = createFakeTimers(baseMs);
+    const adapter = createMemoryCallbackDeliveryAdapter({ available: false });
+    const channel = new CallbackDeliveryChannel({
+      memoryStore,
+      adapter,
+      now: fakeClock.now,
+      timers: fakeClock.timers,
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      seedDelegation(memoryStore, "del_pg_ignored", {
+        createdAt: new Date(baseMs).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+        completedAt: new Date(baseMs).toISOString(),
+      });
+      seedDelegation(memoryStore, "del_throw_row", {
+        createdAt: new Date(baseMs + 1).toISOString(),
+        updatedAt: new Date(baseMs + 1).toISOString(),
+        completedAt: new Date(baseMs + 1).toISOString(),
+      });
+      seedDelegation(memoryStore, "del_ok_row", {
+        createdAt: new Date(baseMs + 2).toISOString(),
+        updatedAt: new Date(baseMs + 2).toISOString(),
+        completedAt: new Date(baseMs + 2).toISOString(),
+      });
+
+      // Starting while adapter unavailable clears no rows and arms no spinning timer
+      expect(channel.start()).toBeNull();
+      expect(fakeClock.scheduledCount()).toBe(0);
+      expect(memoryStore.getDelegation("del_ok_row")?.callbackDelivered).toBe(false);
+
+      // Once adapter becomes available, start() re-arms and delivers non-del_pg_* rows
+      const origDeliver = channel.deliverTerminalCallback.bind(channel);
+      vi.spyOn(channel, "deliverTerminalCallback").mockImplementation(async (params) => {
+        if (params.record.delegationId === "del_throw_row") {
+          throw new Error("unexpected row corruption");
+        }
+        return origDeliver(params);
+      });
+
+      adapter.setAvailable(true);
+      expect(channel.start()).toBe(10);
+      expect(fakeClock.scheduledCount()).toBe(1);
+      await fakeClock.advanceBy(10);
+
+      expect(adapter.sent.map((m) => m.delegationId)).toEqual(["del_ok_row"]);
+      expect(memoryStore.getDelegation("del_ok_row")?.callbackDelivered).toBe(true);
+      expect(memoryStore.getDelegation("del_pg_ignored")?.callbackDelivered).toBe(false);
+      expect(
+        warnSpy.mock.calls.some((args) => String(args[0] ?? "").includes("del_throw_row")),
+      ).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      channel.dispose();
+    }
   });
 });

@@ -133,12 +133,7 @@ export interface DeliverTerminalCallbackParams {
 
 function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return (
-    msg.includes("activeTurnBehavior") ||
-    msg.includes("Unknown") ||
-    msg.includes("unsupported") ||
-    msg.includes("Invalid")
-  );
+  return msg.includes("activeTurnBehavior");
 }
 
 function extractStructuredErrorRetryability(err: unknown): CallbackRetryability | null {
@@ -160,26 +155,71 @@ function extractStructuredErrorRetryability(err: unknown): CallbackRetryability 
   return null;
 }
 
-async function isAgentArchivedAfterRefresh(
+type AgentTerminalProbeState = "archived" | "not_found" | "unknown";
+
+const REFRESH_PROBE_TIMEOUT = Symbol("refresh_probe_timeout");
+
+/**
+ * Three-state post-failure probe built on real `@getpaseo/client` semantics:
+ * - `fetchAgent` resolves `null` when daemon reports `{ agent: null, error: null }` -> `"not_found"`
+ * - `fetchAgent` resolves `{ agent: { archivedAt: string } }` -> `"archived"`
+ * - unavailable `refresh`, thrown/rejected error, or timeout -> `"unknown"` (stays retryable)
+ */
+async function probeAgentTerminalState(
   ref: { refresh?: () => Promise<{ agent?: { archivedAt?: string | null } | null } | null> },
   timeoutMs: number,
-): Promise<boolean> {
+): Promise<AgentTerminalProbeState> {
   if (typeof ref.refresh !== "function") {
-    return false;
+    return "unknown";
   }
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const refreshPromise = Promise.resolve(ref.refresh()).catch(() => null);
-    const timeoutPromise = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), Math.max(10, timeoutMs));
+    const timeoutPromise = new Promise<typeof REFRESH_PROBE_TIMEOUT>((resolve) => {
+      timer = setTimeout(() => resolve(REFRESH_PROBE_TIMEOUT), Math.max(10, timeoutMs));
     });
-    const refreshed = await Promise.race([refreshPromise, timeoutPromise]);
-    return Boolean(refreshed?.agent?.archivedAt);
+    const refreshed = await Promise.race([
+      Promise.resolve().then(() => ref.refresh!()),
+      timeoutPromise,
+    ]);
+    if (refreshed === REFRESH_PROBE_TIMEOUT) {
+      return "unknown";
+    }
+    if (refreshed === null || (typeof refreshed === "object" && refreshed.agent === null)) {
+      return "not_found";
+    }
+    if (refreshed && typeof refreshed === "object" && refreshed.agent?.archivedAt) {
+      return "archived";
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
     }
   }
+}
+
+async function classifyPaseoSendError(
+  err: unknown,
+  ref: { refresh?: () => Promise<{ agent?: { archivedAt?: string | null } | null } | null> },
+  refreshTimeoutMs: number,
+): Promise<CallbackSendResult> {
+  const reason = err instanceof Error ? err.message : String(err);
+  const structured = extractStructuredErrorRetryability(err);
+  if (structured) {
+    return {
+      ok: false,
+      reason: reason || "Unknown send error",
+      retryability: structured,
+    };
+  }
+  const probe = await probeAgentTerminalState(ref, refreshTimeoutMs);
+  return {
+    ok: false,
+    reason: reason || "Unknown send error",
+    retryability: probe === "archived" || probe === "not_found" ? "permanent" : "retryable",
+  };
 }
 
 export function buildDelegationCallbackMessage(
@@ -253,15 +293,14 @@ export function resolveCandidateNextRetryMs(
 /**
  * Production callback adapter backed by Paseo `agents.ref(...).send(...)`.
  *
- * Classifies permanent failures strictly from structured signals:
+ * Classifies permanent failures strictly from structured signals (no error-string regexes):
  * - archived/missing managed bot thread in `memoryStore`
- * - `archivedAt` on the agent snapshot (cached or bounded post-failure refresh)
- * - structured error `code` or HTTP `status` / `statusCode` (404 / 410)
- *
- * Note: Paseo `@getpaseo/client` `sendAgentMessage` currently throws plain
- * `new Error(payload.error)` without a structured code. We deliberately do not
- * parse free-form error strings with regexes here; unrecognized plain errors
- * default to `"retryable"` and converge after `MAX_CALLBACK_DELIVERY_ATTEMPTS`.
+ * - `archivedAt` on the cached agent snapshot
+ * - structured error `code` or HTTP `status` / `statusCode` (404 / 410) when present
+ * - bounded three-state post-failure `ref.refresh()` probe matching real Paseo SDK behavior:
+ *   `null` / `{ agent: null }` -> `"not_found"` (permanent),
+ *   `{ agent: { archivedAt } }` -> `"archived"` (permanent),
+ *   throw / timeout / active snapshot -> `"unknown"` (stays retryable)
  */
 export function createPaseoCallbackDeliveryAdapter(
   options: PaseoCallbackDeliveryAdapterOptions,
@@ -306,30 +345,10 @@ export function createPaseoCallbackDeliveryAdapter(
             await ref.send(request.text);
             return { ok: true };
           } catch (fallbackErr) {
-            const reason = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-            const structured = extractStructuredErrorRetryability(fallbackErr);
-            const retryability: CallbackRetryability =
-              structured ??
-              ((await isAgentArchivedAfterRefresh(ref, refreshTimeoutMs))
-                ? "permanent"
-                : "retryable");
-            return {
-              ok: false,
-              reason: reason || "Unknown send error",
-              retryability,
-            };
+            return classifyPaseoSendError(fallbackErr, ref, refreshTimeoutMs);
           }
         }
-        const reason = err instanceof Error ? err.message : String(err);
-        const structured = extractStructuredErrorRetryability(err);
-        const retryability: CallbackRetryability =
-          structured ??
-          ((await isAgentArchivedAfterRefresh(ref, refreshTimeoutMs)) ? "permanent" : "retryable");
-        return {
-          ok: false,
-          reason: reason || "Unknown send error",
-          retryability,
-        };
+        return classifyPaseoSendError(err, ref, refreshTimeoutMs);
       }
     },
   };
@@ -737,19 +756,26 @@ export class CallbackDeliveryChannel {
       if (dueMs > nowMs) {
         continue;
       }
-      const res = await this.deliverTerminalCallback({
-        record: del,
-        status: del.status,
-        verdict: del.verdict ?? null,
-        resultSummary: del.resultSummary,
-        nowIso,
-        paseo,
-      });
-      if (res.claimed) {
-        retried += 1;
-      }
-      if (res.delivered) {
-        delivered += 1;
+      try {
+        const res = await this.deliverTerminalCallback({
+          record: del,
+          status: del.status,
+          verdict: del.verdict ?? null,
+          resultSummary: del.resultSummary,
+          nowIso,
+          paseo,
+        });
+        if (res.claimed) {
+          retried += 1;
+        }
+        if (res.delivered) {
+          delivered += 1;
+        }
+      } catch (err) {
+        console.warn(
+          `[TeamCollab] Unexpected error retrying delegation callback (delegationId=${del.delegationId}):`,
+          err,
+        );
       }
     }
     if (!this.disposed && !this.timerSweepInFlight) {
