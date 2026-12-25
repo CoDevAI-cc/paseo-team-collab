@@ -438,7 +438,7 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 13 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column + v12 bot_emitted_pr_events table + v13 outbound ledger caller cols & indexes)
+      // Verify PRAGMA user_version = 16 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column + v12 bot_emitted_pr_events table + v13 outbound ledger caller cols & indexes + v16 discrete delegation state & observability columns)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
@@ -913,10 +913,18 @@ describe("BotStore and BotMemoryStore", () => {
       expect(links1).toHaveLength(1);
       expect(links1[0]?.lastTerminalAt).toBeUndefined();
       expect(
-        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:00:00.000Z"),
+        mem1.deliveryGate.claimTaskReconcileNudge(
+          "tsk_legacy_v6",
+          "fp_abc",
+          "2026-12-11T00:00:00.000Z",
+        ),
       ).toBe(true);
       expect(
-        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:01:00.000Z"),
+        mem1.deliveryGate.claimTaskReconcileNudge(
+          "tsk_legacy_v6",
+          "fp_abc",
+          "2026-12-11T00:01:00.000Z",
+        ),
       ).toBe(false);
       expect(
         mem1.markTaskLinksTerminalAt("agent", "ag_legacy_v6", "2026-12-10T05:00:00.000Z"),
@@ -1051,7 +1059,11 @@ describe("BotStore and BotMemoryStore", () => {
       expect(mem1.getTask("tsk_pr41_v7")?.lastReconcileFingerprint).toBeNull();
       expect(mem1.listTaskLinks("tsk_pr41_v7")[0]?.lastTerminalAt).toBeUndefined();
       expect(
-        mem1.claimTaskReconcileNudge("tsk_pr41_v7", "fp_v7_to_v8", "2026-12-20T00:00:00.000Z"),
+        mem1.deliveryGate.claimTaskReconcileNudge(
+          "tsk_pr41_v7",
+          "fp_v7_to_v8",
+          "2026-12-20T00:00:00.000Z",
+        ),
       ).toBe(true);
       expect(
         mem1.markTaskLinksTerminalAt("agent", "ag_pr41_child", "2026-12-19T08:10:00.000Z"),
@@ -1794,9 +1806,11 @@ describe("BotStore and BotMemoryStore", () => {
       expect(legacy?.taskSummary).toBe("Legacy v9 delegation");
       expect(legacy?.callbackAttempts).toBe(0);
       expect(legacy?.callbackLastError).toBeNull();
-      expect(mem1.claimDelegationDelivery("del_v9_keep", "2026-12-20T00:02:00.000Z")).toBe(true);
       expect(
-        mem1.releaseDelegationDeliveryForRetry("del_v9_keep", {
+        mem1.deliveryGate.claimDelegationDelivery("del_v9_keep", "2026-12-20T00:02:00.000Z"),
+      ).toBe(true);
+      expect(
+        mem1.deliveryGate.releaseDelegationDeliveryForRetry("del_v9_keep", {
           attempts: 1,
           lastError: "Transient timeout",
           updatedAt: "2026-12-20T00:02:01.000Z",
@@ -1966,7 +1980,7 @@ describe("BotStore and BotMemoryStore", () => {
 
       const t0 = "2026-12-21T10:00:00.000Z";
       expect(
-        mem1.claimEmittedPrEvent({
+        mem1.deliveryGate.claimEmittedPrEvent({
           prKey: "GIT.TEAM.LOCAL:Org/App#62",
           canonicalUrl: "https://git.team.local/Org/App/pulls/62",
           workspaceId: "ws_1",
@@ -1977,7 +1991,7 @@ describe("BotStore and BotMemoryStore", () => {
       ).toBe(true);
       expect(mem1.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
       expect(
-        mem1.claimEmittedPrEvent({
+        mem1.deliveryGate.claimEmittedPrEvent({
           prKey: "git.team.local:org/app#62",
           canonicalUrl: "https://git.team.local/Org/App/pulls/62",
           workspaceId: "ws_2",
@@ -1992,7 +2006,7 @@ describe("BotStore and BotMemoryStore", () => {
       const mem2 = new BotMemoryStore(new BotStore({ dataDir: dir }));
       expect(mem2.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
       expect(
-        mem2.claimEmittedPrEvent({
+        mem2.deliveryGate.claimEmittedPrEvent({
           prKey: "git.team.local:org/app#62",
           canonicalUrl: "https://git.team.local/Org/App/pulls/62",
           nowIso: "2027-01-10T00:00:00.000Z",
@@ -2001,7 +2015,7 @@ describe("BotStore and BotMemoryStore", () => {
 
       // 89 days later: still deduplicated
       expect(
-        mem2.claimEmittedPrEvent({
+        mem2.deliveryGate.claimEmittedPrEvent({
           prKey: "git.team.local:org/app#62",
           canonicalUrl: "https://git.team.local/Org/App/pulls/62",
           nowIso: new Date(Date.parse(t0) + 89 * 86_400_000).toISOString(),
@@ -2010,7 +2024,7 @@ describe("BotStore and BotMemoryStore", () => {
 
       // 91 days later: expired row is pruned automatically and can be reclaimed
       expect(
-        mem2.claimEmittedPrEvent({
+        mem2.deliveryGate.claimEmittedPrEvent({
           prKey: "git.team.local:org/app#62",
           canonicalUrl: "https://git.team.local/Org/App/pulls/62",
           nowIso: new Date(Date.parse(t0) + 91 * 86_400_000).toISOString(),
@@ -2741,7 +2755,7 @@ describe("BotStore and BotMemoryStore", () => {
       const mem1 = new BotMemoryStore(s);
       expect(mem1.hasEmittedPrEvent("git.team.local:org/app#64")).toBe(true);
       expect(
-        mem1.claimEmittedPrEvent({
+        mem1.deliveryGate.claimEmittedPrEvent({
           prKey: "git.team.local:org/app#64",
           canonicalUrl: "https://git.team.local/org/app/pulls/64",
           nowIso: "2026-12-21T13:00:00.000Z",
@@ -3402,12 +3416,14 @@ describe("BotStore and BotMemoryStore", () => {
       expect(mem2.getDelegation("del_v15_retry")?.syncFallback).toBe(true);
       expect(mem2.getDelegation("del_v15_retry")?.updatedAt).toBe("2026-12-20T00:05:00.000Z");
 
-      expect(mem2.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:00:00.000Z")).toBe(true);
+      expect(
+        mem2.deliveryGate.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:00:00.000Z"),
+      ).toBe(true);
       expect(mem2.getDelegation("del_v15_retry")?.callbackDeliveredAt).toBe(
         "2026-12-20T02:00:00.000Z",
       );
       expect(
-        mem2.releaseDelegationDeliveryForRetry("del_v15_retry", {
+        mem2.deliveryGate.releaseDelegationDeliveryForRetry("del_v15_retry", {
           attempts: 2,
           lastError: "socket closed",
           retryability: "retryable",
@@ -3421,8 +3437,10 @@ describe("BotStore and BotMemoryStore", () => {
       expect(released.callbackRetryability).toBe("retryable");
       expect(released.callbackNextRetryAt).toBe("2026-12-20T02:01:00.000Z");
 
-      expect(mem2.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:01:05.000Z")).toBe(true);
-      mem2.recordDelegationDeliverySuccess("del_v15_retry", {
+      expect(
+        mem2.deliveryGate.claimDelegationDelivery("del_v15_retry", "2026-12-20T02:01:05.000Z"),
+      ).toBe(true);
+      mem2.deliveryGate.recordDelegationDeliverySuccess("del_v15_retry", {
         attempts: 3,
         deliveredAt: "2026-12-20T02:01:06.000Z",
         updatedAt: "2026-12-20T02:01:06.000Z",

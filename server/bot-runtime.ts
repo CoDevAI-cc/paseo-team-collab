@@ -8310,7 +8310,7 @@ export class BotRuntime {
       );
       return;
     }
-    if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+    if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
       return;
     }
     const filesList = (params.changedFiles ?? []).slice(0, 8);
@@ -8477,7 +8477,7 @@ export class BotRuntime {
         );
         continue;
       }
-      if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+      if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
         continue;
       }
       const lines = [
@@ -8696,7 +8696,7 @@ export class BotRuntime {
             completedAt: nowIso,
             updatedAt: nowIso,
           });
-          this.memoryStore.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
+          this.memoryStore.deliveryGate.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
           this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
           recovered += 1;
           silent += 1;
@@ -8933,7 +8933,7 @@ export class BotRuntime {
     if (targetMemberIds.length === 0) {
       return { notified: false };
     }
-    if (!this.memoryStore.claimTriggerRunNotification(params.runId, nowIso)) {
+    if (!this.memoryStore.deliveryGate.claimTriggerRunNotification(params.runId, nowIso)) {
       return { notified: false };
     }
 

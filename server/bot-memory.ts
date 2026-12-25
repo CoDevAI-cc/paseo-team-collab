@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { formatKnowledgeIndexBlock } from "./bot-knowledge-access.js";
+import { OneShotDeliveryGate } from "./delivery-gate.js";
 import { settleResultText } from "../shared/result-settlement.js";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
@@ -146,16 +147,6 @@ export interface BotTriggerRunSettlementMeta {
   settlementStatus?: BotScheduleRunSettlementStatus | null;
   settledAt?: string | null;
   cooldownKey?: string | null;
-}
-
-export interface ClaimEmittedPrEventInput {
-  prKey: string;
-  canonicalUrl: string;
-  workspaceId?: string | null;
-  agentId?: string | null;
-  turnId?: string | null;
-  nowIso?: string;
-  retentionDays?: number;
 }
 
 export interface BotTrackedTriggerRunRow {
@@ -569,6 +560,7 @@ export const BOT_MEMORY_SCHEMA_VERSION = 16;
 
 export class BotMemoryStore {
   readonly dbPath: string;
+  readonly deliveryGate: OneShotDeliveryGate;
   private readonly db: DatabaseSync;
   private readonly botStore: BotStore;
   private ftsEnabled = false;
@@ -578,6 +570,7 @@ export class BotMemoryStore {
     this.botStore = botStore;
     this.dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     this.db = new DatabaseSync(this.dbPath);
+    this.deliveryGate = new OneShotDeliveryGate(this.db, () => this.closed);
 
     try {
       fs.chmodSync(this.dbPath, 0o600);
@@ -3632,19 +3625,6 @@ export class BotMemoryStore {
     return this.getBotDispatch(dispatchId);
   }
 
-  claimBotDispatchDelivery(dispatchId: string, nowIso?: string): boolean {
-    if (this.closed || !dispatchId.trim()) return false;
-    const updatedAt = nowIso?.trim() || new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_dispatches
-         SET callback_delivered = 1, updated_at = ?
-         WHERE dispatch_id = ? AND callback_delivered = 0`,
-      )
-      .run(updatedAt, dispatchId.trim());
-    return Number(res.changes ?? 0) > 0;
-  }
-
   createEvolutionProposal(
     proposal: Omit<
       BotEvolutionProposal,
@@ -4213,19 +4193,6 @@ export class BotMemoryStore {
         `UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ? AND settled_at IS NULL`,
       )
       .run(...args);
-    return Number(res.changes ?? 0) > 0;
-  }
-
-  claimTriggerRunNotification(runId: string, nowIso?: string): boolean {
-    if (this.closed || !runId.trim()) return false;
-    const claimedAt = nowIso?.trim() || new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_trigger_runs
-         SET notified_at = ?
-         WHERE run_id = ? AND notified_at IS NULL`,
-      )
-      .run(claimedAt, runId.trim());
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -4823,22 +4790,6 @@ export class BotMemoryStore {
       .run(status, delegationId.trim());
   }
 
-  claimDelegationTaskMilestoneNotification(
-    delegationId: string,
-    nextStatus: string,
-    updatedAt: string = new Date().toISOString(),
-  ): boolean {
-    if (this.closed || !delegationId.trim()) return false;
-    const res = this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET last_notified_task_status = ?, updated_at = ?
-         WHERE delegation_id = ? AND COALESCE(last_notified_task_status, '') != ?`,
-      )
-      .run(nextStatus, updatedAt, delegationId.trim(), nextStatus);
-    return Number(res.changes) > 0;
-  }
-
   touchActiveDelegationUpdatedAtByThread(
     threadId: string,
     updatedAt: string = new Date().toISOString(),
@@ -4901,83 +4852,6 @@ export class BotMemoryStore {
       )
       .run(delegationId.trim());
     return Number(res.changes) > 0;
-  }
-
-  claimDelegationDelivery(
-    delegationId: string,
-    updatedAt: string = new Date().toISOString(),
-  ): boolean {
-    if (this.closed) return false;
-    const res = this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET callback_delivered = 1,
-             callback_delivered_at = ?,
-             updated_at = ?
-         WHERE delegation_id = ? AND callback_delivered = 0`,
-      )
-      .run(updatedAt, updatedAt, delegationId);
-    return Number(res.changes) > 0;
-  }
-
-  releaseDelegationDeliveryForRetry(
-    delegationId: string,
-    params: {
-      attempts: number;
-      lastError: string;
-      retryability?: BotDelegationCallbackRetryability | null;
-      nextRetryAt?: string | null;
-      updatedAt?: string;
-    },
-  ): boolean {
-    if (this.closed) return false;
-    const updatedAt = params.updatedAt ?? new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET callback_delivered = 0,
-             callback_delivered_at = NULL,
-             callback_attempts = ?,
-             callback_last_error = ?,
-             callback_retryability = ?,
-             callback_next_retry_at = ?,
-             updated_at = ?
-         WHERE delegation_id = ? AND callback_delivered = 1`,
-      )
-      .run(
-        Math.max(0, Math.floor(params.attempts)),
-        params.lastError.slice(0, 500),
-        params.retryability ?? null,
-        params.nextRetryAt ?? null,
-        updatedAt,
-        delegationId,
-      );
-    return Number(res.changes) > 0;
-  }
-
-  recordDelegationDeliverySuccess(
-    delegationId: string,
-    params: {
-      attempts: number;
-      deliveredAt?: string;
-      updatedAt?: string;
-    },
-  ): void {
-    if (this.closed) return;
-    const updatedAt = params.updatedAt ?? new Date().toISOString();
-    const deliveredAt = params.deliveredAt ?? updatedAt;
-    this.db
-      .prepare(
-        `UPDATE bot_delegations
-         SET callback_attempts = ?,
-             callback_last_error = NULL,
-             callback_retryability = NULL,
-             callback_next_retry_at = NULL,
-             callback_delivered_at = ?,
-             updated_at = ?
-         WHERE delegation_id = ?`,
-      )
-      .run(Math.max(0, Math.floor(params.attempts)), deliveredAt, updatedAt, delegationId);
   }
 
   listUndeliveredTerminalDelegations(options?: {
@@ -5084,41 +4958,6 @@ export class BotMemoryStore {
       .prepare(`SELECT 1 FROM bot_emitted_pr_events WHERE pr_key = ? LIMIT 1`)
       .get(normalizedKey);
     return Boolean(row);
-  }
-
-  claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {
-    if (this.closed) return false;
-    const normalizedKey = input.prKey.trim().toLowerCase();
-    const normalizedUrl = input.canonicalUrl.trim();
-    if (!normalizedKey || !normalizedUrl) {
-      return false;
-    }
-    const parsedNowMs = input.nowIso ? Date.parse(input.nowIso) : Number.NaN;
-    const effectiveNowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now();
-    const createdAt = new Date(effectiveNowMs).toISOString();
-    const retentionDays = input.retentionDays ?? 90;
-
-    return this.runInImmediateTx(() => {
-      if (Number.isFinite(retentionDays) && retentionDays > 0) {
-        const cutoffIso = new Date(effectiveNowMs - retentionDays * 86_400_000).toISOString();
-        this.db.prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`).run(cutoffIso);
-      }
-      const res = this.db
-        .prepare(
-          `INSERT OR IGNORE INTO bot_emitted_pr_events (
-             pr_key, canonical_url, workspace_id, agent_id, turn_id, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          normalizedKey,
-          normalizedUrl,
-          input.workspaceId?.trim() || null,
-          input.agentId?.trim() || null,
-          input.turnId?.trim() || null,
-          createdAt,
-        );
-      return Number(res.changes ?? 0) > 0;
-    });
   }
 
   listPendingEvolutionProposalsForBots(
@@ -6993,21 +6832,6 @@ export class BotMemoryStore {
       .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
       .run(terminalAtIso.trim(), kind, targetId.trim());
     return Number(res.changes ?? 0);
-  }
-
-  claimTaskReconcileNudge(taskId: string, fingerprint: string, nowIso: string): boolean {
-    if (this.closed || !taskId.trim() || !fingerprint.trim()) return false;
-    const res = this.db
-      .prepare(
-        `UPDATE bot_tasks
-         SET last_reconcile_fingerprint = ?,
-             last_reconcile_nudged_at = ?
-         WHERE task_id = ?
-           AND status = 'in_progress'
-           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
-      )
-      .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
-    return Number(res.changes ?? 0) === 1;
   }
 
   appendTaskEvent(input: {

@@ -4669,7 +4669,7 @@ export default function contribute(
         } else if (artifacts.createdPrUrl && artifacts.createdPrKey) {
           let claimed = false;
           try {
-            claimed = botMemoryStore.claimEmittedPrEvent({
+            claimed = botMemoryStore.deliveryGate.claimEmittedPrEvent({
               prKey: artifacts.createdPrKey,
               canonicalUrl: artifacts.createdPrUrl,
               workspaceId: effectiveWorkspaceId ?? null,
