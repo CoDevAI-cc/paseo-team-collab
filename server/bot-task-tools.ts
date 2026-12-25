@@ -138,7 +138,13 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       "Create a structured task for multi-step, deliverable-producing, or delegated work. Do NOT use for single-turn Q&A.",
     input: z.object({
       title: z.string().trim().min(1).max(160),
-      summary: z.string().max(4000).optional(),
+      summary: z
+        .string()
+        .max(4000)
+        .optional()
+        .describe(
+          "Plain-language summary written for the user; keep technical details in deliverables.",
+        ),
       status: BotTaskStatusSchema.optional().default("pending"),
       priority: BotTaskPrioritySchema.optional().default("normal"),
       ownerBotId: BotIdSchema.optional(),
@@ -146,7 +152,13 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
-      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
+      acceptanceCriteria: z
+        .array(BotTaskAcceptanceCriterionInputSchema)
+        .max(20)
+        .optional()
+        .describe(
+          "User-facing checklist written in plain language; put technical details in deliverables.",
+        ),
     }),
     execute: async (input, context) => {
       try {
@@ -189,7 +201,13 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     input: z.object({
       taskId: BotTaskIdSchema,
       title: z.string().trim().min(1).max(160).optional(),
-      summary: z.string().max(4000).optional(),
+      summary: z
+        .string()
+        .max(4000)
+        .optional()
+        .describe(
+          "Plain-language summary written for the user; keep technical details in deliverables.",
+        ),
       status: BotTaskStatusSchema.optional(),
       priority: BotTaskPrioritySchema.optional(),
       ownerBotId: BotIdSchema.optional(),
@@ -198,8 +216,22 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
-      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
-      progressNote: z.string().trim().min(1).max(2000).optional(),
+      acceptanceCriteria: z
+        .array(BotTaskAcceptanceCriterionInputSchema)
+        .max(20)
+        .optional()
+        .describe(
+          "User-facing checklist written in plain language; put technical details in deliverables.",
+        ),
+      progressNote: z
+        .string()
+        .trim()
+        .min(1)
+        .max(2000)
+        .optional()
+        .describe(
+          "Brief plain-language update for the user; put logs, diffs, or technical details in deliverables.",
+        ),
       deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
       archiveLingeringAgents: z.boolean().optional().default(false),
     }),

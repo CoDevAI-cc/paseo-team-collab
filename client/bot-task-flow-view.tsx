@@ -7,6 +7,7 @@ import {
   computeTaskFlowCanvasLayout,
   formatTaskDurationCompact,
   isBotTaskActiveStatus,
+  isBotTaskTerminalStatus,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
@@ -51,7 +52,10 @@ export interface BotTaskFlowViewProps {
   onSelectAgent(agent: BotGraphTopologyAgentSummary): void;
 }
 
-function computeExecutionTotals(exec: BotTaskExecutionProgress | undefined): {
+function computeExecutionTotals(
+  exec: BotTaskExecutionProgress | undefined,
+  status?: BotTaskStatus,
+): {
   active: number;
   done: number;
   failed: number;
@@ -63,13 +67,14 @@ function computeExecutionTotals(exec: BotTaskExecutionProgress | undefined): {
   }
   const active = exec.agentActive + exec.delegationActive + exec.handoffActive;
   const done = exec.agentTerminal + exec.delegationSettled + exec.handoffSettled;
-  const failed = exec.agentFailed + exec.delegationFailed;
+  const isTerminal = status ? isBotTaskTerminalStatus(status) : false;
+  const failed = isTerminal ? 0 : exec.agentFailed + exec.delegationFailed;
   return {
     active,
     done,
     failed,
     total: active + done,
-    pendingPermissions: exec.pendingPermissions,
+    pendingPermissions: isTerminal ? 0 : exec.pendingPermissions,
   };
 }
 
@@ -434,7 +439,7 @@ export function BotTaskFlowView({
 
     const progress = rootNode?.progress ?? choice?.progress;
     const subtree = progress?.subtree;
-    const execTotals = computeExecutionTotals(progress?.execution);
+    const execTotals = computeExecutionTotals(progress?.execution, rootNode?.status);
     const collapsed = isRootCollapsed(rootTaskId);
 
     return (
@@ -531,9 +536,11 @@ export function BotTaskFlowView({
 
   const renderTaskCardContent = (task: BotGraphTaskFlowNode) => {
     const statusColor = getBotTaskStatusTone(task.status, theme);
-    const hasPendingPerm = task.mountedAgents.some((a) => a.pendingPermissions.length > 0);
-    const isDriftAlert = task.driftState === "needs_review";
-    const isPendingConfirm = task.driftState === "pending_confirm";
+    const isTerminal = isBotTaskTerminalStatus(task.status);
+    const hasPendingPerm =
+      !isTerminal && task.mountedAgents.some((a) => a.pendingPermissions.length > 0);
+    const isDriftAlert = !isTerminal && task.driftState === "needs_review";
+    const isPendingConfirm = !isTerminal && task.driftState === "pending_confirm";
     const pendingRollup = isSubtreePendingRollup(task);
 
     const executorKind: BotTaskExecutorKind = task.executorKind ?? "self";
@@ -546,7 +553,7 @@ export function BotTaskFlowView({
 
     const progress = task.progress;
     const subtree = progress?.subtree;
-    const execTotals = computeExecutionTotals(progress?.execution);
+    const execTotals = computeExecutionTotals(progress?.execution, task.status);
     const hasSubtree = Boolean(subtree && subtree.total > 0);
     const hasChecklist = Boolean(progress?.self && progress.self.acceptanceTotal > 0);
     const linkedThreads = task.linkedThreads ?? [];
@@ -899,8 +906,10 @@ export function BotTaskFlowView({
   };
 
   const renderTaskCardOuterBorder = (task: BotGraphTaskFlowNode): string => {
-    const isDriftAlert = task.driftState === "needs_review";
-    const hasPendingPerm = task.mountedAgents.some((a) => a.pendingPermissions.length > 0);
+    const isTerminal = isBotTaskTerminalStatus(task.status);
+    const isDriftAlert = !isTerminal && task.driftState === "needs_review";
+    const hasPendingPerm =
+      !isTerminal && task.mountedAgents.some((a) => a.pendingPermissions.length > 0);
     const isSelected = selectedTaskId === task.taskId;
     if (isSelected) {
       return theme.colors.accent;

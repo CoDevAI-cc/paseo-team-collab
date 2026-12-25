@@ -4081,11 +4081,15 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     await flushUi();
 
-    // Primary executor badge + secondary +Agent + depth-2 limit + Pending Rollup + cancelled chip + PR #69 R1 LOW generic blocker
+    // Primary executor badge + time chip + Pending Rollup + cancelled chip + PR #69 R1 LOW generic blocker
+    // Secondary executors and depth-limit stay tucked inside default-collapsed Technical Details
     const rootCard = findAllByTestIdUnique(panelRenderer.root, "bot-task-item-tsk_prog_root")[0]!;
     expect(collectText(rootCard)).toContain("bots.tasksExecutorBotToTarget");
-    expect(collectText(rootCard)).toContain("bots.tasksExecutorSecondaryAgent");
-    expect(findAllByTestIdUnique(rootCard, "bot-task-depth-limit-tsk_prog_root")).toHaveLength(1);
+    expect(collectText(rootCard)).not.toContain("bots.tasksExecutorSecondaryAgent");
+    expect(
+      rootCard.findAll((n) => n.props?.testID === "bot-task-depth-limit-tsk_prog_root"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(rootCard, "bot-task-time-tsk_prog_root")).toHaveLength(1);
     expect(findAllByTestIdUnique(rootCard, "bot-task-pending-rollup-tsk_prog_root")).toHaveLength(
       1,
     );
@@ -4145,16 +4149,54 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     expect(
       findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root"),
     ).toHaveLength(1);
+    // History and technical details are collapsed by default
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-detail-delegations-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer.root.findAll(
+        (n) => n.props?.testID === "bot-task-detail-reopens-tsk_prog_root",
+      ),
+    ).toHaveLength(0);
+    // Expand History -> shows prior delivery & reopen history
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-history-toggle-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
     expect(
       collectText(
-        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-completed-tsk_prog_root")[0]!,
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-history-tsk_prog_root")[0]!,
       ),
     ).toContain("bots.tasksPriorDeliveryBadge");
     expect(
-      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-reopens-tsk_prog_root"),
+    ).toHaveLength(1);
+    // Expand Technical details -> shows secondary executor, depth-limit, and delegation runs
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-tech-toggle-tsk_prog_root",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-tech-tsk_prog_root")[0]!,
+      ),
+    ).toContain("bots.tasksExecutorSecondaryAgent");
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-depth-limit-tsk_prog_root"),
     ).toHaveLength(1);
     expect(
-      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-reopens-tsk_prog_root"),
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-delegations-tsk_prog_root"),
     ).toHaveLength(1);
 
     // Writer can toggle checklist item and submit progress_note
@@ -5920,6 +5962,344 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       expect(
         findAllByTestIdUnique(panelRenderer.root, "bot-task-open-thread-tsk_unknown_thread"),
       ).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        panelRenderer.unmount();
+      });
+      reg.dispose();
+    }
+  });
+
+  it("supports sort switcher, hides superseded failures under History, highlights real failed child with reason, and keeps Tech Details collapsed", async () => {
+    const yesterdayIso = new Date(Date.now() - 26 * 60 * 60_000).toISOString();
+    const tenMinsAgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    const oneHourAgoIso = new Date(Date.now() - 60 * 60_000).toISOString();
+
+    const supersededTask = makeTask({
+      taskId: "tsk_ui_superseded",
+      title: "Recovered fixture sync",
+      status: "in_progress",
+      priority: "normal",
+      createdAt: yesterdayIso,
+      startedAt: yesterdayIso,
+      updatedAt: tenMinsAgoIso,
+      executionSummary: {
+        activeCount: 0,
+        terminalCount: 2,
+        failedCount: 0,
+        lastTerminalAt: tenMinsAgoIso,
+        links: [
+          {
+            linkId: "lnk_ui_sup_old",
+            kind: "delegation",
+            targetId: "del_ui_sup_old",
+            relation: "delegates",
+            targetBotId: SAMPLE_BOT_SUMMARY.bot.id,
+            workspaceId: null,
+            label: "Old attempt",
+            runtimeStatus: "failed",
+            pendingPermissions: 0,
+            failureReason: "Staging timeout",
+            superseded: true,
+          },
+        ],
+      },
+      driftState: "none",
+      progress: {
+        self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 2,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const realFailTask = makeTask({
+      taskId: "tsk_ui_real_fail",
+      title: "CDN warm-up broken",
+      status: "in_progress",
+      priority: "urgent",
+      createdAt: oneHourAgoIso,
+      startedAt: oneHourAgoIso,
+      updatedAt: oneHourAgoIso,
+      executionSummary: {
+        activeCount: 0,
+        terminalCount: 1,
+        failedCount: 1,
+        lastTerminalAt: oneHourAgoIso,
+        links: [
+          {
+            linkId: "lnk_ui_real_1",
+            kind: "delegation",
+            targetId: "del_ui_real_1",
+            relation: "delegates",
+            targetBotId: SAMPLE_BOT_SUMMARY.bot.id,
+            workspaceId: null,
+            label: "Warm up edge",
+            runtimeStatus: "failed",
+            pendingPermissions: 0,
+            failureReason: "HTTP 503 on eu-west-1",
+          },
+        ],
+      },
+      driftState: "needs_review",
+      progress: {
+        self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+        subtree: {
+          total: 1,
+          pending: 0,
+          inProgress: 1,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          failed: 1,
+          effectiveTotal: 1,
+          blockedReasons: [],
+          settled: false,
+          stuck: true,
+        },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 0,
+          agentFailed: 0,
+          delegationActive: 0,
+          delegationSettled: 1,
+          delegationFailed: 1,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const doneLegacyFailTask = makeTask({
+      taskId: "tsk_ui_done_legacy",
+      title: "Done with old failed link",
+      status: "done",
+      priority: "low",
+      createdAt: yesterdayIso,
+      updatedAt: yesterdayIso,
+      completedAt: yesterdayIso,
+      executionSummary: {
+        activeCount: 0,
+        terminalCount: 1,
+        failedCount: 1,
+        lastTerminalAt: yesterdayIso,
+        links: [],
+      },
+      progress: {
+        self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+        execution: {
+          agentActive: 0,
+          agentTerminal: 1,
+          agentFailed: 1,
+          delegationActive: 0,
+          delegationSettled: 0,
+          delegationFailed: 0,
+          handoffActive: 0,
+          handoffSettled: 0,
+          pendingPermissions: 0,
+        },
+      },
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "h_readability",
+        listBotTasks: async () => ({
+          hostId: "h_readability",
+          tasks: [doneLegacyFailTask, realFailTask, supersededTask],
+          counts: {
+            total: 3,
+            active: 2,
+            pending: 0,
+            inProgress: 2,
+            waiting: 0,
+            blocked: 0,
+            done: 1,
+            cancelled: 0,
+            driftAlert: 1,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        getBotTask: async (input) => {
+          if (input.taskId === supersededTask.taskId) {
+            return {
+              found: true,
+              canEdit: false,
+              detail: {
+                task: supersededTask,
+                events: [],
+                parentTask: null,
+                childTasks: [],
+                delegations: [],
+                outboundDelegations: [],
+                completedItems: [],
+              },
+            };
+          }
+          return {
+            found: true,
+            canEdit: false,
+            detail: {
+              task: realFailTask,
+              events: [],
+              parentTask: null,
+              childTasks: [
+                {
+                  taskId: "tsk_ui_real_child",
+                  title: "eu-west-1 probe",
+                  status: "in_progress",
+                  ownerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+                  driftState: "needs_review",
+                  createdAt: oneHourAgoIso,
+                  startedAt: oneHourAgoIso,
+                  updatedAt: oneHourAgoIso,
+                  failedCount: 1,
+                  failureReason: "HTTP 503 on eu-west-1",
+                },
+              ],
+              delegations: [],
+              outboundDelegations: [],
+              completedItems: [],
+            },
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit={false}
+          />,
+        );
+      });
+      await flushUi();
+
+      // Default sort hint visible & order: in_progress (supersededTask) -> failed (realFailTask) -> done
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-sort-bar")).toHaveLength(1);
+      expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-sort-hint")).toHaveLength(1);
+
+      const getCardOrder = () =>
+        panelRenderer.root
+          .findAll(
+            (n) =>
+              typeof n.props?.testID === "string" && n.props.testID.startsWith("bot-task-item-"),
+          )
+          .map((n) => n.props.testID as string);
+
+      expect(getCardOrder()).toEqual([
+        "bot-task-item-tsk_ui_superseded",
+        "bot-task-item-tsk_ui_real_fail",
+        "bot-task-item-tsk_ui_done_legacy",
+      ]);
+
+      // Terminal task never gets a red runtime badge
+      const doneCard = findAllByTestIdUnique(
+        panelRenderer.root,
+        "bot-task-item-tsk_ui_done_legacy",
+      )[0]!;
+      expect(
+        doneCard.findAll((n) => n.props?.testID === "bot-task-runtime-badge-tsk_ui_done_legacy"),
+      ).toHaveLength(0);
+
+      // Superseded task does NOT get a red runtime badge
+      const supCard = findAllByTestIdUnique(
+        panelRenderer.root,
+        "bot-task-item-tsk_ui_superseded",
+      )[0]!;
+      expect(
+        supCard.findAll((n) => n.props?.testID === "bot-task-runtime-badge-tsk_ui_superseded"),
+      ).toHaveLength(0);
+
+      // Switch sort to priority -> urgent (realFailTask) moves to top & default hint hides
+      await act(async () => {
+        findAllByTestIdUnique(panelRenderer.root, "bot-tasks-sort-priority")[0]!.props.onPress();
+      });
+      await flushUi();
+      expect(getCardOrder()[0]).toBe("bot-task-item-tsk_ui_real_fail");
+      expect(
+        panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-sort-hint"),
+      ).toHaveLength(0);
+
+      // Expand supersededTask -> History & Tech Details collapsed by default; expanding History reveals superseded failure
+      await act(async () => {
+        panelRenderer.root
+          .find(
+            (n) =>
+              n.type === Pressable && n.props?.testID === "bot-task-expand-btn-tsk_ui_superseded",
+          )
+          .props.onPress();
+      });
+      await flushUi();
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-tech-toggle-tsk_ui_superseded"),
+      ).toHaveLength(1);
+      expect(
+        panelRenderer.root.findAll(
+          (n) => n.props?.testID === "bot-task-detail-tech-tsk_ui_superseded",
+        ),
+      ).toHaveLength(0);
+      expect(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-history-toggle-tsk_ui_superseded"),
+      ).toHaveLength(1);
+      expect(
+        collectText(
+          findAllByTestIdUnique(
+            panelRenderer.root,
+            "bot-task-detail-history-tsk_ui_superseded",
+          )[0]!,
+        ),
+      ).not.toContain("Old attempt");
+      await act(async () => {
+        panelRenderer.root
+          .find(
+            (n) =>
+              n.type === Pressable &&
+              n.props?.testID === "bot-task-history-toggle-tsk_ui_superseded",
+          )
+          .props.onPress();
+      });
+      await flushUi();
+      const historyText = collectText(
+        findAllByTestIdUnique(panelRenderer.root, "bot-task-detail-history-tsk_ui_superseded")[0]!,
+      );
+      expect(historyText).toContain("Old attempt");
+      expect(historyText).toContain("bots.tasksFailureReasonPrefix");
+      expect(historyText).toContain("bots.tasksHistorySupersededTag");
+
+      // Expand realFailTask -> child row shows failure reason inline
+      await act(async () => {
+        panelRenderer.root
+          .find(
+            (n) =>
+              n.type === Pressable && n.props?.testID === "bot-task-expand-btn-tsk_ui_real_fail",
+          )
+          .props.onPress();
+      });
+      await flushUi();
+      expect(
+        collectText(
+          findAllByTestIdUnique(panelRenderer.root, "bot-task-child-failure-tsk_ui_real_child")[0]!,
+        ),
+      ).toContain("bots.tasksFailureReasonPrefix");
     } finally {
       await act(async () => {
         panelRenderer.unmount();

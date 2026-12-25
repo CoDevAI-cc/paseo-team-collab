@@ -6,6 +6,7 @@ import {
   BotTaskThreadBriefSchema,
 } from "./bots.js";
 import { BotTaskAutoDecisionSummarySchema, BotTaskDecisionSchema } from "./decision-proxy.js";
+import { redactSecrets } from "./turn-classifier.js";
 
 export const TEAM_COLLAB_TASK_ID_META_KEY = "team-collab.task-id" as const;
 export const TEAM_COLLAB_BOT_TASK_TIMELINE_KIND = "team-collab-bot-task-card" as const;
@@ -213,6 +214,8 @@ export type BotTaskListDirection = z.infer<typeof BotTaskListDirectionSchema>;
 export const BotTaskDelegationRunSchema = BotDelegationRecordSchema.extend({
   attemptIndex: z.number().int().positive(),
   durationMs: z.number().nonnegative().nullable().catch(null).default(null),
+  superseded: z.boolean().optional(),
+  failureReason: z.string().max(240).nullable().optional(),
 });
 export type BotTaskDelegationRun = z.infer<typeof BotTaskDelegationRunSchema>;
 
@@ -435,6 +438,12 @@ export const BotTaskExecutionLinkSummarySchema = z.object({
   label: z.string().nullable().default(null),
   runtimeStatus: BotTaskLinkRuntimeStatusSchema,
   pendingPermissions: z.number().int().nonnegative().default(0),
+  createdAt: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  lastActivityAt: z.string().nullable().optional(),
+  lastTerminalAt: z.string().nullable().optional(),
+  failureReason: z.string().max(240).nullable().optional(),
+  superseded: z.boolean().optional(),
 });
 export type BotTaskExecutionLinkSummary = z.infer<typeof BotTaskExecutionLinkSummarySchema>;
 
@@ -482,6 +491,7 @@ export const BotTaskRecordSchema = z.object({
   autoCreateSource: BotTaskAutoCreateSourceSchema.nullable().default(null),
   startedAt: z.string().nullable().default(null),
   completedAt: z.string().nullable().default(null),
+  nextRunAt: z.string().nullable().optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   dependsOn: z.array(BotTaskIdSchema).max(BOT_TASK_MAX_DEPENDS_ON).default([]),
@@ -520,6 +530,13 @@ export const BotTaskSiblingSummarySchema = z.object({
   status: BotTaskStatusSchema,
   ownerBotId: z.string(),
   driftState: BotTaskDriftStateSchema.catch("none").optional(),
+  createdAt: z.string().optional(),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  updatedAt: z.string().optional(),
+  nextRunAt: z.string().nullable().optional(),
+  failedCount: z.number().int().nonnegative().optional(),
+  failureReason: z.string().max(240).nullable().optional(),
 });
 export type BotTaskSiblingSummary = z.infer<typeof BotTaskSiblingSummarySchema>;
 
@@ -883,7 +900,7 @@ export interface ComputeTaskProgressParams {
       readonly links?: ReadonlyArray<
         Pick<
           BotTaskExecutionLinkSummary,
-          "kind" | "relation" | "targetId" | "runtimeStatus" | "pendingPermissions"
+          "kind" | "relation" | "targetId" | "runtimeStatus" | "pendingPermissions" | "superseded"
         >
       >;
     } | null;
@@ -928,6 +945,7 @@ export function computeTaskProgress(params: ComputeTaskProgressParams): BotTaskP
   let handoffSettled = 0;
   let pendingPermissions = 0;
 
+  const taskIsTerminal = isBotTaskTerminalStatus(params.task.status);
   const seenExecKeys = new Set<string>();
   const execLinks = params.task.executionSummary?.links ?? [];
   for (let i = 0; i < execLinks.length; i += 1) {
@@ -936,15 +954,17 @@ export function computeTaskProgress(params: ComputeTaskProgressParams): BotTaskP
     if (seenExecKeys.has(dedupKey)) continue;
     seenExecKeys.add(dedupKey);
     const rt = link.runtimeStatus;
-    if (isBotTaskActiveStatus(params.task.status)) {
+    if (!taskIsTerminal) {
       pendingPermissions += Math.max(0, link.pendingPermissions ?? 0);
     }
+    const countAsActiveFailure =
+      !taskIsTerminal && !link.superseded && isBotTaskLinkFailureRuntimeStatus(rt);
     if (link.kind === "delegation") {
       if (isBotTaskLinkActiveRuntimeStatus(rt)) {
         delegationActive += 1;
       } else if (isBotTaskLinkTerminalRuntimeStatus(rt)) {
         delegationSettled += 1;
-        if (isBotTaskLinkFailureRuntimeStatus(rt)) {
+        if (countAsActiveFailure) {
           delegationFailed += 1;
         }
       }
@@ -953,7 +973,7 @@ export function computeTaskProgress(params: ComputeTaskProgressParams): BotTaskP
         agentActive += 1;
       } else if (isBotTaskLinkTerminalRuntimeStatus(rt)) {
         agentTerminal += 1;
-        if (isBotTaskLinkFailureRuntimeStatus(rt)) {
+        if (countAsActiveFailure) {
           agentFailed += 1;
         }
       }
@@ -1047,7 +1067,10 @@ export function computeTaskProgress(params: ComputeTaskProgressParams): BotTaskP
       else if (child.status === "done") done += 1;
       else if (child.status === "cancelled") cancelled += 1;
 
-      if ((child.executionSummary?.failedCount ?? 0) > 0 || child.driftState === "needs_review") {
+      if (
+        !isBotTaskTerminalStatus(child.status) &&
+        ((child.executionSummary?.failedCount ?? 0) > 0 || child.driftState === "needs_review")
+      ) {
         failed += 1;
       }
       if (
@@ -1460,4 +1483,389 @@ export function filterLegacyDelegationsForThread(
     return [...runs];
   }
   return runs.filter((run) => run.callerThreadId === target || run.botThreadId === target);
+}
+
+/**
+ * Redacts secrets, drops stack trace frames, collapses whitespace, and truncates a
+ * failure reason so it is safe and concise for UI display.
+ */
+export function compactBotTaskFailureReason(
+  raw: string | null | undefined,
+  maxLen = 140,
+): string | null {
+  if (!raw) return null;
+  const redacted = redactSecrets(String(raw));
+  const lines = redacted
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^at\s+\S+/.test(line));
+  if (lines.length === 0) return null;
+  const first = lines[0]!.replace(/\s+/g, " ").trim();
+  if (!first) return null;
+  return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
+}
+
+export interface BotTaskExecLinkSupersedeInput {
+  readonly kind: BotTaskLinkKind;
+  readonly targetBotId?: string | null;
+  readonly targetId?: string | null;
+  readonly runtimeStatus: BotTaskLinkRuntimeStatus;
+  readonly timestampMs?: number | null;
+}
+
+function resolveExecLinkScopeKey(link: BotTaskExecLinkSupersedeInput): string {
+  const cleanTargetBotId = link.targetBotId?.trim() || "";
+  if (cleanTargetBotId) return `bot:${cleanTargetBotId}`;
+  const cleanTargetId = link.targetId?.trim() || "";
+  if (cleanTargetId) return `target:${link.kind}:${cleanTargetId}`;
+  return `kind:${link.kind}`;
+}
+
+function parseOptionalIsoMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function resolveExecLinkTimestampMs(input: {
+  lastTerminalAt?: string | null;
+  completedAt?: string | null;
+  lastActivityAt?: string | null;
+  updatedAt?: string | null;
+  createdAt?: string | null;
+}): number | null {
+  return (
+    parseOptionalIsoMs(input.lastTerminalAt) ??
+    parseOptionalIsoMs(input.completedAt) ??
+    parseOptionalIsoMs(input.lastActivityAt) ??
+    parseOptionalIsoMs(input.updatedAt) ??
+    parseOptionalIsoMs(input.createdAt)
+  );
+}
+
+/**
+ * Returns indices of failed execution links superseded by a later `completed` link
+ * for the same task and matching scope (`targetBotId` -> `targetId` -> `kind`).
+ * When either timestamp is absent, conservatively keeps the failure active.
+ */
+export function computeSupersededFailedLinkIndices(
+  links: readonly BotTaskExecLinkSupersedeInput[],
+): Set<number> {
+  const superseded = new Set<number>();
+  const latestSuccessByScope = new Map<string, { ms: number | null; index: number }>();
+
+  links.forEach((link, index) => {
+    if (link.runtimeStatus !== "completed") return;
+    const scopeKey = resolveExecLinkScopeKey(link);
+    const ms =
+      typeof link.timestampMs === "number" && Number.isFinite(link.timestampMs)
+        ? link.timestampMs
+        : null;
+    const prev = latestSuccessByScope.get(scopeKey);
+    if (
+      !prev ||
+      (ms !== null && (prev.ms === null || ms > prev.ms || (ms === prev.ms && index > prev.index)))
+    ) {
+      latestSuccessByScope.set(scopeKey, { ms, index });
+    }
+  });
+
+  links.forEach((link, index) => {
+    if (!isBotTaskLinkFailureRuntimeStatus(link.runtimeStatus)) return;
+    const scopeKey = resolveExecLinkScopeKey(link);
+    const bestSuccess = latestSuccessByScope.get(scopeKey);
+    if (!bestSuccess) return;
+    const failMs =
+      typeof link.timestampMs === "number" && Number.isFinite(link.timestampMs)
+        ? link.timestampMs
+        : null;
+    if (bestSuccess.ms === null || failMs === null) {
+      return;
+    }
+    if (bestSuccess.ms > failMs || (bestSuccess.ms === failMs && bestSuccess.index > index)) {
+      superseded.add(index);
+    }
+  });
+
+  return superseded;
+}
+
+/**
+ * Marks superseded failed delegation runs within a list belonging to the same task.
+ * Matches within the same `botId` target; requires a later `completed` run.
+ */
+export function markSupersededFailedDelegationRuns(
+  runs: readonly BotTaskDelegationRun[],
+): BotTaskDelegationRun[] {
+  const supersedeInputs: BotTaskExecLinkSupersedeInput[] = runs.map((run) => ({
+    kind: "delegation",
+    targetBotId: run.botId,
+    targetId: run.botAgentId,
+    runtimeStatus: run.status,
+    timestampMs: resolveExecLinkTimestampMs({
+      completedAt: run.completedAt,
+      updatedAt: run.updatedAt,
+      createdAt: run.createdAt,
+    }),
+  }));
+  const supersededIdx = computeSupersededFailedLinkIndices(supersedeInputs);
+  return runs.map((run, idx) => {
+    const isFailed = isBotTaskLinkFailureRuntimeStatus(run.status);
+    const failureReason = isFailed
+      ? compactBotTaskFailureReason(run.callbackLastError ?? run.resultSummary)
+      : null;
+    return {
+      ...run,
+      ...(supersededIdx.has(idx) ? { superseded: true } : {}),
+      ...(failureReason ? { failureReason } : {}),
+    };
+  });
+}
+
+/**
+ * Deduplicates completed items for a root task detail view:
+ * drops redundant delegation summary items that already belong to a listed child task
+ * or share a task+agent (or explicit reference) with a concrete deliverable.
+ */
+export function deduplicateBotTaskCompletedItems(
+  items: readonly BotTaskCompletedItem[],
+  options: {
+    readonly childTaskIds?: ReadonlySet<string>;
+    readonly deliverableAgentKeys?: ReadonlySet<string>;
+    readonly deliverableRefsText?: ReadonlyMap<string, string>;
+    readonly tasksWithNonOpenspecDeliverable?: ReadonlySet<string>;
+    readonly delegationVerdictById?: ReadonlyMap<string, string | null>;
+  },
+): BotTaskCompletedItem[] {
+  const seenKeys = new Set<string>();
+  const out: BotTaskCompletedItem[] = [];
+  items.forEach((item) => {
+    const dedupKey = `${item.source}:${item.taskId}:${item.ref}`;
+    if (seenKeys.has(dedupKey)) return;
+
+    if (item.source === "delegation") {
+      const refText = options.deliverableRefsText?.get(item.taskId) ?? "";
+      if (item.ref && refText.includes(item.ref)) {
+        return;
+      }
+      const verdict = options.delegationVerdictById?.get(item.ref) ?? null;
+      if (!verdict) {
+        if (options.childTaskIds?.has(item.taskId)) {
+          return;
+        }
+        if (item.agentId && options.deliverableAgentKeys?.has(`${item.taskId}:${item.agentId}`)) {
+          return;
+        }
+        if (options.tasksWithNonOpenspecDeliverable?.has(item.taskId)) {
+          return;
+        }
+      }
+    }
+
+    seenKeys.add(dedupKey);
+    out.push(item);
+  });
+  return out;
+}
+
+export const BotTaskSortModeSchema = z.enum(["default", "updated", "created", "priority"]);
+export type BotTaskSortMode = z.infer<typeof BotTaskSortModeSchema>;
+
+const BOT_TASK_SORT_PRIORITY_RANK: Readonly<Record<BotTaskPriority, number>> = {
+  urgent: 0,
+  high: 1,
+  normal: 2,
+  low: 3,
+};
+
+export interface BotTaskSortableInput {
+  readonly taskId: string;
+  readonly status: BotTaskStatus;
+  readonly priority: BotTaskPriority;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly driftState?: BotTaskDriftState;
+  readonly executionSummary: {
+    readonly failedCount?: number;
+    readonly links?: ReadonlyArray<Pick<BotTaskExecutionLinkSummary, "pendingPermissions">>;
+  };
+  readonly progress?: {
+    readonly subtree?: {
+      readonly failed?: number;
+    };
+  };
+}
+
+function compareIsoDesc(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  return b.localeCompare(a);
+}
+
+function compareIsoAsc(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return aMs - bMs;
+  }
+  return a.localeCompare(b);
+}
+
+/**
+ * Default sort bucket:
+ * 0 = Needs action (pending permission, blocked, waiting, or pending_confirm rollup)
+ * 1 = In progress (healthy active work)
+ * 2 = Active failure (non-terminal task with needs_review, active failedCount, or subtree failure)
+ * 3 = Pending (not yet started)
+ * 4 = Terminal (done / cancelled)
+ */
+export function getBotTaskDefaultSortBucket(task: BotTaskSortableInput): number {
+  if (isBotTaskTerminalStatus(task.status)) {
+    return 4;
+  }
+  const hasPerm = hasBotTaskPendingPermission({
+    status: task.status,
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 0,
+      failedCount: task.executionSummary.failedCount ?? 0,
+      lastTerminalAt: null,
+      links: (task.executionSummary.links ?? []).map((link) => ({
+        linkId: "",
+        kind: "agent" as const,
+        targetId: "",
+        relation: "executes" as const,
+        targetBotId: null,
+        workspaceId: null,
+        label: null,
+        runtimeStatus: "unknown" as const,
+        pendingPermissions: link.pendingPermissions ?? 0,
+      })),
+    },
+  });
+  if (
+    hasPerm ||
+    task.status === "blocked" ||
+    task.status === "waiting" ||
+    task.driftState === "pending_confirm"
+  ) {
+    return 0;
+  }
+  const hasActiveFailure =
+    task.driftState === "needs_review" ||
+    (task.executionSummary.failedCount ?? 0) > 0 ||
+    (task.progress?.subtree?.failed ?? 0) > 0;
+  if (hasActiveFailure) {
+    return 2;
+  }
+  if (task.status === "in_progress") {
+    return 1;
+  }
+  return 3;
+}
+
+export function compareBotTasksBySortMode(
+  a: BotTaskSortableInput,
+  b: BotTaskSortableInput,
+  mode: BotTaskSortMode = "default",
+): number {
+  if (mode === "updated") {
+    const uDiff = compareIsoDesc(a.updatedAt, b.updatedAt);
+    if (uDiff !== 0) return uDiff;
+    return a.taskId.localeCompare(b.taskId);
+  }
+  if (mode === "created") {
+    const cDiff = compareIsoDesc(a.createdAt, b.createdAt);
+    if (cDiff !== 0) return cDiff;
+    return a.taskId.localeCompare(b.taskId);
+  }
+  if (mode === "priority") {
+    const pDiff = BOT_TASK_SORT_PRIORITY_RANK[a.priority] - BOT_TASK_SORT_PRIORITY_RANK[b.priority];
+    if (pDiff !== 0) return pDiff;
+    const uDiff = compareIsoDesc(a.updatedAt, b.updatedAt);
+    if (uDiff !== 0) return uDiff;
+    return a.taskId.localeCompare(b.taskId);
+  }
+  const bucketDiff = getBotTaskDefaultSortBucket(a) - getBotTaskDefaultSortBucket(b);
+  if (bucketDiff !== 0) return bucketDiff;
+  if (getBotTaskDefaultSortBucket(a) !== 1) {
+    const pDiff = BOT_TASK_SORT_PRIORITY_RANK[a.priority] - BOT_TASK_SORT_PRIORITY_RANK[b.priority];
+    if (pDiff !== 0) return pDiff;
+  }
+  const uDiff = compareIsoDesc(a.updatedAt, b.updatedAt);
+  if (uDiff !== 0) return uDiff;
+  const cDiff = compareIsoDesc(a.createdAt, b.createdAt);
+  if (cDiff !== 0) return cDiff;
+  return a.taskId.localeCompare(b.taskId);
+}
+
+/**
+ * Stable child task ordering: creation order ascending, tie-broken by `taskId`.
+ */
+export function compareChildTasksStable(
+  a: { readonly taskId: string; readonly createdAt?: string | null },
+  b: { readonly taskId: string; readonly createdAt?: string | null },
+): number {
+  const aCreated = a.createdAt?.trim() ?? "";
+  const bCreated = b.createdAt?.trim() ?? "";
+  if (aCreated && bCreated) {
+    const diff = compareIsoAsc(aCreated, bCreated);
+    if (diff !== 0) return diff;
+  } else if (aCreated !== bCreated) {
+    return aCreated ? -1 : 1;
+  }
+  return a.taskId.localeCompare(b.taskId);
+}
+
+/**
+ * Formats an ISO timestamp as `HH:mm` when on the same local calendar day as `nowMs`,
+ * or `MM-DD HH:mm` when across days.
+ */
+export function formatBotTaskShortTime(
+  iso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const target = new Date(ms);
+  const now = new Date(nowMs);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  const hh = String(target.getHours()).padStart(2, "0");
+  const mm = String(target.getMinutes()).padStart(2, "0");
+  if (sameDay) {
+    return `${hh}:${mm}`;
+  }
+  const mo = String(target.getMonth() + 1).padStart(2, "0");
+  const da = String(target.getDate()).padStart(2, "0");
+  return `${mo}-${da} ${hh}:${mm}`;
+}
+
+/**
+ * Formats elapsed duration compactly for task headers and child rows:
+ * `<1m`, `Xm`, `Xh`, or `Xh YYm`.
+ */
+export function formatBotTaskDurationCompact(durationMs: number | null | undefined): string | null {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  const totalMinutes = Math.floor(durationMs / 60_000);
+  if (totalMinutes < 1) {
+    return "<1m";
+  }
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (mins === 0) {
+    return `${hours}h`;
+  }
+  return `${hours}h ${String(mins).padStart(2, "0")}m`;
 }

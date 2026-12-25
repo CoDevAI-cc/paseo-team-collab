@@ -2,8 +2,12 @@
 // Never put real hostnames, repository URLs, developer emails, paths, or tokens in this file.
 import {
   canMemberViewBot,
+  compareChildTasksStable,
   computeTaskFlowDagLayers,
+  deduplicateBotTaskCompletedItems,
   filterTopologyEdgesByHistoryToggle,
+  isBotTaskLinkFailureRuntimeStatus,
+  markSupersededFailedDelegationRuns,
   summarizeMemberBotLifecycle,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   type BotEvolutionProposal,
@@ -4564,6 +4568,7 @@ export const SHOWCASE_BOT_TASKS: BotTaskRecord[] = [
     autoCreateSource: "schedule",
     startedAt: agoIso(58),
     completedAt: null,
+    nextRunAt: agoIso(-120),
     createdAt: agoIso(60),
     updatedAt: agoIso(10),
     dependsOn: ["tsk_checkout_cutover", "tsk_jwks_rollover_audit"],
@@ -5603,6 +5608,442 @@ export const SHOWCASE_BOT_TASKS: BotTaskRecord[] = [
       },
     },
   },
+  // Readability Showcase A: Historical failure superseded by later completion (0 active failures)
+  {
+    taskId: "tsk_readability_superseded",
+    rootTaskId: "tsk_readability_superseded",
+    parentTaskId: null,
+    title: "Sync staging schema fixtures after retry recovery",
+    summary: "Initial schema sync timed out; retried and completed cleanly.",
+    status: "in_progress",
+    priority: "normal",
+    ownerBotId: "release-conductor",
+    ownerBotName: "Release Conductor",
+    requesterKind: "schedule",
+    requesterId: "morning-release-check",
+    sourceThreadId: "thr-conductor-schedule-check",
+    sourceThread: SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK,
+    linkedThreads: [SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK],
+    sourceAgentId: "ag-bot-conductor-sched",
+    sourceScheduleId: "morning-release-check",
+    sourceTriggerRunId: "run_morning_release_02",
+    openspecRef: null,
+    blockedReason: null,
+    acceptanceCriteria: [
+      {
+        id: "ac_0",
+        text: "Staging fixtures match release snapshot",
+        done: true,
+        doneAt: agoIso(40),
+        doneBy: "bot:qa-triage",
+      },
+      {
+        id: "ac_1",
+        text: "Confirm smoke test green on staging",
+        done: false,
+        doneAt: null,
+        doneBy: null,
+      },
+    ],
+    autoCreated: true,
+    autoCreateSource: "schedule",
+    startedAt: agoIso(25 * 60),
+    completedAt: null,
+    nextRunAt: agoIso(-180),
+    createdAt: agoIso(26 * 60),
+    updatedAt: agoIso(40),
+    dependsOn: [],
+    unmetDependencies: [],
+    links: [
+      {
+        linkId: "lnk_superseded_fail_1",
+        taskId: "tsk_readability_superseded",
+        kind: "delegation",
+        targetId: "del_superseded_fail_1",
+        hostId: "mac-studio-01",
+        workspaceId: "ws-release-checklist",
+        targetBotId: "qa-triage",
+        relation: "delegates",
+        label: "Initial fixture sync (failed)",
+        createdAt: agoIso(180),
+        runtimeStatus: "failed",
+        lastActivityAt: agoIso(175),
+        lastTerminalAt: agoIso(175),
+      },
+      {
+        linkId: "lnk_superseded_ok_2",
+        taskId: "tsk_readability_superseded",
+        kind: "delegation",
+        targetId: "del_superseded_ok_2",
+        hostId: "mac-studio-01",
+        workspaceId: "ws-release-checklist",
+        targetBotId: "qa-triage",
+        relation: "delegates",
+        label: "Retry fixture sync (completed)",
+        createdAt: agoIso(55),
+        runtimeStatus: "completed",
+        lastActivityAt: agoIso(40),
+        lastTerminalAt: agoIso(40),
+      },
+    ],
+    deliverables: [
+      {
+        deliverableId: "deliv_superseded_report",
+        taskId: "tsk_readability_superseded",
+        kind: "note",
+        label: "Staging fixture sync summary",
+        ref: "docs/staging-fixture-sync.md",
+        workspaceId: "ws-release-checklist",
+        agentId: "ag-bot-qa",
+        createdBy: "bot:qa-triage",
+        createdAt: agoIso(40),
+      },
+    ],
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 2,
+      failedCount: 0,
+      lastTerminalAt: agoIso(40),
+      links: [
+        {
+          linkId: "lnk_superseded_fail_1",
+          kind: "delegation",
+          targetId: "del_superseded_fail_1",
+          relation: "delegates",
+          targetBotId: "qa-triage",
+          workspaceId: "ws-release-checklist",
+          label: "Initial fixture sync",
+          runtimeStatus: "failed",
+          pendingPermissions: 0,
+          createdAt: agoIso(180),
+          lastTerminalAt: agoIso(175),
+          failureReason: "Staging API timed out after 30s",
+          superseded: true,
+        },
+        {
+          linkId: "lnk_superseded_ok_2",
+          kind: "delegation",
+          targetId: "del_superseded_ok_2",
+          relation: "delegates",
+          targetBotId: "qa-triage",
+          workspaceId: "ws-release-checklist",
+          label: "Retry fixture sync",
+          runtimeStatus: "completed",
+          pendingPermissions: 0,
+          createdAt: agoIso(55),
+          lastTerminalAt: agoIso(40),
+        },
+      ],
+    },
+    driftState: "none",
+    driftReason: null,
+    executorKind: "bot",
+    executorKinds: ["bot"],
+    executorTargetLabel: "QA Triage",
+    delegationRunCount: 2,
+    latestDelegationVerdict: "approve",
+    delegationDepth: 1,
+    delegationDepthLimitReached: false,
+    reopenCount: 0,
+    outboundGroupKind: "root",
+    rootTaskTitle: "Sync staging schema fixtures after retry recovery",
+    progress: {
+      self: {
+        acceptanceTotal: 2,
+        acceptanceDone: 1,
+        lastNote: {
+          at: agoIso(40),
+          by: "bot:qa-triage",
+          text: "Retry succeeded; staging fixtures now match snapshot.",
+        },
+      },
+      subtree: {
+        total: 1,
+        pending: 0,
+        inProgress: 0,
+        waiting: 0,
+        blocked: 0,
+        done: 1,
+        cancelled: 0,
+        failed: 0,
+        effectiveTotal: 1,
+        blockedReasons: [],
+        settled: true,
+        stuck: false,
+      },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 0,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 2,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    },
+  },
+  {
+    taskId: "tsk_readability_superseded_child",
+    rootTaskId: "tsk_readability_superseded",
+    parentTaskId: "tsk_readability_superseded",
+    title: "Verify staging table row counts",
+    summary: "Row count verification completed after retry.",
+    status: "done",
+    priority: "normal",
+    ownerBotId: "qa-triage",
+    ownerBotName: "QA Triage",
+    requesterKind: "bot",
+    requesterId: "bot:release-conductor",
+    sourceThreadId: "thr-conductor-schedule-check",
+    sourceThread: SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK,
+    linkedThreads: [SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK],
+    sourceAgentId: "ag-bot-conductor-sched",
+    sourceScheduleId: null,
+    sourceTriggerRunId: null,
+    openspecRef: null,
+    blockedReason: null,
+    acceptanceCriteria: [],
+    autoCreated: true,
+    autoCreateSource: "delegation",
+    startedAt: agoIso(55),
+    completedAt: agoIso(41),
+    createdAt: agoIso(60),
+    updatedAt: agoIso(41),
+    dependsOn: [],
+    unmetDependencies: [],
+    links: [],
+    deliverables: [],
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 1,
+      failedCount: 0,
+      lastTerminalAt: agoIso(41),
+      links: [],
+    },
+    driftState: "none",
+    driftReason: null,
+    executorKind: "self",
+    executorKinds: ["self"],
+    outboundGroupKind: "root",
+    rootTaskTitle: "Sync staging schema fixtures after retry recovery",
+    progress: {
+      self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 0,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 1,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    },
+  },
+  // Readability Showcase B: Unrecovered real failure (1 active failure, child red with reason)
+  {
+    taskId: "tsk_readability_real_fail",
+    rootTaskId: "tsk_readability_real_fail",
+    parentTaskId: null,
+    title: "Publish CDN cache warm-up report",
+    summary: "Edge warm-up script failed for eu-west-1 region.",
+    status: "in_progress",
+    priority: "urgent",
+    ownerBotId: "release-conductor",
+    ownerBotName: "Release Conductor",
+    requesterKind: "member",
+    requesterId: "alice",
+    sourceThreadId: "thr-conductor-schedule-check",
+    sourceThread: SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK,
+    linkedThreads: [SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK],
+    sourceAgentId: "ag-bot-conductor-sched",
+    sourceScheduleId: null,
+    sourceTriggerRunId: null,
+    openspecRef: null,
+    blockedReason: null,
+    acceptanceCriteria: [
+      {
+        id: "ac_0",
+        text: "All edge regions return 200 OK",
+        done: false,
+        doneAt: null,
+        doneBy: null,
+      },
+    ],
+    autoCreated: false,
+    autoCreateSource: null,
+    startedAt: agoIso(32),
+    completedAt: null,
+    createdAt: agoIso(35),
+    updatedAt: agoIso(8),
+    dependsOn: [],
+    unmetDependencies: [],
+    links: [
+      {
+        linkId: "lnk_real_fail_1",
+        taskId: "tsk_readability_real_fail",
+        kind: "delegation",
+        targetId: "del_real_fail_1",
+        hostId: "mac-studio-01",
+        workspaceId: "ws-release-checklist",
+        targetBotId: "qa-triage",
+        relation: "delegates",
+        label: "Warm up eu-west-1 edge cache",
+        createdAt: agoIso(20),
+        runtimeStatus: "failed",
+        lastActivityAt: agoIso(8),
+        lastTerminalAt: agoIso(8),
+      },
+    ],
+    deliverables: [],
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 1,
+      failedCount: 1,
+      lastTerminalAt: agoIso(8),
+      links: [
+        {
+          linkId: "lnk_real_fail_1",
+          kind: "delegation",
+          targetId: "del_real_fail_1",
+          relation: "delegates",
+          targetBotId: "qa-triage",
+          workspaceId: "ws-release-checklist",
+          label: "Warm up eu-west-1 edge cache",
+          runtimeStatus: "failed",
+          pendingPermissions: 0,
+          createdAt: agoIso(20),
+          lastTerminalAt: agoIso(8),
+          failureReason: "eu-west-1 health check returned HTTP 503",
+        },
+      ],
+    },
+    driftState: "needs_review",
+    driftReason: "execution_failed_or_closed",
+    executorKind: "bot",
+    executorKinds: ["bot"],
+    executorTargetLabel: "QA Triage",
+    delegationRunCount: 1,
+    latestDelegationVerdict: "revise",
+    delegationDepth: 1,
+    delegationDepthLimitReached: false,
+    reopenCount: 0,
+    outboundGroupKind: "root",
+    rootTaskTitle: "Publish CDN cache warm-up report",
+    progress: {
+      self: {
+        acceptanceTotal: 1,
+        acceptanceDone: 0,
+        lastNote: {
+          at: agoIso(8),
+          by: "bot:qa-triage",
+          text: "eu-west-1 warm-up failed; needs retry after origin recovery.",
+        },
+      },
+      subtree: {
+        total: 1,
+        pending: 0,
+        inProgress: 1,
+        waiting: 0,
+        blocked: 0,
+        done: 0,
+        cancelled: 0,
+        failed: 1,
+        effectiveTotal: 1,
+        blockedReasons: [],
+        settled: false,
+        stuck: true,
+      },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 0,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 1,
+        delegationFailed: 1,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    },
+  },
+  {
+    taskId: "tsk_readability_real_fail_child",
+    rootTaskId: "tsk_readability_real_fail",
+    parentTaskId: "tsk_readability_real_fail",
+    title: "Warm up eu-west-1 CDN edge nodes",
+    summary: "Edge probe hit HTTP 503 from staging origin.",
+    status: "in_progress",
+    priority: "urgent",
+    ownerBotId: "qa-triage",
+    ownerBotName: "QA Triage",
+    requesterKind: "bot",
+    requesterId: "bot:release-conductor",
+    sourceThreadId: "thr-conductor-schedule-check",
+    sourceThread: SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK,
+    linkedThreads: [SHOWCASE_THREAD_BRIEF_SCHEDULE_CHECK],
+    sourceAgentId: "ag-bot-conductor-sched",
+    sourceScheduleId: null,
+    sourceTriggerRunId: null,
+    openspecRef: null,
+    blockedReason: null,
+    acceptanceCriteria: [],
+    autoCreated: true,
+    autoCreateSource: "delegation",
+    startedAt: agoIso(20),
+    completedAt: null,
+    createdAt: agoIso(22),
+    updatedAt: agoIso(8),
+    dependsOn: [],
+    unmetDependencies: [],
+    links: [],
+    deliverables: [],
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 1,
+      failedCount: 1,
+      lastTerminalAt: agoIso(8),
+      links: [
+        {
+          linkId: "lnk_real_fail_child_1",
+          kind: "dispatch",
+          targetId: "dsp_eu_warmup_1",
+          relation: "executes",
+          targetBotId: null,
+          workspaceId: "ws-release-checklist",
+          label: "eu-west-1 probe",
+          runtimeStatus: "failed",
+          pendingPermissions: 0,
+          createdAt: agoIso(20),
+          lastTerminalAt: agoIso(8),
+          failureReason: "eu-west-1 health check returned HTTP 503",
+        },
+      ],
+    },
+    driftState: "needs_review",
+    driftReason: "execution_failed_or_closed",
+    executorKind: "agent",
+    executorKinds: ["agent"],
+    outboundGroupKind: "root",
+    rootTaskTitle: "Publish CDN cache warm-up report",
+    progress: {
+      self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
+      execution: {
+        agentActive: 0,
+        agentTerminal: 1,
+        agentFailed: 1,
+        delegationActive: 0,
+        delegationSettled: 0,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    },
+  },
 ];
 
 const SHOWCASE_INCOMING_DELEGATIONS_BY_TASK: Readonly<Record<string, BotTaskDelegationRun[]>> = {
@@ -5838,15 +6279,165 @@ const SHOWCASE_INCOMING_DELEGATIONS_BY_TASK: Readonly<Record<string, BotTaskDele
       durationMs: null,
     },
   ],
+  tsk_readability_superseded: [
+    {
+      delegationId: "del_superseded_fail_1",
+      callerAgentId: "ag-bot-conductor-sched",
+      callerWorkspaceId: "ws-release-checklist",
+      callerTitle: "Morning Release Check",
+      callerBotId: "release-conductor",
+      callerThreadId: "thr-conductor-schedule-check",
+      callerTaskId: "tsk_readability_superseded",
+      depth: 1,
+      delegationChain: ["release-conductor", "qa-triage"],
+      botId: "qa-triage",
+      botName: "QA Triage",
+      botThreadId: "thr-qa-main",
+      botAgentId: "ag-bot-qa",
+      actorMemberId: "alice",
+      taskSummary: "Sync staging schema fixtures (attempt 1).",
+      intent: "task",
+      mode: "auto",
+      status: "failed",
+      verdict: null,
+      resultSummary: "Staging API timed out after 30s",
+      callbackDelivered: true,
+      callbackAttempts: 1,
+      callbackLastError: "Staging API timed out after 30s",
+      lastNotifiedTaskStatus: "in_progress",
+      taskId: "tsk_readability_superseded",
+      createdAt: agoIso(180),
+      updatedAt: agoIso(175),
+      completedAt: agoIso(175),
+      attemptIndex: 1,
+      durationMs: 300_000,
+    },
+    {
+      delegationId: "del_superseded_ok_2",
+      callerAgentId: "ag-bot-conductor-sched",
+      callerWorkspaceId: "ws-release-checklist",
+      callerTitle: "Morning Release Check",
+      callerBotId: "release-conductor",
+      callerThreadId: "thr-conductor-schedule-check",
+      callerTaskId: "tsk_readability_superseded",
+      depth: 1,
+      delegationChain: ["release-conductor", "qa-triage"],
+      botId: "qa-triage",
+      botName: "QA Triage",
+      botThreadId: "thr-qa-main",
+      botAgentId: "ag-bot-qa",
+      actorMemberId: "alice",
+      taskSummary: "Sync staging schema fixtures (retry).",
+      intent: "task",
+      mode: "auto",
+      status: "completed",
+      verdict: null,
+      resultSummary: "Staging schema fixtures synced.",
+      callbackDelivered: true,
+      callbackAttempts: 1,
+      callbackLastError: null,
+      lastNotifiedTaskStatus: "done",
+      taskId: "tsk_readability_superseded",
+      createdAt: agoIso(55),
+      updatedAt: agoIso(40),
+      completedAt: agoIso(40),
+      attemptIndex: 2,
+      durationMs: 900_000,
+    },
+  ],
+  tsk_readability_superseded_child: [
+    {
+      delegationId: "del_superseded_child_ok_1",
+      callerAgentId: "ag-bot-conductor-sched",
+      callerWorkspaceId: "ws-release-checklist",
+      callerTitle: "Morning Release Check",
+      callerBotId: "release-conductor",
+      callerThreadId: "thr-conductor-schedule-check",
+      callerTaskId: "tsk_readability_superseded",
+      depth: 1,
+      delegationChain: ["release-conductor", "qa-triage"],
+      botId: "qa-triage",
+      botName: "QA Triage",
+      botThreadId: "thr-qa-main",
+      botAgentId: "ag-bot-qa",
+      actorMemberId: "alice",
+      taskSummary: "Verify staging table row counts.",
+      intent: "task",
+      mode: "auto",
+      status: "completed",
+      verdict: null,
+      resultSummary: "Row counts verified.",
+      callbackDelivered: true,
+      callbackAttempts: 1,
+      callbackLastError: null,
+      lastNotifiedTaskStatus: "done",
+      taskId: "tsk_readability_superseded_child",
+      createdAt: agoIso(55),
+      updatedAt: agoIso(41),
+      completedAt: agoIso(41),
+      attemptIndex: 1,
+      durationMs: 840_000,
+    },
+  ],
+  tsk_readability_real_fail: [
+    {
+      delegationId: "del_real_fail_1",
+      callerAgentId: "ag-bot-conductor-sched",
+      callerWorkspaceId: "ws-release-checklist",
+      callerTitle: "Morning Release Check",
+      callerBotId: "release-conductor",
+      callerThreadId: "thr-conductor-schedule-check",
+      callerTaskId: "tsk_readability_real_fail",
+      depth: 1,
+      delegationChain: ["release-conductor", "qa-triage"],
+      botId: "qa-triage",
+      botName: "QA Triage",
+      botThreadId: "thr-qa-main",
+      botAgentId: "ag-bot-qa",
+      actorMemberId: "alice",
+      taskSummary: "Warm up eu-west-1 CDN edge nodes.",
+      intent: "task",
+      mode: "auto",
+      status: "failed",
+      verdict: "revise",
+      resultSummary: "eu-west-1 health check returned HTTP 503",
+      callbackDelivered: true,
+      callbackAttempts: 1,
+      callbackLastError: "eu-west-1 health check returned HTTP 503",
+      lastNotifiedTaskStatus: "in_progress",
+      taskId: "tsk_readability_real_fail",
+      createdAt: agoIso(20),
+      updatedAt: agoIso(8),
+      completedAt: agoIso(8),
+      attemptIndex: 1,
+      durationMs: 720_000,
+    },
+  ],
 };
 
 function toSiblingSummary(task: BotTaskRecord): BotTaskSiblingSummary {
+  const activeFailLink =
+    task.executionSummary.failedCount > 0
+      ? task.executionSummary.links.find(
+          (l) =>
+            !l.superseded &&
+            isBotTaskLinkFailureRuntimeStatus(l.runtimeStatus) &&
+            Boolean(l.failureReason),
+        )
+      : undefined;
   return {
     taskId: task.taskId,
     title: task.title,
     status: task.status,
     ownerBotId: task.ownerBotId,
     driftState: task.driftState,
+    createdAt: task.createdAt,
+    startedAt: task.startedAt,
+    completedAt: task.completedAt,
+    updatedAt: task.updatedAt,
+    ...(task.nextRunAt ? { nextRunAt: task.nextRunAt } : {}),
+    failedCount: task.executionSummary.failedCount,
+    ...(activeFailLink?.failureReason ? { failureReason: activeFailLink.failureReason } : {}),
   };
 }
 
@@ -5975,16 +6566,23 @@ export function buildShowcaseBotTaskDetail(
   const parentTask = task.parentTaskId
     ? (allTasks.find((t) => t.taskId === task.parentTaskId) ?? null)
     : null;
-  const childTasks = allTasks.filter((t) => t.parentTaskId === task.taskId).map(toSiblingSummary);
-  const delegations = SHOWCASE_INCOMING_DELEGATIONS_BY_TASK[task.taskId] ?? [];
-  const outboundDelegations: BotTaskDelegationRun[] = [];
+  const childTasks = allTasks
+    .filter((t) => t.parentTaskId === task.taskId)
+    .map(toSiblingSummary)
+    .sort(compareChildTasksStable);
+  const childTaskIds = new Set(childTasks.map((c) => c.taskId));
+  const delegations = markSupersededFailedDelegationRuns(
+    SHOWCASE_INCOMING_DELEGATIONS_BY_TASK[task.taskId] ?? [],
+  );
+  const rawOutbound: BotTaskDelegationRun[] = [];
   for (const list of Object.values(SHOWCASE_INCOMING_DELEGATIONS_BY_TASK)) {
     for (const run of list) {
       if (run.callerTaskId === task.taskId) {
-        outboundDelegations.push(run);
+        rawOutbound.push(run);
       }
     }
   }
+  const outboundDelegations = markSupersededFailedDelegationRuns(rawOutbound);
 
   const events: BotTaskEvent[] = [
     {
@@ -6053,9 +6651,21 @@ export function buildShowcaseBotTaskDetail(
     reopenCutoff = agoIso(9);
   }
 
-  const completedItems: BotTaskCompletedItem[] = [];
+  const rawCompletedItems: BotTaskCompletedItem[] = [];
+  const deliverableAgentKeys = new Set<string>();
+  const deliverableRefsText = new Map<string, string>();
+  const tasksWithNonOpenspecDeliverable = new Set<string>();
+  const delegationVerdictById = new Map<string, string | null>();
   for (const d of task.deliverables) {
-    completedItems.push({
+    if (d.kind !== "openspec") {
+      tasksWithNonOpenspecDeliverable.add(d.taskId);
+    }
+    if (d.agentId) {
+      deliverableAgentKeys.add(`${d.taskId}:${d.agentId}`);
+    }
+    const prevText = deliverableRefsText.get(d.taskId) ?? "";
+    deliverableRefsText.set(d.taskId, `${prevText} ${d.ref} ${d.label}`.trim());
+    rawCompletedItems.push({
       id: `comp_deliv_${d.deliverableId}`,
       source: "deliverable",
       kind: d.kind,
@@ -6070,7 +6680,8 @@ export function buildShowcaseBotTaskDetail(
   }
   for (const run of [...delegations, ...outboundDelegations]) {
     if (run.status !== "completed") continue;
-    completedItems.push({
+    delegationVerdictById.set(run.delegationId, run.verdict ?? null);
+    rawCompletedItems.push({
       id: `comp_del_${run.delegationId}`,
       source: "delegation",
       kind: "delegation",
@@ -6084,11 +6695,11 @@ export function buildShowcaseBotTaskDetail(
     });
   }
   if (task.openspecRef) {
-    const alreadyExists = completedItems.some(
+    const alreadyExists = rawCompletedItems.some(
       (item) => item.kind === "openspec" && item.ref === task.openspecRef,
     );
     if (!alreadyExists) {
-      completedItems.push({
+      rawCompletedItems.push({
         id: `comp_spec_${task.taskId}`,
         source: "openspec",
         kind: "openspec",
@@ -6102,6 +6713,13 @@ export function buildShowcaseBotTaskDetail(
       });
     }
   }
+  const completedItems = deduplicateBotTaskCompletedItems(rawCompletedItems, {
+    childTaskIds,
+    deliverableAgentKeys,
+    deliverableRefsText,
+    tasksWithNonOpenspecDeliverable,
+    delegationVerdictById,
+  });
   completedItems.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   return {
