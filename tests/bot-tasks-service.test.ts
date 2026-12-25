@@ -855,16 +855,38 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     expect(delivs.some((d) => d.kind === "pr" && d.ref.includes("/pull/901"))).toBe(true);
 
     // 5. Cross-bot delegation spawning child task
-    const delOut = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
-      targetThreadId: "thr_sec_1",
-      targetAgentId: "ag_sec",
+    memoryStore.createDelegation({
       delegationId: "del_1",
+      callerAgentId: "ag_conductor",
+      callerWorkspaceId: null,
+      callerTitle: "Conductor",
+      callerBotId: teamBot.id,
+      callerThreadId: null,
+      callerTaskId: null,
+      depth: 0,
+      delegationChain: [teamBot.id],
+      botId: secBot.id,
+      botName: secBot.name,
+      botThreadId: "thr_sec_1",
+      botAgentId: "ag_sec",
       actorMemberId: "alice",
       taskSummary: "Run OWASP verification on PR #901",
-      requestedTaskId: scDisp.taskId,
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      completedAt: null,
+    });
+    const delOut = await taskService.ensureTaskForDelegation({
+      delegationId: "del_1",
+      targetBot: secBot,
+      taskRef: {
+        requestedTaskId: scDisp.taskId,
+      },
       paseo: fakePaseo as never,
     });
     expect(delOut.autoCreated).toBe(true);
@@ -875,10 +897,12 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     const hoOut = await taskService.ensureTaskForHandoff({
       bot: teamBot,
       sourceThreadId: thread.threadId,
-      workspaceId: "ws-1",
-      handoffId: "ho_1",
-      targetMemberId: "bob",
-      summary: "Please take over deployment verification",
+      handoff: {
+        workspaceId: "ws-1",
+        handoffId: "ho_1",
+        targetLabel: "bob",
+        summary: "Please take over deployment verification",
+      },
       paseo: fakePaseo as never,
     });
     expect(hoOut.autoCreated).toBe(true);
@@ -1975,16 +1999,38 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
 
     const freshPreallocated = "tsk_1122334455667788";
-    const freshOut = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
-      targetThreadId: "thr_del_tsk_fresh",
-      targetAgentId: "ag_sec_fresh",
+    memoryStore.createDelegation({
       delegationId: "del_pre_1",
+      callerAgentId: "ag_conductor",
+      callerWorkspaceId: null,
+      callerTitle: "Conductor",
+      callerBotId: teamBot.id,
+      callerThreadId: null,
+      callerTaskId: null,
+      depth: 0,
+      delegationChain: [teamBot.id],
+      botId: secBot.id,
+      botName: secBot.name,
+      botThreadId: "thr_del_tsk_fresh",
+      botAgentId: "ag_sec_fresh",
       actorMemberId: "alice",
       taskSummary: "Fresh preallocated task",
-      preallocatedTaskId: freshPreallocated,
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      completedAt: null,
+    });
+    const freshOut = await taskService.ensureTaskForDelegation({
+      delegationId: "del_pre_1",
+      targetBot: secBot,
+      taskRef: {
+        preallocatedTaskId: freshPreallocated,
+      },
       paseo: fakePaseo as never,
     });
     expect(freshOut.taskId).toBe(freshPreallocated);
@@ -1992,17 +2038,39 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     expect(memoryStore.getTask(freshPreallocated)?.ownerBotId).toBe(secBot.id);
 
     const childPreallocated = "tsk_8877665544332211";
-    const childOut = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
-      targetThreadId: "thr_del_tsk_child",
-      targetAgentId: "ag_sec_child",
+    memoryStore.createDelegation({
       delegationId: "del_pre_2",
+      callerAgentId: "ag_conductor",
+      callerWorkspaceId: null,
+      callerTitle: "Conductor",
+      callerBotId: teamBot.id,
+      callerThreadId: null,
+      callerTaskId: null,
+      depth: 0,
+      delegationChain: [teamBot.id],
+      botId: secBot.id,
+      botName: secBot.name,
+      botThreadId: "thr_del_tsk_child",
+      botAgentId: "ag_sec_child",
       actorMemberId: "alice",
       taskSummary: "Child preallocated task",
-      requestedTaskId: parent.taskId,
-      preallocatedTaskId: childPreallocated,
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      completedAt: null,
+    });
+    const childOut = await taskService.ensureTaskForDelegation({
+      delegationId: "del_pre_2",
+      targetBot: secBot,
+      taskRef: {
+        requestedTaskId: parent.taskId,
+        preallocatedTaskId: childPreallocated,
+      },
       paseo: fakePaseo as never,
     });
     expect(childOut.taskId).toBe(childPreallocated);
@@ -2215,9 +2283,6 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
     const res1 = await taskService.ensureTaskForDispatch({
       bot: teamBot,
-      sourceThreadId: null,
-      targetAgentId: "ag_reuse_pref",
-      workspaceId: "ws-d1",
       dispatchId: disp1.dispatchId,
       promptPreview: "Follow up on manual task",
     });
@@ -2268,9 +2333,6 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
     const res2 = await taskService.ensureTaskForDispatch({
       bot: teamBot,
-      sourceThreadId: null,
-      targetAgentId: "ag_reuse_auto",
-      workspaceId: "ws-d2",
       dispatchId: disp2.dispatchId,
       promptPreview: "Second dispatch",
     });
@@ -2312,9 +2374,6 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
     const res3 = await taskService.ensureTaskForDispatch({
       bot: teamBot,
-      sourceThreadId: null,
-      targetAgentId: "ag_no_reuse",
-      workspaceId: "ws-d3",
       dispatchId: disp3.dispatchId,
       promptPreview: "Brand new dispatch",
     });
@@ -5250,28 +5309,50 @@ describe("Batch 2: validateDelegationTaskRefs cross-bot depth/cycle guards & own
       expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
     }
 
-    // 5. ensureTaskForDelegation propagates isCallerInDelegationThread from callerThread kind
+    // 5. ensureTaskForDelegation propagates isCallerInDelegationThread from persisted callerThread kind
+    memoryStore.upsertThread({
+      threadId: "thr_del_caller",
+      botId: coordBot.id,
+      agentId: "ag_coord_del",
+      title: "Delegate · caller",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      kind: "delegation",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      lastActivityAt: "2026-12-22T00:00:00.000Z",
+    });
+    memoryStore.createDelegation({
+      delegationId: "del_prop_check",
+      callerAgentId: "ag_coord_del",
+      callerWorkspaceId: null,
+      callerTitle: "Delegate · caller",
+      callerBotId: coordBot.id,
+      callerThreadId: "thr_del_caller",
+      callerTaskId: null,
+      depth: 0,
+      delegationChain: [coordBot.id],
+      botId: ctoBot.id,
+      botName: ctoBot.name,
+      botThreadId: "thr_target_del",
+      botAgentId: "ag_target_del",
+      actorMemberId: "alice",
+      taskSummary: "Should fail cycle detection",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      completedAt: null,
+    });
     await expect(
       taskService.ensureTaskForDelegation({
-        callerBot: coordBot,
-        callerAgentId: "ag_coord_del",
-        targetBot: ctoBot,
-        targetThreadId: "thr_target_del",
-        targetAgentId: "ag_target_del",
         delegationId: "del_prop_check",
-        actorMemberId: "alice",
-        taskSummary: "Should fail cycle detection",
-        requestedParentTaskId: rootTask.taskId,
-        callerThread: {
-          threadId: "thr_del_caller",
-          botId: coordBot.id,
-          agentId: "ag_coord_del",
-          title: "Delegate · caller",
-          isPrimary: false,
-          createdByMemberId: "alice",
-          kind: "delegation",
-          createdAt: "2026-12-22T00:00:00.000Z",
-          lastActivityAt: "2026-12-22T00:00:00.000Z",
+        targetBot: ctoBot,
+        taskRef: {
+          requestedParentTaskId: rootTask.taskId,
         },
       }),
     ).rejects.toMatchObject({
@@ -8523,29 +8604,68 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
 
   it("derives concise delegation and caller-backfill task titles with explicit title priority and placeholder checks", async () => {
     const fakePaseo = { agents: { list: async () => ({ entries: [] }) } };
-    // 1. Explicit title (truncated at 60) wins for both downstream and caller-backfill tasks
-    const out1 = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
-      targetThreadId: "thr_del_concise_1",
-      targetAgentId: "ag_sec_concise_1",
-      delegationId: "del_concise_1",
-      actorMemberId: "alice",
-      title: `  显式\n${"x".repeat(70)}  `,
-      taskSummary: "Fallback task summary",
-      callerThreadId: "thr_caller_placeholder",
-      callerThread: {
-        threadId: "thr_caller_placeholder",
+    const seedDel = (params: {
+      delegationId: string;
+      callerThreadId: string;
+      callerThreadTitle: string;
+      targetThreadId: string;
+      targetAgentId: string;
+      taskSummary: string;
+    }) => {
+      memoryStore.upsertThread({
+        threadId: params.callerThreadId,
         botId: teamBot.id,
         agentId: "ag_conductor",
-        title: `${teamBot.name} · #1`,
+        title: params.callerThreadTitle,
         isPrimary: false,
         createdByMemberId: "alice",
         createdAt: "2026-12-23T00:00:00.000Z",
         lastActivityAt: "2026-12-23T00:00:00.000Z",
+      });
+      memoryStore.createDelegation({
+        delegationId: params.delegationId,
+        callerAgentId: "ag_conductor",
+        callerWorkspaceId: null,
+        callerTitle: params.callerThreadTitle,
+        callerBotId: teamBot.id,
+        callerThreadId: params.callerThreadId,
+        callerTaskId: null,
+        depth: 0,
+        delegationChain: [teamBot.id],
+        botId: secBot.id,
+        botName: secBot.name,
+        botThreadId: params.targetThreadId,
+        botAgentId: params.targetAgentId,
+        actorMemberId: "alice",
+        taskSummary: params.taskSummary,
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: "2026-12-23T00:00:00.000Z",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        completedAt: null,
+      });
+    };
+
+    // 1. Explicit title (truncated at 60) wins for both downstream and caller-backfill tasks
+    seedDel({
+      delegationId: "del_concise_1",
+      callerThreadId: "thr_caller_placeholder",
+      callerThreadTitle: `${teamBot.name} · #1`,
+      targetThreadId: "thr_del_concise_1",
+      targetAgentId: "ag_sec_concise_1",
+      taskSummary: "Fallback task summary",
+    });
+    const out1 = await taskService.ensureTaskForDelegation({
+      delegationId: "del_concise_1",
+      targetBot: secBot,
+      taskContent: {
+        title: `  显式\n${"x".repeat(70)}  `,
       },
-      backfillCallerTask: true,
+      callerBackfill: { enabled: true },
       paseo: fakePaseo as never,
     });
     const expected60 = `显式 ${"x".repeat(56)}…`;
@@ -8553,28 +8673,21 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(memoryStore.getTask(out1.callerTaskId!)?.title).toBe(expected60);
 
     // 2. Derived title (<= 40 code points) when explicit title omitted & caller thread is Delegate · / Auto ·
-    const out2 = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
+    seedDel({
+      delegationId: "del_concise_2",
+      callerThreadId: "thr_caller_del_prefix",
+      callerThreadTitle: "Delegate · Lead · Old",
       targetThreadId: "thr_del_concise_2",
       targetAgentId: "ag_sec_concise_2",
-      delegationId: "del_concise_2",
-      actorMemberId: "alice",
       taskSummary: "Fallback summary",
-      rawTask: "---\n## [P1] 排查 `bot-delegation.ts` 超时问题。\n细节",
-      callerThreadId: "thr_caller_del_prefix",
-      callerThread: {
-        threadId: "thr_caller_del_prefix",
-        botId: teamBot.id,
-        agentId: "ag_conductor",
-        title: "Delegate · Lead · Old",
-        isPrimary: false,
-        createdByMemberId: "alice",
-        createdAt: "2026-12-23T00:00:00.000Z",
-        lastActivityAt: "2026-12-23T00:00:00.000Z",
+    });
+    const out2 = await taskService.ensureTaskForDelegation({
+      delegationId: "del_concise_2",
+      targetBot: secBot,
+      taskContent: {
+        rawTask: "---\n## [P1] 排查 `bot-delegation.ts` 超时问题。\n细节",
       },
-      backfillCallerTask: true,
+      callerBackfill: { enabled: true },
       paseo: fakePaseo as never,
     });
     expect(out2.task.title).toBe("P1 排查 bot-delegation.ts 超时问题");
@@ -8584,31 +8697,186 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
 
     // 3. Truncates derived task titles at 40 code points and preserves non-placeholder caller thread title
     const longTaskText = "Fix all failing integration tests across the entire distributed runner";
-    const out3 = await taskService.ensureTaskForDelegation({
-      callerBot: teamBot,
-      callerAgentId: "ag_conductor",
-      targetBot: secBot,
+    seedDel({
+      delegationId: "del_concise_3",
+      callerThreadId: "thr_caller_named",
+      callerThreadTitle: "Release Readiness",
       targetThreadId: "thr_del_concise_3",
       targetAgentId: "ag_sec_concise_3",
-      delegationId: "del_concise_3",
-      actorMemberId: "alice",
       taskSummary: longTaskText,
-      callerThreadId: "thr_caller_named",
-      callerThread: {
-        threadId: "thr_caller_named",
-        botId: teamBot.id,
-        agentId: "ag_conductor",
-        title: "Release Readiness",
-        isPrimary: false,
-        createdByMemberId: "alice",
-        createdAt: "2026-12-23T00:00:00.000Z",
-        lastActivityAt: "2026-12-23T00:00:00.000Z",
-      },
-      backfillCallerTask: true,
+    });
+    const out3 = await taskService.ensureTaskForDelegation({
+      delegationId: "del_concise_3",
+      targetBot: secBot,
+      callerBackfill: { enabled: true },
       paseo: fakePaseo as never,
     });
     expect(Array.from(out3.task.title)).toHaveLength(40);
     expect(out3.task.title.endsWith("…")).toBe(true);
     expect(memoryStore.getTask(out3.callerTaskId!)?.title).toBe("Release Readiness");
+  });
+
+  it("enforces narrowed ensureTaskFor* lookups, explicit missing-record errors, hook notifications, and handoff reuse", async () => {
+    const fakePaseo = { agents: { list: async () => ({ entries: [] }) } };
+
+    // 1. Missing dispatchId / delegationId fail explicitly
+    await expect(
+      taskService.ensureTaskForDispatch({
+        bot: teamBot,
+        dispatchId: "dsp_missing",
+        promptPreview: "Should fail",
+        paseo: fakePaseo as never,
+      }),
+    ).rejects.toThrow("Dispatch 'dsp_missing' not found.");
+    await expect(
+      taskService.ensureTaskForDelegation({
+        delegationId: "del_missing",
+        targetBot: secBot,
+        paseo: fakePaseo as never,
+      }),
+    ).rejects.toThrow("Delegation 'del_missing' not found.");
+
+    // 2. ensureTaskForDispatch resolves taskId from bot_dispatches and preserves promptPreview beyond 240 chars
+    const longPrompt = `${"A".repeat(420)} tail-marker`;
+    const dispLong = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_long_prompt",
+      workspaceId: "ws-long",
+      action: "create",
+      promptPreview: longPrompt,
+    });
+    expect(dispLong.promptPreview.length).toBeLessThanOrEqual(240);
+    const createdFromLong = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      dispatchId: dispLong.dispatchId,
+      promptPreview: longPrompt,
+      paseo: fakePaseo as never,
+    });
+    expect(createdFromLong.autoCreated).toBe(true);
+    expect(createdFromLong.task.summary).toContain("tail-marker");
+
+    const requestedTask = memoryStore.createTask({
+      title: "Explicit dispatch task",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const dispExplicit = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_explicit_disp",
+      workspaceId: "ws-explicit",
+      action: "send",
+      taskId: requestedTask.taskId,
+      promptPreview: "Resume explicit task",
+    });
+    const reusedExplicit = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      dispatchId: dispExplicit.dispatchId,
+      promptPreview: "Resume explicit task",
+      paseo: fakePaseo as never,
+    });
+    expect(reusedExplicit.autoCreated).toBe(false);
+    expect(reusedExplicit.taskId).toBe(requestedTask.taskId);
+    expect(reusedExplicit.task.status).toBe("in_progress");
+
+    // 3. ensureTaskForDelegation triggers setBotTaskTurnMutatedHook & applies parentDelegationCallerBotId
+    const mutated: Array<{ agentId: string; taskId: string }> = [];
+    taskService.setBotTaskTurnMutatedHook((agentId, taskId) => {
+      mutated.push({ agentId, taskId });
+    });
+    try {
+      memoryStore.upsertThread({
+        threadId: "thr_del_nested_caller",
+        botId: teamBot.id,
+        agentId: "ag_nested_caller",
+        title: "Delegate · Nested",
+        isPrimary: false,
+        kind: "delegation",
+        createdByMemberId: "alice",
+        createdAt: "2026-12-23T00:00:00.000Z",
+        lastActivityAt: "2026-12-23T00:00:00.000Z",
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_nested_hook",
+        callerAgentId: "ag_nested_caller",
+        callerWorkspaceId: null,
+        callerTitle: "Delegate · Nested",
+        callerBotId: teamBot.id,
+        callerThreadId: "thr_del_nested_caller",
+        callerTaskId: null,
+        depth: 1,
+        delegationChain: ["root-bot", teamBot.id],
+        botId: secBot.id,
+        botName: secBot.name,
+        botThreadId: "thr_del_nested_target",
+        botAgentId: "ag_nested_target",
+        actorMemberId: "alice",
+        taskSummary: "Nested delegation backfill",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: "2026-12-23T00:00:00.000Z",
+        updatedAt: "2026-12-23T00:00:00.000Z",
+        completedAt: null,
+      });
+      const nestedOut = await taskService.ensureTaskForDelegation({
+        delegationId: "del_nested_hook",
+        targetBot: secBot,
+        callerBackfill: {
+          enabled: true,
+          parentDelegationCallerBotId: "root-bot",
+          resolution: "auto_backfilled_empty",
+        },
+        paseo: fakePaseo as never,
+      });
+      expect(nestedOut.callerTaskAutoCreated).toBe(true);
+      expect(mutated).toEqual([{ agentId: "ag_nested_caller", taskId: nestedOut.callerTaskId! }]);
+      const callerTaskRow = memoryStore.getTask(nestedOut.callerTaskId!);
+      expect(callerTaskRow?.requesterKind).toBe("bot");
+      expect(callerTaskRow?.requesterId).toBe("bot:root-bot");
+    } finally {
+      taskService.setBotTaskTurnMutatedHook(null);
+    }
+
+    // 4. ensureTaskForHandoff reuses requestedTaskId and falls back to "teammate" when targetLabel omitted
+    const handoffExisting = memoryStore.createTask({
+      title: "Handoff target task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const hoReused = await taskService.ensureTaskForHandoff({
+      bot: teamBot,
+      sourceThreadId: null,
+      handoff: {
+        workspaceId: "ws-ho-1",
+        handoffId: "ho_reuse",
+        targetLabel: "platform-team",
+        summary: "Hand off to platform team",
+      },
+      requestedTaskId: handoffExisting.taskId,
+      paseo: fakePaseo as never,
+    });
+    expect(hoReused.autoCreated).toBe(false);
+    expect(hoReused.task.status).toBe("waiting");
+    expect(hoReused.task.blockedReason).toBe("Handed off to platform-team");
+
+    const hoDefault = await taskService.ensureTaskForHandoff({
+      bot: teamBot,
+      sourceThreadId: null,
+      handoff: {
+        workspaceId: "ws-ho-2",
+        summary: "Hand off with default target",
+      },
+      paseo: fakePaseo as never,
+    });
+    expect(hoDefault.autoCreated).toBe(true);
+    expect(hoDefault.task.title).toBe("Handoff ws-ho-2 -> teammate");
+    expect(hoDefault.task.blockedReason).toBe("Waiting on handoff acceptance (teammate)");
   });
 });

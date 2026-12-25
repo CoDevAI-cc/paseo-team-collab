@@ -18,18 +18,16 @@
 ```mermaid
 flowchart LR
   A["PR-A: #1 Result-settlement pipeline (v15)"] --> B["PR-B: #5 Discrete delegation state + obs cols (v15 -> v16)"]
-  B --> C["PR-C: #2 Callback outbox & backoff timers"]
-  A --> D["PR-D: #3 Turn ownership & #4 Wake-up"]
-  C --> D
-  D --> E["PR-E: Terminal dedup & remaining slices"]
-  A --> F["PR-F: #6 Overflow read helper & context"]
-  E --> G["PR-G: #7 Metrics & archive"]
-  F --> G
+  B --> C["PR-C: #2 OneShotDeliveryGate"]
+  C --> D["PR-D: #3 CallbackDeliveryChannel & backoff timers"]
+  D --> E["PR-E: #4 Shrink agent.turn.after & legacy slices"]
+  E --> F["PR-F: #6 Unify turn-routing identity & stale-turn guards"]
+  F --> G["PR-G: #7 Narrow ensureTaskFor* & docs align (archive pending)"]
 ```
 
-- **#1 Result-settlement（PR-A，Wave 1 已合入）**：零 schema 变更，先收敛正文优先级、脱敏顺序、长度上限与溢出指针。
-- **#5 Discrete delegation state + 观测列一次性升 v16（PR-B，Wave 2）**：高危实库迁移节点。一次性在 `bot_delegations` 增补 `outcome_kind`、`callback_retryability`、`callback_delivered_at`、`callback_next_retry_at`、`sync_fallback` 5 列，将 `TIMEOUT:` 与 `[permanent]` 字符串前缀协议切换为离散列（保留发版 1 周后删除的只读兜底），并同步落盘 `callback_delivered_at`、`callback_next_retry_at`、`sync_fallback`，不提前搬迁 `claim*` 或独立退避定时器。合入前必须停下由人工确认并先备份实库。
-- **PR-C ~ PR-G（Wave 3+）**：复用 v16 离散列与观测列继续搬迁 `claim*` / 退避定时器、收拢并发归属与遗留截断、补齐溢出回读与指标复测。
+- **#1 Result-settlement（PR-A，Wave 1 已合入）**：零 schema 变更，先收敛正文优先级、脱敏顺序、长度上限与溢出指针。注：`readResultOverflow`（`server/result-overflow-store.ts:111`）当前零生产调用（仅单测覆盖），留二期按需接入 UI/RPC。
+- **#5 Discrete delegation state + 观测列一次性升 v16（PR-B，Wave 2 已合入）**：高危实库迁移节点。一次性在 `bot_delegations` 增补 `outcome_kind`、`callback_retryability`、`callback_delivered_at`、`callback_next_retry_at`、`sync_fallback` 5 列，将 `TIMEOUT:` 与 `[permanent]` 字符串前缀协议切换为离散列（保留发版 1 周后删除的只读兜底），并同步落盘 `callback_delivered_at`、`callback_next_retry_at`、`sync_fallback`。
+- **PR-C ~ PR-G（Wave 2–3）**：PR-C（`#2` `OneShotDeliveryGate`）、PR-D（`#3` `CallbackDeliveryChannel` + 独立指数退避定时器）、PR-E（`#4` `agent.turn.after` 瘦身 + 遗留 `.slice` 收拢）、PR-F（`#6` 收窄版：统一 `turn-routing` 身份解析与 stale-turn 守卫，零 schema 变更；`readResultOverflow` 留二期）、PR-G（`#7` `ensureTaskFor*` 接口收窄 + LOW-4 收口 + 文档对齐；暂不执行 `openspec archive`，留待 PR-G 合入后统一归档）。
 
 ## 3. PR-A 深模块设计：`result-settlement`
 
