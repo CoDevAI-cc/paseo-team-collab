@@ -1821,32 +1821,30 @@ export class BotDelegationCoordinator {
         if (trackTask && this.botTaskService) {
           try {
             const taskRes = await this.botTaskService.ensureTaskForDelegation({
-              callerBot,
-              callerAgentId: context.agent.id,
-              targetBot: bot,
-              targetThreadId: thread.threadId,
-              targetAgentId: thread.agentId,
               delegationId,
-              actorMemberId,
-              taskSummary,
-              rawTask: rawInput.task,
-              title: explicitTitle,
-              requestedTaskId: rawInput.taskId,
-              requestedParentTaskId: spawnsChild
-                ? cleanRequestedParentTaskId
-                : effectiveParentTaskId,
-              preallocatedTaskId,
-              callerThreadId,
-              callerThread,
-              callerParentDel,
-              callerTaskId: resolvedCallerTaskId,
-              backfillCallerTask,
-              callerTaskResolution,
-              ambiguousCandidateTaskIds,
-              reuseTargetTaskId: explicitReuseTaskId ?? dedupTaskId,
-              onCallerTaskCreated: (createdCallerTaskId) => {
-                this.recordTurnMutatedTask(context.agent.id, createdCallerTaskId);
+              targetBot: bot,
+              taskContent: {
+                rawTask: rawInput.task,
+                title: explicitTitle,
               },
+              taskRef: {
+                requestedTaskId: rawInput.taskId,
+                requestedParentTaskId: spawnsChild
+                  ? cleanRequestedParentTaskId
+                  : effectiveParentTaskId,
+                preallocatedTaskId,
+                reuseTargetTaskId: explicitReuseTaskId ?? dedupTaskId,
+              },
+              ...(backfillCallerTask
+                ? {
+                    callerBackfill: {
+                      enabled: true,
+                      resolution: callerTaskResolution,
+                      ambiguousCandidateTaskIds,
+                      parentDelegationCallerBotId: callerParentDel?.callerBotId ?? null,
+                    },
+                  }
+                : {}),
               paseo: context.paseo as never,
             });
             taskId = taskRes.taskId;

@@ -669,6 +669,50 @@ function compareOrphanReconcileCursor(
   return a.taskId < b.taskId ? -1 : 1;
 }
 
+export interface EnsureTaskForDispatchParams {
+  bot: BotDefinition;
+  dispatchId: string;
+  /** Full prompt text (up to 1000 chars); `bot_dispatches.prompt_preview` is truncated to 240 chars. */
+  promptPreview: string;
+  requestedTitle?: string | null;
+  paseo?: PaseoApi | null;
+}
+
+export interface EnsureTaskForDelegationParams {
+  delegationId: string;
+  targetBot: BotDefinition;
+  taskContent?: {
+    rawTask?: string | null;
+    title?: string | null;
+  };
+  taskRef?: {
+    requestedTaskId?: string | null;
+    requestedParentTaskId?: string | null;
+    preallocatedTaskId?: string | null;
+    reuseTargetTaskId?: string | null;
+  };
+  callerBackfill?: {
+    enabled: boolean;
+    resolution?: CallerTaskResolution;
+    ambiguousCandidateTaskIds?: readonly string[];
+    parentDelegationCallerBotId?: string | null;
+  };
+  paseo?: PaseoApi | null;
+}
+
+export interface EnsureTaskForHandoffParams {
+  bot: BotDefinition;
+  sourceThreadId: string | null;
+  handoff: {
+    workspaceId: string;
+    handoffId?: string | null;
+    targetLabel?: string | null;
+    summary: string;
+  };
+  requestedTaskId?: string | null;
+  paseo?: PaseoApi | null;
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -5864,18 +5908,18 @@ export class BotTaskService {
 
   // ==================== Auto-Backfill & Lifecycle Hooks ====================
 
-  async ensureTaskForDispatch(params: {
-    bot: BotDefinition;
-    sourceThreadId: string | null;
-    targetAgentId: string;
-    workspaceId: string | null;
-    dispatchId: string;
-    requestedTaskId?: string | null;
-    requestedTitle?: string | null;
-    promptPreview: string;
-    paseo?: PaseoApi | null;
-  }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
-    const cleanRequestedId = params.requestedTaskId?.trim() || null;
+  async ensureTaskForDispatch(
+    params: EnsureTaskForDispatchParams,
+  ): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
+    const cleanDispatchId = params.dispatchId.trim();
+    const dispatch = cleanDispatchId ? this.memoryStore.getBotDispatch(cleanDispatchId) : null;
+    if (!dispatch) {
+      throw new Error(`Dispatch '${params.dispatchId}' not found.`);
+    }
+    const cleanRequestedId = dispatch.taskId?.trim() || null;
+    const sourceThreadId = dispatch.sourceThreadId;
+    const targetAgentId = dispatch.targetAgentId;
+    const workspaceId = dispatch.workspaceId;
     let taskRow: BotTaskDbRow | null = null;
     let autoCreated = false;
 
@@ -5890,13 +5934,13 @@ export class BotTaskService {
           status: "in_progress",
           eventActorKind: "bot",
           eventActorId: params.bot.id,
-          eventSummary: `Started task via dispatch ${params.dispatchId}`,
+          eventSummary: `Started task via dispatch ${cleanDispatchId}`,
         }).task;
       } else {
         taskRow = found;
       }
     } else {
-      const existingLinkedIds = this.memoryStore.findTaskIdsByLink("agent", params.targetAgentId);
+      const existingLinkedIds = this.memoryStore.findTaskIdsByLink("agent", targetAgentId);
       const reusableCandidates = this.memoryStore
         .getTasksByIds(existingLinkedIds)
         .filter((t) => t.ownerBotId === params.bot.id && isBotTaskActiveStatus(t.status))
@@ -5915,7 +5959,7 @@ export class BotTaskService {
             status: "in_progress",
             eventActorKind: "bot",
             eventActorId: params.bot.id,
-            eventSummary: `Started task via dispatch ${params.dispatchId}`,
+            eventSummary: `Started task via dispatch ${cleanDispatchId}`,
           }).task;
         } else {
           taskRow = reused;
@@ -5924,7 +5968,7 @@ export class BotTaskService {
         const rawTitle =
           params.requestedTitle?.trim() ||
           params.promptPreview.replace(/\s+/g, " ").trim().slice(0, 80) ||
-          `Dispatch ${params.targetAgentId.slice(0, 12)}`;
+          `Dispatch ${targetAgentId.slice(0, 12)}`;
         taskRow = this.memoryStore.createTask({
           title: rawTitle,
           summary: params.promptPreview.slice(0, 1000),
@@ -5933,49 +5977,49 @@ export class BotTaskService {
           ownerBotId: params.bot.id,
           requesterKind: "bot",
           requesterId: `bot:${params.bot.id}`,
-          sourceThreadId: params.sourceThreadId,
+          sourceThreadId,
           autoCreated: true,
           autoCreateSource: "dispatch",
           eventActorKind: "system",
           eventActorId: params.bot.id,
-          eventSummary: `Auto-created from bot_dispatch_agent (${params.dispatchId})`,
+          eventSummary: `Auto-created from bot_dispatch_agent (${cleanDispatchId})`,
         });
         autoCreated = true;
       }
     }
 
-    this.memoryStore.setBotDispatchTaskId(params.dispatchId, taskRow.taskId);
+    this.memoryStore.setBotDispatchTaskId(cleanDispatchId, taskRow.taskId);
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "agent",
-      targetId: params.targetAgentId,
+      targetId: targetAgentId,
       hostId: this.getHostId(),
-      workspaceId: params.workspaceId,
+      workspaceId,
       targetBotId: params.bot.id,
       relation: "executes",
-      label: params.targetAgentId,
+      label: targetAgentId,
       actorKind: "system",
       actorId: params.bot.id,
     });
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "dispatch",
-      targetId: params.dispatchId,
+      targetId: cleanDispatchId,
       hostId: this.getHostId(),
-      workspaceId: params.workspaceId,
+      workspaceId,
       targetBotId: params.bot.id,
       relation: "executes",
-      label: params.dispatchId,
+      label: cleanDispatchId,
       actorKind: "system",
       actorId: params.bot.id,
     });
-    if (params.workspaceId) {
+    if (workspaceId) {
       this.memoryStore.addTaskLink({
         taskId: taskRow.taskId,
         kind: "workspace",
-        targetId: params.workspaceId,
+        targetId: workspaceId,
         hostId: this.getHostId(),
-        workspaceId: params.workspaceId,
+        workspaceId,
         relation: "observes",
         actorKind: "system",
         actorId: params.bot.id,
@@ -5994,9 +6038,9 @@ export class BotTaskService {
       nowMs: Date.now(),
       canViewTask: (row) => this.canBotViewTask(params.bot, row),
     });
-    if (autoCreated && params.sourceThreadId) {
+    if (autoCreated && sourceThreadId) {
       await this.appendTimelineCardSafe({
-        threadId: params.sourceThreadId,
+        threadId: sourceThreadId,
         task: task!,
         action: "auto_created",
         paseo: params.paseo,
@@ -6011,100 +6055,94 @@ export class BotTaskService {
     return { taskId: task!.taskId, autoCreated, task: task! };
   }
 
-  async ensureTaskForDelegation(params: {
-    callerBot?: BotDefinition | null;
-    callerAgentId: string;
-    targetBot: BotDefinition;
-    targetThreadId: string;
-    targetAgentId: string;
-    delegationId: string;
-    actorMemberId?: string | null;
-    taskSummary: string;
-    rawTask?: string | null;
-    title?: string | null;
-    requestedTaskId?: string | null;
-    requestedParentTaskId?: string | null;
-    preallocatedTaskId?: string | null;
-    callerThreadId?: string | null;
-    callerThread?: BotThreadSummary | null;
-    callerParentDel?: BotDelegationRecord | null;
-    callerTaskId?: string | null;
-    backfillCallerTask?: boolean;
-    callerTaskResolution?: CallerTaskResolution;
-    ambiguousCandidateTaskIds?: readonly string[];
-    reuseTargetTaskId?: string | null;
-    onCallerTaskCreated?: (taskId: string) => void;
-    paseo?: PaseoApi | null;
-  }): Promise<{
+  async ensureTaskForDelegation(params: EnsureTaskForDelegationParams): Promise<{
     taskId: string;
     autoCreated: boolean;
     task: BotTaskRecord;
     callerTaskId: string | null;
     callerTaskAutoCreated: boolean;
   }> {
-    const cleanTaskId = params.requestedTaskId?.trim() || null;
-    const cleanPreallocatedTaskId = params.preallocatedTaskId?.trim() || null;
-    let cleanParentId = params.requestedParentTaskId?.trim() || null;
+    const cleanDelegationId = params.delegationId.trim();
+    const delegation = cleanDelegationId ? this.memoryStore.getDelegation(cleanDelegationId) : null;
+    if (!delegation) {
+      throw new Error(`Delegation '${params.delegationId}' not found.`);
+    }
+    const callerBot = delegation.callerBotId
+      ? (this.botStore.getBot(delegation.callerBotId) ?? null)
+      : null;
+    const callerAgentId = delegation.callerAgentId;
+    const targetThreadId = delegation.botThreadId;
+    const actorMemberId = delegation.actorMemberId;
+    const taskSummary = delegation.taskSummary;
+    const cleanCallerThreadId = delegation.callerThreadId?.trim() || null;
+    const callerThread = cleanCallerThreadId
+      ? (this.memoryStore.getThread(cleanCallerThreadId) ?? null)
+      : null;
+
+    const cleanTaskId = params.taskRef?.requestedTaskId?.trim() || null;
+    const cleanPreallocatedTaskId = params.taskRef?.preallocatedTaskId?.trim() || null;
+    let cleanParentId = params.taskRef?.requestedParentTaskId?.trim() || null;
     const refCheck = this.validateDelegationTaskRefs({
-      callerBot: params.callerBot,
-      actorMemberId: params.actorMemberId,
+      callerBot,
+      actorMemberId,
       targetBotId: params.targetBot.id,
       requestedTaskId: cleanTaskId,
       requestedParentTaskId: cleanParentId,
       isCallerInDelegationThread: Boolean(
-        params.callerThread && resolveBotThreadKind(params.callerThread) === "delegation",
+        callerThread && resolveBotThreadKind(callerThread) === "delegation",
       ),
     });
     let taskRow: BotTaskDbRow | null = null;
     let autoCreated = false;
-    let resolvedCallerTaskId = params.callerTaskId?.trim() || null;
+    let resolvedCallerTaskId = delegation.callerTaskId?.trim() || null;
     let callerTaskAutoCreated = false;
-    const cleanCallerThreadId = params.callerThreadId?.trim() || null;
 
-    if (params.backfillCallerTask && params.callerBot && cleanCallerThreadId) {
-      const callerThreadKind = params.callerThread
-        ? resolveBotThreadKind(params.callerThread)
-        : "human";
+    if (params.callerBackfill?.enabled && callerBot && cleanCallerThreadId) {
+      const callerThreadKind = callerThread ? resolveBotThreadKind(callerThread) : "human";
       let requesterKind: BotTaskRequesterKind = "system";
-      let requesterId: string | null = `bot:${params.callerBot.id}`;
+      let requesterId: string | null = `bot:${callerBot.id}`;
+      const parentDelCallerBotId = params.callerBackfill.parentDelegationCallerBotId?.trim();
       if (callerThreadKind === "schedule") {
         requesterKind = "schedule";
         requesterId = cleanCallerThreadId;
-      } else if (callerThreadKind === "delegation" && params.callerParentDel?.callerBotId) {
+      } else if (callerThreadKind === "delegation" && parentDelCallerBotId) {
         requesterKind = "bot";
-        requesterId = `bot:${params.callerParentDel.callerBotId}`;
-      } else if (callerThreadKind === "human" && params.actorMemberId?.trim()) {
+        requesterId = `bot:${parentDelCallerBotId}`;
+      } else if (callerThreadKind === "human" && actorMemberId?.trim()) {
         requesterKind = "member";
-        requesterId = params.actorMemberId.trim();
+        requesterId = actorMemberId.trim();
       }
-      const rawThreadTitle = params.callerThread?.title?.trim() ?? "";
+      const rawThreadTitle = callerThread?.title?.trim() ?? "";
       const isDefaultTitle =
         !rawThreadTitle ||
         DEFAULT_CALLER_THREAD_TITLES.has(rawThreadTitle.toLowerCase()) ||
-        isBotThreadPlaceholderTitle(rawThreadTitle, params.callerBot?.name) ||
+        isBotThreadPlaceholderTitle(rawThreadTitle, callerBot?.name) ||
         rawThreadTitle.startsWith("Delegate ·") ||
         rawThreadTitle.startsWith("Auto ·");
       const fallbackTitle =
-        normalizeDelegationTitle(params.title, 60) ||
-        deriveConciseDelegationTitle(params.rawTask ?? params.taskSummary, 40) ||
+        normalizeDelegationTitle(params.taskContent?.title, 60) ||
+        deriveConciseDelegationTitle(params.taskContent?.rawTask ?? taskSummary, 40) ||
         `Delegate to ${params.targetBot.name}`;
       const backfillTitle = (isDefaultTitle ? fallbackTitle : rawThreadTitle).slice(0, 100);
       const backfillDetail = JSON.stringify({
         origin: "delegation_caller_backfill",
-        triggerDelegationId: params.delegationId,
-        callerTaskResolution: params.callerTaskResolution ?? "auto_backfilled_empty",
-        ambiguousCandidateTaskIds: (params.ambiguousCandidateTaskIds ?? []).slice(0, 5),
+        triggerDelegationId: cleanDelegationId,
+        callerTaskResolution: params.callerBackfill.resolution ?? "auto_backfilled_empty",
+        ambiguousCandidateTaskIds: (params.callerBackfill.ambiguousCandidateTaskIds ?? []).slice(
+          0,
+          5,
+        ),
       });
       const backfillRow = this.memoryStore.createTask({
         title: backfillTitle,
-        summary: params.taskSummary.slice(0, 2000),
+        summary: taskSummary.slice(0, 2000),
         status: "in_progress",
         priority: "normal",
-        ownerBotId: params.callerBot.id,
+        ownerBotId: callerBot.id,
         requesterKind,
         requesterId,
         sourceThreadId: cleanCallerThreadId,
-        sourceAgentId: params.callerAgentId,
+        sourceAgentId: callerAgentId,
         autoCreated: true,
         autoCreateSource: "delegation_caller_backfill",
         initialLinks: [
@@ -6112,48 +6150,48 @@ export class BotTaskService {
             kind: "thread",
             targetId: cleanCallerThreadId,
             hostId: this.getHostId(),
-            targetBotId: params.callerBot.id,
+            targetBotId: callerBot.id,
             relation: "origin",
             label: rawThreadTitle || null,
           },
         ],
         eventActorKind: "system",
-        eventActorId: params.callerBot.id,
-        eventSummary: `Auto-backfilled caller task from delegation (${params.delegationId})`,
+        eventActorId: callerBot.id,
+        eventSummary: `Auto-backfilled caller task from delegation (${cleanDelegationId})`,
         eventDetailJson: backfillDetail,
       });
       resolvedCallerTaskId = backfillRow.taskId;
       cleanParentId = backfillRow.taskId;
       callerTaskAutoCreated = true;
-      params.onCallerTaskCreated?.(backfillRow.taskId);
+      this.botTaskTurnMutatedHook?.(callerAgentId, backfillRow.taskId);
     }
 
     if (resolvedCallerTaskId) {
-      this.memoryStore.setDelegationCallerTaskId(params.delegationId, resolvedCallerTaskId);
+      this.memoryStore.setDelegationCallerTaskId(cleanDelegationId, resolvedCallerTaskId);
       const callerTaskRow = this.memoryStore.getTask(resolvedCallerTaskId);
       if (callerTaskRow) {
         this.memoryStore.addTaskLink({
           taskId: resolvedCallerTaskId,
           kind: "delegation",
-          targetId: params.delegationId,
+          targetId: cleanDelegationId,
           hostId: this.getHostId(),
           targetBotId: params.targetBot.id,
           relation: "delegates",
           label: params.targetBot.name,
           actorKind: "system",
-          actorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+          actorId: callerBot?.id ?? actorMemberId ?? null,
         });
-        if (cleanCallerThreadId && callerTaskRow.ownerBotId === params.callerBot?.id) {
+        if (cleanCallerThreadId && callerTaskRow.ownerBotId === callerBot?.id) {
           this.memoryStore.addTaskLink({
             taskId: resolvedCallerTaskId,
             kind: "thread",
             targetId: cleanCallerThreadId,
             hostId: this.getHostId(),
-            targetBotId: params.callerBot.id,
+            targetBotId: callerBot.id,
             relation: "origin",
-            label: params.callerThread?.title ?? null,
+            label: callerThread?.title ?? null,
             actorKind: "system",
-            actorId: params.callerBot.id,
+            actorId: callerBot.id,
           });
         }
       }
@@ -6164,7 +6202,7 @@ export class BotTaskService {
     }
 
     const explicitReuseId = cleanTaskId && !refCheck.spawnsChild ? cleanTaskId : null;
-    const reuseId = explicitReuseId ?? (params.reuseTargetTaskId?.trim() || null);
+    const reuseId = explicitReuseId ?? (params.taskRef?.reuseTargetTaskId?.trim() || null);
     if (reuseId) {
       const existing = this.memoryStore.getTask(reuseId);
       if (existing) {
@@ -6172,19 +6210,19 @@ export class BotTaskService {
           taskRow = this.memoryStore.updateTask(existing.taskId, {
             status: "in_progress",
             eventKind: "status_changed",
-            eventActorKind: params.callerBot ? "bot" : "member",
-            eventActorId: params.callerBot?.id ?? params.actorMemberId ?? null,
-            eventSummary: `Reopened task via delegation (${params.delegationId})`,
+            eventActorKind: callerBot ? "bot" : "member",
+            eventActorId: callerBot?.id ?? actorMemberId ?? null,
+            eventSummary: `Reopened task via delegation (${cleanDelegationId})`,
             eventDetailJson: JSON.stringify({
               reopen: true,
-              delegationId: params.delegationId,
+              delegationId: cleanDelegationId,
             }),
           }).task;
         } else if (existing.status === "pending") {
           taskRow = this.memoryStore.updateTask(existing.taskId, {
             status: "in_progress",
-            eventActorKind: params.callerBot ? "bot" : "member",
-            eventActorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+            eventActorKind: callerBot ? "bot" : "member",
+            eventActorId: callerBot?.id ?? actorMemberId ?? null,
           }).task;
         } else {
           taskRow = existing;
@@ -6200,48 +6238,46 @@ export class BotTaskService {
         }
       }
       const cleanTitle =
-        normalizeDelegationTitle(params.title, 60) ||
-        deriveConciseDelegationTitle(params.rawTask ?? params.taskSummary, 40) ||
+        normalizeDelegationTitle(params.taskContent?.title, 60) ||
+        deriveConciseDelegationTitle(params.taskContent?.rawTask ?? taskSummary, 40) ||
         `Delegate to ${params.targetBot.name}`;
       taskRow = this.memoryStore.createTask({
         ...(cleanPreallocatedTaskId ? { taskId: cleanPreallocatedTaskId } : {}),
         parentTaskId: cleanParentId,
         title: cleanTitle,
-        summary: params.taskSummary.slice(0, 2000),
+        summary: taskSummary.slice(0, 2000),
         status: "in_progress",
         priority: "normal",
         ownerBotId: params.targetBot.id,
-        requesterKind: params.callerBot ? "bot" : "member",
-        requesterId: params.callerBot
-          ? `bot:${params.callerBot.id}`
-          : (params.actorMemberId ?? params.callerAgentId),
-        sourceThreadId: params.targetThreadId,
-        sourceAgentId: params.callerAgentId,
+        requesterKind: callerBot ? "bot" : "member",
+        requesterId: callerBot ? `bot:${callerBot.id}` : (actorMemberId ?? callerAgentId),
+        sourceThreadId: targetThreadId,
+        sourceAgentId: callerAgentId,
         autoCreated: true,
         autoCreateSource: "delegation",
         eventActorKind: "system",
-        eventActorId: params.callerBot?.id ?? params.actorMemberId ?? null,
-        eventSummary: `Auto-created from delegation (${params.delegationId})`,
+        eventActorId: callerBot?.id ?? actorMemberId ?? null,
+        eventSummary: `Auto-created from delegation (${cleanDelegationId})`,
       });
       autoCreated = true;
     }
 
-    this.memoryStore.setDelegationTaskId(params.delegationId, taskRow.taskId);
+    this.memoryStore.setDelegationTaskId(cleanDelegationId, taskRow.taskId);
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "delegation",
-      targetId: params.delegationId,
+      targetId: cleanDelegationId,
       hostId: this.getHostId(),
       targetBotId: params.targetBot.id,
       relation: "delegates",
       label: params.targetBot.name,
       actorKind: "system",
-      actorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+      actorId: callerBot?.id ?? actorMemberId ?? null,
     });
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "thread",
-      targetId: params.targetThreadId,
+      targetId: targetThreadId,
       hostId: this.getHostId(),
       targetBotId: params.targetBot.id,
       relation: "origin",
@@ -6258,11 +6294,11 @@ export class BotTaskService {
     const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     let delegationCanViewTask: (row: BotTaskDbRow) => boolean;
-    if (params.callerBot) {
-      const caller = params.callerBot;
+    if (callerBot) {
+      const caller = callerBot;
       delegationCanViewTask = (row) => this.canBotViewTask(caller, row);
-    } else if (params.actorMemberId?.trim()) {
-      const actorId = params.actorMemberId.trim();
+    } else if (actorMemberId?.trim()) {
+      const actorId = actorMemberId.trim();
       delegationCanViewTask = (row) => this.isTaskVisibleToMember(row, actorId);
     } else {
       delegationCanViewTask = (row) => this.canBotViewTask(params.targetBot, row);
@@ -6274,17 +6310,13 @@ export class BotTaskService {
       canViewTask: delegationCanViewTask,
     });
     await this.appendTimelineCardSafe({
-      threadId: params.targetThreadId,
+      threadId: targetThreadId,
       task: task!,
       action: autoCreated ? "auto_created" : "dispatched_to_bot",
       paseo: params.paseo,
     });
     this.emitTaskChange({
-      botIds: [
-        params.targetBot.id,
-        ...(params.callerBot ? [params.callerBot.id] : []),
-        ...reopenedBotIds,
-      ],
+      botIds: [params.targetBot.id, ...(callerBot ? [callerBot.id] : []), ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: autoCreated ? "auto_created" : "linked",
       updatedAt: task!.updatedAt,
@@ -6298,18 +6330,12 @@ export class BotTaskService {
     };
   }
 
-  async ensureTaskForHandoff(params: {
-    bot: BotDefinition;
-    sourceThreadId: string | null;
-    workspaceId: string;
-    handoffId?: string | null;
-    targetMemberId?: string | null;
-    targetTeam?: string | null;
-    summary: string;
-    requestedTaskId?: string | null;
-    paseo?: PaseoApi | null;
-  }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
+  async ensureTaskForHandoff(
+    params: EnsureTaskForHandoffParams,
+  ): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
     const cleanRequestedId = params.requestedTaskId?.trim() || null;
+    const { workspaceId, handoffId, summary } = params.handoff;
+    const targetLabel = params.handoff.targetLabel?.trim() || "teammate";
     let taskRow: BotTaskDbRow | null = null;
     let autoCreated = false;
 
@@ -6323,16 +6349,15 @@ export class BotTaskService {
         existing.status === "pending" || existing.status === "in_progress"
           ? this.memoryStore.updateTask(existing.taskId, {
               status: "waiting",
-              blockedReason: `Handed off to ${params.targetMemberId || params.targetTeam || "teammate"}`,
+              blockedReason: `Handed off to ${targetLabel}`,
               eventActorKind: "bot",
               eventActorId: params.bot.id,
             }).task
           : existing;
     } else {
-      const targetLabel = params.targetMemberId || params.targetTeam || "teammate";
       taskRow = this.memoryStore.createTask({
-        title: `Handoff ${params.workspaceId} -> ${targetLabel}`.slice(0, 160),
-        summary: params.summary.slice(0, 2000),
+        title: `Handoff ${workspaceId} -> ${targetLabel}`.slice(0, 160),
+        summary: summary.slice(0, 2000),
         status: "waiting",
         priority: "normal",
         ownerBotId: params.bot.id,
@@ -6351,21 +6376,21 @@ export class BotTaskService {
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "workspace",
-      targetId: params.workspaceId,
+      targetId: workspaceId,
       hostId: this.getHostId(),
-      workspaceId: params.workspaceId,
+      workspaceId,
       relation: "hands_off",
-      label: params.workspaceId,
+      label: workspaceId,
       actorKind: "system",
       actorId: params.bot.id,
     });
-    if (params.handoffId?.trim()) {
+    if (handoffId?.trim()) {
       this.memoryStore.addTaskLink({
         taskId: taskRow.taskId,
         kind: "handoff",
-        targetId: params.handoffId.trim(),
+        targetId: handoffId.trim(),
         hostId: this.getHostId(),
-        workspaceId: params.workspaceId,
+        workspaceId,
         relation: "hands_off",
         actorKind: "system",
         actorId: params.bot.id,

@@ -876,4 +876,68 @@ describe("server/agent-turn-after.ts", () => {
       expect(rec.summary.length).toBeLessThanOrEqual(240);
     }
   });
+
+  it("reuses isChildSubagentAgent(agent, snapshot.snapLabels) for soundAlertHub isSubagent", async () => {
+    const emitTurnStopAlert = vi.fn(() => null);
+    const { deps, context, contextPaseo } = createDepsHarness({
+      soundAlertHub: { emitTurnStopAlert },
+    });
+
+    // 1. snapLabels carrying paseo.parent-agent-id -> isSubagent: true
+    (contextPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      refresh: vi.fn().mockResolvedValue({
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          title: "Child",
+          labels: { "paseo.parent-agent-id": "ag_parent_1" },
+          metadata: {},
+        },
+      }),
+      current: vi.fn().mockReturnValue(null),
+    });
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_child_snap",
+          parentAgentId: null,
+        },
+      }),
+      context,
+      deps,
+    );
+    expect(emitTurnStopAlert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentId: "ag_child_snap", isSubagent: true }),
+    );
+
+    // 2. Empty snapLabels preserves exact snapLabels-only semantics (does not read agent.labels)
+    (contextPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      refresh: vi.fn().mockResolvedValue({
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          title: "Top",
+          labels: {},
+          metadata: {},
+        },
+      }),
+      current: vi.fn().mockReturnValue(null),
+    });
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_top_empty_snap",
+          parentAgentId: null,
+          labels: { "paseo.parent-agent-id": "ag_parent_ignored" },
+        } as unknown as NonNullable<AgentTurnAfterPayload["agent"]>,
+      }),
+      context,
+      deps,
+    );
+    expect(emitTurnStopAlert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentId: "ag_top_empty_snap", isSubagent: false }),
+    );
+  });
 });

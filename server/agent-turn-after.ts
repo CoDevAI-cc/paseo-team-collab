@@ -703,8 +703,6 @@ async function settleHumanOrDispatchedTurnAfter(params: {
     const host = await deps.ensureHostIdentity(contextPaseo);
     const wsSnap = resolvedWsSnap;
     const harness = extractAgentHarnessSnapshot(snapshot.snapMetadata);
-    const parentAgentId =
-      agent.parentAgentId?.trim() || snapshot.snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
     let wsSoundOverride: WorkspaceSoundOverride | null = null;
     if (wsSnap) {
       wsSoundOverride = parseWorkspaceSoundOverrideMetadata(wsSnap.metadata);
@@ -729,7 +727,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
       workspaceOverride: wsSoundOverride,
       hostSettingsRevision: deps.getCachedSoundSettingsRevision(),
       agentTitle: resolveEffectiveAgentTitle(snapshot.snapTitle, snapshot.snapMetadata),
-      isSubagent: Boolean(parentAgentId),
+      isSubagent: isChildSubagentAgent(agent, snapshot.snapLabels),
       isBackground: Boolean(agent.background),
       agentHarnessRole: harness?.role ?? null,
       owner: ownership.effectiveOwner,
