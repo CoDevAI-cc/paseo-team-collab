@@ -203,7 +203,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeV0.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const tables = (
         verifyDb
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -296,7 +296,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeP1.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const disCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_dispatches)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -411,7 +411,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyV4Db = new DatabaseSync(path.join(storeV4.botsRootDir, "bots.sqlite"));
       expect(
         (verifyV4Db.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(15);
+      ).toBe(16);
       const v4Tables = (
         verifyV4Db
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -7817,6 +7817,8 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
           status: "completed",
           verdict: opts?.verdict ?? null,
           resultSummary: opts?.resultSummary ?? "done",
+          outcomeKind:
+            (opts as { outcomeKind?: "timeout" | null } | undefined)?.outcomeKind ?? null,
           callbackDelivered: true,
           taskId: task.taskId,
           createdAt: over1hIso,
@@ -7831,6 +7833,10 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       const tNullCompleted = seedCandidate("nullcomp", { completedAt: null });
       const tRevise = seedCandidate("revise", { verdict: "revise" });
       const tTimeout = seedCandidate("timeout", { resultSummary: "TIMEOUT: still in progress" });
+      const tDiscreteTimeout = seedCandidate("discrete_timeout", {
+        resultSummary: "Delegation timed out while still in progress.",
+        outcomeKind: "timeout",
+      } as never);
       const tBotRunning = seedCandidate("running", { agentStatus: "running" });
       const tBotWaitingOn = seedCandidate("waitingon", { waitingOn: 1 });
       const tBotLocalWaiting = seedCandidate("localwait", { localWaitingOn: 1 });
@@ -7865,6 +7871,32 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       );
       expect(listCallCount).toBe(1);
       expect(memoryStore.getTask(tOk.task.taskId)?.status).toBe("done");
+      expect(memoryStore.getTask(tTimeout.task.taskId)?.status).toBe("in_progress");
+      expect(memoryStore.getTask(tDiscreteTimeout.task.taskId)?.status).toBe("in_progress");
+      expect(
+        taskService.buildCallerPrLinkReminder({
+          delegation: tDiscreteTimeout.del,
+          resultSummary: "https://github.com/org/repo/pull/99",
+        }),
+      ).toBeNull();
+      expect(
+        taskService.recordAndRemindPrLinksOnDelegationCompleted({
+          delegation: tDiscreteTimeout.del,
+          resultSummary: "https://github.com/org/repo/pull/99",
+        }),
+      ).toEqual({ addedPrUrls: [], prLinkReminder: null });
+      expect(
+        await taskService.maybeAutoCompleteDelegationWrapperTask({
+          delegation: tDiscreteTimeout.del,
+          source: "delegation_settlement",
+          nowMs,
+          paseo: mockPaseo as never,
+        }),
+      ).toEqual({
+        completed: false,
+        taskId: tDiscreteTimeout.task.taskId,
+        reason: "timeout_summary",
+      });
       expect(
         memoryStore
           .listTaskEvents(tOk.task.taskId)
