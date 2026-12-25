@@ -369,8 +369,8 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(memoryStore.getOldestActiveDelegationByBotAgentId("ag_bot_1")).toBeNull();
 
     // Only the first atomic claim wins
-    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(true);
-    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(false);
+    expect(memoryStore.deliveryGate.claimDelegationDelivery("del_1")).toBe(true);
+    expect(memoryStore.deliveryGate.claimDelegationDelivery("del_1")).toBe(false);
     expect(memoryStore.getDelegation("del_1")?.callbackDelivered).toBe(true);
 
     // countAutoRunsSince includes "delegation"

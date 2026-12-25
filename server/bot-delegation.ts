@@ -236,7 +236,6 @@ export class BotDelegationCoordinator {
   >();
   private readonly respondedPlanGateRequestIds = new Set<string>();
   private readonly planGateReviseCountByAgent = new Map<string, number>();
-  private readonly inFlightCallbackDeliveries = new Set<string>();
   private readonly pendingWakeupDispatchIdsByThread = new Map<string, Set<string>>();
   private readonly suspendedNativeChildrenByDelegation = new Map<string, Set<string>>();
   private readonly pendingDispatchByAgentId = new Map<
@@ -635,17 +634,21 @@ export class BotDelegationCoordinator {
     paseo: PaseoApi | null | undefined,
     visited?: Set<string>,
     prLinkReminder?: string | null,
-  ): Promise<boolean> {
-    if (this.inFlightCallbackDeliveries.has(record.delegationId)) {
-      return false;
+  ): Promise<{ claimed: boolean; delivered: boolean }> {
+    // Claim atomically in SQLite (v16 discrete columns; no in-memory Set or lease column)
+    // before any await. A crash between claim and send keeps callback_delivered = 1
+    // (at-most-once across restarts); in-process send failures and pre-send exceptions
+    // release for retry below, while post-send errors never release the claim.
+    if (!this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso)) {
+      return { claimed: false, delivered: false };
     }
-    this.inFlightCallbackDeliveries.add(record.delegationId);
+    let latest = record;
+    let nextAttempts = (record.callbackAttempts ?? 0) + 1;
+    let sendCompletedOk = false;
+    let sendRes: { ok: true } | { ok: false; reason: string; retryable: boolean };
     try {
-      if (!this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
-        return false;
-      }
-      const latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
-      const nextAttempts = (latest.callbackAttempts ?? 0) + 1;
+      latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
+      nextAttempts = (latest.callbackAttempts ?? 0) + 1;
       let effectivePrReminder: string | null = null;
       if (prLinkReminder !== undefined) {
         effectivePrReminder = prLinkReminder;
@@ -662,32 +665,29 @@ export class BotDelegationCoordinator {
         resultSummary,
         effectivePrReminder,
       );
-      const sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
+      sendRes = this.isArchivedCallerBotThread(latest.callerBotId, latest.callerAgentId)
         ? ({
             ok: false,
             reason: "Caller bot thread is archived or missing",
             retryable: false,
           } as const)
         : await this.sendMessageToCallerAgent(latest.callerAgentId, text, paseo);
-
       if (sendRes.ok) {
-        this.memoryStore.recordDelegationDeliverySuccess(latest.delegationId, {
-          attempts: nextAttempts,
-          deliveredAt: nowIso,
-          updatedAt: nowIso,
-        });
-        return true;
+        sendCompletedOk = true;
       }
-
-      const errorReason = sendRes.reason.slice(0, 500);
-      const retryability: BotDelegationCallbackRetryability = sendRes.retryable
-        ? "retryable"
-        : "permanent";
+    } catch (err) {
+      if (sendCompletedOk) {
+        console.error(
+          `[TeamCollab] Delegation callback failed after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+        return { claimed: true, delivered: true };
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errorReason = (errMsg || "Pre-send callback preparation error").slice(0, 500);
       const parsedNowMs = Date.parse(nowIso);
       const nextRetryAt =
-        sendRes.retryable &&
-        nextAttempts < MAX_CALLBACK_DELIVERY_ATTEMPTS &&
-        Number.isFinite(parsedNowMs)
+        nextAttempts < MAX_CALLBACK_DELIVERY_ATTEMPTS && Number.isFinite(parsedNowMs)
           ? new Date(
               parsedNowMs +
                 CALLBACK_RETRY_BACKOFF_MS[
@@ -696,56 +696,98 @@ export class BotDelegationCoordinator {
             ).toISOString()
           : null;
       console.warn(
-        `[TeamCollab] Delegation callback delivery failed (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable}): ${errorReason}`,
+        `[TeamCollab] Delegation callback pre-send failed; releasing claim for retry (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}): ${errorReason}`,
       );
-      const bot = this.botStore.getBot(latest.botId);
-      if (bot) {
-        this.recordDelegationAudit({
-          bot,
-          callerAgentId: latest.callerAgentId,
-          actorMemberId: latest.actorMemberId,
-          actorSource: "system",
-          action: "bot.delegation.callback_failed",
-          riskLevel: "medium",
-          summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
-          detail: errorReason,
-        });
-      } else {
-        try {
-          this.usageLedger?.recordAuditEvent({
-            category: "handoff",
-            action: "bot.delegation.callback_failed",
-            riskLevel: "medium",
-            actorSource: "system",
-            actorId: latest.actorMemberId ?? latest.callerAgentId,
-            targetOwnerId: `bot:${latest.botId}`,
-            targetOwnerName: latest.botName,
-            agentId: latest.callerAgentId,
-            summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
-            detail: errorReason,
-          });
-        } catch {
-          // Ignore ledger audit failure
-        }
-      }
-
-      this.memoryStore.releaseDelegationDeliveryForRetry(latest.delegationId, {
+      this.memoryStore.deliveryGate.releaseDelegationDeliveryForRetry(latest.delegationId, {
         attempts: nextAttempts,
         lastError: errorReason,
-        retryability,
+        retryability: "retryable",
         nextRetryAt,
         updatedAt: nowIso,
       });
-      if (
-        (!sendRes.retryable || nextAttempts >= MAX_CALLBACK_DELIVERY_ATTEMPTS) &&
-        latest.callerBotId
-      ) {
-        await this.failDeferredParentOnCallbackFailure(latest, nowIso, paseo, visited);
-      }
-      return false;
-    } finally {
-      this.inFlightCallbackDeliveries.delete(record.delegationId);
+      return { claimed: true, delivered: false };
     }
+
+    if (sendRes.ok) {
+      try {
+        this.memoryStore.deliveryGate.recordDelegationDeliverySuccess(latest.delegationId, {
+          attempts: nextAttempts,
+          deliveredAt: nowIso,
+          updatedAt: nowIso,
+        });
+      } catch (err) {
+        console.error(
+          `[TeamCollab] Failed to record delegation callback success after send succeeded (delegationId=${latest.delegationId}); keeping claim to avoid duplicate delivery:`,
+          err,
+        );
+      }
+      return { claimed: true, delivered: true };
+    }
+
+    const errorReason = sendRes.reason.slice(0, 500);
+    const retryability: BotDelegationCallbackRetryability = sendRes.retryable
+      ? "retryable"
+      : "permanent";
+    const parsedNowMs = Date.parse(nowIso);
+    const nextRetryAt =
+      sendRes.retryable &&
+      nextAttempts < MAX_CALLBACK_DELIVERY_ATTEMPTS &&
+      Number.isFinite(parsedNowMs)
+        ? new Date(
+            parsedNowMs +
+              CALLBACK_RETRY_BACKOFF_MS[
+                Math.min(nextAttempts - 1, CALLBACK_RETRY_BACKOFF_MS.length - 1)
+              ],
+          ).toISOString()
+        : null;
+    console.warn(
+      `[TeamCollab] Delegation callback delivery failed (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable}): ${errorReason}`,
+    );
+    const bot = this.botStore.getBot(latest.botId);
+    if (bot) {
+      this.recordDelegationAudit({
+        bot,
+        callerAgentId: latest.callerAgentId,
+        actorMemberId: latest.actorMemberId,
+        actorSource: "system",
+        action: "bot.delegation.callback_failed",
+        riskLevel: "medium",
+        summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
+        detail: errorReason,
+      });
+    } else {
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "handoff",
+          action: "bot.delegation.callback_failed",
+          riskLevel: "medium",
+          actorSource: "system",
+          actorId: latest.actorMemberId ?? latest.callerAgentId,
+          targetOwnerId: `bot:${latest.botId}`,
+          targetOwnerName: latest.botName,
+          agentId: latest.callerAgentId,
+          summary: `Failed to deliver delegation ${latest.delegationId} callback (attempt ${nextAttempts}/${MAX_CALLBACK_DELIVERY_ATTEMPTS}, retryable=${sendRes.retryable})`,
+          detail: errorReason,
+        });
+      } catch {
+        // Ignore ledger audit failure
+      }
+    }
+
+    this.memoryStore.deliveryGate.releaseDelegationDeliveryForRetry(latest.delegationId, {
+      attempts: nextAttempts,
+      lastError: errorReason,
+      retryability,
+      nextRetryAt,
+      updatedAt: nowIso,
+    });
+    if (
+      (!sendRes.retryable || nextAttempts >= MAX_CALLBACK_DELIVERY_ATTEMPTS) &&
+      latest.callerBotId
+    ) {
+      await this.failDeferredParentOnCallbackFailure(latest, nowIso, paseo, visited);
+    }
+    return { claimed: true, delivered: false };
   }
 
   private async sendMessageToCallerAgent(
@@ -801,9 +843,9 @@ export class BotDelegationCoordinator {
       if (del.delegationId.startsWith("del_pg_")) {
         continue;
       }
-      if (this.inFlightCallbackDeliveries.has(del.delegationId)) {
-        continue;
-      }
+      // In-flight callbacks are already excluded at SQL level (`callback_delivered = 0`)
+      // and guarded by the synchronous SQLite `deliveryGate.claimDelegationDelivery` inside
+      // `deliverTerminalDelegationCallback`.
       if (isDelegationPermanentCallbackFailure(del)) {
         continue;
       }
@@ -819,8 +861,7 @@ export class BotDelegationCoordinator {
       if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < delayMs) {
         continue;
       }
-      retried += 1;
-      const ok = await this.deliverTerminalDelegationCallback(
+      const res = await this.deliverTerminalDelegationCallback(
         del,
         del.status,
         del.verdict ?? null,
@@ -828,7 +869,10 @@ export class BotDelegationCoordinator {
         nowIso,
         paseo,
       );
-      if (ok) {
+      if (res.claimed) {
+        retried += 1;
+      }
+      if (res.delivered) {
         delivered += 1;
       }
     }
@@ -1015,7 +1059,10 @@ export class BotDelegationCoordinator {
     this.resumeAncestorsIfUnblocked(parentDel, nowIso);
 
     const parentWaiter = this.syncWaiters.get(parentDel.delegationId);
-    if (parentWaiter && this.memoryStore.claimDelegationDelivery(parentDel.delegationId, nowIso)) {
+    if (
+      parentWaiter &&
+      this.memoryStore.deliveryGate.claimDelegationDelivery(parentDel.delegationId, nowIso)
+    ) {
       clearTimeout(parentWaiter.timer);
       this.syncWaiters.delete(parentDel.delegationId);
       parentWaiter.resolve({
@@ -2010,7 +2057,7 @@ export class BotDelegationCoordinator {
               completedAt: failedAt,
               updatedAt: failedAt,
             });
-            this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+            this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, failedAt);
             this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
             const isUnreachableFreshThread =
               createdActualThreadId !== null &&
@@ -2171,7 +2218,7 @@ export class BotDelegationCoordinator {
             completedAt: failedAt,
             updatedAt: failedAt,
           });
-          this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+          this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, failedAt);
           this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
           this.recordTriggerAudit({
             botId: bot.id,
@@ -2964,7 +3011,7 @@ export class BotDelegationCoordinator {
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
     const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
       clearTimeout(waiter.timer);
       this.syncWaiters.delete(del.delegationId);
       waiter.resolve({
@@ -3000,7 +3047,7 @@ export class BotDelegationCoordinator {
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
     const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
       clearTimeout(waiter.timer);
       this.syncWaiters.delete(del.delegationId);
       waiter.resolve({
@@ -3388,7 +3435,7 @@ export class BotDelegationCoordinator {
     const nowIso = new Date().toISOString();
     // shortcut: state-transition dedup (last_notified_task_status) is sufficient; add a hard per-delegation counter cap only if ping-pong loops appear in production
     if (
-      !this.memoryStore.claimDelegationTaskMilestoneNotification(
+      !this.memoryStore.deliveryGate.claimDelegationTaskMilestoneNotification(
         latestDel.delegationId,
         task.status,
         nowIso,
@@ -3790,7 +3837,7 @@ export class BotDelegationCoordinator {
     }
 
     const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
       clearTimeout(waiter.timer);
       this.syncWaiters.delete(del.delegationId);
       waiter.resolve({
@@ -3894,7 +3941,7 @@ export class BotDelegationCoordinator {
     this.resumeAncestorsIfUnblocked(record, nowIso);
     const waiter = this.syncWaiters.get(record.delegationId);
     if (suppressCallback) {
-      this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso);
+      this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso);
       if (waiter) {
         clearTimeout(waiter.timer);
         this.syncWaiters.delete(record.delegationId);
@@ -3907,7 +3954,10 @@ export class BotDelegationCoordinator {
       }
       return;
     }
-    if (waiter && this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
+    if (
+      waiter &&
+      this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso)
+    ) {
       clearTimeout(waiter.timer);
       this.syncWaiters.delete(record.delegationId);
       waiter.resolve({
@@ -3999,7 +4049,10 @@ export class BotDelegationCoordinator {
     }
     gate.cancelled = true;
     this.activePlanGatesByRequestId.delete(requestId);
-    this.memoryStore.claimDelegationDelivery(gate.delegationId, new Date().toISOString());
+    this.memoryStore.deliveryGate.claimDelegationDelivery(
+      gate.delegationId,
+      new Date().toISOString(),
+    );
     const waiter = this.syncWaiters.get(gate.delegationId);
     if (waiter) {
       clearTimeout(waiter.timer);
@@ -4283,7 +4336,7 @@ export class BotDelegationCoordinator {
         completedAt: errNowIso,
         updatedAt: errNowIso,
       });
-      this.memoryStore.claimDelegationDelivery(delegationId, errNowIso);
+      this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, errNowIso);
       this.markThreadSettledIfIdle(thread.threadId, thread.agentId, errNowIso);
       escalateEarly(
         `Approver bot '${approverBot.id}' failed to start plan review (${errMsg}); awaiting human decision.`,
@@ -4294,7 +4347,7 @@ export class BotDelegationCoordinator {
     try {
       const settled = await waiterPromise;
       const doneIso = new Date().toISOString();
-      this.memoryStore.claimDelegationDelivery(delegationId, doneIso);
+      this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, doneIso);
       if (gateState.cancelled || settled.kind === "cancelled") {
         return true;
       }
@@ -4570,7 +4623,7 @@ export class BotDelegationCoordinator {
       return true;
     } finally {
       this.activePlanGatesByRequestId.delete(requestId);
-      this.memoryStore.claimDelegationDelivery(delegationId, new Date().toISOString());
+      this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, new Date().toISOString());
     }
   }
 
@@ -4629,7 +4682,6 @@ export class BotDelegationCoordinator {
     this.activePlanGatesByRequestId.clear();
     this.respondedPlanGateRequestIds.clear();
     this.planGateReviseCountByAgent.clear();
-    this.inFlightCallbackDeliveries.clear();
     this.pendingWakeupDispatchIdsByThread.clear();
     this.suspendedNativeChildrenByDelegation.clear();
     this.pendingDispatchByAgentId.clear();

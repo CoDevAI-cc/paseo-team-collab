@@ -28,12 +28,21 @@
 - [x] 清理写路径字符串前缀协议（`server/bot-delegation.ts` 不再写入 `[permanent] ` 与 `TIMEOUT: still in progress` 机器状态前缀），读路径与 SQL 优先读离散列并保留带删除期限注释的只读兼容兜底（发版 1 周后删除）
 - [x] 同步写入 `callback_delivered_at`（`callback_delivered` 置真时落盘、失败释放重试时清空）、`callback_next_retry_at`（可重试失败观测值）与 `sync_fallback`（`sync`/`auto` 回落异步/暂停时置 `1`）；不提前搬迁 `claim*` 或独立退避定时器（留给 PR-C/D）
 - [x] 在 `/tmp` 隔离副本完成实库 `v15 -> v16` 双次幂等升级演练与全量回归单测
-- [ ] **人工确认与备份实库后再合入主干**
+- [x] **人工确认与备份实库后再合入主干**
 
-## Wave 3+ PR-C ~ PR-G
+## Wave 2 PR-C — `#2` Unify the one-shot delivery gate（零 schema 改动，保持 `v16`）
 
-- [ ] PR-C：`#2` Callback delivery outbox / `claim*` 搬迁与独立退避定时器（复用 v16 观测列）
-- [ ] PR-D：`#3` Turn ownership 与并发归属收拢、`#4` Dispatch wake-up 与重试退避统一
+- [x] 收拢单一深模块 `server/delivery-gate.ts`（`OneShotDeliveryGate`），集中管理 6 处 `claim*` 与委派回调 `release` / `succeed` 原子 SQLite 语义
+- [x] 移除 `server/bot-delegation.ts` 中的易失内存 Set `inFlightCallbackDeliveries`，完全依托 SQLite `deliveryGate`（v16 离散列，无新增租约列）保证并发互斥与重启不重投
+- [x] 收敛全部调用点：`server/bot-delegation.ts`、`server/bot-runtime.ts`、`server/bot-scheduler.ts`、`index.server.ts` 与相关测试改走 `memoryStore.deliveryGate.*`，移除 `server/bot-memory.ts` 中的 8 个冗余浅方法
+- [x] 修正 `tests/bots-store-memory.test.ts:441` 陈旧 `user_version = 13` 注释并明确断言 `callback_delivered_at` 粘性语义
+- [x] 补充 `tests/delivery-gate.test.ts` 覆盖双连接并发双抢、失败释放重试 / `permanent` 过滤、重启不重投、`callback_delivered_at` 粘性及 `user_version === 16` / 33 列零变更断言
+
+> 范围说明：独立退避定时器不纳入 PR-C，留待 PR-D 统一处理。
+
+## Wave 3+ PR-D ~ PR-G
+
+- [ ] PR-D：`#3` Turn ownership 与并发归属收拢、`#4` Dispatch wake-up 与独立退避定时器统一
 - [ ] PR-E：Delegation / task 终态联动去重（含 `server/bot-scheduler.ts:982,1136,1170`、`server/bot-notifier.ts:381` 遗留 `.slice` 收拢）
 - [ ] PR-F：`#6` Thread / caller 上下文与溢出正文回读工具
 - [ ] PR-G：`#7` 指标复测（对照 `baseline.md`）、回归护栏与 OpenSpec 归档

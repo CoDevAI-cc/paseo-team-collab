@@ -897,7 +897,11 @@ export class BotScheduler {
       this.inFlightTriggerKeys.add(lockKey);
       try {
         const claimed = batch.tasks.filter((task) =>
-          this.memoryStore.claimTaskReconcileNudge(task.taskId, task.terminalFingerprint, nowIso),
+          this.memoryStore.deliveryGate.claimTaskReconcileNudge(
+            task.taskId,
+            task.terminalFingerprint,
+            nowIso,
+          ),
         );
         if (claimed.length === 0) {
           continue;
