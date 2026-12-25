@@ -29,6 +29,7 @@ import {
   teamCollabNamingStatusRpc,
   teamCollabRosterStatusRpc,
   teamCollabSoundEventsSubscription,
+  teamCollabWorkspaceAssignRpc,
 } from "../shared/contracts.js";
 import { PASEO_DAEMON_PERMISSIONS } from "../shared/rpc-permissions.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
@@ -554,5 +555,93 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     expect(resMigrated?.type).toBe("deny");
     expect(resMigrated!.message).toContain("已迁出至主机「HHH");
     expect(resMigrated!.message.length).toBe(400);
+  });
+
+  it("routes workspace.assign.request and workspace RPC handlers through server.paseo on Paseo 0.22.2", async () => {
+    const dir = path.join(tmpDir, "ws-assign-0222");
+    fs.mkdirSync(dir, { recursive: true });
+    const makeWorkspacePaseo = (metadata: Record<string, unknown>) => {
+      const state = { metadata: { ...metadata } };
+      const refCalls: string[] = [];
+      const setMetadata = vi.fn(async (patch: Record<string, unknown>) => {
+        Object.assign(state.metadata, patch);
+      });
+      const setLabel = vi.fn(async () => ({ labels: [] }));
+      const workspacesRef = vi.fn((id: string) => {
+        refCalls.push(id);
+        return {
+          id,
+          current: () => ({
+            id,
+            workspaceDirectory: dir,
+            projectRootPath: dir,
+            labels: [],
+            metadata: state.metadata,
+          }),
+          refresh: async () => ({
+            id,
+            workspaceDirectory: dir,
+            projectRootPath: dir,
+            labels: [],
+            metadata: state.metadata,
+          }),
+          setMetadata,
+          setLabel,
+        };
+      });
+      return {
+        api: {
+          hosts: {
+            list: vi.fn(async () => ({
+              self: { serverId: "h_ws", label: "WS Host" },
+              hosts: [],
+            })),
+          },
+          providers: { snapshot: vi.fn(async () => ({ entries: [] })) },
+          workspaces: {
+            list: vi.fn(async () => ({
+              entries: [],
+              pageInfo: { hasMore: false, nextCursor: null },
+            })),
+            ref: workspacesRef,
+          },
+          agents: {
+            list: vi.fn(async () => ({
+              entries: [],
+              pageInfo: { hasMore: false, nextCursor: null },
+            })),
+            ref: vi.fn((id: string) => ({
+              id,
+              current: () => null,
+              refresh: async () => null,
+            })),
+          },
+        },
+        workspacesRef,
+        setMetadata,
+        refCalls,
+      };
+    };
+
+    const servicePaseo = makeWorkspacePaseo({});
+    const shortLivedPaseo = makeWorkspacePaseo({});
+    const mock = createCompatMockServer({
+      paseo: servicePaseo.api,
+      registerAccessAuthenticator: vi.fn(),
+    });
+    teardown = contribute(mock.server, { dataDir: dir });
+    await mock.flushInitialReads();
+
+    const assignHandler = mock.rpcHandlers.get(teamCollabWorkspaceAssignRpc.name)!;
+    const result = await assignHandler(
+      { workspaceId: "ws_assign_target", memberId: null },
+      { paseo: shortLivedPaseo.api },
+    );
+
+    expect(result).toMatchObject({ workspaceId: "ws_assign_target", owner: null });
+    expect(servicePaseo.workspacesRef).toHaveBeenCalledWith("ws_assign_target");
+    expect(servicePaseo.setMetadata).toHaveBeenCalled();
+    expect(shortLivedPaseo.workspacesRef).not.toHaveBeenCalled();
+    expect(shortLivedPaseo.setMetadata).not.toHaveBeenCalled();
   });
 });

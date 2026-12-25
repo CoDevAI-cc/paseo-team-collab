@@ -1497,10 +1497,11 @@ export default function contribute(
 
   // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialLegacyCleanupReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
     for (const importedId of synced.importedIds) {
-      await attributionGuard.refreshMemberWorktrees(importedId, paseo);
+      await attributionGuard.refreshMemberWorktrees(importedId, servicePaseo);
     }
     if (synced.importedIds.length > 0) {
       try {
@@ -1528,8 +1529,9 @@ export default function contribute(
 
   // 2. Member Upsert RPC (atomic profile + masked credentials + full workspace discovery & refresh)
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     const updated = await secretStore.upsertMemberAsync(input.member, input.credentials);
-    await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
+    await attributionGuard.refreshMemberWorktrees(updated.id, servicePaseo);
     const credFields: string[] = [];
     if (input.credentials) {
       for (const [k, v] of Object.entries(input.credentials)) {
@@ -1590,10 +1592,11 @@ export default function contribute(
 
   // 4. Workspace Owner Assignment RPC
   server.handle(teamCollabWorkspaceAssignRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     let previousOwner: WorkspaceOwnerMetadata | null = null;
-    if (paseo?.workspaces?.ref) {
+    if (servicePaseo?.workspaces?.ref) {
       try {
-        const wsHandle = paseo.workspaces.ref(input.workspaceId);
+        const wsHandle = servicePaseo.workspaces.ref(input.workspaceId);
         const prevSnap =
           wsHandle.current?.() ?? (await wsHandle.refresh().catch(() => null)) ?? null;
         previousOwner = parseWorkspaceOwnerMetadata(prevSnap?.metadata);
@@ -1601,7 +1604,7 @@ export default function contribute(
         // Ignore pre-assign owner lookup errors
       }
     }
-    const assigned = await attributionGuard.assignWorkspaceOwner(input, paseo);
+    const assigned = await attributionGuard.assignWorkspaceOwner(input, servicePaseo);
     const prevId = previousOwner?.id ?? null;
     const nextId = assigned.owner?.id ?? null;
     if (prevId !== nextId) {
@@ -1644,7 +1647,7 @@ export default function contribute(
     invalidateSnapshotCache();
     if (prevId !== nextId) {
       void namingManager
-        .syncWorkspaceOwnershipTitle(input.workspaceId, resolveServicePaseo(paseo))
+        .syncWorkspaceOwnershipTitle(input.workspaceId, servicePaseo)
         .catch(() => {});
     }
     return assigned;
@@ -1653,6 +1656,7 @@ export default function contribute(
   // 4b. Sidebar Aggregated Snapshot RPC
   server.handle(teamCollabSidebarSnapshotRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     const requestedWorkspaceIds = input?.workspaceIds;
     const isUnfiltered = requestedWorkspaceIds === undefined;
 
@@ -1689,7 +1693,7 @@ export default function contribute(
         }
       }
       if (snapshotCache && snapshotGeneration === genAtCacheRead) {
-        await resolveHostId(paseo);
+        await resolveHostId(servicePaseo);
         reconcileInitialMemberPrimaryBotsIfReady();
         const cachedWorkspacesById = new Map(
           snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
@@ -1703,7 +1707,7 @@ export default function contribute(
             workspaceIds: requestedWorkspaceIds,
             workspacesById: cachedWorkspacesById,
             actorMemberId: input?.actorMemberId ?? null,
-            paseo,
+            paseo: servicePaseo,
           });
         } catch {
           botBriefs = null;
@@ -1726,7 +1730,7 @@ export default function contribute(
     const genAtStart = snapshotGeneration;
     await initialSeedReady;
 
-    const effectiveHostId = await resolveHostId(paseo);
+    const effectiveHostId = await resolveHostId(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
 
     const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
@@ -1740,7 +1744,7 @@ export default function contribute(
     }> = [];
 
     try {
-      const entries = await listAllWorkspaces(paseo);
+      const entries = await listAllWorkspaces(servicePaseo);
       if (!legacyWorktreeSweepStarted) {
         triggerStartupLegacyWorktreeSweepFromList(async () => entries);
       }
@@ -1817,7 +1821,7 @@ export default function contribute(
             workspaceIds: requestedWorkspaceIds,
             workspacesById,
             actorMemberId: input?.actorMemberId ?? null,
-            paseo,
+            paseo: servicePaseo,
           });
           return {
             workspaceBots: botBriefs.workspaceBots,
@@ -1868,7 +1872,7 @@ export default function contribute(
   // 4d. Member-Scoped Read Receipt / Ack / Snooze RPC
   server.handle(teamCollabTriageMarkReadRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return triageMonitor.markRead(input, paseo);
+    return triageMonitor.markRead(input, resolveServicePaseo(paseo));
   });
 
   // Handoff helpers
@@ -2054,13 +2058,14 @@ export default function contribute(
         interruptRunning: input.interruptRunning,
         auditActorSource: "plugin_rpc",
       },
-      paseo,
+      resolveServicePaseo(paseo),
     );
   });
 
   // 4f. Handoff Claim RPC (claim workspace from @team:<slug> pending pool)
   server.handle(teamCollabHandoffClaimRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
       const roster = secretStore.getEffectiveRoster(cachedSettings.members);
@@ -2077,7 +2082,7 @@ export default function contribute(
           currentHandoffId: latestBefore?.handoffId ?? null,
           assignedAt,
         },
-        paseo,
+        servicePaseo,
       );
 
       if (!claimResult.claimed) {
@@ -2135,7 +2140,7 @@ export default function contribute(
         createdAt: assignedAt,
       });
 
-      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo, {
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, servicePaseo, {
         workspaceDir: claimResult.workspaceCwd,
       });
 
@@ -2159,7 +2164,6 @@ export default function contribute(
 
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
-      const servicePaseo = resolveServicePaseo(paseo);
       void namingManager
         .syncWorkspaceOwnershipTitle(input.workspaceId, servicePaseo)
         .catch(() => {});
@@ -2214,8 +2218,9 @@ export default function contribute(
 
   // 4g. Handoff Detail RPC (events, annotations, suggestedReturnTarget, changedFiles)
   server.handle(teamCollabHandoffDetailRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
-    const wsSnap = await fetchWorkspaceSnapshot(input.workspaceId, paseo);
+    const wsSnap = await fetchWorkspaceSnapshot(input.workspaceId, servicePaseo);
     const workspaceDir = wsSnap?.workspaceDirectory ?? wsSnap?.projectRootPath ?? null;
     const owner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
     const pendingTeam = parseWorkspacePendingTeamMetadata(wsSnap?.metadata);
@@ -2226,7 +2231,7 @@ export default function contribute(
     const annCounts = usageLedger
       .getAnnotationCountsByWorkspaceIds([input.workspaceId])
       .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
-    const effectiveHostId = await resolveHostId(paseo);
+    const effectiveHostId = await resolveHostId(servicePaseo);
     const suggestedReturnTarget = usageLedger.deriveSuggestedReturnTarget(input.workspaceId, {
       actorMemberId: input.actorMemberId ?? null,
       currentHostId: effectiveHostId,
@@ -2278,12 +2283,13 @@ export default function contribute(
         authorTeamId: input.authorTeamId ?? null,
         auditActorSource: "plugin_rpc",
       },
-      paseo,
+      resolveServicePaseo(paseo),
     );
   });
 
   // 4i. Handoff Resolve / Reopen Annotation RPC
   server.handle(teamCollabHandoffResolveAnnotationRpc, async (input, { paseo }) => {
+    const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
       const roster = secretStore.getEffectiveRoster(cachedSettings.members);
@@ -2306,7 +2312,7 @@ export default function contribute(
         .getAnnotationCountsByWorkspaceIds([input.workspaceId])
         .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
 
-      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo);
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, servicePaseo);
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
 
@@ -2323,11 +2329,11 @@ export default function contribute(
   // 4j. Cross-Host Handoff RPCs
   server.handle(teamCollabHandoffCrossHostProbeRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.probe(input, paseo);
+    return crossHostHandoff.probe(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostPreflightRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.preflight(input, paseo);
+    return crossHostHandoff.preflight(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostExportStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
@@ -2363,11 +2369,11 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostCommitSourceRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.commitSource(input, paseo);
+    return crossHostHandoff.commitSource(input, resolveServicePaseo(paseo));
   });
   server.handle(teamCollabHandoffCrossHostUnlockRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    const res = await crossHostHandoff.unlock(input, paseo);
+    const res = await crossHostHandoff.unlock(input, resolveServicePaseo(paseo));
     if (res.unlocked) {
       try {
         usageLedger.recordAuditEvent({
