@@ -64,6 +64,8 @@ import {
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
+  buildShowcaseModelRoutingPoolInspect,
+  buildShowcaseModelRoutingPreview,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
   buildShowcaseUsageOutput,
@@ -3114,6 +3116,12 @@ export function useRpc(contract: { name: string }): (input?: unknown) => Promise
           degradedReason: null,
         };
       }
+      case "team_collab.model_routing.pool.inspect.request":
+        return buildShowcaseModelRoutingPoolInspect();
+      case "team_collab.model_routing.preview.request":
+        return buildShowcaseModelRoutingPreview(
+          (input ?? {}) as Parameters<typeof buildShowcaseModelRoutingPreview>[0],
+        );
       case CLIENT_NOTIFICATION_FILTER_GET_RPC:
       case CLIENT_NOTIFICATION_FILTER_SET_RPC:
         return {

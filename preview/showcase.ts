@@ -51,7 +51,14 @@ import {
   TeamCollabBotsHubPromoteSkillOutput,
   TeamCollabHandoffCrossHostProbeOutput,
   TeamCollabHandoffDetailOutput,
+  type TeamCollabModelRoutingPoolInspectOutput,
+  type TeamCollabModelRoutingPreviewInput,
+  type TeamCollabModelRoutingPreviewOutput,
   TeamCollabSidebarSnapshotOutput,
+  resolveCatalogEntryTiers,
+  resolveOrderedTierModels,
+  inferProviderFamily,
+  bumpRoutingTier,
   TeamCollabTriageSnapshotOutput,
   TeamCollabUsageQueryOutput,
   TeamMemberProfile,
@@ -1917,51 +1924,121 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
     enabled: true,
     allowHeterogeneousDegradation: true,
     autoRolloverPrimaryThreads: true,
+    providerConcurrencyLimits: {
+      "acme-code": 4,
+    },
     catalog: {
-      "antigravity/gemini-4-neon": {
-        family: "google",
+      "acme-cloud/nova-max": {
+        enabled: true,
+        family: "nova",
         tier: "plan",
+        tiers: ["plan", "review", "max"],
         caps: { vision: true, tools: true, longContext: true },
+        softConcurrencyLimit: 2,
+        hardConcurrencyLimit: 4,
+        excludePresets: [],
+        thinkingOptionId: "xhigh",
+        source: "auto",
       },
-      "antigravity/gemini-4-hydrogen": {
-        family: "google",
+      "acme-cloud/nova-pro": {
+        enabled: true,
+        family: "nova",
         tier: "standard",
+        tiers: ["standard", "plan"],
         caps: { vision: true, tools: true, longContext: true },
+        softConcurrencyLimit: 3,
+        hardConcurrencyLimit: 6,
+        excludePresets: [],
+        thinkingOptionId: "high",
+        source: "auto",
       },
-      "antigravity/gemini-4-carbon": {
-        family: "google",
+      "acme-cloud/nova-lite": {
+        enabled: true,
+        family: "nova",
         tier: "fast",
+        tiers: ["fast", "standard"],
         caps: { vision: true, tools: true, longContext: false },
+        softConcurrencyLimit: 6,
+        hardConcurrencyLimit: 12,
+        excludePresets: [],
+        thinkingOptionId: "medium",
+        source: "auto",
       },
-      "opencode/deepseek-v4.1-flash-free": {
-        family: "deepseek",
+      "acme-code/atlas-review": {
+        enabled: true,
+        family: "atlas",
         tier: "review",
+        tiers: ["review", "plan"],
         caps: { vision: false, tools: true, longContext: true },
+        softConcurrencyLimit: 2,
+        hardConcurrencyLimit: 4,
+        excludePresets: ["scout"],
+        thinkingOptionId: "high",
+        source: "manual",
       },
-      "glm-acp-agent/glm-5.4": {
-        family: "zhipu",
+      "acme-code/atlas-std": {
+        enabled: true,
+        family: "atlas",
         tier: "standard",
+        tiers: ["standard", "review"],
         caps: { vision: false, tools: true, longContext: true },
+        softConcurrencyLimit: 2,
+        hardConcurrencyLimit: 4,
+        excludePresets: [],
+        thinkingOptionId: "high",
+        source: "auto",
       },
-      "glm-acp-agent/glm-5.3-flash": {
-        family: "zhipu",
+      "acme-code/atlas-fast": {
+        enabled: true,
+        family: "atlas",
         tier: "fast",
+        tiers: ["fast"],
         caps: { vision: false, tools: true, longContext: false },
+        softConcurrencyLimit: 4,
+        hardConcurrencyLimit: 8,
+        excludePresets: [],
+        source: "auto",
       },
     },
+    tierModels: {
+      fast: ["acme-cloud/nova-lite", "acme-code/atlas-fast"],
+      standard: ["acme-cloud/nova-pro", "acme-code/atlas-std"],
+      plan: ["acme-cloud/nova-max", "acme-code/atlas-review"],
+      review: ["acme-code/atlas-review", "acme-cloud/nova-max", "acme-code/atlas-std"],
+      max: ["acme-cloud/nova-max", "acme-code/atlas-review"],
+    },
     presets: {
+      coordinator: {
+        id: "coordinator",
+        tier: "standard",
+        loadBalanceMode: "priority",
+        primary: "acme-cloud/nova-pro",
+        thinkingOptionId: "medium",
+        fallbackChain: [
+          {
+            provider: "acme-code/atlas-std",
+            strategy: "peer_first",
+          },
+        ],
+        readonly: false,
+        leaf: false,
+        requiredCaps: ["tools"],
+        heterogeneous: false,
+        firstByteTimeoutSec: 60,
+      },
       plan: {
         id: "plan",
         tier: "plan",
-        primary: "antigravity/gemini-4-neon",
+        loadBalanceMode: "priority",
+        primary: "acme-cloud/nova-max",
         thinkingOptionId: "xhigh",
         fallbackChain: [
           {
-            provider: "glm-acp-agent/glm-5.4",
+            provider: "acme-code/atlas-review",
             strategy: "peer_first",
           },
           {
-            provider: "antigravity/gemini-4-hydrogen",
+            provider: "acme-cloud/nova-pro",
             strategy: "tier_down",
             thinkingOptionId: "high",
           },
@@ -1977,11 +2054,12 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       architect: {
         id: "architect",
         tier: "plan",
-        primary: "antigravity/gemini-4-neon",
+        loadBalanceMode: "priority",
+        primary: "acme-cloud/nova-max",
         thinkingOptionId: "xhigh",
         fallbackChain: [
           {
-            provider: "antigravity/gemini-4-hydrogen",
+            provider: "acme-cloud/nova-pro",
             strategy: "tier_down",
             thinkingOptionId: "high",
           },
@@ -1997,16 +2075,17 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       review: {
         id: "review",
         tier: "review",
-        primary: "opencode/deepseek-v4.1-flash-free",
+        loadBalanceMode: "overflow",
+        primary: "acme-code/atlas-review",
         thinkingOptionId: "high",
         fallbackChain: [
           {
-            provider: "antigravity/gemini-4-neon",
+            provider: "acme-cloud/nova-max",
             strategy: "peer_first",
             thinkingOptionId: "high",
           },
           {
-            provider: "glm-acp-agent/glm-5.4",
+            provider: "acme-code/atlas-std",
             strategy: "tier_down",
           },
         ],
@@ -2015,20 +2094,22 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
         lazyToolConfig: "profiles/review.yaml",
         requiredCaps: ["tools"],
         heterogeneous: true,
-        firstByteTimeoutSec: 75,
+        firstByteTimeoutSec: 45,
+        maxToolCalls: 25,
       },
       impl: {
         id: "impl",
         tier: "standard",
-        primary: "antigravity/gemini-4-hydrogen",
+        loadBalanceMode: "overflow",
+        primary: "acme-cloud/nova-pro",
         thinkingOptionId: "high",
         fallbackChain: [
           {
-            provider: "glm-acp-agent/glm-5.4",
+            provider: "acme-code/atlas-std",
             strategy: "peer_first",
           },
           {
-            provider: "opencode/deepseek-v4.1-flash-free",
+            provider: "acme-cloud/nova-lite",
             strategy: "tier_down",
             thinkingOptionId: "low",
           },
@@ -2043,11 +2124,12 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       scout: {
         id: "scout",
         tier: "fast",
-        primary: "antigravity/gemini-4-carbon",
+        loadBalanceMode: "least_loaded",
+        primary: "acme-cloud/nova-lite",
         thinkingOptionId: "medium",
         fallbackChain: [
           {
-            provider: "glm-acp-agent/glm-5.3-flash",
+            provider: "acme-code/atlas-fast",
             strategy: "peer_first",
           },
         ],
@@ -2061,10 +2143,11 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       scheduled: {
         id: "scheduled",
         tier: "fast",
-        primary: "glm-acp-agent/glm-5.3-flash",
+        loadBalanceMode: "least_loaded",
+        primary: "acme-code/atlas-fast",
         fallbackChain: [
           {
-            provider: "antigravity/gemini-4-carbon",
+            provider: "acme-cloud/nova-lite",
             strategy: "peer_first",
           },
         ],
@@ -2077,11 +2160,12 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       peak: {
         id: "peak",
         tier: "max",
-        primary: "antigravity/gemini-4-neon",
+        loadBalanceMode: "priority",
+        primary: "acme-cloud/nova-max",
         thinkingOptionId: "xhigh",
         fallbackChain: [
           {
-            provider: "antigravity/gemini-4-hydrogen",
+            provider: "acme-cloud/nova-pro",
             strategy: "tier_down",
             thinkingOptionId: "high",
           },
@@ -2110,6 +2194,465 @@ export const SHOWCASE_HOST_MODEL_ROUTING_SETTINGS: HostModelRoutingSettings =
       outerFailureDefaultMode: "takeover",
     },
   });
+
+export function buildShowcaseModelRoutingPoolInspect(): TeamCollabModelRoutingPoolInspectOutput {
+  return {
+    fetchedAt: agoIso(1),
+    pricingStatus: {
+      enabled: true,
+      lastFetchedAt: agoIso(15),
+      totalModels: 6,
+      stale: false,
+      lastError: null,
+    },
+    providers: [
+      {
+        provider: "acme-cloud",
+        models: ["nova-max", "nova-pro", "nova-lite"],
+        available: true,
+        label: "Acme Cloud",
+        shownModels: ["nova-pro", "nova-max", "nova-lite"],
+        modelOptions: [
+          {
+            id: "nova-max",
+            label: "Nova Max",
+            isDefault: false,
+            isSelectable: true,
+            defaultThinkingOptionId: "xhigh",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Very High", isDefault: true },
+            ],
+          },
+          {
+            id: "nova-pro",
+            label: "Nova Pro",
+            isDefault: true,
+            isSelectable: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+            ],
+          },
+          {
+            id: "nova-lite",
+            label: "Nova Lite",
+            isDefault: false,
+            isSelectable: true,
+            defaultThinkingOptionId: "medium",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium", isDefault: true },
+            ],
+          },
+        ],
+      },
+      {
+        provider: "acme-code",
+        models: ["atlas-review", "atlas-std", "atlas-fast"],
+        available: true,
+        label: "Acme Code",
+        shownModels: ["atlas-std", "atlas-review", "atlas-fast"],
+        modelOptions: [
+          {
+            id: "atlas-review",
+            label: "Atlas Review",
+            isDefault: false,
+            isSelectable: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+              { id: "xhigh", label: "Very High" },
+            ],
+          },
+          {
+            id: "atlas-std",
+            label: "Atlas Standard",
+            isDefault: true,
+            isSelectable: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+            ],
+          },
+          {
+            id: "atlas-fast",
+            label: "Atlas Fast",
+            isDefault: false,
+            isSelectable: true,
+          },
+        ],
+      },
+    ],
+    discoveredModels: [
+      {
+        spec: "acme-cloud/nova-max",
+        provider: "acme-cloud",
+        modelId: "nova-max",
+        label: "Nova Max",
+        available: true,
+        legacy: false,
+        isDefault: false,
+        shownRank: 1,
+        hasThinking: true,
+        thinkingOptionCount: 4,
+        defaultThinkingOptionId: "xhigh",
+        family: "nova",
+        caps: { vision: true, tools: true, longContext: true },
+        blendedPriceUsd: 20,
+        inputPerMillionUsd: 8,
+        outputPerMillionUsd: 24,
+        contextWindow: 200_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["plan", "review", "max"],
+      },
+      {
+        spec: "acme-cloud/nova-pro",
+        provider: "acme-cloud",
+        modelId: "nova-pro",
+        label: "Nova Pro",
+        available: true,
+        legacy: false,
+        isDefault: true,
+        shownRank: 0,
+        hasThinking: true,
+        thinkingOptionCount: 3,
+        defaultThinkingOptionId: "high",
+        family: "nova",
+        caps: { vision: true, tools: true, longContext: true },
+        blendedPriceUsd: 8.1,
+        inputPerMillionUsd: 2.5,
+        outputPerMillionUsd: 10,
+        contextWindow: 200_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["standard", "plan"],
+      },
+      {
+        spec: "acme-cloud/nova-lite",
+        provider: "acme-cloud",
+        modelId: "nova-lite",
+        label: "Nova Lite",
+        available: true,
+        legacy: false,
+        isDefault: false,
+        shownRank: 2,
+        hasThinking: true,
+        thinkingOptionCount: 2,
+        defaultThinkingOptionId: "medium",
+        family: "nova",
+        caps: { vision: true, tools: true, longContext: false },
+        blendedPriceUsd: 0.98,
+        inputPerMillionUsd: 0.3,
+        outputPerMillionUsd: 1.2,
+        contextWindow: 128_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["fast", "standard"],
+      },
+      {
+        spec: "acme-code/atlas-review",
+        provider: "acme-code",
+        modelId: "atlas-review",
+        label: "Atlas Review",
+        available: true,
+        legacy: false,
+        isDefault: false,
+        shownRank: 1,
+        hasThinking: true,
+        thinkingOptionCount: 3,
+        defaultThinkingOptionId: "high",
+        family: "atlas",
+        caps: { vision: false, tools: true, longContext: true },
+        blendedPriceUsd: 9.75,
+        inputPerMillionUsd: 3,
+        outputPerMillionUsd: 12,
+        contextWindow: 256_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["review", "plan"],
+      },
+      {
+        spec: "acme-code/atlas-std",
+        provider: "acme-code",
+        modelId: "atlas-std",
+        label: "Atlas Standard",
+        available: true,
+        legacy: false,
+        isDefault: true,
+        shownRank: 0,
+        hasThinking: true,
+        thinkingOptionCount: 3,
+        defaultThinkingOptionId: "high",
+        family: "atlas",
+        caps: { vision: false, tools: true, longContext: true },
+        blendedPriceUsd: 5.85,
+        inputPerMillionUsd: 1.8,
+        outputPerMillionUsd: 7.2,
+        contextWindow: 128_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["standard", "review"],
+      },
+      {
+        spec: "acme-code/atlas-fast",
+        provider: "acme-code",
+        modelId: "atlas-fast",
+        label: "Atlas Fast",
+        available: true,
+        legacy: false,
+        isDefault: false,
+        shownRank: 2,
+        hasThinking: false,
+        thinkingOptionCount: 0,
+        family: "atlas",
+        caps: { vision: false, tools: true, longContext: false },
+        blendedPriceUsd: 0.65,
+        inputPerMillionUsd: 0.2,
+        outputPerMillionUsd: 0.8,
+        contextWindow: 64_000,
+        pricingSource: "models_dev",
+        recommendedTiers: ["fast"],
+      },
+    ],
+    recommendedCatalog: structuredClone(SHOWCASE_HOST_MODEL_ROUTING_SETTINGS.catalog),
+    recommendedTierModels: structuredClone(SHOWCASE_HOST_MODEL_ROUTING_SETTINGS.tierModels),
+    concurrencyByProvider: {
+      "acme-cloud": 1,
+      "acme-code": 1,
+    },
+    concurrencyByModel: {
+      "acme-cloud/nova-pro": 1,
+      "acme-code/atlas-review": 1,
+    },
+    circuitStates: [],
+  };
+}
+
+export function buildShowcaseModelRoutingPreview(
+  input?: Partial<TeamCollabModelRoutingPreviewInput>,
+): TeamCollabModelRoutingPreviewOutput {
+  const settings = input?.draftSettings ?? SHOWCASE_HOST_MODEL_ROUTING_SETTINGS;
+  const presetId = input?.presetId?.trim() || "review";
+  const preset =
+    settings.presets[presetId] ??
+    SHOWCASE_HOST_MODEL_ROUTING_SETTINGS.presets[presetId] ??
+    SHOWCASE_HOST_MODEL_ROUTING_SETTINGS.presets.impl!;
+  const risk = input?.risk ?? "normal";
+  const triggerSource = input?.triggerSource ?? "manual";
+  const effectiveTier =
+    risk === "high" && settings.triggerRules.highRiskBumpOneTier
+      ? bumpRoutingTier(preset.tier, 1)
+      : preset.tier;
+  const loadBalanceMode = preset.loadBalanceMode ?? "priority";
+
+  const inspectSnap = buildShowcaseModelRoutingPoolInspect();
+  const candidates: Array<{
+    spec: string;
+    source: "preset_primary" | "tier_match" | "fallback";
+    sameTier: boolean;
+  }> = [];
+  const seen = new Set<string>();
+  const push = (
+    spec: string | undefined,
+    source: "preset_primary" | "tier_match" | "fallback",
+    sameTier: boolean,
+  ) => {
+    const clean = spec?.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    candidates.push({ spec: clean, source, sameTier });
+  };
+  push(preset.primary, "preset_primary", true);
+  (preset.preferredModels ?? []).forEach((s) => push(s, "preset_primary", true));
+  resolveOrderedTierModels(effectiveTier, settings).forEach((s) => push(s, "tier_match", true));
+  preset.fallbackChain.forEach((fb) => push(fb.provider, "fallback", fb.strategy === "peer_first"));
+  if (candidates.length === 0) {
+    Object.entries(settings.catalog).forEach(([spec, entry]) => {
+      if (
+        entry &&
+        entry.enabled !== false &&
+        resolveCatalogEntryTiers(entry).includes(effectiveTier)
+      ) {
+        push(spec, "tier_match", true);
+      }
+    });
+  }
+
+  const producerProvider = input?.producerProvider?.trim() || undefined;
+  const producerFamily = producerProvider
+    ? inferProviderFamily(producerProvider, settings.catalog)
+    : undefined;
+
+  const trace: TeamCollabModelRoutingPreviewOutput["trace"] = [];
+  const eligible: Array<{
+    spec: string;
+    source: "preset_primary" | "tier_match" | "fallback";
+    sameTier: boolean;
+    family: string;
+    active: number;
+    soft: number | null;
+    hard: number | null;
+    providerActive: number;
+    providerHard: number | null;
+    softSaturated: boolean;
+    occupancyRatio: number;
+  }> = [];
+
+  candidates.forEach((cand) => {
+    const entry = settings.catalog[cand.spec];
+    const family = inferProviderFamily(cand.spec, settings.catalog);
+    const providerKey = cand.spec.split("/")[0] ?? cand.spec;
+    const active = inspectSnap.concurrencyByModel[cand.spec] ?? 0;
+    const soft = entry?.softConcurrencyLimit ?? null;
+    const hard = entry?.hardConcurrencyLimit ?? null;
+    const providerActive = inspectSnap.concurrencyByProvider[providerKey] ?? 0;
+    const providerHard = settings.providerConcurrencyLimits[providerKey] ?? null;
+    const hardLimited =
+      (hard !== null && active >= hard) ||
+      (providerHard !== null && providerActive >= providerHard);
+    const effectiveSoft = soft !== null && hard !== null ? Math.min(soft, hard) : soft;
+    const softSaturated = effectiveSoft !== null && active >= effectiveSoft;
+    const modelDenom = hard ?? soft;
+    const occupancyRatio = Math.max(
+      modelDenom ? active / modelDenom : active / 100,
+      providerHard ? providerActive / providerHard : 0,
+    );
+    const conc = {
+      providerActive,
+      providerHardLimit: providerHard,
+      modelActive: active,
+      modelSoftLimit: soft,
+      modelHardLimit: hard,
+      hardLimited,
+      softSaturated,
+      occupancyRatio,
+    };
+
+    if (entry?.excludePresets?.includes(presetId)) {
+      trace.push({
+        spec: cand.spec,
+        source: cand.source,
+        sameTier: cand.sameTier,
+        family,
+        status: "eliminated",
+        stage: 1,
+        reason: "exclude_preset",
+        concurrency: conc,
+      });
+      return;
+    }
+    if (hardLimited) {
+      trace.push({
+        spec: cand.spec,
+        source: cand.source,
+        sameTier: cand.sameTier,
+        family,
+        status: "eliminated",
+        stage: 2,
+        reason: "hard_concurrency_limit",
+        concurrency: conc,
+      });
+      return;
+    }
+    if (preset.heterogeneous && producerFamily && family === producerFamily) {
+      trace.push({
+        spec: cand.spec,
+        source: cand.source,
+        sameTier: cand.sameTier,
+        family,
+        status: "eliminated",
+        stage: 3,
+        reason: "same_family_as_producer",
+        concurrency: conc,
+      });
+      return;
+    }
+    eligible.push({
+      spec: cand.spec,
+      source: cand.source,
+      sameTier: cand.sameTier,
+      family,
+      active,
+      soft,
+      hard,
+      providerActive,
+      providerHard,
+      softSaturated,
+      occupancyRatio,
+    });
+  });
+
+  const selected = eligible[0];
+  if (!selected) {
+    return {
+      ok: false,
+      failureReason: "capability_unavailable",
+      failureMessage: `No eligible candidate for preset ${presetId}.`,
+      loadBalanceMode,
+      trace,
+    };
+  }
+
+  eligible.forEach((cand, idx) => {
+    const conc = {
+      providerActive: cand.providerActive,
+      providerHardLimit: cand.providerHard,
+      modelActive: cand.active,
+      modelSoftLimit: cand.soft,
+      modelHardLimit: cand.hard,
+      hardLimited: false,
+      softSaturated: cand.softSaturated,
+      occupancyRatio: cand.occupancyRatio,
+    };
+    trace.push({
+      spec: cand.spec,
+      source: cand.source,
+      sameTier: cand.sameTier,
+      family: cand.family,
+      status: idx === 0 ? "selected" : "standby",
+      stage: 4,
+      ...(idx === 0 ? { reason: loadBalanceMode } : {}),
+      concurrency: conc,
+    });
+  });
+
+  const reasons: string[] = [
+    preset.heterogeneous && producerFamily ? "heterogeneous_selected" : loadBalanceMode,
+  ];
+  const thinkingOptionId =
+    preset.thinkingOptionId ?? settings.catalog[selected.spec]?.thinkingOptionId;
+  const reasonStr = reasons.join(", ");
+
+  return {
+    ok: true,
+    decision: {
+      presetId,
+      tier: effectiveTier,
+      plannedProvider: eligible[0]!.spec,
+      actualProvider: selected.spec,
+      providerFamily: selected.family,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      readonly: preset.readonly,
+      leaf: preset.leaf,
+      heterogeneous: preset.heterogeneous,
+      heterogeneousDegraded: false,
+      fallbackUsed: false,
+      reason: reasonStr,
+      triggerSource,
+      risk,
+      ...(producerProvider ? { producerProvider } : {}),
+      ...(producerFamily ? { producerFamily } : {}),
+      decidedAt: agoIso(0),
+    },
+    summary: `[Routing] preset=${presetId} · ${selected.spec} (${reasonStr})`,
+    loadBalanceMode,
+    trace,
+  };
+}
 
 export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOutput {
   const events =
@@ -2230,12 +2773,12 @@ export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOu
             isCrossMember: false,
             isPersistent: false,
             summary:
-              "[Routing] preset=impl · 原计划 antigravity/gemini-4-hydrogen -> 实际 antigravity/gemini-4-hydrogen（default）",
+              "[Routing] preset=impl · 原计划 acme-cloud/nova-pro -> 实际 acme-cloud/nova-pro（overflow）",
             detail: JSON.stringify({
               presetId: "impl",
               tier: "standard",
-              plannedProvider: "antigravity/gemini-4-hydrogen",
-              actualProvider: "antigravity/gemini-4-hydrogen",
+              plannedProvider: "acme-cloud/nova-pro",
+              actualProvider: "acme-cloud/nova-pro",
               readonly: false,
               leaf: true,
             }),
@@ -2259,11 +2802,11 @@ export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOu
             isCrossMember: false,
             isPersistent: false,
             summary:
-              "[Routing] 原计划 opencode/deepseek-v4.1-flash-free -> 实际 antigravity/gemini-4-neon（circuit_open, heterogeneous_degraded）",
+              "[Routing] 原计划 acme-code/atlas-review -> 实际 acme-cloud/nova-max（circuit_open, heterogeneous_degraded）",
             detail: JSON.stringify({
               presetId: "review",
-              plannedProvider: "opencode/deepseek-v4.1-flash-free",
-              actualProvider: "antigravity/gemini-4-neon",
+              plannedProvider: "acme-code/atlas-review",
+              actualProvider: "acme-cloud/nova-max",
               heterogeneousDegraded: true,
               reason: "circuit_open, heterogeneous_degraded",
             }),
@@ -2287,7 +2830,7 @@ export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOu
             isCrossMember: false,
             isPersistent: false,
             summary:
-              "[Routing] 切换 antigravity/gemini-4-neon -> antigravity/gemini-4-hydrogen（step_down_on_plan_approve）",
+              "[Routing] 切换 acme-cloud/nova-max -> acme-cloud/nova-pro（step_down_on_plan_approve）",
             detail: JSON.stringify({
               fromPreset: "plan",
               toPreset: "impl",
@@ -2313,7 +2856,7 @@ export function buildShowcaseAuditOutput(hostId: string): TeamCollabAuditQueryOu
             isCrossMember: false,
             isPersistent: false,
             summary:
-              "[Routing] 自动升档(advisor#1) antigravity/gemini-4-hydrogen -> antigravity/gemini-4-neon（loop:repeated_tool_call）",
+              "[Routing] 自动升档(advisor#1) acme-cloud/nova-pro -> acme-cloud/nova-max（loop:repeated_tool_call）",
             detail: JSON.stringify({
               mode: "advisor",
               trigger: "loop:repeated_tool_call",

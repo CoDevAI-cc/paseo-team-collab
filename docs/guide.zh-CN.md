@@ -199,42 +199,49 @@
 
 ## 9. 模型路由策略与派发护栏
 
-动态模型路由在不增加 SQLite DDL、且 `teamCollabSettings` 保持 `version: 1` 的前提下，按三层配置决定派发子代理的 provider、model、思考档位与运行守卫。
+动态模型路由在不增加 SQLite DDL、且 `teamCollabSettings` 保持 `version: 1` 的前提下，按三层配置决定派发子代理的 provider、model、思考档位与运行守卫。开源内置预设**不含任何具体厂商模型名**，默认 `providerConcurrencyLimits` 为 `{}`；空白宿主机在热路径自动基于实时 `paseo.providers.snapshot()` 与 `models.dev` 元数据合成冷启动推荐模型池与档位有序队列，不改写持久化配置。
 
-### 9.1 三层配置说明
+### 9.1 三层配置与设置页三区块
 
-| 层级         | 配置位置                          | 作用与行为                                                                                                                                                          |
-| :----------- | :-------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **宿主机层** | `teamCollabSettings.modelRouting` | 总开关（`enabled`、`allowHeterogeneousDegradation`、`autoRolloverPrimaryThreads`）、预设表、`triggerRules`、`circuitBreaker`、`escalation` 与 `catalog`。           |
-| **Bot 层**   | `BotDefinition.routingPolicy`     | 单 Bot 的 `defaultPresetId`、三态策略（`escalationEnabled`、`allowCrossProviderRelay`、`autoRolloverPrimaryThreads`）与 `presetOverrides`（传 `null` 可显式清除）。 |
-| **仓库层**   | `<repo>/.paseo/team-collab.json`  | 只读仓库配置（`highRiskPaths`、`reviewGateMode`、`docsFocus`），按 `cwd + mtimeMs` 缓存（上限 200 条；缺失或损坏时静默返回 `null`）。                               |
+| 层级         | 配置位置                          | 作用与行为                                                                                                                                                                                                                           |
+| :----------- | :-------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **宿主机层** | `teamCollabSettings.modelRouting` | 总开关（`enabled`、`allowHeterogeneousDegradation`、`autoRolloverPrimaryThreads`）、一模多档 `catalog`、档位有序队列 `tierModels`、8 阶段 `presets`、`triggerRules`、`circuitBreaker`、`escalation` 与 `providerConcurrencyLimits`。 |
+| **Bot 层**   | `BotDefinition.routingPolicy`     | 单 Bot 的 `defaultPresetId`、三态策略（`escalationEnabled`、`allowCrossProviderRelay`、`autoRolloverPrimaryThreads`）与 `presetOverrides`（传 `null` 可显式清除）。                                                                  |
+| **仓库层**   | `<repo>/.paseo/team-collab.json`  | 只读仓库配置（`highRiskPaths`、`reviewGateMode`、`docsFocus`），按 `cwd + mtimeMs` 缓存（上限 200 条；缺失或损坏时静默返回 `null`）。                                                                                                |
 
-可在 **Settings → Plugins → Team Collab & Bots → 模型路由与派发护栏** 展开宿主机配置卡（默认折叠），并在 Bot 编辑弹窗中配置单 Bot 路由策略与查看实时 **只读执行**、**异构 · 允许降级** / **严格异构** 及保留的 `presetOverrides` 徽标。
+可在 **Settings → Plugins → Team Collab & Bots → 模型路由与派发护栏** 展开宿主机配置卡（默认折叠），在 Web / Desktop / Mobile 端分为三个响应式区块：
 
-![宿主机动态模型路由配置卡展开视图：含预设编辑、触发规则、熔断与自动升档参数](../assets/screenshots/model-routing-settings.png)
+1. **顶部实时路由试算预览条**：普通文档流卡片（禁用 `position: sticky`），支持切换阶段、风险（`low`/`normal`/`high`）、触发源与可选产出方模型（切到异构 `review` 时高亮提示）。草稿或条件变更后 `250ms` 防抖调用只读 `team_collab.model_routing.preview.request`（带单调递增序号防乱序），展示选中模型、思考档位、实时并发槽位（`active/soft/hard`）、可审计 `reason` 标签与可折叠 `CandidateTraceEntry[]` 过滤轨迹明细。
+2. **动态宿主模型池管理**：提供显式 **重新探测**（仅点击时调用 `pool.inspect({ refresh: true })`，不自动外网刷新）、**应用推荐分组**（默认保留 `manual` 手动条目不覆盖，并支持显式确认重建）、**手动添加模型**、按 provider / 搜索词 / 仅看已启用筛选、5 档位多选标签（同步写入 `tiers`、兼容 `tier` 与 `tierModels`）、折叠高级参数（`family`、默认 `thinkingOptionId`、`caps`、`softConcurrencyLimit`/`hardConcurrencyLimit` 且保存前校验 `soft <= hard`、`excludePresets` 排除阶段）以及底部的 `providerConcurrencyLimits` 供应商级并发硬上限折叠卡。
+3. **档位队列与 8 阶段预设编排**：支持在 **阶段策略** 与 **档位队列** 间切换。档位队列支持 `fast..max` 上移/下移排序、从模型池加入与移除；阶段策略覆盖 8 个内置阶段与自定义阶段，支持 `loadBalanceMode`、池内有序模型选择、思考档位选择、回退链选择、执行标志、`requiredCaps`、`firstByteTimeoutSec` 与 `maxToolCalls`，下方保留全局开关、触发规则、熔断与自动升档配置。
 
-### 9.2 内置 7 个预设与优先级
+![宿主机动态模型路由配置卡展开视图：含顶部实时试算条、动态模型池、档位队列与 8 阶段预设编辑、触发规则、熔断与自动升档参数](../assets/screenshots/model-routing-settings.png)
 
-预设匹配优先级为：`显式 profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`。当 `risk === "high"` 或 `targetPaths` 命中仓库 `highRiskPaths` 且开启 `triggerRules.highRiskBumpOneTier` 时，路由档位自动上调一级（封顶 `max`）。
+### 9.2 内置 8 个阶段预设与 Decision 1B 默认负载策略
 
-| 预设 ID     | 档位       | 只读（RO） | 叶节点隔离（Leaf） | 异构审查（Hetero） | 默认 `stepDownOnPlanApprove` |
-| :---------- | :--------- | :--------- | :----------------- | :----------------- | :--------------------------- |
-| `plan`      | `plan`     | 否         | 是                 | 否                 | `impl`                       |
-| `architect` | `plan`     | 否         | 是                 | 否                 | `impl`                       |
-| `review`    | `review`   | 是         | 是                 | 是                 | —                            |
-| `impl`      | `standard` | 否         | 是                 | 否                 | —                            |
-| `scout`     | `fast`     | 是         | 是                 | 否                 | —                            |
-| `scheduled` | `fast`     | 否         | 是                 | 否                 | —                            |
-| `peak`      | `max`      | 否         | 是                 | 否                 | —                            |
+预设匹配优先级为：`显式 profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`。在 `manual` / `delegation` 线程且 `hop === 0`、Bot 未设置 `routingPolicy.defaultPresetId` 时，优先保留 Bot 显式配置的 `provider`/`model`，仅在 `hop > 0` 故障转移或定时/后台触发时走预设路由。当 `risk === "high"` 或 `targetPaths` 命中仓库 `highRiskPaths` 且开启 `triggerRules.highRiskBumpOneTier` 时，路由档位自动上调一级（封顶 `max`）。
 
-内置默认分层偏好（在宿主 `catalog` 或 `primary` 未显式覆盖时生效）：`plan`/`architect` 默认偏好 `gemini-4-neon`（仅终极 fallback 允许回退 `orchestrator-neon`）；`impl` 默认偏好 `gemini-4-hydrogen`；`review` 首选 `pi/custom/glm-5.4`（`firstByteTimeoutSec: 45s`、`maxToolCalls: 25`、`fallbackChain` 指向 `gemini-4-neon`，且显式禁止回退 `orchestrator-neon`）。
+| 预设 ID       | 档位       | 默认 `loadBalanceMode` | 只读（RO） | 叶节点隔离（Leaf） | 异构审查（Hetero） | 默认 `stepDownOnPlanApprove`   |
+| :------------ | :--------- | :--------------------- | :--------- | :----------------- | :----------------- | :----------------------------- |
+| `coordinator` | `standard` | `priority`             | 否         | 否                 | 否                 | —                              |
+| `plan`        | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                         |
+| `architect`   | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                         |
+| `review`      | `review`   | `overflow`             | 是         | 是                 | 是                 | —（`45s`，`maxToolCalls: 25`） |
+| `impl`        | `standard` | `overflow`             | 否         | 是                 | 否                 | —                              |
+| `scout`       | `fast`     | `least_loaded`         | 是         | 是                 | 否                 | —                              |
+| `scheduled`   | `fast`     | `least_loaded`         | 否         | 是                 | 否                 | —                              |
+| `peak`        | `max`      | `priority`             | 否         | 是                 | 否                 | —                              |
 
-### 9.3 熔断、首字节超时与跨 Provider 延续会话
+存量旧配置中缺省 `loadBalanceMode` 的预设继续按 `"priority"` 解析，已保存的自定义模型名与 `providerConcurrencyLimits` 原样保留，不做静默替换重写。
 
-- 内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`）、冷却 `cooldownSec`（默认 `300s`）、配额类退避上限 `quotaMaxCooldownSec`（默认 `1800s`），并支持 `providerConcurrencyLimits`（默认 `{ pi: 2 }`，达到并发上限时跳过并回退到备选模型）。并发槽位在 `agents.create` 前通过 `pending:*` 占槽，创建返回且首回合仍活跃时转移到 `agentId`（若首回合已在 `create` 返回前通过 `agent.turn.after` 结束则直接释放 `pending:*` 不再重占），并在 `agent.turn.after`、`agent.close.after`、`agent.archive.after` 释放。
-- 派发或首回合超过 `firstByteTimeoutSec`（默认 `60s`，`review` 默认 `45s`，范围 `5–600`）未返回首字节时记一次失败，并按 `fallbackChain`（`peer_first` 优先于 `tier_down`）故障转移。
-- 开启 `autoRolloverPrimaryThreads` 后，主线程跨 Provider 故障转移会保留原线程历史，并新建首条消息标注 `[Routing] 原计划 X -> 实际 Y` 的延续会话。
-- 对 `heterogeneous: true` 的预设，路由器优先选择与产出方不同 provider 且不同家族的候选；无可用异构候选时，开启 `allowHeterogeneousDegradation` 会显式降级并标注 `heterogeneous_degraded`，关闭时直接拦截派发（`heterogeneous_unavailable`）。
+### 9.3 双层并发计数、四阶段路由管线、熔断与只读巡检/试算 RPC
+
+- **双层并发计数**：`RoutingFailoverManager` 同时追踪供应商级硬上限（`providerConcurrencyLimits`，默认 `{}`）与精确 `provider/model` 级软/硬上限（`softConcurrencyLimit` / `hardConcurrencyLimit`）。并发槽位在 `agents.create` 前以 `pending:*` 预占，创建成功且首回合仍活跃时迁移至 `agentId`（若首回合已结束则直接释放），并在 `agent.turn.after`、`agent.close.after`、`agent.archive.after` 原子释放。**软上限永不拒绝占槽**。
+- **固定四阶段过滤与软饱和禁降档**：`ModelRouter.resolve()` 严格按四步执行：**①** `excludePresets` / `disallowedFallbacks` / `requiredCaps` → **②** 实时可用性 / 硬并发上限 / 熔断 / 精确或供应商级 `excludeProviders` → **③** 异构跨家族排重 → **④** `loadBalanceMode`（`priority` / `overflow` / `least_loaded`）选优。`overflow` 与 `least_loaded` 仅在同级候选池内分流；当同级候选全部软饱和（未达硬上限或熔断）时，在同级池选占用率最低者，**绝不因软饱和降档到 `tier_down` / `default` 或误报 `circuit_open`**。
+- **熔断、首字节超时与延续会话**：内存态按 provider 统计连续失败次数（`circuitBreaker.failureThreshold`，默认 `2`）、冷却 `cooldownSec`（默认 `300s`）与配额退避上限 `quotaMaxCooldownSec`（默认 `1800s`）。超过 `firstByteTimeoutSec`（默认 `60s`，`review` 默认 `45s`，范围 `5–600`）计失败并沿 `fallbackChain`（`peer_first` 优先于 `tier_down`）转移。开启 `autoRolloverPrimaryThreads` 后，跨 Provider 延续会话保留原历史并在首条消息标注 `[Routing] 原计划 X -> 实际 Y`。
+- **只读巡检与试算 RPC（`daemon.read`）**：
+  - `team_collab.model_routing.pool.inspect.request`：返回宿主机 provider 快照、已发现模型元数据、无厂商绑定冷启动推荐、实时 `concurrencyByProvider` / `concurrencyByModel` 与 `circuitStates`（`refresh: true` 施加有界超时）。
+  - `team_collab.model_routing.preview.request`：基于未保存 `draftSettings` 与实时并发/熔断状态执行零副作用 dry-run 试算，不修改并发计数、熔断器或审计账本；显式传入不存在的 `botId` 时显式返回 `ok: false`（`failureReason: "bot_not_found"`）。
 
 ### 9.4 Plan 审批自动降档与卡死自动升档
 
