@@ -32,6 +32,8 @@ import {
   teamCollabBotsTaskGetRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTasksListRpc,
+  teamCollabModelRoutingPoolInspectRpc,
+  teamCollabModelRoutingPreviewRpc,
   teamCollabSettings,
 } from "../shared/contracts.js";
 import * as Settings from "../shared/settings.js";
@@ -2030,4 +2032,184 @@ describe("index.server.ts entry point", () => {
     await flushAsync();
     expect(sentToBot).toHaveLength(1);
   });
+
+  it("serves read-only model_routing pool.inspect (with bounded refresh timeout & live concurrency) and draft preview RPC with zero side effects", async () => {
+    const mock = createMockServer();
+    let refreshCalls = 0;
+    const servicePaseo = {
+      providers: {
+        refresh: () => {
+          refreshCalls += 1;
+          // Simulate a hanging refresh that must be bounded by readProviderCatalogFromApi timeout
+          return new Promise(() => {});
+        },
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "prov-a",
+              enabled: true,
+              status: "ready",
+              models: [
+                { id: "model-fast", label: "Model Fast" },
+                { id: "model-pro", label: "Model Pro", isDefault: true },
+              ],
+              modes: [{ id: "auto", label: "Auto" }],
+            },
+            {
+              provider: "prov-b",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "model-alt", label: "Model Alt" }],
+              modes: [{ id: "auto", label: "Auto" }],
+            },
+          ],
+        }),
+      },
+      agents: {
+        ref: () => ({
+          current: () => ({ provider: "prov-a", model: "model-pro" }),
+          refresh: async () => ({ agent: { provider: "prov-a", model: "model-pro" } }),
+        }),
+      },
+    };
+    const serverWithPaseo = { ...mock.server, paseo: servicePaseo } as PluginServerContext;
+    teardown = contribute(serverWithPaseo, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const inspectHandler = mock.registeredRpcHandlers.get(
+      teamCollabModelRoutingPoolInspectRpc.name,
+    );
+    const previewHandler = mock.registeredRpcHandlers.get(teamCollabModelRoutingPreviewRpc.name);
+    const auditQueryHandler = mock.registeredRpcHandlers.get(
+      Contracts.teamCollabAuditQueryRpc.name,
+    );
+    const turnBeforeHook = mock.registeredHooks.get("agent.turn.before")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(inspectHandler).toBeTypeOf("function");
+    expect(previewHandler).toBeTypeOf("function");
+    expect(auditQueryHandler).toBeTypeOf("function");
+    expect(turnBeforeHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
+
+    // Start a live turn to populate dual-layer concurrency (provider + exact model)
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_live_conc_1",
+          workspaceId: "ws-conc",
+          provider: "prov-a",
+          cwd: tmpDir,
+          background: false,
+          metadata: {},
+        },
+        turnId: "t_conc_1",
+      },
+      { paseo: servicePaseo },
+    );
+
+    // 1. pool.inspect without refresh returns live concurrency & recommended pool via server.paseo
+    const inspectNoRefresh = teamCollabModelRoutingPoolInspectRpc.output.parse(
+      await inspectHandler!({ refresh: false }, { paseo: {} }),
+    );
+    expect(refreshCalls).toBe(0);
+    expect(inspectNoRefresh.fetchedAt).toBeTruthy();
+    expect(inspectNoRefresh.providers.map((p) => p.provider)).toEqual(["prov-a", "prov-b"]);
+    expect(inspectNoRefresh.discoveredModels.length).toBeGreaterThanOrEqual(3);
+    expect(inspectNoRefresh.recommendedTierModels.standard.length).toBeGreaterThan(0);
+    expect(inspectNoRefresh.concurrencyByProvider).toEqual({ "prov-a": 1 });
+    expect(inspectNoRefresh.concurrencyByModel).toEqual({ "prov-a/model-pro": 1 });
+    expect(Array.isArray(inspectNoRefresh.circuitStates)).toBe(true);
+
+    // 2. preview with unsaved draftSettings evaluates against live concurrency with ZERO side effects
+    const auditBefore = (await auditQueryHandler!({ limit: 50 }, { paseo: servicePaseo })) as {
+      events: unknown[];
+    };
+    const draftSettings = Contracts.cloneDefaultHostModelRoutingSettings();
+    draftSettings.catalog = {
+      "prov-a/model-pro": {
+        enabled: true,
+        family: "fam-a",
+        tiers: ["standard"],
+        caps: { tools: true },
+        softConcurrencyLimit: 1,
+        hardConcurrencyLimit: 3,
+        excludePresets: [],
+      },
+      "prov-b/model-alt": {
+        enabled: true,
+        family: "fam-b",
+        tiers: ["standard"],
+        caps: { tools: true },
+        softConcurrencyLimit: 2,
+        hardConcurrencyLimit: 4,
+        excludePresets: [],
+      },
+    };
+    draftSettings.tierModels.standard = ["prov-a/model-pro", "prov-b/model-alt"];
+    draftSettings.presets.impl = {
+      ...draftSettings.presets.impl!,
+      loadBalanceMode: "overflow",
+    };
+
+    const previewOut = teamCollabModelRoutingPreviewRpc.output.parse(
+      await previewHandler!(
+        {
+          draftSettings,
+          presetId: "impl",
+        },
+        { paseo: {} },
+      ),
+    );
+    expect(previewOut.ok).toBe(true);
+    expect(previewOut.loadBalanceMode).toBe("overflow");
+    // prov-a/model-pro has live active=1 == draft soft=1 -> spills over to prov-b/model-alt
+    expect(previewOut.decision?.actualProvider).toBe("prov-b/model-alt");
+    expect(previewOut.decision?.reason).toContain(
+      "concurrency_overflow:prov-a/model-pro->prov-b/model-alt",
+    );
+    expect(previewOut.trace.length).toBeGreaterThanOrEqual(2);
+
+    // Verify zero side effects after preview: concurrency & audit ledger unchanged
+    const inspectAfterPreview = teamCollabModelRoutingPoolInspectRpc.output.parse(
+      await inspectHandler!({ refresh: false }, { paseo: {} }),
+    );
+    expect(inspectAfterPreview.concurrencyByProvider).toEqual({ "prov-a": 1 });
+    expect(inspectAfterPreview.concurrencyByModel).toEqual({ "prov-a/model-pro": 1 });
+    const auditAfter = (await auditQueryHandler!({ limit: 50 }, { paseo: servicePaseo })) as {
+      events: unknown[];
+    };
+    expect(auditAfter.events.length).toBe(auditBefore.events.length);
+
+    // End the turn and verify concurrency returns to empty
+    await turnAfterHook!(
+      {
+        agent: {
+          id: "ag_live_conc_1",
+          workspaceId: "ws-conc",
+          provider: "prov-a",
+          cwd: tmpDir,
+          background: false,
+          metadata: {},
+        },
+        turnId: "t_conc_1",
+        outcome: { kind: "completed" },
+      },
+      { paseo: servicePaseo },
+    );
+    const inspectAfterEnd = teamCollabModelRoutingPoolInspectRpc.output.parse(
+      await inspectHandler!({ refresh: false }, { paseo: {} }),
+    );
+    expect(inspectAfterEnd.concurrencyByProvider).toEqual({});
+    expect(inspectAfterEnd.concurrencyByModel).toEqual({});
+
+    // 3. pool.inspect with refresh: true invokes providers.refresh via bounded timeout (must not hang)
+    const startedMs = Date.now();
+    const inspectRefresh = teamCollabModelRoutingPoolInspectRpc.output.parse(
+      await inspectHandler!({ refresh: true }, { paseo: {} }),
+    );
+    const elapsedMs = Date.now() - startedMs;
+    expect(refreshCalls).toBe(1);
+    expect(elapsedMs).toBeLessThan(8_500);
+    expect(inspectRefresh.providers.map((p) => p.provider)).toEqual(["prov-a", "prov-b"]);
+  }, 15_000);
 });

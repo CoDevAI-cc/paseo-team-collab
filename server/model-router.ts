@@ -32,9 +32,12 @@ import {
   type BudgetRoutingAdvisorDecision,
   type HostModelRoutingSettings,
   type RepoTeamCollabConfig,
+  type RoutingCandidateSource,
+  type RoutingCandidateTraceEntry,
   type RoutingCapabilityRequirement,
   type RoutingCatalogEntry,
   type RoutingFallbackCandidate,
+  type RoutingLoadBalanceMode,
   type RoutingPreset,
   type RoutingRiskLevel,
   type RoutingTier,
@@ -49,7 +52,9 @@ import {
 } from "./model-pool-recommender.js";
 import {
   normalizeCircuitProviderKey,
+  normalizeModelSpecKey,
   ProviderCircuitBreaker,
+  type CandidateConcurrencySnapshot,
   type RoutingFailoverManager,
 } from "./routing-failover.js";
 
@@ -605,6 +610,15 @@ export interface ModelRouteResolveInput {
 
 export type ModelRouterResolveInput = ModelRouteResolveInput;
 
+export type CandidateTraceEntry = RoutingCandidateTraceEntry;
+
+export type ModelRouteFailureReason =
+  | "heterogeneous_unavailable"
+  | "invalid_lazy_tool_config"
+  | "capability_unavailable"
+  | "circuit_open"
+  | "mode_blocked";
+
 export type ModelRouteResolveResult =
   | {
       readonly ok: true;
@@ -616,20 +630,95 @@ export type ModelRouteResolveResult =
     }
   | {
       readonly ok: false;
-      readonly reason:
-        | "heterogeneous_unavailable"
-        | "invalid_lazy_tool_config"
-        | "capability_unavailable"
-        | "circuit_open"
-        | "mode_blocked";
+      readonly reason: ModelRouteFailureReason;
       readonly message: string;
       readonly modeGuard?: UnattendedChildModeGuardResult;
     };
 
+export interface ModelRoutePreviewInput extends ModelRouteResolveInput {
+  readonly draftSettings?: HostModelRoutingSettings;
+}
+
+export interface ModelRoutePreviewResult {
+  readonly ok: boolean;
+  readonly decision?: AgentRoutingMetadata;
+  readonly summary?: string;
+  readonly failureReason?: ModelRouteFailureReason;
+  readonly failureMessage?: string;
+  readonly loadBalanceMode: RoutingLoadBalanceMode;
+  readonly trace: CandidateTraceEntry[];
+}
+
 interface CandidateSpec {
   provider: string;
   thinkingOptionId?: string;
-  source: "explicit" | "tier_match" | "preset_primary" | "fallback" | "default";
+  source: RoutingCandidateSource;
+  sameTier: boolean;
+}
+
+interface EvaluatedCandidate {
+  readonly cand: CandidateSpec;
+  readonly originalIndex: number;
+  readonly family: string;
+  readonly concurrency: CandidateConcurrencySnapshot;
+}
+
+function compareByLowestLoad(a: EvaluatedCandidate, b: EvaluatedCandidate): number {
+  if (a.concurrency.occupancyRatio !== b.concurrency.occupancyRatio) {
+    return a.concurrency.occupancyRatio - b.concurrency.occupancyRatio;
+  }
+  if (a.concurrency.modelActive !== b.concurrency.modelActive) {
+    return a.concurrency.modelActive - b.concurrency.modelActive;
+  }
+  if (a.concurrency.providerActive !== b.concurrency.providerActive) {
+    return a.concurrency.providerActive - b.concurrency.providerActive;
+  }
+  return a.originalIndex - b.originalIndex;
+}
+
+function formatActiveCap(conc: CandidateConcurrencySnapshot): string {
+  const cap = conc.modelHardLimit ?? conc.modelSoftLimit ?? conc.providerHardLimit;
+  return cap !== null ? `${conc.modelActive}/${cap}` : `${conc.modelActive}/inf`;
+}
+
+function toTraceConcurrency(conc: CandidateConcurrencySnapshot) {
+  return {
+    providerActive: conc.providerActive,
+    providerHardLimit: conc.providerHardLimit,
+    modelActive: conc.modelActive,
+    modelSoftLimit: conc.modelSoftLimit,
+    modelHardLimit: conc.modelHardLimit,
+    hardLimited: conc.hardLimited,
+    softSaturated: conc.softSaturated,
+    occupancyRatio: conc.occupancyRatio,
+  };
+}
+
+function normalizePositiveLimitLocal(raw: number | null | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) {
+    return null;
+  }
+  return Math.max(1, Math.trunc(raw));
+}
+
+function resolveProviderHardLimitFromMap(
+  providerKey: string,
+  limits: Readonly<Record<string, number>> | undefined,
+): number | null {
+  if (!providerKey || !limits) {
+    return null;
+  }
+  for (const [rawKey, rawLimit] of Object.entries(limits)) {
+    if (
+      rawKey.trim().toLowerCase() === providerKey &&
+      typeof rawLimit === "number" &&
+      Number.isFinite(rawLimit) &&
+      rawLimit >= 1
+    ) {
+      return Math.max(1, Math.trunc(rawLimit));
+    }
+  }
+  return null;
 }
 
 function mergePresetWithOverride(
@@ -846,8 +935,33 @@ function lookupCatalogEntry(
   catalog: Readonly<Record<string, RoutingCatalogEntry>>,
 ): RoutingCatalogEntry | undefined {
   const trimmed = providerSpec.trim();
+  if (!trimmed) {
+    return undefined;
+  }
   const providerId = splitBotProviderSpec(trimmed).provider ?? trimmed;
-  return catalog[trimmed] ?? catalog[providerId];
+  if (catalog[trimmed]) {
+    return catalog[trimmed];
+  }
+  const modelSpecKey = normalizeModelSpecKey(trimmed);
+  if (modelSpecKey) {
+    for (const [key, entry] of Object.entries(catalog)) {
+      if (normalizeModelSpecKey(key) === modelSpecKey) {
+        return entry;
+      }
+    }
+  }
+  if (catalog[providerId]) {
+    return catalog[providerId];
+  }
+  const providerKey = normalizeCircuitProviderKey(trimmed);
+  if (providerKey) {
+    for (const [key, entry] of Object.entries(catalog)) {
+      if (!key.includes("/") && normalizeCircuitProviderKey(key) === providerKey) {
+        return entry;
+      }
+    }
+  }
+  return undefined;
 }
 
 function lookupCatalogCaps(
@@ -931,8 +1045,9 @@ export class ModelRouter {
   private readonly budgetAdvisor: BudgetRoutingAdvisor;
   private readonly repoConfigLoader: RepoTeamCollabConfigLoader;
   private readonly circuitBreaker: ProviderCircuitBreaker;
+  private readonly routingFailover?: RoutingFailoverManager;
   private readonly modelsDevPricing?: ModelRouterPricingService;
-  private readonly hasConcurrencyCapacity: (
+  private readonly customHasConcurrencyCapacity?: (
     providerSpec: string,
     excludeAgentId?: string | null,
   ) => boolean;
@@ -952,18 +1067,14 @@ export class ModelRouter {
     this.budgetAdvisor = options?.budgetAdvisor ?? NOOP_BUDGET_ROUTING_ADVISOR;
     this.repoConfigLoader = options?.repoConfigLoader ?? new RepoTeamCollabConfigLoader();
     this.modelsDevPricing = options?.modelsDevPricing;
+    this.routingFailover = options?.routingFailover;
     this.circuitBreaker =
       options?.circuitBreaker ??
       options?.routingFailover?.getCircuitBreaker() ??
       new ProviderCircuitBreaker({
         getSettings: () => this.getHostSettings().circuitBreaker,
       });
-    this.hasConcurrencyCapacity =
-      options?.hasConcurrencyCapacity ??
-      (options?.routingFailover
-        ? (providerSpec, excludeAgentId) =>
-            options.routingFailover!.hasConcurrencyCapacity(providerSpec, excludeAgentId)
-        : () => true);
+    this.customHasConcurrencyCapacity = options?.hasConcurrencyCapacity;
     this.snapshotTtlMs = options?.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
     this.snapshotTimeoutMs = options?.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS;
   }
@@ -1071,12 +1182,66 @@ export class ModelRouter {
     return inferProviderFamily(trimmed, catalog);
   }
 
+  private getCandidateConcurrencySnapshot(
+    providerSpec: string,
+    catalogEntry: RoutingCatalogEntry | undefined,
+    excludeAgentId: string | null | undefined,
+    hostSettings: HostModelRoutingSettings,
+  ): CandidateConcurrencySnapshot {
+    let snapshot: CandidateConcurrencySnapshot;
+    if (this.routingFailover) {
+      snapshot = this.routingFailover.getCandidateConcurrency(
+        providerSpec,
+        catalogEntry ?? null,
+        excludeAgentId,
+        hostSettings.providerConcurrencyLimits,
+      );
+    } else {
+      const providerKey = normalizeCircuitProviderKey(providerSpec) ?? "";
+      const modelSpecKey = normalizeModelSpecKey(providerSpec) ?? providerKey;
+      const providerHardLimit = resolveProviderHardLimitFromMap(
+        providerKey,
+        hostSettings.providerConcurrencyLimits,
+      );
+      const modelHardLimit = normalizePositiveLimitLocal(catalogEntry?.hardConcurrencyLimit);
+      const rawSoftLimit = normalizePositiveLimitLocal(catalogEntry?.softConcurrencyLimit);
+      let effectiveSoft: number | null = rawSoftLimit;
+      if (effectiveSoft !== null && modelHardLimit !== null) {
+        effectiveSoft = Math.min(effectiveSoft, modelHardLimit);
+      }
+      snapshot = {
+        providerKey,
+        modelSpecKey,
+        providerActive: 0,
+        providerHardLimit,
+        modelActive: 0,
+        modelSoftLimit: effectiveSoft,
+        modelHardLimit,
+        hardLimited: false,
+        softSaturated: false,
+        occupancyRatio: 0,
+      };
+    }
+
+    if (
+      this.customHasConcurrencyCapacity &&
+      !this.customHasConcurrencyCapacity(providerSpec, excludeAgentId)
+    ) {
+      return {
+        ...snapshot,
+        hardLimited: true,
+      };
+    }
+    return snapshot;
+  }
+
   private resolveEffectivePool(
     hostSettings: HostModelRoutingSettings,
     snapshotState: {
       catalog: BotProviderCatalogEntry[];
       fetchedAtMs: number;
     },
+    allowCache = true,
   ): {
     catalog: Readonly<Record<string, RoutingCatalogEntry>>;
     tierModels: RoutingTierModels;
@@ -1092,6 +1257,7 @@ export class ModelRouter {
 
     const pricingFetchedAt = this.modelsDevPricing?.getLastFetchedAt?.() ?? null;
     if (
+      allowCache &&
       this.recommendedPoolCache &&
       snapshotState.fetchedAtMs > 0 &&
       this.recommendedPoolCache.snapshotFetchedAtMs === snapshotState.fetchedAtMs &&
@@ -1108,7 +1274,7 @@ export class ModelRouter {
       snapshotCatalog: snapshotState.catalog,
       pricingResolver: this.modelsDevPricing,
     });
-    if (snapshotState.fetchedAtMs > 0) {
+    if (allowCache && snapshotState.fetchedAtMs > 0) {
       this.recommendedPoolCache = {
         snapshotFetchedAtMs: snapshotState.fetchedAtMs,
         pricingFetchedAt,
@@ -1122,7 +1288,10 @@ export class ModelRouter {
     };
   }
 
-  private async readSnapshotCache(paseo: ModelRouteResolveInput["paseo"]): Promise<{
+  private async readSnapshotCache(
+    paseo: ModelRouteResolveInput["paseo"],
+    allowCacheUpdate = true,
+  ): Promise<{
     catalog: BotProviderCatalogEntry[];
     modesByProvider: Map<string, ProviderModeCapabilities>;
     fetchedAtMs: number;
@@ -1166,19 +1335,60 @@ export class ModelRouter {
     let fetchedAtMs = 0;
     if (catalog.length > 0 || modesByProvider.size > 0) {
       fetchedAtMs = Date.now();
-      this.snapshotCache = {
-        paseo,
-        fetchedAtMs,
-        catalog,
-        modesByProvider,
-      };
+      if (allowCacheUpdate) {
+        this.snapshotCache = {
+          paseo,
+          fetchedAtMs,
+          catalog,
+          modesByProvider,
+        };
+      }
     }
 
     return { catalog, modesByProvider, fetchedAtMs };
   }
 
   async resolve(input: ModelRouteResolveInput): Promise<ModelRouteResolveResult> {
-    const hostSettings = this.getHostSettings();
+    const outcome = await this.resolveInternal(input, { dryRun: false });
+    return outcome.result;
+  }
+
+  /** Zero-side-effect dry-run evaluation against live concurrency & circuit states with full filter trace. */
+  async resolvePreview(input: ModelRoutePreviewInput): Promise<ModelRoutePreviewResult> {
+    const outcome = await this.resolveInternal(input, {
+      hostSettingsOverride: input.draftSettings,
+      dryRun: true,
+    });
+    if (outcome.result.ok) {
+      return {
+        ok: true,
+        decision: outcome.result.decision,
+        summary: outcome.result.summary,
+        loadBalanceMode: outcome.loadBalanceMode,
+        trace: outcome.trace,
+      };
+    }
+    return {
+      ok: false,
+      failureReason: outcome.result.reason,
+      failureMessage: outcome.result.message,
+      loadBalanceMode: outcome.loadBalanceMode,
+      trace: outcome.trace,
+    };
+  }
+
+  private async resolveInternal(
+    input: ModelRouteResolveInput,
+    options: {
+      readonly hostSettingsOverride?: HostModelRoutingSettings;
+      readonly dryRun: boolean;
+    },
+  ): Promise<{
+    readonly result: ModelRouteResolveResult;
+    readonly loadBalanceMode: RoutingLoadBalanceMode;
+    readonly trace: CandidateTraceEntry[];
+  }> {
+    const hostSettings = options.hostSettingsOverride ?? this.getHostSettings();
     const repoConfig = this.repoConfigLoader.load(input.cwd);
     const triggerSource: RoutingTriggerSource = input.triggerSource ?? "dispatch";
     const risk: RoutingRiskLevel = input.risk ?? "normal";
@@ -1237,6 +1447,7 @@ export class ModelRouter {
       }
     }
 
+    const loadBalanceMode: RoutingLoadBalanceMode = mergedPreset.loadBalanceMode ?? "priority";
     const readonlyFlag = input.readonly ?? mergedPreset.readonly;
     const leafFlag = input.leaf ?? mergedPreset.leaf;
     const rawLazyToolConfig =
@@ -1244,9 +1455,13 @@ export class ModelRouter {
     const lazyConfigCheck = sanitizeLazyToolConfig(rawLazyToolConfig);
     if (!lazyConfigCheck.ok) {
       return {
-        ok: false,
-        reason: "invalid_lazy_tool_config",
-        message: lazyConfigCheck.error ?? "Invalid lazyToolConfig.",
+        result: {
+          ok: false,
+          reason: "invalid_lazy_tool_config",
+          message: lazyConfigCheck.error ?? "Invalid lazyToolConfig.",
+        },
+        loadBalanceMode,
+        trace: [],
       };
     }
 
@@ -1311,8 +1526,12 @@ export class ModelRouter {
       );
     }
 
-    const snapshotState = await this.readSnapshotCache(input.paseo);
-    const effectivePool = this.resolveEffectivePool(hostSettings, snapshotState);
+    const snapshotState = await this.readSnapshotCache(input.paseo, !options.dryRun);
+    const effectivePool = this.resolveEffectivePool(
+      hostSettings,
+      snapshotState,
+      !options.dryRun && !options.hostSettingsOverride,
+    );
     const effectiveCatalog = effectivePool.catalog;
     const effectiveTierModels = effectivePool.tierModels;
     const knownAvailableSpecs = collectKnownAvailableSpecs(effectiveCatalog, snapshotState.catalog);
@@ -1328,7 +1547,7 @@ export class ModelRouter {
 
     const explicitProvider = input.explicitProvider?.trim() || "";
     if (explicitProvider) {
-      pushCandidate({ provider: explicitProvider, source: "explicit" });
+      pushCandidate({ provider: explicitProvider, source: "explicit", sameTier: true });
     }
 
     const pushPreferredMatchesForPreset = (preset: RoutingPreset) => {
@@ -1338,6 +1557,7 @@ export class ModelRouter {
           provider: spec,
           thinkingOptionId: preset.thinkingOptionId,
           source: "tier_match",
+          sameTier: true,
         });
       }
     };
@@ -1361,6 +1581,7 @@ export class ModelRouter {
               provider: effective.primary.trim(),
               thinkingOptionId: effective.thinkingOptionId,
               source: "tier_match",
+              sameTier: true,
             });
           }
         }
@@ -1373,7 +1594,7 @@ export class ModelRouter {
 
       if (catalogHasExplicitOverride) {
         for (const catalogKey of orderedTierSpecs) {
-          pushCandidate({ provider: catalogKey, source: "tier_match" });
+          pushCandidate({ provider: catalogKey, source: "tier_match", sameTier: true });
         }
         for (const preset of matchingTierPresets) {
           pushPreferredMatchesForPreset(preset);
@@ -1383,7 +1604,7 @@ export class ModelRouter {
           pushPreferredMatchesForPreset(preset);
         }
         for (const catalogKey of orderedTierSpecs) {
-          pushCandidate({ provider: catalogKey, source: "tier_match" });
+          pushCandidate({ provider: catalogKey, source: "tier_match", sameTier: true });
         }
       }
     };
@@ -1397,6 +1618,7 @@ export class ModelRouter {
         provider: mergedPreset.primary.trim(),
         thinkingOptionId: mergedPreset.thinkingOptionId,
         source: "preset_primary",
+        sameTier: true,
       });
     } else if (effectiveTier === mergedPreset.tier && !explicitProvider) {
       const presetPreferredPatterns = mergedPreset.preferredModels ?? [];
@@ -1417,11 +1639,13 @@ export class ModelRouter {
     for (const fb of sortFallbackChain(mergedPreset.fallbackChain)) {
       const fbClean = fb.provider.trim();
       if (!fbClean) continue;
+      const isSameTier = fb.strategy !== "tier_down";
       if (knownAvailableSpecs.includes(fbClean)) {
         pushCandidate({
           provider: fbClean,
           thinkingOptionId: fb.thinkingOptionId,
           source: "fallback",
+          sameTier: isSameTier,
         });
         continue;
       }
@@ -1432,6 +1656,7 @@ export class ModelRouter {
             provider: spec,
             thinkingOptionId: fb.thinkingOptionId,
             source: "fallback",
+            sameTier: isSameTier,
           });
         }
         continue;
@@ -1444,18 +1669,24 @@ export class ModelRouter {
         provider: fbClean,
         thinkingOptionId: fb.thinkingOptionId,
         source: "fallback",
+        sameTier: isSameTier,
       });
     }
 
     const botProviderSpec = buildBotProviderSpec(input.bot);
     if (input.fallbackDefaultProvider?.trim()) {
-      pushCandidate({ provider: input.fallbackDefaultProvider.trim(), source: "default" });
+      pushCandidate({
+        provider: input.fallbackDefaultProvider.trim(),
+        source: "default",
+        sameTier: false,
+      });
     }
     if (botProviderSpec) {
       pushCandidate({
         provider: botProviderSpec,
         thinkingOptionId: input.bot.thinkingOptionId,
         source: "default",
+        sameTier: false,
       });
     }
     const firstAvailableSnap = snapshotState.catalog.find((entry) => entry.available);
@@ -1467,40 +1698,111 @@ export class ModelRouter {
             ? `${firstAvailableSnap.provider}/${firstModel}`
             : firstAvailableSnap.provider,
         source: "default",
+        sameTier: false,
       });
     }
     if (candidates.length === 0) {
       return {
-        ok: false,
-        reason: "capability_unavailable",
-        message: `No provider candidates available for preset '${presetId}'. Configure the model pool or ensure the host reports available providers.`,
+        result: {
+          ok: false,
+          reason: "capability_unavailable",
+          message: `No provider candidates available for preset '${presetId}'. Configure the model pool or ensure the host reports available providers.`,
+        },
+        loadBalanceMode,
+        trace: [],
       };
     }
 
-    // Filter out disabled catalog entries (except explicit overrides) and preset excludePresets / disallowedFallbacks
+    const traceBySpec = new Map<string, CandidateTraceEntry>();
+    const familyBySpec = new Map<string, string>();
+    for (const cand of candidates) {
+      familyBySpec.set(cand.provider, this.resolveCandidateFamily(cand.provider, effectiveCatalog));
+    }
+
+    const buildOrderedTrace = (): CandidateTraceEntry[] =>
+      candidates
+        .map((cand) => traceBySpec.get(cand.provider))
+        .filter((entry): entry is CandidateTraceEntry => Boolean(entry));
+
+    // Stage 1: disabled / excludePresets / disallowedFallbacks / requiredCaps
     const disallowedPatterns = mergedPreset.disallowedFallbacks ?? [];
-    const allowedCandidates = candidates.filter((cand) => {
-      if (cand.source !== "explicit") {
-        if (effectiveCatalog[cand.provider]?.enabled === false) {
-          return false;
-        }
-        if (isCatalogPresetExcluded(cand.provider, presetId, effectiveCatalog)) {
-          return false;
-        }
+    const stage1Survivors: CandidateSpec[] = [];
+    let firstAllowedProvider: string | undefined;
+    for (const cand of candidates) {
+      const family = familyBySpec.get(cand.provider) ?? "unknown";
+      const catalogEntry = lookupCatalogEntry(cand.provider, effectiveCatalog);
+      if (cand.source !== "explicit" && catalogEntry?.enabled === false) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 1,
+          reason: "disabled",
+        });
+        continue;
+      }
+      if (
+        cand.source !== "explicit" &&
+        isCatalogPresetExcluded(cand.provider, presetId, effectiveCatalog)
+      ) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 1,
+          reason: "exclude_preset",
+        });
+        continue;
       }
       if (
         disallowedPatterns.length > 0 &&
         matchesAnyModelPattern(cand.provider, disallowedPatterns)
       ) {
-        return false;
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 1,
+          reason: "disallowed_fallback",
+        });
+        continue;
       }
-      return true;
-    });
-    if (allowedCandidates.length === 0) {
+      if (!firstAllowedProvider) {
+        firstAllowedProvider = cand.provider;
+      }
+      if (!matchesRequiredCaps(cand.provider, requiredCaps, effectiveCatalog)) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 1,
+          reason: "missing_caps",
+        });
+        continue;
+      }
+      stage1Survivors.push(cand);
+    }
+
+    if (stage1Survivors.length === 0) {
       return {
-        ok: false,
-        reason: "circuit_open",
-        message: `All candidate providers for preset '${presetId}' are disallowed or unavailable.`,
+        result: {
+          ok: false,
+          reason: "capability_unavailable",
+          message:
+            requiredCaps.length > 0
+              ? `No candidate satisfies required capabilities or preset constraints for '${presetId}' (${requiredCaps.join(", ")}).`
+              : `No candidate satisfies preset constraints for '${presetId}'.`,
+        },
+        loadBalanceMode,
+        trace: buildOrderedTrace(),
       };
     }
 
@@ -1508,76 +1810,188 @@ export class ModelRouter {
       (input.plannedProviderOverride?.trim() &&
       !matchesAnyModelPattern(input.plannedProviderOverride.trim(), disallowedPatterns)
         ? input.plannedProviderOverride.trim()
-        : undefined) || allowedCandidates[0]!.provider;
+        : undefined) ||
+      firstAllowedProvider ||
+      stage1Survivors[0]!.provider;
 
-    // 1. Capability hard filter
-    const capFiltered = allowedCandidates.filter((cand) =>
-      matchesRequiredCaps(cand.provider, requiredCaps, effectiveCatalog),
-    );
-    if (requiredCaps.length > 0 && capFiltered.length === 0) {
-      return {
-        ok: false,
-        reason: "capability_unavailable",
-        message: `No candidate satisfies required capabilities: ${requiredCaps.join(", ")}.`,
-      };
-    }
-
-    // 2. Live availability preflight against 30s-TTL snapshot (when snapshot is non-empty)
-    const availabilityMap = new Map<string, boolean>();
+    // Stage 2: live availability / exact or bare excludeProviders / circuit breaker / hard concurrency limit ONLY
+    const snapshotByProvider = new Map<string, BotProviderCatalogEntry>();
+    const selectableModelsByProvider = new Map<string, Set<string>>();
     for (const entry of snapshotState.catalog) {
-      availabilityMap.set(entry.provider, entry.available);
-    }
-    const availableCandidates =
-      availabilityMap.size > 0
-        ? capFiltered.filter((cand) => {
-            const provId = splitBotProviderSpec(cand.provider).provider ?? cand.provider;
-            const liveAvail = availabilityMap.get(provId);
-            return liveAvail !== false;
-          })
-        : capFiltered;
-    if (availableCandidates.length === 0) {
-      return {
-        ok: false,
-        reason: "capability_unavailable",
-        message: `No available provider candidate for preset '${presetId}'.`,
-      };
+      snapshotByProvider.set(entry.provider, entry);
+      if (entry.available) {
+        const opts = normalizeProviderModelOptions(entry);
+        const ids = new Set<string>();
+        for (const opt of opts) {
+          if (opt.isSelectable !== false && opt.id.trim()) {
+            ids.add(opt.id.trim().toLowerCase());
+          }
+        }
+        if (ids.size === 0) {
+          for (const rawId of entry.models) {
+            const clean = rawId.trim().toLowerCase();
+            if (clean) ids.add(clean);
+          }
+        }
+        selectableModelsByProvider.set(entry.provider, ids);
+      }
     }
 
-    // 2b. Exclude tried providers, skip open circuit breakers, and enforce provider concurrency limits
-    const excludedKeys = new Set<string>();
+    const excludedModelSpecs = new Set<string>();
+    const excludedBareProviders = new Set<string>();
     for (const rawExcluded of input.excludeProviders ?? []) {
-      const key = normalizeCircuitProviderKey(rawExcluded);
-      if (key) {
-        excludedKeys.add(key);
+      const trimmedExcl = rawExcluded.trim();
+      if (!trimmedExcl) continue;
+      if (trimmedExcl.includes("/")) {
+        const modelKey = normalizeModelSpecKey(trimmedExcl);
+        if (modelKey) {
+          excludedModelSpecs.add(modelKey);
+        }
+      } else {
+        const provKey = normalizeCircuitProviderKey(trimmedExcl);
+        if (provKey) {
+          excludedBareProviders.add(provKey);
+        }
       }
     }
+
     const plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
-    const plannedConcurrencyLimited = !this.hasConcurrencyCapacity(
+    const plannedConcurrency = this.getCandidateConcurrencySnapshot(
       plannedProvider,
+      lookupCatalogEntry(plannedProvider, effectiveCatalog),
       input.excludeAgentId,
+      hostSettings,
     );
-    const pool = availableCandidates.filter((cand) => {
-      const key = normalizeCircuitProviderKey(cand.provider);
-      if (key && excludedKeys.has(key)) {
-        return false;
+    const plannedConcurrencyLimited = plannedConcurrency.hardLimited;
+
+    const stage2Survivors: EvaluatedCandidate[] = [];
+    for (let idx = 0; idx < stage1Survivors.length; idx += 1) {
+      const cand = stage1Survivors[idx]!;
+      const family = familyBySpec.get(cand.provider) ?? "unknown";
+      const catalogEntry = lookupCatalogEntry(cand.provider, effectiveCatalog);
+      const split = splitBotProviderSpec(cand.provider);
+      const provId = split.provider ?? cand.provider;
+      const modelIdLower = split.model?.trim().toLowerCase() ?? "";
+      const circuitOpen = this.circuitBreaker.isOpen(cand.provider);
+      const concurrency = this.getCandidateConcurrencySnapshot(
+        cand.provider,
+        catalogEntry,
+        input.excludeAgentId,
+        hostSettings,
+      );
+
+      if (snapshotByProvider.size > 0) {
+        const snapEntry = snapshotByProvider.get(provId);
+        if (snapEntry && !snapEntry.available) {
+          traceBySpec.set(cand.provider, {
+            spec: cand.provider,
+            source: cand.source,
+            sameTier: cand.sameTier,
+            family,
+            status: "eliminated",
+            stage: 2,
+            reason: "provider_unavailable",
+            circuitOpen,
+            concurrency: toTraceConcurrency(concurrency),
+          });
+          continue;
+        }
+        if (snapEntry && snapEntry.available && modelIdLower) {
+          const selectable = selectableModelsByProvider.get(provId);
+          if (
+            selectable &&
+            selectable.size > 0 &&
+            !selectable.has(modelIdLower) &&
+            cand.source !== "explicit" &&
+            catalogEntry?.source !== "manual"
+          ) {
+            traceBySpec.set(cand.provider, {
+              spec: cand.provider,
+              source: cand.source,
+              sameTier: cand.sameTier,
+              family,
+              status: "eliminated",
+              stage: 2,
+              reason: "model_unavailable",
+              circuitOpen,
+              concurrency: toTraceConcurrency(concurrency),
+            });
+            continue;
+          }
+        }
       }
-      if (this.circuitBreaker.isOpen(cand.provider)) {
-        return false;
+
+      const candProviderKey = normalizeCircuitProviderKey(cand.provider);
+      const candModelSpecKey = normalizeModelSpecKey(cand.provider);
+      if (
+        (candProviderKey && excludedBareProviders.has(candProviderKey)) ||
+        (candModelSpecKey && excludedModelSpecs.has(candModelSpecKey))
+      ) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 2,
+          reason: "excluded",
+          circuitOpen,
+          concurrency: toTraceConcurrency(concurrency),
+        });
+        continue;
       }
-      if (!this.hasConcurrencyCapacity(cand.provider, input.excludeAgentId)) {
-        return false;
+
+      if (circuitOpen) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 2,
+          reason: "circuit_open",
+          circuitOpen: true,
+          concurrency: toTraceConcurrency(concurrency),
+        });
+        continue;
       }
-      return true;
-    });
-    if (pool.length === 0) {
+
+      if (concurrency.hardLimited) {
+        traceBySpec.set(cand.provider, {
+          spec: cand.provider,
+          source: cand.source,
+          sameTier: cand.sameTier,
+          family,
+          status: "eliminated",
+          stage: 2,
+          reason: "hard_concurrency_limit",
+          circuitOpen: false,
+          concurrency: toTraceConcurrency(concurrency),
+        });
+        continue;
+      }
+
+      stage2Survivors.push({
+        cand,
+        originalIndex: idx,
+        family,
+        concurrency,
+      });
+    }
+
+    if (stage2Survivors.length === 0) {
       return {
-        ok: false,
-        reason: "circuit_open",
-        message: `All candidate providers for preset '${presetId}' are circuit-open, concurrency-limited, or excluded.`,
+        result: {
+          ok: false,
+          reason: "circuit_open",
+          message: `All candidate providers for preset '${presetId}' are unavailable, circuit-open, hard concurrency-limited, or excluded.`,
+        },
+        loadBalanceMode,
+        trace: buildOrderedTrace(),
       };
     }
 
-    // 3. Heterogeneous review exclusion
+    // Stage 3: Heterogeneous cross-family exclusion
     const producerProvider = input.producerProvider?.trim() || undefined;
     const producerFamily =
       input.producerFamily?.trim().toLowerCase() ||
@@ -1585,7 +1999,7 @@ export class ModelRouter {
         ? this.resolveCandidateFamily(producerProvider, effectiveCatalog)
         : undefined);
 
-    let selected: CandidateSpec;
+    let selectionPool: EvaluatedCandidate[] = stage2Survivors;
     let heterogeneousDegraded = false;
     const needsHeterogeneousCheck =
       mergedPreset.heterogeneous && Boolean(producerProvider || producerFamily);
@@ -1595,45 +2009,178 @@ export class ModelRouter {
         ? (splitBotProviderSpec(producerProvider).provider ?? producerProvider).toLowerCase()
         : "";
       const producerLower = producerProvider?.toLowerCase() ?? "";
-      const heteroPool = pool.filter((cand) => {
+      const heteroPool = stage2Survivors.filter((item) => {
         const candProviderId = (
-          splitBotProviderSpec(cand.provider).provider ?? cand.provider
+          splitBotProviderSpec(item.cand.provider).provider ?? item.cand.provider
         ).toLowerCase();
-        const candLower = cand.provider.toLowerCase();
-        const candFamily = this.resolveCandidateFamily(cand.provider, effectiveCatalog);
+        const candLower = item.cand.provider.toLowerCase();
         const diffProvider = !producerProvider
           ? true
           : candProviderId !== producerProviderId && candLower !== producerLower;
-        const diffFamily = !producerFamily ? true : candFamily !== producerFamily;
+        const diffFamily = !producerFamily ? true : item.family !== producerFamily;
         return diffProvider && diffFamily;
       });
       if (heteroPool.length > 0) {
-        selected = heteroPool[0]!;
+        const heteroSet = new Set(heteroPool.map((item) => item.cand.provider));
+        for (const item of stage2Survivors) {
+          if (!heteroSet.has(item.cand.provider)) {
+            traceBySpec.set(item.cand.provider, {
+              spec: item.cand.provider,
+              source: item.cand.source,
+              sameTier: item.cand.sameTier,
+              family: item.family,
+              status: "eliminated",
+              stage: 3,
+              reason: "same_family_or_provider",
+              circuitOpen: false,
+              concurrency: toTraceConcurrency(item.concurrency),
+            });
+          }
+        }
+        selectionPool = heteroPool;
         reasonParts.push("heterogeneous_selected");
       } else if (hostSettings.allowHeterogeneousDegradation !== false) {
         const diffFamilyFallback = producerFamily
-          ? pool.filter(
-              (cand) =>
-                this.resolveCandidateFamily(cand.provider, effectiveCatalog) !== producerFamily,
-            )
+          ? stage2Survivors.filter((item) => item.family !== producerFamily)
           : [];
-        selected = diffFamilyFallback[0] ?? pool[0]!;
+        if (diffFamilyFallback.length > 0) {
+          const diffSet = new Set(diffFamilyFallback.map((item) => item.cand.provider));
+          for (const item of stage2Survivors) {
+            if (!diffSet.has(item.cand.provider)) {
+              traceBySpec.set(item.cand.provider, {
+                spec: item.cand.provider,
+                source: item.cand.source,
+                sameTier: item.cand.sameTier,
+                family: item.family,
+                status: "eliminated",
+                stage: 3,
+                reason: "same_family",
+                circuitOpen: false,
+                concurrency: toTraceConcurrency(item.concurrency),
+              });
+            }
+          }
+          selectionPool = diffFamilyFallback;
+        } else {
+          selectionPool = stage2Survivors;
+        }
         heterogeneousDegraded = true;
         reasonParts.push("heterogeneous_degraded");
       } else {
+        for (const item of stage2Survivors) {
+          traceBySpec.set(item.cand.provider, {
+            spec: item.cand.provider,
+            source: item.cand.source,
+            sameTier: item.cand.sameTier,
+            family: item.family,
+            status: "eliminated",
+            stage: 3,
+            reason: "same_family_or_provider",
+            circuitOpen: false,
+            concurrency: toTraceConcurrency(item.concurrency),
+          });
+        }
         return {
-          ok: false,
-          reason: "heterogeneous_unavailable",
-          message: `No heterogeneous review candidate available outside producer '${producerProvider ?? producerFamily ?? "unknown"}'.`,
+          result: {
+            ok: false,
+            reason: "heterogeneous_unavailable",
+            message: `No heterogeneous review candidate available outside producer '${producerProvider ?? producerFamily ?? "unknown"}'.`,
+          },
+          loadBalanceMode,
+          trace: buildOrderedTrace(),
         };
       }
-    } else {
-      selected = pool[0]!;
-      if (mergedPreset.heterogeneous) {
-        reasonParts.push("heterogeneous_skipped:no_producer");
+    } else if (mergedPreset.heterogeneous) {
+      reasonParts.push("heterogeneous_skipped:no_producer");
+    }
+
+    // Stage 4: loadBalanceMode selection (same-tier isolation: soft saturation NEVER downgrades to tier_down/default)
+    const sameTierPool = selectionPool.filter((item) => item.cand.sameTier);
+    const activePool = sameTierPool.length > 0 ? sameTierPool : selectionPool;
+    const topCandidate = activePool[0]!;
+
+    let selectedEval: EvaluatedCandidate = topCandidate;
+    let loadBalanceFallbackUsed = false;
+
+    if (loadBalanceMode === "overflow") {
+      const unsaturated = activePool.find((item) => !item.concurrency.softSaturated);
+      if (unsaturated) {
+        selectedEval = unsaturated;
+        if (selectedEval !== topCandidate) {
+          loadBalanceFallbackUsed = true;
+          reasonParts.push(
+            `concurrency_overflow:${topCandidate.cand.provider}->${selectedEval.cand.provider}`,
+          );
+        }
+      } else {
+        const sorted = [...activePool].sort(compareByLowestLoad);
+        selectedEval = sorted[0]!;
+        if (selectedEval !== topCandidate) {
+          loadBalanceFallbackUsed = true;
+        }
+        reasonParts.push(
+          `concurrency_overflow:saturated->${selectedEval.cand.provider}(active=${formatActiveCap(selectedEval.concurrency)})`,
+        );
+      }
+    } else if (loadBalanceMode === "least_loaded") {
+      const sorted = [...activePool].sort(compareByLowestLoad);
+      selectedEval = sorted[0]!;
+      if (selectedEval !== topCandidate) {
+        loadBalanceFallbackUsed = true;
+      }
+      reasonParts.push(
+        `least_loaded:${selectedEval.cand.provider}(active=${formatActiveCap(selectedEval.concurrency)})`,
+      );
+    }
+
+    const activePoolSet = new Set(activePool.map((item) => item.cand.provider));
+    for (const item of selectionPool) {
+      if (item === selectedEval) {
+        traceBySpec.set(item.cand.provider, {
+          spec: item.cand.provider,
+          source: item.cand.source,
+          sameTier: item.cand.sameTier,
+          family: item.family,
+          status: "selected",
+          stage: 4,
+          reason: "selected",
+          circuitOpen: false,
+          concurrency: toTraceConcurrency(item.concurrency),
+        });
+      } else if (!activePoolSet.has(item.cand.provider)) {
+        traceBySpec.set(item.cand.provider, {
+          spec: item.cand.provider,
+          source: item.cand.source,
+          sameTier: item.cand.sameTier,
+          family: item.family,
+          status: "standby",
+          stage: 4,
+          reason: "lower_tier_preserved",
+          circuitOpen: false,
+          concurrency: toTraceConcurrency(item.concurrency),
+        });
+      } else {
+        let standbyReason = "lower_priority";
+        if (loadBalanceMode === "overflow" && item.concurrency.softSaturated) {
+          standbyReason = "soft_saturated";
+        } else if (loadBalanceMode === "least_loaded") {
+          standbyReason = "higher_load";
+        }
+        traceBySpec.set(item.cand.provider, {
+          spec: item.cand.provider,
+          source: item.cand.source,
+          sameTier: item.cand.sameTier,
+          family: item.family,
+          status: "standby",
+          stage: 4,
+          reason: standbyReason,
+          circuitOpen: false,
+          concurrency: toTraceConcurrency(item.concurrency),
+        });
       }
     }
 
+    const selected = selectedEval.cand;
     if (plannedCircuitOpen) {
       reasonParts.push(`circuit_open:${plannedProvider}`);
     }
@@ -1644,12 +2191,14 @@ export class ModelRouter {
       plannedCircuitOpen ||
       plannedConcurrencyLimited ||
       heterogeneousDegraded ||
+      loadBalanceFallbackUsed ||
       selected.provider !== plannedProvider;
     if (
       selected.provider !== plannedProvider &&
       !heterogeneousDegraded &&
       !plannedCircuitOpen &&
-      !plannedConcurrencyLimited
+      !plannedConcurrencyLimited &&
+      !loadBalanceFallbackUsed
     ) {
       reasonParts.push("fallback");
     }
@@ -1665,12 +2214,20 @@ export class ModelRouter {
       selectedModelOption?.defaultThinkingOptionId?.trim() ||
       selectedModelOption?.thinkingOptions?.find((opt) => opt.isDefault)?.id?.trim() ||
       undefined;
+    // Thinking priority (design.md §5.3):
+    // 1. explicitThinkingOptionId -> 2. fallbackChain item thinkingOptionId ->
+    // 3. mergedPreset.thinkingOptionId -> 4. catalog[selected].thinkingOptionId ->
+    // 5. snapshot defaultThinkingOptionId (with non-fallback candidate thinking fallback)
+    const fallbackThinking = selected.source === "fallback" ? selected.thinkingOptionId : undefined;
+    const candidateThinking =
+      selected.source !== "fallback" ? selected.thinkingOptionId : undefined;
     const requestedThinking =
       input.explicitThinkingOptionId?.trim() ||
-      selected.thinkingOptionId ||
+      fallbackThinking ||
       mergedPreset.thinkingOptionId ||
       lookupCatalogEntry(selected.provider, effectiveCatalog)?.thinkingOptionId ||
-      snapshotDefaultThinking;
+      snapshotDefaultThinking ||
+      candidateThinking;
 
     const adapted = adaptProviderParams({
       providerSpec: selected.provider,
@@ -1685,10 +2242,14 @@ export class ModelRouter {
 
     if (adapted.modeGuard.outcome === "block") {
       return {
-        ok: false,
-        reason: "mode_blocked",
-        message: `Blocked interactive mode '${adapted.modeGuard.requestedModeId ?? "default"}' on unattended child agent (${adapted.modeGuard.reason}). Supported unattended candidates: ${adapted.modeGuard.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
-        modeGuard: adapted.modeGuard,
+        result: {
+          ok: false,
+          reason: "mode_blocked",
+          message: `Blocked interactive mode '${adapted.modeGuard.requestedModeId ?? "default"}' on unattended child agent (${adapted.modeGuard.reason}). Supported unattended candidates: ${adapted.modeGuard.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
+          modeGuard: adapted.modeGuard,
+        },
+        loadBalanceMode,
+        trace: buildOrderedTrace(),
       };
     }
 
@@ -1699,7 +2260,7 @@ export class ModelRouter {
       tier: effectiveTier,
       plannedProvider,
       actualProvider: selected.provider,
-      providerFamily: this.resolveCandidateFamily(selected.provider, effectiveCatalog),
+      providerFamily: selectedEval.family,
       ...(adapted.thinkingOptionId ? { thinkingOptionId: adapted.thinkingOptionId } : {}),
       ...(adapted.modeId ? { modeId: adapted.modeId } : {}),
       readonly: readonlyFlag,
@@ -1721,12 +2282,16 @@ export class ModelRouter {
     };
 
     return {
-      ok: true,
-      decision,
-      adapted,
-      repoConfig,
-      summary: formatRoutingDecisionSummary(decision),
-      firstByteTimeoutSec: resolvedTimeoutSec,
+      result: {
+        ok: true,
+        decision,
+        adapted,
+        repoConfig,
+        summary: formatRoutingDecisionSummary(decision),
+        firstByteTimeoutSec: resolvedTimeoutSec,
+      },
+      loadBalanceMode,
+      trace: buildOrderedTrace(),
     };
   }
 }

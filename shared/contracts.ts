@@ -18,6 +18,19 @@ import {
   type ModelPriceOverride,
 } from "./model-pricing.js";
 import {
+  AgentRoutingMetadataSchema,
+  HostModelRoutingSettingsSchema,
+  RoutingCandidateTraceEntrySchema,
+  RoutingCapabilityRequirementSchema,
+  RoutingCatalogEntrySchema,
+  RoutingLoadBalanceModeSchema,
+  RoutingModelCapabilitiesSchema,
+  RoutingRiskLevelSchema,
+  RoutingTierModelsSchema,
+  RoutingTierSchema,
+  RoutingTriggerSourceSchema,
+} from "./model-routing.js";
+import {
   WorkspaceLabelColorEntrySchema,
   type IdentityColorName,
   type WorkspaceLabelColorEntry,
@@ -3192,6 +3205,144 @@ export const teamCollabUsageBackfillCostRpc = definePermittedRpc({
 });
 export type TeamCollabUsageBackfillCostOutput = z.infer<
   typeof teamCollabUsageBackfillCostRpc.output
+>;
+
+export const ModelRoutingInspectProviderModelOptionSchema = z.object({
+  id: z.string(),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  isDefault: z.boolean().optional(),
+  legacy: z.boolean().optional(),
+  isSelectable: z.boolean().optional(),
+  defaultThinkingOptionId: z.string().nullable().optional(),
+  thinkingOptions: z
+    .array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        description: z.string().optional(),
+        isDefault: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+});
+
+export const ModelRoutingInspectProviderEntrySchema = z.object({
+  provider: z.string(),
+  models: z.array(z.string()),
+  available: z.boolean(),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  error: z.string().optional(),
+  shownModels: z.array(z.string()).optional(),
+  modelOptions: z.array(ModelRoutingInspectProviderModelOptionSchema).optional(),
+});
+
+export const ModelRoutingDiscoveredModelSchema = z.object({
+  spec: z.string(),
+  provider: z.string(),
+  modelId: z.string(),
+  label: z.string(),
+  available: z.boolean(),
+  legacy: z.boolean(),
+  isDefault: z.boolean(),
+  shownRank: z.number().int().nullable(),
+  hasThinking: z.boolean(),
+  thinkingOptionCount: z.number().int().nonnegative(),
+  defaultThinkingOptionId: z.string().optional(),
+  family: z.string(),
+  caps: RoutingModelCapabilitiesSchema,
+  blendedPriceUsd: z.number().nullable(),
+  inputPerMillionUsd: z.number().nullable(),
+  outputPerMillionUsd: z.number().nullable(),
+  contextWindow: z.number().int().nullable(),
+  pricingSource: z.enum(["models_dev", "override"]).nullable(),
+  recommendedTiers: z.array(RoutingTierSchema),
+});
+
+export const ModelRoutingCircuitStateSchema = z.object({
+  providerKey: z.string(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  openUntilMs: z.number().nullable(),
+  open: z.boolean(),
+  halfOpen: z.boolean(),
+  lastFailureKind: z.enum(["quota", "availability", "timeout"]).nullable(),
+  lastFailureAtMs: z.number().nullable(),
+  lastError: z.string().nullable(),
+});
+
+export const ModelRoutingPricingStatusSchema = z.object({
+  enabled: z.boolean(),
+  lastFetchedAt: z.string().nullable().default(null),
+  totalModels: z.number().int().nonnegative(),
+  stale: z.boolean(),
+  lastError: z.string().nullable().default(null),
+});
+
+export const teamCollabModelRoutingPoolInspectRpc = definePermittedRpc({
+  name: "team_collab.model_routing.pool.inspect.request",
+  permissions: ["daemon.read"],
+  input: z
+    .object({
+      refresh: z.boolean().optional().default(false),
+    })
+    .optional()
+    .default({ refresh: false }),
+  output: z.object({
+    fetchedAt: z.string(),
+    pricingStatus: ModelRoutingPricingStatusSchema,
+    providers: z.array(ModelRoutingInspectProviderEntrySchema),
+    discoveredModels: z.array(ModelRoutingDiscoveredModelSchema),
+    recommendedCatalog: z.record(z.string(), RoutingCatalogEntrySchema),
+    recommendedTierModels: RoutingTierModelsSchema,
+    concurrencyByProvider: z.record(z.string(), z.number().int().nonnegative()),
+    concurrencyByModel: z.record(z.string(), z.number().int().nonnegative()),
+    circuitStates: z.array(ModelRoutingCircuitStateSchema),
+  }),
+});
+export type TeamCollabModelRoutingPoolInspectInput = z.infer<
+  typeof teamCollabModelRoutingPoolInspectRpc.input
+>;
+export type TeamCollabModelRoutingPoolInspectOutput = z.infer<
+  typeof teamCollabModelRoutingPoolInspectRpc.output
+>;
+
+export const teamCollabModelRoutingPreviewRpc = definePermittedRpc({
+  name: "team_collab.model_routing.preview.request",
+  permissions: ["daemon.read"],
+  input: z.object({
+    draftSettings: HostModelRoutingSettingsSchema.optional(),
+    presetId: z.string().trim().min(1).max(64),
+    risk: RoutingRiskLevelSchema.optional(),
+    triggerSource: RoutingTriggerSourceSchema.optional(),
+    producerProvider: z.string().trim().min(1).max(160).optional(),
+    producerFamily: z.string().trim().min(1).max(64).optional(),
+    requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
+    botId: z.string().trim().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    decision: AgentRoutingMetadataSchema.optional(),
+    summary: z.string().optional(),
+    failureReason: z
+      .enum([
+        "heterogeneous_unavailable",
+        "invalid_lazy_tool_config",
+        "capability_unavailable",
+        "circuit_open",
+        "mode_blocked",
+      ])
+      .optional(),
+    failureMessage: z.string().optional(),
+    loadBalanceMode: RoutingLoadBalanceModeSchema,
+    trace: z.array(RoutingCandidateTraceEntrySchema),
+  }),
+});
+export type TeamCollabModelRoutingPreviewInput = z.infer<
+  typeof teamCollabModelRoutingPreviewRpc.input
+>;
+export type TeamCollabModelRoutingPreviewOutput = z.infer<
+  typeof teamCollabModelRoutingPreviewRpc.output
 >;
 
 export * from "./model-routing.js";
