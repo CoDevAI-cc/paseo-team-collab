@@ -1,9 +1,14 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type {
   PluginHookContext,
   PluginHookResult,
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
+import {
+  archiveWorkspaceWithOptions,
+  verifyWorkspaceArchiveResult,
+} from "../shared/batch-archive.js";
 import {
   applyGiteaShimToEnv,
   DEFAULT_GITEA_STRICT_HOST,
@@ -637,12 +642,39 @@ function pickNonEmptyString(...values: unknown[]): string | null {
   return null;
 }
 
+export const MAX_HOST_ARCHIVE_PER_TICK = 25;
+const HOST_ARCHIVE_BACKOFF_BASE_MS = 20 * 60_000;
+const HOST_ARCHIVE_BACKOFF_MAX_MS = 6 * 60 * 60_000;
+
+function isAlreadyArchivedOrGoneError(err: unknown): boolean {
+  if (isAgentNotFoundError(err)) {
+    return true;
+  }
+  let msg = "";
+  if (err instanceof Error) {
+    msg = err.message;
+  } else if (typeof err === "string") {
+    msg = err;
+  } else if (err && typeof err === "object" && "message" in err) {
+    msg = String((err as { message?: unknown }).message ?? "");
+  } else {
+    msg = String(err ?? "");
+  }
+  return /\b(?:already\s+archived|not\s+found|404|does\s+not\s+exist|unknown\s+workspace|no\s+matching\s+workspace)\b/i.test(
+    msg,
+  );
+}
+
 interface LiveAgentState {
   title?: string | null;
   status?: string;
   pendingPermissions?: number;
   error?: boolean;
   archivedAt?: string | null;
+  workspaceId?: string | null;
+  parentAgentId?: string | null;
+  cwd?: string | null;
+  background?: boolean;
   waitingOn?: number;
   localWaitingOn?: number;
   backgroundWorkCount?: number;
@@ -995,6 +1027,12 @@ export class BotRuntime {
   private readonly activeRunThreadIds = new Set<string>();
   private readonly activeRunAgentIds = new Set<string>();
   private readonly rolloverArchivingAgentIds = new Set<string>();
+  private readonly hostSyncArchivingAgentIds = new Set<string>();
+  private readonly hostArchiveBackoffByThreadId = new Map<
+    string,
+    { failures: number; nextRetryAtMs: number }
+  >();
+  private hostArchiveSyncInFlight = false;
   private activeRunTargetsHydrated = false;
   private readonly daemonStartedAtMs: number;
   private orphanDispatchSweepInFlight = false;
@@ -2488,21 +2526,37 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
     options?: { throwOnError?: boolean },
   ): Promise<Map<string, LiveAgentState>> {
+    const { map } = await this.fetchLiveAgentStatusSnapshot(paseo, options);
+    return map;
+  }
+
+  private async fetchLiveAgentStatusSnapshot(
+    paseo: PaseoApi | null | undefined,
+    options?: { throwOnError?: boolean; includeArchived?: boolean },
+  ): Promise<{ map: Map<string, LiveAgentState>; complete: boolean }> {
     const map = new Map<string, LiveAgentState>();
+    let complete = true;
     if (!paseo?.agents?.list) {
       if (options?.throwOnError) {
         throw new Error("Paseo agents.list is unavailable");
       }
-      return map;
+      return { map, complete: false };
     }
     try {
       let cursor: string | undefined;
-      for (let page = 0; page < 20; page += 1) {
-        const res = await paseo.agents.list(
-          cursor
-            ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
-            : ({ includeBackground: true, page: { limit: 200 } } as never),
-        );
+      const seenCursors = new Set<string>();
+      for (let page = 0; page < 50; page += 1) {
+        if (cursor) {
+          seenCursors.add(cursor);
+        }
+        const listReq: Record<string, unknown> = {
+          includeBackground: true,
+          page: cursor ? { limit: 200, cursor } : { limit: 200 },
+        };
+        if (options?.includeArchived) {
+          listReq.includeArchived = true;
+        }
+        const res = await paseo.agents.list(listReq as never);
         const entries = (res as { entries?: unknown[] })?.entries ?? [];
         for (const raw of entries) {
           if (!raw || typeof raw !== "object") continue;
@@ -2515,6 +2569,11 @@ export class BotRuntime {
             pendingPermissions?: unknown;
             lastError?: unknown;
             archivedAt?: unknown;
+            workspaceId?: unknown;
+            parentAgentId?: unknown;
+            labels?: unknown;
+            cwd?: unknown;
+            background?: unknown;
             waitingOn?: unknown;
             localWaitingOn?: unknown;
             backgroundWork?: unknown;
@@ -2560,12 +2619,24 @@ export class BotRuntime {
           );
           const currentModeId = pickNonEmptyString(ag.currentModeId, runtimeInfo?.modeId);
           const availableModeIds = extractProviderModeIds(ag);
+          const labelsRecord =
+            ag.labels && typeof ag.labels === "object"
+              ? (ag.labels as Record<string, unknown>)
+              : null;
+          const parentAgentId = pickNonEmptyString(
+            ag.parentAgentId,
+            labelsRecord?.["paseo.parent-agent-id"],
+          );
           map.set(ag.id, {
             title: pickNonEmptyString(ag.title),
             status: typeof ag.status === "string" ? ag.status : undefined,
             pendingPermissions: pendingCount,
             error: Boolean(ag.lastError) || ag.status === "error",
             archivedAt,
+            workspaceId: pickNonEmptyString(ag.workspaceId),
+            parentAgentId,
+            cwd: pickNonEmptyString(ag.cwd),
+            background: ag.background === true,
             waitingOn: toNonNegCount(ag.waitingOn),
             localWaitingOn: toNonNegCount(ag.localWaitingOn),
             backgroundWorkCount,
@@ -2582,20 +2653,37 @@ export class BotRuntime {
           });
         }
         const pageInfo = (
-          res as { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } }
+          res as {
+            pageInfo?: {
+              hasNextPage?: boolean;
+              endCursor?: string | null;
+              hasMore?: boolean;
+              nextCursor?: string | null;
+            };
+          }
         )?.pageInfo;
-        if (!pageInfo?.hasNextPage || !pageInfo.endCursor) {
+        const hasMore = pageInfo?.hasNextPage ?? pageInfo?.hasMore ?? false;
+        const nextCursor = pageInfo?.endCursor ?? pageInfo?.nextCursor ?? null;
+        if (!hasMore || !nextCursor) {
           break;
         }
-        cursor = pageInfo.endCursor;
+        if (seenCursors.has(nextCursor) || nextCursor === cursor) {
+          complete = false;
+          break;
+        }
+        if (page === 49) {
+          complete = false;
+        }
+        cursor = nextCursor;
       }
     } catch (err) {
       if (options?.throwOnError) {
         throw err;
       }
       // Ignore agent list failure when daemon is starting up
+      complete = false;
     }
-    return map;
+    return { map, complete };
   }
 
   async listBots(
@@ -3452,7 +3540,11 @@ export class BotRuntime {
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
-    if (this.rolloverArchivingAgentIds.has(agentId.trim())) {
+    const cleanAgentId = agentId.trim();
+    if (
+      this.rolloverArchivingAgentIds.has(cleanAgentId) ||
+      this.hostSyncArchivingAgentIds.has(cleanAgentId)
+    ) {
       return;
     }
     const existing = this.memoryStore.getThreadByAgentId(agentId);
@@ -5741,13 +5833,14 @@ export class BotRuntime {
         st.localWaitingOn ?? 0,
         st.backgroundWorkCount ?? 0,
       );
+      const normalizedStatus = typeof st.status === "string" ? st.status.trim().toLowerCase() : "";
       if ((st.pendingPermissions ?? 0) > 0) {
         return "pending_permission";
       }
       if (st.requiresAttention === true) {
         return "requires_attention";
       }
-      if (st.status === "running") {
+      if (normalizedStatus === "running" || normalizedStatus === "initializing") {
         return "running";
       }
       if (waitingOn > 0) {
@@ -5847,7 +5940,11 @@ export class BotRuntime {
   async sweepStaleDelegationThreads(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
-    options?: { maxScanThreads?: number; maxDueArchives?: number },
+    options?: {
+      maxScanThreads?: number;
+      maxDueArchives?: number;
+      backfillHostArchivePending?: boolean;
+    },
   ): Promise<{ archivedThreadIds: string[] }> {
     const hostDefaultHours = this.getHostTaskAutoArchiveHours();
     const cooldownByBotId = new Map<string, number>();
@@ -6109,12 +6206,21 @@ export class BotRuntime {
       }
     }
 
+    if (archivedThreadIds.length > 0) {
+      await this.syncSoftArchivedThreadsToHost(paseo, {
+        priorityThreadIds: archivedThreadIds,
+        backfillPending: options?.backfillHostArchivePending,
+        nowMs,
+      });
+    }
+
     return { archivedThreadIds };
   }
 
   async sweepTaskCompletedHumanThreads(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
+    options?: { backfillHostArchivePending?: boolean },
   ): Promise<{ archivedThreadIds: string[] }> {
     const hostDefaultHours = this.getHostTaskAutoArchiveHours();
     const cooldownByBotId = new Map<string, number>();
@@ -6267,7 +6373,610 @@ export class BotRuntime {
       }
     }
 
+    if (archivedThreadIds.length > 0) {
+      await this.syncSoftArchivedThreadsToHost(paseo, {
+        priorityThreadIds: archivedThreadIds,
+        backfillPending: options?.backfillHostArchivePending,
+        nowMs,
+      });
+    }
+
     return { archivedThreadIds };
+  }
+
+  private recordHostArchiveFailure(threadId: string, nowMs: number): void {
+    const prev = this.hostArchiveBackoffByThreadId.get(threadId);
+    const failures = (prev?.failures ?? 0) + 1;
+    const delayMs = Math.min(
+      HOST_ARCHIVE_BACKOFF_MAX_MS,
+      HOST_ARCHIVE_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 7),
+    );
+    const nextRetryAtMs = nowMs + delayMs;
+    this.hostArchiveBackoffByThreadId.set(threadId, {
+      failures,
+      nextRetryAtMs,
+    });
+    this.memoryStore.setThreadHostArchiveNextRetryAt(
+      threadId,
+      new Date(nextRetryAtMs).toISOString(),
+    );
+  }
+
+  private recordHostArchiveSkip(threadId: string, nowMs: number): void {
+    const nextRetryAtMs = nowMs + HOST_ARCHIVE_BACKOFF_BASE_MS;
+    const prev = this.hostArchiveBackoffByThreadId.get(threadId);
+    this.hostArchiveBackoffByThreadId.set(threadId, {
+      failures: prev?.failures ?? 0,
+      nextRetryAtMs,
+    });
+    this.memoryStore.setThreadHostArchiveNextRetryAt(
+      threadId,
+      new Date(nextRetryAtMs).toISOString(),
+    );
+  }
+
+  private isHostArchiveInBackoff(threadId: string, nowMs: number): boolean {
+    const entry = this.hostArchiveBackoffByThreadId.get(threadId);
+    if (entry && nowMs < entry.nextRetryAtMs) {
+      return true;
+    }
+    const persisted = this.memoryStore.getThreadHostArchiveNextRetryAt(threadId);
+    if (persisted) {
+      const retryMs = Date.parse(persisted);
+      if (Number.isFinite(retryMs) && nowMs < retryMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async tryArchiveDedicatedBotWorkspace(params: {
+    paseo: PaseoApi;
+    botId: string;
+    workspaceId: string;
+  }): Promise<
+    | { outcome: "archived" }
+    | { outcome: "already_gone" }
+    | { outcome: "skipped"; reason: string }
+    | { outcome: "retry"; reason: string }
+    | { outcome: "error"; error: string }
+  > {
+    const workspacesApi = params.paseo.workspaces;
+    if (!workspacesApi?.ref) {
+      return { outcome: "retry", reason: "workspaces_api_unavailable" };
+    }
+
+    let botDirResolved: string;
+    try {
+      botDirResolved = path.resolve(this.botStore.resolveBotDir(params.botId));
+    } catch {
+      return { outcome: "skipped", reason: "invalid_bot_id" };
+    }
+
+    const wsRef = workspacesApi.ref(params.workspaceId) as {
+      refresh?: () => Promise<unknown>;
+      current?: () => unknown;
+    } | null;
+    if (!wsRef) {
+      return { outcome: "retry", reason: "workspace_ref_unavailable" };
+    }
+
+    let rawSnap: unknown = null;
+    if (typeof wsRef.refresh === "function") {
+      try {
+        rawSnap = await wsRef.refresh();
+      } catch (err) {
+        if (isAlreadyArchivedOrGoneError(err)) {
+          return { outcome: "already_gone" };
+        }
+        return {
+          outcome: "error",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    } else if (typeof wsRef.current === "function") {
+      rawSnap = wsRef.current();
+    } else {
+      return { outcome: "retry", reason: "workspace_unverified" };
+    }
+
+    let unwrapped: unknown = null;
+    if (rawSnap && typeof rawSnap === "object") {
+      unwrapped = "workspace" in rawSnap ? (rawSnap as { workspace?: unknown }).workspace : rawSnap;
+    }
+    if (!unwrapped || typeof unwrapped !== "object") {
+      return { outcome: "retry", reason: "workspace_unverified" };
+    }
+    const wsSnap = unwrapped as {
+      archivedAt?: unknown;
+      background?: unknown;
+      workspaceDirectory?: unknown;
+      directory?: unknown;
+      projectRootPath?: unknown;
+      cwd?: unknown;
+      metadata?: Record<string, unknown> | null;
+    };
+    if (typeof wsSnap.archivedAt === "string" && wsSnap.archivedAt.trim().length > 0) {
+      return { outcome: "already_gone" };
+    }
+    if (wsSnap.background !== true) {
+      return { outcome: "skipped", reason: "not_background" };
+    }
+    const wsCwd = pickNonEmptyString(
+      wsSnap.workspaceDirectory,
+      wsSnap.directory,
+      wsSnap.projectRootPath,
+      wsSnap.cwd,
+    );
+    if (!wsCwd) {
+      return { outcome: "retry", reason: "missing_cwd" };
+    }
+    const resolvedCwd = path.resolve(wsCwd);
+    if (resolvedCwd !== botDirResolved && !resolvedCwd.startsWith(`${botDirResolved}${path.sep}`)) {
+      return { outcome: "skipped", reason: "cwd_outside_bot_dir" };
+    }
+    const metaBotId = wsSnap.metadata?.[TEAM_COLLAB_BOT_ID_META_KEY];
+    if (typeof metaBotId === "string" && metaBotId.trim() && metaBotId.trim() !== params.botId) {
+      return { outcome: "skipped", reason: "bot_id_mismatch" };
+    }
+
+    try {
+      const archiveRes = await archiveWorkspaceWithOptions(workspacesApi, params.workspaceId, {
+        force: true,
+      });
+      if (archiveRes === undefined) {
+        return { outcome: "retry", reason: "workspace_archive_unavailable" };
+      }
+      const verified = verifyWorkspaceArchiveResult(archiveRes);
+      if (verified.ok) {
+        return { outcome: "archived" };
+      }
+      if (isAlreadyArchivedOrGoneError(verified.error)) {
+        return { outcome: "already_gone" };
+      }
+      return { outcome: "error", error: verified.error };
+    } catch (err) {
+      if (isAlreadyArchivedOrGoneError(err)) {
+        return { outcome: "already_gone" };
+      }
+      return {
+        outcome: "error",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async syncSoftArchivedThreadsToHost(
+    paseo: PaseoApi | null | undefined,
+    options?: {
+      priorityThreadIds?: readonly string[];
+      backfillPending?: boolean;
+      maxPerTick?: number;
+      nowMs?: number;
+    },
+  ): Promise<{
+    syncedThreadIds: string[];
+    skippedThreadIds: string[];
+    failedThreadIds: string[];
+    workspaceArchivedCount: number;
+  }> {
+    const empty = {
+      syncedThreadIds: [] as string[],
+      skippedThreadIds: [] as string[],
+      failedThreadIds: [] as string[],
+      workspaceArchivedCount: 0,
+    };
+    if (this.hostArchiveSyncInFlight || !paseo?.agents) {
+      return empty;
+    }
+
+    const nowMs = options?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const maxPerTick =
+      typeof options?.maxPerTick === "number" && Number.isFinite(options.maxPerTick)
+        ? Math.max(1, Math.min(200, Math.floor(options.maxPerTick)))
+        : MAX_HOST_ARCHIVE_PER_TICK;
+
+    const isEligibleForHostArchive = (thread: BotThreadSummary): boolean =>
+      thread.archivedReason === "auto_stale" ||
+      thread.archivedReason === "tasks_completed" ||
+      this.memoryStore.getThreadHostArchivePending(thread.threadId);
+
+    const backfillPending = options?.backfillPending !== false;
+
+    this.hostArchiveSyncInFlight = true;
+    try {
+      const candidates: BotThreadSummary[] = [];
+      const seenThreadIds = new Set<string>();
+      const maxScan = Math.max(maxPerTick * 4, 200);
+
+      for (const rawId of options?.priorityThreadIds ?? []) {
+        if (candidates.length >= maxScan) break;
+        const threadId = rawId.trim();
+        if (!threadId || seenThreadIds.has(threadId)) continue;
+        seenThreadIds.add(threadId);
+        if (this.isHostArchiveInBackoff(threadId, nowMs)) continue;
+        const thread = this.memoryStore.getThread(threadId);
+        if (
+          !thread ||
+          !thread.archivedAt ||
+          thread.isPrimary ||
+          thread.pinnedAt ||
+          this.memoryStore.getThreadHostArchivedAt(thread.threadId) ||
+          !isEligibleForHostArchive(thread)
+        ) {
+          continue;
+        }
+        candidates.push(thread);
+      }
+
+      if (backfillPending && candidates.length < maxScan) {
+        let cursor: { archivedAt: string; threadId: string } | null = null;
+        let scanned = candidates.length;
+        while (scanned < maxScan) {
+          const pageLimit = Math.min(200, maxScan - scanned);
+          const page = this.memoryStore.listThreadsPendingHostArchive({
+            limit: pageLimit,
+            cursor,
+            nowIso,
+          });
+          if (page.length === 0) break;
+          scanned += page.length;
+          const last = page[page.length - 1]!;
+          if (last.archivedAt) {
+            cursor = { archivedAt: last.archivedAt, threadId: last.threadId };
+          }
+          for (const thread of page) {
+            if (seenThreadIds.has(thread.threadId)) continue;
+            seenThreadIds.add(thread.threadId);
+            if (this.isHostArchiveInBackoff(thread.threadId, nowMs)) continue;
+            candidates.push(thread);
+          }
+          if (page.length < pageLimit || !last.archivedAt) break;
+        }
+      }
+
+      if (candidates.length === 0) {
+        return empty;
+      }
+
+      let liveStates: Map<string, LiveAgentState>;
+      let complete: boolean;
+      try {
+        const snapshot = await this.fetchLiveAgentStatusSnapshot(paseo, {
+          throwOnError: true,
+        });
+        liveStates = snapshot.map;
+        complete = snapshot.complete;
+      } catch (err) {
+        console.warn(
+          "[TeamCollab] Skipping soft-archived thread host sync because agents.list failed:",
+          err,
+        );
+        return empty;
+      }
+
+      const activeAgentIdsByWorkspace = new Map<string, Set<string>>();
+      const activeChildParentIds = new Set<string>();
+      for (const [agentId, st] of liveStates) {
+        if (!st.archivedAt && st.workspaceId) {
+          let set = activeAgentIdsByWorkspace.get(st.workspaceId);
+          if (!set) {
+            set = new Set<string>();
+            activeAgentIdsByWorkspace.set(st.workspaceId, set);
+          }
+          set.add(agentId);
+        }
+        if (!st.archivedAt && st.parentAgentId) {
+          const normalizedChildStatus =
+            typeof st.status === "string" ? st.status.trim().toLowerCase() : "";
+          const isChildActive =
+            normalizedChildStatus !== "closed" ||
+            (st.pendingPermissions ?? 0) > 0 ||
+            (st.waitingOn ?? 0) > 0 ||
+            (st.localWaitingOn ?? 0) > 0 ||
+            (st.backgroundWorkCount ?? 0) > 0 ||
+            st.requiresAttention === true;
+          if (isChildActive) {
+            activeChildParentIds.add(st.parentAgentId);
+          }
+        }
+      }
+
+      const closures = this.memoryStore.queryThreadTaskClosures(candidates.map((c) => c.threadId));
+      const syncedThreadIds: string[] = [];
+      const skippedThreadIds: string[] = [];
+      const failedThreadIds: string[] = [];
+      let workspaceArchivedCount = 0;
+      let attemptedCount = 0;
+
+      for (const candidate of candidates) {
+        if (attemptedCount >= maxPerTick) {
+          break;
+        }
+        const thread = this.memoryStore.getThread(candidate.threadId);
+        if (
+          !thread ||
+          !thread.archivedAt ||
+          thread.isPrimary ||
+          thread.pinnedAt ||
+          this.memoryStore.getThreadHostArchivedAt(thread.threadId) ||
+          !isEligibleForHostArchive(thread)
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const bot = this.botStore.getBot(thread.botId);
+        if (bot && bot.primaryAgentId === thread.agentId) {
+          this.recordHostArchiveSkip(thread.threadId, nowMs);
+          skippedThreadIds.push(thread.threadId);
+          continue;
+        }
+        if (
+          this.activeRunThreadIds.has(thread.threadId) ||
+          this.activeRunAgentIds.has(thread.agentId) ||
+          this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0 ||
+          this.memoryStore.listActiveDelegationsByCallerAgentId(thread.agentId).length > 0 ||
+          this.memoryStore.hasRunningDispatchForThread(thread.threadId)
+        ) {
+          this.recordHostArchiveSkip(thread.threadId, nowMs);
+          skippedThreadIds.push(thread.threadId);
+          continue;
+        }
+        if (activeChildParentIds.has(thread.agentId)) {
+          this.recordHostArchiveSkip(thread.threadId, nowMs);
+          skippedThreadIds.push(thread.threadId);
+          continue;
+        }
+        const closure = closures.get(thread.threadId);
+        if (closure && closure.totalCount > 0 && !closure.allTasksTerminal) {
+          this.recordHostArchiveSkip(thread.threadId, nowMs);
+          skippedThreadIds.push(thread.threadId);
+          continue;
+        }
+
+        const agentRef = paseo.agents.ref?.(thread.agentId) as {
+          archive?: () => Promise<unknown>;
+          refresh?: () => Promise<unknown>;
+        } | null;
+
+        let st = liveStates.get(thread.agentId);
+        let didHostAction = false;
+        if (!st) {
+          if (!complete) {
+            this.recordHostArchiveSkip(thread.threadId, nowMs);
+            skippedThreadIds.push(thread.threadId);
+            continue;
+          }
+          if (typeof agentRef?.refresh === "function") {
+            didHostAction = true;
+            attemptedCount += 1;
+            try {
+              const rawRefreshed = await agentRef.refresh();
+              let unwrapped: unknown = null;
+              if (rawRefreshed && typeof rawRefreshed === "object") {
+                unwrapped =
+                  "agent" in rawRefreshed
+                    ? (rawRefreshed as { agent?: unknown }).agent
+                    : rawRefreshed;
+              }
+              if (!unwrapped || typeof unwrapped !== "object") {
+                this.memoryStore.markThreadHostArchived(thread.threadId, nowIso);
+                this.hostArchiveBackoffByThreadId.delete(thread.threadId);
+                syncedThreadIds.push(thread.threadId);
+                continue;
+              }
+              const ag = unwrapped as {
+                status?: unknown;
+                archivedAt?: unknown;
+                workspaceId?: unknown;
+                parentAgentId?: unknown;
+                labels?: unknown;
+                cwd?: unknown;
+                background?: unknown;
+                pendingPermissions?: unknown;
+                requiresAttention?: unknown;
+                waitingOn?: unknown;
+                localWaitingOn?: unknown;
+                backgroundWork?: unknown;
+              };
+              const backgroundWorkCount =
+                ag.backgroundWork && typeof ag.backgroundWork === "object"
+                  ? toNonNegCount((ag.backgroundWork as { count?: unknown }).count)
+                  : 0;
+              const labelsRecord =
+                ag.labels && typeof ag.labels === "object"
+                  ? (ag.labels as Record<string, unknown>)
+                  : null;
+              st = {
+                status: typeof ag.status === "string" ? ag.status : undefined,
+                archivedAt:
+                  typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
+                    ? ag.archivedAt.trim()
+                    : null,
+                workspaceId: pickNonEmptyString(ag.workspaceId),
+                parentAgentId: pickNonEmptyString(
+                  ag.parentAgentId,
+                  labelsRecord?.["paseo.parent-agent-id"],
+                ),
+                cwd: pickNonEmptyString(ag.cwd),
+                background: ag.background === true,
+                pendingPermissions: Array.isArray(ag.pendingPermissions)
+                  ? ag.pendingPermissions.length
+                  : 0,
+                requiresAttention: ag.requiresAttention === true,
+                waitingOn: toNonNegCount(ag.waitingOn),
+                localWaitingOn: toNonNegCount(ag.localWaitingOn),
+                backgroundWorkCount,
+              };
+            } catch (err) {
+              if (isAlreadyArchivedOrGoneError(err)) {
+                this.memoryStore.markThreadHostArchived(thread.threadId, nowIso);
+                this.hostArchiveBackoffByThreadId.delete(thread.threadId);
+                syncedThreadIds.push(thread.threadId);
+                continue;
+              }
+              console.warn(
+                `[TeamCollab] Host archive probe failed for thread '${thread.threadId}' (agent '${thread.agentId}'):`,
+                err,
+              );
+              this.recordHostArchiveFailure(thread.threadId, nowMs);
+              failedThreadIds.push(thread.threadId);
+              continue;
+            }
+          } else {
+            console.warn(
+              `[TeamCollab] Cannot verify host agent '${thread.agentId}' for thread '${thread.threadId}': agents.ref().refresh unavailable`,
+            );
+            this.recordHostArchiveFailure(thread.threadId, nowMs);
+            failedThreadIds.push(thread.threadId);
+            continue;
+          }
+        }
+
+        if (!st.archivedAt) {
+          if (!complete) {
+            this.recordHostArchiveSkip(thread.threadId, nowMs);
+            skippedThreadIds.push(thread.threadId);
+            continue;
+          }
+          const normalizedStatus =
+            typeof st.status === "string" ? st.status.trim().toLowerCase() : "";
+          const waitingOn = Math.max(
+            st.waitingOn ?? 0,
+            st.localWaitingOn ?? 0,
+            st.backgroundWorkCount ?? 0,
+          );
+          if (
+            normalizedStatus === "running" ||
+            normalizedStatus === "initializing" ||
+            (st.pendingPermissions ?? 0) > 0 ||
+            st.requiresAttention === true ||
+            waitingOn > 0
+          ) {
+            this.recordHostArchiveSkip(thread.threadId, nowMs);
+            skippedThreadIds.push(thread.threadId);
+            continue;
+          }
+          if (!didHostAction) {
+            attemptedCount += 1;
+            didHostAction = true;
+          }
+          if (typeof agentRef?.archive !== "function") {
+            console.warn(
+              `[TeamCollab] Cannot archive host agent '${thread.agentId}' for thread '${thread.threadId}': agents.ref().archive unavailable`,
+            );
+            this.recordHostArchiveFailure(thread.threadId, nowMs);
+            failedThreadIds.push(thread.threadId);
+            continue;
+          }
+          this.memoryStore.markThreadHostArchivePending(thread.threadId);
+          this.hostSyncArchivingAgentIds.add(thread.agentId);
+          try {
+            await agentRef.archive();
+            st.archivedAt = nowIso;
+          } catch (err) {
+            if (!isAlreadyArchivedOrGoneError(err)) {
+              console.warn(
+                `[TeamCollab] Failed to archive host agent '${thread.agentId}' for thread '${thread.threadId}':`,
+                err,
+              );
+              this.recordHostArchiveFailure(thread.threadId, nowMs);
+              failedThreadIds.push(thread.threadId);
+              continue;
+            }
+            st.archivedAt = nowIso;
+          } finally {
+            this.hostSyncArchivingAgentIds.delete(thread.agentId);
+          }
+          if (st.workspaceId) {
+            activeAgentIdsByWorkspace.get(st.workspaceId)?.delete(thread.agentId);
+          }
+        }
+
+        if (st.workspaceId) {
+          if (!complete) {
+            this.recordHostArchiveSkip(thread.threadId, nowMs);
+            skippedThreadIds.push(thread.threadId);
+            continue;
+          }
+          const occupants = activeAgentIdsByWorkspace.get(st.workspaceId);
+          const hasOtherActiveAgent =
+            occupants !== undefined &&
+            Array.from(occupants).some((otherAgentId) => otherAgentId !== thread.agentId);
+          if (!hasOtherActiveAgent) {
+            const wsOutcome = await this.tryArchiveDedicatedBotWorkspace({
+              paseo,
+              botId: thread.botId,
+              workspaceId: st.workspaceId,
+            });
+            if (wsOutcome.outcome === "archived") {
+              workspaceArchivedCount += 1;
+            } else if (wsOutcome.outcome === "error") {
+              console.warn(
+                `[TeamCollab] Failed to archive background workspace '${st.workspaceId}' for thread '${thread.threadId}': ${wsOutcome.error}`,
+              );
+              this.recordHostArchiveFailure(thread.threadId, nowMs);
+              failedThreadIds.push(thread.threadId);
+              continue;
+            } else if (wsOutcome.outcome === "retry") {
+              console.warn(
+                `[TeamCollab] Deferring background workspace '${st.workspaceId}' archive for thread '${thread.threadId}': ${wsOutcome.reason}`,
+              );
+              this.recordHostArchiveFailure(thread.threadId, nowMs);
+              failedThreadIds.push(thread.threadId);
+              continue;
+            }
+          }
+        }
+
+        if (this.memoryStore.markThreadHostArchived(thread.threadId, nowIso)) {
+          if (!didHostAction) {
+            attemptedCount += 1;
+          }
+          this.hostArchiveBackoffByThreadId.delete(thread.threadId);
+          syncedThreadIds.push(thread.threadId);
+        } else {
+          skippedThreadIds.push(thread.threadId);
+        }
+      }
+
+      if (syncedThreadIds.length > 0 || failedThreadIds.length > 0) {
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "bot.thread.host_archive_synced",
+            riskLevel: failedThreadIds.length > 0 ? "medium" : "info",
+            actorSource: "system",
+            summary: `Synced ${syncedThreadIds.length} soft-archived bot thread(s) to host (${workspaceArchivedCount} workspace(s) archived, ${failedThreadIds.length} failed, ${skippedThreadIds.length} skipped)`,
+            detail: JSON.stringify({
+              syncedThreadIds,
+              skippedThreadIds,
+              failedThreadIds,
+              workspaceArchivedCount,
+              maxPerTick,
+              listComplete: complete,
+            }),
+            timestamp: nowIso,
+            referenceNowMs: nowMs,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
+
+      return {
+        syncedThreadIds,
+        skippedThreadIds,
+        failedThreadIds,
+        workspaceArchivedCount,
+      };
+    } catch (err) {
+      console.warn("[TeamCollab] Unexpected error during soft-archived thread host sync:", err);
+      return empty;
+    } finally {
+      this.hostArchiveSyncInFlight = false;
+    }
   }
 
   async sendMessage(

@@ -5044,11 +5044,12 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       });
       expect(memoryStore.getThread("thr_ready_due")?.archivedAt).toBeNull();
 
-      // Normal sweep archives ONLY thr_ready_due without ever calling hard agent archive()
+      // Normal sweep archives ONLY thr_ready_due, syncs host agent archive, and flips terminal archivedReason to paseo_archived
       const res = await sweepRuntime.sweepTaskCompletedHumanThreads(sweepPaseo, nowMs);
       expect(res.archivedThreadIds).toEqual(["thr_ready_due"]);
-      expect(archiveAgentCalls).toEqual([]);
-      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("tasks_completed");
+      expect(archiveAgentCalls).toEqual(["ag_thr_ready_due"]);
+      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("paseo_archived");
+      expect(memoryStore.getThreadHostArchivedAt("thr_ready_due")).not.toBeNull();
       for (const keepActive of [
         "thr_zero",
         "thr_pri",
@@ -5104,6 +5105,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       );
 
       // Revision 2b: transient_error and unavailable NEVER flip archived_reason to paseo_archived
+      // Reset thread back to soft-archived tasks_completed (before host archive completed) to test reopen paths.
+      memoryStore.setThreadArchived("thr_ready_due", false, "user", oldIso);
+      memoryStore.setThreadArchived("thr_ready_due", true, "tasks_completed", oldIso);
       const transientPaseo = {
         agents: {
           ref: () => ({
