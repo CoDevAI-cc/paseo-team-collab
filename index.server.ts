@@ -1175,16 +1175,19 @@ export default function contribute(
   };
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
   const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
+  const HOST_ARCHIVE_SYNC_INTERVAL_MS = 15 * 60_000;
   const WAITING_PR_RECONCILE_INTERVAL_MS = 30 * 60_000;
   const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   const ORPHAN_DELEGATION_RECONCILE_INTERVAL_MS = 15 * 60_000;
   const ORPHAN_DELEGATION_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
+  let lastHostArchiveSyncMs = 0;
   let lastWaitingPrReconcileMs = 0;
   let lastOrphanDelegationReconcileMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
+  let hostArchiveSyncInFlight = false;
   let waitingPrReconcileInFlight = false;
   let orphanDelegationReconcileInFlight = false;
   botScheduler = new BotScheduler({
@@ -1230,6 +1233,21 @@ export default function contribute(
           console.warn("[TeamCollab] Task-completed human thread sweep failed:", err);
         } finally {
           taskCompletedSweepInFlight = false;
+        }
+      }
+      if (
+        !hostArchiveSyncInFlight &&
+        (lastHostArchiveSyncMs === 0 ||
+          nowMs - lastHostArchiveSyncMs >= HOST_ARCHIVE_SYNC_INTERVAL_MS)
+      ) {
+        hostArchiveSyncInFlight = true;
+        lastHostArchiveSyncMs = nowMs;
+        try {
+          await botRuntime.syncSoftArchivedThreadsToHost(paseo, { nowMs });
+        } catch (err) {
+          console.warn("[TeamCollab] Soft-archived thread host sync failed:", err);
+        } finally {
+          hostArchiveSyncInFlight = false;
         }
       }
       const waitingPrDue =

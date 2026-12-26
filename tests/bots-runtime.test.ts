@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import {
   BotRuntime,
+  MAX_HOST_ARCHIVE_PER_TICK,
   computeDelegationThreadId,
   computeTaskDelegationThreadId,
 } from "../server/bot-runtime.js";
@@ -7304,5 +7305,522 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
 
     resolveSpy.mockRestore();
     failover.dispose();
+  });
+
+  it("syncs soft-archived threads and dedicated background workspaces to host with guards, backoff, rate limits, and idempotency", async () => {
+    const ledgerDir = path.join(tmpDir, "usage-host-sync");
+    fs.mkdirSync(ledgerDir, { recursive: true });
+    const ledger = new UsageLedger({ dataDir: ledgerDir });
+    const scopedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      usageLedger: ledger,
+      getHostId: () => "host-1",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        botThreadTaskAutoArchiveHours: 24,
+      }),
+    });
+
+    const createdBot = (
+      await scopedRuntime.createBot(
+        {
+          id: "sync-bot",
+          name: "Sync Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        {
+          providers: {
+            snapshot: async () => ({
+              entries: [
+                { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+              ],
+            }),
+          },
+          agents: {
+            create: async () => ({ id: "ag_bot_primary" }),
+            ref: () => ({ send: async () => {}, setTitle: async () => {} }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+      )
+    ).summary.bot;
+    const bot = botStore.upsertBot({
+      ...createdBot,
+      primaryAgentId: "ag_bot_primary",
+    });
+    const botDir = botStore.ensureBotDir(bot.id);
+    const otherBotDir = botStore.ensureBotDir("other-bot");
+    const siblingDir = `${botDir}-sibling`;
+    const repoDir = path.join(tmpDir, "business-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(siblingDir, { recursive: true });
+
+    const baseTime = Date.parse("2026-12-20T12:00:00.000Z");
+    const iso = (minOffset: number) => new Date(baseTime + minOffset * 60_000).toISOString();
+
+    const addThread = (opts: {
+      threadId: string;
+      agentId: string;
+      isPrimary?: boolean;
+      pinnedAt?: string | null;
+      archivedAt?: string | null;
+      archivedReason?: "user" | "auto_stale" | "tasks_completed" | "paseo_archived" | null;
+      kind?: "human" | "delegation" | "schedule";
+      delegationSettledAt?: string | null;
+      lastActivityAt?: string;
+    }) => {
+      memoryStore.upsertThread({
+        threadId: opts.threadId,
+        botId: bot.id,
+        agentId: opts.agentId,
+        title: opts.threadId,
+        isPrimary: opts.isPrimary ?? false,
+        createdByMemberId: "jerry",
+        createdAt: iso(-2000),
+        lastActivityAt: opts.lastActivityAt ?? iso(-1800),
+        archivedAt: opts.archivedAt ?? null,
+        archivedReason: opts.archivedReason ?? null,
+        kind: opts.kind ?? "delegation",
+        pinnedAt: opts.pinnedAt ?? null,
+        delegationSettledAt: opts.delegationSettledAt ?? null,
+      });
+    };
+
+    // Eligible backlog threads
+    addThread({
+      threadId: "thr_ok_ded",
+      agentId: "ag_ok_ded",
+      archivedAt: iso(-100),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_already_arch_ws",
+      agentId: "ag_already_arch_ws",
+      archivedAt: iso(-99),
+      archivedReason: "paseo_archived",
+    });
+    addThread({
+      threadId: "thr_non_bg_ws",
+      agentId: "ag_non_bg_ws",
+      archivedAt: iso(-98),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_repo_ws",
+      agentId: "ag_repo_ws",
+      archivedAt: iso(-97),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_sibling_ws",
+      agentId: "ag_sibling_ws",
+      archivedAt: iso(-96),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_shared_ws",
+      agentId: "ag_shared_ws",
+      archivedAt: iso(-95),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_meta_mismatch_ws",
+      agentId: "ag_meta_mismatch_ws",
+      archivedAt: iso(-94),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_gone_404",
+      agentId: "ag_gone_404",
+      archivedAt: iso(-93),
+      archivedReason: "user",
+    });
+    addThread({
+      threadId: "thr_agent_fail",
+      agentId: "ag_agent_fail",
+      archivedAt: iso(-92),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_ws_fail",
+      agentId: "ag_ws_fail",
+      archivedAt: iso(-91),
+      archivedReason: "auto_stale",
+    });
+
+    // Protected threads (MUST NEVER be archived on host)
+    addThread({
+      threadId: "thr_primary",
+      agentId: "ag_primary",
+      isPrimary: true,
+      archivedAt: null,
+    });
+    // Directly flip bot.primaryAgentId protection test
+    addThread({
+      threadId: "thr_bot_primary_ptr",
+      agentId: "ag_bot_primary",
+      archivedAt: iso(-89),
+      archivedReason: "user",
+    });
+    addThread({
+      threadId: "thr_pinned",
+      agentId: "ag_pinned",
+      pinnedAt: iso(-500),
+      archivedAt: iso(-88),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_running",
+      agentId: "ag_running",
+      archivedAt: iso(-87),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_init",
+      agentId: "ag_init",
+      archivedAt: iso(-86),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_perm",
+      agentId: "ag_perm",
+      archivedAt: iso(-85),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_open_task",
+      agentId: "ag_open_task",
+      archivedAt: iso(-84),
+      archivedReason: "user",
+    });
+    memoryStore.createTask({
+      title: "Still waiting task",
+      status: "waiting",
+      ownerBotId: bot.id,
+      sourceThreadId: "thr_open_task",
+      nowIso: iso(-500),
+    });
+    addThread({
+      threadId: "thr_running_dsp",
+      agentId: "ag_running_dsp",
+      archivedAt: iso(-83),
+      archivedReason: "auto_stale",
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_host_sync_guard",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_running_dsp",
+      targetAgentId: "ag_child_worker",
+      workspaceId: "ws-child",
+      action: "create",
+      notifyOnComplete: true,
+      createdAt: iso(-200),
+    });
+
+    // Newly stale delegation thread to verify end-to-end sweepStaleDelegationThreads hook
+    addThread({
+      threadId: "thr_new_stale",
+      agentId: "ag_new_stale",
+      kind: "delegation",
+      delegationSettledAt: iso(-2000),
+      lastActivityAt: iso(-2000),
+    });
+
+    const liveEntries: Array<Record<string, unknown>> = [
+      { id: "ag_ok_ded", status: "closed", workspaceId: "ws_ok_ded", archivedAt: null },
+      {
+        id: "ag_already_arch_ws",
+        status: "closed",
+        workspaceId: "ws_already_arch",
+        archivedAt: iso(-50),
+      },
+      { id: "ag_non_bg_ws", status: "closed", workspaceId: "ws_non_bg", archivedAt: null },
+      { id: "ag_repo_ws", status: "closed", workspaceId: "ws_repo", archivedAt: null },
+      { id: "ag_sibling_ws", status: "closed", workspaceId: "ws_sibling", archivedAt: null },
+      { id: "ag_shared_ws", status: "closed", workspaceId: "ws_shared", archivedAt: null },
+      {
+        id: "ag_other_occupant",
+        status: "idle",
+        workspaceId: "ws_shared",
+        archivedAt: null,
+      },
+      {
+        id: "ag_meta_mismatch_ws",
+        status: "closed",
+        workspaceId: "ws_meta_mismatch",
+        archivedAt: null,
+      },
+      { id: "ag_agent_fail", status: "closed", workspaceId: "ws_agent_fail", archivedAt: null },
+      { id: "ag_ws_fail", status: "closed", workspaceId: "ws_ws_fail", archivedAt: null },
+      { id: "ag_bot_primary", status: "closed", workspaceId: "ws_bot_primary", archivedAt: null },
+      { id: "ag_pinned", status: "closed", workspaceId: "ws_pinned", archivedAt: null },
+      { id: "ag_running", status: "running", workspaceId: "ws_running", archivedAt: null },
+      { id: "ag_init", status: "initializing", workspaceId: "ws_init", archivedAt: null },
+      {
+        id: "ag_perm",
+        status: "idle",
+        pendingPermissions: [{ id: "p1" }],
+        workspaceId: "ws_perm",
+        archivedAt: null,
+      },
+      { id: "ag_open_task", status: "closed", workspaceId: "ws_open_task", archivedAt: null },
+      { id: "ag_running_dsp", status: "closed", workspaceId: "ws_running_dsp", archivedAt: null },
+      { id: "ag_new_stale", status: "closed", workspaceId: "ws_new_stale", archivedAt: null },
+    ];
+
+    const workspaceMeta: Record<
+      string,
+      {
+        background: boolean;
+        cwd: string;
+        archivedAt: string | null;
+        metadata?: Record<string, string>;
+      }
+    > = {
+      ws_ok_ded: { background: true, cwd: botDir, archivedAt: null },
+      ws_already_arch: { background: true, cwd: botDir, archivedAt: null },
+      ws_non_bg: { background: false, cwd: botDir, archivedAt: null },
+      ws_repo: { background: true, cwd: repoDir, archivedAt: null },
+      ws_sibling: { background: true, cwd: siblingDir, archivedAt: null },
+      ws_shared: { background: true, cwd: botDir, archivedAt: null },
+      ws_meta_mismatch: {
+        background: true,
+        cwd: botDir,
+        archivedAt: null,
+        metadata: { "team-collab.bot-id": "other-bot" },
+      },
+      ws_agent_fail: { background: true, cwd: botDir, archivedAt: null },
+      ws_ws_fail: { background: true, cwd: botDir, archivedAt: null },
+      ws_new_stale: { background: true, cwd: botDir, archivedAt: null },
+    };
+    void otherBotDir;
+
+    const archivedAgents: string[] = [];
+    const archivedWorkspaces: string[] = [];
+    let failAgentOnce = true;
+    let failWorkspaceOnce = true;
+    let failList = false;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const mockPaseo = {
+      agents: {
+        list: async (opts?: { includeArchived?: boolean }) => {
+          if (failList) throw new Error("daemon offline");
+          const entries = opts?.includeArchived
+            ? liveEntries
+            : liveEntries.filter((e) => !e.archivedAt);
+          return { entries, pageInfo: { hasNextPage: false, endCursor: null } };
+        },
+        ref: (agentId: string) => ({
+          refresh: async () => {
+            if (agentId === "ag_gone_404") {
+              throw new Error("Agent not found (404)");
+            }
+            const found = liveEntries.find((e) => e.id === agentId);
+            if (!found) throw new Error("Agent not found");
+            return { agent: found };
+          },
+          archive: async () => {
+            if (agentId === "ag_agent_fail" && failAgentOnce) {
+              throw new Error("temporary socket hang up");
+            }
+            archivedAgents.push(agentId);
+            const found = liveEntries.find((e) => e.id === agentId);
+            if (found) found.archivedAt = iso(0);
+            // Simulate Paseo agent.archive.after hook firing synchronously
+            scopedRuntime.handleManagedAgentArchived(agentId, iso(0));
+            return { archivedAt: iso(0) };
+          },
+        }),
+      },
+      workspaces: {
+        ref: (workspaceId: string) => ({
+          refresh: async () => {
+            const ws = workspaceMeta[workspaceId];
+            if (!ws) throw new Error("Workspace not found");
+            return { workspace: ws };
+          },
+          archive: async () => {
+            if (workspaceId === "ws_ws_fail" && failWorkspaceOnce) {
+              return { error: "temporary lock timeout" };
+            }
+            archivedWorkspaces.push(workspaceId);
+            const ws = workspaceMeta[workspaceId];
+            if (ws) ws.archivedAt = iso(0);
+            return { workspaceId, archivedAt: iso(0) };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      // 1. agents.list failure never throws and marks nothing
+      failList = true;
+      const failListRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
+        nowMs: baseTime,
+      });
+      expect(failListRes.syncedThreadIds).toEqual([]);
+      expect(memoryStore.getThreadHostArchivedAt("thr_ok_ded")).toBeNull();
+      failList = false;
+
+      // 2. End-to-end sweepStaleDelegationThreads prioritizes newly soft-archived thread
+      const sweepRes = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, baseTime);
+      expect(sweepRes.archivedThreadIds).toEqual(["thr_new_stale"]);
+      expect(memoryStore.getThread("thr_new_stale")?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThreadHostArchivedAt("thr_new_stale")).not.toBeNull();
+      expect(archivedAgents).toContain("ag_new_stale");
+      expect(archivedWorkspaces).toContain("ws_new_stale");
+
+      // Confirm host_archived_at set on eligible backlog items & preserved archivedReason
+      expect(memoryStore.getThread("thr_ok_ded")?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThreadHostArchivedAt("thr_ok_ded")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_already_arch_ws")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_gone_404")).not.toBeNull();
+
+      // Confirm workspace safety guards: agent archived, unsafe workspaces NOT archived
+      expect(archivedAgents).toContain("ag_non_bg_ws");
+      expect(archivedAgents).not.toContain("ag_already_arch_ws"); // already archived on host
+      expect(archivedWorkspaces).toContain("ws_already_arch"); // orphan bg workspace cleaned up
+      expect(archivedWorkspaces).not.toContain("ws_non_bg");
+      expect(archivedWorkspaces).not.toContain("ws_repo");
+      expect(archivedWorkspaces).not.toContain("ws_sibling");
+      expect(archivedWorkspaces).not.toContain("ws_shared");
+      expect(archivedWorkspaces).not.toContain("ws_meta_mismatch");
+
+      // Confirm protected threads never touched
+      for (const protectedAgent of [
+        "ag_primary",
+        "ag_bot_primary",
+        "ag_pinned",
+        "ag_running",
+        "ag_init",
+        "ag_perm",
+        "ag_open_task",
+        "ag_running_dsp",
+      ]) {
+        expect(archivedAgents).not.toContain(protectedAgent);
+      }
+
+      // Transient failures left host_archived_at = NULL and entered backoff
+      expect(memoryStore.getThreadHostArchivedAt("thr_agent_fail")).toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_ws_fail")).toBeNull();
+      expect(archivedAgents).toContain("ag_ws_fail");
+      expect(archivedWorkspaces).not.toContain("ws_ws_fail");
+
+      // 3. Backoff skips retry within 1 minute even when daemon recovers
+      failAgentOnce = false;
+      failWorkspaceOnce = false;
+      const beforeRetryAgents = archivedAgents.length;
+      const backoffRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
+        nowMs: baseTime + 60_000,
+      });
+      expect(backoffRes.syncedThreadIds).toEqual([]);
+      expect(archivedAgents.length).toBe(beforeRetryAgents);
+
+      // 4. After backoff expires (10 min), both recover; ag_ws_fail is NOT re-archived!
+      const wsFailAgentCountBefore = archivedAgents.filter((id) => id === "ag_ws_fail").length;
+      const retryRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
+        nowMs: baseTime + 10 * 60_000,
+      });
+      expect(new Set(retryRes.syncedThreadIds)).toEqual(new Set(["thr_agent_fail", "thr_ws_fail"]));
+      expect(archivedAgents.filter((id) => id === "ag_ws_fail").length).toBe(
+        wsFailAgentCountBefore,
+      );
+      expect(archivedWorkspaces).toContain("ws_ws_fail");
+
+      // 5. Rate limit: maxPerTick caps synced items per call
+      expect(MAX_HOST_ARCHIVE_PER_TICK).toBe(25);
+      for (let i = 0; i < 4; i += 1) {
+        addThread({
+          threadId: `thr_cap_${i}`,
+          agentId: `ag_cap_${i}`,
+          archivedAt: iso(-50 + i),
+          archivedReason: "auto_stale",
+        });
+        liveEntries.push({
+          id: `ag_cap_${i}`,
+          status: "closed",
+          workspaceId: `ws_cap_${i}`,
+          archivedAt: null,
+        });
+        workspaceMeta[`ws_cap_${i}`] = { background: true, cwd: botDir, archivedAt: null };
+      }
+      const capRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
+        maxPerTick: 2,
+        nowMs: baseTime + 15 * 60_000,
+      });
+      expect(capRes.syncedThreadIds).toEqual(["thr_cap_0", "thr_cap_1"]);
+
+      // 6. Truncated agents.list (20 pages hitting cap) must NOT mark absent agents or archive workspaces
+      addThread({
+        threadId: "thr_trunc_absent",
+        agentId: "ag_trunc_absent",
+        archivedAt: iso(-40),
+        archivedReason: "auto_stale",
+      });
+      addThread({
+        threadId: "thr_trunc_present",
+        agentId: "ag_trunc_present",
+        archivedAt: iso(-39),
+        archivedReason: "auto_stale",
+      });
+      const truncPaseo = {
+        agents: {
+          list: async (opts?: { page?: { cursor?: string } }) => {
+            const pageNum = Number(opts?.page?.cursor ?? "0");
+            return {
+              entries:
+                pageNum === 0
+                  ? [
+                      {
+                        id: "ag_trunc_present",
+                        status: "closed",
+                        workspaceId: "ws_trunc_present",
+                        archivedAt: null,
+                      },
+                    ]
+                  : [],
+              pageInfo: { hasNextPage: true, endCursor: String(pageNum + 1) },
+            };
+          },
+          ref: (agentId: string) => ({
+            archive: async () => {
+              archivedAgents.push(agentId);
+              return { archivedAt: iso(0) };
+            },
+          }),
+        },
+        workspaces: mockPaseo.workspaces,
+      } as unknown as PluginHookContext["paseo"];
+      workspaceMeta.ws_trunc_present = { background: true, cwd: botDir, archivedAt: null };
+      const truncRes = await scopedRuntime.syncSoftArchivedThreadsToHost(truncPaseo, {
+        priorityThreadIds: ["thr_trunc_absent", "thr_trunc_present"],
+        maxPerTick: 2,
+        nowMs: baseTime + 20 * 60_000,
+      });
+      expect(truncRes.skippedThreadIds).toContain("thr_trunc_absent");
+      expect(memoryStore.getThreadHostArchivedAt("thr_trunc_absent")).toBeNull();
+      expect(archivedWorkspaces).not.toContain("ws_trunc_present");
+
+      const audits = ledger
+        .queryAuditEvents({ category: "workspace_lifecycle", limit: 20 })
+        .events.filter((e) => e.action === "bot.thread.host_archive_synced");
+      expect(audits.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      warnSpy.mockRestore();
+      ledger.close();
+    }
   });
 });

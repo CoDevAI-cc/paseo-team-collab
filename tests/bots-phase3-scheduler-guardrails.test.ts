@@ -5044,10 +5044,10 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       });
       expect(memoryStore.getThread("thr_ready_due")?.archivedAt).toBeNull();
 
-      // Normal sweep archives ONLY thr_ready_due without ever calling hard agent archive()
+      // Normal sweep archives ONLY thr_ready_due, syncs host agent archive, and preserves archivedReason
       const res = await sweepRuntime.sweepTaskCompletedHumanThreads(sweepPaseo, nowMs);
       expect(res.archivedThreadIds).toEqual(["thr_ready_due"]);
-      expect(archiveAgentCalls).toEqual([]);
+      expect(archiveAgentCalls).toEqual(["ag_thr_ready_due"]);
       expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("tasks_completed");
       for (const keepActive of [
         "thr_zero",

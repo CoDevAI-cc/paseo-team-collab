@@ -3466,4 +3466,105 @@ describe("BotStore and BotMemoryStore", () => {
       fs.rmSync(migDir, { recursive: true, force: true });
     }
   });
+
+  it("migrates legacy bot_threads without host_archived_at idempotently and clears it on reopen", () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-host-arch-mig-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      const dbPath = path.join(migStore.botsRootDir, "bots.sqlite");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, archived_at, archived_reason, kind
+        ) VALUES
+          ('thr_legacy_pending', 'bot-1', 'ag-1', 'Legacy pending', 0, 'jerry',
+           '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z',
+           '2026-12-03T00:00:00.000Z', 'auto_stale', 'delegation'),
+          ('thr_legacy_primary', 'bot-1', 'ag-2', 'Legacy primary', 1, 'jerry',
+           '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z',
+           '2026-12-03T00:00:00.000Z', 'user', 'human'),
+          ('thr_legacy_pinned', 'bot-1', 'ag-3', 'Legacy pinned', 0, 'jerry',
+           '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z',
+           '2026-12-03T00:00:00.000Z', 'auto_stale', 'delegation');
+        UPDATE bot_threads SET pinned_at = '2026-12-02T12:00:00.000Z' WHERE thread_id = 'thr_legacy_pinned';
+      `);
+      rawDb.close();
+
+      const mem1 = new BotMemoryStore(migStore);
+      // v5 migration normalizes dirty archived is_primary=1 rows to is_primary=0,
+      // while pinned rows remain strictly excluded.
+      const pending = mem1.listThreadsPendingHostArchive({ limit: 10 });
+      expect(pending.map((t) => t.threadId)).toEqual(["thr_legacy_pending", "thr_legacy_primary"]);
+      // Even if a row is forced to is_primary=1 with archived_at set after open, query excludes it.
+      const postOpenDb = new DatabaseSync(dbPath);
+      postOpenDb.exec(
+        `UPDATE bot_threads SET is_primary = 1 WHERE thread_id = 'thr_legacy_primary'`,
+      );
+      postOpenDb.close();
+      expect(mem1.listThreadsPendingHostArchive({ limit: 10 }).map((t) => t.threadId)).toEqual([
+        "thr_legacy_pending",
+      ]);
+      expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-04T00:00:00.000Z")).toBe(
+        true,
+      );
+      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-05T00:00:00.000Z")).toBe(
+        false,
+      );
+      expect(mem1.listThreadsPendingHostArchive({ limit: 10 })).toEqual([]);
+
+      // Reopen via reviveAutoStaleThread clears host_archived_at
+      expect(mem1.reviveAutoStaleThread("thr_legacy_pending")).not.toBeNull();
+      expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+
+      // Re-archive + mark + reopen via reopenSoftArchivedThread clears host_archived_at
+      mem1.setThreadArchived("thr_legacy_pending", true, "tasks_completed");
+      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-06T00:00:00.000Z")).toBe(
+        true,
+      );
+      expect(
+        mem1.reopenSoftArchivedThread("thr_legacy_pending", {
+          allowedReasons: ["tasks_completed"],
+        }).reopened,
+      ).toBe(true);
+      expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+
+      // Re-archive + mark + reopen via setThreadArchived(false) clears host_archived_at
+      mem1.setThreadArchived("thr_legacy_pending", true, "user");
+      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-07T00:00:00.000Z")).toBe(
+        true,
+      );
+      mem1.setThreadArchived("thr_legacy_pending", false);
+      expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      mem1.close();
+
+      // Re-open store again to confirm migration is idempotent
+      const mem2 = new BotMemoryStore(migStore);
+      expect(mem2.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      mem2.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
+    }
+  });
 });
