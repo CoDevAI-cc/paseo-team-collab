@@ -701,8 +701,15 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
   };
 }
 
-function tokenizeReadonlyShellSegments(raw: string): string[][] | null {
-  const segments: string[][] = [];
+type ReadonlyShellConnector = "&&" | "||" | "|" | ";" | "\n" | null;
+
+interface ReadonlyShellSegment {
+  tokens: string[];
+  nextConnector: ReadonlyShellConnector;
+}
+
+function tokenizeReadonlyShellSegments(raw: string): ReadonlyShellSegment[] | null {
+  const segments: ReadonlyShellSegment[] = [];
   let currentSeg: string[] = [];
   let currentWord = "";
   let hasWord = false;
@@ -717,12 +724,12 @@ function tokenizeReadonlyShellSegments(raw: string): string[][] | null {
       hasWord = false;
     }
   };
-  const flushSeg = () => {
+  const flushSeg = (nextConnector: ReadonlyShellConnector) => {
     flushWord();
     if (currentSeg.length === 0) {
       return false;
     }
-    segments.push(currentSeg);
+    segments.push({ tokens: currentSeg, nextConnector });
     currentSeg = [];
     return true;
   };
@@ -789,28 +796,50 @@ function tokenizeReadonlyShellSegments(raw: string): string[][] | null {
     if (ch === "`" || ch === ">" || ch === "<") {
       return null;
     }
-    if (ch === "$" && (raw[i + 1] === "(" || raw[i + 1] === "{")) {
+    if (
+      ch === "$" &&
+      (raw[i + 1] === "(" || raw[i + 1] === "{" || raw[i + 1] === "'" || raw[i + 1] === '"')
+    ) {
       return null;
     }
+    if (ch === "{") {
+      const prev = i > 0 ? raw[i - 1] : "";
+      if (prev !== "@" && prev !== "^") {
+        return null;
+      }
+      const closeIdx = raw.indexOf("}", i + 1);
+      if (closeIdx === -1) {
+        return null;
+      }
+      const body = raw.slice(i + 1, closeIdx);
+      if (!/^[a-zA-Z0-9._/:~+-]*$/.test(body) || body.includes("..")) {
+        return null;
+      }
+      hasWord = true;
+      currentWord += raw.slice(i, closeIdx + 1);
+      i = closeIdx + 1;
+      continue;
+    }
     if (ch === ";" || ch === "\n") {
-      if (!flushSeg()) {
+      if (!flushSeg(ch)) {
         return null;
       }
       i += 1;
       continue;
     }
     if (ch === "|") {
-      if (!flushSeg()) {
+      const isOr = raw[i + 1] === "|";
+      if (!flushSeg(isOr ? "||" : "|")) {
         return null;
       }
-      i += raw[i + 1] === "|" ? 2 : 1;
+      i += isOr ? 2 : 1;
       continue;
     }
     if (ch === "&") {
       if (raw[i + 1] !== "&") {
         return null;
       }
-      if (!flushSeg()) {
+      if (!flushSeg("&&")) {
         return null;
       }
       i += 2;
@@ -830,7 +859,7 @@ function tokenizeReadonlyShellSegments(raw: string): string[][] | null {
   if (inSingle || inDouble) {
     return null;
   }
-  if (!flushSeg()) {
+  if (!flushSeg(null)) {
     return null;
   }
   return segments;
@@ -872,7 +901,18 @@ function isAllowedGitSegment(args: readonly string[]): boolean {
 
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
     for (const arg of rest) {
-      if (arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff") {
+      if (
+        arg === "--output" ||
+        arg.startsWith("--output=") ||
+        arg === "--rotate-to" ||
+        arg.startsWith("--rotate-to=") ||
+        arg === "--ext-diff" ||
+        arg === "--textconv" ||
+        arg === "--open-files-in-pager" ||
+        arg.startsWith("--open-files-in-pager=") ||
+        arg === "--exec-path" ||
+        arg.startsWith("--exec-path=")
+      ) {
         return false;
       }
     }
@@ -1035,6 +1075,27 @@ function isAllowedReadonlySegment(segment: readonly string[]): boolean {
   return false;
 }
 
+function isAllowedCdPrefixSegment(segment: ReadonlyShellSegment): boolean {
+  const { tokens, nextConnector } = segment;
+  if (tokens.length !== 2 || tokens[0] !== "cd") {
+    return false;
+  }
+  if (nextConnector !== "&&") {
+    return false;
+  }
+  const target = tokens[1]!;
+  if (
+    target.length === 0 ||
+    target.startsWith("-") ||
+    target.includes("\0") ||
+    target.includes("\n") ||
+    target.includes("\r")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Returns true ONLY if every pipe/chain segment matches the strict read-only allowlist with no redirections or substitutions. */
 export function isStrictlyReadonlyShellCommand(rawCommand: string): boolean {
   if (typeof rawCommand !== "string") {
@@ -1048,7 +1109,12 @@ export function isStrictlyReadonlyShellCommand(rawCommand: string): boolean {
   if (!segments || segments.length === 0) {
     return false;
   }
-  return segments.every((seg) => isAllowedReadonlySegment(seg));
+  return segments.every((seg, idx) => {
+    if (seg.tokens[0] === "cd") {
+      return idx < segments.length - 1 && isAllowedCdPrefixSegment(seg);
+    }
+    return isAllowedReadonlySegment(seg.tokens);
+  });
 }
 
 export function isWriteToolName(name: string | undefined): boolean {
