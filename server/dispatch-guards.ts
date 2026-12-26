@@ -679,24 +679,22 @@ function tokenizeReadonlyShellSegments(raw: string): ReadonlyShellSegment[] | nu
       return null;
     }
     if (ch === "{") {
-      let j = i + 1;
-      let braceContent = "";
-      let foundClose = false;
-      while (j < raw.length) {
-        const inner = raw[j]!;
-        if (inner === "{") {
-          return null;
-        }
-        if (inner === "}") {
-          foundClose = true;
-          break;
-        }
-        braceContent += inner;
-        j += 1;
-      }
-      if (foundClose && (braceContent.includes(",") || braceContent.includes(".."))) {
+      const prev = i > 0 ? raw[i - 1] : "";
+      if (prev !== "@" && prev !== "^") {
         return null;
       }
+      const closeIdx = raw.indexOf("}", i + 1);
+      if (closeIdx === -1) {
+        return null;
+      }
+      const body = raw.slice(i + 1, closeIdx);
+      if (!/^[a-zA-Z0-9._/:~+-]*$/.test(body) || body.includes("..")) {
+        return null;
+      }
+      hasWord = true;
+      currentWord += raw.slice(i, closeIdx + 1);
+      i = closeIdx + 1;
+      continue;
     }
     if (ch === ";" || ch === "\n") {
       if (!flushSeg(ch)) {
