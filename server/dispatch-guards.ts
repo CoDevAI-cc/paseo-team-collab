@@ -672,8 +672,31 @@ function tokenizeReadonlyShellSegments(raw: string): ReadonlyShellSegment[] | nu
     if (ch === "`" || ch === ">" || ch === "<") {
       return null;
     }
-    if (ch === "$" && (raw[i + 1] === "(" || raw[i + 1] === "{")) {
+    if (
+      ch === "$" &&
+      (raw[i + 1] === "(" || raw[i + 1] === "{" || raw[i + 1] === "'" || raw[i + 1] === '"')
+    ) {
       return null;
+    }
+    if (ch === "{") {
+      let j = i + 1;
+      let braceContent = "";
+      let foundClose = false;
+      while (j < raw.length) {
+        const inner = raw[j]!;
+        if (inner === "{") {
+          return null;
+        }
+        if (inner === "}") {
+          foundClose = true;
+          break;
+        }
+        braceContent += inner;
+        j += 1;
+      }
+      if (foundClose && (braceContent.includes(",") || braceContent.includes(".."))) {
+        return null;
+      }
     }
     if (ch === ";" || ch === "\n") {
       if (!flushSeg(ch)) {
@@ -759,6 +782,8 @@ function isAllowedGitSegment(args: readonly string[]): boolean {
       if (
         arg === "--output" ||
         arg.startsWith("--output=") ||
+        arg === "--rotate-to" ||
+        arg.startsWith("--rotate-to=") ||
         arg === "--ext-diff" ||
         arg === "--textconv" ||
         arg === "--open-files-in-pager" ||
