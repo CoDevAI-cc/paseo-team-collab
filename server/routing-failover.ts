@@ -129,6 +129,73 @@ export function normalizeModelSpecKey(providerSpec: string | null | undefined): 
   return providerKey || trimmed.toLowerCase() || null;
 }
 
+function parsePositiveLimit(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) {
+    return null;
+  }
+  return Math.max(1, Math.trunc(raw));
+}
+
+function resolveModelSpecHardLimitFromMap(
+  providerSpec: string | null | undefined,
+  limits: Readonly<Record<string, number>> | undefined,
+): number | null {
+  if (!providerSpec || !providerSpec.includes("/") || !limits) {
+    return null;
+  }
+  const modelSpecKey = normalizeModelSpecKey(providerSpec);
+  if (!modelSpecKey) {
+    return null;
+  }
+  for (const [rawKey, rawLimit] of Object.entries(limits)) {
+    const trimmedKey = rawKey.trim();
+    if (!trimmedKey.includes("/")) {
+      continue;
+    }
+    if (normalizeModelSpecKey(trimmedKey) === modelSpecKey) {
+      const parsed = parsePositiveLimit(rawLimit);
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveBareProviderHardLimitFromMap(
+  providerSpec: string | null | undefined,
+  limits: Readonly<Record<string, number>> | undefined,
+): number | null {
+  const providerKey = normalizeCircuitProviderKey(providerSpec);
+  if (!providerKey || !limits) {
+    return null;
+  }
+  for (const [rawKey, rawLimit] of Object.entries(limits)) {
+    const trimmedKey = rawKey.trim();
+    if (trimmedKey.includes("/")) {
+      continue;
+    }
+    if (trimmedKey.toLowerCase() === providerKey) {
+      const parsed = parsePositiveLimit(rawLimit);
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+/** Resolves a concurrency hard limit, preferring exact `provider/model` keys over bare `provider` keys. */
+export function resolveProviderHardLimitFromMap(
+  providerSpec: string | null | undefined,
+  limits: Readonly<Record<string, number>> | undefined,
+): number | null {
+  return (
+    resolveModelSpecHardLimitFromMap(providerSpec, limits) ??
+    resolveBareProviderHardLimitFromMap(providerSpec, limits)
+  );
+}
+
 export interface CandidateConcurrencySnapshot {
   readonly providerKey: string;
   readonly modelSpecKey: string;
@@ -1261,21 +1328,8 @@ export class RoutingFailoverManager {
     providerSpec: string | null | undefined,
     providerLimitsOverride?: Readonly<Record<string, number>>,
   ): number | null {
-    const key = normalizeCircuitProviderKey(providerSpec);
-    if (!key) {
-      return null;
-    }
     const limits = providerLimitsOverride ?? this.getProviderConcurrencyLimits();
-    for (const [rawKey, rawLimit] of Object.entries(limits)) {
-      if (
-        rawKey.trim().toLowerCase() === key &&
-        typeof rawLimit === "number" &&
-        Number.isFinite(rawLimit)
-      ) {
-        return Math.max(1, Math.trunc(rawLimit));
-      }
-    }
-    return null;
+    return resolveProviderHardLimitFromMap(providerSpec, limits);
   }
 
   getInFlightCount(providerSpec: string | null | undefined): number {
@@ -1307,10 +1361,17 @@ export class RoutingFailoverManager {
         ? this.lookupCatalogEntry(providerSpec)
         : (catalogEntry ?? undefined);
 
+    const limits = providerLimitsOverride ?? this.getProviderConcurrencyLimits();
     const providerHardLimit = providerKey
-      ? this.getConcurrencyLimit(providerKey, providerLimitsOverride)
+      ? resolveBareProviderHardLimitFromMap(providerKey, limits)
       : null;
-    const modelHardLimit = normalizePositiveLimit(effectiveEntry?.hardConcurrencyLimit);
+    const modelSpecHardLimit = resolveModelSpecHardLimitFromMap(providerSpec, limits);
+    const catalogModelHardLimit = normalizePositiveLimit(effectiveEntry?.hardConcurrencyLimit);
+    let modelHardLimit: number | null = catalogModelHardLimit;
+    if (modelSpecHardLimit !== null) {
+      modelHardLimit =
+        modelHardLimit !== null ? Math.min(modelHardLimit, modelSpecHardLimit) : modelSpecHardLimit;
+    }
     const rawSoftLimit = normalizePositiveLimit(effectiveEntry?.softConcurrencyLimit);
     let effectiveSoft: number | null = rawSoftLimit;
     if (effectiveSoft !== null && modelHardLimit !== null) {

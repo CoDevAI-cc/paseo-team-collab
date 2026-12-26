@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   handleAgentTurnAfter,
@@ -11,13 +14,19 @@ import {
 } from "../server/agent-turn-after.js";
 import { BotNotifier } from "../server/bot-notifier.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
+import {
+  clearDispatchToolCallBudget,
+  recordObservedTurnToolCalls,
+} from "../server/dispatch-guards.js";
 import type { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  TEAM_COLLAB_ROUTING_META_KEY,
 } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -146,7 +155,13 @@ function createDepsHarness(overrides?: Partial<AgentTurnAfterDeps>) {
     }),
     recordObservedTurnToolCalls: vi.fn(() => {
       calls.push("recordObservedTurnToolCalls");
-      return { count: 0, exceeded: false };
+      return {
+        count: 0,
+        turnCount: 0,
+        exceeded: false,
+        softExceeded: false,
+        shouldAbort: false,
+      };
     }),
     routingFailover: {
       onTurnEnd: vi.fn(() => {
@@ -939,5 +954,297 @@ describe("server/agent-turn-after.ts", () => {
     expect(emitTurnStopAlert).toHaveBeenLastCalledWith(
       expect.objectContaining({ agentId: "ag_top_empty_snap", isSubagent: false }),
     );
+  });
+
+  it("emits soft limit once, triggers tool/turn hard breakers once with stop/aborted/NO_APPROVE, dedupes turnId, and ignores presets without maxTurns", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-hard-breaker-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      // 1. Soft limit fires audit once only; duplicate turnId does not double-count turnCount
+      const softAgentId = "ag_hb_soft";
+      clearDispatchToolCallBudget(softAgentId);
+      const r1 = recordObservedTurnToolCalls({
+        agentId: softAgentId,
+        turnId: "t1",
+        toolCallCount: 35,
+        softMaxToolCalls: 35,
+        maxToolCalls: 50,
+        maxTurns: 40,
+        usageLedger: ledger,
+      });
+      expect(r1).toMatchObject({
+        count: 35,
+        turnCount: 1,
+        softExceeded: true,
+        exceeded: false,
+        shouldAbort: false,
+      });
+      const r1Dup = recordObservedTurnToolCalls({
+        agentId: softAgentId,
+        turnId: "t1",
+        toolCallCount: 35,
+        softMaxToolCalls: 35,
+        maxToolCalls: 50,
+        maxTurns: 40,
+        usageLedger: ledger,
+      });
+      expect(r1Dup).toMatchObject({
+        count: 35,
+        turnCount: 1,
+        softExceeded: true,
+        shouldAbort: false,
+      });
+      const r2 = recordObservedTurnToolCalls({
+        agentId: softAgentId,
+        turnId: "t2",
+        toolCallCount: 5,
+        softMaxToolCalls: 35,
+        maxToolCalls: 50,
+        maxTurns: 40,
+        usageLedger: ledger,
+      });
+      expect(r2).toMatchObject({ count: 40, turnCount: 2, softExceeded: true, shouldAbort: false });
+
+      const softAudits = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === softAgentId && (e.detail ?? "").includes("turn_after_soft_limit"),
+        );
+      expect(softAudits).toHaveLength(1);
+      clearDispatchToolCallBudget(softAgentId);
+
+      // 2. Tool hard limit (>50) triggers stop(), marks dispatch canceled/aborted with NO_APPROVE, skips relay, and never fires twice
+      const toolAgentId = "ag_hb_tool";
+      clearDispatchToolCallBudget(toolAgentId);
+      const stopSpy = vi.fn().mockResolvedValue(undefined);
+      const relaySpy = vi.fn().mockResolvedValue(false);
+      const dispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const reviewMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "review",
+          tier: "review",
+          plannedProvider: "pi/custom/glm-5.4",
+          actualProvider: "pi/custom/glm-5.4",
+          providerFamily: "zhipu",
+          readonly: true,
+          leaf: true,
+          heterogeneous: true,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:review",
+          triggerSource: "dispatch",
+          risk: "normal",
+          softMaxToolCalls: 35,
+          maxToolCalls: 50,
+          maxTurns: 40,
+          decidedAt: "2026-12-26T00:00:00.000Z",
+        }),
+      };
+      const servicePaseo = {
+        agents: {
+          ref: vi.fn(() => ({ stop: stopSpy })),
+        },
+      } as unknown as AgentTurnAfterContext["paseo"];
+      const { deps, contextPaseo } = createDepsHarness({
+        resolveServicePaseo: vi.fn(() => servicePaseo),
+        recordObservedTurnToolCalls: (p) =>
+          recordObservedTurnToolCalls({ ...p, usageLedger: ledger }),
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t1", item: { type: "user_message", text: "Review diff" } },
+            ...Array.from({ length: 52 }, (_, idx) => ({
+              turnId: turnId ?? "t1",
+              item: {
+                type: "tool_call",
+                callId: `c_${idx}`,
+                name: "read_file",
+                status: "completed",
+                detail: { type: "read", filePath: `src/f_${idx}.ts` },
+              },
+            })),
+            {
+              turnId: turnId ?? "t1",
+              item: { type: "assistant_message", text: "Still reading..." },
+            },
+          ],
+          pageInfo: { hasMore: false },
+        })),
+        botRuntime: {
+          ...createDepsHarness().deps.botRuntime,
+          relayDispatchedChildAgent: relaySpy,
+          handleDispatchedAgentTurnAfter: dispatchAfterSpy,
+        },
+      });
+      (contextPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValue({
+        refresh: vi.fn().mockResolvedValue({
+          agent: {
+            provider: "pi",
+            model: "custom/glm-5.4",
+            title: "Review",
+            labels: {},
+            metadata: reviewMeta,
+          },
+        }),
+        current: vi.fn().mockReturnValue(null),
+      });
+
+      const payload = makePayload({
+        agent: { ...makePayload().agent!, id: toolAgentId, metadata: reviewMeta },
+        turnId: "t_over_50",
+        outcome: { kind: "completed" },
+      });
+      await handleAgentTurnAfter(
+        payload,
+        { paseo: contextPaseo, signal: new AbortController().signal },
+        deps,
+      );
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(relaySpy).not.toHaveBeenCalled();
+      expect(dispatchAfterSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: toolAgentId,
+          outcomeKind: "canceled",
+          asksUser: false,
+          resultSummary: expect.stringContaining("tool_calls 52/50"),
+          errorMessage: expect.stringContaining("NO_APPROVE"),
+        }),
+      );
+
+      // Repeat turn.after does not invoke stop() a second time
+      await handleAgentTurnAfter(
+        { ...payload, turnId: "t_after_breaker" },
+        { paseo: contextPaseo, signal: new AbortController().signal },
+        deps,
+      );
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      const hardAudits = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === toolAgentId && (e.detail ?? "").includes("turn_after_hard_breaker"),
+        );
+      expect(hardAudits).toHaveLength(1);
+      clearDispatchToolCallBudget(toolAgentId);
+
+      // 3. maxTurns=40 triggers hard breaker abort on turn 40 even with 0 tool calls
+      const turnAgentId = "ag_hb_turns";
+      clearDispatchToolCallBudget(turnAgentId);
+      const turnStopSpy = vi.fn().mockResolvedValue(undefined);
+      const turnDispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const turnServicePaseo = {
+        agents: { ref: vi.fn(() => ({ cancel: turnStopSpy })) },
+      } as unknown as AgentTurnAfterContext["paseo"];
+      const { deps: turnDeps, contextPaseo: turnCtxPaseo } = createDepsHarness({
+        resolveServicePaseo: vi.fn(() => turnServicePaseo),
+        recordObservedTurnToolCalls: (p) =>
+          recordObservedTurnToolCalls({ ...p, usageLedger: ledger }),
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) =>
+          makeTimelineForTurn({ turnId: turnId ?? "t", assistantText: "checking" }),
+        ),
+        botRuntime: {
+          ...createDepsHarness().deps.botRuntime,
+          handleDispatchedAgentTurnAfter: turnDispatchAfterSpy,
+        },
+      });
+      (turnCtxPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValue({
+        refresh: vi.fn().mockResolvedValue({
+          agent: {
+            provider: "pi",
+            model: "custom/glm-5.4",
+            title: "Review",
+            labels: {},
+            metadata: reviewMeta,
+          },
+        }),
+        current: vi.fn().mockReturnValue(null),
+      });
+      for (let i = 1; i <= 39; i += 1) {
+        await handleAgentTurnAfter(
+          makePayload({
+            agent: { ...makePayload().agent!, id: turnAgentId, metadata: reviewMeta },
+            turnId: `t_${i}`,
+            outcome: { kind: "completed" },
+          }),
+          { paseo: turnCtxPaseo, signal: new AbortController().signal },
+          turnDeps,
+        );
+      }
+      expect(turnStopSpy).not.toHaveBeenCalled();
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: turnAgentId, metadata: reviewMeta },
+          turnId: "t_40",
+          outcome: { kind: "completed" },
+        }),
+        { paseo: turnCtxPaseo, signal: new AbortController().signal },
+        turnDeps,
+      );
+      expect(turnStopSpy).toHaveBeenCalledTimes(1);
+      expect(turnDispatchAfterSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          agentId: turnAgentId,
+          outcomeKind: "canceled",
+          asksUser: false,
+          resultSummary: expect.stringContaining("turns 40/40"),
+          errorMessage: expect.stringContaining("NO_APPROVE"),
+        }),
+      );
+      clearDispatchToolCallBudget(turnAgentId);
+
+      // 4. Preset without maxTurns / maxToolCalls never triggers hard breaker
+      const implAgentId = "ag_hb_impl";
+      clearDispatchToolCallBudget(implAgentId);
+      const implMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "impl",
+          tier: "standard",
+          plannedProvider: "codex/gpt-5",
+          actualProvider: "codex/gpt-5",
+          providerFamily: "openai",
+          readonly: false,
+          leaf: true,
+          heterogeneous: false,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:impl",
+          triggerSource: "dispatch",
+          risk: "normal",
+          decidedAt: "2026-12-26T00:00:00.000Z",
+        }),
+      };
+      const recordSpy = vi.fn(() => ({
+        count: 0,
+        turnCount: 0,
+        exceeded: false,
+        softExceeded: false,
+        shouldAbort: false,
+      }));
+      const { deps: implDeps, contextPaseo: implCtxPaseo } = createDepsHarness({
+        recordObservedTurnToolCalls: recordSpy,
+      });
+      (implCtxPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValue({
+        refresh: vi.fn().mockResolvedValue({
+          agent: {
+            provider: "codex",
+            model: "gpt-5",
+            title: "Impl",
+            labels: {},
+            metadata: implMeta,
+          },
+        }),
+        current: vi.fn().mockReturnValue(null),
+      });
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: implAgentId, metadata: implMeta },
+          turnId: "t_impl_1",
+        }),
+        { paseo: implCtxPaseo, signal: new AbortController().signal },
+        implDeps,
+      );
+      expect(recordSpy).not.toHaveBeenCalled();
+      clearDispatchToolCallBudget(implAgentId);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

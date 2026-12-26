@@ -108,7 +108,13 @@ function makeTurnAfterHarness(params: {
     turnStartedAtMsByKey: new Map(),
     markSnapshotBriefsDirty: vi.fn(),
     invalidateSnapshotCache: vi.fn(),
-    recordObservedTurnToolCalls: vi.fn(() => ({ count: 0, exceeded: false })),
+    recordObservedTurnToolCalls: vi.fn(() => ({
+      count: 0,
+      turnCount: 0,
+      exceeded: false,
+      softExceeded: false,
+      shouldAbort: false,
+    })),
     routingFailover: { onTurnEnd: vi.fn(() => false) },
     botTaskService: {
       hasLinkedTaskForAgent: vi.fn(() => false),

@@ -1631,7 +1631,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
         toolCallCount: 11,
         maxToolCalls: 25,
       });
-      expect(turn1After).toEqual({ count: 11, exceeded: false });
+      expect(turn1After).toMatchObject({ count: 11, turnCount: 1, exceeded: false });
 
       // Duplicate turn.after for the same turnId and count is idempotent
       expect(
@@ -1641,7 +1641,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
           toolCallCount: 11,
           maxToolCalls: 25,
         }),
-      ).toEqual({ count: 11, exceeded: false });
+      ).toMatchObject({ count: 11, turnCount: 1, exceeded: false });
 
       // Turn 2: 14 more unprompted calls bring total from 11 to 25 (still allowed)
       beginDispatchToolCallTurn(mixedAgentId);
@@ -1651,7 +1651,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
         toolCallCount: 14,
         maxToolCalls: 25,
       });
-      expect(turn2After).toEqual({ count: 25, exceeded: false });
+      expect(turn2After).toMatchObject({ count: 25, turnCount: 2, exceeded: false });
 
       // 26th call in Turn 3 is blocked at 25/25
       beginDispatchToolCallTurn(mixedAgentId);
@@ -1708,7 +1708,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
           toolCallCount: 7,
           maxToolCalls: 25,
         }),
-      ).toEqual({ count: 7, exceeded: false });
+      ).toMatchObject({ count: 7, turnCount: 1, exceeded: false });
 
       // Turn 2 with cross-turn cumulative sessionMetrics (still 7 from Turn 1, then +1 permission = 8)
       beginDispatchToolCallTurn(multiPermAgentId);
@@ -1730,7 +1730,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
           toolCallCount: 1,
           maxToolCalls: 25,
         }),
-      ).toEqual({ count: 8, exceeded: false });
+      ).toMatchObject({ count: 8, turnCount: 2, exceeded: false });
     } finally {
       clearDispatchToolCallBudget(multiPermAgentId);
     }

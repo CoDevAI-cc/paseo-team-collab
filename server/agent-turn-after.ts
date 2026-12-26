@@ -18,6 +18,7 @@ import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
   classifyTurnStop,
   extractTurnArtifacts,
+  redactSecrets,
   type TurnStopClassification,
 } from "../shared/turn-classifier.js";
 
@@ -105,6 +106,8 @@ export interface AgentTurnAfterDeps {
     turnId?: string | null;
     toolCallCount: number;
     maxToolCalls?: number | null;
+    softMaxToolCalls?: number | null;
+    maxTurns?: number | null;
     workspaceId?: string | null;
   }) => ReturnType<typeof RecordObservedTurnToolCallsFn>;
   routingFailover: Pick<RoutingFailoverManager, "onTurnEnd">;
@@ -659,6 +662,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
   ownership: AgentTurnAfterOwnership;
   timing: AgentTurnAfterTiming;
   relayedAfterTurn: boolean;
+  hardBreakerAbortReason?: string | null;
   contextPaseo: PluginHookContext["paseo"];
   servicePaseo: PluginHookContext["paseo"];
   deps: AgentTurnAfterDeps;
@@ -674,6 +678,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
     ownership,
     timing,
     relayedAfterTurn,
+    hardBreakerAbortReason,
     contextPaseo,
     servicePaseo,
     deps,
@@ -820,7 +825,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
       outcomeKind,
       stopKind: classification.stopKind,
       asksUser: classification.asksUser,
-      resultSummary: resolveResultText(artifacts),
+      resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
       errorMessage: outcomeErrorMessage,
       prUrl: artifacts.prUrl,
       changedFiles: artifacts.changedFiles?.files ?? [],
@@ -862,6 +867,7 @@ async function settleLinkedTaskAndEscalation(params: {
   effectiveRoutingProvider: string | null;
   relayedAfterTurn: boolean;
   userInterrupted: boolean;
+  hardBreakerAbortReason?: string | null;
   servicePaseo: PluginHookContext["paseo"];
   deps: AgentTurnAfterDeps;
 }): Promise<void> {
@@ -876,6 +882,7 @@ async function settleLinkedTaskAndEscalation(params: {
     effectiveRoutingProvider,
     relayedAfterTurn,
     userInterrupted,
+    hardBreakerAbortReason,
     servicePaseo,
     deps,
   } = params;
@@ -902,7 +909,7 @@ async function settleLinkedTaskAndEscalation(params: {
       outcomeKind,
       stopKind: classification.stopKind,
       errorMessage: outcomeErrorMessage,
-      resultSummary: resolveResultText(artifacts),
+      resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
       metadata: snapshot.snapMetadata ?? agent.metadata,
       provider: effectiveRoutingProvider,
       relayedAfterTurn,
@@ -914,6 +921,47 @@ async function settleLinkedTaskAndEscalation(params: {
       `[TeamCollab] Routing escalation outer turn check failed for '${agent.id}':`,
       escErr,
     );
+  }
+}
+
+async function abortAgentForHardBreaker(
+  agentId: string,
+  servicePaseo: PluginHookContext["paseo"],
+  contextPaseo: PluginHookContext["paseo"],
+): Promise<boolean> {
+  const ref =
+    (
+      servicePaseo as { agents?: { ref?: (id: string) => unknown } } | null | undefined
+    )?.agents?.ref?.(agentId) ??
+    (
+      contextPaseo as { agents?: { ref?: (id: string) => unknown } } | null | undefined
+    )?.agents?.ref?.(agentId) ??
+    null;
+  const ctrl = ref as {
+    stop?: () => Promise<unknown>;
+    cancel?: () => Promise<unknown>;
+    archive?: () => Promise<unknown>;
+  } | null;
+  try {
+    if (typeof ctrl?.stop === "function") {
+      await ctrl.stop();
+      return true;
+    }
+    if (typeof ctrl?.cancel === "function") {
+      await ctrl.cancel();
+      return true;
+    }
+    if (typeof ctrl?.archive === "function") {
+      await ctrl.archive();
+      return true;
+    }
+    console.error(
+      `[TeamCollab] Hard breaker could not abort agent '${agentId}': host agents API exposes no stop/cancel/archive method.`,
+    );
+    return false;
+  } catch (err) {
+    console.error(`[TeamCollab] Hard breaker failed to abort agent '${agentId}':`, err);
+    return false;
   }
 }
 
@@ -990,14 +1038,27 @@ export async function handleAgentTurnAfter(
     const effectiveTurnRoutingMeta =
       parseAgentRoutingMetadata(snapshot.snapMetadata ?? agent.metadata) ??
       deps.modelRouter.getActiveRouting(agent.id);
-    if (effectiveTurnRoutingMeta?.maxToolCalls !== undefined) {
-      deps.recordObservedTurnToolCalls({
+    let hardBreakerAbortReason: string | null = null;
+    if (
+      effectiveTurnRoutingMeta?.maxToolCalls !== undefined ||
+      effectiveTurnRoutingMeta?.maxTurns !== undefined
+    ) {
+      const budgetResult = deps.recordObservedTurnToolCalls({
         agentId: agent.id,
         turnId,
         toolCallCount: artifacts.toolCallCount,
         maxToolCalls: effectiveTurnRoutingMeta.maxToolCalls,
+        softMaxToolCalls: effectiveTurnRoutingMeta.softMaxToolCalls,
+        maxTurns: effectiveTurnRoutingMeta.maxTurns,
         workspaceId: ownership.effectiveWorkspaceId ?? null,
       });
+      if (budgetResult.shouldAbort) {
+        hardBreakerAbortReason = redactSecrets(
+          budgetResult.abortReason ??
+            "Hard breaker triggered. Review incomplete — NO_APPROVE / budget exceeded.",
+        );
+        await abortAgentForHardBreaker(agent.id, servicePaseo, context.paseo);
+      }
     }
     const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
     if (timelineMissing) {
@@ -1005,12 +1066,14 @@ export async function handleAgentTurnAfter(
         `[TeamCollab] Timeline turn '${turnId}' not found for agent '${agent.id}' after tail window expansion; skipping silent fallback.`,
       );
     }
-    const outcomeKind = outcome?.kind ?? "completed";
+    const rawOutcomeKind = outcome?.kind ?? "completed";
+    const outcomeKind = hardBreakerAbortReason ? "canceled" : rawOutcomeKind;
     const outcomeErrorMessage =
-      outcome && outcome.kind === "failed"
+      hardBreakerAbortReason ??
+      (outcome && outcome.kind === "failed"
         ? (outcome.error?.message ?? null)
-        : artifacts.errorMessage;
-    const classification = classifyTurnStop({
+        : artifacts.errorMessage);
+    const rawClassification = classifyTurnStop({
       outcomeKind,
       errorMessage: outcomeErrorMessage,
       assistantText: artifacts.assistantText,
@@ -1019,6 +1082,9 @@ export async function handleAgentTurnAfter(
       timelineMissing,
       userInterrupted,
     });
+    const classification: TurnStopClassification = hardBreakerAbortReason
+      ? { ...rawClassification, stopKind: "canceled", asksUser: false }
+      : rawClassification;
 
     const effectiveRoutingProvider =
       parseAgentRoutingMetadata(snapshot.snapMetadata ?? agent.metadata)?.actualProvider ??
@@ -1028,21 +1094,24 @@ export async function handleAgentTurnAfter(
         ? agent.provider.trim()
         : null);
 
-    const relayedAfterTurn = await evaluateCircuitBreakerAndRelay({
-      agent,
-      turnId,
-      outcomeKind,
-      outcomeErrorMessage,
-      classification,
-      artifacts,
-      snapshot,
-      ownership,
-      timelineMissing,
-      userInterrupted,
-      effectiveRoutingProvider,
-      servicePaseo,
-      deps,
-    });
+    // Do not open provider circuit breaker or relay to another model on budget hard-breaker abort.
+    const relayedAfterTurn = hardBreakerAbortReason
+      ? false
+      : await evaluateCircuitBreakerAndRelay({
+          agent,
+          turnId,
+          outcomeKind,
+          outcomeErrorMessage,
+          classification,
+          artifacts,
+          snapshot,
+          ownership,
+          timelineMissing,
+          userInterrupted,
+          effectiveRoutingProvider,
+          servicePaseo,
+          deps,
+        });
 
     try {
       deps.usageLedger.recordTurnEnd({
@@ -1106,6 +1175,7 @@ export async function handleAgentTurnAfter(
         ownership,
         timing,
         relayedAfterTurn,
+        hardBreakerAbortReason,
         contextPaseo: context.paseo,
         servicePaseo,
         deps,
@@ -1123,6 +1193,7 @@ export async function handleAgentTurnAfter(
       effectiveRoutingProvider,
       relayedAfterTurn,
       userInterrupted,
+      hardBreakerAbortReason,
       servicePaseo,
       deps,
     });

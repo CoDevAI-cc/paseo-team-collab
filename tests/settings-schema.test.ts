@@ -1038,7 +1038,14 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(DEFAULT_ROUTING_PRESETS.impl?.loadBalanceMode).toBe("overflow");
     expect(DEFAULT_ROUTING_PRESETS.review?.loadBalanceMode).toBe("overflow");
     expect(DEFAULT_ROUTING_PRESETS.review?.firstByteTimeoutSec).toBe(45);
-    expect(DEFAULT_ROUTING_PRESETS.review?.maxToolCalls).toBe(25);
+    expect(DEFAULT_ROUTING_PRESETS.review?.softMaxToolCalls).toBe(35);
+    expect(DEFAULT_ROUTING_PRESETS.review?.maxToolCalls).toBe(50);
+    expect(DEFAULT_ROUTING_PRESETS.review?.incrementalSoftMaxToolCalls).toBe(15);
+    expect(DEFAULT_ROUTING_PRESETS.review?.incrementalMaxToolCalls).toBe(25);
+    expect(DEFAULT_ROUTING_PRESETS.review?.maxTurns).toBe(40);
+    for (const id of ["coordinator", "plan", "architect", "impl", "scout", "scheduled", "peak"]) {
+      expect(DEFAULT_ROUTING_PRESETS[id]?.maxTurns).toBeUndefined();
+    }
     expect(DEFAULT_ROUTING_PRESETS.plan?.loadBalanceMode).toBe("priority");
     expect(DEFAULT_ROUTING_PRESETS.architect?.loadBalanceMode).toBe("priority");
     expect(DEFAULT_ROUTING_PRESETS.peak?.loadBalanceMode).toBe("priority");
@@ -1057,9 +1064,26 @@ describe("persisted settings schemas & evolution guards", () => {
       providerConcurrencyLimits: "invalid" as never,
     });
     expect(legacyRouting.presets.review?.firstByteTimeoutSec).toBe(45);
-    expect(legacyRouting.presets.review?.maxToolCalls).toBe(25);
+    expect(legacyRouting.presets.review?.softMaxToolCalls).toBe(35);
+    expect(legacyRouting.presets.review?.maxToolCalls).toBe(50);
+    expect(legacyRouting.presets.review?.incrementalSoftMaxToolCalls).toBe(15);
+    expect(legacyRouting.presets.review?.incrementalMaxToolCalls).toBe(25);
+    expect(legacyRouting.presets.review?.maxTurns).toBe(40);
     expect(legacyRouting.presets.review?.loadBalanceMode).toBe("priority");
     expect(legacyRouting.providerConcurrencyLimits).toEqual({});
+
+    // Explicit legacy review maxToolCalls: 25 does not backfill softMaxToolCalls > maxToolCalls
+    const legacyExplicitCap = RoutingPresetSchema.parse({
+      id: "review",
+      maxToolCalls: 25,
+      softMaxToolCalls: "bad" as never,
+      maxTurns: 0 as never,
+    });
+    expect(legacyExplicitCap.maxToolCalls).toBe(25);
+    expect(legacyExplicitCap.softMaxToolCalls).toBeUndefined();
+    expect(legacyExplicitCap.incrementalSoftMaxToolCalls).toBe(15);
+    expect(legacyExplicitCap.incrementalMaxToolCalls).toBe(25);
+    expect(legacyExplicitCap.maxTurns).toBe(40);
 
     // Existing team-collab.json saved values are preserved verbatim without vendor rewrite
     const legacySaved = HostModelRoutingSettingsSchema.parse({
@@ -1115,7 +1139,11 @@ describe("persisted settings schemas & evolution guards", () => {
     ]);
     expect(legacySaved.presets.review?.disallowedFallbacks).toEqual(["custom/forbidden"]);
     expect(legacySaved.presets.review?.firstByteTimeoutSec).toBe(60);
-    expect(legacySaved.presets.review?.maxToolCalls).toBe(25);
+    expect(legacySaved.presets.review?.softMaxToolCalls).toBe(35);
+    expect(legacySaved.presets.review?.maxToolCalls).toBe(50);
+    expect(legacySaved.presets.review?.incrementalSoftMaxToolCalls).toBe(15);
+    expect(legacySaved.presets.review?.incrementalMaxToolCalls).toBe(25);
+    expect(legacySaved.presets.review?.maxTurns).toBe(40);
     expect(legacySaved.presets.review?.loadBalanceMode).toBe("priority");
 
     // Multi-tier catalog helpers
