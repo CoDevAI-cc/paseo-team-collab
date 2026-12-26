@@ -7411,6 +7411,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       archivedAt: iso(-99),
       archivedReason: "paseo_archived",
     });
+    memoryStore.markThreadHostArchivePending("thr_already_arch_ws");
     addThread({
       threadId: "thr_non_bg_ws",
       agentId: "ag_non_bg_ws",
@@ -7445,6 +7446,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       threadId: "thr_gone_404",
       agentId: "ag_gone_404",
       archivedAt: iso(-93),
+      archivedReason: "auto_stale",
+    });
+    addThread({
+      threadId: "thr_user_manual",
+      agentId: "ag_user_manual",
+      archivedAt: iso(-92.5),
       archivedReason: "user",
     });
     addThread({
@@ -7564,6 +7571,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       },
       { id: "ag_agent_fail", status: "closed", workspaceId: "ws_agent_fail", archivedAt: null },
       { id: "ag_ws_fail", status: "closed", workspaceId: "ws_ws_fail", archivedAt: null },
+      { id: "ag_user_manual", status: "closed", workspaceId: "ws_user_manual", archivedAt: null },
       { id: "ag_bot_primary", status: "closed", workspaceId: "ws_bot_primary", archivedAt: null },
       { id: "ag_pinned", status: "closed", workspaceId: "ws_pinned", archivedAt: null },
       { id: "ag_running", status: "running", workspaceId: "ws_running", archivedAt: null },
@@ -7580,17 +7588,17 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       { id: "ag_new_stale", status: "closed", workspaceId: "ws_new_stale", archivedAt: null },
     ];
 
-    const workspaceMeta: Record<
-      string,
-      {
-        background: boolean;
-        cwd: string;
-        archivedAt: string | null;
-        metadata?: Record<string, string>;
-      }
-    > = {
-      ws_ok_ded: { background: true, cwd: botDir, archivedAt: null },
-      ws_already_arch: { background: true, cwd: botDir, archivedAt: null },
+    type WorkspaceFixture = {
+      background: boolean;
+      archivedAt: string | null;
+      metadata?: Record<string, string>;
+      workspaceDirectory?: string;
+      projectRootPath?: string;
+      cwd?: string;
+    };
+    const workspaceMeta: Record<string, WorkspaceFixture> = {
+      ws_ok_ded: { background: true, workspaceDirectory: botDir, archivedAt: null },
+      ws_already_arch: { background: true, projectRootPath: botDir, archivedAt: null },
       ws_non_bg: { background: false, cwd: botDir, archivedAt: null },
       ws_repo: { background: true, cwd: repoDir, archivedAt: null },
       ws_sibling: { background: true, cwd: siblingDir, archivedAt: null },
@@ -7603,12 +7611,15 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       },
       ws_agent_fail: { background: true, cwd: botDir, archivedAt: null },
       ws_ws_fail: { background: true, cwd: botDir, archivedAt: null },
+      ws_user_manual: { background: true, cwd: botDir, archivedAt: null },
       ws_new_stale: { background: true, cwd: botDir, archivedAt: null },
     };
     void otherBotDir;
 
     const archivedAgents: string[] = [];
     const archivedWorkspaces: string[] = [];
+    const archiveWorkspaceCalls: Array<{ workspaceId: string; options: unknown }> = [];
+    const listCalls: Array<Record<string, unknown>> = [];
     let failAgentOnce = true;
     let failWorkspaceOnce = true;
     let failList = false;
@@ -7617,6 +7628,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     const mockPaseo = {
       agents: {
         list: async (opts?: { includeArchived?: boolean }) => {
+          listCalls.push((opts ?? {}) as Record<string, unknown>);
           if (failList) throw new Error("daemon offline");
           const entries = opts?.includeArchived
             ? liveEntries
@@ -7652,7 +7664,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
             if (!ws) throw new Error("Workspace not found");
             return { workspace: ws };
           },
-          archive: async () => {
+          archive: async (archiveOpts?: unknown) => {
+            archiveWorkspaceCalls.push({ workspaceId, options: archiveOpts });
             if (workspaceId === "ws_ws_fail" && failWorkspaceOnce) {
               return { error: "temporary lock timeout" };
             }
@@ -7678,16 +7691,41 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       // 2. End-to-end sweepStaleDelegationThreads prioritizes newly soft-archived thread
       const sweepRes = await scopedRuntime.sweepStaleDelegationThreads(mockPaseo, baseTime);
       expect(sweepRes.archivedThreadIds).toEqual(["thr_new_stale"]);
-      expect(memoryStore.getThread("thr_new_stale")?.archivedReason).toBe("auto_stale");
+      // Confirm agents.list never passes includeArchived: true
+      expect(listCalls.length).toBeGreaterThan(0);
+      expect(listCalls.every((req) => req.includeArchived !== true)).toBe(true);
+
+      // Confirm host_archived_at set on eligible backlog items & terminal archivedReason = paseo_archived
+      expect(memoryStore.getThread("thr_new_stale")?.archivedReason).toBe("paseo_archived");
       expect(memoryStore.getThreadHostArchivedAt("thr_new_stale")).not.toBeNull();
       expect(archivedAgents).toContain("ag_new_stale");
       expect(archivedWorkspaces).toContain("ws_new_stale");
 
-      // Confirm host_archived_at set on eligible backlog items & preserved archivedReason
-      expect(memoryStore.getThread("thr_ok_ded")?.archivedReason).toBe("auto_stale");
+      expect(memoryStore.getThread("thr_ok_ded")?.archivedReason).toBe("paseo_archived");
       expect(memoryStore.getThreadHostArchivedAt("thr_ok_ded")).not.toBeNull();
       expect(memoryStore.getThreadHostArchivedAt("thr_already_arch_ws")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchivePending("thr_already_arch_ws")).toBe(false);
       expect(memoryStore.getThreadHostArchivedAt("thr_gone_404")).not.toBeNull();
+
+      // Confirm archived_reason='user' is NEVER archived on host (even if passed as priorityThreadId)
+      await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
+        priorityThreadIds: ["thr_user_manual"],
+        nowMs: baseTime + 1_000,
+      });
+      expect(archivedAgents).not.toContain("ag_user_manual");
+      expect(archivedWorkspaces).not.toContain("ws_user_manual");
+      expect(memoryStore.getThread("thr_user_manual")?.archivedReason).toBe("user");
+      expect(memoryStore.getThreadHostArchivedAt("thr_user_manual")).toBeNull();
+
+      // Confirm workspaceDirectory / projectRootPath archived with { force: true }
+      expect(archivedWorkspaces).toContain("ws_ok_ded");
+      expect(archivedWorkspaces).toContain("ws_already_arch");
+      expect(archiveWorkspaceCalls.find((c) => c.workspaceId === "ws_ok_ded")?.options).toEqual({
+        force: true,
+      });
+      expect(
+        archiveWorkspaceCalls.find((c) => c.workspaceId === "ws_already_arch")?.options,
+      ).toEqual({ force: true });
 
       // Confirm workspace safety guards: agent archived, unsafe workspaces NOT archived
       expect(archivedAgents).toContain("ag_non_bg_ws");
@@ -7713,11 +7751,19 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         expect(archivedAgents).not.toContain(protectedAgent);
       }
 
-      // Transient failures left host_archived_at = NULL and entered backoff
+      // Transient failures left host_archived_at = NULL, set host_archive_pending on agent-archived item, and entered persisted backoff
       expect(memoryStore.getThreadHostArchivedAt("thr_agent_fail")).toBeNull();
       expect(memoryStore.getThreadHostArchivedAt("thr_ws_fail")).toBeNull();
+      expect(memoryStore.getThreadHostArchivePending("thr_ws_fail")).toBe(true);
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_ws_fail")).not.toBeNull();
       expect(archivedAgents).toContain("ag_ws_fail");
       expect(archivedWorkspaces).not.toContain("ws_ws_fail");
+
+      // Even if reconcileArchivedThreads flips thr_ws_fail to paseo_archived while workspace archive is pending,
+      // host_archive_pending=1 keeps it eligible for retry!
+      memoryStore.markThreadArchivedByAgentId("ag_ws_fail", iso(0));
+      expect(memoryStore.getThread("thr_ws_fail")?.archivedReason).toBe("paseo_archived");
+      expect(memoryStore.getThreadHostArchivePending("thr_ws_fail")).toBe(true);
 
       // 3. Backoff skips retry within 1 minute even when daemon recovers
       failAgentOnce = false;
@@ -7811,7 +7857,9 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         nowMs: baseTime + 20 * 60_000,
       });
       expect(truncRes.skippedThreadIds).toContain("thr_trunc_absent");
+      expect(truncRes.skippedThreadIds).toContain("thr_trunc_present");
       expect(memoryStore.getThreadHostArchivedAt("thr_trunc_absent")).toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_trunc_present")).toBeNull();
       expect(archivedWorkspaces).not.toContain("ws_trunc_present");
 
       const audits = ledger
@@ -7821,6 +7869,372 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     } finally {
       warnSpy.mockRestore();
       ledger.close();
+    }
+  });
+
+  it("enforces active child guard, unverifiable fail-closed backoff, head-of-line persistence, initializing normalization, and cursor loop protection", async () => {
+    const baseTime = Date.parse("2026-12-21T12:00:00.000Z");
+    const iso = (minOffset: number) => new Date(baseTime + minOffset * 60_000).toISOString();
+
+    const makeRuntime = () =>
+      new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        getHostId: () => "host-1",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        getPolicies: () => ({
+          enforceWorktreeOnCreate: true,
+          botThreadTaskAutoArchiveHours: 24,
+        }),
+      });
+
+    const rt1 = makeRuntime();
+    const createdBot = (
+      await rt1.createBot(
+        {
+          id: "guard-bot",
+          name: "Guard Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        {
+          providers: {
+            snapshot: async () => ({
+              entries: [
+                { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+              ],
+            }),
+          },
+          agents: {
+            create: async () => ({ id: "ag_guard_primary" }),
+            ref: () => ({ send: async () => {}, setTitle: async () => {} }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+      )
+    ).summary.bot;
+    const bot = botStore.upsertBot({
+      ...createdBot,
+      primaryAgentId: "ag_guard_primary",
+    });
+    const botDir = botStore.ensureBotDir(bot.id);
+
+    const addThread = (
+      threadId: string,
+      agentId: string,
+      archivedMinOffset: number | null,
+      archivedReason: "auto_stale" | "tasks_completed" | null = "auto_stale",
+      delegationSettledMinOffset: number | null = null,
+    ) => {
+      memoryStore.upsertThread({
+        threadId,
+        botId: bot.id,
+        agentId,
+        title: threadId,
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: iso(-2000),
+        lastActivityAt: iso(-2000),
+        archivedAt: archivedMinOffset === null ? null : iso(archivedMinOffset),
+        archivedReason: archivedMinOffset === null ? null : archivedReason,
+        kind: "delegation",
+        delegationSettledAt:
+          delegationSettledMinOffset === null ? null : iso(delegationSettledMinOffset),
+      });
+    };
+
+    // Child-agent guard cases
+    addThread("thr_child_run", "ag_child_run", -100);
+    addThread("thr_child_init", "ag_child_init", -99);
+    addThread("thr_child_idle_lbl", "ag_child_idle_lbl", -98);
+    addThread("thr_child_closed_ok", "ag_child_closed_ok", -97);
+    // Initializing soft+host archive case (mixed case & whitespace)
+    addThread("thr_soft_init", "ag_soft_init", null, null, -2000);
+    addThread("thr_host_init", "ag_host_init", -96);
+    // Unverifiable branches
+    addThread("thr_no_refresh", "ag_no_refresh", -95);
+    addThread("thr_ws_unverified", "ag_ws_unverified", -94);
+
+    // Head-of-line queue: 4 blocked threads older than 1 eligible tail thread
+    addThread("thr_hol_0", "ag_hol_0", -200);
+    addThread("thr_hol_1", "ag_hol_1", -199);
+    addThread("thr_hol_tail", "ag_hol_tail", -50);
+
+    const liveEntries: Array<Record<string, unknown>> = [
+      { id: "ag_child_run", status: "closed", workspaceId: "ws_child_run", archivedAt: null },
+      {
+        id: "ag_sub_run",
+        status: "running",
+        parentAgentId: "ag_child_run",
+        archivedAt: null,
+      },
+      { id: "ag_child_init", status: "closed", workspaceId: "ws_child_init", archivedAt: null },
+      {
+        id: "ag_sub_init",
+        status: "initializing",
+        parentAgentId: "ag_child_init",
+        archivedAt: null,
+      },
+      {
+        id: "ag_child_idle_lbl",
+        status: "closed",
+        workspaceId: "ws_child_idle_lbl",
+        archivedAt: null,
+      },
+      {
+        id: "ag_sub_idle",
+        status: "idle",
+        labels: { "paseo.parent-agent-id": "ag_child_idle_lbl" },
+        archivedAt: null,
+      },
+      {
+        id: "ag_child_closed_ok",
+        status: "closed",
+        workspaceId: "ws_child_closed_ok",
+        archivedAt: null,
+      },
+      {
+        id: "ag_sub_closed",
+        status: "closed",
+        parentAgentId: "ag_child_closed_ok",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        requiresAttention: false,
+        archivedAt: null,
+      },
+      { id: "ag_soft_init", status: " Initializing ", archivedAt: null },
+      {
+        id: "ag_host_init",
+        status: " Initializing ",
+        workspaceId: "ws_host_init",
+        archivedAt: null,
+      },
+      {
+        id: "ag_ws_unverified",
+        status: "closed",
+        workspaceId: "ws_unverified",
+        archivedAt: null,
+      },
+      { id: "ag_hol_0", status: "running", workspaceId: "ws_hol_0", archivedAt: null },
+      { id: "ag_hol_1", status: "running", workspaceId: "ws_hol_1", archivedAt: null },
+      { id: "ag_hol_tail", status: "closed", workspaceId: "ws_hol_tail", archivedAt: null },
+    ];
+
+    const archivedAgents: string[] = [];
+    const archivedWorkspaces: string[] = [];
+    let workspaceVerified = false;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: liveEntries,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => {
+          if (agentId === "ag_no_refresh") {
+            return { archive: async () => ({ archivedAt: iso(0) }) };
+          }
+          return {
+            refresh: async () => {
+              const found = liveEntries.find((e) => e.id === agentId);
+              if (!found) throw new Error("Agent not found");
+              return { agent: found };
+            },
+            archive: async () => {
+              archivedAgents.push(agentId);
+              const found = liveEntries.find((e) => e.id === agentId);
+              if (found) found.archivedAt = iso(0);
+              return { archivedAt: iso(0) };
+            },
+          };
+        },
+      },
+      workspaces: {
+        ref: (workspaceId: string) => {
+          if (workspaceId === "ws_unverified" && !workspaceVerified) {
+            return {};
+          }
+          return {
+            refresh: async () => ({
+              workspace: { background: true, workspaceDirectory: botDir, archivedAt: null },
+            }),
+            archive: async () => {
+              archivedWorkspaces.push(workspaceId);
+              return { workspaceId, archivedAt: iso(0) };
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      // 1. Soft archive blocks " Initializing "
+      const softRes = await rt1.sweepStaleDelegationThreads(mockPaseo, baseTime);
+      expect(softRes.archivedThreadIds).not.toContain("thr_soft_init");
+      expect(memoryStore.getThread("thr_soft_init")?.archivedAt).toBeNull();
+
+      // 2. Host archive sync: active children & initializing block; historical closed child does NOT block;
+      //    unverifiable refresh/workspace fail closed with persisted backoff; HOL skips persist retry and do not starve tail.
+      const sync1 = await rt1.syncSoftArchivedThreadsToHost(mockPaseo, {
+        maxPerTick: 10,
+        nowMs: baseTime,
+      });
+      expect(sync1.syncedThreadIds).toContain("thr_child_closed_ok");
+      expect(sync1.syncedThreadIds).toContain("thr_hol_tail");
+      expect(archivedWorkspaces).toContain("ws_child_closed_ok");
+      expect(archivedWorkspaces).toContain("ws_hol_tail");
+
+      for (const blocked of [
+        "ag_child_run",
+        "ag_child_init",
+        "ag_child_idle_lbl",
+        "ag_host_init",
+        "ag_hol_0",
+        "ag_hol_1",
+      ]) {
+        expect(archivedAgents).not.toContain(blocked);
+      }
+
+      // Unverifiable branches never set host_archived_at
+      expect(memoryStore.getThreadHostArchivedAt("thr_no_refresh")).toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_ws_unverified")).toBeNull();
+      expect(memoryStore.getThreadHostArchivePending("thr_ws_unverified")).toBe(true);
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_ws_unverified")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_no_refresh")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_hol_0")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_hol_1")).not.toBeNull();
+
+      // 3. Fresh runtime instance respects persisted host_archive_next_retry_at (no immediate retry of thr_hol_0 / thr_ws_unverified)
+      const rt2 = makeRuntime();
+      workspaceVerified = true;
+      const beforeRetryWsCount = archivedWorkspaces.length;
+      const sync2 = await rt2.syncSoftArchivedThreadsToHost(mockPaseo, {
+        maxPerTick: 10,
+        nowMs: baseTime + 60_000,
+      });
+      expect(sync2.syncedThreadIds).toEqual([]);
+      expect(archivedWorkspaces.length).toBe(beforeRetryWsCount);
+
+      // 4. After backoff expires and workspace API recovers, thr_ws_unverified completes cleanly (without re-archiving agent)
+      const wsUnvAgentCallsBefore = archivedAgents.filter((id) => id === "ag_ws_unverified").length;
+      const sync3 = await rt2.syncSoftArchivedThreadsToHost(mockPaseo, {
+        maxPerTick: 10,
+        nowMs: baseTime + 10 * 60_000,
+      });
+      expect(sync3.syncedThreadIds).toContain("thr_ws_unverified");
+      expect(archivedWorkspaces).toContain("ws_unverified");
+      expect(archivedAgents.filter((id) => id === "ag_ws_unverified").length).toBe(
+        wsUnvAgentCallsBefore,
+      );
+      expect(memoryStore.getThreadHostArchivePending("thr_ws_unverified")).toBe(false);
+
+      // 5. Cursor loop in agents.list marks snapshot incomplete and fails closed
+      addThread("thr_cursor_loop", "ag_cursor_loop", -40);
+      const cursorLoopPaseo = {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_cursor_loop",
+                status: "closed",
+                workspaceId: "ws_cursor_loop",
+                archivedAt: null,
+              },
+            ],
+            pageInfo: { hasNextPage: true, endCursor: "loop-cursor" },
+          }),
+          ref: (agentId: string) => ({
+            archive: async () => {
+              archivedAgents.push(agentId);
+              return { archivedAt: iso(0) };
+            },
+          }),
+        },
+        workspaces: mockPaseo.workspaces,
+      } as unknown as PluginHookContext["paseo"];
+      const loopRes = await rt2.syncSoftArchivedThreadsToHost(cursorLoopPaseo, {
+        priorityThreadIds: ["thr_cursor_loop"],
+        nowMs: baseTime + 15 * 60_000,
+      });
+      expect(loopRes.skippedThreadIds).toContain("thr_cursor_loop");
+      expect(memoryStore.getThreadHostArchivedAt("thr_cursor_loop")).toBeNull();
+      expect(archivedWorkspaces).not.toContain("ws_cursor_loop");
+
+      // 6. workspaces_api_unavailable / workspace_ref_unavailable / workspace_archive_unavailable
+      //    all fail closed with backoff and never write host_archived_at.
+      const unavailWsCases: Array<{
+        threadId: string;
+        agentId: string;
+        workspaceId: string;
+        offset: number;
+        workspaces: unknown;
+      }> = [
+        {
+          threadId: "thr_ws_api_missing",
+          agentId: "ag_ws_api_missing",
+          workspaceId: "ws_api_missing",
+          offset: -39,
+          workspaces: undefined,
+        },
+        {
+          threadId: "thr_ws_ref_null",
+          agentId: "ag_ws_ref_null",
+          workspaceId: "ws_ref_null",
+          offset: -38,
+          workspaces: { ref: () => null },
+        },
+        {
+          threadId: "thr_ws_archive_missing",
+          agentId: "ag_ws_archive_missing",
+          workspaceId: "ws_archive_missing",
+          offset: -37,
+          workspaces: {
+            ref: () => ({
+              refresh: async () => ({
+                workspace: { background: true, workspaceDirectory: botDir, archivedAt: null },
+              }),
+            }),
+          },
+        },
+      ];
+      for (const c of unavailWsCases) {
+        addThread(c.threadId, c.agentId, c.offset);
+        const res = await rt2.syncSoftArchivedThreadsToHost(
+          {
+            agents: {
+              list: async () => ({
+                entries: [
+                  {
+                    id: c.agentId,
+                    status: "closed",
+                    workspaceId: c.workspaceId,
+                    archivedAt: iso(-5),
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+            workspaces: c.workspaces,
+          } as unknown as PluginHookContext["paseo"],
+          { priorityThreadIds: [c.threadId], nowMs: baseTime + 20 * 60_000 },
+        );
+        expect(res.failedThreadIds).toContain(c.threadId);
+        expect(memoryStore.getThreadHostArchivedAt(c.threadId)).toBeNull();
+        expect(memoryStore.getThreadHostArchiveNextRetryAt(c.threadId)).not.toBeNull();
+      }
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

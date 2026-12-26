@@ -3513,9 +3513,19 @@ describe("BotStore and BotMemoryStore", () => {
 
       const mem1 = new BotMemoryStore(migStore);
       // v5 migration normalizes dirty archived is_primary=1 rows to is_primary=0,
-      // while pinned rows remain strictly excluded.
+      // while pinned rows and archived_reason='user' rows remain strictly excluded.
       const pending = mem1.listThreadsPendingHostArchive({ limit: 10 });
-      expect(pending.map((t) => t.threadId)).toEqual(["thr_legacy_pending", "thr_legacy_primary"]);
+      expect(pending.map((t) => t.threadId)).toEqual(["thr_legacy_pending"]);
+
+      // Even if a user-archived row has host_archive_pending = 1, it is picked up for recovery;
+      // otherwise archived_reason = 'user' is never returned.
+      expect(mem1.markThreadHostArchivePending("thr_legacy_primary")).toBe(true);
+      expect(mem1.getThreadHostArchivePending("thr_legacy_primary")).toBe(true);
+      expect(mem1.listThreadsPendingHostArchive({ limit: 10 }).map((t) => t.threadId)).toEqual([
+        "thr_legacy_pending",
+        "thr_legacy_primary",
+      ]);
+
       // Even if a row is forced to is_primary=1 with archived_at set after open, query excludes it.
       const postOpenDb = new DatabaseSync(dbPath);
       postOpenDb.exec(
@@ -3525,38 +3535,65 @@ describe("BotStore and BotMemoryStore", () => {
       expect(mem1.listThreadsPendingHostArchive({ limit: 10 }).map((t) => t.threadId)).toEqual([
         "thr_legacy_pending",
       ]);
+      // Next retry filtering moves deferred threads out of the queue until due.
+      expect(
+        mem1.setThreadHostArchiveNextRetryAt("thr_legacy_pending", "2099-01-01T00:00:00.000Z"),
+      ).toBe(true);
+      expect(
+        mem1.listThreadsPendingHostArchive({ limit: 10, nowIso: "2026-12-04T00:00:00.000Z" }),
+      ).toEqual([]);
+      expect(
+        mem1
+          .listThreadsPendingHostArchive({ limit: 10, nowIso: "2099-01-01T00:00:00.000Z" })
+          .map((t) => t.threadId),
+      ).toEqual(["thr_legacy_pending"]);
+
+      // markThreadHostArchived atomically sets host_archived_at, clears pending/retry,
+      // and transitions archived_reason to 'paseo_archived'.
+      expect(mem1.markThreadHostArchivePending("thr_legacy_pending")).toBe(true);
       expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
       expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-04T00:00:00.000Z")).toBe(
         true,
       );
+      expect(mem1.getThread("thr_legacy_pending")?.archivedReason).toBe("paseo_archived");
+      expect(mem1.getThreadHostArchivePending("thr_legacy_pending")).toBe(false);
+      expect(mem1.getThreadHostArchiveNextRetryAt("thr_legacy_pending")).toBeNull();
       expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-05T00:00:00.000Z")).toBe(
         false,
       );
       expect(mem1.listThreadsPendingHostArchive({ limit: 10 })).toEqual([]);
 
-      // Reopen via reviveAutoStaleThread clears host_archived_at
+      // Reopen via reviveAutoStaleThread clears host_archived_at, pending, and next_retry_at
+      mem1.setThreadArchived("thr_legacy_pending", false);
+      mem1.setThreadArchived("thr_legacy_pending", true, "auto_stale");
+      mem1.markThreadHostArchivePending("thr_legacy_pending");
+      mem1.setThreadHostArchiveNextRetryAt("thr_legacy_pending", "2099-01-01T00:00:00.000Z");
       expect(mem1.reviveAutoStaleThread("thr_legacy_pending")).not.toBeNull();
       expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      expect(mem1.getThreadHostArchivePending("thr_legacy_pending")).toBe(false);
+      expect(mem1.getThreadHostArchiveNextRetryAt("thr_legacy_pending")).toBeNull();
 
-      // Re-archive + mark + reopen via reopenSoftArchivedThread clears host_archived_at
+      // Re-archive + mark + reopen via reopenSoftArchivedThread clears all three columns
       mem1.setThreadArchived("thr_legacy_pending", true, "tasks_completed");
-      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-06T00:00:00.000Z")).toBe(
-        true,
-      );
+      mem1.markThreadHostArchivePending("thr_legacy_pending");
+      mem1.setThreadHostArchiveNextRetryAt("thr_legacy_pending", "2099-01-01T00:00:00.000Z");
       expect(
         mem1.reopenSoftArchivedThread("thr_legacy_pending", {
           allowedReasons: ["tasks_completed"],
         }).reopened,
       ).toBe(true);
       expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      expect(mem1.getThreadHostArchivePending("thr_legacy_pending")).toBe(false);
+      expect(mem1.getThreadHostArchiveNextRetryAt("thr_legacy_pending")).toBeNull();
 
-      // Re-archive + mark + reopen via setThreadArchived(false) clears host_archived_at
+      // Re-archive + mark + reopen via setThreadArchived(false) clears all three columns
       mem1.setThreadArchived("thr_legacy_pending", true, "user");
-      expect(mem1.markThreadHostArchived("thr_legacy_pending", "2026-12-07T00:00:00.000Z")).toBe(
-        true,
-      );
+      mem1.markThreadHostArchivePending("thr_legacy_pending");
+      mem1.setThreadHostArchiveNextRetryAt("thr_legacy_pending", "2099-01-01T00:00:00.000Z");
       mem1.setThreadArchived("thr_legacy_pending", false);
       expect(mem1.getThreadHostArchivedAt("thr_legacy_pending")).toBeNull();
+      expect(mem1.getThreadHostArchivePending("thr_legacy_pending")).toBe(false);
+      expect(mem1.getThreadHostArchiveNextRetryAt("thr_legacy_pending")).toBeNull();
       mem1.close();
 
       // Re-open store again to confirm migration is idempotent

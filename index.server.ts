@@ -1176,6 +1176,7 @@ export default function contribute(
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
   const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
   const HOST_ARCHIVE_SYNC_INTERVAL_MS = 15 * 60_000;
+  const HOST_ARCHIVE_SYNC_INITIAL_DELAY_MS = 60_000;
   const WAITING_PR_RECONCILE_INTERVAL_MS = 30 * 60_000;
   const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   const ORPHAN_DELEGATION_RECONCILE_INTERVAL_MS = 15 * 60_000;
@@ -1235,11 +1236,11 @@ export default function contribute(
           taskCompletedSweepInFlight = false;
         }
       }
-      if (
-        !hostArchiveSyncInFlight &&
-        (lastHostArchiveSyncMs === 0 ||
-          nowMs - lastHostArchiveSyncMs >= HOST_ARCHIVE_SYNC_INTERVAL_MS)
-      ) {
+      const hostArchiveSyncDue =
+        lastHostArchiveSyncMs === 0
+          ? nowMs - daemonStartedAtMs >= HOST_ARCHIVE_SYNC_INITIAL_DELAY_MS
+          : nowMs - lastHostArchiveSyncMs >= HOST_ARCHIVE_SYNC_INTERVAL_MS;
+      if (!hostArchiveSyncInFlight && hostArchiveSyncDue) {
         hostArchiveSyncInFlight = true;
         lastHostArchiveSyncMs = nowMs;
         try {

@@ -606,7 +606,9 @@ export class BotMemoryStore {
         pinned_at TEXT,
         title_source TEXT NOT NULL DEFAULT 'user',
         delegation_settled_at TEXT,
-        host_archived_at TEXT
+        host_archived_at TEXT,
+        host_archive_pending INTEGER NOT NULL DEFAULT 0,
+        host_archive_next_retry_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_threads_bot_id
         ON bot_threads(bot_id, is_primary DESC, last_activity_at DESC);
@@ -1128,6 +1130,14 @@ export class BotMemoryStore {
     }
     if (!existingCols.has("host_archived_at")) {
       this.db.exec(`ALTER TABLE bot_threads ADD COLUMN host_archived_at TEXT`);
+    }
+    if (!existingCols.has("host_archive_pending")) {
+      this.db.exec(
+        `ALTER TABLE bot_threads ADD COLUMN host_archive_pending INTEGER NOT NULL DEFAULT 0`,
+      );
+    }
+    if (!existingCols.has("host_archive_next_retry_at")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN host_archive_next_retry_at TEXT`);
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_threads_active
@@ -1989,7 +1999,13 @@ export class BotMemoryStore {
       this.db
         .prepare(
           `UPDATE bot_threads
-           SET archived_at = NULL, archived_reason = NULL, delegation_settled_at = NULL, host_archived_at = NULL, last_activity_at = ?
+           SET archived_at = NULL,
+               archived_reason = NULL,
+               delegation_settled_at = NULL,
+               host_archived_at = NULL,
+               host_archive_pending = 0,
+               host_archive_next_retry_at = NULL,
+               last_activity_at = ?
            WHERE thread_id = ?`,
         )
         .run(timestamp, threadId);
@@ -2014,6 +2030,8 @@ export class BotMemoryStore {
              archived_reason = NULL,
              delegation_settled_at = NULL,
              host_archived_at = NULL,
+             host_archive_pending = 0,
+             host_archive_next_retry_at = NULL,
              last_activity_at = ?,
              title = COALESCE(?, title),
              source_agent_ref = COALESCE(?, source_agent_ref)
@@ -2517,6 +2535,46 @@ export class BotMemoryStore {
     return row?.host_archived_at ?? null;
   }
 
+  getThreadHostArchivePending(threadId: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(`SELECT host_archive_pending FROM bot_threads WHERE thread_id = ?`)
+      .get(threadId.trim()) as { host_archive_pending: number } | undefined;
+    return row?.host_archive_pending === 1;
+  }
+
+  getThreadHostArchiveNextRetryAt(threadId: string): string | null {
+    if (this.closed || !threadId.trim()) return null;
+    const row = this.db
+      .prepare(`SELECT host_archive_next_retry_at FROM bot_threads WHERE thread_id = ?`)
+      .get(threadId.trim()) as { host_archive_next_retry_at: string | null } | undefined;
+    return row?.host_archive_next_retry_at ?? null;
+  }
+
+  markThreadHostArchivePending(threadId: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_threads
+         SET host_archive_pending = 1
+         WHERE thread_id = ? AND archived_at IS NOT NULL AND host_archived_at IS NULL`,
+      )
+      .run(threadId.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  setThreadHostArchiveNextRetryAt(threadId: string, nextRetryAt: string | null): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_threads
+         SET host_archive_next_retry_at = ?
+         WHERE thread_id = ? AND archived_at IS NOT NULL AND host_archived_at IS NULL`,
+      )
+      .run(nextRetryAt, threadId.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
   markThreadHostArchived(
     threadId: string,
     hostArchivedAt: string = new Date().toISOString(),
@@ -2525,7 +2583,10 @@ export class BotMemoryStore {
     const res = this.db
       .prepare(
         `UPDATE bot_threads
-         SET host_archived_at = ?
+         SET host_archived_at = ?,
+             host_archive_pending = 0,
+             host_archive_next_retry_at = NULL,
+             archived_reason = 'paseo_archived'
          WHERE thread_id = ? AND archived_at IS NOT NULL AND host_archived_at IS NULL`,
       )
       .run(hostArchivedAt, threadId.trim());
@@ -2535,16 +2596,18 @@ export class BotMemoryStore {
   listThreadsPendingHostArchive(options?: {
     limit?: number;
     cursor?: { archivedAt: string; threadId: string } | null;
+    nowIso?: string;
   }): BotThreadSummary[] {
     if (this.closed) return [];
     const rawLimit = options?.limit ?? 25;
     const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const nowIso = options?.nowIso ?? new Date().toISOString();
     const cursor =
       options?.cursor && options.cursor.archivedAt && options.cursor.threadId
         ? options.cursor
         : null;
     const cursorSql = cursor ? `AND (archived_at > ? OR (archived_at = ? AND thread_id > ?))` : "";
-    const params: Array<string | number> = [];
+    const params: Array<string | number> = [nowIso];
     if (cursor) {
       params.push(cursor.archivedAt, cursor.archivedAt, cursor.threadId);
     }
@@ -2557,6 +2620,8 @@ export class BotMemoryStore {
            AND is_primary = 0
            AND pinned_at IS NULL
            AND host_archived_at IS NULL
+           AND (archived_reason IN ('auto_stale', 'tasks_completed') OR host_archive_pending = 1)
+           AND (host_archive_next_retry_at IS NULL OR host_archive_next_retry_at <= ?)
            ${cursorSql}
          ORDER BY archived_at ASC, thread_id ASC
          LIMIT ?`,
@@ -3272,6 +3337,8 @@ export class BotMemoryStore {
                archived_reason = NULL,
                delegation_settled_at = NULL,
                host_archived_at = NULL,
+               host_archive_pending = 0,
+               host_archive_next_retry_at = NULL,
                last_activity_at = ?
            WHERE thread_id = ?
              AND archived_at IS NOT NULL
