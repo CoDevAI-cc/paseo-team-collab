@@ -2161,6 +2161,85 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     });
   });
 
+  it("returns REPO_SCOPE_DENIED without stale approvalUrl for ungranted repo after Hub partial grant", async () => {
+    const nowMs = Date.parse("2026-12-26T06:00:00.000Z");
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        // Requested ["a/one", "b/two"], Hub grants only ["a/one"]
+        return jsonResponse({
+          status: "active",
+          lease_id: "ekl_partial_uds_a",
+          approval_id: "eka_partial_uds_a",
+          redeem_token: "rt_partial_uds_a",
+          expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+          repo_scopes: ["a/one"],
+        });
+      }
+      if (init?.method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const granted = await broker.resolveGitLease({
+      botId: "workspace:ws_partial_uds",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["a/one", "b/two"],
+      purpose: "agent.open.before",
+    });
+    expect(granted).toMatchObject({
+      status: "active",
+      leaseId: "ekl_partial_uds_a",
+      repoScopes: ["a/one"],
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        getHostId: () => "host-m4",
+        now: () => nowMs,
+        pid: 71727,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_partial_uds",
+      workspaceId: "ws_partial_uds",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    const deniedRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "b/two",
+    });
+    expect(deniedRes.ok).toBe(false);
+    if (!deniedRes.ok) {
+      expect(deniedRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(deniedRes.approvalUrl).toBeUndefined();
+      expect(deniedRes.message).toContain("b/two");
+      expect(deniedRes.message).toContain("a/one");
+      expect(deniedRes.message).toContain("旧租约审批单：eka_partial_uds_a");
+      expect(deniedRes.message).not.toContain("approvalId=eka_partial_uds_a");
+    }
+  });
+
   it("safely cleans up dead-PID git-cred sockets on startup without touching live/EPERM/symlink/non-socket/fallback entries", async () => {
     const broker = trackBroker(
       new HubLeaseBroker({
