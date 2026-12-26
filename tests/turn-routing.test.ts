@@ -108,7 +108,13 @@ function makeTurnAfterHarness(params: {
     turnStartedAtMsByKey: new Map(),
     markSnapshotBriefsDirty: vi.fn(),
     invalidateSnapshotCache: vi.fn(),
-    recordObservedTurnToolCalls: vi.fn(() => ({ count: 0, exceeded: false })),
+    recordObservedTurnToolCalls: vi.fn(() => ({
+      count: 0,
+      turnCount: 0,
+      exceeded: false,
+      softExceeded: false,
+      shouldAbort: false,
+    })),
     routingFailover: { onTurnEnd: vi.fn(() => false) },
     botTaskService: {
       hasLinkedTaskForAgent: vi.fn(() => false),
@@ -144,7 +150,11 @@ function makeTurnAfterHarness(params: {
       ...params.botStore,
     },
     secretStore: { getEffectiveRoster: vi.fn(() => ROSTER) },
-    usageLedger: { registerRepoDirectory: vi.fn(), recordTurnEnd: vi.fn() },
+    usageLedger: {
+      registerRepoDirectory: vi.fn(),
+      recordTurnEnd: vi.fn(),
+      recordAuditEvent: vi.fn(),
+    },
     gitConfigurator: {
       inspectGitDirectory: vi.fn(async () => ({ isGitRepo: false, currentBranch: null }) as never),
       listRemoteUrls: vi.fn(async () => []),

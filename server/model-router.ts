@@ -32,6 +32,7 @@ import {
   type BudgetRoutingAdvisorDecision,
   type HostModelRoutingSettings,
   type RepoTeamCollabConfig,
+  type ReviewMode,
   type RoutingCandidateSource,
   type RoutingCandidateTraceEntry,
   type RoutingCapabilityRequirement,
@@ -54,6 +55,7 @@ import {
   normalizeCircuitProviderKey,
   normalizeModelSpecKey,
   ProviderCircuitBreaker,
+  resolveProviderHardLimitFromMap,
   type CandidateConcurrencySnapshot,
   type RoutingFailoverManager,
 } from "./routing-failover.js";
@@ -601,6 +603,7 @@ export interface ModelRouteResolveInput {
   readonly leaf?: boolean;
   readonly lazyToolConfig?: string | null;
   readonly requiredCaps?: readonly RoutingCapabilityRequirement[];
+  readonly reviewMode?: ReviewMode | null;
   readonly dailySpentUsd?: number;
   readonly fallbackDefaultProvider?: string | null;
   readonly excludeProviders?: readonly string[];
@@ -701,26 +704,6 @@ function normalizePositiveLimitLocal(raw: number | null | undefined): number | n
   return Math.max(1, Math.trunc(raw));
 }
 
-function resolveProviderHardLimitFromMap(
-  providerKey: string,
-  limits: Readonly<Record<string, number>> | undefined,
-): number | null {
-  if (!providerKey || !limits) {
-    return null;
-  }
-  for (const [rawKey, rawLimit] of Object.entries(limits)) {
-    if (
-      rawKey.trim().toLowerCase() === providerKey &&
-      typeof rawLimit === "number" &&
-      Number.isFinite(rawLimit) &&
-      rawLimit >= 1
-    ) {
-      return Math.max(1, Math.trunc(rawLimit));
-    }
-  }
-  return null;
-}
-
 function mergePresetWithOverride(
   base: RoutingPreset,
   override: BotRoutingPresetOverride | undefined,
@@ -751,8 +734,19 @@ function mergePresetWithOverride(
     override.escalationTarget !== undefined ? override.escalationTarget : base.escalationTarget;
   const lazyToolConfig =
     override.lazyToolConfig !== undefined ? override.lazyToolConfig : base.lazyToolConfig;
+  const softMaxToolCalls =
+    override.softMaxToolCalls !== undefined ? override.softMaxToolCalls : base.softMaxToolCalls;
   const maxToolCalls =
     override.maxToolCalls !== undefined ? override.maxToolCalls : base.maxToolCalls;
+  const incrementalSoftMaxToolCalls =
+    override.incrementalSoftMaxToolCalls !== undefined
+      ? override.incrementalSoftMaxToolCalls
+      : base.incrementalSoftMaxToolCalls;
+  const incrementalMaxToolCalls =
+    override.incrementalMaxToolCalls !== undefined
+      ? override.incrementalMaxToolCalls
+      : base.incrementalMaxToolCalls;
+  const maxTurns = override.maxTurns !== undefined ? override.maxTurns : base.maxTurns;
   const stepDownOnPlanApprove =
     override.stepDownOnPlanApprove !== undefined
       ? override.stepDownOnPlanApprove
@@ -775,7 +769,11 @@ function mergePresetWithOverride(
       override.requiredCaps !== undefined ? [...override.requiredCaps] : [...base.requiredCaps],
     heterogeneous: override.heterogeneous ?? base.heterogeneous,
     firstByteTimeoutSec: override.firstByteTimeoutSec ?? base.firstByteTimeoutSec ?? defaultTimeout,
+    ...(softMaxToolCalls !== undefined ? { softMaxToolCalls } : {}),
     ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+    ...(incrementalSoftMaxToolCalls !== undefined ? { incrementalSoftMaxToolCalls } : {}),
+    ...(incrementalMaxToolCalls !== undefined ? { incrementalMaxToolCalls } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
     ...(stepDownOnPlanApprove !== undefined ? { stepDownOnPlanApprove } : {}),
   };
 }
@@ -1200,7 +1198,7 @@ export class ModelRouter {
       const providerKey = normalizeCircuitProviderKey(providerSpec) ?? "";
       const modelSpecKey = normalizeModelSpecKey(providerSpec) ?? providerKey;
       const providerHardLimit = resolveProviderHardLimitFromMap(
-        providerKey,
+        providerSpec,
         hostSettings.providerConcurrencyLimits,
       );
       const modelHardLimit = normalizePositiveLimitLocal(catalogEntry?.hardConcurrencyLimit);
@@ -2255,6 +2253,22 @@ export class ModelRouter {
 
     const resolvedTimeoutSec =
       mergedPreset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(presetId);
+    const reviewMode = input.reviewMode ?? undefined;
+    const isIncrementalReview = reviewMode === "incremental";
+    const effectiveMaxToolCalls =
+      isIncrementalReview && mergedPreset.incrementalMaxToolCalls !== undefined
+        ? mergedPreset.incrementalMaxToolCalls
+        : mergedPreset.maxToolCalls;
+    const rawEffectiveSoftToolCalls =
+      isIncrementalReview && mergedPreset.incrementalSoftMaxToolCalls !== undefined
+        ? mergedPreset.incrementalSoftMaxToolCalls
+        : mergedPreset.softMaxToolCalls;
+    const effectiveSoftMaxToolCalls =
+      rawEffectiveSoftToolCalls !== undefined &&
+      (effectiveMaxToolCalls === undefined || rawEffectiveSoftToolCalls <= effectiveMaxToolCalls)
+        ? rawEffectiveSoftToolCalls
+        : undefined;
+    const effectiveMaxTurns = mergedPreset.maxTurns;
     const decision: AgentRoutingMetadata = {
       presetId,
       tier: effectiveTier,
@@ -2275,9 +2289,12 @@ export class ModelRouter {
       ...(producerProvider ? { producerProvider } : {}),
       ...(producerFamily ? { producerFamily } : {}),
       firstByteTimeoutSec: resolvedTimeoutSec,
-      ...(mergedPreset.maxToolCalls !== undefined
-        ? { maxToolCalls: mergedPreset.maxToolCalls }
+      ...(effectiveSoftMaxToolCalls !== undefined
+        ? { softMaxToolCalls: effectiveSoftMaxToolCalls }
         : {}),
+      ...(effectiveMaxToolCalls !== undefined ? { maxToolCalls: effectiveMaxToolCalls } : {}),
+      ...(effectiveMaxTurns !== undefined ? { maxTurns: effectiveMaxTurns } : {}),
+      ...(reviewMode !== undefined ? { reviewMode } : {}),
       decidedAt: new Date().toISOString(),
     };
 

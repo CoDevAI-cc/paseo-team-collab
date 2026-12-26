@@ -224,16 +224,16 @@ Edit host defaults under **Settings → Plugins → Team Collab & Bots → Model
 
 Resolution precedence is `explicit profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`. When `hop === 0` on a `manual` or `delegation` thread and the bot has no `routingPolicy.defaultPresetId`, an explicit bot `provider`/`model` takes precedence before falling back on `hop > 0`. When `risk === "high"` or `targetPaths` match repository `highRiskPaths` (with `triggerRules.highRiskBumpOneTier: true`), the resolved tier bumps by one step (capped at `max`).
 
-| Preset        | Tier       | Default `loadBalanceMode` | Read-only (`RO`) | Leaf | Heterogeneous | Default `stepDownOnPlanApprove` |
-| :------------ | :--------- | :------------------------ | :--------------- | :--- | :------------ | :------------------------------ |
-| `coordinator` | `standard` | `priority`                | No               | No   | No            | —                               |
-| `plan`        | `plan`     | `priority`                | No               | Yes  | No            | `impl`                          |
-| `architect`   | `plan`     | `priority`                | No               | Yes  | No            | `impl`                          |
-| `review`      | `review`   | `overflow`                | Yes              | Yes  | Yes           | — (`45s`, `maxToolCalls: 25`)   |
-| `impl`        | `standard` | `overflow`                | No               | Yes  | No            | —                               |
-| `scout`       | `fast`     | `least_loaded`            | Yes              | Yes  | No            | —                               |
-| `scheduled`   | `fast`     | `least_loaded`            | No               | Yes  | No            | —                               |
-| `peak`        | `max`      | `priority`                | No               | Yes  | No            | —                               |
+| Preset        | Tier       | Default `loadBalanceMode` | Read-only (`RO`) | Leaf | Heterogeneous | Default `stepDownOnPlanApprove`                               |
+| :------------ | :--------- | :------------------------ | :--------------- | :--- | :------------ | :------------------------------------------------------------ |
+| `coordinator` | `standard` | `priority`                | No               | No   | No            | —                                                             |
+| `plan`        | `plan`     | `priority`                | No               | Yes  | No            | `impl`                                                        |
+| `architect`   | `plan`     | `priority`                | No               | Yes  | No            | `impl`                                                        |
+| `review`      | `review`   | `overflow`                | Yes              | Yes  | Yes           | — (`45s`, `soft 35 / hard 50`, `inc 15 / 25`, `maxTurns: 40`) |
+| `impl`        | `standard` | `overflow`                | No               | Yes  | No            | —                                                             |
+| `scout`       | `fast`     | `least_loaded`            | Yes              | Yes  | No            | —                                                             |
+| `scheduled`   | `fast`     | `least_loaded`            | No               | Yes  | No            | —                                                             |
+| `peak`        | `max`      | `priority`                | No               | Yes  | No            | —                                                             |
 
 Legacy persisted presets that omit `loadBalanceMode` continue parsing as `"priority"`, and legacy saved model names or `providerConcurrencyLimits` are preserved verbatim without silent rewrite tables.
 
@@ -256,7 +256,7 @@ Legacy persisted presets that omit `loadBalanceMode` continue parsing as `"prior
 ### 9.5 Scheme B Leaf Isolation and Read-Only Guard Order
 
 - **Leaf Anti-Nesting**: Presets default to `leaf: true`, setting `TEAM_COLLAB_DISPATCH_LEAF=1`, stripping nested dispatch tools during `agent.open.before`, and blocking nested `bot_dispatch_agent` calls (`bot.dispatch.leaf_blocked`). `LAZY_TOOL_CONFIG` accepts only safe relative paths without `..`, leading slashes, control chars, or shell metacharacters.
-- **Permission Guard Order & `maxToolCalls` Boundary**: `agent.permission.before` runs strictly in order **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`**. Requests with `kind === "plan"` always pass `ReadonlyDispatchGuard`; write/edit tools and mutating shell commands on `readonly` children are denied and logged redacted as `bot.dispatch.readonly_blocked` before Plan Gate. When a preset defines `maxToolCalls` (default `25` on `review`), enforcement combines: (1) a `[Tool Call Budget]` system prompt constraint on creation / `agent.open.before`, (2) `agent.permission.before` blocking using prompted calls + cached `sessionMetrics` (`Tool calls`) + prior-turn timeline counts, and (3) `agent.turn.after` timeline accumulation and audit warning (`bot.dispatch.readonly_blocked`) when exceeded. Because `@getpaseo/plugin` does not expose a per-tool `agent.tool.before` hook, auto-approved read-only or `full-access` tool calls that never trigger `agent.permission.before` cannot be aborted mid-turn by the plugin and rely on the prompt constraint plus post-turn accounting.
+- **Permission Guard Order & `maxToolCalls` / `maxTurns` Hard Breaker**: `agent.permission.before` runs strictly in order **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`**. Requests with `kind === "plan"` always pass `ReadonlyDispatchGuard`; write/edit tools and mutating shell commands on `readonly` children are denied and logged redacted as `bot.dispatch.readonly_blocked` before Plan Gate. The default `review` preset defines tiered budgets (`softMaxToolCalls: 35`, `maxToolCalls: 50`, `incrementalSoftMaxToolCalls: 15`, `incrementalMaxToolCalls: 25`, `maxTurns: 40`); pass `reviewMode: "incremental"` on `bot_dispatch_agent` to select the incremental tier. Enforcement combines: (1) a `[Tool Call Budget]` system prompt constraint on creation / `agent.open.before`, (2) `agent.permission.before` blocking using prompted calls + cached `sessionMetrics` (`Tool calls`) + prior-turn counts (and immediate deny after a hard breaker fires), and (3) `agent.turn.after` timeline accumulation with one-time soft warning (`turn_after_soft_limit`) and hard breaker (`turn_after_hard_breaker`) aborting the agent via `stop` / `cancel` (fallback `archive`) and marking the dispatch `aborted` with explicit `NO_APPROVE / budget exceeded` reason. Because `@getpaseo/plugin` does not expose a per-tool `agent.tool.before` hook, auto-approved read-only or `full-access` calls cannot be stopped mid-turn and are caught at the end of the turn.
 
 ### 9.6 Routing and Dispatch Audit Events
 

@@ -1,12 +1,20 @@
 // @vitest-environment node
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { ModelRouter } from "../server/model-router.js";
 import {
   normalizeModelSpecKey,
   ProviderCircuitBreaker,
+  resolveProviderHardLimitFromMap,
   RoutingFailoverManager,
 } from "../server/routing-failover.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   cloneDefaultHostModelRoutingSettings,
   teamCollabModelRoutingPoolInspectRpc,
@@ -599,5 +607,181 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     expect(() => z.toJSONSchema(teamCollabModelRoutingPoolInspectRpc.output)).not.toThrow();
     expect(() => z.toJSONSchema(teamCollabModelRoutingPreviewRpc.input)).not.toThrow();
     expect(() => z.toJSONSchema(teamCollabModelRoutingPreviewRpc.output)).not.toThrow();
+  });
+
+  it("matches exact model-spec concurrency limits before bare provider keys and routes pi/custom/glm-5.4 overflow straight to glm-acp-agent/glm-5.4", async () => {
+    expect(
+      resolveProviderHardLimitFromMap("pi/custom/glm-5.4", { "pi/custom/glm-5.4": 2, pi: 5 }),
+    ).toBe(2);
+    expect(resolveProviderHardLimitFromMap("PI/Custom/GLM-5.4", { "pi/custom/glm-5.4": 2 })).toBe(
+      2,
+    );
+    expect(resolveProviderHardLimitFromMap("pi/custom/glm-5.4", { pi: 2 })).toBe(2);
+    expect(resolveProviderHardLimitFromMap("pi/other-model", { "pi/custom/glm-5.4": 2 })).toBe(
+      null,
+    );
+
+    const paseo = makeSnapshotPaseo([
+      { provider: "pi", models: [{ id: "custom/glm-5.4" }, { id: "other-model" }] },
+      { provider: "glm-acp-agent", models: [{ id: "glm-5.4" }] },
+      { provider: "antigravity", models: [{ id: "gemini-4-neon" }] },
+    ]);
+    const bot = makeBotDefinition({ id: "glm-overflow-bot", ownerMemberId: "alex" });
+
+    const limitCases: Array<Record<string, number>> = [{ "pi/custom/glm-5.4": 2 }, { pi: 2 }];
+    for (const limits of limitCases) {
+      const settings: HostModelRoutingSettings = cloneDefaultHostModelRoutingSettings();
+      settings.providerConcurrencyLimits = limits;
+      settings.presets.review = {
+        ...settings.presets.review!,
+        primary: "pi/custom/glm-5.4",
+        fallbackChain: [
+          { provider: "glm-acp-agent/glm-5.4", strategy: "peer_first" },
+          { provider: "antigravity/gemini-4-neon", strategy: "peer_first" },
+        ],
+      };
+
+      const failover = new RoutingFailoverManager({
+        getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+      });
+      const router = new ModelRouter({
+        getHostModelRoutingSettings: () => settings,
+        routingFailover: failover,
+      });
+
+      expect(failover.acquireConcurrencySlot("ag-pi-1", "pi/custom/glm-5.4")).toBe(true);
+      expect(failover.acquireConcurrencySlot("ag-pi-2", "pi/custom/glm-5.4")).toBe(true);
+
+      // Stage 2 immediately eliminates pi/custom/glm-5.4 and routes directly to glm-acp-agent/glm-5.4 (never neon)
+      const startedAt = Date.now();
+      const preview = await router.resolvePreview({
+        bot,
+        paseo,
+        draftSettings: settings,
+        profile: "review",
+        producerProvider: "codex/gpt-5",
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2000);
+      expect(preview.ok).toBe(true);
+      expect(preview.decision?.actualProvider).toBe("glm-acp-agent/glm-5.4");
+      expect(preview.trace.find((t) => t.spec === "pi/custom/glm-5.4")).toMatchObject({
+        stage: 2,
+        status: "eliminated",
+        reason: "hard_concurrency_limit",
+      });
+
+      // Exact model-spec limit does not block pi/other-model; bare provider limit does
+      const otherSnap = failover.getCandidateConcurrency("pi/other-model");
+      expect(otherSnap.hardLimited).toBe("pi" in limits);
+
+      failover.dispose();
+    }
+  });
+
+  it("re-selects glm-acp-agent/glm-5.4 immediately when acquireConcurrencySlot loses a race on pi/custom/glm-5.4", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-glm-race-"));
+    try {
+      const botStore = new BotStore({ dataDir: tmpDir });
+      const memoryStore = new BotMemoryStore(botStore);
+      const usageLedger = new UsageLedger({ dataDir: tmpDir });
+
+      const settings = cloneDefaultHostModelRoutingSettings();
+      settings.providerConcurrencyLimits = { "pi/custom/glm-5.4": 2 };
+      settings.presets.review = {
+        ...settings.presets.review!,
+        primary: "pi/custom/glm-5.4",
+        fallbackChain: [
+          { provider: "glm-acp-agent/glm-5.4", strategy: "peer_first" },
+          { provider: "antigravity/gemini-4-neon", strategy: "peer_first" },
+        ],
+      };
+
+      const failover = new RoutingFailoverManager({
+        getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+      });
+      const router = new ModelRouter({
+        getHostModelRoutingSettings: () => settings,
+        routingFailover: failover,
+      });
+      const bot = botStore.upsertBot(
+        makeBotDefinition({ id: "glm-race-bot", ownerMemberId: "alex" }),
+      );
+
+      // Simulate race: 1 slot taken before resolve(), 2nd slot acquired right before acquireConcurrencySlot()
+      failover.acquireConcurrencySlot("ag-race-1", "pi/custom/glm-5.4");
+      const origAcquire = failover.acquireConcurrencySlot.bind(failover);
+      let racedOnce = false;
+      failover.acquireConcurrencySlot = (agentId, providerSpec, options) => {
+        if (!racedOnce && providerSpec === "pi/custom/glm-5.4") {
+          racedOnce = true;
+          origAcquire("ag-race-2", "pi/custom/glm-5.4");
+        }
+        return origAcquire(agentId, providerSpec, options);
+      };
+
+      const createdProviders: string[] = [];
+      const paseo = {
+        ...makeSnapshotPaseo([
+          { provider: "pi", models: [{ id: "custom/glm-5.4" }] },
+          { provider: "glm-acp-agent", models: [{ id: "glm-5.4" }] },
+          { provider: "antigravity", models: [{ id: "gemini-4-neon" }] },
+        ]),
+        workspaces: {
+          ref: () => ({
+            refresh: async () => ({ id: "ws_1", metadata: {} }),
+            current: () => ({ id: "ws_1", metadata: {} }),
+            agents: {
+              create: async (opts: { config?: { provider?: string } }) => {
+                createdProviders.push(opts.config?.provider ?? "");
+                return { id: `ag_created_${createdProviders.length}` };
+              },
+            },
+          }),
+        },
+        agents: {
+          ref: () => ({
+            refresh: async () => ({ agent: null }),
+            current: () => null,
+            timeline: { refetch: async () => ({ entries: [] }) },
+            archive: async () => ({}),
+          }),
+        },
+      };
+
+      const tools = createBotBuiltinTools({
+        bot,
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        modelRouter: router,
+        routingFailover: failover,
+        getHostModelRoutingSettings: () => settings,
+      });
+      const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+      const res = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws_1",
+          prompt: "Review PR",
+          profile: "review",
+          producerProvider: "codex/gpt-5",
+          confirmed: true,
+        },
+        {
+          agent: { id: "ag_coordinator" },
+          paseo,
+          signal: new AbortController().signal,
+        } as unknown as Parameters<typeof dispatchTool.execute>[1],
+      );
+
+      expect(res.isError).toBeUndefined();
+      expect(racedOnce).toBe(true);
+      expect(createdProviders).toEqual(["glm-acp-agent/glm-5.4"]);
+
+      failover.dispose();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

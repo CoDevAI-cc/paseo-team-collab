@@ -166,7 +166,7 @@ const SAFE_NPM_RUN_SCRIPTS: ReadonlySet<string> = new Set(["typecheck", "lint", 
 const SAFE_OPENSPEC_SUBCOMMANDS: ReadonlySet<string> = new Set(["validate", "list", "show"]);
 
 function recordGuardAudit(
-  usageLedger: UsageLedger | undefined,
+  usageLedger: Pick<UsageLedger, "recordAuditEvent"> | undefined,
   params: {
     action: "bot.dispatch.leaf_blocked" | "bot.dispatch.readonly_blocked";
     riskLevel: "medium" | "high";
@@ -221,21 +221,54 @@ export function isCallerMarkedDispatchLeaf(params: {
   return false;
 }
 
-export function formatToolCallBudgetGuidance(
-  maxToolCalls: number | null | undefined,
-): string | null {
-  if (typeof maxToolCalls !== "number" || !Number.isFinite(maxToolCalls) || maxToolCalls <= 0) {
+export interface ToolCallBudgetOptions {
+  softMaxToolCalls?: number | null;
+  maxTurns?: number | null;
+}
+
+function normalizePositiveBudgetInt(raw: number | null | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
     return null;
   }
-  const cap = Math.trunc(maxToolCalls);
-  return `[Tool Call Budget]\nHard limit: at most ${cap} tool calls total in this session (maxToolCalls=${cap}). Prioritize targeted reads/diffs and deliver your final verdict before reaching ${cap} tool calls.`;
+  return Math.trunc(raw);
+}
+
+export function formatToolCallBudgetGuidance(
+  maxToolCalls: number | null | undefined,
+  options?: ToolCallBudgetOptions,
+): string | null {
+  const cap = normalizePositiveBudgetInt(maxToolCalls);
+  const rawSoft = normalizePositiveBudgetInt(options?.softMaxToolCalls);
+  const softCap = rawSoft !== null && (cap === null || rawSoft <= cap) ? rawSoft : null;
+  const maxTurns = normalizePositiveBudgetInt(options?.maxTurns);
+  if (cap === null && softCap === null && maxTurns === null) {
+    return null;
+  }
+  const lines: string[] = ["[Tool Call Budget]"];
+  if (softCap !== null) {
+    lines.push(
+      `Soft warning threshold: ${softCap} tool calls (softMaxToolCalls=${softCap}). Start wrapping up once you reach ${softCap} tool calls.`,
+    );
+  }
+  if (cap !== null) {
+    lines.push(
+      `Hard limit: at most ${cap} tool calls total in this session (maxToolCalls=${cap}). Prioritize targeted reads/diffs and deliver your final verdict before reaching ${cap} tool calls.`,
+    );
+  }
+  if (maxTurns !== null) {
+    lines.push(
+      `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits triggers an abort (NO_APPROVE / budget exceeded).`,
+    );
+  }
+  return lines.join("\n");
 }
 
 export function appendToolCallBudgetSystemPrompt(
   systemPrompt: string | undefined,
   maxToolCalls: number | null | undefined,
+  options?: ToolCallBudgetOptions,
 ): string | undefined {
-  const guidance = formatToolCallBudgetGuidance(maxToolCalls);
+  const guidance = formatToolCallBudgetGuidance(maxToolCalls, options);
   if (!guidance) {
     return systemPrompt;
   }
@@ -254,11 +287,16 @@ const MAX_TRACKED_TURN_IDS_PER_AGENT = 100;
 
 interface ToolCallTrackerEntry {
   count: number;
+  turnCount: number;
   permissionCallsInCurrentTurn: number;
   unpromptedObservedJumpInCurrentTurn: number;
   seenRequestIds: Set<string>;
+  seenTurnIds: Set<string>;
   seenTurnCounts: Map<string, number>;
+  softLimitAudited: boolean;
   overBudgetAudited: boolean;
+  hardBreakerTriggered: boolean;
+  hardBreakerReason: string | null;
 }
 
 const toolCallTrackerByAgentId = new Map<string, ToolCallTrackerEntry>();
@@ -275,11 +313,16 @@ function getOrCreateToolCallTracker(agentId: string): ToolCallTrackerEntry {
     }
     tracker = {
       count: 0,
+      turnCount: 0,
       permissionCallsInCurrentTurn: 0,
       unpromptedObservedJumpInCurrentTurn: 0,
       seenRequestIds: new Set<string>(),
+      seenTurnIds: new Set<string>(),
       seenTurnCounts: new Map<string, number>(),
+      softLimitAudited: false,
       overBudgetAudited: false,
+      hardBreakerTriggered: false,
+      hardBreakerReason: null,
     };
     toolCallTrackerByAgentId.set(cleanAgentId, tracker);
   }
@@ -338,25 +381,37 @@ export function extractObservedToolCallCountFromSnapshot(snapshot: unknown): num
   return undefined;
 }
 
+export interface RecordObservedTurnToolCallsResult {
+  count: number;
+  turnCount: number;
+  exceeded: boolean;
+  softExceeded: boolean;
+  shouldAbort: boolean;
+  abortReason?: string;
+}
+
 /**
- * Reconciles timeline-observed tool calls on `agent.turn.after` so unprompted read-only or
- * `full-access` tool invocations carry forward across turns and emit an audit warning if over budget.
+ * Reconciles timeline-observed tool calls and turn counts on `agent.turn.after`.
+ * Emits a one-time soft warning at `softMaxToolCalls` and triggers a one-time hard breaker
+ * abort when `count > maxToolCalls` or `turnCount >= maxTurns`.
  */
 export function recordObservedTurnToolCalls(params: {
   agentId: string;
   turnId?: string | null;
   toolCallCount: number;
   maxToolCalls?: number | null;
+  softMaxToolCalls?: number | null;
+  maxTurns?: number | null;
   workspaceId?: string | null;
-  usageLedger?: UsageLedger;
-}): { count: number; exceeded: boolean } {
+  usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
+}): RecordObservedTurnToolCallsResult {
   const cleanAgentId = params.agentId.trim();
   const observedTurnCount =
     typeof params.toolCallCount === "number" && Number.isFinite(params.toolCallCount)
       ? Math.max(0, Math.trunc(params.toolCallCount))
       : 0;
   if (!cleanAgentId) {
-    return { count: 0, exceeded: false };
+    return { count: 0, turnCount: 0, exceeded: false, softExceeded: false, shouldAbort: false };
   }
   const tracker = getOrCreateToolCallTracker(cleanAgentId);
   const cleanTurnId = params.turnId?.trim() || "";
@@ -383,34 +438,100 @@ export function recordObservedTurnToolCalls(params: {
       tracker.seenTurnCounts.set(cleanTurnId, Math.max(observedTurnCount, alreadyAccounted));
     }
   }
+  if (cleanTurnId) {
+    if (!tracker.seenTurnIds.has(cleanTurnId)) {
+      if (tracker.seenTurnIds.size >= MAX_TRACKED_TURN_IDS_PER_AGENT) {
+        const oldestTurnId = tracker.seenTurnIds.values().next().value;
+        if (oldestTurnId !== undefined) {
+          tracker.seenTurnIds.delete(oldestTurnId);
+        }
+      }
+      tracker.seenTurnIds.add(cleanTurnId);
+      tracker.turnCount += 1;
+    }
+  } else {
+    tracker.turnCount += 1;
+  }
   tracker.permissionCallsInCurrentTurn = 0;
   tracker.unpromptedObservedJumpInCurrentTurn = 0;
 
-  const cap =
-    typeof params.maxToolCalls === "number" &&
-    Number.isFinite(params.maxToolCalls) &&
-    params.maxToolCalls > 0
-      ? Math.trunc(params.maxToolCalls)
-      : null;
-  const exceeded = cap !== null && tracker.count > cap;
-  if (exceeded && !tracker.overBudgetAudited) {
+  const cap = normalizePositiveBudgetInt(params.maxToolCalls);
+  const rawSoftCap = normalizePositiveBudgetInt(params.softMaxToolCalls);
+  const softCap = rawSoftCap !== null && (cap === null || rawSoftCap <= cap) ? rawSoftCap : null;
+  const maxTurns = normalizePositiveBudgetInt(params.maxTurns);
+
+  const softExceeded = softCap !== null && tracker.count >= softCap;
+  const toolHardExceeded = cap !== null && tracker.count > cap;
+  const turnHardExceeded = maxTurns !== null && tracker.turnCount >= maxTurns;
+  const exceeded = toolHardExceeded || turnHardExceeded;
+
+  if (softExceeded && !exceeded && !tracker.softLimitAudited && !tracker.hardBreakerTriggered) {
+    tracker.softLimitAudited = true;
+    recordGuardAudit(params.usageLedger, {
+      action: "bot.dispatch.readonly_blocked",
+      riskLevel: "medium",
+      agentId: cleanAgentId,
+      workspaceId: params.workspaceId ?? null,
+      summary: `Observed turn tool calls reached soft limit (${tracker.count}/${softCap}).`,
+      detail: JSON.stringify({
+        turnId: cleanTurnId || null,
+        count: tracker.count,
+        turnCount: tracker.turnCount,
+        softMaxToolCalls: softCap,
+        maxToolCalls: cap,
+        source: "turn_after_soft_limit",
+      }),
+    });
+  }
+
+  if (exceeded && !tracker.hardBreakerTriggered) {
+    // Mark synchronously before emitting audit / returning abort signal to prevent duplicate concurrent aborts.
+    tracker.hardBreakerTriggered = true;
     tracker.overBudgetAudited = true;
+    const triggers: string[] = [];
+    if (toolHardExceeded) {
+      triggers.push(`tool_calls ${tracker.count}/${cap}`);
+    }
+    if (turnHardExceeded) {
+      triggers.push(`turns ${tracker.turnCount}/${maxTurns}`);
+    }
+    const abortReason = `Hard breaker triggered (${triggers.join(", ")}). Review incomplete — NO_APPROVE / budget exceeded.`;
+    tracker.hardBreakerReason = abortReason;
     recordGuardAudit(params.usageLedger, {
       action: "bot.dispatch.readonly_blocked",
       riskLevel: "high",
       agentId: cleanAgentId,
       workspaceId: params.workspaceId ?? null,
-      summary: `Observed turn tool calls exceeded budget (${tracker.count}/${cap} max tool calls).`,
+      summary: abortReason,
       detail: JSON.stringify({
         turnId: cleanTurnId || null,
         count: tracker.count,
+        turnCount: tracker.turnCount,
+        softMaxToolCalls: softCap,
         maxToolCalls: cap,
-        source: "turn_after_timeline",
+        maxTurns,
+        toolHardExceeded,
+        turnHardExceeded,
+        source: "turn_after_hard_breaker",
       }),
     });
+    return {
+      count: tracker.count,
+      turnCount: tracker.turnCount,
+      exceeded: true,
+      softExceeded,
+      shouldAbort: true,
+      abortReason,
+    };
   }
 
-  return { count: tracker.count, exceeded };
+  return {
+    count: tracker.count,
+    turnCount: tracker.turnCount,
+    exceeded,
+    softExceeded,
+    shouldAbort: false,
+  };
 }
 
 function formatRepoGuidanceBlock(repoConfig: RepoTeamCollabConfig | null): string | null {
@@ -555,7 +676,10 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
         "[Read-Only Dispatch Guard]\nThis session is strictly read-only. File writes, edits, patches, deletions, redirections, and mutating shell commands are blocked.",
       );
     }
-    const budgetBlock = formatToolCallBudgetGuidance(routingMeta?.maxToolCalls);
+    const budgetBlock = formatToolCallBudgetGuidance(routingMeta?.maxToolCalls, {
+      softMaxToolCalls: routingMeta?.softMaxToolCalls,
+      maxTurns: routingMeta?.maxTurns,
+    });
     if (budgetBlock) {
       guidanceBlocks.push(budgetBlock);
     }
@@ -983,6 +1107,7 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
   const metaRouting = parseAgentRoutingMetadata(effectiveMeta);
   const registryRouting = agentId ? modelRouter.getActiveRouting(agentId) : null;
   const effectiveMaxToolCalls = metaRouting?.maxToolCalls ?? registryRouting?.maxToolCalls;
+  const effectiveMaxTurns = metaRouting?.maxTurns ?? registryRouting?.maxTurns;
   const isReadonly =
     metaRouting?.readonly === true ||
     registryRouting?.readonly === true ||
@@ -1035,37 +1160,59 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
 
   if (
     agentId &&
-    typeof effectiveMaxToolCalls === "number" &&
-    Number.isFinite(effectiveMaxToolCalls) &&
-    effectiveMaxToolCalls > 0
+    ((typeof effectiveMaxToolCalls === "number" &&
+      Number.isFinite(effectiveMaxToolCalls) &&
+      effectiveMaxToolCalls > 0) ||
+      (typeof effectiveMaxTurns === "number" &&
+        Number.isFinite(effectiveMaxTurns) &&
+        effectiveMaxTurns > 0))
   ) {
-    const cap = Math.trunc(effectiveMaxToolCalls);
     const tracker = getOrCreateToolCallTracker(agentId);
-    const observed =
-      typeof params.observedToolCallCount === "number" &&
-      Number.isFinite(params.observedToolCallCount)
-        ? Math.max(0, Math.trunc(params.observedToolCallCount))
-        : 0;
-    const baselineCount = Math.max(tracker.count, observed);
-    const reqId = req?.id?.trim() || "";
-    const alreadySeen = Boolean(reqId && tracker.seenRequestIds.has(reqId));
-    if (!alreadySeen) {
-      if (baselineCount >= cap) {
-        tracker.overBudgetAudited = true;
-        return deny(
-          `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final verdict now.`,
-          JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap }),
-        );
-      }
-      const jump = Math.max(0, baselineCount - tracker.count);
-      tracker.unpromptedObservedJumpInCurrentTurn += jump;
-      tracker.count = baselineCount + 1;
-      tracker.permissionCallsInCurrentTurn += 1;
-      if (reqId) {
-        if (tracker.seenRequestIds.size >= 1000) {
-          tracker.seenRequestIds.clear();
+    if (tracker.hardBreakerTriggered) {
+      return deny(
+        tracker.hardBreakerReason ??
+          "Hard breaker already triggered for this session (NO_APPROVE / budget exceeded). Stop invoking tools.",
+        JSON.stringify({
+          toolName,
+          count: tracker.count,
+          turnCount: tracker.turnCount,
+          maxToolCalls: effectiveMaxToolCalls ?? null,
+          maxTurns: effectiveMaxTurns ?? null,
+        }),
+      );
+    }
+    if (
+      typeof effectiveMaxToolCalls === "number" &&
+      Number.isFinite(effectiveMaxToolCalls) &&
+      effectiveMaxToolCalls > 0
+    ) {
+      const cap = Math.trunc(effectiveMaxToolCalls);
+      const observed =
+        typeof params.observedToolCallCount === "number" &&
+        Number.isFinite(params.observedToolCallCount)
+          ? Math.max(0, Math.trunc(params.observedToolCallCount))
+          : 0;
+      const baselineCount = Math.max(tracker.count, observed);
+      const reqId = req?.id?.trim() || "";
+      const alreadySeen = Boolean(reqId && tracker.seenRequestIds.has(reqId));
+      if (!alreadySeen) {
+        if (baselineCount >= cap) {
+          tracker.overBudgetAudited = true;
+          return deny(
+            `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`,
+            JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap }),
+          );
         }
-        tracker.seenRequestIds.add(reqId);
+        const jump = Math.max(0, baselineCount - tracker.count);
+        tracker.unpromptedObservedJumpInCurrentTurn += jump;
+        tracker.count = baselineCount + 1;
+        tracker.permissionCallsInCurrentTurn += 1;
+        if (reqId) {
+          if (tracker.seenRequestIds.size >= 1000) {
+            tracker.seenRequestIds.clear();
+          }
+          tracker.seenRequestIds.add(reqId);
+        }
       }
     }
   }

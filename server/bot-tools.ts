@@ -42,6 +42,7 @@ import {
   resolveDefaultFirstByteTimeoutSec,
   resolveEffectiveTimeZone,
   resolveEvolutionProposalRelPath,
+  ReviewModeSchema,
   RoutingCapabilityRequirementSchema,
   RoutingEscalationModeSchema,
   RoutingRiskLevelSchema,
@@ -669,6 +670,10 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             systemPrompt,
             routeRes.decision.maxToolCalls,
+            {
+              softMaxToolCalls: routeRes.decision.softMaxToolCalls,
+              maxTurns: routeRes.decision.maxTurns,
+            },
           );
 
           let created: { id: string } | null = null;
@@ -1841,6 +1846,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         leaf: z.boolean().optional(),
         lazyToolConfig: z.string().max(256).optional(),
         requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
+        reviewMode: ReviewModeSchema.optional(),
         taskId: BotTaskIdSchema.optional(),
         taskTitle: z.string().trim().min(1).max(160).optional(),
         notifyOnComplete: z.boolean().default(true),
@@ -2097,6 +2103,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               leaf: input.leaf,
               lazyToolConfig: input.lazyToolConfig,
               requiredCaps: input.requiredCaps,
+              reviewMode: input.reviewMode ?? null,
               fallbackDefaultProvider: fallbackBotProvider,
               ...(hop > 0
                 ? {
@@ -2254,6 +2261,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             input.systemPrompt,
             routingDecision?.maxToolCalls,
+            {
+              softMaxToolCalls: routingDecision?.softMaxToolCalls,
+              maxTurns: routingDecision?.maxTurns,
+            },
           );
           botTaskService?.beginPluginDispatchCreate(input.workspaceId);
           try {

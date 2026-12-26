@@ -7157,6 +7157,10 @@ export class BotRuntime {
         const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
           cleanSystemPrompt || undefined,
           routeRes.decision.maxToolCalls,
+          {
+            softMaxToolCalls: routeRes.decision.softMaxToolCalls,
+            maxTurns: routeRes.decision.maxTurns,
+          },
         );
 
         let created: { id: string } | null = null;

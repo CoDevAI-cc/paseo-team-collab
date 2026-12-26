@@ -108,7 +108,15 @@ function clonePreset(id: string, preset: RoutingPreset): RoutingPreset {
     requiredCaps: [...(preset.requiredCaps ?? [])],
     heterogeneous: Boolean(preset.heterogeneous),
     firstByteTimeoutSec: preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(id),
+    ...(preset.softMaxToolCalls !== undefined ? { softMaxToolCalls: preset.softMaxToolCalls } : {}),
     ...(preset.maxToolCalls !== undefined ? { maxToolCalls: preset.maxToolCalls } : {}),
+    ...(preset.incrementalSoftMaxToolCalls !== undefined
+      ? { incrementalSoftMaxToolCalls: preset.incrementalSoftMaxToolCalls }
+      : {}),
+    ...(preset.incrementalMaxToolCalls !== undefined
+      ? { incrementalMaxToolCalls: preset.incrementalMaxToolCalls }
+      : {}),
+    ...(preset.maxTurns !== undefined ? { maxTurns: preset.maxTurns } : {}),
     ...(preset.stepDownOnPlanApprove !== undefined
       ? { stepDownOnPlanApprove: preset.stepDownOnPlanApprove }
       : {}),
@@ -1048,7 +1056,17 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
         requiredCaps: [...preset.requiredCaps],
         heterogeneous: Boolean(preset.heterogeneous),
         firstByteTimeoutSec: parsedTimeout,
+        ...(preset.softMaxToolCalls !== undefined
+          ? { softMaxToolCalls: preset.softMaxToolCalls }
+          : {}),
         ...(parsedMaxToolCalls !== undefined ? { maxToolCalls: parsedMaxToolCalls } : {}),
+        ...(preset.incrementalSoftMaxToolCalls !== undefined
+          ? { incrementalSoftMaxToolCalls: preset.incrementalSoftMaxToolCalls }
+          : {}),
+        ...(preset.incrementalMaxToolCalls !== undefined
+          ? { incrementalMaxToolCalls: preset.incrementalMaxToolCalls }
+          : {}),
+        ...(preset.maxTurns !== undefined ? { maxTurns: preset.maxTurns } : {}),
         ...(stepDownOnPlanApprove ? { stepDownOnPlanApprove } : {}),
       };
     });

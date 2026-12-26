@@ -1685,7 +1685,24 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     if (reviewRes.ok) {
       expect(reviewRes.decision.actualProvider).toBe("pi/custom/glm-5.4");
       expect(reviewRes.firstByteTimeoutSec).toBe(45);
-      expect(reviewRes.decision.maxToolCalls).toBe(25);
+      expect(reviewRes.decision.softMaxToolCalls).toBe(35);
+      expect(reviewRes.decision.maxToolCalls).toBe(50);
+      expect(reviewRes.decision.maxTurns).toBe(40);
+    }
+
+    const incReviewRes = await router.resolve({
+      bot,
+      paseo: multiPaseo,
+      profile: "review",
+      reviewMode: "incremental",
+      producerProvider: "antigravity/gemini-4-hydrogen",
+    });
+    expect(incReviewRes.ok).toBe(true);
+    if (incReviewRes.ok) {
+      expect(incReviewRes.decision.reviewMode).toBe("incremental");
+      expect(incReviewRes.decision.softMaxToolCalls).toBe(15);
+      expect(incReviewRes.decision.maxToolCalls).toBe(25);
+      expect(incReviewRes.decision.maxTurns).toBe(40);
     }
 
     // 2. Plan ultimate fallback allows orchestrator-neon only when other candidates are unavailable
@@ -1820,7 +1837,9 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     expect(r2.isError).toBeUndefined();
     expect(r3.isError).toBeUndefined();
     expect(createdAgents[0]?.provider).toBe("pi/custom/glm-5.4");
-    expect(createdAgents[0]?.systemPrompt).toContain("maxToolCalls=25");
+    expect(createdAgents[0]?.systemPrompt).toContain("softMaxToolCalls=35");
+    expect(createdAgents[0]?.systemPrompt).toContain("maxToolCalls=50");
+    expect(createdAgents[0]?.systemPrompt).toContain("maxTurns=40");
     expect(createdAgents[1]?.provider).toBe("pi/custom/glm-5.4");
     expect(createdAgents[2]?.provider).toBe("antigravity/gemini-4-neon");
     expect(failover.getInFlightCount("pi")).toBe(2);
@@ -1891,10 +1910,12 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       modelRouter: router,
       usageLedger,
     });
-    expect(openGuardRes?.appendSystemPrompt?.join("\n")).toContain("maxToolCalls=25");
+    expect(openGuardRes?.appendSystemPrompt?.join("\n")).toContain("softMaxToolCalls=35");
+    expect(openGuardRes?.appendSystemPrompt?.join("\n")).toContain("maxToolCalls=50");
+    expect(openGuardRes?.appendSystemPrompt?.join("\n")).toContain("maxTurns=40");
 
     clearDispatchToolCallBudget("ag_budget_1");
-    for (let i = 1; i <= 25; i += 1) {
+    for (let i = 1; i <= 50; i += 1) {
       const decision = evaluateReadonlyDispatchPermissionGuard({
         payload: {
           agent: { id: "ag_budget_1", workspaceId: "ws_1", metadata: {} },
@@ -1909,14 +1930,15 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
     const overLimitDecision = evaluateReadonlyDispatchPermissionGuard({
       payload: {
         agent: { id: "ag_budget_1", workspaceId: "ws_1", metadata: {} },
-        request: { id: "req_26", kind: "read", name: "read_file" },
+        request: { id: "req_51", kind: "read", name: "read_file" },
       } as never,
       modelRouter: router,
       usageLedger,
       agentMetadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(reviewRoutingMeta) },
     });
     expect(overLimitDecision?.type).toBe("deny");
-    expect(overLimitDecision?.message).toContain("25/25");
+    expect(overLimitDecision?.message).toContain("50/50");
+    expect(overLimitDecision?.message).toContain("NO_APPROVE");
     clearDispatchToolCallBudget("ag_budget_1");
 
     failover.dispose();

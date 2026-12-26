@@ -49,6 +49,10 @@ export const ROUTING_CATALOG_SOURCES = ["auto", "manual"] as const;
 export const RoutingCatalogSourceSchema = z.enum(ROUTING_CATALOG_SOURCES);
 export type RoutingCatalogSource = z.infer<typeof RoutingCatalogSourceSchema>;
 
+export const REVIEW_MODES = ["full", "incremental"] as const;
+export const ReviewModeSchema = z.enum(REVIEW_MODES);
+export type ReviewMode = z.infer<typeof ReviewModeSchema>;
+
 export const ROUTING_CANDIDATE_SOURCES = [
   "explicit",
   "tier_match",
@@ -250,7 +254,11 @@ export const RoutingPresetSchema = z
       .default(() => []),
     heterogeneous: z.boolean().catch(false).default(false),
     firstByteTimeoutSec: z.number().int().min(5).max(600).optional().catch(undefined),
+    softMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
     maxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+    incrementalSoftMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+    incrementalMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+    maxTurns: z.number().int().min(1).max(500).optional().catch(undefined),
     stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
   })
   .overwrite((preset) => normalizeRoutingPresetDefaults(preset));
@@ -262,12 +270,40 @@ function normalizeRoutingPresetDefaults(preset: RoutingPreset): RoutingPreset {
     preset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(preset.id);
   const maxToolCalls =
     preset.maxToolCalls !== undefined ? preset.maxToolCalls : defaultPreset?.maxToolCalls;
+  let candidateSoft: number | undefined;
+  if (preset.softMaxToolCalls !== undefined) {
+    candidateSoft = preset.softMaxToolCalls;
+  } else if (
+    defaultPreset?.softMaxToolCalls !== undefined &&
+    (maxToolCalls === undefined || defaultPreset.softMaxToolCalls <= maxToolCalls)
+  ) {
+    candidateSoft = defaultPreset.softMaxToolCalls;
+  }
+  const incrementalMaxToolCalls =
+    preset.incrementalMaxToolCalls !== undefined
+      ? preset.incrementalMaxToolCalls
+      : defaultPreset?.incrementalMaxToolCalls;
+  let incrementalSoftMaxToolCalls: number | undefined;
+  if (preset.incrementalSoftMaxToolCalls !== undefined) {
+    incrementalSoftMaxToolCalls = preset.incrementalSoftMaxToolCalls;
+  } else if (
+    defaultPreset?.incrementalSoftMaxToolCalls !== undefined &&
+    (incrementalMaxToolCalls === undefined ||
+      defaultPreset.incrementalSoftMaxToolCalls <= incrementalMaxToolCalls)
+  ) {
+    incrementalSoftMaxToolCalls = defaultPreset.incrementalSoftMaxToolCalls;
+  }
+  const maxTurns = preset.maxTurns !== undefined ? preset.maxTurns : defaultPreset?.maxTurns;
 
   return {
     ...preset,
     loadBalanceMode: preset.loadBalanceMode ?? "priority",
     firstByteTimeoutSec,
+    ...(candidateSoft !== undefined ? { softMaxToolCalls: candidateSoft } : {}),
     ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+    ...(incrementalSoftMaxToolCalls !== undefined ? { incrementalSoftMaxToolCalls } : {}),
+    ...(incrementalMaxToolCalls !== undefined ? { incrementalMaxToolCalls } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
   };
 }
 
@@ -318,7 +354,11 @@ export function cloneDefaultRoutingPresets(): Record<string, RoutingPreset> {
       requiredCaps: [],
       heterogeneous: true,
       firstByteTimeoutSec: 45,
-      maxToolCalls: 25,
+      softMaxToolCalls: 35,
+      maxToolCalls: 50,
+      incrementalSoftMaxToolCalls: 15,
+      incrementalMaxToolCalls: 25,
+      maxTurns: 40,
     },
     impl: {
       id: "impl",
@@ -480,7 +520,11 @@ export const BotRoutingPresetOverrideSchema = z.object({
   requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional().catch(undefined),
   heterogeneous: z.boolean().optional().catch(undefined),
   firstByteTimeoutSec: z.number().int().min(5).max(600).optional().catch(undefined),
+  softMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
   maxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+  incrementalSoftMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+  incrementalMaxToolCalls: z.number().int().min(1).max(500).optional().catch(undefined),
+  maxTurns: z.number().int().min(1).max(500).optional().catch(undefined),
   stepDownOnPlanApprove: z.string().trim().min(1).max(64).optional().catch(undefined),
 });
 export type BotRoutingPresetOverride = z.infer<typeof BotRoutingPresetOverrideSchema>;
@@ -528,7 +572,12 @@ export const AgentRoutingMetadataSchema = z.object({
   relayFromThreadId: z.string().trim().min(1).max(160).optional(),
   failoverHops: z.number().int().min(0).max(4).optional(),
   firstByteTimeoutSec: z.number().int().min(5).max(600).optional(),
+  softMaxToolCalls: z.number().int().min(1).max(500).optional(),
   maxToolCalls: z.number().int().min(1).max(500).optional(),
+  incrementalSoftMaxToolCalls: z.number().int().min(1).max(500).optional(),
+  incrementalMaxToolCalls: z.number().int().min(1).max(500).optional(),
+  maxTurns: z.number().int().min(1).max(500).optional(),
+  reviewMode: ReviewModeSchema.optional(),
   escalationMode: RoutingEscalationModeSchema.optional(),
   escalationSource: z.string().trim().min(1).max(64).optional(),
   switchedFromProvider: z.string().trim().min(1).max(160).optional(),

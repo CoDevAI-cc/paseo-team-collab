@@ -221,16 +221,16 @@
 
 预设匹配优先级为：`显式 profile > triggerSource > bot.routingPolicy.defaultPresetId > impl`。在 `manual` / `delegation` 线程且 `hop === 0`、Bot 未设置 `routingPolicy.defaultPresetId` 时，优先保留 Bot 显式配置的 `provider`/`model`，仅在 `hop > 0` 故障转移或定时/后台触发时走预设路由。当 `risk === "high"` 或 `targetPaths` 命中仓库 `highRiskPaths` 且开启 `triggerRules.highRiskBumpOneTier` 时，路由档位自动上调一级（封顶 `max`）。
 
-| 预设 ID       | 档位       | 默认 `loadBalanceMode` | 只读（RO） | 叶节点隔离（Leaf） | 异构审查（Hetero） | 默认 `stepDownOnPlanApprove`   |
-| :------------ | :--------- | :--------------------- | :--------- | :----------------- | :----------------- | :----------------------------- |
-| `coordinator` | `standard` | `priority`             | 否         | 否                 | 否                 | —                              |
-| `plan`        | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                         |
-| `architect`   | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                         |
-| `review`      | `review`   | `overflow`             | 是         | 是                 | 是                 | —（`45s`，`maxToolCalls: 25`） |
-| `impl`        | `standard` | `overflow`             | 否         | 是                 | 否                 | —                              |
-| `scout`       | `fast`     | `least_loaded`         | 是         | 是                 | 否                 | —                              |
-| `scheduled`   | `fast`     | `least_loaded`         | 否         | 是                 | 否                 | —                              |
-| `peak`        | `max`      | `priority`             | 否         | 是                 | 否                 | —                              |
+| 预设 ID       | 档位       | 默认 `loadBalanceMode` | 只读（RO） | 叶节点隔离（Leaf） | 异构审查（Hetero） | 默认 `stepDownOnPlanApprove`                                   |
+| :------------ | :--------- | :--------------------- | :--------- | :----------------- | :----------------- | :------------------------------------------------------------- |
+| `coordinator` | `standard` | `priority`             | 否         | 否                 | 否                 | —                                                              |
+| `plan`        | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                                                         |
+| `architect`   | `plan`     | `priority`             | 否         | 是                 | 否                 | `impl`                                                         |
+| `review`      | `review`   | `overflow`             | 是         | 是                 | 是                 | —（`45s`，`soft 35 / hard 50`，`inc 15 / 25`，`maxTurns: 40`） |
+| `impl`        | `standard` | `overflow`             | 否         | 是                 | 否                 | —                                                              |
+| `scout`       | `fast`     | `least_loaded`         | 是         | 是                 | 否                 | —                                                              |
+| `scheduled`   | `fast`     | `least_loaded`         | 否         | 是                 | 否                 | —                                                              |
+| `peak`        | `max`      | `priority`             | 否         | 是                 | 否                 | —                                                              |
 
 存量旧配置中缺省 `loadBalanceMode` 的预设继续按 `"priority"` 解析，已保存的自定义模型名与 `providerConcurrencyLimits` 原样保留，不做静默替换重写。
 
@@ -253,7 +253,7 @@
 ### 9.5 Scheme B 叶节点防嵌套与只读守卫顺序
 
 - **叶节点防嵌套**：内置预设默认 `leaf: true`，写入 `TEAM_COLLAB_DISPATCH_LEAF=1`，在 `agent.open.before` 剥离嵌套派发工具并拦截 `bot_dispatch_agent` 调用（记录 `bot.dispatch.leaf_blocked`）。`LAZY_TOOL_CONFIG` 仅放行安全相对路径，拒绝 `..`、前导斜杠、控制字符与 shell 元字符。
-- **权限守卫顺序与 `maxToolCalls` 拦截边界**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。当预设配置 `maxToolCalls`（`review` 默认 `25`）时，预算控制由三部分组成：(1) 创建与 `agent.open.before` 注入 `[Tool Call Budget]` system prompt 硬约束；(2) `agent.permission.before` 汇总已拦截次数、宿主快照 `sessionMetrics`（`Tool calls`）与历史回合 timeline 计数并在超限时拦截；(3) `agent.turn.after` 从 timeline 累计本回合真实 `tool_call` 数并在超限时记录 `bot.dispatch.readonly_blocked` 告警。由于 `@getpaseo/plugin` 宿主 SDK 不提供逐工具 `agent.tool.before` 事件，对 `full-access` 或免审批只读工具（不触发 `agent.permission.before`），插件无法在单回合中途强行中断，依赖 prompt 约束与回合结束后累计计数审计/拦截后续回合。
+- **权限守卫顺序与 `maxToolCalls` / `maxTurns` 硬熔断**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。默认 `review` 预设采用分档预算（`softMaxToolCalls: 35`、`maxToolCalls: 50`、`incrementalSoftMaxToolCalls: 15`、`incrementalMaxToolCalls: 25`、`maxTurns: 40`）；调用 `bot_dispatch_agent` 时传 `reviewMode: "incremental"` 自动选用增量档。预算控制由三部分组成：(1) 创建与 `agent.open.before` 注入 `[Tool Call Budget]` system prompt 约束；(2) `agent.permission.before` 汇总已拦截次数、宿主快照 `sessionMetrics`（`Tool calls`）与历史回合计数并在超限或已熔断时立即拒绝；(3) `agent.turn.after` 按 `turnId` 去重累计工具数与轮次，达软阈值写一次 `turn_after_soft_limit` 审计，超 `maxToolCalls` 或达 `maxTurns` 时写一次 `turn_after_hard_breaker` 审计、调用宿主 `stop` / `cancel`（回退 `archive`）终止会话，并将派发记录置为 `aborted`（附 `NO_APPROVE / budget exceeded` 原因，严禁视为 APPROVE）。由于 `@getpaseo/plugin` 不提供逐工具 `agent.tool.before` 事件，免审批只读或 `full-access` 工具在单回合内无法中途阻断，会在本回合结束时触发硬熔断。
 
 ### 9.6 11 类路由与派发守卫审计事件
 
