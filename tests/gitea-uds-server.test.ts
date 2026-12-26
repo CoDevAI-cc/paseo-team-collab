@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -1909,6 +1910,489 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(roRes.code).toBe("APPROVAL_EXPIRED");
       expect(roRes.approvalUrl).toBeUndefined();
       expect(roRes.message).not.toContain("eka_pend_to_expire");
+    }
+  });
+
+  it("prioritizes target repo active/pending/status over unrelated repo narrow active lease and disambiguates approvalIds", async () => {
+    let nowMs = Date.parse("2026-12-26T05:00:00.000Z");
+    let repoBPostCount = 0;
+    let totalPostCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        totalPostCount += 1;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        const slugs = body.repo_slugs as string[];
+        if (slugs[0] === "aimeeting/core-vue") {
+          return jsonResponse({
+            status: "active",
+            lease_id: "ekl_core_vue_narrow",
+            approval_id: "eka_core_vue_old",
+            redeem_token: "rt_core_vue_narrow",
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            repo_scopes: ["aimeeting/core-vue"],
+          });
+        }
+        if (slugs[0] === "codevai/codevai-hub") {
+          repoBPostCount += 1;
+          if (repoBPostCount === 1) {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_110e7691",
+                lease_id: "ekl_110e7691",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (repoBPostCount === 2) {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_hub_reopened_new",
+                lease_id: "ekl_hub_reopened_new",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          return jsonResponse({
+            status: "active",
+            lease_id: "ekl_hub_active",
+            approval_id: "eka_hub_active",
+            redeem_token: "rt_hub_active",
+            expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+            repo_scopes: ["codevai/codevai-hub"],
+          });
+        }
+      }
+      if (urlStr.endsWith("/ekl_hub_active/redeem") && init?.method === "POST") {
+        return jsonResponse({
+          username: "alice-gitea",
+          token: "pat_codevai_hub_ok",
+          expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+        });
+      }
+      if (init?.method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    // Repo A (aimeeting/core-vue) has a narrow active lease
+    await broker.resolveGitLease({
+      botId: "workspace:ws_core_vue",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["aimeeting/core-vue"],
+      purpose: "agent.open.before",
+    });
+    // Repo B (codevai/codevai-hub) has a live unexpired pending approval eka_110e7691
+    await broker.resolveGitLease({
+      botId: "workspace:ws_codevai_hub",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["codevai/codevai-hub"],
+      purpose: "agent.open.before",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        getHostId: () => "host-m4",
+        now: () => nowMs,
+        pid: 71726,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_multi_repo",
+      workspaceId: "ws_codevai_hub",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getSessionByAgentId: (id) => uds.getSessionByAgentId(id),
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+
+    // 1. Repo A narrow active + Repo B unexpired pending -> returns Repo B LEASE_PENDING_APPROVAL
+    //    with Repo B approvalId (never shadowed by Repo A REPO_SCOPE_DENIED)
+    const udsPendingRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "codevai/codevai-hub",
+    });
+    expect(udsPendingRes.ok).toBe(false);
+    if (!udsPendingRes.ok) {
+      expect(udsPendingRes.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(udsPendingRes.approvalUrl).toBe(
+        `${HUB_URL}/#/team-bots/approvals?approvalId=eka_110e7691`,
+      );
+      expect(udsPendingRes.message).toContain("codevai/codevai-hub");
+      expect(udsPendingRes.message).toContain("eka_110e7691");
+      expect(udsPendingRes.message).not.toContain("REPO_SCOPE_DENIED");
+      expect(udsPendingRes.message).not.toContain("eka_core_vue_old");
+    }
+
+    const verifierPendingRes = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_codevai_hub",
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      command: "git fetch https://git.ezcloud.cc/codevai/codevai-hub.git",
+      agentId: "ag_multi_repo",
+    });
+    expect(verifierPendingRes.ok).toBe(false);
+    if (!verifierPendingRes.ok) {
+      expect(verifierPendingRes.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(verifierPendingRes.message).toContain("eka_110e7691");
+      expect(verifierPendingRes.message).not.toContain("REPO_SCOPE_DENIED");
+    }
+
+    // 2. Repo A narrow active + Repo B expired pending -> triggers fresh approval for Repo B
+    //    and clearly distinguishes Repo A old approvalId/scope from Repo B new approvalId
+    nowMs += 305_000;
+    const udsReopenRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "codevai/codevai-hub",
+    });
+    expect(udsReopenRes.ok).toBe(false);
+    if (!udsReopenRes.ok) {
+      expect(udsReopenRes.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(udsReopenRes.approvalUrl).toBe(
+        `${HUB_URL}/#/team-bots/approvals?approvalId=eka_hub_reopened_new`,
+      );
+      expect(udsReopenRes.approvalUrl).not.toContain("eka_core_vue_old");
+      expect(udsReopenRes.message).toContain("aimeeting/core-vue");
+      expect(udsReopenRes.message).toContain("旧租约审批单：eka_core_vue_old");
+      expect(udsReopenRes.message).toContain(
+        "本次新申请（codevai/codevai-hub）审批单：eka_hub_reopened_new",
+      );
+    }
+
+    // 3. Repo A narrow active + completely uncovered Repo C (no lease/status) -> REPO_SCOPE_DENIED
+    //    with NO approvalUrl pointing to Repo A's old approvalId and NO extra Hub POST
+    const postsBeforeUncovered = totalPostCount;
+    const uncoveredRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "codevai/uncovered-repo",
+    });
+    expect(totalPostCount).toBe(postsBeforeUncovered);
+    expect(uncoveredRes.ok).toBe(false);
+    if (!uncoveredRes.ok) {
+      expect(uncoveredRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(uncoveredRes.approvalUrl).toBeUndefined();
+      expect(uncoveredRes.message).toContain("codevai/uncovered-repo");
+      expect(uncoveredRes.message).toContain("aimeeting/core-vue");
+      expect(uncoveredRes.message).toContain("旧租约审批单：eka_core_vue_old");
+      expect(uncoveredRes.message).not.toContain("approvalId=eka_core_vue_old");
+    }
+
+    // 4. Repo A narrow active + Repo B active -> matches and redeems Repo B cleanly without REPO_SCOPE_DENIED
+    nowMs += 305_000; // expire eka_hub_reopened_new so next resolve gets active ekl_hub_active
+    const activeB = await broker.resolveGitLease({
+      botId: "workspace:ws_codevai_hub",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["codevai/codevai-hub"],
+      purpose: "agent.open.before",
+    });
+    expect(activeB).toMatchObject({ status: "active", leaseId: "ekl_hub_active" });
+
+    const udsActiveRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "codevai/codevai-hub",
+    });
+    expect(udsActiveRes).toMatchObject({
+      ok: true,
+      username: "alice-gitea",
+      token: "pat_codevai_hub_ok",
+    });
+
+    const verifierActiveRes = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_codevai_hub",
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      command: "git fetch https://git.ezcloud.cc/codevai/codevai-hub.git",
+      agentId: "ag_multi_repo",
+    });
+    expect(verifierActiveRes).toEqual({
+      ok: true,
+      leaseId: "ekl_hub_active",
+      leaseMemberUserId: 101,
+    });
+  });
+
+  it("returns REPO_SCOPE_DENIED without stale approvalUrl for ungranted repo after Hub partial grant", async () => {
+    const nowMs = Date.parse("2026-12-26T06:00:00.000Z");
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+        // Requested ["a/one", "b/two"], Hub grants only ["a/one"]
+        return jsonResponse({
+          status: "active",
+          lease_id: "ekl_partial_uds_a",
+          approval_id: "eka_partial_uds_a",
+          redeem_token: "rt_partial_uds_a",
+          expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+          repo_scopes: ["a/one"],
+        });
+      }
+      if (init?.method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    const granted = await broker.resolveGitLease({
+      botId: "workspace:ws_partial_uds",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["a/one", "b/two"],
+      purpose: "agent.open.before",
+    });
+    expect(granted).toMatchObject({
+      status: "active",
+      leaseId: "ekl_partial_uds_a",
+      repoScopes: ["a/one"],
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        getHostId: () => "host-m4",
+        now: () => nowMs,
+        pid: 71727,
+      }),
+    );
+    const socketPath = await uds.start();
+    const { ipcToken } = uds.registerSession({
+      agentId: "ag_partial_uds",
+      workspaceId: "ws_partial_uds",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+
+    const deniedRes = await sendUdsRequest(socketPath, {
+      ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "b/two",
+    });
+    expect(deniedRes.ok).toBe(false);
+    if (!deniedRes.ok) {
+      expect(deniedRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(deniedRes.approvalUrl).toBeUndefined();
+      expect(deniedRes.message).toContain("b/two");
+      expect(deniedRes.message).toContain("a/one");
+      expect(deniedRes.message).toContain("旧租约审批单：eka_partial_uds_a");
+      expect(deniedRes.message).not.toContain("approvalId=eka_partial_uds_a");
+    }
+  });
+
+  it("safely cleans up dead-PID git-cred sockets on startup without touching live/EPERM/symlink/non-socket/fallback entries", async () => {
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+      }),
+    );
+
+    const runDir = path.join(tmpDataDir, "run");
+    fs.mkdirSync(runDir, { mode: 0o700 });
+
+    const dummyServers: net.Server[] = [];
+    const bindDummySocket = async (sockPath: string): Promise<void> => {
+      const srv = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        srv.once("error", reject);
+        srv.once("listening", () => {
+          srv.off("error", reject);
+          resolve();
+        });
+        srv.listen(sockPath);
+      });
+      dummyServers.push(srv);
+    };
+
+    const deadPid1 = 999_991;
+    const deadPid2 = 999_992;
+    const liveOtherPid = 888_881;
+    const epermPid = 777_771;
+    const deadSymlinkPid = 999_993;
+    const deadRegularFilePid = 999_994;
+    const serverPid = 666_661;
+
+    const deadSock1 = path.join(runDir, `git-cred-${deadPid1}.sock`);
+    const deadSock2 = path.join(runDir, `git-cred-${deadPid2}.sock`);
+    const liveSelfSock = path.join(runDir, `git-cred-${process.pid}.sock`);
+    const liveOtherSock = path.join(runDir, `git-cred-${liveOtherPid}.sock`);
+    const epermSock = path.join(runDir, `git-cred-${epermPid}.sock`);
+    const symlinkTargetSock = path.join(runDir, "other-target.sock");
+    const symlinkDeadSock = path.join(runDir, `git-cred-${deadSymlinkPid}.sock`);
+    const regularFileDead = path.join(runDir, `git-cred-${deadRegularFilePid}.sock`);
+    const unmatchedSock = path.join(runDir, "custom-999995.sock");
+    const leadingZeroSock = path.join(runDir, "git-cred-099996.sock");
+
+    const origKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(((
+      pid: number,
+      signal?: string | number,
+    ) => {
+      if (signal === 0) {
+        if (
+          pid === deadPid1 ||
+          pid === deadPid2 ||
+          pid === deadSymlinkPid ||
+          pid === deadRegularFilePid
+        ) {
+          throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+        }
+        if (pid === epermPid) {
+          throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+        }
+        if (pid === liveOtherPid || pid === process.pid) {
+          return true;
+        }
+      }
+      return origKill(pid, signal as NodeJS.Signals | number | undefined);
+    }) as typeof process.kill);
+
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    try {
+      await bindDummySocket(deadSock1);
+      await bindDummySocket(deadSock2);
+      await bindDummySocket(liveSelfSock);
+      await bindDummySocket(liveOtherSock);
+      await bindDummySocket(epermSock);
+      await bindDummySocket(symlinkTargetSock);
+      await bindDummySocket(unmatchedSock);
+      await bindDummySocket(leadingZeroSock);
+      fs.symlinkSync(symlinkTargetSock, symlinkDeadSock);
+      fs.writeFileSync(regularFileDead, "not-a-socket", "utf8");
+
+      const uds = trackServer(
+        new GiteaUdsServer({
+          dataDir: tmpDataDir,
+          hubLeaseBroker: broker,
+          getRoster: () => DEFAULT_ROSTER,
+          pid: serverPid,
+        }),
+      );
+      await uds.start();
+
+      // Dead-PID normal sockets are removed
+      expect(fs.existsSync(deadSock1)).toBe(false);
+      expect(fs.existsSync(deadSock2)).toBe(false);
+
+      // Live PID (self and other), EPERM, symlink, regular file, and non-matching names are preserved
+      expect(fs.existsSync(liveSelfSock)).toBe(true);
+      expect(fs.existsSync(liveOtherSock)).toBe(true);
+      expect(fs.existsSync(epermSock)).toBe(true);
+      expect(fs.lstatSync(symlinkDeadSock).isSymbolicLink()).toBe(true);
+      expect(fs.existsSync(symlinkTargetSock)).toBe(true);
+      expect(fs.existsSync(regularFileDead)).toBe(true);
+      expect(fs.existsSync(unmatchedSock)).toBe(true);
+      expect(fs.existsSync(leadingZeroSock)).toBe(true);
+
+      // Sanitized cleanup count logged without sensitive paths
+      const cleanupLogs = infoSpy.mock.calls
+        .map((args) => args.map(String).join(" "))
+        .filter((line) => line.includes("event=stale_sock_cleanup"));
+      expect(cleanupLogs).toHaveLength(1);
+      expect(cleanupLogs[0]).toContain("removed=2");
+      expect(cleanupLogs[0]).not.toContain(tmpDataDir);
+      expect(cleanupLogs[0]).not.toContain(runDir);
+
+      // Short /tmp fallback MUST NOT scan /tmp or fallback dir
+      const longDataDir = path.join(tmpDataDir, "l".repeat(95));
+      fs.mkdirSync(longDataDir, { recursive: true, mode: 0o700 });
+      const realLongDataDir = fs.realpathSync(longDataDir);
+      const fallbackHash = crypto
+        .createHash("sha256")
+        .update(realLongDataDir)
+        .digest("hex")
+        .slice(0, 12);
+      const fallbackDir = path.join(fs.realpathSync("/tmp"), `tc-uds-${fallbackHash}`);
+      fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+      const fallbackDeadSock = path.join(fallbackDir, `git-cred-${deadPid1}.sock`);
+      await bindDummySocket(fallbackDeadSock);
+
+      const readdirSpy = vi.spyOn(fs, "readdirSync");
+      try {
+        const udsFallback = trackServer(
+          new GiteaUdsServer({
+            dataDir: longDataDir,
+            hubLeaseBroker: broker,
+            getRoster: () => DEFAULT_ROSTER,
+            pid: serverPid + 1,
+          }),
+        );
+        const fallbackSockPath = await udsFallback.start();
+        expect(fallbackSockPath.startsWith(fallbackDir)).toBe(true);
+        expect(fs.existsSync(fallbackDeadSock)).toBe(true);
+        expect(readdirSpy).not.toHaveBeenCalled();
+        await udsFallback.dispose();
+      } finally {
+        readdirSpy.mockRestore();
+        fs.rmSync(fallbackDir, { recursive: true, force: true });
+      }
+    } finally {
+      killSpy.mockRestore();
+      infoSpy.mockRestore();
+      for (const srv of dummyServers) {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
     }
   });
 });

@@ -3202,5 +3202,320 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         approvalId: "eka_bot_d_pend_t5",
       });
     });
+
+    it("resolves multi-repo leases independently for the same member without cross-repo shadowing", async () => {
+      let nowMs = Date.parse("2026-12-26T05:00:00.000Z");
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          const slugs = body.repo_slugs as string[];
+          if (slugs[0] === "aimeeting/core-vue") {
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_repo_a_narrow",
+              approval_id: "eka_repo_a_narrow",
+              redeem_token: "rt_repo_a_narrow",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              repo_scopes: ["aimeeting/core-vue"],
+            });
+          }
+          if (slugs[0] === "codevai/codevai-hub") {
+            if (body.bot_id === "workspace:ws-hub-active") {
+              return jsonResponse({
+                status: "active",
+                lease_id: "ekl_repo_b_active",
+                approval_id: "eka_repo_b_active",
+                redeem_token: "rt_repo_b_active",
+                expires_at: new Date(nowMs + 2 * 3_600_000).toISOString(),
+                repo_scopes: ["codevai/codevai-hub"],
+              });
+            }
+            if (body.bot_id === "workspace:ws-hub-err") {
+              return jsonResponse({ code: "INTERNAL_ERROR", error: "transient" }, 500);
+            }
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_110e7691",
+                lease_id: "ekl_110e7691",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+        }
+        if (urlStr.endsWith("/ekl_repo_b_active/redeem") && init?.method === "POST") {
+          return jsonResponse({
+            username: "alice-gitea",
+            token: "pat_repo_b_ok",
+            expires_at: new Date(nowMs + 2 * 3_600_000).toISOString(),
+          });
+        }
+        if (init?.method === "DELETE") {
+          return jsonResponse({ ok: true });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+
+      // 1. Member acquires narrow active lease for repo A (aimeeting/core-vue)
+      const resA = await broker.resolveGitLease({
+        botId: "workspace:ws-core-vue",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["aimeeting/core-vue"],
+        purpose: "agent.open.before",
+      });
+      expect(resA).toMatchObject({ status: "active", leaseId: "ekl_repo_a_narrow" });
+
+      // 2. Member starts pending approval for repo B (codevai/codevai-hub)
+      const pendB = await broker.resolveGitLease({
+        botId: "workspace:ws-hub-pend",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["codevai/codevai-hub"],
+        purpose: "agent.open.before",
+      });
+      expect(pendB).toMatchObject({ status: "pending_approval", approvalId: "eka_110e7691" });
+
+      expect(
+        broker.getActiveGitLease({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toBeNull();
+      expect(
+        broker.getPendingGitApproval({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_110e7691",
+        repoSlugs: ["codevai/codevai-hub"],
+      });
+      expect(
+        broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_110e7691",
+      });
+
+      // 3. Expired pending is evicted on getPendingGitApproval and transitions to APPROVAL_EXPIRED
+      nowMs += 305_000;
+      expect(
+        broker.getPendingGitApproval({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toBeNull();
+      expect(
+        broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toMatchObject({
+        status: "expired",
+        code: "APPROVAL_EXPIRED",
+        approvalId: "eka_110e7691",
+      });
+
+      // 4. Repo A active + Repo B active -> lookup and redeem for repo B succeed cleanly
+      const activeB = await broker.resolveGitLease({
+        botId: "workspace:ws-hub-active",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["codevai/codevai-hub"],
+        purpose: "agent.open.before",
+      });
+      expect(activeB).toMatchObject({ status: "active", leaseId: "ekl_repo_b_active" });
+      expect(
+        broker.getActiveGitLease({ memberUserId: 101, repoSlug: "codevai/codevai-hub" }),
+      ).toMatchObject({
+        leaseId: "ekl_repo_b_active",
+        approvalId: "eka_repo_b_active",
+        repoScopes: ["codevai/codevai-hub"],
+      });
+      expect(
+        await broker.redeemGitCredential({
+          leaseId: "ekl_repo_b_active",
+          repoSlug: "codevai/codevai-hub",
+          operation: "git_http",
+        }),
+      ).toMatchObject({ ok: true, token: "pat_repo_b_ok" });
+    });
+
+    it("locks partial-grant scope alignment and offline-vs-pending / revoked-vs-pending status fallback invariants", async () => {
+      let nowMs = Date.parse("2026-12-26T06:00:00.000Z");
+
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          const botId = String(body.bot_id ?? "");
+          if (botId === "workspace:ws-partial") {
+            // Partial grant: requested ["a/one", "b/two"], Hub grants only ["a/one"]
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_partial_a_only",
+              approval_id: "eka_partial_a_only",
+              redeem_token: "rt_partial_a_only",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              repo_scopes: ["a/one"],
+            });
+          }
+          if (botId === "workspace:ws-pend-live") {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_live_pend_1",
+                lease_id: "ekl_live_pend_1",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (botId === "workspace:ws-pend-offline") {
+            throw new Error("ECONNREFUSED");
+          }
+          if (botId === "workspace:ws-rev-pend") {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "eka_rev_pend_old",
+                lease_id: "ekl_rev_pend_old",
+                expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+                approval_expires_at: new Date(nowMs + 300_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          if (botId === "workspace:ws-rev-active") {
+            return jsonResponse({
+              status: "active",
+              lease_id: "ekl_rev_active_newer",
+              approval_id: "eka_rev_active_newer",
+              redeem_token: "rt_rev_active_newer",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              repo_scopes: ["acme/rev-check", "acme/extra"],
+            });
+          }
+        }
+        if (init?.method === "DELETE") {
+          return jsonResponse({ ok: true });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          offlineBackoffMs: 0,
+        }),
+      );
+
+      // 1. Partial grant: Hub grants only ["a/one"] for request ["a/one", "b/two"]
+      const partialRes = await broker.resolveGitLease({
+        botId: "workspace:ws-partial",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["a/one", "b/two"],
+        purpose: "agent.open.before",
+      });
+      expect(partialRes).toMatchObject({
+        status: "active",
+        leaseId: "ekl_partial_a_only",
+        repoScopes: ["a/one"],
+      });
+      expect(broker.getActiveGitLease({ memberUserId: 101, repoSlug: "a/one" })).toMatchObject({
+        leaseId: "ekl_partial_a_only",
+        repoScopes: ["a/one"],
+      });
+      expect(broker.getActiveGitLease({ memberUserId: 101, repoSlug: "b/two" })).toBeNull();
+      expect(broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "b/two" })).toBeNull();
+
+      // 2. Live pending approval + newer transient offline status -> getLatestGitLeaseStatus still surfaces live pending
+      const pendRes = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-live",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "agent.open.before",
+      });
+      expect(pendRes).toMatchObject({ status: "pending_approval", approvalId: "eka_live_pend_1" });
+
+      nowMs += 5_000;
+      const offlineRes = await broker.resolveGitLease({
+        botId: "workspace:ws-pend-offline",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web", "acme/extra"],
+        purpose: "agent.open.before",
+      });
+      expect(offlineRes).toMatchObject({ status: "offline", code: "NETWORK_ERROR" });
+      expect(
+        broker
+          .getGitStatusSummary()
+          .some(
+            (entry) =>
+              entry.botId === "workspace:ws-pend-offline" &&
+              entry.status === "offline" &&
+              entry.repoSlugs.includes("acme/web"),
+          ),
+      ).toBe(true);
+      expect(
+        broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/web" }),
+      ).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_live_pend_1",
+      });
+
+      // 3. Newer revoked status is NOT shadowed by an older live pending approval
+      nowMs += 5_000;
+      const revPend = await broker.resolveGitLease({
+        botId: "workspace:ws-rev-pend",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/rev-check"],
+        purpose: "agent.open.before",
+      });
+      expect(revPend).toMatchObject({ status: "pending_approval", approvalId: "eka_rev_pend_old" });
+
+      nowMs += 5_000;
+      const revAct = await broker.resolveGitLease({
+        botId: "workspace:ws-rev-active",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/rev-check", "acme/extra"],
+        purpose: "agent.open.before",
+      });
+      expect(revAct).toMatchObject({ status: "active", leaseId: "ekl_rev_active_newer" });
+
+      nowMs += 5_000;
+      await broker.revokeGitLease("ekl_rev_active_newer");
+      expect(
+        broker.getLatestGitLeaseStatus({ memberUserId: 101, repoSlug: "acme/rev-check" }),
+      ).toMatchObject({
+        status: "revoked",
+        code: "LEASE_REVOKED",
+        leaseId: "ekl_rev_active_newer",
+      });
+    });
   });
 });

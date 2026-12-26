@@ -34,6 +34,8 @@ export interface GiteaLeaseAuthPromptInput {
   targetHost?: string | null;
   hubUrl?: string | null;
   approvalId?: string | null;
+  existingLeaseApprovalId?: string | null;
+  existingLeaseRepoScopes?: readonly string[];
   approvalExpiresAt?: string | null;
   approvalTtlSec?: number | null;
   expiresAt?: string | null;
@@ -119,7 +121,10 @@ export function formatGiteaLeaseAuthPrompt(
   const hostLabel = input.targetHost?.trim() ? `（${input.targetHost.trim()}）` : "";
   const normalizedHub = input.hubUrl ? normalizeHubBaseUrl(input.hubUrl) : null;
   const suppressStaleApprovalUrl =
-    code === "LEASE_EXPIRED" || code === "APPROVAL_EXPIRED" || code === "LEASE_REVOKED";
+    code === "LEASE_EXPIRED" ||
+    code === "APPROVAL_EXPIRED" ||
+    code === "LEASE_REVOKED" ||
+    code === "REPO_SCOPE_DENIED";
   let approvalUrl = suppressStaleApprovalUrl
     ? undefined
     : buildHubApprovalUrl(input.hubUrl, input.approvalId);
@@ -197,7 +202,24 @@ export function formatGiteaLeaseAuthPrompt(
         approvalUrl = undefined;
         body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的${approvalWindowNote}（${detailParts.join("；")}）。旧审批链接已失效，请重新触发操作或重新打开会话以发起新审批。`;
       } else {
-        body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约正在等待审批（${detailParts.join("；")}）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}`;
+        const otherLeaseParts: string[] = [];
+        if (input.existingLeaseRepoScopes && input.existingLeaseRepoScopes.length > 0) {
+          otherLeaseParts.push(`其他活跃租约仅授权：${input.existingLeaseRepoScopes.join(", ")}`);
+        }
+        const existingApprovalId = input.existingLeaseApprovalId?.trim();
+        const newApprovalId = input.approvalId?.trim();
+        if (existingApprovalId && existingApprovalId !== newApprovalId) {
+          otherLeaseParts.push(`旧租约审批单：${existingApprovalId}`);
+        }
+        const otherLeaseDistinction =
+          otherLeaseParts.length > 0
+            ? `（注意：${otherLeaseParts.join("，")}${
+                newApprovalId
+                  ? `；本次新申请（${input.repoSlug?.trim() || "目标仓库"}）审批单：${newApprovalId}`
+                  : ""
+              }，请勿混淆旧租约审批单）`
+            : "";
+        body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 对 ${repoLabel} 的短期租约正在等待审批（${detailParts.join("；")}）。请本人使用本人 JWT 登录${hubHint}确认批准后重试。${approvalHint}${otherLeaseDistinction}`;
       }
       break;
     }
@@ -228,11 +250,17 @@ export function formatGiteaLeaseAuthPrompt(
       break;
     }
     case "REPO_SCOPE_DENIED": {
-      const allowedList =
-        input.allowedRepoSlugs && input.allowedRepoSlugs.length > 0
-          ? `（当前租约仅授权：${input.allowedRepoSlugs.join(", ")}）`
-          : "";
-      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 的当前租约未覆盖 ${repoLabel}${allowedList}（REPO_SCOPE_DENIED${ttlInline}）。请由 ${memberLabel} 本人使用本人 Hub JWT 申请包含 ${input.repoSlug?.trim() || "该仓库"} 的新租约并审批后重试。${approvalHint}`;
+      const existingApprovalId =
+        input.existingLeaseApprovalId?.trim() || input.approvalId?.trim() || null;
+      const scopeParts: string[] = [];
+      if (input.allowedRepoSlugs && input.allowedRepoSlugs.length > 0) {
+        scopeParts.push(`当前仅授权：${input.allowedRepoSlugs.join(", ")}`);
+      }
+      if (existingApprovalId) {
+        scopeParts.push(`旧租约审批单：${existingApprovalId}`);
+      }
+      const allowedList = scopeParts.length > 0 ? `（${scopeParts.join("；")}）` : "";
+      body = `Team Collab 已拦截 Gitea${hostLabel} 凭证/写操作：成员 ${memberLabel} 的当前租约未覆盖 ${repoLabel}${allowedList}（REPO_SCOPE_DENIED${ttlInline}）。请由 ${memberLabel} 本人使用本人 Hub JWT 为 ${input.repoSlug?.trim() || "该仓库"} 申请新的独立租约并完成审批后重试（勿复用旧租约审批单）。`;
       break;
     }
     case "LEASE_USER_MISMATCH": {

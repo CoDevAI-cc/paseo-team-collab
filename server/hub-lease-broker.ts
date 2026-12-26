@@ -1737,6 +1737,109 @@ export class HubLeaseBroker {
     return best ? toActiveGitLeaseInfo(best) : null;
   }
 
+  getPendingGitApproval(query: GitLeaseLookupQuery = {}): GitLeaseStatusSummaryEntry | null {
+    if (this.disposed) {
+      return null;
+    }
+    return this.findBestLivePendingGitApproval(query, this.now());
+  }
+
+  private findBestLivePendingGitApproval(
+    query: GitLeaseLookupQuery,
+    nowMs: number,
+  ): GitLeaseStatusSummaryEntry | null {
+    const normalizedRepoSlug =
+      query.repoSlug !== undefined ? normalizeAndValidateRepoSlug(query.repoSlug) : undefined;
+    if (query.repoSlug !== undefined && !normalizedRepoSlug) {
+      return null;
+    }
+    const normalizedHubUrl =
+      query.hubUrl !== undefined ? normalizeHubBaseUrl(query.hubUrl) : undefined;
+    if (query.hubUrl !== undefined && !normalizedHubUrl) {
+      return null;
+    }
+    const cleanBotId = query.botId?.trim();
+    const cleanLeaseId = query.leaseId?.trim();
+
+    const toPendingStatusEntry = (
+      rec: PendingGitApprovalRecord,
+      updatedAt: string,
+    ): GitLeaseStatusSummaryEntry => ({
+      cacheKey: rec.cacheKey,
+      hubUrl: rec.hubUrl,
+      envId: rec.envId,
+      botId: rec.botId,
+      memberUserId: rec.memberUserId,
+      repoSlugs: [...rec.repoSlugs],
+      status: "pending_approval",
+      approvalId: rec.approvalId,
+      ...(rec.leaseId ? { leaseId: rec.leaseId } : {}),
+      expiresAt: rec.expiresAt,
+      ...(rec.approvalExpiresAt ? { approvalExpiresAt: rec.approvalExpiresAt } : {}),
+      ttlSec: rec.requestedTtlSec,
+      provider: rec.provider,
+      updatedAt,
+    });
+
+    if (query.cacheKey !== undefined) {
+      const rec = this.gitPendingApprovals.get(query.cacheKey);
+      if (!rec) {
+        return null;
+      }
+      if (rec.expiresAtMs <= nowMs) {
+        this.expireLocalPendingGitApproval(rec, "status_check");
+        return null;
+      }
+      if (cleanLeaseId && rec.leaseId !== cleanLeaseId) return null;
+      if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) return null;
+      if (cleanBotId && rec.botId !== cleanBotId) return null;
+      if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) return null;
+      if (query.envId !== undefined && rec.envId !== query.envId) return null;
+      if (normalizedRepoSlug && !rec.repoSlugs.includes(normalizedRepoSlug)) return null;
+      const stored = this.lastGitStatuses.get(rec.cacheKey);
+      return toPendingStatusEntry(rec, stored?.updatedAt ?? new Date(nowMs).toISOString());
+    }
+
+    const isNewer = (aTs: number, aSeq: number, bTs: number, bSeq: number): boolean =>
+      aTs > bTs || (aTs === bTs && aSeq > bSeq);
+
+    let bestLivePending: {
+      rec: PendingGitApprovalRecord;
+      ts: number;
+      seq: number;
+      updatedAt: string;
+    } | null = null;
+    for (const rec of Array.from(this.gitPendingApprovals.values())) {
+      if (rec.expiresAtMs <= nowMs) {
+        this.expireLocalPendingGitApproval(rec, "status_check");
+        continue;
+      }
+      if (cleanLeaseId && rec.leaseId !== cleanLeaseId) continue;
+      if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) continue;
+      if (cleanBotId && rec.botId !== cleanBotId) continue;
+      if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) continue;
+      if (query.envId !== undefined && rec.envId !== query.envId) continue;
+      if (normalizedRepoSlug && !rec.repoSlugs.includes(normalizedRepoSlug)) continue;
+      const stored = this.lastGitStatuses.get(rec.cacheKey);
+      const updatedAt = stored?.updatedAt ?? new Date(nowMs).toISOString();
+      const rawTs = Date.parse(updatedAt);
+      const ts = Number.isFinite(rawTs) ? rawTs : nowMs;
+      const seq = this.lastGitStatusSeq.get(rec.cacheKey) ?? 0;
+      if (
+        !bestLivePending ||
+        rec.expiresAtMs > bestLivePending.rec.expiresAtMs ||
+        (rec.expiresAtMs === bestLivePending.rec.expiresAtMs &&
+          isNewer(ts, seq, bestLivePending.ts, bestLivePending.seq))
+      ) {
+        bestLivePending = { rec, ts, seq, updatedAt };
+      }
+    }
+    if (!bestLivePending) {
+      return null;
+    }
+    return toPendingStatusEntry(bestLivePending.rec, bestLivePending.updatedAt);
+  }
+
   getLatestGitLeaseStatus(query: GitLeaseLookupQuery = {}): GitLeaseStatusSummaryEntry | null {
     const nowMs = this.now();
     const normalizeEntry = (entry: GitLeaseStatusSummaryEntry): GitLeaseStatusSummaryEntry => {
@@ -1810,59 +1913,19 @@ export class HubLeaseBroker {
       }
     }
 
-    // If an older session's lease expired lazily after a newer session started a live pending approval,
-    // surface the live pending approval rather than shadowing it with the older expired record.
-    // Note: never entered when `latest` is `revoked` (or any non-expired status).
-    if (!latest || latest.entry.status === "expired") {
-      let bestLivePending: {
-        rec: PendingGitApprovalRecord;
-        ts: number;
-        seq: number;
-        updatedAt: string;
-      } | null = null;
-      for (const rec of Array.from(this.gitPendingApprovals.values())) {
-        if (rec.expiresAtMs <= nowMs) {
-          this.expireLocalPendingGitApproval(rec, "status_check");
-          continue;
-        }
-        if (cleanLeaseId && rec.leaseId !== cleanLeaseId) continue;
-        if (query.memberUserId !== undefined && rec.memberUserId !== query.memberUserId) continue;
-        if (cleanBotId && rec.botId !== cleanBotId) continue;
-        if (normalizedHubUrl && rec.hubUrl !== normalizedHubUrl) continue;
-        if (query.envId !== undefined && rec.envId !== query.envId) continue;
-        if (normalizedRepoSlug && !rec.repoSlugs.includes(normalizedRepoSlug)) continue;
-        const stored = this.lastGitStatuses.get(rec.cacheKey);
-        const updatedAt = stored?.updatedAt ?? new Date(nowMs).toISOString();
-        const rawTs = Date.parse(updatedAt);
-        const ts = Number.isFinite(rawTs) ? rawTs : nowMs;
-        const seq = this.lastGitStatusSeq.get(rec.cacheKey) ?? 0;
-        if (
-          !bestLivePending ||
-          rec.expiresAtMs > bestLivePending.rec.expiresAtMs ||
-          (rec.expiresAtMs === bestLivePending.rec.expiresAtMs &&
-            isNewer(ts, seq, bestLivePending.ts, bestLivePending.seq))
-        ) {
-          bestLivePending = { rec, ts, seq, updatedAt };
-        }
-      }
-      if (bestLivePending) {
-        const { rec, updatedAt } = bestLivePending;
-        return {
-          cacheKey: rec.cacheKey,
-          hubUrl: rec.hubUrl,
-          envId: rec.envId,
-          botId: rec.botId,
-          memberUserId: rec.memberUserId,
-          repoSlugs: [...rec.repoSlugs],
-          status: "pending_approval",
-          approvalId: rec.approvalId,
-          ...(rec.leaseId ? { leaseId: rec.leaseId } : {}),
-          expiresAt: rec.expiresAt,
-          ...(rec.approvalExpiresAt ? { approvalExpiresAt: rec.approvalExpiresAt } : {}),
-          ttlSec: rec.requestedTtlSec,
-          provider: rec.provider,
-          updatedAt,
-        };
+    // If an older session's lease expired lazily (or another session recorded a transient
+    // error/offline) while a live pending approval exists for the queried scope, surface the
+    // live pending approval. Never entered when `latest` is `revoked` so revocation ordering
+    // stays fail-closed.
+    if (
+      !latest ||
+      latest.entry.status === "expired" ||
+      latest.entry.status === "error" ||
+      latest.entry.status === "offline"
+    ) {
+      const livePending = this.findBestLivePendingGitApproval(query, nowMs);
+      if (livePending) {
+        return livePending;
       }
     }
 
@@ -3090,18 +3153,21 @@ export class HubLeaseBroker {
       this.bumpGitRevocationVersion(record.cacheKey);
     }
     const ttlSec = Math.max(1, Math.round(record.totalTtlMs / 1000));
-    this.recordGitStatus(record, {
-      status: "expired",
-      leaseId: record.leaseId,
-      ...(record.approvalId ? { approvalId: record.approvalId } : {}),
-      expiresAt: record.expiresAt,
-      ttlSec,
-      ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
-      ...(record.forgeEnforcedExpiry !== undefined
-        ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
-        : {}),
-      code: "LEASE_EXPIRED",
-    });
+    this.recordGitStatus(
+      { ...record, repoSlugs: record.repoScopes },
+      {
+        status: "expired",
+        leaseId: record.leaseId,
+        ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+        expiresAt: record.expiresAt,
+        ttlSec,
+        ...(record.expiresAtScope !== undefined ? { expiresAtScope: record.expiresAtScope } : {}),
+        ...(record.forgeEnforcedExpiry !== undefined
+          ? { forgeEnforcedExpiry: record.forgeEnforcedExpiry }
+          : {}),
+        code: "LEASE_EXPIRED",
+      },
+    );
     this.emitAuditLog({
       event: "expire",
       leaseKind: "git_gitea",
@@ -3385,19 +3451,22 @@ export class HubLeaseBroker {
         };
         this.gitActiveLeases.set(meta.cacheKey, activeRecord);
         const activeTtlSec = Math.max(1, Math.round(activeRecord.totalTtlMs / 1000));
-        this.recordGitStatus(meta, {
-          status: "active",
-          leaseId: activeRecord.leaseId,
-          ...(activeRecord.approvalId ? { approvalId: activeRecord.approvalId } : {}),
-          expiresAt: activeRecord.expiresAt,
-          ttlSec: activeTtlSec,
-          ...(activeRecord.expiresAtScope !== undefined
-            ? { expiresAtScope: activeRecord.expiresAtScope }
-            : {}),
-          ...(activeRecord.forgeEnforcedExpiry !== undefined
-            ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
-            : {}),
-        });
+        this.recordGitStatus(
+          { ...meta, repoSlugs: activeRecord.repoScopes },
+          {
+            status: "active",
+            leaseId: activeRecord.leaseId,
+            ...(activeRecord.approvalId ? { approvalId: activeRecord.approvalId } : {}),
+            expiresAt: activeRecord.expiresAt,
+            ttlSec: activeTtlSec,
+            ...(activeRecord.expiresAtScope !== undefined
+              ? { expiresAtScope: activeRecord.expiresAtScope }
+              : {}),
+            ...(activeRecord.forgeEnforcedExpiry !== undefined
+              ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
+              : {}),
+          },
+        );
         this.emitAuditLog({
           event: "grant",
           leaseKind: "git_gitea",
@@ -3840,19 +3909,22 @@ export class HubLeaseBroker {
               };
               this.gitActiveLeases.set(meta.cacheKey, activeRecord);
               const activeTtlSec = Math.max(1, Math.round(activeRecord.totalTtlMs / 1000));
-              this.recordGitStatus(meta, {
-                status: "active",
-                leaseId: activeRecord.leaseId,
-                approvalId: activeRecord.approvalId,
-                expiresAt: activeRecord.expiresAt,
-                ttlSec: activeTtlSec,
-                ...(activeRecord.expiresAtScope !== undefined
-                  ? { expiresAtScope: activeRecord.expiresAtScope }
-                  : {}),
-                ...(activeRecord.forgeEnforcedExpiry !== undefined
-                  ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
-                  : {}),
-              });
+              this.recordGitStatus(
+                { ...meta, repoSlugs: activeRecord.repoScopes },
+                {
+                  status: "active",
+                  leaseId: activeRecord.leaseId,
+                  approvalId: activeRecord.approvalId,
+                  expiresAt: activeRecord.expiresAt,
+                  ttlSec: activeTtlSec,
+                  ...(activeRecord.expiresAtScope !== undefined
+                    ? { expiresAtScope: activeRecord.expiresAtScope }
+                    : {}),
+                  ...(activeRecord.forgeEnforcedExpiry !== undefined
+                    ? { forgeEnforcedExpiry: activeRecord.forgeEnforcedExpiry }
+                    : {}),
+                },
+              );
               this.emitAuditLog({
                 event: "grant",
                 leaseKind: "git_gitea",
