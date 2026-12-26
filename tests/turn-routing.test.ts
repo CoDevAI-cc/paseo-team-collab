@@ -150,7 +150,11 @@ function makeTurnAfterHarness(params: {
       ...params.botStore,
     },
     secretStore: { getEffectiveRoster: vi.fn(() => ROSTER) },
-    usageLedger: { registerRepoDirectory: vi.fn(), recordTurnEnd: vi.fn() },
+    usageLedger: {
+      registerRepoDirectory: vi.fn(),
+      recordTurnEnd: vi.fn(),
+      recordAuditEvent: vi.fn(),
+    },
     gitConfigurator: {
       inspectGitDirectory: vi.fn(async () => ({ isGitRepo: false, currentBranch: null }) as never),
       listRemoteUrls: vi.fn(async () => []),

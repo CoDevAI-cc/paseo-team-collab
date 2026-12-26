@@ -166,7 +166,7 @@ const SAFE_NPM_RUN_SCRIPTS: ReadonlySet<string> = new Set(["typecheck", "lint", 
 const SAFE_OPENSPEC_SUBCOMMANDS: ReadonlySet<string> = new Set(["validate", "list", "show"]);
 
 function recordGuardAudit(
-  usageLedger: UsageLedger | undefined,
+  usageLedger: Pick<UsageLedger, "recordAuditEvent"> | undefined,
   params: {
     action: "bot.dispatch.leaf_blocked" | "bot.dispatch.readonly_blocked";
     riskLevel: "medium" | "high";
@@ -403,7 +403,7 @@ export function recordObservedTurnToolCalls(params: {
   softMaxToolCalls?: number | null;
   maxTurns?: number | null;
   workspaceId?: string | null;
-  usageLedger?: UsageLedger;
+  usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
 }): RecordObservedTurnToolCallsResult {
   const cleanAgentId = params.agentId.trim();
   const observedTurnCount =

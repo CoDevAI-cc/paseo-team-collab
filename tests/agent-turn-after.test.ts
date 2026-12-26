@@ -16,8 +16,10 @@ import { BotNotifier } from "../server/bot-notifier.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import {
   clearDispatchToolCallBudget,
+  evaluateReadonlyDispatchPermissionGuard,
   recordObservedTurnToolCalls,
 } from "../server/dispatch-guards.js";
+import { ModelRouter } from "../server/model-router.js";
 import type { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
@@ -243,6 +245,10 @@ function createDepsHarness(overrides?: Partial<AgentTurnAfterDeps>) {
       }),
       recordTurnEnd: vi.fn(() => {
         calls.push("usageLedger.recordTurnEnd");
+      }),
+      recordAuditEvent: vi.fn(() => {
+        calls.push("usageLedger.recordAuditEvent");
+        return {} as ReturnType<UsageLedger["recordAuditEvent"]>;
       }),
     },
     gitConfigurator: {
@@ -1246,5 +1252,260 @@ describe("server/agent-turn-after.ts", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("wires deps.usageLedger into recordObservedTurnToolCalls, falls back stop->cancel->archive independently, denies post-breaker tools except plan, and bounds seenTurnIds/seenTurnCounts", async () => {
+    const reviewMeta = {
+      [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+        presetId: "review",
+        tier: "review",
+        plannedProvider: "pi/custom/glm-5.4",
+        actualProvider: "pi/custom/glm-5.4",
+        providerFamily: "zhipu",
+        readonly: true,
+        leaf: true,
+        heterogeneous: true,
+        heterogeneousDegraded: false,
+        fallbackUsed: false,
+        reason: "preset:review",
+        triggerSource: "dispatch",
+        risk: "normal",
+        softMaxToolCalls: 35,
+        maxToolCalls: 50,
+        maxTurns: 40,
+        decidedAt: "2026-12-26T00:00:00.000Z",
+      }),
+    };
+
+    const makeTimelineWithTools = (turnId: string, count: number) => ({
+      entries: [
+        { turnId, item: { type: "user_message", text: "Review diff" } },
+        ...Array.from({ length: count }, (_, idx) => ({
+          turnId,
+          item: {
+            type: "tool_call",
+            callId: `c_${turnId}_${idx}`,
+            name: "read_file",
+            status: "completed",
+            detail: { type: "read", filePath: `src/f_${idx}.ts` },
+          },
+        })),
+        { turnId, item: { type: "assistant_message", text: "partial" } },
+      ],
+      pageInfo: { hasMore: false },
+    });
+
+    const attachRefresh = (ctxPaseo: AgentTurnAfterContext["paseo"]) => {
+      (ctxPaseo.agents.ref as ReturnType<typeof vi.fn>).mockReturnValue({
+        refresh: vi.fn().mockResolvedValue({
+          agent: {
+            provider: "pi",
+            model: "custom/glm-5.4",
+            title: "Review",
+            labels: {},
+            metadata: reviewMeta,
+          },
+        }),
+        current: vi.fn().mockReturnValue(null),
+      });
+    };
+
+    // 1. Wiring check: pass real recordObservedTurnToolCalls directly without wrapping usageLedger.
+    //    Also covers stop throwing -> fallback to cancel succeeding (no abort_unavailable).
+    const wiredAgentId = "ag_hb_wired_stop_to_cancel";
+    clearDispatchToolCallBudget(wiredAgentId);
+    const stopFailSpy = vi.fn().mockRejectedValue(new Error("stop boom"));
+    const cancelOkSpy = vi.fn().mockResolvedValue(undefined);
+    const dispatchAfterWired = vi.fn().mockResolvedValue(undefined);
+    const auditSpy = vi.fn();
+    let currentToolCount = 35;
+    const wiredServicePaseo = {
+      agents: { ref: vi.fn(() => ({ stop: stopFailSpy, cancel: cancelOkSpy })) },
+    } as unknown as AgentTurnAfterContext["paseo"];
+    const wiredHarness = createDepsHarness({
+      resolveServicePaseo: vi.fn(() => wiredServicePaseo),
+      recordObservedTurnToolCalls,
+      fetchTimelineForTurn: vi.fn(async (_h, turnId) =>
+        makeTimelineWithTools(turnId ?? "t_w", currentToolCount),
+      ),
+      usageLedger: {
+        registerRepoDirectory: vi.fn(),
+        recordTurnEnd: vi.fn(),
+        recordAuditEvent: auditSpy,
+      },
+      botRuntime: {
+        ...createDepsHarness().deps.botRuntime,
+        handleDispatchedAgentTurnAfter: dispatchAfterWired,
+      },
+    });
+    attachRefresh(wiredHarness.contextPaseo);
+
+    // Turn 1 hits soft limit (35/35) -> emits turn_after_soft_limit via deps.usageLedger
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: { ...makePayload().agent!, id: wiredAgentId, metadata: reviewMeta },
+        turnId: "t_soft",
+      }),
+      { paseo: wiredHarness.contextPaseo, signal: new AbortController().signal },
+      wiredHarness.deps,
+    );
+    // Turn 2 adds 20 tools (total 55 > 50) -> emits turn_after_hard_breaker, stop fails -> cancel succeeds
+    currentToolCount = 20;
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: { ...makePayload().agent!, id: wiredAgentId, metadata: reviewMeta },
+        turnId: "t_hard",
+      }),
+      { paseo: wiredHarness.contextPaseo, signal: new AbortController().signal },
+      wiredHarness.deps,
+    );
+
+    const auditDetails = auditSpy.mock.calls.map((c) => String(c[0]?.detail ?? ""));
+    expect(auditDetails.some((d) => d.includes("turn_after_soft_limit"))).toBe(true);
+    expect(auditDetails.some((d) => d.includes("turn_after_hard_breaker"))).toBe(true);
+    expect(stopFailSpy).toHaveBeenCalledTimes(1);
+    expect(cancelOkSpy).toHaveBeenCalledTimes(1);
+    expect(dispatchAfterWired).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        agentId: wiredAgentId,
+        outcomeKind: "canceled",
+        resultSummary: expect.stringContaining("tool_calls 55/50"),
+      }),
+    );
+    expect(dispatchAfterWired.mock.calls.at(-1)?.[0]?.resultSummary).not.toContain(
+      "abort_unavailable",
+    );
+
+    // 2. Post-breaker permission guard denies subsequent tool call with reason, while kind==="plan" still passes
+    const router = new ModelRouter();
+    const postBreakerDeny = evaluateReadonlyDispatchPermissionGuard({
+      payload: {
+        agent: { id: wiredAgentId, workspaceId: "ws_1", metadata: reviewMeta },
+        request: { id: "req_post_1", kind: "read", name: "read_file" },
+      } as never,
+      modelRouter: router,
+      agentMetadata: reviewMeta,
+    });
+    expect(postBreakerDeny?.type).toBe("deny");
+    expect(postBreakerDeny?.message).toContain("tool_calls 55/50");
+    expect(postBreakerDeny?.message).toContain("NO_APPROVE");
+    const planPass = evaluateReadonlyDispatchPermissionGuard({
+      payload: {
+        agent: { id: wiredAgentId, workspaceId: "ws_1", metadata: reviewMeta },
+        request: { id: "req_plan_1", kind: "plan", name: "exit_plan_mode" },
+      } as never,
+      modelRouter: router,
+      agentMetadata: reviewMeta,
+    });
+    expect(planPass).toBeUndefined();
+    clearDispatchToolCallBudget(wiredAgentId);
+
+    // 3. stop & cancel fail -> falls back to archive (no abort_unavailable)
+    const archiveAgentId = "ag_hb_archive_fallback";
+    clearDispatchToolCallBudget(archiveAgentId);
+    const stopErr2 = vi.fn().mockRejectedValue(new Error("no stop"));
+    const cancelErr2 = vi.fn().mockRejectedValue(new Error("no cancel"));
+    const archiveOk = vi.fn().mockResolvedValue(undefined);
+    const dispatchAfterArchive = vi.fn().mockResolvedValue(undefined);
+    const archiveServicePaseo = {
+      agents: {
+        ref: vi.fn(() => ({ stop: stopErr2, cancel: cancelErr2, archive: archiveOk })),
+      },
+    } as unknown as AgentTurnAfterContext["paseo"];
+    const archiveHarness = createDepsHarness({
+      resolveServicePaseo: vi.fn(() => archiveServicePaseo),
+      recordObservedTurnToolCalls,
+      fetchTimelineForTurn: vi.fn(async (_h, turnId) => makeTimelineWithTools(turnId ?? "t_a", 51)),
+      botRuntime: {
+        ...createDepsHarness().deps.botRuntime,
+        handleDispatchedAgentTurnAfter: dispatchAfterArchive,
+      },
+    });
+    attachRefresh(archiveHarness.contextPaseo);
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: { ...makePayload().agent!, id: archiveAgentId, metadata: reviewMeta },
+        turnId: "t_archive",
+      }),
+      { paseo: archiveHarness.contextPaseo, signal: new AbortController().signal },
+      archiveHarness.deps,
+    );
+    expect(stopErr2).toHaveBeenCalledTimes(1);
+    expect(cancelErr2).toHaveBeenCalledTimes(1);
+    expect(archiveOk).toHaveBeenCalledTimes(1);
+    expect(dispatchAfterArchive.mock.calls.at(-1)?.[0]?.resultSummary).not.toContain(
+      "abort_unavailable",
+    );
+    clearDispatchToolCallBudget(archiveAgentId);
+
+    // 4. All abort methods throw -> returns false and appends abort_unavailable to abort reason
+    const failAgentId = "ag_hb_all_abort_fail";
+    clearDispatchToolCallBudget(failAgentId);
+    const allFailServicePaseo = {
+      agents: {
+        ref: vi.fn(() => ({
+          stop: vi.fn().mockRejectedValue(new Error("stop fail")),
+          cancel: vi.fn().mockRejectedValue(new Error("cancel fail")),
+          archive: vi.fn().mockRejectedValue(new Error("archive fail")),
+        })),
+      },
+    } as unknown as AgentTurnAfterContext["paseo"];
+    const dispatchAfterAllFail = vi.fn().mockResolvedValue(undefined);
+    const allFailHarness = createDepsHarness({
+      resolveServicePaseo: vi.fn(() => allFailServicePaseo),
+      recordObservedTurnToolCalls,
+      fetchTimelineForTurn: vi.fn(async (_h, turnId) => makeTimelineWithTools(turnId ?? "t_f", 51)),
+      botRuntime: {
+        ...createDepsHarness().deps.botRuntime,
+        handleDispatchedAgentTurnAfter: dispatchAfterAllFail,
+      },
+    });
+    attachRefresh(allFailHarness.contextPaseo);
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: { ...makePayload().agent!, id: failAgentId, metadata: reviewMeta },
+        turnId: "t_all_fail",
+      }),
+      { paseo: allFailHarness.contextPaseo, signal: new AbortController().signal },
+      allFailHarness.deps,
+    );
+    expect(dispatchAfterAllFail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: failAgentId,
+        outcomeKind: "canceled",
+        resultSummary: expect.stringContaining("abort_unavailable"),
+        errorMessage: expect.stringContaining("abort_unavailable"),
+      }),
+    );
+    clearDispatchToolCallBudget(failAgentId);
+
+    // 5. Bounded FIFO eviction of seenTurnIds/seenTurnCounts (> 100 distinct turnIds)
+    const evictAgentId = "ag_hb_evict";
+    clearDispatchToolCallBudget(evictAgentId);
+    for (let i = 1; i <= 105; i += 1) {
+      recordObservedTurnToolCalls({
+        agentId: evictAgentId,
+        turnId: `evict_${i}`,
+        toolCallCount: 1,
+        maxTurns: 500,
+      });
+    }
+    // Latest turnId is still tracked -> duplicate call does not increment count or turnCount
+    const dupLatest = recordObservedTurnToolCalls({
+      agentId: evictAgentId,
+      turnId: "evict_105",
+      toolCallCount: 1,
+      maxTurns: 500,
+    });
+    expect(dupLatest).toMatchObject({ count: 105, turnCount: 105 });
+    // Oldest evicted turnId (evict_1) is no longer tracked -> re-reporting is treated as a new entry
+    const evictedOld = recordObservedTurnToolCalls({
+      agentId: evictAgentId,
+      turnId: "evict_1",
+      toolCallCount: 1,
+      maxTurns: 500,
+    });
+    expect(evictedOld).toMatchObject({ count: 106, turnCount: 106 });
+    clearDispatchToolCallBudget(evictAgentId);
   });
 });

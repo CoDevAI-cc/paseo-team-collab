@@ -109,6 +109,7 @@ export interface AgentTurnAfterDeps {
     softMaxToolCalls?: number | null;
     maxTurns?: number | null;
     workspaceId?: string | null;
+    usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
   }) => ReturnType<typeof RecordObservedTurnToolCallsFn>;
   routingFailover: Pick<RoutingFailoverManager, "onTurnEnd">;
   botTaskService: Pick<BotTaskService, "hasLinkedTaskForAgent" | "handleLinkedAgentTurnAfter">;
@@ -136,7 +137,7 @@ export interface AgentTurnAfterDeps {
   };
   botStore: Pick<BotStore, "getBot" | "upsertBot">;
   secretStore: Pick<SecretStore, "getEffectiveRoster">;
-  usageLedger: Pick<UsageLedger, "registerRepoDirectory" | "recordTurnEnd">;
+  usageLedger: Pick<UsageLedger, "registerRepoDirectory" | "recordTurnEnd" | "recordAuditEvent">;
   gitConfigurator: Pick<GitConfigurator, "inspectGitDirectory" | "listRemoteUrls">;
   modelRouter: Pick<ModelRouter, "getActiveRouting">;
   circuitBreaker: Pick<ProviderCircuitBreaker, "recordSuccess" | "recordFailure">;
@@ -942,27 +943,44 @@ async function abortAgentForHardBreaker(
     cancel?: () => Promise<unknown>;
     archive?: () => Promise<unknown>;
   } | null;
-  try {
-    if (typeof ctrl?.stop === "function") {
+  let attempted = false;
+  if (typeof ctrl?.stop === "function") {
+    attempted = true;
+    try {
       await ctrl.stop();
       return true;
+    } catch (err) {
+      console.error(`[TeamCollab] Hard breaker stop() failed for agent '${agentId}':`, err);
     }
-    if (typeof ctrl?.cancel === "function") {
+  }
+  if (typeof ctrl?.cancel === "function") {
+    attempted = true;
+    try {
       await ctrl.cancel();
       return true;
+    } catch (err) {
+      console.error(`[TeamCollab] Hard breaker cancel() failed for agent '${agentId}':`, err);
     }
-    if (typeof ctrl?.archive === "function") {
+  }
+  if (typeof ctrl?.archive === "function") {
+    attempted = true;
+    try {
       await ctrl.archive();
       return true;
+    } catch (err) {
+      console.error(`[TeamCollab] Hard breaker archive() failed for agent '${agentId}':`, err);
     }
+  }
+  if (!attempted) {
     console.error(
       `[TeamCollab] Hard breaker could not abort agent '${agentId}': host agents API exposes no stop/cancel/archive method.`,
     );
-    return false;
-  } catch (err) {
-    console.error(`[TeamCollab] Hard breaker failed to abort agent '${agentId}':`, err);
-    return false;
+  } else {
+    console.error(
+      `[TeamCollab] Hard breaker failed all abort methods (stop/cancel/archive) for agent '${agentId}'.`,
+    );
   }
+  return false;
 }
 
 export async function handleAgentTurnAfter(
@@ -1051,13 +1069,17 @@ export async function handleAgentTurnAfter(
         softMaxToolCalls: effectiveTurnRoutingMeta.softMaxToolCalls,
         maxTurns: effectiveTurnRoutingMeta.maxTurns,
         workspaceId: ownership.effectiveWorkspaceId ?? null,
+        usageLedger: deps.usageLedger,
       });
       if (budgetResult.shouldAbort) {
-        hardBreakerAbortReason = redactSecrets(
+        const baseAbortReason = redactSecrets(
           budgetResult.abortReason ??
             "Hard breaker triggered. Review incomplete — NO_APPROVE / budget exceeded.",
         );
-        await abortAgentForHardBreaker(agent.id, servicePaseo, context.paseo);
+        const aborted = await abortAgentForHardBreaker(agent.id, servicePaseo, context.paseo);
+        hardBreakerAbortReason = aborted
+          ? baseAbortReason
+          : `${baseAbortReason} (abort_unavailable)`;
       }
     }
     const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
