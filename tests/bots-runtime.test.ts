@@ -7765,20 +7765,20 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(memoryStore.getThread("thr_ws_fail")?.archivedReason).toBe("paseo_archived");
       expect(memoryStore.getThreadHostArchivePending("thr_ws_fail")).toBe(true);
 
-      // 3. Backoff skips retry within 1 minute even when daemon recovers
+      // 3. Backoff skips retry within 15 minutes (> interval) even when daemon recovers
       failAgentOnce = false;
       failWorkspaceOnce = false;
       const beforeRetryAgents = archivedAgents.length;
       const backoffRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
-        nowMs: baseTime + 60_000,
+        nowMs: baseTime + 15 * 60_000,
       });
       expect(backoffRes.syncedThreadIds).toEqual([]);
       expect(archivedAgents.length).toBe(beforeRetryAgents);
 
-      // 4. After backoff expires (10 min), both recover; ag_ws_fail is NOT re-archived!
+      // 4. After backoff expires (20 min base -> check at 25 min), both recover; ag_ws_fail is NOT re-archived!
       const wsFailAgentCountBefore = archivedAgents.filter((id) => id === "ag_ws_fail").length;
       const retryRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
-        nowMs: baseTime + 10 * 60_000,
+        nowMs: baseTime + 25 * 60_000,
       });
       expect(new Set(retryRes.syncedThreadIds)).toEqual(new Set(["thr_agent_fail", "thr_ws_fail"]));
       expect(archivedAgents.filter((id) => id === "ag_ws_fail").length).toBe(
@@ -7805,7 +7805,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       }
       const capRes = await scopedRuntime.syncSoftArchivedThreadsToHost(mockPaseo, {
         maxPerTick: 2,
-        nowMs: baseTime + 15 * 60_000,
+        nowMs: baseTime + 30 * 60_000,
       });
       expect(capRes.syncedThreadIds).toEqual(["thr_cap_0", "thr_cap_1"]);
 
@@ -7854,7 +7854,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       const truncRes = await scopedRuntime.syncSoftArchivedThreadsToHost(truncPaseo, {
         priorityThreadIds: ["thr_trunc_absent", "thr_trunc_present"],
         maxPerTick: 2,
-        nowMs: baseTime + 20 * 60_000,
+        nowMs: baseTime + 35 * 60_000,
       });
       expect(truncRes.skippedThreadIds).toContain("thr_trunc_absent");
       expect(truncRes.skippedThreadIds).toContain("thr_trunc_present");
@@ -8115,22 +8115,22 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_hol_0")).not.toBeNull();
       expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_hol_1")).not.toBeNull();
 
-      // 3. Fresh runtime instance respects persisted host_archive_next_retry_at (no immediate retry of thr_hol_0 / thr_ws_unverified)
+      // 3. Fresh runtime instance respects persisted host_archive_next_retry_at (> 15m interval)
       const rt2 = makeRuntime();
       workspaceVerified = true;
       const beforeRetryWsCount = archivedWorkspaces.length;
       const sync2 = await rt2.syncSoftArchivedThreadsToHost(mockPaseo, {
         maxPerTick: 10,
-        nowMs: baseTime + 60_000,
+        nowMs: baseTime + 15 * 60_000,
       });
       expect(sync2.syncedThreadIds).toEqual([]);
       expect(archivedWorkspaces.length).toBe(beforeRetryWsCount);
 
-      // 4. After backoff expires and workspace API recovers, thr_ws_unverified completes cleanly (without re-archiving agent)
+      // 4. After backoff expires (20m base -> check at 25m) and workspace API recovers, thr_ws_unverified completes cleanly (without re-archiving agent)
       const wsUnvAgentCallsBefore = archivedAgents.filter((id) => id === "ag_ws_unverified").length;
       const sync3 = await rt2.syncSoftArchivedThreadsToHost(mockPaseo, {
         maxPerTick: 10,
-        nowMs: baseTime + 10 * 60_000,
+        nowMs: baseTime + 25 * 60_000,
       });
       expect(sync3.syncedThreadIds).toContain("thr_ws_unverified");
       expect(archivedWorkspaces).toContain("ws_unverified");
@@ -8165,7 +8165,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       } as unknown as PluginHookContext["paseo"];
       const loopRes = await rt2.syncSoftArchivedThreadsToHost(cursorLoopPaseo, {
         priorityThreadIds: ["thr_cursor_loop"],
-        nowMs: baseTime + 15 * 60_000,
+        nowMs: baseTime + 30 * 60_000,
       });
       expect(loopRes.skippedThreadIds).toContain("thr_cursor_loop");
       expect(memoryStore.getThreadHostArchivedAt("thr_cursor_loop")).toBeNull();
@@ -8227,11 +8227,120 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
             },
             workspaces: c.workspaces,
           } as unknown as PluginHookContext["paseo"],
-          { priorityThreadIds: [c.threadId], nowMs: baseTime + 20 * 60_000 },
+          { priorityThreadIds: [c.threadId], nowMs: baseTime + 35 * 60_000 },
         );
         expect(res.failedThreadIds).toContain(c.threadId);
         expect(memoryStore.getThreadHostArchivedAt(c.threadId)).toBeNull();
         expect(memoryStore.getThreadHostArchiveNextRetryAt(c.threadId)).not.toBeNull();
+      }
+
+      // 7. Explicit { agent: null } marks gone; explicit { workspace: null } fails closed (retry)
+      addThread("thr_agent_null_envelope", "ag_agent_null_envelope", -36);
+      addThread("thr_ws_null_envelope", "ag_ws_null_envelope", -35);
+      const nullEnvRes = await rt2.syncSoftArchivedThreadsToHost(
+        {
+          agents: {
+            list: async () => ({
+              entries: [
+                {
+                  id: "ag_ws_null_envelope",
+                  status: "closed",
+                  workspaceId: "ws_null_envelope",
+                  archivedAt: iso(-5),
+                },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            }),
+            ref: () => ({
+              refresh: async () => ({ agent: null }),
+            }),
+          },
+          workspaces: {
+            ref: () => ({
+              refresh: async () => ({ workspace: null }),
+            }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+        {
+          priorityThreadIds: ["thr_agent_null_envelope", "thr_ws_null_envelope"],
+          backfillPending: false,
+          nowMs: baseTime + 40 * 60_000,
+        },
+      );
+      expect(nullEnvRes.syncedThreadIds).toContain("thr_agent_null_envelope");
+      expect(memoryStore.getThreadHostArchivedAt("thr_agent_null_envelope")).not.toBeNull();
+      expect(nullEnvRes.failedThreadIds).toContain("thr_ws_null_envelope");
+      expect(memoryStore.getThreadHostArchivedAt("thr_ws_null_envelope")).toBeNull();
+      expect(memoryStore.getThreadHostArchiveNextRetryAt("thr_ws_null_envelope")).not.toBeNull();
+
+      // 8. backfillPending: false syncs only priorityThreadIds and does not touch backlog
+      addThread("thr_no_backfill_prio", "ag_no_backfill_prio", -34);
+      addThread("thr_no_backfill_backlog", "ag_no_backfill_backlog", -33);
+      const noBackfillRes = await rt2.syncSoftArchivedThreadsToHost(
+        {
+          agents: {
+            list: async () => ({
+              entries: [
+                { id: "ag_no_backfill_prio", status: "closed", archivedAt: iso(-5) },
+                { id: "ag_no_backfill_backlog", status: "closed", archivedAt: iso(-5) },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+        {
+          priorityThreadIds: ["thr_no_backfill_prio"],
+          backfillPending: false,
+          nowMs: baseTime + 45 * 60_000,
+        },
+      );
+      expect(noBackfillRes.syncedThreadIds).toEqual(["thr_no_backfill_prio"]);
+      expect(memoryStore.getThreadHostArchivedAt("thr_no_backfill_backlog")).toBeNull();
+
+      // 9. activeRunThreadIds / activeRunAgentIds guard blocks host archive
+      addThread("thr_active_run_thr", "ag_active_run_thr", -32);
+      addThread("thr_active_run_ag", "ag_active_run_ag", -31);
+      const rtInternals = rt2 as unknown as {
+        activeRunThreadIds: Set<string>;
+        activeRunAgentIds: Set<string>;
+      };
+      rtInternals.activeRunThreadIds.add("thr_active_run_thr");
+      rtInternals.activeRunAgentIds.add("ag_active_run_ag");
+      try {
+        const activeRunRes = await rt2.syncSoftArchivedThreadsToHost(
+          {
+            agents: {
+              list: async () => ({
+                entries: [
+                  { id: "ag_active_run_thr", status: "closed", archivedAt: null },
+                  { id: "ag_active_run_ag", status: "closed", archivedAt: null },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+              ref: (agentId: string) => ({
+                archive: async () => {
+                  archivedAgents.push(agentId);
+                  return { archivedAt: iso(0) };
+                },
+              }),
+            },
+          } as unknown as PluginHookContext["paseo"],
+          {
+            priorityThreadIds: ["thr_active_run_thr", "thr_active_run_ag"],
+            backfillPending: false,
+            nowMs: baseTime + 50 * 60_000,
+          },
+        );
+        expect(activeRunRes.skippedThreadIds).toEqual(
+          expect.arrayContaining(["thr_active_run_thr", "thr_active_run_ag"]),
+        );
+        expect(archivedAgents).not.toContain("ag_active_run_thr");
+        expect(archivedAgents).not.toContain("ag_active_run_ag");
+        expect(memoryStore.getThreadHostArchivedAt("thr_active_run_thr")).toBeNull();
+        expect(memoryStore.getThreadHostArchivedAt("thr_active_run_ag")).toBeNull();
+      } finally {
+        rtInternals.activeRunThreadIds.delete("thr_active_run_thr");
+        rtInternals.activeRunAgentIds.delete("ag_active_run_ag");
       }
     } finally {
       warnSpy.mockRestore();

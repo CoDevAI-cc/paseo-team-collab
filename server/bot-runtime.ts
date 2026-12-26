@@ -643,7 +643,7 @@ function pickNonEmptyString(...values: unknown[]): string | null {
 }
 
 export const MAX_HOST_ARCHIVE_PER_TICK = 25;
-const HOST_ARCHIVE_BACKOFF_BASE_MS = 5 * 60_000;
+const HOST_ARCHIVE_BACKOFF_BASE_MS = 20 * 60_000;
 const HOST_ARCHIVE_BACKOFF_MAX_MS = 6 * 60 * 60_000;
 
 function isAlreadyArchivedOrGoneError(err: unknown): boolean {
@@ -5940,7 +5940,11 @@ export class BotRuntime {
   async sweepStaleDelegationThreads(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
-    options?: { maxScanThreads?: number; maxDueArchives?: number },
+    options?: {
+      maxScanThreads?: number;
+      maxDueArchives?: number;
+      backfillHostArchivePending?: boolean;
+    },
   ): Promise<{ archivedThreadIds: string[] }> {
     const hostDefaultHours = this.getHostTaskAutoArchiveHours();
     const cooldownByBotId = new Map<string, number>();
@@ -6205,6 +6209,7 @@ export class BotRuntime {
     if (archivedThreadIds.length > 0) {
       await this.syncSoftArchivedThreadsToHost(paseo, {
         priorityThreadIds: archivedThreadIds,
+        backfillPending: options?.backfillHostArchivePending,
         nowMs,
       });
     }
@@ -6215,6 +6220,7 @@ export class BotRuntime {
   async sweepTaskCompletedHumanThreads(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
+    options?: { backfillHostArchivePending?: boolean },
   ): Promise<{ archivedThreadIds: string[] }> {
     const hostDefaultHours = this.getHostTaskAutoArchiveHours();
     const cooldownByBotId = new Map<string, number>();
@@ -6370,6 +6376,7 @@ export class BotRuntime {
     if (archivedThreadIds.length > 0) {
       await this.syncSoftArchivedThreadsToHost(paseo, {
         priorityThreadIds: archivedThreadIds,
+        backfillPending: options?.backfillHostArchivePending,
         nowMs,
       });
     }
@@ -6473,10 +6480,10 @@ export class BotRuntime {
       return { outcome: "retry", reason: "workspace_unverified" };
     }
 
-    const unwrapped =
-      rawSnap && typeof rawSnap === "object"
-        ? ((rawSnap as { workspace?: unknown }).workspace ?? rawSnap)
-        : null;
+    let unwrapped: unknown = null;
+    if (rawSnap && typeof rawSnap === "object") {
+      unwrapped = "workspace" in rawSnap ? (rawSnap as { workspace?: unknown }).workspace : rawSnap;
+    }
     if (!unwrapped || typeof unwrapped !== "object") {
       return { outcome: "retry", reason: "workspace_unverified" };
     }
@@ -6543,6 +6550,7 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
     options?: {
       priorityThreadIds?: readonly string[];
+      backfillPending?: boolean;
       maxPerTick?: number;
       nowMs?: number;
     },
@@ -6574,6 +6582,8 @@ export class BotRuntime {
       thread.archivedReason === "tasks_completed" ||
       this.memoryStore.getThreadHostArchivePending(thread.threadId);
 
+    const backfillPending = options?.backfillPending !== false;
+
     this.hostArchiveSyncInFlight = true;
     try {
       const candidates: BotThreadSummary[] = [];
@@ -6600,7 +6610,7 @@ export class BotRuntime {
         candidates.push(thread);
       }
 
-      if (candidates.length < maxScan) {
+      if (backfillPending && candidates.length < maxScan) {
         let cursor: { archivedAt: string; threadId: string } | null = null;
         let scanned = candidates.length;
         while (scanned < maxScan) {
@@ -6703,6 +6713,8 @@ export class BotRuntime {
           continue;
         }
         if (
+          this.activeRunThreadIds.has(thread.threadId) ||
+          this.activeRunAgentIds.has(thread.agentId) ||
           this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0 ||
           this.memoryStore.listActiveDelegationsByCallerAgentId(thread.agentId).length > 0 ||
           this.memoryStore.hasRunningDispatchForThread(thread.threadId)
@@ -6741,10 +6753,13 @@ export class BotRuntime {
             attemptedCount += 1;
             try {
               const rawRefreshed = await agentRef.refresh();
-              const unwrapped =
-                rawRefreshed && typeof rawRefreshed === "object"
-                  ? ((rawRefreshed as { agent?: unknown }).agent ?? rawRefreshed)
-                  : null;
+              let unwrapped: unknown = null;
+              if (rawRefreshed && typeof rawRefreshed === "object") {
+                unwrapped =
+                  "agent" in rawRefreshed
+                    ? (rawRefreshed as { agent?: unknown }).agent
+                    : rawRefreshed;
+              }
               if (!unwrapped || typeof unwrapped !== "object") {
                 this.memoryStore.markThreadHostArchived(thread.threadId, nowIso);
                 this.hostArchiveBackoffByThreadId.delete(thread.threadId);

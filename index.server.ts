@@ -1207,6 +1207,8 @@ export default function contribute(
       } catch (err) {
         console.warn("[TeamCollab] Delegation active sweep failed:", err);
       }
+      const hostArchiveBackfillAllowed =
+        nowMs - daemonStartedAtMs >= HOST_ARCHIVE_SYNC_INITIAL_DELAY_MS;
       if (
         !staleDelegationSweepInFlight &&
         (lastStaleSweepMs === 0 || nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS)
@@ -1214,7 +1216,9 @@ export default function contribute(
         staleDelegationSweepInFlight = true;
         lastStaleSweepMs = nowMs;
         try {
-          await botRuntime.sweepStaleDelegationThreads(paseo, nowMs);
+          await botRuntime.sweepStaleDelegationThreads(paseo, nowMs, {
+            backfillHostArchivePending: hostArchiveBackfillAllowed,
+          });
         } catch (err) {
           console.warn("[TeamCollab] Stale delegation sweep failed:", err);
         } finally {
@@ -1229,7 +1233,9 @@ export default function contribute(
         taskCompletedSweepInFlight = true;
         lastTaskCompletedSweepMs = nowMs;
         try {
-          await botRuntime.sweepTaskCompletedHumanThreads(paseo, nowMs);
+          await botRuntime.sweepTaskCompletedHumanThreads(paseo, nowMs, {
+            backfillHostArchivePending: hostArchiveBackfillAllowed,
+          });
         } catch (err) {
           console.warn("[TeamCollab] Task-completed human thread sweep failed:", err);
         } finally {
@@ -1238,7 +1244,7 @@ export default function contribute(
       }
       const hostArchiveSyncDue =
         lastHostArchiveSyncMs === 0
-          ? nowMs - daemonStartedAtMs >= HOST_ARCHIVE_SYNC_INITIAL_DELAY_MS
+          ? hostArchiveBackfillAllowed
           : nowMs - lastHostArchiveSyncMs >= HOST_ARCHIVE_SYNC_INTERVAL_MS;
       if (!hostArchiveSyncInFlight && hostArchiveSyncDue) {
         hostArchiveSyncInFlight = true;
