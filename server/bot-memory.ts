@@ -4225,7 +4225,7 @@ export class BotMemoryStore {
   listActiveScheduleRunsByAgentId(
     agentId: string,
     sinceIso: string,
-    source?: "schedule" | "manual",
+    source?: "schedule" | "manual" | "event",
   ): BotTrackedTriggerRunRow[] {
     if (this.closed || !agentId.trim()) return [];
     const rows = source
@@ -4250,7 +4250,7 @@ export class BotMemoryStore {
              WHERE agent_id = ?
                AND settlement_status IS NOT NULL
                AND settled_at IS NULL
-               AND source IN ('schedule', 'manual')
+               AND source IN ('schedule', 'manual', 'event')
                AND created_at > ?
              ORDER BY created_at ASC, rowid ASC`,
           )
@@ -4261,7 +4261,7 @@ export class BotMemoryStore {
   listActiveScheduleRunsByThreadId(
     threadId: string,
     sinceIso: string,
-    source?: "schedule" | "manual",
+    source?: "schedule" | "manual" | "event",
   ): BotTrackedTriggerRunRow[] {
     if (this.closed || !threadId.trim()) return [];
     const rows = source
@@ -4286,7 +4286,7 @@ export class BotMemoryStore {
              WHERE thread_id = ?
                AND settlement_status IS NOT NULL
                AND settled_at IS NULL
-               AND source IN ('schedule', 'manual')
+               AND source IN ('schedule', 'manual', 'event')
                AND created_at > ?
              ORDER BY created_at ASC, rowid ASC`,
           )
@@ -4304,7 +4304,7 @@ export class BotMemoryStore {
          FROM bot_trigger_runs
          WHERE settlement_status IS NOT NULL
            AND settled_at IS NULL
-           AND source IN ('schedule', 'manual')
+           AND source IN ('schedule', 'manual', 'event')
            AND created_at > ?`,
       )
       .all(sinceIso) as Array<Record<string, unknown>>;
@@ -4323,7 +4323,7 @@ export class BotMemoryStore {
          WHERE thread_id = ?
            AND settlement_status IS NOT NULL
            AND settled_at IS NULL
-           AND source IN ('schedule', 'manual')
+           AND source IN ('schedule', 'manual', 'event')
            AND created_at > ?
          LIMIT 1`,
       )
@@ -4340,7 +4340,7 @@ export class BotMemoryStore {
          WHERE agent_id = ?
            AND settlement_status IS NOT NULL
            AND settled_at IS NULL
-           AND source IN ('schedule', 'manual')
+           AND source IN ('schedule', 'manual', 'event')
            AND created_at > ?
          LIMIT 1`,
       )

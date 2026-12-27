@@ -293,7 +293,7 @@ export type ScheduledRunSettlementStatus =
 const SCHEDULE_RUN_ACTIVE_WINDOW_MS = 24 * 60 * 60_000;
 
 export interface ParsedTriggerPromptTag {
-  kind: "scheduled" | "manual";
+  kind: "scheduled" | "manual" | "event";
   name: string | null;
 }
 
@@ -308,6 +308,13 @@ export function parseLeadingTriggerPromptTag(trimmedPrompt: string): ParsedTrigg
     const name = scheduledMatch[1].trim();
     if (name) {
       return { kind: "scheduled", name };
+    }
+  }
+  const eventMatch = /^\[Event:\s*([^\]]+)\]/.exec(trimmedPrompt);
+  if (eventMatch?.[1]) {
+    const name = eventMatch[1].trim();
+    if (name) {
+      return { kind: "event", name };
     }
   }
   // Manual runs sent on team-scoped bots are prefixed by formatBotTeamAttributedMessage.
@@ -332,7 +339,12 @@ export function formatSettledTriggerRunSummary(
   source: BotTriggerSource = "schedule",
 ): string {
   const cleaned = settleResultText(detail, { surface: "triggerRunSummary" }) ?? "";
-  const label = source === "manual" ? "Manual run" : "Scheduled run";
+  let label = "Scheduled run";
+  if (source === "manual") {
+    label = "Manual run";
+  } else if (source === "event") {
+    label = "Event run";
+  }
   const prefix = `${label} '${scheduleName}' · ${status}`;
   return (
     settleResultText(cleaned ? `${prefix}: ${cleaned}` : prefix, {
@@ -1037,6 +1049,7 @@ export class BotRuntime {
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   private readonly recentAutomatedSendAtByAgent = new Map<string, number>();
   private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
+  private readonly inFlightEventThreadById = new Map<string, Promise<BotThreadSummary>>();
   private readonly activeRunThreadIds = new Set<string>();
   private readonly activeRunAgentIds = new Set<string>();
   private readonly rolloverArchivingAgentIds = new Set<string>();
@@ -5368,16 +5381,58 @@ export class BotRuntime {
       const dateKey = formatScheduleDateKeyInTimeZone(nowMs);
       const dailyId = computeDailyEventThreadId(bot.id, sub.id, dateKey);
       const dailyTitle = buildEventThreadTitle(sub.id, sub.eventKind, dateKey);
+      const flightKey = `${bot.id}:${dailyId}`;
+      const existingFlight = this.inFlightEventThreadById.get(flightKey);
+      if (existingFlight) {
+        return existingFlight;
+      }
+      const promise = (async (): Promise<BotThreadSummary> => {
+        const activeThreads = this.memoryStore.listThreads(bot.id);
+        const matchedThread = activeThreads.find(
+          (t) =>
+            t.threadId === dailyId ||
+            (resolveBotThreadKind(t) === "schedule" && t.title === dailyTitle),
+        );
+        return this.ensureIsolatedNamedThread({
+          bot,
+          deterministicId: dailyId,
+          title: dailyTitle,
+          randomPrefix: "thr_evt",
+          kind: "schedule",
+          titleSource: "auto",
+          createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
+          matchedThread,
+          paseo,
+          triggerSource: options?.triggerSource ?? "background",
+        });
+      })();
+      this.inFlightEventThreadById.set(flightKey, promise);
+      try {
+        return await promise;
+      } finally {
+        if (this.inFlightEventThreadById.get(flightKey) === promise) {
+          this.inFlightEventThreadById.delete(flightKey);
+        }
+      }
+    }
+    const dedicatedTitle = buildEventThreadTitle(sub.id, sub.eventKind);
+    const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
+    const flightKey = `${bot.id}:${deterministicId}`;
+    const existingFlight = this.inFlightEventThreadById.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const promise = (async (): Promise<BotThreadSummary> => {
       const activeThreads = this.memoryStore.listThreads(bot.id);
       const matchedThread = activeThreads.find(
         (t) =>
-          t.threadId === dailyId ||
-          (resolveBotThreadKind(t) === "schedule" && t.title === dailyTitle),
+          t.threadId === deterministicId ||
+          (resolveBotThreadKind(t) === "schedule" && t.title === dedicatedTitle),
       );
       return this.ensureIsolatedNamedThread({
         bot,
-        deterministicId: dailyId,
-        title: dailyTitle,
+        deterministicId,
+        title: dedicatedTitle,
         randomPrefix: "thr_evt",
         kind: "schedule",
         titleSource: "auto",
@@ -5386,27 +5441,15 @@ export class BotRuntime {
         paseo,
         triggerSource: options?.triggerSource ?? "background",
       });
+    })();
+    this.inFlightEventThreadById.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightEventThreadById.get(flightKey) === promise) {
+        this.inFlightEventThreadById.delete(flightKey);
+      }
     }
-    const dedicatedTitle = buildEventThreadTitle(sub.id, sub.eventKind);
-    const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
-    const activeThreads = this.memoryStore.listThreads(bot.id);
-    const matchedThread = activeThreads.find(
-      (t) =>
-        t.threadId === deterministicId ||
-        (resolveBotThreadKind(t) === "schedule" && t.title === dedicatedTitle),
-    );
-    return this.ensureIsolatedNamedThread({
-      bot,
-      deterministicId,
-      title: dedicatedTitle,
-      randomPrefix: "thr_evt",
-      kind: "schedule",
-      titleSource: "auto",
-      createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
-      matchedThread,
-      paseo,
-      triggerSource: options?.triggerSource ?? "background",
-    });
   }
 
   async ensureDelegationThread(params: {
@@ -6417,10 +6460,7 @@ export class BotRuntime {
         if (!Number.isFinite(activityMs) || activityMs >= cutoffMs) {
           continue;
         }
-        if (
-          this.activeRunThreadIds.has(candidate.threadId) ||
-          this.activeRunAgentIds.has(candidate.agentId)
-        ) {
+        if (this.hasActiveRunTarget(candidate.threadId, candidate.agentId, nowMs)) {
           continue;
         }
         const st = liveStates.get(candidate.agentId);
@@ -9884,7 +9924,10 @@ export class BotRuntime {
     alreadyPersisted?: boolean;
     nowMs?: number;
   }): Promise<{ notified: boolean }> {
-    if ((params.source !== "schedule" && params.source !== "manual") || !params.runId.trim()) {
+    if (
+      (params.source !== "schedule" && params.source !== "manual" && params.source !== "event") ||
+      !params.runId.trim()
+    ) {
       return { notified: false };
     }
     const nowMs = params.nowMs ?? Date.now();
@@ -9892,10 +9935,25 @@ export class BotRuntime {
     const isTerminal = params.status !== "waiting_permission";
     const existingRun = this.memoryStore.getTriggerRunTracking(params.runId);
     const bot = this.botStore.getBot(params.botId);
-    const schedule = bot?.schedules.find((s) => s.id === params.scheduleId);
-    const scheduleName = schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
+    const schedule =
+      params.source === "event"
+        ? undefined
+        : bot?.schedules.find((s) => s.id === params.scheduleId);
+    const eventSub =
+      params.source === "event"
+        ? bot?.eventSubscriptions.find((s) => s.id === params.scheduleId)
+        : undefined;
+    const scheduleName =
+      params.source === "event"
+        ? params.scheduleName?.trim() ||
+          (eventSub ? `${eventSub.id} (${eventSub.eventKind})` : params.scheduleId)
+        : schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
     let resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
-    if (!resolvedThreadId && (schedule?.threadMode ?? "dedicated") === "dedicated") {
+    if (
+      !resolvedThreadId &&
+      params.source !== "event" &&
+      (schedule?.threadMode ?? "dedicated") === "dedicated"
+    ) {
       const rotation = schedule?.threadRotation ?? "none";
       if (rotation === "none") {
         const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
@@ -10114,11 +10172,18 @@ export class BotRuntime {
         return { settledRunId: null, notified: false };
       }
       matched = dedicatedCandidate;
-      matchedScheduleName =
-        this.botStore
-          .getBot(dedicatedCandidate.botId)
-          ?.schedules.find((s) => s.id === dedicatedCandidate.triggerId)
-          ?.name?.trim() || null;
+      const dedicatedBot = this.botStore.getBot(dedicatedCandidate.botId);
+      if (dedicatedCandidate.source === "event") {
+        const sub = dedicatedBot?.eventSubscriptions.find(
+          (s) => s.id === dedicatedCandidate.triggerId,
+        );
+        matchedScheduleName = sub ? `${sub.id} (${sub.eventKind})` : dedicatedCandidate.triggerId;
+      } else {
+        matchedScheduleName =
+          dedicatedBot?.schedules
+            .find((s) => s.id === dedicatedCandidate.triggerId)
+            ?.name?.trim() || null;
+      }
     } else {
       const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
       if (!tag && !trimmedPrompt.startsWith("[Routing]")) {
@@ -10159,8 +10224,12 @@ export class BotRuntime {
             ?.schedules.find((s) => s.id === relayedCandidate.triggerId)
             ?.name?.trim() || null;
       } else {
-        const expectedSource: "schedule" | "manual" =
-          tag.kind === "scheduled" ? "schedule" : "manual";
+        let expectedSource: "schedule" | "manual" | "event" = "manual";
+        if (tag.kind === "scheduled") {
+          expectedSource = "schedule";
+        } else if (tag.kind === "event") {
+          expectedSource = "event";
+        }
         const candidates: BotTrackedTriggerRunRow[] = [];
         const seenRunIds = new Set<string>();
         const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
@@ -10194,6 +10263,17 @@ export class BotRuntime {
 
         for (const candidate of candidates) {
           if (candidate.source !== expectedSource || !candidate.triggerId) {
+            continue;
+          }
+          if (tag.kind === "event") {
+            const sub = this.botStore
+              .getBot(candidate.botId)
+              ?.eventSubscriptions.find((s) => s.id === candidate.triggerId);
+            if (!tag.name || sub?.eventKind === tag.name) {
+              matched = candidate;
+              matchedScheduleName = sub ? `${sub.id} (${sub.eventKind})` : candidate.triggerId;
+              break;
+            }
             continue;
           }
           if (tag.kind === "manual" && tag.name === null) {

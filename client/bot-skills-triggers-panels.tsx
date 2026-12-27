@@ -536,7 +536,7 @@ export function BotSkillsTriggersPanels({
             notifySeverity: newSchedNotifySeverity,
           }
         : {}),
-      enabled: true,
+      enabled: existingSchedule?.enabled ?? true,
     };
 
     setBusy(true);
@@ -548,6 +548,10 @@ export function BotSkillsTriggersPanels({
       });
       setNewSchedId("");
       setNewSchedName("");
+      setNewSchedKind("interval");
+      setNewSchedQuietStart("");
+      setNewSchedQuietEnd("");
+      setNewSchedThreadMode("dedicated");
       setNewSchedPrompt("");
       setNewSchedThreadRotation("none");
       setNewSchedNotifyMemberIds([]);
@@ -584,6 +588,8 @@ export function BotSkillsTriggersPanels({
     threadRotation: BotScheduleThreadRotation,
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const existing = bot.schedules.find((s) => s.id === scheduleId);
+    if (!existing || (existing.threadRotation ?? "none") === threadRotation) return;
     const next = bot.schedules.map((s) => (s.id === scheduleId ? { ...s, threadRotation } : s));
     setBusy(true);
     try {
@@ -656,6 +662,7 @@ export function BotSkillsTriggersPanels({
     const promptTemplate = newEvtTemplate.trim();
     if (!id || !promptTemplate) return;
 
+    const existingSub = bot.eventSubscriptions.find((e) => e.id === id);
     const entry: BotEventSubscription = {
       id,
       eventKind: newEvtKind,
@@ -663,7 +670,7 @@ export function BotSkillsTriggersPanels({
       ...(newEvtFilter.trim() ? { projectFilter: newEvtFilter.trim() } : {}),
       threadMode: newEvtThreadMode,
       threadRotation: newEvtThreadRotation,
-      enabled: true,
+      enabled: existingSub?.enabled ?? true,
     };
 
     setBusy(true);
@@ -715,6 +722,8 @@ export function BotSkillsTriggersPanels({
     threadRotation: BotScheduleThreadRotation,
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const existing = bot.eventSubscriptions.find((e) => e.id === subId);
+    if (!existing || (existing.threadRotation ?? "none") === threadRotation) return;
     const next = bot.eventSubscriptions.map((e) => (e.id === subId ? { ...e, threadRotation } : e));
     setBusy(true);
     try {

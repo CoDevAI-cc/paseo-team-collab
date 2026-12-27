@@ -29,6 +29,7 @@ import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BotEventSubscriptionSchema,
+  computeDailyEventThreadId,
   computeDedicatedEventThreadId,
   computeScheduleNextRunAt,
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -5430,6 +5431,12 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(evtIdA).toBe(computeDedicatedEventThreadId("evt-bot", "sub-a"));
     expect(evtIdA.startsWith("thr_evt_")).toBe(true);
     expect(evtIdA).not.toBe(evtIdB);
+    const evtDaily1 = computeDailyEventThreadId("evt-bot", "sub-a", "2026-12-26");
+    const evtDaily2 = computeDailyEventThreadId("evt-bot", "sub-a", "2026-12-27");
+    expect(evtDaily1).toBe(computeDailyEventThreadId("evt-bot", "sub-a", "2026-12-26"));
+    expect(evtDaily1.startsWith("thr_evt_")).toBe(true);
+    expect(evtDaily1).not.toBe(evtDaily2);
+    expect(evtDaily1).not.toBe(evtIdA);
     expect(resolveBotThreadKind({ threadId: evtIdA, title: "Plain" })).toBe("schedule");
     expect(resolveBotThreadKind({ threadId: "thr_x", title: "Event · sub-a (turn.failed)" })).toBe(
       "schedule",
