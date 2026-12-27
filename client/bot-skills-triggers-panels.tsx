@@ -16,6 +16,7 @@ import {
   type BotScheduleKind,
   type BotScheduleNotifySeverity,
   type BotScheduleThreadMode,
+  type BotScheduleThreadRotation,
   type BotSkillSummary,
   type BotTriggerRunRecord,
   type BotTriggerRunStatus,
@@ -53,6 +54,11 @@ export interface BotSkillsTriggersPanelsProps {
 }
 
 const TOOL_GROUPS: readonly BotBuiltinToolGroup[] = ["orchestration", "ops", "notify"];
+const SCHEDULE_THREAD_ROTATIONS: readonly BotScheduleThreadRotation[] = [
+  "none",
+  "daily",
+  "per_run",
+];
 const SCHEDULE_NOTIFY_SEVERITIES: readonly BotScheduleNotifySeverity[] = [
   "info",
   "warning",
@@ -94,6 +100,12 @@ function getWritePolicyLabelKey(policy: BotWritePolicy) {
   if (policy === "confirm") return "bots.writePolicyConfirm" as const;
   if (policy === "safe-auto") return "bots.writePolicySafeAuto" as const;
   return "bots.writePolicyAuto" as const;
+}
+
+function getScheduleThreadRotationLabelKey(rotation: BotScheduleThreadRotation) {
+  if (rotation === "daily") return "bots.scheduleThreadRotationDaily" as const;
+  if (rotation === "per_run") return "bots.scheduleThreadRotationPerRun" as const;
+  return "bots.scheduleThreadRotationNone" as const;
 }
 
 function getScheduleNotifySeverityLabelKey(severity: BotScheduleNotifySeverity) {
@@ -186,6 +198,8 @@ export function BotSkillsTriggersPanels({
   const [newSchedQuietStart, setNewSchedQuietStart] = useState("");
   const [newSchedQuietEnd, setNewSchedQuietEnd] = useState("");
   const [newSchedThreadMode, setNewSchedThreadMode] = useState<BotScheduleThreadMode>("dedicated");
+  const [newSchedThreadRotation, setNewSchedThreadRotation] =
+    useState<BotScheduleThreadRotation>("none");
   const [newSchedNotifyMemberIds, setNewSchedNotifyMemberIds] = useState<string[]>([]);
   const [newSchedNotifySeverity, setNewSchedNotifySeverity] =
     useState<BotScheduleNotifySeverity>("info");
@@ -197,6 +211,8 @@ export function BotSkillsTriggersPanels({
   const [newEvtId, setNewEvtId] = useState("");
   const [newEvtKind, setNewEvtKind] = useState<BotEventKind>("triage.live_issue");
   const [newEvtThreadMode, setNewEvtThreadMode] = useState<BotScheduleThreadMode>("dedicated");
+  const [newEvtThreadRotation, setNewEvtThreadRotation] =
+    useState<BotScheduleThreadRotation>("none");
   const [newEvtFilter, setNewEvtFilter] = useState("");
   const [newEvtTemplate, setNewEvtTemplate] = useState(
     "Inspect {workspace} ({agent}) triggered by {member}: {summary}",
@@ -213,9 +229,11 @@ export function BotSkillsTriggersPanels({
   }, [bot]);
 
   useEffect(() => {
+    setNewSchedThreadRotation("none");
     setNewSchedNotifyMemberIds([]);
     setNewSchedNotifySeverity("info");
     setNewEvtThreadMode("dedicated");
+    setNewEvtThreadRotation("none");
   }, [bot.id]);
 
   const memberNameById = useMemo(() => {
@@ -511,16 +529,14 @@ export function BotSkillsTriggersPanels({
       ...(newSchedQuietStart.trim() ? { quietHoursStart: newSchedQuietStart.trim() } : {}),
       ...(newSchedQuietEnd.trim() ? { quietHoursEnd: newSchedQuietEnd.trim() } : {}),
       threadMode: newSchedThreadMode,
-      ...(existingSchedule?.threadRotation
-        ? { threadRotation: existingSchedule.threadRotation }
-        : {}),
+      threadRotation: newSchedThreadRotation,
       ...(normalizedNotifyMemberIds.length > 0
         ? {
             notifyMemberIds: normalizedNotifyMemberIds,
             notifySeverity: newSchedNotifySeverity,
           }
         : {}),
-      enabled: true,
+      enabled: existingSchedule?.enabled ?? true,
     };
 
     setBusy(true);
@@ -532,10 +548,52 @@ export function BotSkillsTriggersPanels({
       });
       setNewSchedId("");
       setNewSchedName("");
+      setNewSchedKind("interval");
+      setNewSchedQuietStart("");
+      setNewSchedQuietEnd("");
+      setNewSchedThreadMode("dedicated");
       setNewSchedPrompt("");
+      setNewSchedThreadRotation("none");
       setNewSchedNotifyMemberIds([]);
       setNewSchedNotifySeverity("info");
       setSchedResetNonce((n) => n + 1);
+      toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadScheduleForEdit = (sched: BotSchedule) => {
+    setNewSchedId(sched.id);
+    setNewSchedName(sched.name);
+    setNewSchedKind(sched.kind);
+    setNewSchedInterval(String(sched.intervalMinutes));
+    setNewSchedCron(sched.cronExpr ?? "0 9 * * 1-5");
+    setNewSchedQuietStart(sched.quietHoursStart ?? "");
+    setNewSchedQuietEnd(sched.quietHoursEnd ?? "");
+    setNewSchedThreadMode(sched.threadMode ?? "dedicated");
+    setNewSchedThreadRotation(sched.threadRotation ?? "none");
+    setNewSchedNotifyMemberIds(sched.notifyMemberIds ?? []);
+    setNewSchedNotifySeverity(sched.notifySeverity ?? "info");
+    setNewSchedPrompt(sched.prompt);
+  };
+
+  const handleUpdateScheduleThreadRotation = async (
+    scheduleId: string,
+    threadRotation: BotScheduleThreadRotation,
+  ) => {
+    if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const existing = bot.schedules.find((s) => s.id === scheduleId);
+    if (!existing || (existing.threadRotation ?? "none") === threadRotation) return;
+    const next = bot.schedules.map((s) => (s.id === scheduleId ? { ...s, threadRotation } : s));
+    setBusy(true);
+    try {
+      await hostEntry.updateBot({ botId: bot.id, actorMemberId, schedules: next });
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
     } catch (error) {
@@ -604,13 +662,15 @@ export function BotSkillsTriggersPanels({
     const promptTemplate = newEvtTemplate.trim();
     if (!id || !promptTemplate) return;
 
+    const existingSub = bot.eventSubscriptions.find((e) => e.id === id);
     const entry: BotEventSubscription = {
       id,
       eventKind: newEvtKind,
       promptTemplate,
       ...(newEvtFilter.trim() ? { projectFilter: newEvtFilter.trim() } : {}),
       threadMode: newEvtThreadMode,
-      enabled: true,
+      threadRotation: newEvtThreadRotation,
+      enabled: existingSub?.enabled ?? true,
     };
 
     setBusy(true);
@@ -623,6 +683,7 @@ export function BotSkillsTriggersPanels({
       setNewEvtId("");
       setNewEvtFilter("");
       setNewEvtThreadMode("dedicated");
+      setNewEvtThreadRotation("none");
       setEvtResetNonce((n) => n + 1);
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
@@ -642,6 +703,37 @@ export function BotSkillsTriggersPanels({
     try {
       await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
       await onRefreshBrain();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadEventSubForEdit = (sub: BotEventSubscription) => {
+    setNewEvtId(sub.id);
+    setNewEvtKind(sub.eventKind);
+    setNewEvtFilter(sub.projectFilter ?? "");
+    setNewEvtThreadMode(sub.threadMode ?? "dedicated");
+    setNewEvtThreadRotation(sub.threadRotation ?? "none");
+    setNewEvtTemplate(sub.promptTemplate);
+  };
+
+  const handleUpdateEventSubThreadRotation = async (
+    subId: string,
+    threadRotation: BotScheduleThreadRotation,
+  ) => {
+    if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const existing = bot.eventSubscriptions.find((e) => e.id === subId);
+    if (!existing || (existing.threadRotation ?? "none") === threadRotation) return;
+    const next = bot.eventSubscriptions.map((e) => (e.id === subId ? { ...e, threadRotation } : e));
+    setBusy(true);
+    try {
+      await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
+      toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
     } finally {
       setBusy(false);
     }
@@ -1804,74 +1896,131 @@ export function BotSkillsTriggersPanels({
         </Text>
       ) : (
         <View style={styles.list}>
-          {bot.schedules.map((sched) => (
-            <View
-              key={sched.id}
-              style={[
-                styles.docRow,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <View style={styles.flexCol}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                  {sched.name} ({sched.id})
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  {sched.kind === "cron"
-                    ? `cron: ${sched.cronExpr ?? "* * * * *"}`
-                    : `interval: ${sched.intervalMinutes}m`}
-                  {sched.quietHoursStart && sched.quietHoursEnd
-                    ? ` · quiet ${sched.quietHoursStart}-${sched.quietHoursEnd}`
-                    : ""}
-                  {` · ${(sched.threadMode ?? "dedicated") === "dedicated" ? t("bots.scheduleThreadDedicated") : t("bots.scheduleThreadPrimary")}`}
-                </Text>
-                {(sched.notifyMemberIds?.length ?? 0) > 0 ? (
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                  >
-                    {t("bots.scheduleNotifySummary", {
-                      targets: sched
-                        .notifyMemberIds!.map((id) => memberNameById.get(id) ?? id)
-                        .join(", "),
-                      severity: t(
-                        getScheduleNotifySeverityLabelKey(sched.notifySeverity ?? "info"),
-                      ),
-                    })}
+          {bot.schedules.map((sched) => {
+            const schedThreadMode: BotScheduleThreadMode = sched.threadMode ?? "dedicated";
+            const schedThreadRotation: BotScheduleThreadRotation = sched.threadRotation ?? "none";
+            return (
+              <View
+                key={sched.id}
+                style={[
+                  styles.docRow,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <View style={styles.flexCol}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    {sched.name} ({sched.id})
                   </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {sched.kind === "cron"
+                      ? `cron: ${sched.cronExpr ?? "* * * * *"}`
+                      : `interval: ${sched.intervalMinutes}m`}
+                    {sched.quietHoursStart && sched.quietHoursEnd
+                      ? ` · quiet ${sched.quietHoursStart}-${sched.quietHoursEnd}`
+                      : ""}
+                    {` · ${schedThreadMode === "dedicated" ? t("bots.scheduleThreadDedicated") : t("bots.scheduleThreadPrimary")}`}
+                    {schedThreadMode === "dedicated"
+                      ? ` · ${t(getScheduleThreadRotationLabelKey(schedThreadRotation))}`
+                      : ""}
+                  </Text>
+                  {(sched.notifyMemberIds?.length ?? 0) > 0 ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                    >
+                      {t("bots.scheduleNotifySummary", {
+                        targets: sched
+                          .notifyMemberIds!.map((id) => memberNameById.get(id) ?? id)
+                          .join(", "),
+                        severity: t(
+                          getScheduleNotifySeverityLabelKey(sched.notifySeverity ?? "info"),
+                        ),
+                      })}
+                    </Text>
+                  ) : null}
+                  {canEdit && schedThreadMode === "dedicated" ? (
+                    <View style={styles.chipRow}>
+                      {SCHEDULE_THREAD_ROTATIONS.map((rot) => {
+                        const active = schedThreadRotation === rot;
+                        return (
+                          <Pressable
+                            key={rot}
+                            testID={`bot-schedule-thread-rotation-${sched.id}-${rot}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            disabled={busy}
+                            onPress={() => void handleUpdateScheduleThreadRotation(sched.id, rot)}
+                            style={[
+                              styles.chipBtn,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: active ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>
+                              {t(getScheduleThreadRotationLabelKey(rot))}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                </View>
+                {canEdit ? (
+                  <View style={styles.rowActions}>
+                    <Pressable
+                      testID={`bot-schedule-edit-${sched.id}`}
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => handleLoadScheduleForEdit(sched)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {t("settings.editAction")}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleRunScheduleNow(sched.id)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {t("bots.runNowAction")}
+                      </Text>
+                    </Pressable>
+                    <Switch
+                      value={sched.enabled}
+                      onValueChange={(val) => void handleToggleSchedule(sched.id, val)}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleDeleteSchedule(sched.id)}
+                      style={styles.iconBtn}
+                    >
+                      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
                 ) : null}
               </View>
-              {canEdit ? (
-                <View style={styles.rowActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void handleRunScheduleNow(sched.id)}
-                    style={[
-                      styles.chipBtn,
-                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                      {t("bots.runNowAction")}
-                    </Text>
-                  </Pressable>
-                  <Switch
-                    value={sched.enabled}
-                    onValueChange={(val) => void handleToggleSchedule(sched.id, val)}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void handleDeleteSchedule(sched.id)}
-                    style={styles.iconBtn}
-                  >
-                    <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-                  </Pressable>
-                </View>
-              ) : null}
-            </View>
-          ))}
+            );
+          })}
         </View>
       )}
 
@@ -1935,6 +2084,38 @@ export function BotSkillsTriggersPanels({
               );
             })}
           </View>
+          {newSchedThreadMode === "dedicated" ? (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.scheduleThreadRotationLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {SCHEDULE_THREAD_ROTATIONS.map((rot) => {
+                  const active = newSchedThreadRotation === rot;
+                  return (
+                    <Pressable
+                      key={rot}
+                      testID={`bot-new-schedule-thread-rotation-${rot}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setNewSchedThreadRotation(rot)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {t(getScheduleThreadRotationLabelKey(rot))}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
           <TextInput
             value={newSchedId}
             onChangeText={setNewSchedId}
@@ -2175,6 +2356,7 @@ export function BotSkillsTriggersPanels({
         <View style={styles.list}>
           {bot.eventSubscriptions.map((sub) => {
             const subThreadMode: BotScheduleThreadMode = sub.threadMode ?? "dedicated";
+            const subThreadRotation: BotScheduleThreadRotation = sub.threadRotation ?? "none";
             const nextThreadMode: BotScheduleThreadMode =
               subThreadMode === "dedicated" ? "primary" : "dedicated";
             return (
@@ -2194,6 +2376,9 @@ export function BotSkillsTriggersPanels({
                     {subThreadMode === "dedicated"
                       ? t("bots.eventThreadDedicated")
                       : t("bots.eventThreadPrimary")}
+                    {subThreadMode === "dedicated"
+                      ? ` · ${t(getScheduleThreadRotationLabelKey(subThreadRotation))}`
+                      : ""}
                   </Text>
                   <Text
                     numberOfLines={2}
@@ -2201,9 +2386,56 @@ export function BotSkillsTriggersPanels({
                   >
                     {sub.promptTemplate}
                   </Text>
+                  {canEdit && subThreadMode === "dedicated" ? (
+                    <View style={styles.chipRow}>
+                      {SCHEDULE_THREAD_ROTATIONS.map((rot) => {
+                        const active = subThreadRotation === rot;
+                        return (
+                          <Pressable
+                            key={rot}
+                            testID={`bot-event-thread-rotation-${sub.id}-${rot}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            disabled={busy}
+                            onPress={() => void handleUpdateEventSubThreadRotation(sub.id, rot)}
+                            style={[
+                              styles.chipBtn,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: active ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>
+                              {t(getScheduleThreadRotationLabelKey(rot))}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
                 </View>
                 {canEdit ? (
                   <View style={styles.rowActions}>
+                    <Pressable
+                      testID={`bot-event-edit-${sub.id}`}
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => handleLoadEventSubForEdit(sub)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {t("settings.editAction")}
+                      </Text>
+                    </Pressable>
                     <Pressable
                       testID={`bot-event-thread-mode-${sub.id}`}
                       accessibilityRole="button"
@@ -2300,6 +2532,38 @@ export function BotSkillsTriggersPanels({
               );
             })}
           </View>
+          {newEvtThreadMode === "dedicated" ? (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.scheduleThreadRotationLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {SCHEDULE_THREAD_ROTATIONS.map((rot) => {
+                  const active = newEvtThreadRotation === rot;
+                  return (
+                    <Pressable
+                      key={rot}
+                      testID={`bot-new-event-thread-rotation-${rot}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setNewEvtThreadRotation(rot)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {t(getScheduleThreadRotationLabelKey(rot))}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
           <TextInput
             value={newEvtId}
             onChangeText={setNewEvtId}

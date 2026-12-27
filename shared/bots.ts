@@ -338,6 +338,7 @@ export const BotEventSubscriptionSchema = z.object({
   promptTemplate: z.string().trim().min(1).max(4000),
   projectFilter: z.string().trim().max(120).optional(),
   threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
+  threadRotation: BotScheduleThreadRotationSchema.catch("none").optional(),
   enabled: z.boolean().catch(true).default(true),
 });
 export type BotEventSubscription = z.infer<typeof BotEventSubscriptionSchema>;
@@ -2795,6 +2796,12 @@ export function pickQuickJumpThreads(
 export function computeDedicatedEventThreadId(botId: string, subId: string): string {
   const h1 = fnv1aHash(`${botId}:${subId}`).toString(16).padStart(8, "0");
   const h2 = fnv1aHash(`evt:${botId}\0${subId}`).toString(16).padStart(8, "0");
+  return `thr_evt_${(h1 + h2).slice(0, 12)}`;
+}
+
+export function computeDailyEventThreadId(botId: string, subId: string, dateKey: string): string {
+  const h1 = fnv1aHash(`${botId}:${subId}:daily:${dateKey}`).toString(16).padStart(8, "0");
+  const h2 = fnv1aHash(`evt:${botId}\0${subId}\0daily\0${dateKey}`).toString(16).padStart(8, "0");
   return `thr_evt_${(h1 + h2).slice(0, 12)}`;
 }
 

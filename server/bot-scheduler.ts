@@ -1121,6 +1121,7 @@ export class BotScheduler {
           try {
             target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo, {
               triggerSource: "background",
+              nowMs,
             });
           } catch (resolveErr) {
             if (useDedicated) {
@@ -1164,12 +1165,21 @@ export class BotScheduler {
             triggerSource: "background",
           });
           if (sent.agentId !== resolvedAgentId || sent.threadId !== resolvedThreadId) {
+            const prevThreadId = resolvedThreadId;
+            const prevAgentId = resolvedAgentId;
             this.memoryStore.patchTriggerRunDispatch(runId, {
               threadId: sent.threadId,
               agentId: sent.agentId,
               delivery: resolvedDelivery,
             });
             this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
+            this.botRuntime.refreshActiveRunTarget(
+              prevThreadId !== sent.threadId ? prevThreadId : null,
+              prevAgentId !== sent.agentId ? prevAgentId : null,
+              nowMs,
+            );
+            resolvedThreadId = sent.threadId;
+            resolvedAgentId = sent.agentId;
             rec.threadId = sent.threadId;
           }
           results.push(rec);

@@ -1257,6 +1257,442 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(primaryTarget.thread.isPrimary).toBe(true);
   });
 
+  it("supports threadRotation (none/daily/per_run) for eventSubscriptions and archives stale schedule threads after 7 days", async () => {
+    const ledgerDir = fs.mkdtempSync(path.join(tmpDir, "sched-archive-ledger-"));
+    const ledger = new UsageLedger({ dataDir: ledgerDir });
+    const rt = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      usageLedger: ledger,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+    });
+    let agentSeq = 0;
+    const liveAgents = new Map<
+      string,
+      {
+        id: string;
+        status: string;
+        archivedAt: string | null;
+        pendingPermissions: unknown[];
+        waitingOn: number;
+      }
+    >();
+    const archivedAgentIds: string[] = [];
+    let listShouldThrow = false;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          const id = `ag_sched_rot_${++agentSeq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            archivedAt: null,
+            pendingPermissions: [],
+            waitingOn: 0,
+          });
+          return { id };
+        },
+        list: async () => {
+          if (listShouldThrow) {
+            throw new Error("agents.list unavailable");
+          }
+          return {
+            entries: Array.from(liveAgents.values()),
+            pageInfo: { hasNextPage: false, endCursor: null },
+          };
+        },
+        ref: (agentId: string) => ({
+          send: async () => {},
+          archive: async () => {
+            archivedAgentIds.push(agentId);
+            const existing = liveAgents.get(agentId);
+            if (existing) existing.archivedAt = new Date().toISOString();
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const { summary } = await rt.createBot(
+      {
+        id: "ops-watch-test",
+        name: "Ops Watch",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    const bot = summary.bot;
+
+    // 1. eventSubscriptions default (none) reuses one kind='schedule' thread
+    const noneSub = {
+      id: "ops-watch-none",
+      eventKind: "turn.pr_created" as const,
+      promptTemplate: "Check {summary}",
+      threadMode: "dedicated" as const,
+      enabled: true,
+    };
+    const eNone1 = await rt.ensureDedicatedEventThread(bot, noneSub, mockPaseo, {
+      nowMs: Date.parse("2026-12-20T08:00:00.000Z"),
+    });
+    const eNone2 = await rt.ensureDedicatedEventThread(bot, noneSub, mockPaseo, {
+      nowMs: Date.parse("2026-12-21T08:00:00.000Z"),
+    });
+    expect(eNone1.kind).toBe("schedule");
+    expect(eNone2.threadId).toBe(eNone1.threadId);
+
+    // 2. eventSubscriptions threadRotation='daily' reuses same-day thread and rotates next day
+    const dailySub = {
+      ...noneSub,
+      id: "ops-watch-daily",
+      threadRotation: "daily" as const,
+    };
+    const eDay1a = await rt.resolveEventTargetThread(bot, dailySub, mockPaseo, {
+      nowMs: Date.parse("2026-12-20T02:00:00.000Z"),
+    });
+    const eDay1b = await rt.resolveEventTargetThread(bot, dailySub, mockPaseo, {
+      nowMs: Date.parse("2026-12-20T05:00:00.000Z"),
+    });
+    const eDay2 = await rt.resolveEventTargetThread(bot, dailySub, mockPaseo, {
+      nowMs: Date.parse("2026-12-21T12:00:00.000Z"),
+    });
+    expect(eDay1a.thread.kind).toBe("schedule");
+    expect(eDay1b.thread.threadId).toBe(eDay1a.thread.threadId);
+    expect(eDay2.thread.threadId).not.toBe(eDay1a.thread.threadId);
+
+    // 3. eventSubscriptions threadRotation='per_run' creates fresh thread per call
+    const perRunSub = {
+      ...noneSub,
+      id: "ops-watch-per-run",
+      threadRotation: "per_run" as const,
+    };
+    const ePr1 = await rt.resolveEventTargetThread(bot, perRunSub, mockPaseo, {
+      nowMs: Date.parse("2026-12-20T08:00:00.000Z"),
+    });
+    const ePr2 = await rt.resolveEventTargetThread(bot, perRunSub, mockPaseo, {
+      nowMs: Date.parse("2026-12-20T08:00:30.000Z"),
+    });
+    expect(ePr1.thread.kind).toBe("schedule");
+    expect(ePr2.thread.threadId).not.toBe(ePr1.thread.threadId);
+
+    // 4. Stale schedule thread sweep (7-day retention)
+    const nowMs = Date.parse("2026-12-27T12:00:00.000Z");
+    const msPerDay = 24 * 60 * 60 * 1000;
+    const oldIso = new Date(nowMs - 8 * msPerDay).toISOString();
+    const boundaryIso = new Date(nowMs - 7 * msPerDay).toISOString();
+    const freshIso = new Date(nowMs - 2 * msPerDay).toISOString();
+
+    const makeSchedThread = (
+      threadId: string,
+      agentId: string,
+      lastActivityAt: string,
+      extra?: { isPrimary?: boolean; pinnedAt?: string | null; status?: string },
+    ) => {
+      liveAgents.set(agentId, {
+        id: agentId,
+        status: extra?.status ?? "idle",
+        archivedAt: null,
+        pendingPermissions: [],
+        waitingOn: 0,
+      });
+      memoryStore.upsertThread({
+        threadId,
+        botId: bot.id,
+        agentId,
+        title: `Auto · ${threadId}`,
+        isPrimary: extra?.isPrimary ?? false,
+        kind: "schedule",
+        pinnedAt: extra?.pinnedAt ?? null,
+        createdByMemberId: null,
+        createdAt: oldIso,
+        lastActivityAt,
+      });
+    };
+
+    makeSchedThread("thr_sched_old", "ag_sched_old", oldIso);
+    makeSchedThread("thr_evt_old", "ag_evt_old", oldIso);
+    makeSchedThread("thr_sched_boundary", "ag_sched_boundary", boundaryIso);
+    makeSchedThread("thr_sched_fresh", "ag_sched_fresh", freshIso);
+    makeSchedThread("thr_sched_pinned", "ag_sched_pinned", oldIso, { pinnedAt: freshIso });
+    makeSchedThread("thr_sched_running", "ag_sched_running", oldIso, { status: "running" });
+    makeSchedThread("thr_sched_active_run", "ag_sched_active_run", oldIso);
+    makeSchedThread("thr_sched_primary", "ag_sched_primary", oldIso, { isPrimary: true });
+
+    // Direct BotMemoryStore check: archiveStaleScheduleThreadsBatch sets 'auto_stale' and enforces guards
+    makeSchedThread("thr_sched_mem_old", "ag_sched_mem_old", oldIso);
+    const memBatchRes = memoryStore.archiveStaleScheduleThreadsBatch({
+      botId: bot.id,
+      candidates: [
+        { threadId: "thr_sched_mem_old", expectedLastActivityAt: oldIso },
+        { threadId: "thr_sched_boundary", expectedLastActivityAt: boundaryIso },
+        { threadId: "thr_sched_pinned", expectedLastActivityAt: oldIso },
+        { threadId: "thr_sched_primary", expectedLastActivityAt: oldIso },
+      ],
+      cutoffMs: nowMs - 7 * msPerDay,
+      nowMs,
+    });
+    expect(memBatchRes.archivedThreadIds).toEqual(["thr_sched_mem_old"]);
+    expect(memBatchRes.skippedThreadIds).toEqual([
+      "thr_sched_boundary",
+      "thr_sched_pinned",
+      "thr_sched_primary",
+    ]);
+    expect(memoryStore.getThread("thr_sched_mem_old")?.archivedReason).toBe("auto_stale");
+    expect(
+      memoryStore.archiveStaleScheduleThreadsBatch({
+        botId: bot.id,
+        candidates: [{ threadId: "thr_sched_mem_old", expectedLastActivityAt: oldIso }],
+        cutoffMs: nowMs - 7 * msPerDay,
+        nowMs,
+      }),
+    ).toEqual({ archivedThreadIds: [], skippedThreadIds: ["thr_sched_mem_old"] });
+
+    const rtInternals = rt as unknown as { activeRunThreadIds: Set<string> };
+    rtInternals.activeRunThreadIds.add("thr_sched_active_run");
+    try {
+      // If agents.list fails, sweep skips without archiving
+      listShouldThrow = true;
+      expect(await rt.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      listShouldThrow = false;
+
+      // Actual sweep archives only >7d non-primary, non-pinned, non-running schedule/event threads
+      // and syncs them to the host (which transitions archivedReason from 'auto_stale' to 'paseo_archived').
+      const sweepRes = await rt.sweepStaleScheduleThreads(mockPaseo, nowMs);
+      expect(new Set(sweepRes.archivedThreadIds)).toEqual(
+        new Set(["thr_sched_old", "thr_evt_old"]),
+      );
+      expect(memoryStore.getThread("thr_sched_old")?.archivedReason).toBe("paseo_archived");
+      expect(memoryStore.getThread("thr_evt_old")?.archivedReason).toBe("paseo_archived");
+      expect(memoryStore.getThreadHostArchivedAt("thr_sched_old")).not.toBeNull();
+      expect(memoryStore.getThreadHostArchivedAt("thr_evt_old")).not.toBeNull();
+      expect(memoryStore.getThread("thr_sched_boundary")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_fresh")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_pinned")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_running")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_active_run")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_primary")?.archivedAt).toBeNull();
+      expect(archivedAgentIds).toEqual(expect.arrayContaining(["ag_sched_old", "ag_evt_old"]));
+
+      const auditEvents = ledger
+        .queryAuditEvents({ category: "workspace_lifecycle", limit: 20 })
+        .events.filter((e) => e.action === "bot.thread.auto_archived_stale_schedule");
+      expect(auditEvents).toHaveLength(1);
+      expect(auditEvents[0]?.targetOwnerId).toBe(`bot:${bot.id}`);
+
+      // Idempotent second run
+      expect(await rt.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+
+      // 5. Hydration protects active schedule & event runs across restart (empty in-memory sets),
+      //    and settling an event run clears active tracking so it can be archived later.
+      const rtRestarted = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      await rtRestarted.updateBot(
+        {
+          botId: bot.id,
+          actorMemberId: "jerry",
+          eventSubscriptions: [noneSub],
+        },
+        mockPaseo,
+      );
+      makeSchedThread("thr_sched_hydrated", "ag_sched_hydrated", oldIso);
+      makeSchedThread("thr_evt_hydrated", "ag_evt_hydrated", oldIso);
+      const recentRunIso = new Date(nowMs - 60_000).toISOString();
+      memoryStore.recordTriggerRun(
+        {
+          runId: "run_sched_hyd_1",
+          botId: bot.id,
+          source: "schedule",
+          triggerId: "sched-hyd",
+          status: "queued",
+          summary: "Queued sched",
+          threadId: "thr_sched_hydrated",
+          createdAt: recentRunIso,
+        },
+        {
+          threadId: "thr_sched_hydrated",
+          threadTitle: "Auto · thr_sched_hydrated",
+          agentId: "ag_sched_hydrated",
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      memoryStore.recordTriggerRun(
+        {
+          runId: "run_evt_hyd_1",
+          botId: bot.id,
+          source: "event",
+          triggerId: noneSub.id,
+          status: "queued",
+          summary: "Queued event",
+          threadId: "thr_evt_hydrated",
+          createdAt: recentRunIso,
+        },
+        {
+          threadId: "thr_evt_hydrated",
+          threadTitle: `Event · ${noneSub.id} (${noneSub.eventKind})`,
+          agentId: "ag_evt_hydrated",
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+
+      // Fresh runtime has empty in-memory sets; hydration from SQLite must guard both active threads,
+      // while thr_sched_active_run (only in old rt's memory) is no longer protected.
+      expect(await rtRestarted.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: ["thr_sched_active_run"],
+      });
+      expect(memoryStore.getThread("thr_sched_hydrated")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_evt_hydrated")?.archivedAt).toBeNull();
+
+      // Settling the event run clears activeRunThreadIds/activeRunAgentIds and allows archive.
+      const evtSettleRes = await rtRestarted.handleScheduledRunTurnAfter({
+        botId: bot.id,
+        botAgentId: "ag_evt_hydrated",
+        threadId: "thr_evt_hydrated",
+        outcomeKind: "completed",
+        stopKind: "done",
+        asksUser: false,
+        promptText: "[Event: turn.pr_created] Check PR #1",
+        resultSummary: "All green",
+        nowMs,
+      });
+      expect(evtSettleRes.settledRunId).toBe("run_evt_hyd_1");
+      expect(memoryStore.getTriggerRunTracking("run_evt_hyd_1")?.settledAt).not.toBeNull();
+      expect(await rtRestarted.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: ["thr_evt_hydrated"],
+      });
+      expect(memoryStore.getThread("thr_sched_hydrated")?.archivedAt).toBeNull();
+
+      // 6. Cursor continuation / wrap-around with maxScanThreads & maxDueArchives
+      const cursorNowMs = nowMs;
+      const staleIds = [
+        "thr_sched_cur_1",
+        "thr_sched_cur_2",
+        "thr_sched_cur_3",
+        "thr_sched_cur_4",
+        "thr_sched_cur_5",
+      ];
+      for (const [idx, tid] of staleIds.entries()) {
+        makeSchedThread(
+          tid,
+          `ag_cur_${idx + 1}`,
+          new Date(nowMs - (15 - idx) * msPerDay).toISOString(),
+        );
+      }
+      const c1 = await rtRestarted.sweepStaleScheduleThreads(mockPaseo, cursorNowMs, {
+        maxScanThreads: 2,
+        maxDueArchives: 2,
+      });
+      const c2 = await rtRestarted.sweepStaleScheduleThreads(mockPaseo, cursorNowMs, {
+        maxScanThreads: 2,
+        maxDueArchives: 2,
+      });
+      const c3 = await rtRestarted.sweepStaleScheduleThreads(mockPaseo, cursorNowMs, {
+        maxScanThreads: 2,
+        maxDueArchives: 2,
+      });
+      const c4 = await rtRestarted.sweepStaleScheduleThreads(mockPaseo, cursorNowMs, {
+        maxScanThreads: 2,
+        maxDueArchives: 2,
+      });
+      expect(c1.archivedThreadIds).toHaveLength(2);
+      expect(c2.archivedThreadIds).toHaveLength(2);
+      expect(c3.archivedThreadIds).toHaveLength(1);
+      expect(c4.archivedThreadIds).toEqual([]);
+      expect(
+        new Set([...c1.archivedThreadIds, ...c2.archivedThreadIds, ...c3.archivedThreadIds]),
+      ).toEqual(new Set(staleIds));
+
+      // 7. Concurrent ensureDedicatedEventThread (none & daily) creates only 1 Paseo agent each
+      let concurrentCreates = 0;
+      const slowPaseo = {
+        ...mockPaseo,
+        agents: {
+          ...mockPaseo.agents,
+          create: async () => {
+            concurrentCreates += 1;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            const id = `ag_evt_conc_${concurrentCreates}`;
+            liveAgents.set(id, {
+              id,
+              status: "idle",
+              archivedAt: null,
+              pendingPermissions: [],
+              waitingOn: 0,
+            });
+            return { id };
+          },
+        },
+      } as unknown as PluginHookContext["paseo"];
+      const concNoneSub = {
+        ...noneSub,
+        id: "ops-watch-conc-none",
+        threadRotation: "none" as const,
+      };
+      const [n1, n2] = await Promise.all([
+        rtRestarted.ensureDedicatedEventThread(bot, concNoneSub, slowPaseo, { nowMs }),
+        rtRestarted.ensureDedicatedEventThread(bot, concNoneSub, slowPaseo, { nowMs }),
+      ]);
+      expect(n1.threadId).toBe(n2.threadId);
+      expect(n1.agentId).toBe(n2.agentId);
+      expect(concurrentCreates).toBe(1);
+
+      const concDailySub = {
+        ...noneSub,
+        id: "ops-watch-conc-daily",
+        threadRotation: "daily" as const,
+      };
+      const [d1, d2] = await Promise.all([
+        rtRestarted.ensureDedicatedEventThread(bot, concDailySub, slowPaseo, { nowMs }),
+        rtRestarted.ensureDedicatedEventThread(bot, concDailySub, slowPaseo, { nowMs }),
+      ]);
+      expect(d1.threadId).toBe(d2.threadId);
+      expect(d1.agentId).toBe(d2.agentId);
+      expect(concurrentCreates).toBe(2);
+    } finally {
+      rtInternals.activeRunThreadIds.delete("thr_sched_active_run");
+      ledger.close();
+    }
+  });
+
   it("splits composite provider/model specs, normalizes Bearer MCP headers, and injects [Attached MCP Servers] safely", async () => {
     expect(splitBotProviderSpec("antigravity/gemini-4-hydrogen")).toEqual({
       provider: "antigravity",
