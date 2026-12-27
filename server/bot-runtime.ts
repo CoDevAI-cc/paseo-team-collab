@@ -119,6 +119,7 @@ import {
   canMemberViewBot,
   classifyMemoryRelPath,
   cloneDefaultBotKnowledgePolicy,
+  computeDailyEventThreadId,
   computeDedicatedEventThreadId,
   computeThreadAutoArchiveAt,
   DEFAULT_BOT_AVATAR,
@@ -612,6 +613,8 @@ function computeDailyScheduleThreadId(botId: string, scheduleId: string, dateKey
     .slice(0, 12)}`;
 }
 
+export const STALE_SCHEDULE_THREAD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 function buildScheduleThreadTitle(name: string, suffix?: string): string {
   const prefix = "Auto · ";
   if (!suffix) {
@@ -620,6 +623,16 @@ function buildScheduleThreadTitle(name: string, suffix?: string): string {
   const tail = ` (${suffix})`;
   const maxNameLen = Math.max(1, 120 - prefix.length - tail.length);
   return `${prefix}${name.slice(0, maxNameLen)}${tail}`.slice(0, 120);
+}
+
+function buildEventThreadTitle(subId: string, eventKind: string, suffix?: string): string {
+  const base = `Event · ${subId} (${eventKind})`;
+  if (!suffix) {
+    return base.slice(0, 120);
+  }
+  const tail = ` (${suffix})`;
+  const maxBaseLen = Math.max(1, 120 - tail.length);
+  return `${base.slice(0, maxBaseLen)}${tail}`.slice(0, 120);
 }
 
 function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
@@ -1040,6 +1053,10 @@ export class BotRuntime {
   private orphanSweepCount = 0;
   private staleDelegationSweepCursor: {
     delegationSettledAt: string;
+    threadId: string;
+  } | null = null;
+  private staleScheduleSweepCursor: {
+    lastActivityAt: string;
     threadId: string;
   } | null = null;
   private beforeDeleteBotHook:
@@ -2864,15 +2881,31 @@ export class BotRuntime {
       } else if (kind === "event" && run.triggerId) {
         const sub = bot?.eventSubscriptions.find((s) => s.id === run.triggerId);
         const usesDedicated = !sub || (sub.threadMode ?? "dedicated") === "dedicated";
-        if (usesDedicated) {
+        const rotation = sub?.threadRotation ?? "none";
+        if (usesDedicated && rotation === "none") {
           const deterministicId = computeDedicatedEventThreadId(run.botId, run.triggerId);
-          const dedicatedTitle = sub ? `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120) : null;
+          const dedicatedTitle = sub ? buildEventThreadTitle(sub.id, sub.eventKind) : null;
           const matched = botThreads.find(
             (thr) =>
               thr.threadId === deterministicId ||
               (dedicatedTitle !== null &&
                 resolveBotThreadKind(thr) === "schedule" &&
                 thr.title === dedicatedTitle),
+          );
+          if (matched) {
+            resolvedThreadId = matched.threadId;
+          }
+        } else if (usesDedicated && rotation === "daily" && sub) {
+          const runMs = Date.parse(run.createdAt);
+          const dateKey = formatScheduleDateKeyInTimeZone(
+            Number.isFinite(runMs) ? runMs : Date.now(),
+          );
+          const dailyId = computeDailyEventThreadId(run.botId, run.triggerId, dateKey);
+          const dailyTitle = buildEventThreadTitle(sub.id, sub.eventKind, dateKey);
+          const matched = botThreads.find(
+            (thr) =>
+              thr.threadId === dailyId ||
+              (resolveBotThreadKind(thr) === "schedule" && thr.title === dailyTitle),
           );
           if (matched) {
             resolvedThreadId = matched.threadId;
@@ -5306,9 +5339,55 @@ export class BotRuntime {
     bot: BotDefinition,
     sub: BotEventSubscription,
     paseo: PaseoApi | null | undefined,
-    options?: { triggerSource?: RoutingTriggerSource },
+    options?: {
+      triggerSource?: RoutingTriggerSource;
+      nowMs?: number;
+      threadRotation?: BotScheduleThreadRotation;
+    },
   ): Promise<BotThreadSummary> {
-    const dedicatedTitle = `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120);
+    const rotation = options?.threadRotation ?? sub.threadRotation ?? "none";
+    const nowMs = options?.nowMs ?? Date.now();
+    if (rotation === "per_run") {
+      const uniqueId = this.generateUniqueThreadId("thr_evt");
+      const dateTimeTag = formatScheduleDateTimeTagInTimeZone(nowMs);
+      const perRunTitle = buildEventThreadTitle(sub.id, sub.eventKind, dateTimeTag);
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId: uniqueId,
+        title: perRunTitle,
+        randomPrefix: "thr_evt",
+        kind: "schedule",
+        titleSource: "auto",
+        createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
+        matchedThread: undefined,
+        paseo,
+        triggerSource: options?.triggerSource ?? "background",
+      });
+    }
+    if (rotation === "daily") {
+      const dateKey = formatScheduleDateKeyInTimeZone(nowMs);
+      const dailyId = computeDailyEventThreadId(bot.id, sub.id, dateKey);
+      const dailyTitle = buildEventThreadTitle(sub.id, sub.eventKind, dateKey);
+      const activeThreads = this.memoryStore.listThreads(bot.id);
+      const matchedThread = activeThreads.find(
+        (t) =>
+          t.threadId === dailyId ||
+          (resolveBotThreadKind(t) === "schedule" && t.title === dailyTitle),
+      );
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId: dailyId,
+        title: dailyTitle,
+        randomPrefix: "thr_evt",
+        kind: "schedule",
+        titleSource: "auto",
+        createdByMemberId: bot.scope === "team" ? null : bot.ownerMemberId,
+        matchedThread,
+        paseo,
+        triggerSource: options?.triggerSource ?? "background",
+      });
+    }
+    const dedicatedTitle = buildEventThreadTitle(sub.id, sub.eventKind);
     const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const matchedThread = activeThreads.find(
@@ -6196,6 +6275,248 @@ export class BotRuntime {
               cooldownBaseAtByThreadId: Object.fromEntries(
                 res.archivedThreadIds.map((tid) => [tid, cooldownBaseByThreadId.get(tid) ?? null]),
               ),
+            }),
+            timestamp: archivedAtIso,
+            referenceNowMs: nowMs,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
+    }
+
+    if (archivedThreadIds.length > 0) {
+      await this.syncSoftArchivedThreadsToHost(paseo, {
+        priorityThreadIds: archivedThreadIds,
+        backfillPending: options?.backfillHostArchivePending,
+        nowMs,
+      });
+    }
+
+    return { archivedThreadIds };
+  }
+
+  async sweepStaleScheduleThreads(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+    options?: {
+      maxScanThreads?: number;
+      maxDueArchives?: number;
+      retentionMs?: number;
+      backfillHostArchivePending?: boolean;
+    },
+  ): Promise<{ archivedThreadIds: string[] }> {
+    const retentionMs =
+      typeof options?.retentionMs === "number" && Number.isFinite(options.retentionMs)
+        ? Math.max(0, options.retentionMs)
+        : STALE_SCHEDULE_THREAD_RETENTION_MS;
+    const cutoffMs = nowMs - retentionMs;
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const PAGE_SIZE = 200;
+    const maxScanThreads =
+      typeof options?.maxScanThreads === "number" && Number.isFinite(options.maxScanThreads)
+        ? Math.max(1, Math.floor(options.maxScanThreads))
+        : 1000;
+    const maxDueArchives =
+      typeof options?.maxDueArchives === "number" && Number.isFinite(options.maxDueArchives)
+        ? Math.max(1, Math.floor(options.maxDueArchives))
+        : 200;
+
+    const byBot = new Map<string, Array<{ threadId: string; expectedLastActivityAt: string }>>();
+    let liveStates: Map<string, LiveAgentState> | null = null;
+    const startCursor = this.staleScheduleSweepCursor;
+    let cursor: { lastActivityAt: string; threadId: string } | null = startCursor;
+    let wrapped = false;
+    const seenThreadIds = new Set<string>();
+    let scannedCount = 0;
+    let selectedCount = 0;
+    let truncated = false;
+    let lastProcessedCursor: { lastActivityAt: string; threadId: string } | null = null;
+
+    const compareCursor = (
+      a: { lastActivityAt: string; threadId: string },
+      b: { lastActivityAt: string; threadId: string },
+    ): number => {
+      if (a.lastActivityAt !== b.lastActivityAt) {
+        return a.lastActivityAt < b.lastActivityAt ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    };
+
+    while (scannedCount < maxScanThreads && selectedCount < maxDueArchives) {
+      const pageLimit = Math.min(PAGE_SIZE, maxScanThreads - scannedCount);
+      const rawPage = this.memoryStore.findStaleScheduleAutoArchiveCandidateThreads({
+        cutoffIso,
+        limit: pageLimit,
+        cursor,
+      });
+      if (rawPage.length === 0) {
+        if (startCursor !== null && !wrapped) {
+          wrapped = true;
+          cursor = null;
+          continue;
+        }
+        break;
+      }
+      const rawPageHitLimit = rawPage.length >= pageLimit;
+      const lastRaw = rawPage[rawPage.length - 1]!;
+      const page: typeof rawPage = [];
+      let reachedStartAfterWrap = false;
+      for (const candidate of rawPage) {
+        if (
+          wrapped &&
+          startCursor &&
+          compareCursor(
+            { lastActivityAt: candidate.lastActivityAt, threadId: candidate.threadId },
+            startCursor,
+          ) > 0
+        ) {
+          reachedStartAfterWrap = true;
+          break;
+        }
+        if (seenThreadIds.has(candidate.threadId)) {
+          if (wrapped) {
+            reachedStartAfterWrap = true;
+          }
+          continue;
+        }
+        seenThreadIds.add(candidate.threadId);
+        page.push(candidate);
+        if (
+          wrapped &&
+          startCursor &&
+          compareCursor(
+            { lastActivityAt: candidate.lastActivityAt, threadId: candidate.threadId },
+            startCursor,
+          ) === 0
+        ) {
+          reachedStartAfterWrap = true;
+        }
+      }
+      if (page.length === 0) {
+        break;
+      }
+      scannedCount += page.length;
+
+      let hitDueArchiveLimit = false;
+      if (liveStates === null) {
+        try {
+          liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+        } catch (err) {
+          console.warn(
+            "[TeamCollab] Skipping stale schedule thread sweep because agents.list failed:",
+            err,
+          );
+          return { archivedThreadIds: [] };
+        }
+      }
+
+      for (const candidate of page) {
+        const activityMs = Date.parse(candidate.lastActivityAt);
+        if (!Number.isFinite(activityMs) || activityMs >= cutoffMs) {
+          continue;
+        }
+        if (
+          this.activeRunThreadIds.has(candidate.threadId) ||
+          this.activeRunAgentIds.has(candidate.agentId)
+        ) {
+          continue;
+        }
+        const st = liveStates.get(candidate.agentId);
+        if (st?.archivedAt) {
+          this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
+          continue;
+        }
+        if (
+          this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
+            respectPin: true,
+            respectAsksUser: false,
+          }) !== null
+        ) {
+          continue;
+        }
+        const entry = {
+          threadId: candidate.threadId,
+          expectedLastActivityAt: candidate.lastActivityAt,
+        };
+        const bucket = byBot.get(candidate.botId);
+        if (bucket) {
+          bucket.push(entry);
+        } else {
+          byBot.set(candidate.botId, [entry]);
+        }
+        selectedCount += 1;
+        if (selectedCount >= maxDueArchives) {
+          hitDueArchiveLimit = true;
+          truncated = true;
+          lastProcessedCursor = {
+            lastActivityAt: candidate.lastActivityAt,
+            threadId: candidate.threadId,
+          };
+          break;
+        }
+      }
+
+      if (hitDueArchiveLimit) {
+        break;
+      }
+      const lastPageCandidate = page[page.length - 1];
+      if (lastPageCandidate) {
+        lastProcessedCursor = {
+          lastActivityAt: lastPageCandidate.lastActivityAt,
+          threadId: lastPageCandidate.threadId,
+        };
+      }
+      if (reachedStartAfterWrap) {
+        break;
+      }
+      if (scannedCount >= maxScanThreads) {
+        truncated = true;
+        break;
+      }
+      if (!rawPageHitLimit) {
+        if (startCursor !== null && !wrapped) {
+          wrapped = true;
+          cursor = null;
+          continue;
+        }
+        break;
+      }
+      cursor = { lastActivityAt: lastRaw.lastActivityAt, threadId: lastRaw.threadId };
+    }
+
+    this.staleScheduleSweepCursor = truncated && lastProcessedCursor ? lastProcessedCursor : null;
+
+    if (selectedCount === 0) {
+      return { archivedThreadIds: [] };
+    }
+
+    const archivedAtIso = new Date(nowMs).toISOString();
+    const archivedThreadIds: string[] = [];
+    for (const [botId, botCandidates] of byBot) {
+      const res = this.memoryStore.archiveStaleScheduleThreadsBatch({
+        botId,
+        candidates: botCandidates,
+        cutoffMs,
+        nowMs,
+        timestamp: archivedAtIso,
+      });
+      if (res.archivedThreadIds.length > 0) {
+        archivedThreadIds.push(...res.archivedThreadIds);
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "bot.thread.auto_archived_stale_schedule",
+            riskLevel: "info",
+            actorSource: "system",
+            targetOwnerId: `bot:${botId}`,
+            summary: `Soft-archived ${res.archivedThreadIds.length} stale schedule thread(s) for bot '${botId}'`,
+            detail: JSON.stringify({
+              botId,
+              retentionMs,
+              cutoffIso,
+              archivedThreadIds: res.archivedThreadIds,
             }),
             timestamp: archivedAtIso,
             referenceNowMs: nowMs,
@@ -8684,7 +9005,11 @@ export class BotRuntime {
     bot: BotDefinition,
     sub: BotEventSubscription,
     paseo: PaseoApi,
-    options?: { triggerSource?: RoutingTriggerSource },
+    options?: {
+      triggerSource?: RoutingTriggerSource;
+      nowMs?: number;
+      threadRotation?: BotScheduleThreadRotation;
+    },
   ): Promise<{
     thread: BotThreadSummary;
     delivery: "dedicated" | "primary";
@@ -8694,6 +9019,8 @@ export class BotRuntime {
     if (useDedicated) {
       const thread = await this.ensureDedicatedEventThread(bot, sub, paseo, {
         triggerSource,
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        ...(options?.threadRotation ? { threadRotation: options.threadRotation } : {}),
       });
       if (thread.isPrimary && resolveBotThreadKind(thread) !== "schedule") {
         throw new Error(

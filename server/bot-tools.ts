@@ -939,12 +939,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
   const tools: AgentToolDefinition[] = [];
 
   if (botStore) {
+    const normalizeScheduleForTool = (schedule: BotSchedule) => ({
+      ...schedule,
+      threadRotation: schedule.threadRotation ?? "none",
+    });
     const enrichScheduleForTool = (liveBotId: string, schedule: BotSchedule, nowMs: number) => {
       const effectiveTimezone = resolveEffectiveTimeZone(schedule.timezone);
       const lastTriggerAt = memoryStore?.getLastTriggerRunAt(liveBotId, schedule.id) ?? null;
       const nextRunAt = computeScheduleNextRunAt(schedule, { nowMs, lastTriggerAt });
       return {
-        ...schedule,
+        ...normalizeScheduleForTool(schedule),
         effectiveTimezone,
         nextRunAt,
       };
@@ -1213,13 +1217,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           riskLevel: "info",
           summary: `Bot '${liveBot.id}' ${input.action}d schedule '${input.scheduleId}'`,
         });
+        const normalizedUpdatedSchedule = updatedSchedule
+          ? normalizeScheduleForTool(updatedSchedule)
+          : null;
+        const normalizedSchedules = nextSchedules.map(normalizeScheduleForTool);
         return {
           text: JSON.stringify(
             {
               ok: true,
               action: input.action,
               scheduleId: input.scheduleId,
-              schedule: updatedSchedule,
+              schedule: normalizedUpdatedSchedule,
             },
             null,
             2,
@@ -1228,8 +1236,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             ok: true,
             action: input.action,
             scheduleId: input.scheduleId,
-            schedule: updatedSchedule,
-            schedules: nextSchedules,
+            schedule: normalizedUpdatedSchedule,
+            schedules: normalizedSchedules,
           },
         };
       },

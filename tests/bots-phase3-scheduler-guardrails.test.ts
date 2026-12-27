@@ -5410,6 +5410,21 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       promptTemplate: "Check {summary}",
     });
     expect(parsedLegacy.threadMode).toBeUndefined();
+    expect(parsedLegacy.threadRotation).toBeUndefined();
+    const parsedDaily = BotEventSubscriptionSchema.parse({
+      id: "daily-sub",
+      eventKind: "turn.pr_created",
+      promptTemplate: "Check {summary}",
+      threadRotation: "daily",
+    });
+    expect(parsedDaily.threadRotation).toBe("daily");
+    const parsedInvalidRot = BotEventSubscriptionSchema.parse({
+      id: "bad-rot-sub",
+      eventKind: "turn.pr_created",
+      promptTemplate: "Check {summary}",
+      threadRotation: "weekly",
+    });
+    expect(parsedInvalidRot.threadRotation).toBe("none");
     const evtIdA = computeDedicatedEventThreadId("evt-bot", "sub-a");
     const evtIdB = computeDedicatedEventThreadId("evt-bot", "sub-b");
     expect(evtIdA).toBe(computeDedicatedEventThreadId("evt-bot", "sub-a"));

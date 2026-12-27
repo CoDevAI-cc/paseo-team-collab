@@ -823,21 +823,37 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(schedUpsert.isError).toBeUndefined();
     expect(botStore.getBot("ops-guard")?.schedules).toHaveLength(1);
     expect(botStore.getBot("ops-guard")?.schedules[0]?.cronExpr).toBe("0 9 * * *");
+    expect(
+      (schedUpsert.structuredContent as { schedule: { threadRotation?: string } }).schedule
+        .threadRotation,
+    ).toBe("none");
 
-    await byName
+    const schedPaused = await byName
       .get("bot_manage_schedule")!
       .execute({ action: "pause", scheduleId: "daily-host", confirmed: true }, ctx);
     expect(botStore.getBot("ops-guard")?.schedules[0]?.enabled).toBe(false);
+    expect(
+      (schedPaused.structuredContent as { schedule: { threadRotation?: string } }).schedule
+        .threadRotation,
+    ).toBe("none");
 
-    await byName
+    const schedResumed = await byName
       .get("bot_manage_schedule")!
       .execute({ action: "resume", scheduleId: "daily-host", confirmed: true }, ctx);
     expect(botStore.getBot("ops-guard")?.schedules[0]?.enabled).toBe(true);
+    expect(
+      (schedResumed.structuredContent as { schedule: { threadRotation?: string } }).schedule
+        .threadRotation,
+    ).toBe("none");
 
     const schedList = await byName
       .get("bot_manage_schedule")!
       .execute({ action: "list", confirmed: false }, ctx);
-    expect((schedList.structuredContent as { schedules: unknown[] }).schedules).toHaveLength(1);
+    const listedGuardSchedules = (
+      schedList.structuredContent as { schedules: Array<{ threadRotation?: string }> }
+    ).schedules;
+    expect(listedGuardSchedules).toHaveLength(1);
+    expect(listedGuardSchedules[0]?.threadRotation).toBe("none");
 
     await byName
       .get("bot_manage_schedule")!
@@ -963,6 +979,18 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(
       botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
     ).toBe("per_run");
+    expect(
+      (perRunUpsert.structuredContent as { schedule: { threadRotation?: string } }).schedule
+        .threadRotation,
+    ).toBe("per_run");
+
+    const perRunList = await manageNotifySched.execute({ action: "list", confirmed: false }, ctx);
+    const perRunListed = (
+      perRunList.structuredContent as {
+        schedules: Array<{ id: string; threadRotation?: string }>;
+      }
+    ).schedules.find((s) => s.id === "rot-per-run");
+    expect(perRunListed?.threadRotation).toBe("per_run");
 
     // Omitting threadRotation on rename preserves existing threadRotation
     const perRunRename = await manageNotifySched.execute(
@@ -992,6 +1020,10 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(dailyUpdate.isError).toBeUndefined();
     expect(
       botStore.getBot("ops-notify")?.schedules.find((s) => s.id === "rot-per-run")?.threadRotation,
+    ).toBe("daily");
+    expect(
+      (dailyUpdate.structuredContent as { schedule: { threadRotation?: string } }).schedule
+        .threadRotation,
     ).toBe("daily");
 
     const noneUpdate = await manageNotifySched.execute(

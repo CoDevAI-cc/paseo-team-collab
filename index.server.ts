@@ -1216,11 +1216,20 @@ export default function contribute(
         staleDelegationSweepInFlight = true;
         lastStaleSweepMs = nowMs;
         try {
-          await botRuntime.sweepStaleDelegationThreads(paseo, nowMs, {
-            backfillHostArchivePending: hostArchiveBackfillAllowed,
-          });
-        } catch (err) {
-          console.warn("[TeamCollab] Stale delegation sweep failed:", err);
+          try {
+            await botRuntime.sweepStaleDelegationThreads(paseo, nowMs, {
+              backfillHostArchivePending: hostArchiveBackfillAllowed,
+            });
+          } catch (err) {
+            console.warn("[TeamCollab] Stale delegation sweep failed:", err);
+          }
+          try {
+            await botRuntime.sweepStaleScheduleThreads(paseo, nowMs, {
+              backfillHostArchivePending: hostArchiveBackfillAllowed,
+            });
+          } catch (err) {
+            console.warn("[TeamCollab] Stale schedule sweep failed:", err);
+          }
         } finally {
           staleDelegationSweepInFlight = false;
         }

@@ -2878,6 +2878,145 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     }
   });
 
+  it("renders and saves threadRotation controls for schedules and eventSubscriptions", async () => {
+    setPlatformOs("ios");
+    const updateBotCalls: Array<{
+      schedules?: Array<{ id: string; threadRotation?: string }>;
+      eventSubscriptions?: Array<{ id: string; threadRotation?: string }>;
+    }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      updateBot: async (input) => {
+        updateBotCalls.push({
+          schedules: input.schedules?.map((s) => ({
+            id: s.id,
+            threadRotation: s.threadRotation,
+          })),
+          eventSubscriptions: input.eventSubscriptions?.map((e) => ({
+            id: e.id,
+            threadRotation: e.threadRotation,
+          })),
+        });
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              schedules: [
+                {
+                  id: "daily-patrol",
+                  name: "Daily Patrol",
+                  kind: "interval",
+                  intervalMinutes: 60,
+                  prompt: "Inspect status",
+                  threadMode: "dedicated",
+                  threadRotation: "daily",
+                  enabled: true,
+                },
+              ],
+              eventSubscriptions: [
+                {
+                  id: "watch-ci",
+                  eventKind: "turn.pr_created",
+                  promptTemplate: "Check {summary}",
+                  threadMode: "dedicated",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+
+      // Row rotation controls update schedule and event subscription directly
+      const schedPerRunBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-schedule-thread-rotation-daily-patrol-per_run",
+      )[0]!;
+      expect(schedPerRunBtn).toBeDefined();
+      await act(async () => {
+        await schedPerRunBtn.props.onPress();
+      });
+      expect(updateBotCalls[0]?.schedules).toEqual([
+        { id: "daily-patrol", threadRotation: "per_run" },
+      ]);
+
+      const evtDailyBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-event-thread-rotation-watch-ci-daily",
+      )[0]!;
+      expect(evtDailyBtn).toBeDefined();
+      await act(async () => {
+        await evtDailyBtn.props.onPress();
+      });
+      expect(updateBotCalls[1]?.eventSubscriptions).toEqual([
+        { id: "watch-ci", threadRotation: "daily" },
+      ]);
+
+      // Edit schedule populates form with existing threadRotation ('daily')
+      const schedEditBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-schedule-edit-daily-patrol",
+      )[0]!;
+      await act(async () => {
+        schedEditBtn.props.onPress();
+      });
+      const newSchedDailyChip = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-schedule-thread-rotation-daily",
+      )[0]!;
+      expect(newSchedDailyChip.props.accessibilityState).toEqual({ selected: true });
+
+      // Edit event subscription echoes missing threadRotation as 'none'
+      const evtEditBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-event-edit-watch-ci",
+      )[0]!;
+      await act(async () => {
+        evtEditBtn.props.onPress();
+      });
+      const newEvtNoneChip = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-event-thread-rotation-none",
+      )[0]!;
+      expect(newEvtNoneChip.props.accessibilityState).toEqual({ selected: true });
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      reg.dispose();
+    }
+  });
+
   it("sends threadMode='dedicated' with periodic-learning triggerId when running learning ad-hoc without an existing schedule", async () => {
     setPlatformOs("ios");
     const triggerCalls: Array<Record<string, unknown>> = [];

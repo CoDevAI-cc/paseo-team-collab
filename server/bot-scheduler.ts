@@ -1121,6 +1121,7 @@ export class BotScheduler {
           try {
             target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo, {
               triggerSource: "background",
+              nowMs,
             });
           } catch (resolveErr) {
             if (useDedicated) {

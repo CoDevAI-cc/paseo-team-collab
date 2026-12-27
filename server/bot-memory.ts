@@ -1149,6 +1149,9 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_threads_human_auto_archive
         ON bot_threads(bot_id, last_activity_at ASC)
         WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'human';
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_schedule_auto_archive
+        ON bot_threads(last_activity_at ASC, thread_id ASC)
+        WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'schedule';
       CREATE INDEX IF NOT EXISTS idx_bot_threads_host_archive_pending
         ON bot_threads(archived_at ASC, thread_id ASC)
         WHERE archived_at IS NOT NULL AND is_primary = 0 AND pinned_at IS NULL AND host_archived_at IS NULL;
@@ -2433,6 +2436,43 @@ export class BotMemoryStore {
     return collected.slice(0, bounded);
   }
 
+  findStaleScheduleAutoArchiveCandidateThreads(options: {
+    cutoffIso: string;
+    limit?: number;
+    cursor?: { lastActivityAt: string; threadId: string } | null;
+  }): BotThreadSummary[] {
+    if (this.closed) return [];
+    const rawLimit = options.limit ?? 200;
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      options.cursor && options.cursor.lastActivityAt && options.cursor.threadId
+        ? options.cursor
+        : null;
+    const cursorSql = cursor
+      ? `AND (last_activity_at > ? OR (last_activity_at = ? AND thread_id > ?))`
+      : "";
+    const params: Array<string | number> = [options.cutoffIso];
+    if (cursor) {
+      params.push(cursor.lastActivityAt, cursor.lastActivityAt, cursor.threadId);
+    }
+    params.push(bounded);
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE archived_at IS NULL
+           AND is_primary = 0
+           AND pinned_at IS NULL
+           AND kind = 'schedule'
+           AND last_activity_at < ?
+           ${cursorSql}
+         ORDER BY last_activity_at ASC, thread_id ASC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as BotThreadRow[];
+    return rows.map(mapBotThreadRow);
+  }
+
   archiveThreadsBatch(params: {
     botId: string;
     threadIds: readonly string[];
@@ -3155,6 +3195,112 @@ export class BotMemoryStore {
           row.last_activity_at,
         );
         if (!isThreadTaskCooldownElapsed(cooldownBaseAt, candidate.cooldownHours, params.nowMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const res = updateStmt.run(
+          timestamp,
+          candidate.threadId,
+          params.botId,
+          candidate.expectedLastActivityAt,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(candidate.threadId);
+        } else {
+          skippedThreadIds.push(candidate.threadId);
+        }
+      }
+    });
+
+    return { archivedThreadIds, skippedThreadIds };
+  }
+
+  archiveStaleScheduleThreadsBatch(params: {
+    botId: string;
+    candidates: ReadonlyArray<{
+      threadId: string;
+      expectedLastActivityAt: string;
+    }>;
+    cutoffMs: number;
+    nowMs: number;
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
+    if (this.closed || params.candidates.length === 0) {
+      return {
+        archivedThreadIds: [],
+        skippedThreadIds: params.candidates.map((c) => c.threadId),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const seen = new Set<string>();
+    const uniqueCandidates: Array<{
+      threadId: string;
+      expectedLastActivityAt: string;
+    }> = [];
+    for (const c of params.candidates) {
+      const id = c.threadId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueCandidates.push({
+        threadId: id,
+        expectedLastActivityAt: c.expectedLastActivityAt,
+      });
+    }
+    if (uniqueCandidates.length === 0) {
+      return { archivedThreadIds: [], skippedThreadIds: [] };
+    }
+
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, is_primary, pinned_at, archived_at, kind, last_activity_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = 'auto_stale', is_primary = 0
+       WHERE thread_id = ?
+         AND bot_id = ?
+         AND archived_at IS NULL
+         AND is_primary = 0
+         AND pinned_at IS NULL
+         AND kind = 'schedule'
+         AND last_activity_at = ?`,
+    );
+
+    this.withImmediateTx(() => {
+      for (const candidate of uniqueCandidates) {
+        if (!Number.isFinite(params.cutoffMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const row = lookupStmt.get(candidate.threadId) as
+          | {
+              thread_id: string;
+              bot_id: string;
+              is_primary: number;
+              pinned_at: string | null;
+              archived_at: string | null;
+              kind: string | null;
+              last_activity_at: string;
+            }
+          | undefined;
+        if (
+          !row ||
+          row.bot_id !== params.botId ||
+          row.archived_at !== null ||
+          row.is_primary !== 0 ||
+          row.pinned_at !== null ||
+          (row.kind ?? "human") !== "schedule" ||
+          row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const activityMs = Date.parse(row.last_activity_at);
+        if (!Number.isFinite(activityMs) || activityMs >= params.cutoffMs) {
           skippedThreadIds.push(candidate.threadId);
           continue;
         }
