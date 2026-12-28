@@ -10,12 +10,16 @@ import { BotStore } from "../server/bot-store.js";
 import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-credentials.js";
 import {
   DEFAULT_GIT_LEASE_TTL_SEC,
+  DEFAULT_MAX_POLL_ATTEMPTS,
+  DEFAULT_MAX_POLL_DURATION_MS,
+  DEFAULT_POLL_GRACE_MS,
   formatLeaseAuditLogLine,
   HubLeaseBroker,
   maskLeaseIdForLog,
   MAX_GIT_LEASE_TTL_SEC,
   normalizeAndValidateRepoSlug,
   normalizeAndValidateRepoSlugs,
+  resolvePendingPollDeadlinePlan,
   type LeaseAuditLogEvent,
 } from "../server/hub-lease-broker.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -3516,6 +3520,425 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         code: "LEASE_REVOKED",
         leaseId: "ekl_rev_active_newer",
       });
+    });
+  });
+
+  describe("dynamic pending poll deadline", () => {
+    it("computes bounded poll plans for 30m, 60m, >65m cap, missing/invalid, and already-expired timestamps", () => {
+      const nowMs = Date.parse("2026-12-28T01:00:00.000Z");
+
+      const plan30m = resolvePendingPollDeadlinePlan({
+        expiresAtMs: nowMs + 30 * 60_000,
+        nowMs,
+        pollWaitSec: 25,
+      });
+      expect(plan30m.alreadyExpired).toBe(false);
+      expect(plan30m.hasValidExpiry).toBe(true);
+      expect(plan30m.cappedByMaxDuration).toBe(false);
+      expect(plan30m.deadlineMs).toBe(nowMs + 30 * 60_000 + DEFAULT_POLL_GRACE_MS);
+      expect(plan30m.maxAttempts).toBeGreaterThanOrEqual(Math.ceil((30 * 60) / 25));
+
+      const plan60m = resolvePendingPollDeadlinePlan({
+        expiresAtMs: nowMs + 60 * 60_000,
+        nowMs,
+        pollWaitSec: 25,
+      });
+      expect(plan60m.alreadyExpired).toBe(false);
+      expect(plan60m.hasValidExpiry).toBe(true);
+      expect(plan60m.cappedByMaxDuration).toBe(false);
+      expect(plan60m.deadlineMs).toBe(nowMs + 60 * 60_000 + DEFAULT_POLL_GRACE_MS);
+      expect(plan60m.maxAttempts).toBeGreaterThanOrEqual(Math.ceil((60 * 60) / 25));
+
+      const plan120m = resolvePendingPollDeadlinePlan({
+        expiresAtMs: nowMs + 120 * 60_000,
+        nowMs,
+        pollWaitSec: 25,
+      });
+      expect(plan120m.alreadyExpired).toBe(false);
+      expect(plan120m.hasValidExpiry).toBe(true);
+      expect(plan120m.cappedByMaxDuration).toBe(true);
+      expect(plan120m.deadlineMs).toBe(nowMs + DEFAULT_MAX_POLL_DURATION_MS);
+      expect(plan120m.maxAttempts).toBeGreaterThanOrEqual(
+        Math.ceil(DEFAULT_MAX_POLL_DURATION_MS / 25_000),
+      );
+
+      for (const badValue of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const missingPlan = resolvePendingPollDeadlinePlan({
+          expiresAtMs: badValue,
+          nowMs,
+          pollWaitSec: 25,
+        });
+        expect(missingPlan.alreadyExpired).toBe(false);
+        expect(missingPlan.hasValidExpiry).toBe(false);
+        expect(missingPlan.maxAttempts).toBe(DEFAULT_MAX_POLL_ATTEMPTS);
+        expect(missingPlan.deadlineMs).toBe(nowMs + DEFAULT_MAX_POLL_ATTEMPTS * 25_000);
+      }
+
+      for (const expiredValue of [nowMs, nowMs - 1_000, 0, -5_000]) {
+        const expiredPlan = resolvePendingPollDeadlinePlan({
+          expiresAtMs: expiredValue,
+          nowMs,
+          pollWaitSec: 25,
+        });
+        expect(expiredPlan.alreadyExpired).toBe(true);
+        expect(expiredPlan.maxAttempts).toBe(0);
+      }
+
+      const explicitPlan = resolvePendingPollDeadlinePlan({
+        expiresAtMs: nowMs + 60 * 60_000,
+        nowMs,
+        pollWaitSec: 25,
+        explicitMaxPollAttempts: 3,
+      });
+      expect(explicitPlan.usesExplicitMaxAttempts).toBe(true);
+      expect(explicitPlan.maxAttempts).toBe(3);
+    });
+
+    it("keeps Hub pending approval alive across 30m window (>24 polls) without duplicate POST and exposes approvalExpiresAt", async () => {
+      let nowMs = Date.parse("2026-12-28T01:00:00.000Z");
+      const approvalExpiresAt = new Date(nowMs + 30 * 60_000).toISOString();
+      let postCount = 0;
+      let pollCount = 0;
+      let releaseGate!: () => void;
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let gateReached!: () => void;
+      const gateReachedPromise = new Promise<void>((resolve) => {
+        gateReached = resolve;
+      });
+
+      const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          postCount += 1;
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "appr_30m_hub",
+              lease_id: "lease_30m_hub",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              approval_expires_at: approvalExpiresAt,
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        pollCount += 1;
+        nowMs += 25_000;
+        if (pollCount === 30) {
+          gateReached();
+          await gatePromise;
+        }
+        if (pollCount < 71) {
+          return jsonResponse({ status: "approval_pending", approval_id: "appr_30m_hub" });
+        }
+        return jsonResponse({
+          status: "issued",
+          lease_id: "lease_30m_issued",
+          approval_id: "appr_30m_hub",
+          ephemeral_token: "eph_30m_secret",
+          expires_at: new Date(nowMs + 900_000).toISOString(),
+          granted_scopes: ["knowledge"],
+          token_delivered: true,
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          pollWaitSec: 25,
+          pollRetryDelayMs: 0,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: "ops-30m",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test-30m",
+      };
+
+      const first = await broker.resolveLease(req);
+      expect(first).toMatchObject({
+        status: "pending_approval",
+        approvalId: "appr_30m_hub",
+        expiresAt: approvalExpiresAt,
+        approvalExpiresAt,
+      });
+
+      await gateReachedPromise;
+      const midResolve = await broker.resolveLease(req);
+      expect(midResolve).toMatchObject({
+        status: "pending_approval",
+        approvalId: "appr_30m_hub",
+        approvalExpiresAt,
+      });
+      expect(postCount).toBe(1);
+      releaseGate();
+
+      await waitForCondition(() => broker.getStatusSummary()[0]?.status === "active");
+      expect(pollCount).toBe(71);
+      expect(postCount).toBe(1);
+      expect(await broker.resolveLease(req)).toMatchObject({
+        status: "active",
+        leaseId: "lease_30m_issued",
+      });
+    });
+
+    it("keeps Git pending approval alive across 60m window (>140 polls) without duplicate POST", async () => {
+      let nowMs = Date.parse("2026-12-28T01:00:00.000Z");
+      const approvalExpiresAt = new Date(nowMs + 60 * 60_000).toISOString();
+      let postCount = 0;
+      let pollCount = 0;
+      let releaseGate!: () => void;
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let gateReached!: () => void;
+      const gateReachedPromise = new Promise<void>((resolve) => {
+        gateReached = resolve;
+      });
+
+      const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          postCount += 1;
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "eka_60m_git",
+              lease_id: "ekl_60m_git",
+              expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+              approval_expires_at: approvalExpiresAt,
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        pollCount += 1;
+        nowMs += 25_000;
+        if (pollCount === 80) {
+          gateReached();
+          await gatePromise;
+        }
+        if (pollCount < 143) {
+          return jsonResponse({ status: "approval_pending", approval_id: "eka_60m_git" });
+        }
+        return jsonResponse({
+          status: "active",
+          lease_id: "ekl_60m_active",
+          approval_id: "eka_60m_git",
+          redeem_token: "rt_60m_secret",
+          expires_at: new Date(nowMs + 4 * 3_600_000).toISOString(),
+          repo_scopes: ["acme/web"],
+        });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          pollWaitSec: 25,
+          pollRetryDelayMs: 0,
+        }),
+      );
+
+      const req = {
+        botId: "workspace:ws-60m",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "test-60m",
+      };
+
+      const first = await broker.resolveGitLease(req);
+      expect(first).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_60m_git",
+        approvalExpiresAt,
+      });
+
+      await gateReachedPromise;
+      const midResolve = await broker.resolveGitLease(req);
+      expect(midResolve).toMatchObject({
+        status: "pending_approval",
+        approvalId: "eka_60m_git",
+      });
+      expect(postCount).toBe(1);
+      releaseGate();
+
+      await waitForCondition(() => broker.getGitStatusSummary()[0]?.status === "active");
+      expect(pollCount).toBe(143);
+      expect(postCount).toBe(1);
+    });
+
+    it("caps remote expiry beyond 65m and stops polling with POLL_DEADLINE_EXCEEDED", async () => {
+      let nowMs = Date.parse("2026-12-28T01:00:00.000Z");
+      const farFuture = new Date(nowMs + 180 * 60_000).toISOString();
+      let pollCount = 0;
+
+      const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "eka_180m_cap",
+              expires_at: farFuture,
+              approval_expires_at: farFuture,
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        pollCount += 1;
+        nowMs += 25_000;
+        return jsonResponse({ status: "approval_pending", approval_id: "eka_180m_cap" });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+          pollWaitSec: 25,
+          pollRetryDelayMs: 0,
+        }),
+      );
+
+      await broker.resolveGitLease({
+        botId: "workspace:ws-cap",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/cap"],
+        purpose: "test-cap",
+      });
+
+      await waitForCondition(() => broker.getGitStatusSummary()[0]?.status === "offline");
+      expect(pollCount).toBe(156); // 156 * 25s = 3900s = 65m
+      expect(broker.getGitStatusSummary()[0]).toMatchObject({
+        status: "offline",
+        code: "POLL_DEADLINE_EXCEEDED",
+      });
+      expect(broker.getPendingGitApproval({ memberUserId: 101, repoSlug: "acme/cap" })).toBeNull();
+    });
+
+    it("rejects already-expired and invalid Hub 202 approval_expires_at without starting background polling", async () => {
+      const nowMs = Date.parse("2026-12-28T01:00:00.000Z");
+      let postSeq = 0;
+      let getCount = 0;
+
+      const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          postSeq += 1;
+          if (postSeq === 1) {
+            return jsonResponse(
+              {
+                status: "approval_pending",
+                approval_id: "appr_hub_expired",
+                expires_at: new Date(nowMs + 900_000).toISOString(),
+                approval_expires_at: new Date(nowMs - 5_000).toISOString(),
+                provider: "builtin_web",
+              },
+              202,
+            );
+          }
+          return jsonResponse(
+            {
+              status: "approval_pending",
+              approval_id: "appr_hub_invalid",
+              expires_at: "not-a-timestamp",
+              provider: "builtin_web",
+            },
+            202,
+          );
+        }
+        getCount += 1;
+        return jsonResponse({ status: "approval_pending" });
+      });
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: fetchMock,
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+
+      const req = {
+        hubBinding: makeBinding(),
+        botId: "ops-bad-exp",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "test-bad-exp",
+      };
+
+      const expiredRes = await broker.resolveLease(req);
+      expect(expiredRes).toMatchObject({ status: "expired", code: "APPROVAL_EXPIRED" });
+
+      const invalidRes = await broker.resolveLease(req);
+      expect(invalidRes).toMatchObject({ status: "error", code: "INVALID_RESPONSE" });
+      expect(getCount).toBe(0);
+    });
+
+    it("includes dynamic expiry and remaining time in Hub lease pending_approval status prompt", async () => {
+      const approvalExpiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "POST") {
+              return jsonResponse(
+                {
+                  status: "approval_pending",
+                  approval_id: "appr_prompt_30m",
+                  expires_at: new Date(Date.now() + 4 * 3_600_000).toISOString(),
+                  approval_expires_at: approvalExpiresAt,
+                  provider: "builtin_web",
+                },
+                202,
+              );
+            }
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => reject(new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            });
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        }),
+      );
+
+      const { botStore, runtime } = createRuntimeWithBroker(broker);
+      const bot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "pend-prompt-bot",
+          ownerMemberId: "alice",
+          hubBinding: makeBinding(),
+          knowledgePolicy: {
+            ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+            mode: "hub",
+            externalMcpIds: [],
+            includeHostShared: true,
+          },
+        }),
+      );
+
+      const openRes = await runtime.handleAgentOpenBefore(
+        makeOpenRequest({ metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id } }),
+        makeHookContext(),
+      );
+      const promptText = (openRes!.appendSystemPrompt ?? []).join("\n");
+      expect(promptText).toContain("[Hub Lease Status]");
+      expect(promptText).toContain(`expires_at=${approvalExpiresAt}`);
+      expect(promptText).toMatch(/remaining=(?:30m|29m59s)/);
+      expect(promptText).not.toContain("5m");
+      expect(promptText).not.toContain("300s");
     });
   });
 });

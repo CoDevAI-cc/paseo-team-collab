@@ -16,10 +16,14 @@ export const DEFAULT_LEASE_MAX_COST_USD = 5;
 export const DEFAULT_POST_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_WAIT_SEC = 25;
 export const DEFAULT_MAX_POLL_ATTEMPTS = 24;
+export const DEFAULT_MAX_POLL_DURATION_MS = 65 * 60_000;
+export const DEFAULT_POLL_GRACE_MS = 60_000;
 export const DEFAULT_REVOKE_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_RETRY_DELAY_MS = 1_000;
 export const DEFAULT_OFFLINE_BACKOFF_MS = 30_000;
 export const MAX_STATUS_SUMMARY_ENTRIES = 500;
+
+const MAX_DYNAMIC_POLL_ATTEMPTS = 1_000;
 
 const MIN_TTL_SEC = 1;
 const MAX_TTL_SEC = 3_600;
@@ -214,6 +218,7 @@ export type HubLeaseResult =
       approvalId: string;
       leaseId?: string;
       expiresAt: string;
+      approvalExpiresAt?: string;
       provider: string;
     }
   | { status: "standalone"; reason: string }
@@ -235,6 +240,7 @@ export interface HubLeaseStatusSummaryEntry {
   leaseId?: string;
   approvalId?: string;
   expiresAt?: string;
+  approvalExpiresAt?: string;
   provider?: string;
   code?: string;
   updatedAt: string;
@@ -443,8 +449,89 @@ export interface HubLeaseBrokerOptions {
   pollRetryDelayMs?: number;
   revokeTimeoutMs?: number;
   maxPollAttempts?: number;
+  maxPollDurationMs?: number;
+  pollGraceMs?: number;
   offlineBackoffMs?: number;
   onAuditLog?: (entry: LeaseAuditLogEvent) => void;
+}
+
+export interface PollDeadlinePlan {
+  alreadyExpired: boolean;
+  hasValidExpiry: boolean;
+  deadlineMs: number;
+  maxAttempts: number;
+  cappedByMaxDuration: boolean;
+  usesExplicitMaxAttempts: boolean;
+}
+
+export function resolvePendingPollDeadlinePlan(params: {
+  expiresAtMs?: number | null;
+  nowMs: number;
+  pollWaitSec: number;
+  maxPollDurationMs?: number;
+  pollGraceMs?: number;
+  explicitMaxPollAttempts?: number;
+}): PollDeadlinePlan {
+  const maxPollDurationMs = Math.max(
+    1_000,
+    Math.trunc(params.maxPollDurationMs ?? DEFAULT_MAX_POLL_DURATION_MS),
+  );
+  const pollGraceMs = Math.max(0, Math.trunc(params.pollGraceMs ?? DEFAULT_POLL_GRACE_MS));
+  const pollWaitMs = Math.max(1_000, Math.max(0, Math.trunc(params.pollWaitSec)) * 1_000);
+  const hasExplicitMax = params.explicitMaxPollAttempts !== undefined;
+  const explicitMax =
+    params.explicitMaxPollAttempts !== undefined
+      ? Math.max(1, Math.trunc(params.explicitMaxPollAttempts))
+      : undefined;
+  const rawExpiresAtMs = params.expiresAtMs;
+  const hasValidExpiry = typeof rawExpiresAtMs === "number" && Number.isFinite(rawExpiresAtMs);
+
+  if (!hasValidExpiry) {
+    // Missing or invalid expiry timestamp: never poll indefinitely; fall back to bounded cap.
+    const fallbackDurationMs = Math.min(maxPollDurationMs, DEFAULT_MAX_POLL_ATTEMPTS * pollWaitMs);
+    return {
+      alreadyExpired: false,
+      hasValidExpiry: false,
+      deadlineMs: params.nowMs + fallbackDurationMs,
+      maxAttempts: explicitMax ?? DEFAULT_MAX_POLL_ATTEMPTS,
+      cappedByMaxDuration: false,
+      usesExplicitMaxAttempts: hasExplicitMax,
+    };
+  }
+
+  if (rawExpiresAtMs <= params.nowMs) {
+    return {
+      alreadyExpired: true,
+      hasValidExpiry: true,
+      deadlineMs: params.nowMs,
+      maxAttempts: 0,
+      cappedByMaxDuration: false,
+      usesExplicitMaxAttempts: hasExplicitMax,
+    };
+  }
+
+  const rawDeadlineMs = rawExpiresAtMs + pollGraceMs;
+  const maxDeadlineMs = params.nowMs + maxPollDurationMs;
+  const cappedByMaxDuration = rawDeadlineMs > maxDeadlineMs;
+  const deadlineMs = Math.min(rawDeadlineMs, maxDeadlineMs);
+  const effectiveWindowMs = Math.max(1, deadlineMs - params.nowMs);
+
+  // Give dynamic polling 2x headroom over nominal long-poll cadence so early Hub responses
+  // or transient retries do not prematurely evict a valid 30m/60m pending approval, while
+  // bounding tight loops if a broken Hub returns immediate approval_pending responses.
+  const dynamicMaxAttempts = Math.min(
+    MAX_DYNAMIC_POLL_ATTEMPTS,
+    Math.max(DEFAULT_MAX_POLL_ATTEMPTS, Math.ceil(effectiveWindowMs / pollWaitMs) * 2),
+  );
+
+  return {
+    alreadyExpired: false,
+    hasValidExpiry: true,
+    deadlineMs,
+    maxAttempts: explicitMax ?? dynamicMaxAttempts,
+    cappedByMaxDuration,
+    usesExplicitMaxAttempts: hasExplicitMax,
+  };
 }
 
 interface CacheKeyMeta {
@@ -471,6 +558,7 @@ interface PendingApprovalRecord extends CacheKeyMeta {
   approvalId: string;
   leaseId?: string;
   expiresAt: string;
+  approvalExpiresAt?: string;
   expiresAtMs: number;
   provider: string;
 }
@@ -781,7 +869,9 @@ export class HubLeaseBroker {
   private readonly pollTimeoutMs: number;
   private readonly pollRetryDelayMs: number;
   private readonly revokeTimeoutMs: number;
-  private readonly maxPollAttempts: number;
+  private readonly explicitMaxPollAttempts?: number;
+  private readonly maxPollDurationMs: number;
+  private readonly pollGraceMs: number;
   private readonly offlineBackoffMs: number;
   private readonly onAuditLog?: (entry: LeaseAuditLogEvent) => void;
 
@@ -831,10 +921,15 @@ export class HubLeaseBroker {
     );
     this.pollRetryDelayMs = Math.max(0, options.pollRetryDelayMs ?? DEFAULT_POLL_RETRY_DELAY_MS);
     this.revokeTimeoutMs = Math.max(10, options.revokeTimeoutMs ?? DEFAULT_REVOKE_TIMEOUT_MS);
-    this.maxPollAttempts = Math.max(
-      1,
-      Math.trunc(options.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS),
+    this.explicitMaxPollAttempts =
+      options.maxPollAttempts !== undefined
+        ? Math.max(1, Math.trunc(options.maxPollAttempts))
+        : undefined;
+    this.maxPollDurationMs = Math.max(
+      1_000,
+      Math.trunc(options.maxPollDurationMs ?? DEFAULT_MAX_POLL_DURATION_MS),
     );
+    this.pollGraceMs = Math.max(0, Math.trunc(options.pollGraceMs ?? DEFAULT_POLL_GRACE_MS));
     this.offlineBackoffMs = Math.max(0, options.offlineBackoffMs ?? DEFAULT_OFFLINE_BACKOFF_MS);
     this.onAuditLog = options.onAuditLog;
   }
@@ -998,6 +1093,9 @@ export class HubLeaseBroker {
           approvalId: existingPending.approvalId,
           ...(existingPending.leaseId ? { leaseId: existingPending.leaseId } : {}),
           expiresAt: existingPending.expiresAt,
+          ...(existingPending.approvalExpiresAt
+            ? { approvalExpiresAt: existingPending.approvalExpiresAt }
+            : {}),
           provider: existingPending.provider,
         };
       }
@@ -1065,6 +1163,9 @@ export class HubLeaseBroker {
         ...(entry.leaseId !== undefined ? { leaseId: entry.leaseId } : {}),
         ...(entry.approvalId !== undefined ? { approvalId: entry.approvalId } : {}),
         ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
+        ...(entry.approvalExpiresAt !== undefined
+          ? { approvalExpiresAt: entry.approvalExpiresAt }
+          : {}),
         ...(entry.provider !== undefined ? { provider: entry.provider } : {}),
         ...(entry.code !== undefined ? { code: entry.code } : {}),
         updatedAt: entry.updatedAt,
@@ -2379,6 +2480,7 @@ export class HubLeaseBroker {
       leaseId?: string;
       approvalId?: string;
       expiresAt?: string;
+      approvalExpiresAt?: string;
       provider?: string;
       code?: string;
     },
@@ -2405,6 +2507,9 @@ export class HubLeaseBroker {
       ...(patch.leaseId !== undefined ? { leaseId: patch.leaseId } : {}),
       ...(patch.approvalId !== undefined ? { approvalId: patch.approvalId } : {}),
       ...(patch.expiresAt !== undefined ? { expiresAt: patch.expiresAt } : {}),
+      ...(patch.approvalExpiresAt !== undefined
+        ? { approvalExpiresAt: patch.approvalExpiresAt }
+        : {}),
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
       ...(patch.code !== undefined ? { code: patch.code } : {}),
       updatedAt: new Date(this.now()).toISOString(),
@@ -2602,7 +2707,9 @@ export class HubLeaseBroker {
             message: "Approval superseded by revocation or disposal",
           };
         }
-        const expiresAtMs = Date.parse(data.expires_at);
+        const rawApprovalExpiresAt = data.approval_expires_at ?? undefined;
+        const effectiveExpiresAt = rawApprovalExpiresAt ?? data.expires_at;
+        const expiresAtMs = Date.parse(effectiveExpiresAt);
         if (!Number.isFinite(expiresAtMs)) {
           this.recordStatus(meta, { status: "error", code: "INVALID_RESPONSE" });
           return {
@@ -2611,11 +2718,35 @@ export class HubLeaseBroker {
             message: "Invalid approval expiration timestamp from Hub",
           };
         }
+        if (expiresAtMs <= this.now()) {
+          this.recordStatus(meta, {
+            status: "expired",
+            approvalId: data.approval_id,
+            ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+            expiresAt: effectiveExpiresAt,
+            ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
+            code: "APPROVAL_EXPIRED",
+          });
+          this.emitAuditLog({
+            event: "expire",
+            leaseKind: "hub",
+            ...(data.lease_id ? { leaseId: data.lease_id } : {}),
+            approvalId: data.approval_id,
+            code: "APPROVAL_EXPIRED",
+            source: "issue_pending",
+          });
+          return {
+            status: "expired",
+            code: "APPROVAL_EXPIRED",
+            message: "Hub returned an already-expired approval window",
+          };
+        }
         const pending: PendingApprovalRecord = {
           ...meta,
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           expiresAtMs,
           provider: data.provider,
         };
@@ -2629,14 +2760,16 @@ export class HubLeaseBroker {
           status: "pending_approval",
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           provider: data.provider,
         });
         return {
           status: "pending_approval",
           approvalId: data.approval_id,
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
-          expiresAt: data.expires_at,
+          expiresAt: effectiveExpiresAt,
+          ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           provider: data.provider,
         };
       }
@@ -2737,7 +2870,30 @@ export class HubLeaseBroker {
 
     void (async () => {
       try {
-        for (let attempt = 0; attempt < this.maxPollAttempts; attempt += 1) {
+        const plan = resolvePendingPollDeadlinePlan({
+          expiresAtMs: pending.expiresAtMs,
+          nowMs: this.now(),
+          pollWaitSec: this.pollWaitSec,
+          maxPollDurationMs: this.maxPollDurationMs,
+          pollGraceMs: this.pollGraceMs,
+          explicitMaxPollAttempts: this.explicitMaxPollAttempts,
+        });
+        if (plan.alreadyExpired) {
+          this.pendingApprovals.delete(meta.cacheKey);
+          this.recordStatus(meta, {
+            status: "expired",
+            approvalId: pending.approvalId,
+            ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+            expiresAt: pending.expiresAt,
+            ...(pending.approvalExpiresAt ? { approvalExpiresAt: pending.approvalExpiresAt } : {}),
+            code: "APPROVAL_EXPIRED",
+          });
+          return;
+        }
+        let exhaustionCode: "POLL_ATTEMPTS_EXHAUSTED" | "POLL_DEADLINE_EXCEEDED" =
+          "POLL_ATTEMPTS_EXHAUSTED";
+
+        for (let attempt = 0; attempt < plan.maxAttempts; attempt += 1) {
           if (
             this.isStale(meta.cacheKey, startVersion) ||
             pollController.signal.aborted ||
@@ -2746,15 +2902,24 @@ export class HubLeaseBroker {
             return;
           }
 
-          if (this.now() >= pending.expiresAtMs) {
+          const loopNowMs = this.now();
+          if (plan.hasValidExpiry && loopNowMs >= pending.expiresAtMs) {
             this.pendingApprovals.delete(meta.cacheKey);
             this.recordStatus(meta, {
               status: "expired",
               approvalId: pending.approvalId,
               ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+              expiresAt: pending.expiresAt,
+              ...(pending.approvalExpiresAt
+                ? { approvalExpiresAt: pending.approvalExpiresAt }
+                : {}),
               code: "APPROVAL_EXPIRED",
             });
             return;
+          }
+          if (loopNowMs >= plan.deadlineMs) {
+            exhaustionCode = "POLL_DEADLINE_EXCEEDED";
+            break;
           }
 
           const credResult = this.loadCredentials();
@@ -2799,14 +2964,29 @@ export class HubLeaseBroker {
             if (this.isStale(meta.cacheKey, startVersion) || pollController.signal.aborted) {
               return;
             }
-            if (attempt + 1 >= this.maxPollAttempts) {
+            const errNowMs = this.now();
+            if (plan.hasValidExpiry && errNowMs >= pending.expiresAtMs) {
+              this.pendingApprovals.delete(meta.cacheKey);
+              this.recordStatus(meta, {
+                status: "expired",
+                approvalId: pending.approvalId,
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                expiresAt: pending.expiresAt,
+                ...(pending.approvalExpiresAt
+                  ? { approvalExpiresAt: pending.approvalExpiresAt }
+                  : {}),
+                code: "APPROVAL_EXPIRED",
+              });
+              return;
+            }
+            if (attempt + 1 >= plan.maxAttempts || errNowMs >= plan.deadlineMs) {
               this.pendingApprovals.delete(meta.cacheKey);
               if (!this.getStillValidActive(meta.cacheKey)) {
                 this.recordStatus(meta, {
                   status: "offline",
                   approvalId: pending.approvalId,
                   ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-                  code: "POLL_FAILED",
+                  code: errNowMs >= plan.deadlineMs ? "POLL_DEADLINE_EXCEEDED" : "POLL_FAILED",
                 });
               }
               return;
@@ -2986,13 +3166,16 @@ export class HubLeaseBroker {
             return;
           }
 
-          if (attempt + 1 >= this.maxPollAttempts) {
+          if (attempt + 1 >= plan.maxAttempts || this.now() >= plan.deadlineMs) {
             this.pendingApprovals.delete(meta.cacheKey);
             if (!this.getStillValidActive(meta.cacheKey)) {
               this.recordStatus(meta, {
                 status: "offline",
                 approvalId: pending.approvalId,
-                code: code ?? `HTTP_${response.status}`,
+                code:
+                  this.now() >= plan.deadlineMs
+                    ? "POLL_DEADLINE_EXCEEDED"
+                    : (code ?? `HTTP_${response.status}`),
               });
             }
             return;
@@ -3011,7 +3194,7 @@ export class HubLeaseBroker {
               status: "offline",
               approvalId: pending.approvalId,
               ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-              code: "POLL_ATTEMPTS_EXHAUSTED",
+              code: exhaustionCode,
             });
           }
         }
@@ -3713,7 +3896,31 @@ export class HubLeaseBroker {
 
     void (async () => {
       try {
-        for (let attempt = 0; attempt < this.maxPollAttempts; attempt += 1) {
+        const plan = resolvePendingPollDeadlinePlan({
+          expiresAtMs: pending.expiresAtMs,
+          nowMs: this.now(),
+          pollWaitSec: this.pollWaitSec,
+          maxPollDurationMs: this.maxPollDurationMs,
+          pollGraceMs: this.pollGraceMs,
+          explicitMaxPollAttempts: this.explicitMaxPollAttempts,
+        });
+        if (plan.alreadyExpired) {
+          this.gitPendingApprovals.delete(meta.cacheKey);
+          this.recordGitStatus(meta, {
+            status: "expired",
+            approvalId: pending.approvalId,
+            ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+            expiresAt: pending.expiresAt,
+            ...(pending.approvalExpiresAt ? { approvalExpiresAt: pending.approvalExpiresAt } : {}),
+            ttlSec: pending.requestedTtlSec,
+            code: "APPROVAL_EXPIRED",
+          });
+          return;
+        }
+        let exhaustionCode: "POLL_ATTEMPTS_EXHAUSTED" | "POLL_DEADLINE_EXCEEDED" =
+          "POLL_ATTEMPTS_EXHAUSTED";
+
+        for (let attempt = 0; attempt < plan.maxAttempts; attempt += 1) {
           if (
             this.isGitStale(meta.cacheKey, startVersion) ||
             pollController.signal.aborted ||
@@ -3722,7 +3929,8 @@ export class HubLeaseBroker {
             return;
           }
 
-          if (this.now() >= pending.expiresAtMs) {
+          const loopNowMs = this.now();
+          if (plan.hasValidExpiry && loopNowMs >= pending.expiresAtMs) {
             this.gitPendingApprovals.delete(meta.cacheKey);
             this.recordGitStatus(meta, {
               status: "expired",
@@ -3736,6 +3944,10 @@ export class HubLeaseBroker {
               code: "APPROVAL_EXPIRED",
             });
             return;
+          }
+          if (loopNowMs >= plan.deadlineMs) {
+            exhaustionCode = "POLL_DEADLINE_EXCEEDED";
+            break;
           }
 
           const credResult = this.loadCredentials();
@@ -3780,14 +3992,30 @@ export class HubLeaseBroker {
             if (this.isGitStale(meta.cacheKey, startVersion) || pollController.signal.aborted) {
               return;
             }
-            if (attempt + 1 >= this.maxPollAttempts) {
+            const errNowMs = this.now();
+            if (plan.hasValidExpiry && errNowMs >= pending.expiresAtMs) {
+              this.gitPendingApprovals.delete(meta.cacheKey);
+              this.recordGitStatus(meta, {
+                status: "expired",
+                approvalId: pending.approvalId,
+                ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
+                expiresAt: pending.expiresAt,
+                ...(pending.approvalExpiresAt
+                  ? { approvalExpiresAt: pending.approvalExpiresAt }
+                  : {}),
+                ttlSec: pending.requestedTtlSec,
+                code: "APPROVAL_EXPIRED",
+              });
+              return;
+            }
+            if (attempt + 1 >= plan.maxAttempts || errNowMs >= plan.deadlineMs) {
               this.gitPendingApprovals.delete(meta.cacheKey);
               if (!this.getStillValidGitActive(meta.cacheKey)) {
                 this.recordGitStatus(meta, {
                   status: "offline",
                   approvalId: pending.approvalId,
                   ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-                  code: "POLL_FAILED",
+                  code: errNowMs >= plan.deadlineMs ? "POLL_DEADLINE_EXCEEDED" : "POLL_FAILED",
                 });
               }
               return;
@@ -4022,13 +4250,16 @@ export class HubLeaseBroker {
             return;
           }
 
-          if (attempt + 1 >= this.maxPollAttempts) {
+          if (attempt + 1 >= plan.maxAttempts || this.now() >= plan.deadlineMs) {
             this.gitPendingApprovals.delete(meta.cacheKey);
             if (!this.getStillValidGitActive(meta.cacheKey)) {
               this.recordGitStatus(meta, {
                 status: "offline",
                 approvalId: pending.approvalId,
-                code: code ?? `HTTP_${response.status}`,
+                code:
+                  this.now() >= plan.deadlineMs
+                    ? "POLL_DEADLINE_EXCEEDED"
+                    : (code ?? `HTTP_${response.status}`),
               });
             }
             return;
@@ -4047,7 +4278,7 @@ export class HubLeaseBroker {
               status: "offline",
               approvalId: pending.approvalId,
               ...(pending.leaseId ? { leaseId: pending.leaseId } : {}),
-              code: "POLL_ATTEMPTS_EXHAUSTED",
+              code: exhaustionCode,
             });
           }
         }

@@ -67,7 +67,7 @@ export function formatLeaseTtlLabel(ttlSec: number | null | undefined): string |
   return `${roundedSec}s`;
 }
 
-function formatApprovalRemainingLabel(remainingSec: number): string {
+export function formatApprovalRemainingLabel(remainingSec: number): string {
   const roundedSec = Math.max(1, Math.round(remainingSec));
   if (roundedSec % 3600 === 0 || roundedSec % 60 === 0 || roundedSec < 60) {
     return formatLeaseTtlLabel(roundedSec) ?? `${roundedSec}s`;
