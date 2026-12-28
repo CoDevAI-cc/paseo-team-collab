@@ -1049,4 +1049,95 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
       expect(res.hasImplicitWriteTarget, cmd).toBe(true);
     }
   });
+
+  it("closes F1-F3: deep nested subshells, pure-redirection subshells, and dynamic word placeholders", () => {
+    // F1: Deep nested `$(...)` (39 and 40 levels, unquoted and double-quoted) must not swallow trailing commands
+    for (const depth of [39, 40]) {
+      const unquotedNested = `echo ${'$(echo "'.repeat(depth)}ok${'")'.repeat(depth)} && git push origin main`;
+      const unquotedWrite = inspectProtectedGitWriteCommand(unquotedNested);
+      expect(unquotedWrite.isProtected, `unquoted depth ${depth}`).toBe(true);
+      expect(unquotedWrite.hasGitPush, `unquoted depth ${depth}`).toBe(true);
+      const unquotedTargets = extractGitTargetReposFromCommand(
+        unquotedNested,
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      );
+      expect(unquotedTargets.writeRepoSlugs, `unquoted depth ${depth}`).toEqual([]);
+      expect(unquotedTargets.hasImplicitWriteTarget, `unquoted depth ${depth}`).toBe(true);
+
+      const doubleQuotedNested = `echo "${'$(echo "'.repeat(depth)}ok${'")'.repeat(depth)}" && git push https://${TARGET_HOST}/acme/secret.git HEAD`;
+      const dqWrite = inspectProtectedGitWriteCommand(doubleQuotedNested);
+      expect(dqWrite.isProtected, `double-quoted depth ${depth}`).toBe(true);
+      expect(dqWrite.hasGitPush, `double-quoted depth ${depth}`).toBe(true);
+      const dqTargets = extractGitTargetReposFromCommand(
+        doubleQuotedNested,
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      );
+      expect(dqTargets.writeRepoSlugs, `double-quoted depth ${depth}`).toEqual(["acme/secret"]);
+      expect(dqTargets.hasImplicitWriteTarget, `double-quoted depth ${depth}`).toBe(false);
+    }
+
+    // F2: Pure-redirection segments must preserve and expand attached subshells
+    for (const cmd of [
+      "> $(git push origin main)",
+      "< $(git push origin main)",
+      "echo ok && > $(git push origin main)",
+    ]) {
+      const write = inspectProtectedGitWriteCommand(cmd);
+      expect(write.isProtected, cmd).toBe(true);
+      expect(write.hasGitPush, cmd).toBe(true);
+      const targets = extractGitTargetReposFromCommand(
+        cmd,
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      );
+      expect(targets.writeRepoSlugs, cmd).toEqual([]);
+      expect(targets.hasImplicitWriteTarget, cmd).toBe(true);
+    }
+
+    const redirGtWrite = inspectProtectedGitWriteCommand("2>/dev/null > $(gt pr create)");
+    expect(redirGtWrite.isProtected).toBe(true);
+    const redirGtTargets = extractGitTargetReposFromCommand(
+      "2>/dev/null > $(gt pr create)",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(redirGtTargets.writeRepoSlugs).toEqual([]);
+    expect(redirGtTargets.hasImplicitWriteTarget).toBe(true);
+
+    const redirExportedEnvWrite = inspectProtectedGitWriteCommand(
+      "export GITEA_CLI_REPO=acme/secret && > $(gt pr create)",
+    );
+    expect(redirExportedEnvWrite.isProtected).toBe(true);
+    const redirExportedEnvTargets = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/secret && > $(gt pr create)",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(redirExportedEnvTargets.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(redirExportedEnvTargets.hasImplicitWriteTarget).toBe(false);
+
+    // F3: Embedded `$(...)` and backticks inside words keep dynamic placeholders
+    for (const cmd of [
+      'GITEA_CLI_REPO="acme/allowed$(echo 2)" gt pr create',
+      'export GITEA_CLI_REPO="acme/allowed$(echo 2)" && gt pr create',
+      'GITEA_CLI_REPO="acme/allowed`echo 2`" gt pr create',
+      'gt pr create --repo="acme/allowed$(echo 2)"',
+      'gt pr create -R"acme/allowed$(echo 2)"',
+    ]) {
+      const res = extractGitTargetReposFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug);
+      expect(res.writeRepoSlugs, cmd).toEqual([]);
+      expect(res.hasImplicitWriteTarget, cmd).toBe(true);
+    }
+
+    // Benign commit message with embedded command substitution stays safe
+    const commitMsg = extractGitTargetReposFromCommand(
+      'git commit -m "hello $(date)"',
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(commitMsg.writeRepoSlugs).toEqual([]);
+    expect(commitMsg.hasImplicitWriteTarget).toBe(false);
+  });
 });

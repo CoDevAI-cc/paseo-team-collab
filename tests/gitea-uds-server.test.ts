@@ -2785,5 +2785,41 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(exportDashNRes.code).toBe("REPO_SCOPE_DENIED");
       expect(exportDashNRes.message).toContain("acme/secret");
     }
+
+    // F1-F3: 39-level nested push to secret, pure-redirection `> $(gt pr create)`,
+    // and embedded `$(...)` inside `GITEA_CLI_REPO` must all be denied.
+    const deepNestedSecretPush = `echo "${'$(echo "'.repeat(39)}ok${'")'.repeat(39)}" && git push https://git.ezcloud.cc/acme/secret.git HEAD`;
+    const deepNestedRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: deepNestedSecretPush,
+    });
+    expect(deepNestedRes.ok).toBe(false);
+    if (!deepNestedRes.ok) {
+      expect(deepNestedRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(deepNestedRes.message).toContain("acme/secret");
+    }
+
+    const redirSubshellRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "> $(gt pr create)",
+    });
+    expect(redirSubshellRes.ok).toBe(false);
+    if (!redirSubshellRes.ok) {
+      expect(redirSubshellRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(redirSubshellRes.message).toContain("acme/secret");
+    }
+
+    const dynamicEnvSubshellRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: 'GITEA_CLI_REPO="acme/allowed$(echo 2)" gt pr create',
+    });
+    expect(dynamicEnvSubshellRes.ok).toBe(false);
+    if (!dynamicEnvSubshellRes.ok) {
+      expect(dynamicEnvSubshellRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(dynamicEnvSubshellRes.message).toContain("acme/secret");
+    }
   });
 });

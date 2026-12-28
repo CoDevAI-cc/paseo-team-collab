@@ -585,110 +585,115 @@ export function isGitHubHostName(hostname: string | null | undefined): boolean {
   return bare === "github.com" || bare.endsWith(".github.com");
 }
 
-const MAX_SUBSHELL_NESTING_DEPTH = 32;
+interface SubshellFrame {
+  inSingle: boolean;
+  inDouble: boolean;
+  depth: number;
+  hasWord: boolean;
+}
 
-function readBalancedSubshell(
-  src: string,
-  startIdx: number,
-  nestingDepth = 0,
-  maxDepth = MAX_SUBSHELL_NESTING_DEPTH,
-): { inner: string; nextIndex: number } {
-  let depth = 1;
+function readBalancedSubshell(src: string, startIdx: number): { inner: string; nextIndex: number } {
+  // Explicit frame stack avoids JS call-stack overflow and keeps trailing commands
+  // (e.g. `&& git push`) outside the outer subshell even past 32 nested levels.
+  const stack: SubshellFrame[] = [{ inSingle: false, inDouble: false, depth: 1, hasWord: false }];
   let i = startIdx;
-  let inSingle = false;
-  let inDouble = false;
-  let hasWord = false;
 
-  while (i < src.length && depth > 0) {
+  while (i < src.length && stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
     const ch = src[i]!;
 
-    if (inSingle) {
+    if (frame.inSingle) {
       if (ch === "'") {
-        inSingle = false;
+        frame.inSingle = false;
       }
       i += 1;
       continue;
     }
 
-    if (inDouble) {
+    if (frame.inDouble) {
       if (ch === "\\" && i + 1 < src.length) {
         i += 2;
         continue;
       }
       if (ch === "$" && src[i + 1] === "(") {
-        if (nestingDepth >= maxDepth) {
-          // Stop safely on excessive nesting to prevent stack overflow.
-          return { inner: src.slice(startIdx), nextIndex: src.length };
-        }
-        const nested = readBalancedSubshell(src, i + 2, nestingDepth + 1, maxDepth);
-        i = nested.nextIndex;
+        stack.push({ inSingle: false, inDouble: false, depth: 1, hasWord: false });
+        i += 2;
         continue;
       }
       if (ch === '"') {
-        inDouble = false;
+        frame.inDouble = false;
       }
       i += 1;
       continue;
     }
 
     // Unquoted mode: skip POSIX word-start `#` comments up to newline.
-    if (!hasWord && ch === "#") {
+    if (!frame.hasWord && ch === "#") {
       while (i < src.length && src[i] !== "\n") {
         i += 1;
       }
       continue;
     }
     if (ch === "\\" && i + 1 < src.length) {
-      hasWord = true;
+      frame.hasWord = true;
       i += 2;
       continue;
     }
     if (ch === "$" && src[i + 1] === "'") {
       const decoded = readAnsiCQuotedWord(src, i + 2);
-      hasWord = true;
+      frame.hasWord = true;
       i = decoded.nextIndex;
       continue;
     }
     if (ch === "$" && src[i + 1] === '"') {
-      hasWord = true;
-      inDouble = true;
+      frame.hasWord = true;
+      frame.inDouble = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && src[i + 1] === "(") {
+      frame.hasWord = true;
+      stack.push({ inSingle: false, inDouble: false, depth: 1, hasWord: false });
       i += 2;
       continue;
     }
     if (ch === "'") {
-      hasWord = true;
-      inSingle = true;
+      frame.hasWord = true;
+      frame.inSingle = true;
       i += 1;
       continue;
     }
     if (ch === '"') {
-      hasWord = true;
-      inDouble = true;
+      frame.hasWord = true;
+      frame.inDouble = true;
       i += 1;
       continue;
     }
     if (ch === "(") {
-      hasWord = false;
-      depth += 1;
+      frame.hasWord = false;
+      frame.depth += 1;
       i += 1;
       continue;
     }
     if (ch === ")") {
-      hasWord = false;
-      depth -= 1;
+      frame.hasWord = false;
+      frame.depth -= 1;
+      if (frame.depth === 0) {
+        stack.pop();
+      }
       i += 1;
       continue;
     }
     if (/[\s;&|{}><\n]/.test(ch)) {
-      hasWord = false;
+      frame.hasWord = false;
       i += 1;
       continue;
     }
-    hasWord = true;
+    frame.hasWord = true;
     i += 1;
   }
 
-  const inner = src.slice(startIdx, depth === 0 ? i - 1 : i);
+  const inner = src.slice(startIdx, stack.length === 0 ? i - 1 : i);
   return { inner, nextIndex: i };
 }
 
@@ -976,6 +981,14 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
         flags.hasEmptySegment = true;
       }
       if (currentSegSubshells.length > 0) {
+        // Retain subshells from pure-redirection segments (e.g. `> $(git push ...)`).
+        segments.push({
+          tokens: [],
+          nextConnector,
+          subshells: currentSegSubshells,
+          hasSuspiciousQuoting: segHasSuspiciousQuoting,
+          hasUndecodableEscape: segHasUndecodableEscape,
+        });
         currentSegSubshells = [];
       }
       segHasSuspiciousQuoting = false;
@@ -1024,6 +1037,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
         const endTick = trimmed.indexOf("`", i + 1);
         if (endTick > i) {
           recordSubshell(trimmed.slice(i + 1, endTick));
+          currentWord += "`...`";
           i = endTick + 1;
           continue;
         }
@@ -1035,6 +1049,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
         flags.hasSubshell = true;
         const { inner, nextIndex } = readBalancedSubshell(trimmed, i + 2);
         recordSubshell(inner);
+        currentWord += "$(...)";
         i = nextIndex;
         continue;
       }
@@ -1121,6 +1136,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       const endTick = trimmed.indexOf("`", i + 1);
       if (endTick > i) {
         recordSubshell(trimmed.slice(i + 1, endTick));
+        currentWord += "`...`";
         i = endTick + 1;
         continue;
       }
@@ -1133,6 +1149,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       hasWord = true;
       const { inner, nextIndex } = readBalancedSubshell(trimmed, i + 2);
       recordSubshell(inner);
+      currentWord += "$(...)";
       i = nextIndex;
       continue;
     }
