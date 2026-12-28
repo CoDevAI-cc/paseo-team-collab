@@ -5573,3 +5573,205 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     failover.dispose();
   });
 });
+
+describe("discoverHostSkills trusted symlink allowlist", () => {
+  let rootTmp: string;
+  let fakeHome: string;
+  let otherHome: string;
+  let externalTrusted: string;
+  let agentsSkills: string;
+  let claudeSkills: string;
+  let vendorRoot: string;
+
+  const writeSkill = (dir: string, name: string, fileName = "SKILL.md"): string => {
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, fileName);
+    fs.writeFileSync(
+      filePath,
+      `---\nname: ${name}\ndescription: ${name} desc\n---\nBody\n`,
+      "utf8",
+    );
+    return dir;
+  };
+
+  beforeEach(() => {
+    rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-skill-links-"));
+    fakeHome = path.join(rootTmp, "home");
+    otherHome = path.join(rootTmp, "other-home");
+    externalTrusted = path.join(rootTmp, "external-trusted");
+    agentsSkills = path.join(fakeHome, ".agents", "skills");
+    claudeSkills = path.join(fakeHome, ".claude", "skills");
+    vendorRoot = path.join(fakeHome, ".agents", "vendor");
+    fs.mkdirSync(agentsSkills, { recursive: true });
+    fs.mkdirSync(claudeSkills, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  });
+
+  it("allows in-root, cross-root, vendor, project skill layout, and explicit trustedRoots symlinks", () => {
+    // Normal directory inside root
+    writeSkill(path.join(agentsSkills, "local-dir"), "Local Dir");
+
+    // Symlink to another directory inside the same root
+    const inRootTarget = writeSkill(path.join(agentsSkills, "in-root-target"), "In Root Target");
+    fs.symlinkSync(inRootTarget, path.join(agentsSkills, "in-root-link"));
+
+    // Cross-root symlink (~/.claude/skills/* -> ~/.agents/skills/*)
+    fs.symlinkSync(
+      path.join(agentsSkills, "local-dir"),
+      path.join(claudeSkills, "cross-root-link"),
+    );
+
+    // Vendor symlink (~/.agents/vendor/<repo>/skills/<skill>)
+    const vendorSkill = writeSkill(
+      path.join(vendorRoot, "diagram-design", "skills", "diagram-design"),
+      "Diagram Design",
+    );
+    fs.symlinkSync(vendorSkill, path.join(agentsSkills, "diagram-design"));
+
+    // File-level SKILL.md symlink into vendor
+    const vendorFileSkillDir = path.join(agentsSkills, "vendor-file-link");
+    fs.mkdirSync(vendorFileSkillDir, { recursive: true });
+    fs.symlinkSync(path.join(vendorSkill, "SKILL.md"), path.join(vendorFileSkillDir, "SKILL.md"));
+
+    // Project skill layouts under <homeDir>/projects/<...>/(.agents|.claude|.codex|.paseo)/skills/<skillDir>/SKILL.md
+    const agentsProjSkill = writeSkill(
+      path.join(fakeHome, "projects", "ai", "paseo", ".agents", "skills", "install-local"),
+      "Install Local",
+    );
+    const claudeProjSkill = writeSkill(
+      path.join(fakeHome, "projects", "mono", ".claude", "skills", "claude-proj"),
+      "Claude Proj",
+    );
+    const codexProjSkill = writeSkill(
+      path.join(fakeHome, "projects", "team", "app", ".codex", "skills", "codex-proj"),
+      "Codex Proj",
+    );
+    const paseoProjSkill = writeSkill(
+      path.join(fakeHome, "projects", "svc", ".paseo", "skills", "paseo-proj"),
+      "Paseo Proj",
+    );
+    fs.symlinkSync(agentsProjSkill, path.join(agentsSkills, "install-local"));
+    fs.symlinkSync(claudeProjSkill, path.join(agentsSkills, "claude-proj"));
+    fs.symlinkSync(codexProjSkill, path.join(agentsSkills, "codex-proj"));
+    fs.symlinkSync(paseoProjSkill, path.join(agentsSkills, "paseo-proj"));
+
+    // Explicit options.trustedRoots symlink
+    const trustedSkill = writeSkill(path.join(externalTrusted, "ext-skill"), "External Trusted");
+    fs.symlinkSync(trustedSkill, path.join(agentsSkills, "ext-skill"));
+
+    const discovered = discoverHostSkills([agentsSkills, claudeSkills], {
+      homeDir: fakeHome,
+      trustedRoots: [externalTrusted],
+    });
+    const ids = discovered.map((entry) => entry.id);
+
+    expect(ids).toEqual([
+      "claude-proj",
+      "codex-proj",
+      "diagram-design",
+      "ext-skill",
+      "in-root-link",
+      "in-root-target",
+      "install-local",
+      "local-dir",
+      "paseo-proj",
+      "vendor-file-link",
+      "cross-root-link",
+    ]);
+  });
+
+  it("rejects untrusted targets, path traversal, non-SKILL.md targets, invalid project layouts, .ssh paths, and broken links", () => {
+    // 1. Sibling temp dir outside allowlist (simulates /etc or another user's home)
+    const outsideOtherHomeSkill = writeSkill(
+      path.join(otherHome, "projects", "repo", ".agents", "skills", "other-user"),
+      "Other User",
+    );
+    fs.symlinkSync(outsideOtherHomeSkill, path.join(agentsSkills, "other-user"));
+
+    // 2. Traversal via .. escaping vendor root
+    fs.mkdirSync(path.join(vendorRoot, "repo"), { recursive: true });
+    const escapedTarget = writeSkill(path.join(rootTmp, "outside-escape"), "Escaped");
+    fs.symlinkSync(
+      path.join(vendorRoot, "repo", "..", "..", "..", "..", "outside-escape"),
+      path.join(agentsSkills, "traversal-escape"),
+    );
+    expect(fs.existsSync(escapedTarget)).toBe(true);
+
+    // 3. SKILL.md symlink pointing to non-SKILL.md file even inside vendor root
+    const vendorNonSkillDir = writeSkill(
+      path.join(vendorRoot, "docs", "skills", "readme-only"),
+      "Readme Only",
+      "README.md",
+    );
+    const badFileLinkDir = path.join(agentsSkills, "non-skill-filename");
+    fs.mkdirSync(badFileLinkDir, { recursive: true });
+    fs.symlinkSync(
+      path.join(vendorNonSkillDir, "README.md"),
+      path.join(badFileLinkDir, "SKILL.md"),
+    );
+
+    // 4. <homeDir>/projects/<repo>/SKILL.md (missing (.agents|.claude|.codex|.paseo)/skills/<skillDir>)
+    const flatProjectSkill = writeSkill(path.join(fakeHome, "projects", "my-repo"), "Flat Repo");
+    fs.symlinkSync(flatProjectSkill, path.join(agentsSkills, "flat-project"));
+
+    // 5. <homeDir>/projects/.agents/skills/<skill>/SKILL.md (missing <repo> segment)
+    const noRepoSegment = writeSkill(
+      path.join(fakeHome, "projects", ".agents", "skills", "no-repo"),
+      "No Repo",
+    );
+    fs.symlinkSync(noRepoSegment, path.join(agentsSkills, "no-repo-segment"));
+
+    // 6. <homeDir>/.ssh/foo/SKILL.md
+    const sshSkill = writeSkill(path.join(fakeHome, ".ssh", "foo"), "SSH Fake");
+    fs.symlinkSync(sshSkill, path.join(agentsSkills, "ssh-link"));
+
+    // 7. <homeDir>/Documents/foo/.agents/skills/bar/SKILL.md
+    const docsSkill = writeSkill(
+      path.join(fakeHome, "Documents", "foo", ".agents", "skills", "bar"),
+      "Docs Fake",
+    );
+    fs.symlinkSync(docsSkill, path.join(agentsSkills, "docs-link"));
+
+    // 8. Broken symlink
+    fs.symlinkSync(
+      path.join(vendorRoot, "missing-repo", "skills", "gone"),
+      path.join(agentsSkills, "broken-link"),
+    );
+
+    // Valid control entry to ensure discovery itself ran
+    writeSkill(path.join(agentsSkills, "valid-control"), "Valid Control");
+
+    const discovered = discoverHostSkills([agentsSkills], { homeDir: fakeHome });
+    expect(discovered.map((entry) => entry.id)).toEqual(["valid-control"]);
+  });
+
+  it("allows only root and explicit trustedRoots when homeDir is empty or unresolvable", () => {
+    const vendorSkill = writeSkill(
+      path.join(vendorRoot, "repo", "skills", "vendor-only"),
+      "Vendor Only",
+    );
+    const projSkill = writeSkill(
+      path.join(fakeHome, "projects", "repo", ".agents", "skills", "proj-only"),
+      "Proj Only",
+    );
+    const trustedSkill = writeSkill(path.join(externalTrusted, "explicit-only"), "Explicit Only");
+    fs.symlinkSync(vendorSkill, path.join(agentsSkills, "vendor-only"));
+    fs.symlinkSync(projSkill, path.join(agentsSkills, "proj-only"));
+    fs.symlinkSync(trustedSkill, path.join(agentsSkills, "explicit-only"));
+
+    const emptyHomeResult = discoverHostSkills([agentsSkills], {
+      homeDir: "",
+      trustedRoots: [externalTrusted],
+    });
+    expect(emptyHomeResult.map((entry) => entry.id)).toEqual(["explicit-only"]);
+
+    const missingHomeResult = discoverHostSkills([agentsSkills], {
+      homeDir: path.join(rootTmp, "does-not-exist-home"),
+      trustedRoots: [externalTrusted],
+    });
+    expect(missingHomeResult.map((entry) => entry.id)).toEqual(["explicit-only"]);
+  });
+});
