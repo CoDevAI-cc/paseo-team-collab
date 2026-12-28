@@ -968,4 +968,85 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
     expect(envIuGiteaRepo.writeRepoSlugs).toEqual([]);
     expect(envIuGiteaRepo.hasImplicitWriteTarget).toBe(true);
   });
+
+  it("covers Round 6 nested double-quoted subshells, POSIX ShellEnvScope gaps, and dynamic GITEA_CLI_REPO", () => {
+    // 1. Nested `$(...)` inside double quotes
+    const nestedQuotedSubshell = 'echo "$(echo "$(echo ")")" && git push origin main)"';
+    const nqsWrite = inspectProtectedGitWriteCommand(nestedQuotedSubshell);
+    expect(nqsWrite.isProtected).toBe(true);
+    expect(nqsWrite.hasGitPush).toBe(true);
+    expect(
+      extractGitTargetReposFromCommand(
+        nestedQuotedSubshell,
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ).hasImplicitWriteTarget,
+    ).toBe(true);
+
+    // Excessive nesting stops safely without stack overflow
+    const deepNested = `${'echo "$('.repeat(40)}git status${')"'.repeat(40)}`;
+    expect(() => parseShellCommand(deepNested)).not.toThrow();
+
+    // 2a. Valueless / empty `export` preserves export attribute
+    const exportNoVal = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO; GITEA_CLI_REPO=acme/secret; gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(exportNoVal.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(exportNoVal.hasImplicitWriteTarget).toBe(false);
+
+    const exportEmptyVal = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=; GITEA_CLI_REPO=acme/secret; gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(exportEmptyVal.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(exportEmptyVal.hasImplicitWriteTarget).toBe(false);
+
+    // 2b. Child shells do NOT inherit unexported parent locals
+    const wrapperNoLocals = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed; sh -c 'export GITEA_CLI_REPO && gt pr create'",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(wrapperNoLocals.writeRepoSlugs).toEqual([]);
+    expect(wrapperNoLocals.hasImplicitWriteTarget).toBe(true);
+
+    // 2c. `export -n` unexports instead of re-exporting
+    const exportDashN = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/allowed && export -n GITEA_CLI_REPO && gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(exportDashN.writeRepoSlugs).toEqual([]);
+    expect(exportDashN.hasImplicitWriteTarget).toBe(true);
+
+    // 2d. Per-segment subshell ordering + prefixed `eval` writeback
+    const subshellSeesPriorExport = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/secret && echo $(gt pr create)",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(subshellSeesPriorExport.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(subshellSeesPriorExport.hasImplicitWriteTarget).toBe(false);
+
+    const prefixedEvalWriteback = extractGitTargetReposFromCommand(
+      "FOO=1 eval 'export GITEA_CLI_REPO=acme/secret' && gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(prefixedEvalWriteback.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(prefixedEvalWriteback.hasImplicitWriteTarget).toBe(false);
+
+    // 3. Dynamic GITEA_CLI_REPO fails closed without keeping stale static slug
+    for (const cmd of [
+      "export GITEA_CLI_REPO=acme/allowed && GITEA_CLI_REPO=$TARGET gt pr create",
+      "GITEA_CLI_REPO='$(echo acme/secret)' gt pr create",
+    ]) {
+      const res = extractGitTargetReposFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug);
+      expect(res.writeRepoSlugs, cmd).toEqual([]);
+      expect(res.hasImplicitWriteTarget, cmd).toBe(true);
+    }
+  });
 });

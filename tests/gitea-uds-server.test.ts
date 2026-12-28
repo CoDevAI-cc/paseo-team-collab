@@ -2751,5 +2751,39 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(envDashRes.code).toBe("REPO_SCOPE_DENIED");
       expect(envDashRes.message).toContain("acme/secret");
     }
+
+    // Round 6: valueless export attribute preservation, no unexported local leak, and `export -n`
+    const valuelessExportRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: "export GITEA_CLI_REPO; GITEA_CLI_REPO=acme/secret; gt pr create",
+    });
+    expect(valuelessExportRes.ok).toBe(false);
+    if (!valuelessExportRes.ok) {
+      expect(valuelessExportRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(valuelessExportRes.message).toContain("acme/secret");
+    }
+
+    const noLocalInheritRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "GITEA_CLI_REPO=acme/allowed; sh -c 'export GITEA_CLI_REPO && gt pr create'",
+    });
+    expect(noLocalInheritRes.ok).toBe(false);
+    if (!noLocalInheritRes.ok) {
+      expect(noLocalInheritRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(noLocalInheritRes.message).toContain("acme/secret");
+    }
+
+    const exportDashNRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "export GITEA_CLI_REPO=acme/allowed && export -n GITEA_CLI_REPO && gt pr create",
+    });
+    expect(exportDashNRes.ok).toBe(false);
+    if (!exportDashNRes.ok) {
+      expect(exportDashNRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(exportDashNRes.message).toContain("acme/secret");
+    }
   });
 });

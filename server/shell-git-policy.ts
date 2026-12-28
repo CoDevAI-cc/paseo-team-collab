@@ -17,6 +17,8 @@ export interface ShellParseFlags {
 export interface ParsedShellSegment {
   tokens: readonly string[];
   nextConnector: ShellConnector;
+  /** Subshells (`$(...)` / backticks) captured while lexing this segment. */
+  subshells: readonly string[];
   /** True when lexing this segment encountered ANSI-C / locale quoting or unsafe expansion. */
   hasSuspiciousQuoting: boolean;
   /** True when this segment encountered ANSI-C hex/unicode/octal/control escapes. */
@@ -583,7 +585,14 @@ export function isGitHubHostName(hostname: string | null | undefined): boolean {
   return bare === "github.com" || bare.endsWith(".github.com");
 }
 
-function readBalancedSubshell(src: string, startIdx: number): { inner: string; nextIndex: number } {
+const MAX_SUBSHELL_NESTING_DEPTH = 32;
+
+function readBalancedSubshell(
+  src: string,
+  startIdx: number,
+  nestingDepth = 0,
+  maxDepth = MAX_SUBSHELL_NESTING_DEPTH,
+): { inner: string; nextIndex: number } {
   let depth = 1;
   let i = startIdx;
   let inSingle = false;
@@ -604,6 +613,15 @@ function readBalancedSubshell(src: string, startIdx: number): { inner: string; n
     if (inDouble) {
       if (ch === "\\" && i + 1 < src.length) {
         i += 2;
+        continue;
+      }
+      if (ch === "$" && src[i + 1] === "(") {
+        if (nestingDepth >= maxDepth) {
+          // Stop safely on excessive nesting to prevent stack overflow.
+          return { inner: src.slice(startIdx), nextIndex: src.length };
+        }
+        const nested = readBalancedSubshell(src, i + 2, nestingDepth + 1, maxDepth);
+        i = nested.nextIndex;
         continue;
       }
       if (ch === '"') {
@@ -929,6 +947,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
   }
 
   let currentSeg: string[] = [];
+  let currentSegSubshells: string[] = [];
   let currentWord = "";
   let hasWord = false;
   let segHasSuspiciousQuoting = false;
@@ -936,6 +955,11 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
   let inSingle = false;
   let inDouble = false;
   let i = 0;
+
+  const recordSubshell = (inner: string) => {
+    subshells.push(inner);
+    currentSegSubshells.push(inner);
+  };
 
   const flushWord = () => {
     if (hasWord) {
@@ -951,6 +975,9 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       if (!allowEmpty) {
         flags.hasEmptySegment = true;
       }
+      if (currentSegSubshells.length > 0) {
+        currentSegSubshells = [];
+      }
       segHasSuspiciousQuoting = false;
       segHasUndecodableEscape = false;
       return;
@@ -958,10 +985,12 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
     segments.push({
       tokens: currentSeg,
       nextConnector,
+      subshells: currentSegSubshells,
       hasSuspiciousQuoting: segHasSuspiciousQuoting,
       hasUndecodableEscape: segHasUndecodableEscape,
     });
     currentSeg = [];
+    currentSegSubshells = [];
     segHasSuspiciousQuoting = false;
     segHasUndecodableEscape = false;
   };
@@ -994,7 +1023,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
         flags.hasSubshell = true;
         const endTick = trimmed.indexOf("`", i + 1);
         if (endTick > i) {
-          subshells.push(trimmed.slice(i + 1, endTick));
+          recordSubshell(trimmed.slice(i + 1, endTick));
           i = endTick + 1;
           continue;
         }
@@ -1005,7 +1034,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       if (ch === "$" && trimmed[i + 1] === "(") {
         flags.hasSubshell = true;
         const { inner, nextIndex } = readBalancedSubshell(trimmed, i + 2);
-        subshells.push(inner);
+        recordSubshell(inner);
         i = nextIndex;
         continue;
       }
@@ -1079,7 +1108,11 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       } else {
         flushWord();
       }
+      const prevSubCount = subshells.length;
       i = skipRedirectionOperatorAndTarget(trimmed, i, subshells, flags);
+      for (let s = prevSubCount; s < subshells.length; s += 1) {
+        currentSegSubshells.push(subshells[s]!);
+      }
       continue;
     }
     if (ch === "`") {
@@ -1087,7 +1120,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       hasWord = true;
       const endTick = trimmed.indexOf("`", i + 1);
       if (endTick > i) {
-        subshells.push(trimmed.slice(i + 1, endTick));
+        recordSubshell(trimmed.slice(i + 1, endTick));
         i = endTick + 1;
         continue;
       }
@@ -1099,7 +1132,7 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       flags.hasSubshell = true;
       hasWord = true;
       const { inner, nextIndex } = readBalancedSubshell(trimmed, i + 2);
-      subshells.push(inner);
+      recordSubshell(inner);
       i = nextIndex;
       continue;
     }
@@ -1178,7 +1211,11 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       if (trimmed[i + 1] === ">") {
         flags.hasRedirection = true;
         flushWord();
+        const prevSubCount = subshells.length;
         i = skipRedirectionOperatorAndTarget(trimmed, i + 1, subshells, flags);
+        for (let s = prevSubCount; s < subshells.length; s += 1) {
+          currentSegSubshells.push(subshells[s]!);
+        }
         continue;
       }
       const isAnd = trimmed[i + 1] === "&";
@@ -1265,6 +1302,17 @@ function cloneEnvScope(scope: ShellEnvScope): ShellEnvScope {
   };
 }
 
+function sanitizeTrackedEnvValue(key: string, val: string): string {
+  if (key !== "GITEA_CLI_REPO") {
+    return val;
+  }
+  // Dynamic expansions cannot be statically resolved; clear value while preserving export attr.
+  if (!val || val.includes("$") || val.includes("`")) {
+    return "";
+  }
+  return val;
+}
+
 function applyCommandPrefixToScope(
   baseScope: ShellEnvScope,
   unwrapped: UnwrapPrefixResult,
@@ -1280,14 +1328,9 @@ function applyCommandPrefixToScope(
     const eqIdx = a.indexOf("=");
     if (eqIdx <= 0) continue;
     const key = a.slice(0, eqIdx);
-    const val = a.slice(eqIdx + 1);
-    if (val) {
-      child.exported.set(key, val);
-      child.locals.set(key, val);
-    } else {
-      child.exported.delete(key);
-      child.locals.delete(key);
-    }
+    const storedVal = sanitizeTrackedEnvValue(key, a.slice(eqIdx + 1));
+    child.exported.set(key, storedVal);
+    child.locals.set(key, storedVal);
   }
   return child;
 }
@@ -1313,6 +1356,7 @@ function spliceEnvSplitString(
       {
         tokens: [...prefix, ...only.tokens, ...trailing],
         nextConnector: sourceSeg.nextConnector,
+        subshells: only.subshells,
         hasSuspiciousQuoting: sourceSeg.hasSuspiciousQuoting || only.hasSuspiciousQuoting,
         hasUndecodableEscape: sourceSeg.hasUndecodableEscape || only.hasUndecodableEscape,
       },
@@ -1326,6 +1370,7 @@ function spliceEnvSplitString(
     out.push({
       tokens: [...(isFirst ? prefix : []), ...ps.tokens, ...(isLast ? trailing : [])],
       nextConnector: isLast ? sourceSeg.nextConnector : ps.nextConnector,
+      subshells: ps.subshells,
       hasSuspiciousQuoting: sourceSeg.hasSuspiciousQuoting || ps.hasSuspiciousQuoting,
       hasUndecodableEscape: sourceSeg.hasUndecodableEscape || ps.hasUndecodableEscape,
     });
@@ -1455,7 +1500,6 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
         // Single-dash short flag bundle (e.g. `-iu`, `-iS`, `-iS"git push"`, `-uKEY`, `-C/tmp`).
         if (tok.startsWith("-") && !tok.startsWith("--") && tok.length > 1) {
           let bundleClearedEnv = false;
-          const bundleUnsetKeys: string[] = [];
           let consumedNext = false;
 
           for (let k = 1; k < tok.length; k += 1) {
@@ -1476,7 +1520,6 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
               }
               if (flag === "u" && val) {
                 recordUnsetKey(val);
-                bundleUnsetKeys.push(val);
               }
               break;
             }
@@ -1489,11 +1532,7 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
                 afterFlagIdx = idx + 2;
               }
               if (payload) {
-                const preservedEnvFlags: string[] = [];
-                if (bundleClearedEnv) preservedEnvFlags.push("-i");
-                for (const key of bundleUnsetKeys) {
-                  preservedEnvFlags.push("-u", key);
-                }
+                const preservedEnvFlags = bundleClearedEnv ? ["-i"] : [];
                 const expanded = spliceEnvSplitString(
                   seg,
                   idx,
@@ -1702,22 +1741,23 @@ function collectExpandedInvocations(
     return;
   }
 
-  for (const sub of parsed.subshells) {
-    collectExpandedInvocations(
-      parseShellCommand(sub),
-      baseCwd,
-      depth + 1,
-      maxDepth,
-      out,
-      cloneEnvScope(scope),
-    );
-  }
-
   let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
   const expandOneSegment = (parsedSeg: ParsedShellSegment, segDepth: number): void => {
     if (segDepth > maxDepth) {
       return;
     }
+    // Expand subshells attached to this segment in lexical order with a cloned scope.
+    for (const sub of parsedSeg.subshells) {
+      collectExpandedInvocations(
+        parseShellCommand(sub),
+        currentDir,
+        segDepth + 1,
+        maxDepth,
+        out,
+        cloneEnvScope(scope),
+      );
+    }
+
     const unwrapped = unwrapCommandPrefix(parsedSeg);
     if (unwrapped.expandedSegments) {
       for (const expanded of unwrapped.expandedSegments) {
@@ -1726,21 +1766,16 @@ function collectExpandedInvocations(
       return;
     }
     if (unwrapped.skipSegment || unwrapped.nextIdx >= parsedSeg.tokens.length) {
-      // Bare assignments mutate the current scope (and update exported entries per POSIX).
+      // Bare assignments mutate the current scope and preserve export attributes per POSIX.
       if (!unwrapped.skipSegment) {
         for (const a of unwrapped.leadingEnvAssignments) {
           const eqIdx = a.indexOf("=");
           if (eqIdx <= 0) continue;
           const key = a.slice(0, eqIdx);
-          const val = a.slice(eqIdx + 1);
-          if (val) {
-            scope.locals.set(key, val);
-            if (scope.exported.has(key)) {
-              scope.exported.set(key, val);
-            }
-          } else {
-            scope.locals.delete(key);
-            scope.exported.delete(key);
+          const storedVal = sanitizeTrackedEnvValue(key, a.slice(eqIdx + 1));
+          scope.locals.set(key, storedVal);
+          if (scope.exported.has(key)) {
+            scope.exported.set(key, storedVal);
           }
         }
       }
@@ -1752,7 +1787,7 @@ function collectExpandedInvocations(
           args: [],
           currentDir,
           leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-          effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") ?? null,
+          effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") || null,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1766,21 +1801,35 @@ function collectExpandedInvocations(
     const args = parsedSeg.tokens.slice(idx + 1);
 
     if (bin === "export") {
+      let unexportMode = false;
+      let endOfFlags = false;
       for (const a of args) {
-        if (a === "--" || a.startsWith("-")) continue;
+        if (!endOfFlags && a === "--") {
+          endOfFlags = true;
+          continue;
+        }
+        if (!endOfFlags && a.startsWith("-") && a.length > 1) {
+          if (/^-[a-zA-Z]*n[a-zA-Z]*$/.test(a)) {
+            unexportMode = true;
+          }
+          continue;
+        }
         const eqIdx = a.indexOf("=");
         if (eqIdx > 0) {
           const key = a.slice(0, eqIdx);
-          const val = a.slice(eqIdx + 1);
-          if (val) {
-            scope.exported.set(key, val);
-            scope.locals.set(key, val);
-          } else {
+          const storedVal = sanitizeTrackedEnvValue(key, a.slice(eqIdx + 1));
+          if (unexportMode) {
             scope.exported.delete(key);
-            scope.locals.delete(key);
+            scope.locals.set(key, storedVal);
+          } else {
+            scope.exported.set(key, storedVal);
+            scope.locals.set(key, storedVal);
           }
-        } else if (scope.locals.has(a)) {
-          scope.exported.set(a, scope.locals.get(a)!);
+        } else if (unexportMode) {
+          scope.exported.delete(a);
+        } else {
+          // Preserve export attribute even when valueless (e.g. `export GITEA_CLI_REPO`).
+          scope.exported.set(a, scope.locals.get(a) ?? "");
         }
       }
       out.push({
@@ -1790,7 +1839,7 @@ function collectExpandedInvocations(
         args,
         currentDir,
         leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-        effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") ?? null,
+        effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") || null,
         usedCommandP: unwrapped.usedCommandP,
         hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
       });
@@ -1810,7 +1859,7 @@ function collectExpandedInvocations(
         args,
         currentDir,
         leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-        effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") ?? null,
+        effectiveGiteaCliRepo: scope.exported.get("GITEA_CLI_REPO") || null,
         usedCommandP: unwrapped.usedCommandP,
         hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
       });
@@ -1832,7 +1881,7 @@ function collectExpandedInvocations(
           args,
           currentDir,
           leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") ?? null,
+          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") || null,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1847,14 +1896,46 @@ function collectExpandedInvocations(
           unwrapped.clearedEnv ||
           unwrapped.unsetEnvKeys.length > 0 ||
           unwrapped.leadingEnvAssignments.length > 0;
-        collectExpandedInvocations(
-          parseShellCommand(innerEval),
-          currentDir,
-          segDepth + 1,
-          maxDepth,
-          out,
-          hasPrefix ? cmdScope : scope,
-        );
+        if (!hasPrefix) {
+          collectExpandedInvocations(
+            parseShellCommand(innerEval),
+            currentDir,
+            segDepth + 1,
+            maxDepth,
+            out,
+            scope,
+          );
+        } else {
+          const beforeExported = new Map(cmdScope.exported);
+          const beforeLocals = new Map(cmdScope.locals);
+          collectExpandedInvocations(
+            parseShellCommand(innerEval),
+            currentDir,
+            segDepth + 1,
+            maxDepth,
+            out,
+            cmdScope,
+          );
+          // Write back only mutations made inside `eval`, never leaking ephemeral prefix vars.
+          const allExportedKeys = new Set([...beforeExported.keys(), ...cmdScope.exported.keys()]);
+          for (const key of allExportedKeys) {
+            const beforeVal = beforeExported.get(key);
+            const afterVal = cmdScope.exported.get(key);
+            if (beforeVal !== afterVal) {
+              if (afterVal === undefined) scope.exported.delete(key);
+              else scope.exported.set(key, afterVal);
+            }
+          }
+          const allLocalKeys = new Set([...beforeLocals.keys(), ...cmdScope.locals.keys()]);
+          for (const key of allLocalKeys) {
+            const beforeVal = beforeLocals.get(key);
+            const afterVal = cmdScope.locals.get(key);
+            if (beforeVal !== afterVal) {
+              if (afterVal === undefined) scope.locals.delete(key);
+              else scope.locals.set(key, afterVal);
+            }
+          }
+        }
       }
       if (unwrapped.leadingEnvAssignments.length > 0) {
         out.push({
@@ -1864,7 +1945,7 @@ function collectExpandedInvocations(
           args: [],
           currentDir,
           leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") ?? null,
+          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") || null,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1881,13 +1962,18 @@ function collectExpandedInvocations(
           continue;
         }
         if ((a === "--command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) && i + 1 < args.length) {
+          // Child shell processes inherit only exported vars, never unexported parent locals.
+          const wrapperScope: ShellEnvScope = {
+            exported: new Map(cmdScope.exported),
+            locals: new Map(cmdScope.exported),
+          };
           collectExpandedInvocations(
             parseShellCommand(args[i + 1]!),
             currentDir,
             segDepth + 1,
             maxDepth,
             out,
-            cmdScope,
+            wrapperScope,
           );
           break;
         }
@@ -1900,7 +1986,7 @@ function collectExpandedInvocations(
           args: [],
           currentDir,
           leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") ?? null,
+          effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") || null,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1915,7 +2001,7 @@ function collectExpandedInvocations(
       args,
       currentDir,
       leadingEnvAssignments: unwrapped.leadingEnvAssignments,
-      effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") ?? null,
+      effectiveGiteaCliRepo: cmdScope.exported.get("GITEA_CLI_REPO") || null,
       usedCommandP: unwrapped.usedCommandP,
       hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
     });
