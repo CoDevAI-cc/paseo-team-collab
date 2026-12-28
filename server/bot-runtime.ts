@@ -24,6 +24,7 @@ import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-ser
 import {
   buildBotPromptInstructions,
   BotMemoryStore,
+  mapSettlementStatusToTriggerRunStatus,
   type BotAttachedMcpSummary,
   type BotDispatchRecord,
   type BotMemoryAccessContext,
@@ -92,6 +93,10 @@ import {
   type RelayPromptTaskInput,
   type RoutingFailoverManager,
 } from "./routing-failover.js";
+import {
+  resolveResultOverflowDir,
+  settleDelegationResultWithOverflow,
+} from "./result-overflow-store.js";
 import type { SecretStore } from "./secret-store.js";
 import { isTurnStaleForRecord } from "./turn-routing.js";
 import type { TriageMonitor } from "./triage-monitor.js";
@@ -6498,7 +6503,7 @@ export class BotRuntime {
         if (
           this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
             respectPin: true,
-            respectAsksUser: false,
+            respectAsksUser: true,
           }) !== null
         ) {
           continue;
@@ -6560,6 +6565,7 @@ export class BotRuntime {
     }
 
     const archivedAtIso = new Date(nowMs).toISOString();
+    const activeRunSinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
     const archivedThreadIds: string[] = [];
     for (const [botId, botCandidates] of byBot) {
       const res = this.memoryStore.archiveStaleScheduleThreadsBatch({
@@ -6567,6 +6573,7 @@ export class BotRuntime {
         candidates: botCandidates,
         cutoffMs,
         nowMs,
+        activeRunSinceIso,
         timestamp: archivedAtIso,
       });
       if (res.archivedThreadIds.length > 0) {
@@ -9260,6 +9267,14 @@ export class BotRuntime {
     };
   }
 
+  private resolveOverflowDir(): string | null {
+    const botsRootDir = this.botStore.botsRootDir;
+    if (botsRootDir && botsRootDir.trim()) {
+      return resolveResultOverflowDir(botsRootDir.trim());
+    }
+    return null;
+  }
+
   private resolveDispatchCallbackThread(
     bot: BotDefinition,
     dispatch: BotDispatchRecord,
@@ -9387,7 +9402,12 @@ export class BotRuntime {
         return;
       }
       const settledPauseNote =
-        settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? null;
+        settleDelegationResultWithOverflow({
+          raw: rawSummary,
+          scopeKey: dispatch.dispatchId,
+          overflowDir: this.resolveOverflowDir(),
+          surface: "dispatchCallbackSummary",
+        }).text || null;
       await this.dispatchWakeupHooks?.onPaused?.(dispatch, settledPauseNote, params.paseo, nowIso);
       return;
     }
@@ -9457,7 +9477,12 @@ export class BotRuntime {
     const filesList = (params.changedFiles ?? []).slice(0, 8);
     const workspaceId = params.workspaceId ?? dispatch.workspaceId;
     const settledCallbackSummary =
-      settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? "(no summary)";
+      settleDelegationResultWithOverflow({
+        raw: rawSummary,
+        scopeKey: dispatch.dispatchId,
+        overflowDir: this.resolveOverflowDir(),
+        surface: "dispatchCallbackSummary",
+      }).text || "(no summary)";
     const lines = [
       "[Dispatched Agent Result]",
       `Dispatch ID: ${dispatch.dispatchId}`,
@@ -9503,23 +9528,30 @@ export class BotRuntime {
         threadId: callbackThreadId,
         strictThreadId: true,
       });
-      this.memoryStore.recordTriggerRun({
-        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-        botId: bot.id,
-        source: "event",
-        triggerId,
-        status: "queued",
-        summary:
-          settleResultText(
-            `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`,
-            {
-              surface: "triggerEventSummary",
-            },
-          ) ?? "",
-        threadId: callbackThreadId,
-        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-        createdAt: nowIso,
-      });
+      this.memoryStore.recordTriggerRun(
+        {
+          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+          botId: bot.id,
+          source: "event",
+          triggerId,
+          status: "completed",
+          summary:
+            settleResultText(
+              `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`,
+              {
+                surface: "triggerEventSummary",
+              },
+            ) ?? "",
+          threadId: callbackThreadId,
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+          createdAt: nowIso,
+        },
+        {
+          threadId: callbackThreadId,
+          settlementStatus: "completed",
+          settledAt: nowIso,
+        },
+      );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
@@ -9657,20 +9689,27 @@ export class BotRuntime {
           threadId: callbackThreadId,
           strictThreadId: true,
         });
-        this.memoryStore.recordTriggerRun({
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "queued",
-          summary:
-            settleResultText(`Dispatched agent ${dispatch.targetAgentId} closed/archived`, {
-              surface: "triggerEventSummary",
-            }) ?? "",
-          threadId: callbackThreadId,
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        });
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+            botId: bot.id,
+            source: "event",
+            triggerId,
+            status: "completed",
+            summary:
+              settleResultText(`Dispatched agent ${dispatch.targetAgentId} closed/archived`, {
+                surface: "triggerEventSummary",
+              }) ?? "",
+            threadId: callbackThreadId,
+            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+            createdAt: nowIso,
+          },
+          {
+            threadId: callbackThreadId,
+            settlementStatus: "completed",
+            settledAt: nowIso,
+          },
+        );
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
@@ -9937,10 +9976,18 @@ export class BotRuntime {
     agentId: string | null,
     nowMs: number,
   ): boolean {
-    this.ensureActiveRunTargetsHydrated(nowMs);
+    const trimmedThread = threadId?.trim() || null;
+    const trimmedAgent = agentId?.trim() || null;
+    if (
+      (trimmedThread && this.activeRunThreadIds.has(trimmedThread)) ||
+      (trimmedAgent && this.activeRunAgentIds.has(trimmedAgent))
+    ) {
+      return true;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
     return Boolean(
-      (threadId && this.activeRunThreadIds.has(threadId)) ||
-      (agentId && this.activeRunAgentIds.has(agentId)),
+      (trimmedThread && this.memoryStore.hasActiveScheduleRunForThread(trimmedThread, sinceIso)) ||
+      (trimmedAgent && this.memoryStore.hasActiveScheduleRunForAgent(trimmedAgent, sinceIso)),
     );
   }
 
@@ -10023,7 +10070,7 @@ export class BotRuntime {
             botId: params.botId,
             source: params.source,
             triggerId: params.scheduleId,
-            status: params.status === "failed" ? "failed" : "queued",
+            status: mapSettlementStatusToTriggerRunStatus(params.status),
             summary: settledSummary,
             createdAt: nowIso,
           },

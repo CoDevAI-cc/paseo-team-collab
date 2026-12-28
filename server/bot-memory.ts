@@ -136,6 +136,15 @@ export type BotScheduleRunSettlementStatus =
   | "waiting_permission"
   | "canceled";
 
+export function mapSettlementStatusToTriggerRunStatus(
+  settlementStatus: BotScheduleRunSettlementStatus,
+): BotTriggerRunStatus {
+  if (settlementStatus === "failed") return "failed";
+  if (settlementStatus === "completed") return "completed";
+  if (settlementStatus === "canceled") return "canceled";
+  return "queued";
+}
+
 export type { BotTriggerRunDelivery };
 
 export interface BotTriggerRunSettlementMeta {
@@ -3137,7 +3146,7 @@ export class BotMemoryStore {
     const skippedThreadIds: string[] = [];
 
     const lookupStmt = this.db.prepare(
-      `SELECT thread_id, bot_id, is_primary, pinned_at, archived_at, kind, last_activity_at
+      `SELECT thread_id, bot_id, agent_id, is_primary, pinned_at, archived_at, kind, last_activity_at
        FROM bot_threads
        WHERE thread_id = ?`,
     );
@@ -3165,6 +3174,7 @@ export class BotMemoryStore {
           | {
               thread_id: string;
               bot_id: string;
+              agent_id: string;
               is_primary: number;
               pinned_at: string | null;
               archived_at: string | null;
@@ -3180,6 +3190,14 @@ export class BotMemoryStore {
           row.pinned_at !== null ||
           (row.kind ?? "human") !== "human" ||
           row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        if (
+          this.hasRunningDispatchForThread(candidate.threadId) ||
+          this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
+          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0
         ) {
           skippedThreadIds.push(candidate.threadId);
           continue;
@@ -3223,6 +3241,7 @@ export class BotMemoryStore {
     }>;
     cutoffMs: number;
     nowMs: number;
+    activeRunSinceIso?: string;
     timestamp?: string;
   }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
     if (this.closed || params.candidates.length === 0) {
@@ -3254,7 +3273,7 @@ export class BotMemoryStore {
     const skippedThreadIds: string[] = [];
 
     const lookupStmt = this.db.prepare(
-      `SELECT thread_id, bot_id, is_primary, pinned_at, archived_at, kind, last_activity_at
+      `SELECT thread_id, bot_id, agent_id, is_primary, pinned_at, archived_at, kind, last_activity_at
        FROM bot_threads
        WHERE thread_id = ?`,
     );
@@ -3280,6 +3299,7 @@ export class BotMemoryStore {
           | {
               thread_id: string;
               bot_id: string;
+              agent_id: string;
               is_primary: number;
               pinned_at: string | null;
               archived_at: string | null;
@@ -3295,6 +3315,17 @@ export class BotMemoryStore {
           row.pinned_at !== null ||
           (row.kind ?? "human") !== "schedule" ||
           row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        if (
+          this.hasRunningDispatchForThread(candidate.threadId) ||
+          this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
+          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0 ||
+          (params.activeRunSinceIso &&
+            (this.hasActiveScheduleRunForThread(candidate.threadId, params.activeRunSinceIso) ||
+              this.hasActiveScheduleRunForAgent(row.agent_id, params.activeRunSinceIso)))
         ) {
           skippedThreadIds.push(candidate.threadId);
           continue;
@@ -4439,8 +4470,11 @@ export class BotMemoryStore {
     },
   ): boolean {
     if (this.closed || !runId.trim()) return false;
-    const sets: string[] = ["settlement_status = ?"];
-    const args: Array<string | null> = [patch.settlementStatus];
+    const sets: string[] = ["settlement_status = ?", "status = ?"];
+    const args: Array<string | null> = [
+      patch.settlementStatus,
+      mapSettlementStatusToTriggerRunStatus(patch.settlementStatus),
+    ];
     if (patch.summary !== undefined) {
       sets.push("summary = ?");
       args.push(truncateCodePoints(patch.summary, 400));
@@ -4525,7 +4559,7 @@ export class BotMemoryStore {
          FROM bot_trigger_runs
          WHERE bot_id = ?
            AND source IN ('schedule', 'event', 'delegation')
-           AND status = 'queued'
+           AND status IN ('queued', 'completed', 'canceled')
            AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND created_at >= ?`,
       )
@@ -5178,7 +5212,7 @@ export class BotMemoryStore {
       .prepare(
         `SELECT created_at
          FROM bot_trigger_runs
-         WHERE bot_id = ? AND trigger_id = ? AND status = 'queued'
+         WHERE bot_id = ? AND trigger_id = ? AND status IN ('queued', 'completed', 'canceled')
          ORDER BY created_at DESC
          LIMIT 1`,
       )
@@ -5198,7 +5232,7 @@ export class BotMemoryStore {
           .prepare(
             `SELECT created_at
              FROM bot_trigger_runs
-             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key = ? AND status = 'queued'
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key = ? AND status IN ('queued', 'completed', 'canceled')
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1`,
           )
@@ -5207,7 +5241,7 @@ export class BotMemoryStore {
           .prepare(
             `SELECT created_at
              FROM bot_trigger_runs
-             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key IS NULL AND status = 'queued'
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key IS NULL AND status IN ('queued', 'completed', 'canceled')
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1`,
           )

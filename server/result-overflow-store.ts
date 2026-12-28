@@ -8,6 +8,7 @@ import {
   parseOverflowPointer,
   RESULT_SURFACE_LIMITS,
   settleResultText,
+  type ResultSurface,
 } from "../shared/result-settlement.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 
@@ -168,9 +169,11 @@ export function settleDelegationResultWithOverflow(params: {
   raw: string | null | undefined;
   scopeKey: string;
   overflowDir?: string | null;
+  surface?: ResultSurface;
   maxChars?: number;
 }): SettleDelegationOverflowResult {
-  const maxChars = params.maxChars ?? RESULT_SURFACE_LIMITS.delegationSummary;
+  const surface: ResultSurface = params.surface ?? "delegationSummary";
+  const maxChars = params.maxChars ?? RESULT_SURFACE_LIMITS[surface];
   const trimmed = typeof params.raw === "string" ? params.raw.trim() : "";
   if (!trimmed) {
     return {
@@ -199,7 +202,7 @@ export function settleDelegationResultWithOverflow(params: {
   if (!overflowDir) {
     const degradedText =
       settleResultText(fullRedacted, {
-        surface: "delegationSummary",
+        surface,
         maxChars,
         overflowDegraded: true,
       }) ?? "";
@@ -222,7 +225,7 @@ export function settleDelegationResultWithOverflow(params: {
   if (!writeRes.ok) {
     const degradedText =
       settleResultText(fullRedacted, {
-        surface: "delegationSummary",
+        surface,
         maxChars,
         overflowDegraded: true,
       }) ?? "";
@@ -239,7 +242,7 @@ export function settleDelegationResultWithOverflow(params: {
   const pointer = formatOverflowPointer(writeRes.fileName, fullRedacted.length);
   const settledText =
     settleResultText(fullRedacted, {
-      surface: "delegationSummary",
+      surface,
       maxChars,
       overflowPointer: pointer,
     }) ?? "";
