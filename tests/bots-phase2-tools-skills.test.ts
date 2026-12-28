@@ -4554,6 +4554,66 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     const failedRows = memoryStore.listDispatchesByTargetAgentId("ag_fail_target", 5);
     expect(failedRows).toHaveLength(1);
     expect(failedRows[0]?.status).toBe("failed");
+
+    // 4. Missing or archived target agent fails with structured error without creating dangling dispatch row
+    const missingPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("Agent not found");
+          },
+          current: () => null,
+          send: async () => {
+            throw new Error("should not send");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const missingRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_gone", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", missingPaseo),
+    );
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_gone",
+      ok: false,
+      errorCode: "agent_not_found",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_gone", 5)).toHaveLength(0);
+
+    const archivedPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: {
+              id: "ag_archived",
+              workspaceId: "storefront",
+              cwd: "/tmp/storefront",
+              archivedAt: "2026-12-26T00:00:00.000Z",
+              metadata: {},
+            },
+          }),
+          current: () => null,
+          send: async () => {
+            throw new Error("should not send");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const archivedRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_archived", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", archivedPaseo),
+    );
+    expect(archivedRes.isError).toBe(true);
+    expect(archivedRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_archived",
+      ok: false,
+      errorCode: "agent_archived",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_archived", 5)).toHaveLength(0);
+    expect(failedRows[0]?.status).toBe("failed");
     expect(failedRows[0]?.completedAt).toBeTruthy();
     expect(memoryStore.listActiveDispatchesByTargetAgentId("ag_fail_target")).toHaveLength(0);
   });

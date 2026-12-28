@@ -1925,19 +1925,58 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             return { text: "Agents API is unavailable on this host.", isError: true };
           }
           const ref = context.paseo.agents.ref(input.agentId);
-          const refreshed = await ref.refresh().catch(() => null);
+          let refreshErr: unknown = null;
+          const refreshed = await ref.refresh().catch((err) => {
+            refreshErr = err;
+            return null;
+          });
           const ag = refreshed?.agent ?? ref.current?.() ?? null;
-          if (ag && isInternalBotAgentRecord(ag)) {
+          if (!ag) {
+            const refreshErrMsg =
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : refreshErr
+                  ? String(refreshErr)
+                  : "";
+            const isUnavailable =
+              refreshErrMsg.length > 0 &&
+              !/not\s*found|unknown\s+agent|no\s+such|404/i.test(refreshErrMsg);
+            const errorCode = isUnavailable ? "agent_unavailable" : "agent_not_found";
+            return {
+              text: isUnavailable
+                ? `Refused: unable to verify agent '${input.agentId}' (${redactSecrets(refreshErrMsg)}).`
+                : `Refused: agent '${input.agentId}' was not found or has been removed. Start a new agent with action='create'.`,
+              isError: true,
+              structuredContent: {
+                action: "send",
+                agentId: input.agentId,
+                ok: false,
+                errorCode,
+              },
+            };
+          }
+          if ((ag as { archivedAt?: string | null }).archivedAt) {
+            const archivedAt = String((ag as { archivedAt?: string | null }).archivedAt);
+            return {
+              text: `Refused: agent '${input.agentId}' is archived (${archivedAt}). Start a new agent with action='create'.`,
+              isError: true,
+              structuredContent: {
+                action: "send",
+                agentId: input.agentId,
+                ok: false,
+                errorCode: "agent_archived",
+                archivedAt,
+              },
+            };
+          }
+          if (isInternalBotAgentRecord(ag)) {
             return {
               text: "Refused: cannot dispatch directly into another managed Team Bot.",
               isError: true,
             };
           }
-          const dirBase = ag?.cwd ? path.basename(ag.cwd) : null;
-          if (
-            ag &&
-            !isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])
-          ) {
+          const dirBase = ag.cwd ? path.basename(ag.cwd) : null;
+          if (!isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])) {
             return {
               text: `Refused: agent '${input.agentId}' is outside bot allowedProjectKeys.`,
               isError: true,
