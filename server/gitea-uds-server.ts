@@ -63,8 +63,11 @@ export interface GiteaUdsSessionInput {
   workspaceOwnerId: string | null;
   actorMemberId: string | null;
   botId?: string | null;
+  botName?: string | null;
   botScope?: "personal" | "team" | null;
   ownerMemberId?: string | null;
+  workspaceName?: string | null;
+  taskTitle?: string | null;
   isScheduledRun?: boolean;
   repoSlugs?: readonly string[];
   cwd?: string | null;
@@ -76,8 +79,11 @@ export interface GiteaUdsSessionSnapshot {
   workspaceOwnerId: string | null;
   actorMemberId: string | null;
   botId: string | null;
+  botName: string | null;
   botScope: "personal" | "team" | null;
   ownerMemberId: string | null;
+  workspaceName: string | null;
+  taskTitle: string | null;
   isScheduledRun: boolean;
   repoSlugs?: readonly string[];
   cwd: string | null;
@@ -465,8 +471,11 @@ function toSessionSnapshot(record: RegisteredSessionRecord): GiteaUdsSessionSnap
     workspaceOwnerId: record.workspaceOwnerId,
     actorMemberId: record.actorMemberId,
     botId: record.botId,
+    botName: record.botName,
     botScope: record.botScope,
     ownerMemberId: record.ownerMemberId,
+    workspaceName: record.workspaceName,
+    taskTitle: record.taskTitle,
     isScheduledRun: record.isScheduledRun,
     ...(record.repoSlugs !== undefined ? { repoSlugs: [...record.repoSlugs] } : {}),
     cwd: record.cwd,
@@ -678,8 +687,11 @@ export class GiteaUdsServer {
       workspaceOwnerId: input.workspaceOwnerId?.trim() || null,
       actorMemberId: input.actorMemberId?.trim() || null,
       botId: input.botId?.trim() || null,
+      botName: input.botName?.trim() || null,
       botScope: input.botScope ?? null,
       ownerMemberId: input.ownerMemberId?.trim() || null,
+      workspaceName: input.workspaceName?.trim() || null,
+      taskTitle: input.taskTitle?.trim() || null,
       isScheduledRun: input.isScheduledRun === true,
       ...(normalizedRepoSlugs !== undefined ? { repoSlugs: normalizedRepoSlugs } : {}),
       cwd: input.cwd?.trim() || null,
@@ -1161,6 +1173,7 @@ export class GiteaUdsServer {
             operation: req.kind,
             hubUrlFallback,
             otherActiveLease: otherActive,
+            replacesLeaseId: latestStatus.leaseId,
           });
           if (reopened) {
             return reopened;
@@ -1269,6 +1282,7 @@ export class GiteaUdsServer {
         operation: req.kind,
         hubUrlFallback: activeLease.hubUrl ?? hubUrlFallback,
         otherActiveLease: otherActive,
+        replacesLeaseId: activeLease.leaseId,
       });
       if (reopened) {
         return reopened;
@@ -1321,6 +1335,7 @@ export class GiteaUdsServer {
           operation: req.kind,
           hubUrlFallback: redeemed.hubUrl ?? activeLease.hubUrl ?? hubUrlFallback,
           otherActiveLease: otherActive,
+          replacesLeaseId: activeLease.leaseId,
         });
         if (reopened) {
           return reopened;
@@ -1365,6 +1380,7 @@ export class GiteaUdsServer {
     operation: GiteaUdsRequest["kind"];
     hubUrlFallback: string | null;
     otherActiveLease?: ActiveGitLeaseInfo | null;
+    replacesLeaseId?: string;
   }): Promise<GiteaUdsResponse | null> {
     if (!this.getHostId) {
       return null;
@@ -1381,7 +1397,11 @@ export class GiteaUdsServer {
         memberUserId: params.memberUserId,
         hostId,
         repoSlugs: [params.repoSlug],
-        purpose: "gitea_uds_reopen",
+        purpose: "Gitea 租约过期或失效后重新申请",
+        ...(params.session.botName ? { botName: params.session.botName } : {}),
+        ...(params.session.workspaceName ? { workspaceName: params.session.workspaceName } : {}),
+        ...(params.session.taskTitle ? { taskTitle: params.session.taskTitle } : {}),
+        ...(params.replacesLeaseId ? { replacesLeaseId: params.replacesLeaseId } : {}),
       });
     } catch {
       return null;

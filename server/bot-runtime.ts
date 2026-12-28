@@ -11693,6 +11693,36 @@ export class BotRuntime {
     };
 
     const isInternalRequest = (payload.request as { internal?: unknown }).internal === true;
+    const shouldResolveLeaseMetadata = payload.request.purpose !== "history" && !isInternalRequest;
+
+    const leaseBotName = shouldResolveLeaseMetadata ? bot.name.trim() || undefined : undefined;
+    const leaseWorkspaceName = (() => {
+      if (!shouldResolveLeaseMetadata) return undefined;
+      const wsId = payload.request.workspaceId;
+      if (!wsId) return undefined;
+      try {
+        const snap = context?.paseo?.workspaces?.ref?.(wsId)?.current?.() as
+          | { name?: string | null; title?: string | null }
+          | null
+          | undefined;
+        return snap?.name?.trim() || snap?.title?.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    })();
+    const leaseTaskTitle = (() => {
+      if (!shouldResolveLeaseMetadata || !sourceThreadId) return undefined;
+      try {
+        const activeTask = this.memoryStore.listTasks({
+          ownerBotIds: [bot.id],
+          sourceThreadId,
+          limit: 1,
+        }).rows[0];
+        return activeTask?.title?.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    })();
 
     // Gitea L2 UDS session registration + Option A enforcement + on-demand git_gitea lease resolution
     if (payload.request.purpose !== "history" && !isInternalRequest) {
@@ -11782,8 +11812,11 @@ export class BotRuntime {
                 workspaceOwnerId: verifiedWorkspaceOwnerId,
                 actorMemberId: member.id,
                 botId: bot.id,
+                ...(leaseBotName ? { botName: leaseBotName } : {}),
                 botScope: bot.scope,
                 ownerMemberId: bot.ownerMemberId?.trim() || null,
+                ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
+                ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
                 isScheduledRun: false,
                 ...(giteaStrictRepoSlugs.length > 0 ? { repoSlugs: giteaStrictRepoSlugs } : {}),
                 cwd: reqCwd,
@@ -11818,7 +11851,10 @@ export class BotRuntime {
                   memberUserId: member.hubUserId,
                   hostId: this.getHostId(),
                   repoSlugs: giteaStrictRepoSlugs,
-                  purpose: "agent.open.before",
+                  purpose: "Bot 会话启动申请 Gitea 仓库读写租约",
+                  ...(leaseBotName ? { botName: leaseBotName } : {}),
+                  ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
+                  ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
                 })
                 .catch(
                   (): GitLeaseResult => ({
@@ -11938,7 +11974,10 @@ export class BotRuntime {
                 hostId: this.getHostId(),
                 scopes: requestedScopes,
                 maxCostUsd,
-                purpose: "agent.open.before",
+                purpose: "Bot 会话启动申请 Hub 临时凭据",
+                ...(leaseBotName ? { botName: leaseBotName } : {}),
+                ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
+                ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
               });
             } catch {
               leaseResult = { status: "error", code: "LEASE_RESOLVE_EXCEPTION" };

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import { normalizeHubBaseUrl, type BotHubBinding } from "../shared/bots.js";
+import { redactSecrets } from "../shared/turn-classifier.js";
 import { extractSafeErrorCode } from "./hub-baseline-client.js";
 import {
   loadHubCredentials,
@@ -32,6 +33,15 @@ const MAX_REFRESH_BUFFER_MS = 60_000;
 const MAX_ID_LENGTH = 128;
 const MAX_ERROR_MESSAGE_LENGTH = 200;
 const FORBIDDEN_SCOPE = "hub_control";
+
+export const MAX_LEASE_PURPOSE_LENGTH = 500;
+export const MAX_LEASE_BOT_NAME_LENGTH = 120;
+export const MAX_LEASE_WORKSPACE_NAME_LENGTH = 160;
+export const MAX_LEASE_TASK_TITLE_LENGTH = 200;
+export const MAX_LEASE_REPLACES_ID_LENGTH = 128;
+
+export const DEFAULT_HUB_LEASE_PURPOSE = "会话启动申请 Hub 临时凭据";
+export const DEFAULT_GIT_LEASE_PURPOSE = "会话启动申请 Gitea 仓库读写租约";
 
 const EPHEMERAL_KEYS_BASE_PATH = "/api/agent-hub/env-daemon/team-bots/ephemeral-keys";
 
@@ -201,6 +211,10 @@ export interface HubLeaseRequest {
   maxCostUsd?: number;
   purpose: string;
   processChain?: readonly string[];
+  botName?: string;
+  workspaceName?: string;
+  taskTitle?: string;
+  replacesLeaseId?: string;
 }
 
 export type HubLeaseResult =
@@ -260,6 +274,10 @@ export interface GitLeaseRequest {
   repoSlugs: readonly string[];
   ttlSec?: number;
   purpose: string;
+  botName?: string;
+  workspaceName?: string;
+  taskTitle?: string;
+  replacesLeaseId?: string;
 }
 
 export interface ActiveGitLeaseInfo {
@@ -748,6 +766,177 @@ function normalizeScopes(rawScopes: readonly string[]): {
   };
 }
 
+const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const EXTRA_PAT_RE =
+  /\b(?:gtp|gitea_pat|tea_pat|pk_live|pk_test|rk_live|rk_test)[_-][A-Za-z0-9_-]{12,}\b/gi;
+const INLINE_SECRET_KV_RE =
+  /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|secret|token|pat)\s*[:=]\s*)(["'`]?)([^\s"'`,;]{6,})(\2)/gi;
+const SENSITIVE_UNIX_PATH_RE =
+  /(^|[\s"'`(=:])(\/(?:Users|home|root|etc|var\/secrets|run\/secrets)\/[^\s"'`,;)\]]+)/g;
+const SENSITIVE_HOME_PATH_RE =
+  /(^|[\s"'`(=:])(~\/(?:\.ssh|\.aws|\.gnupg|\.config|\.paseo|\.env)[^\s"'`,;)\]]*)/g;
+const SENSITIVE_WIN_PATH_RE = /\b([A-Za-z]:\\Users\\[^\s"'`,;)\]]+)/gi;
+const NON_SECRET_KV_VALUES = new Set([
+  "[redacted]",
+  "[redacted_token]",
+  "[redacted_jwt]",
+  "[redacted_key]",
+  "[redacted_private_key]",
+  "[redacted_path]",
+  "none",
+  "null",
+  "true",
+  "false",
+  "empty",
+]);
+
+function truncateUtf16Safe(text: string, maxLength: number): string {
+  if (maxLength <= 0) {
+    return "";
+  }
+  if (text.length <= maxLength) {
+    return text;
+  }
+  let end = maxLength;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end).trim();
+}
+
+function stripControlChars(raw: string, preserveWhitespace: boolean): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x7f || code < 0x20) {
+      if (preserveWhitespace && (code === 0x09 || code === 0x0a || code === 0x0d)) {
+        out += raw[i];
+      }
+      continue;
+    }
+    out += raw[i];
+  }
+  return out;
+}
+
+/**
+ * Sanitizes human-readable lease metadata before sending to Hub:
+ * redacts credentials/tokens/JWTs/PATs/secret assignments and sensitive absolute paths,
+ * strips control characters, collapses whitespace/newlines, and truncates safely.
+ * Returns `undefined` when empty so callers omit the JSON key entirely.
+ */
+export function sanitizeLeaseMetadataField(
+  raw: string | null | undefined,
+  maxLength: number,
+): string | undefined {
+  if (typeof raw !== "string" || maxLength <= 0) {
+    return undefined;
+  }
+  let out = stripControlChars(redactSecrets(raw), true)
+    .replace(/cdah_env_\S*/gi, "[REDACTED]")
+    .replace(/X-Lease-Redeem-Token:\s*\S+/gi, "X-Lease-Redeem-Token: [REDACTED]")
+    .replace(/\b(Bearer\s+)(\S+)/gi, (full, prefix: string, value: string) =>
+      value.toLowerCase() === "[redacted]" ? full : `${prefix}[REDACTED]`,
+    )
+    .replace(JWT_TOKEN_RE, "[REDACTED_JWT]")
+    .replace(EXTRA_PAT_RE, "[REDACTED_TOKEN]")
+    .replace(
+      INLINE_SECRET_KV_RE,
+      (full, prefix: string, openQuote: string, value: string, closeQuote: string) => {
+        const normalized = value.replace(/[.:?!]+$/, "").toLowerCase();
+        if (NON_SECRET_KV_VALUES.has(normalized)) {
+          return full;
+        }
+        return `${prefix}${openQuote}[REDACTED]${closeQuote}`;
+      },
+    )
+    .replace(SENSITIVE_UNIX_PATH_RE, "$1[REDACTED_PATH]")
+    .replace(SENSITIVE_HOME_PATH_RE, "$1[REDACTED_PATH]")
+    .replace(SENSITIVE_WIN_PATH_RE, "[REDACTED_PATH]")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!out) {
+    return undefined;
+  }
+  out = truncateUtf16Safe(out, maxLength);
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Validates and trims an opaque `replaces_lease_id` metadata value.
+ * Returns `undefined` when missing, empty, too long, contains whitespace, or resembles a credential.
+ */
+export function sanitizeLeaseIdMetadata(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const cleaned = stripControlChars(raw, false).trim();
+  if (!cleaned || /\s/.test(cleaned) || cleaned.length > MAX_LEASE_REPLACES_ID_LENGTH) {
+    return undefined;
+  }
+  if (
+    /^cdah_env_/i.test(cleaned) ||
+    redactSecrets(cleaned) !== cleaned ||
+    JWT_TOKEN_RE.test(cleaned) ||
+    EXTRA_PAT_RE.test(cleaned)
+  ) {
+    JWT_TOKEN_RE.lastIndex = 0;
+    EXTRA_PAT_RE.lastIndex = 0;
+    return undefined;
+  }
+  JWT_TOKEN_RE.lastIndex = 0;
+  EXTRA_PAT_RE.lastIndex = 0;
+  return cleaned;
+}
+
+// Note: Hub `REQUEST_EPHEMERAL_KEY_BODY_SCHEMA` uses Zod `.strict()`.
+// Older Hub versions (<= v3.3.60-beta.49) reject these optional P2 fields with HTTP 400.
+// Deployment order: release CoDevAI/codevai-hub P2 before rolling out or reloading Team Collab.
+function applyLeaseHumanMetadata(
+  body: Record<string, unknown>,
+  meta: {
+    botName?: string;
+    workspaceName?: string;
+    taskTitle?: string;
+    replacesLeaseId?: string;
+  },
+): void {
+  const botName = sanitizeLeaseMetadataField(meta.botName, MAX_LEASE_BOT_NAME_LENGTH);
+  if (botName !== undefined) {
+    body.bot_name = botName;
+  }
+  const workspaceName = sanitizeLeaseMetadataField(
+    meta.workspaceName,
+    MAX_LEASE_WORKSPACE_NAME_LENGTH,
+  );
+  if (workspaceName !== undefined) {
+    body.workspace_name = workspaceName;
+  }
+  const taskTitle = sanitizeLeaseMetadataField(meta.taskTitle, MAX_LEASE_TASK_TITLE_LENGTH);
+  if (taskTitle !== undefined) {
+    body.task_title = taskTitle;
+  }
+  const replacesLeaseId = sanitizeLeaseIdMetadata(meta.replacesLeaseId);
+  if (replacesLeaseId !== undefined) {
+    body.replaces_lease_id = replacesLeaseId;
+  }
+}
+
+const HUB_REPLACED_STATUS_CODES = new Set(["LEASE_EXPIRED", "LEASE_REVOKED"]);
+
+const GIT_REPLACED_STATUS_CODES = new Set([
+  "LEASE_EXPIRED",
+  "LEASE_REVOKED",
+  "LEASE_NOT_ACTIVE",
+  "INVALID_REDEEM_TOKEN",
+  "REDEEM_TOKEN_REQUIRED",
+  "REDEEM_TOKEN_CONSUMED",
+  "UNAUTHORIZED",
+  "LEASE_ENV_MISMATCH",
+]);
+
 function sanitizeText(raw: string, secretCredential: string, extraSecret?: string): string {
   let out = raw;
   if (secretCredential) {
@@ -1125,6 +1314,15 @@ export class HubLeaseBroker {
       return existingInFlight;
     }
 
+    const lastStatus = this.lastStatuses.get(cacheKey);
+    const lastInvalidatedLeaseId =
+      lastStatus?.leaseId &&
+      (lastStatus.status === "expired" ||
+        (lastStatus.code !== undefined && HUB_REPLACED_STATUS_CODES.has(lastStatus.code)))
+        ? lastStatus.leaseId
+        : undefined;
+    const replacesLeaseId = request.replacesLeaseId ?? supersededLeaseId ?? lastInvalidatedLeaseId;
+
     const promise = this.acquireLeaseInternal({
       meta,
       hostId,
@@ -1134,6 +1332,10 @@ export class HubLeaseBroker {
       maxCostUsd: request.maxCostUsd,
       purpose: request.purpose,
       processChain: request.processChain,
+      botName: request.botName,
+      workspaceName: request.workspaceName,
+      taskTitle: request.taskTitle,
+      replacesLeaseId,
       supersededLeaseId,
     });
     this.inFlight.set(cacheKey, promise);
@@ -1753,12 +1955,26 @@ export class HubLeaseBroker {
       }
     }
 
+    const lastGitStatus = this.lastGitStatuses.get(cacheKey);
+    const lastInvalidatedLeaseId =
+      lastGitStatus?.leaseId &&
+      (lastGitStatus.status === "expired" ||
+        lastGitStatus.status === "revoked" ||
+        (lastGitStatus.code !== undefined && GIT_REPLACED_STATUS_CODES.has(lastGitStatus.code)))
+        ? lastGitStatus.leaseId
+        : undefined;
+    const replacesLeaseId = request.replacesLeaseId ?? supersededLeaseId ?? lastInvalidatedLeaseId;
+
     const promise = this.acquireGitLeaseInternal({
       meta,
       hostId,
       creds: credResult.hub,
       ttlSec: request.ttlSec,
       purpose: request.purpose,
+      botName: request.botName,
+      workspaceName: request.workspaceName,
+      taskTitle: request.taskTitle,
+      replacesLeaseId,
       supersededLeaseId,
     });
     this.gitInFlight.set(cacheKey, promise);
@@ -2529,6 +2745,10 @@ export class HubLeaseBroker {
     maxCostUsd?: number;
     purpose: string;
     processChain?: readonly string[];
+    botName?: string;
+    workspaceName?: string;
+    taskTitle?: string;
+    replacesLeaseId?: string;
     supersededLeaseId?: string;
   }): Promise<HubLeaseResult> {
     const { meta, creds, startVersion, supersededLeaseId } = {
@@ -2549,7 +2769,9 @@ export class HubLeaseBroker {
       scopes: meta.scopes,
       ttl_sec: clampTtlSec(params.ttlSec),
       max_cost_usd: clampMaxCostUsd(params.maxCostUsd),
-      purpose: params.purpose.trim() || "agent.open.before",
+      purpose:
+        sanitizeLeaseMetadataField(params.purpose, MAX_LEASE_PURPOSE_LENGTH) ??
+        DEFAULT_HUB_LEASE_PURPOSE,
     };
     if (trimmedBlueprintId) {
       body.blueprint_id = trimmedBlueprintId;
@@ -2557,6 +2779,12 @@ export class HubLeaseBroker {
     if (cleanedProcessChain.length > 0) {
       body.process_chain = cleanedProcessChain;
     }
+    applyLeaseHumanMetadata(body, {
+      botName: params.botName,
+      workspaceName: params.workspaceName,
+      taskTitle: params.taskTitle,
+      replacesLeaseId: params.replacesLeaseId,
+    });
 
     const reqController = new AbortController();
     this.inFlightControllers.set(meta.cacheKey, reqController);
@@ -3466,6 +3694,10 @@ export class HubLeaseBroker {
     creds: HubCredentials;
     ttlSec?: number;
     purpose: string;
+    botName?: string;
+    workspaceName?: string;
+    taskTitle?: string;
+    replacesLeaseId?: string;
     supersededLeaseId?: string;
   }): Promise<GitLeaseResult> {
     const { meta, creds, supersededLeaseId } = params;
@@ -3473,15 +3705,24 @@ export class HubLeaseBroker {
     const idempotencyKey = `git_lease_${crypto.randomUUID()}`;
     const url = `${meta.hubUrl}${EPHEMERAL_KEYS_BASE_PATH}`;
 
-    const body = {
+    const requestedTtlSec = clampGitTtlSec(params.ttlSec);
+    const body: Record<string, unknown> = {
       lease_kind: "git_gitea" as const,
       member_id: String(meta.memberUserId),
       bot_id: meta.botId,
       host_id: params.hostId,
       repo_slugs: meta.repoSlugs,
-      ttl_sec: clampGitTtlSec(params.ttlSec),
-      purpose: params.purpose.trim() || "git_gitea",
+      ttl_sec: requestedTtlSec,
+      purpose:
+        sanitizeLeaseMetadataField(params.purpose, MAX_LEASE_PURPOSE_LENGTH) ??
+        DEFAULT_GIT_LEASE_PURPOSE,
     };
+    applyLeaseHumanMetadata(body, {
+      botName: params.botName,
+      workspaceName: params.workspaceName,
+      taskTitle: params.taskTitle,
+      replacesLeaseId: params.replacesLeaseId,
+    });
 
     const reqController = new AbortController();
     this.gitInFlightControllers.set(meta.cacheKey, reqController);
@@ -3721,7 +3962,7 @@ export class HubLeaseBroker {
             ...(data.lease_id ? { leaseId: data.lease_id } : {}),
             expiresAt: effectiveExpiresAt,
             ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
-            ttlSec: body.ttl_sec,
+            ttlSec: requestedTtlSec,
             code: "APPROVAL_EXPIRED",
           });
           this.emitAuditLog({
@@ -3729,7 +3970,7 @@ export class HubLeaseBroker {
             leaseKind: "git_gitea",
             ...(data.lease_id ? { leaseId: data.lease_id } : {}),
             approvalId: data.approval_id,
-            ttlSec: body.ttl_sec,
+            ttlSec: requestedTtlSec,
             code: "APPROVAL_EXPIRED",
             source: "issue_pending",
           });
@@ -3748,7 +3989,7 @@ export class HubLeaseBroker {
           expiresAt: effectiveExpiresAt,
           ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
           expiresAtMs,
-          requestedTtlSec: body.ttl_sec,
+          requestedTtlSec,
           provider: data.provider,
         };
         this.gitPendingApprovals.set(meta.cacheKey, pending);
@@ -3763,7 +4004,7 @@ export class HubLeaseBroker {
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
           expiresAt: effectiveExpiresAt,
           ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
-          ttlSec: body.ttl_sec,
+          ttlSec: requestedTtlSec,
           provider: data.provider,
         });
         return {
@@ -3772,7 +4013,7 @@ export class HubLeaseBroker {
           ...(data.lease_id ? { leaseId: data.lease_id } : {}),
           expiresAt: effectiveExpiresAt,
           ...(rawApprovalExpiresAt ? { approvalExpiresAt: rawApprovalExpiresAt } : {}),
-          ttlSec: body.ttl_sec,
+          ttlSec: requestedTtlSec,
           provider: data.provider,
           hubUrl: meta.hubUrl,
         };
