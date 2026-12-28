@@ -6,6 +6,12 @@ import type { BotStore } from "./bot-store.js";
 
 const MAX_DISCOVERED_HOST_SKILLS = 200;
 const MAX_INJECTED_SKILLS_PROMPT_BYTES = 16 * 1024;
+const PROJECT_SKILL_AGENT_DIRS = new Set([".agents", ".claude", ".codex", ".paseo"]);
+
+export interface DiscoverHostSkillsOptions {
+  homeDir?: string;
+  trustedRoots?: readonly string[];
+}
 
 export interface DiscoveredSkillEntry {
   id: string;
@@ -33,6 +39,65 @@ function assertSubpathInside(rootDir: string, candidatePath: string): string | n
     return null;
   }
   return resolvedCandidate;
+}
+
+function tryRealpath(targetPath: string): string | null {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isInsideProjectsSkillDir(realHomeDir: string, realSkillFile: string): boolean {
+  const projectsRoot = path.join(realHomeDir, "projects");
+  if (!assertSubpathInside(projectsRoot, realSkillFile)) {
+    return false;
+  }
+  const rel = path.relative(projectsRoot, realSkillFile);
+  const parts = rel.split(path.sep);
+  // Require <repo>[/<subpath>...]/(.agents|.claude|.codex|.paseo)/skills/<skillDir>/SKILL.md
+  if (parts.length < 5) {
+    return false;
+  }
+  const fileName = parts[parts.length - 1];
+  const skillDir = parts[parts.length - 2];
+  const skillsFolder = parts[parts.length - 3];
+  const agentFolder = parts[parts.length - 4];
+  if (
+    fileName !== "SKILL.md" ||
+    !skillDir ||
+    skillDir === "." ||
+    skillDir === ".." ||
+    skillsFolder !== "skills" ||
+    !agentFolder ||
+    !PROJECT_SKILL_AGENT_DIRS.has(agentFolder)
+  ) {
+    return false;
+  }
+  const repoSegments = parts.slice(0, parts.length - 4);
+  return repoSegments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+function isAllowedHostSkillTarget(
+  realSkillFile: string,
+  validRoots: readonly string[],
+  trustedRoots: readonly string[],
+  realHomeDir: string | null,
+): boolean {
+  if (path.basename(realSkillFile) !== "SKILL.md") {
+    return false;
+  }
+  if (validRoots.some((root) => assertSubpathInside(root, realSkillFile) !== null)) {
+    return true;
+  }
+  if (trustedRoots.some((root) => assertSubpathInside(root, realSkillFile) !== null)) {
+    return true;
+  }
+  if (realHomeDir && isInsideProjectsSkillDir(realHomeDir, realSkillFile)) {
+    return true;
+  }
+  return false;
 }
 
 export function parseSkillFrontmatter(
@@ -95,19 +160,40 @@ export function parseSkillFrontmatter(
 
 export function discoverHostSkills(
   roots: readonly string[] = getDefaultHostSkillRoots(),
+  options?: DiscoverHostSkillsOptions,
 ): DiscoveredSkillEntry[] {
   const out: DiscoveredSkillEntry[] = [];
   const seenIds = new Set<string>();
 
+  const validRoots: string[] = [];
   for (const rawRoot of roots) {
-    const resolvedRoot = path.resolve(rawRoot);
-    let realRoot: string;
-    try {
-      realRoot = fs.realpathSync(resolvedRoot);
-    } catch {
-      continue;
+    const realRoot = tryRealpath(path.resolve(rawRoot));
+    if (realRoot) {
+      validRoots.push(realRoot);
     }
+  }
 
+  const rawHomeDir = options?.homeDir ?? os.homedir();
+  const trimmedHomeDir = rawHomeDir.trim();
+  const realHomeDir = trimmedHomeDir ? tryRealpath(path.resolve(trimmedHomeDir)) : null;
+
+  const trustedRoots: string[] = [];
+  if (realHomeDir) {
+    const defaultVendorRoot = tryRealpath(path.join(realHomeDir, ".agents", "vendor"));
+    if (defaultVendorRoot) {
+      trustedRoots.push(defaultVendorRoot);
+    }
+  }
+  for (const rawTrustedRoot of options?.trustedRoots ?? []) {
+    const trimmed = rawTrustedRoot.trim();
+    if (!trimmed) continue;
+    const realTrustedRoot = tryRealpath(path.resolve(trimmed));
+    if (realTrustedRoot) {
+      trustedRoots.push(realTrustedRoot);
+    }
+  }
+
+  for (const realRoot of validRoots) {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(realRoot, { withFileTypes: true });
@@ -129,7 +215,7 @@ export function discoverHostSkills(
 
       try {
         const realSkillFile = fs.realpathSync(skillFile);
-        if (!assertSubpathInside(realRoot, realSkillFile)) {
+        if (!isAllowedHostSkillTarget(realSkillFile, validRoots, trustedRoots, realHomeDir)) {
           continue;
         }
         const stat = fs.statSync(realSkillFile);
