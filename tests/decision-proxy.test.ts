@@ -780,7 +780,35 @@ describe("Decision Proxy PR-1 Foundation", () => {
       timeoutMs: 40,
     });
 
-    // 1. No precedent
+    // 1a. Empty precedent library skips persistAndAudit (D2=A)
+    const emptyPrcMock = makeMockPaseo();
+    const emptyPrcRes = await proxy.evaluateDelegationEscalation(
+      { delegation: makeDel("del_empty_prc", "空库场景"), bot, summary: "空库", verdict: null },
+      emptyPrcMock.paseo,
+    );
+    expect(emptyPrcMock.createCalls).toHaveLength(0);
+    expect(emptyPrcRes).toEqual({
+      intercepted: false,
+      passThroughToHuman: true,
+      fallbackToHuman: false,
+      decision: null,
+    });
+
+    // 1b. Non-empty precedent library with no match still escalates with fallback.no_precedent
+    memoryStore.upsertDecisionPrecedent({
+      precedentId: "prc_unrelated_domain",
+      ownerMemberId: "alice",
+      domain: "deployment",
+      scenarioPattern: "仅匹配蓝绿发布窗口",
+      ruleSummary: "默认周五冻结",
+      preferredChoice: "freeze",
+      riskFloor: "L1",
+      source: "user_md",
+      weight: 1,
+      overrideCount: 0,
+      status: "active",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
     const noPrcMock = makeMockPaseo();
     const noPrcRes = await proxy.evaluateDelegationEscalation(
       { delegation: makeDel("del_no_prc", "未登记场景"), bot, summary: "未登记", verdict: null },
@@ -995,7 +1023,12 @@ describe("Decision Proxy PR-1 Foundation", () => {
     expect(bRes.calls).toBe(1);
     expect(bRes.res.decision?.status).toBe("shadow");
     expect(cRes.calls).toBe(0);
-    expect(cRes.res.decision?.ruleHits).toContain("fallback.no_precedent");
+    expect(cRes.res).toEqual({
+      intercepted: false,
+      passThroughToHuman: true,
+      fallbackToHuman: false,
+      decision: null,
+    });
 
     // Recent override for alice/observability elevates botB to L2.
     memoryStore.insertTaskDecision({

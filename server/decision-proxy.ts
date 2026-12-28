@@ -1233,6 +1233,16 @@ export class DecisionProxyService {
       };
     }
 
+    // Skip empty precedent libraries to avoid escalated_human noise (D2=A).
+    if (scopedPrecedents.length === 0) {
+      return {
+        intercepted: false,
+        passThroughToHuman: true,
+        fallbackToHuman: false,
+        decision: null,
+      };
+    }
+
     if (precedentMatch.matched.length === 0 || precedentMatch.hasConflict) {
       const fallbackHit =
         precedentMatch.matched.length === 0
