@@ -3113,6 +3113,7 @@ export class BotMemoryStore {
       cooldownHours: number;
     }>;
     nowMs: number;
+    activeRunSinceIso?: string;
     timestamp?: string;
   }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
     if (this.closed || params.candidates.length === 0) {
@@ -3122,6 +3123,8 @@ export class BotMemoryStore {
       };
     }
     const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const activeRunSinceIso =
+      params.activeRunSinceIso?.trim() || new Date(params.nowMs - 24 * 60 * 60_000).toISOString();
     const seen = new Set<string>();
     const uniqueCandidates: Array<{
       threadId: string;
@@ -3197,7 +3200,9 @@ export class BotMemoryStore {
         if (
           this.hasRunningDispatchForThread(candidate.threadId) ||
           this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
-          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0
+          this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0 ||
+          this.hasActiveScheduleRunForThread(candidate.threadId, activeRunSinceIso) ||
+          this.hasActiveScheduleRunForAgent(row.agent_id, activeRunSinceIso)
         ) {
           skippedThreadIds.push(candidate.threadId);
           continue;
@@ -3251,6 +3256,8 @@ export class BotMemoryStore {
       };
     }
     const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const activeRunSinceIso =
+      params.activeRunSinceIso?.trim() || new Date(params.nowMs - 24 * 60 * 60_000).toISOString();
     const seen = new Set<string>();
     const uniqueCandidates: Array<{
       threadId: string;
@@ -3323,9 +3330,8 @@ export class BotMemoryStore {
           this.hasRunningDispatchForThread(candidate.threadId) ||
           this.listActiveDelegationsByBotAgentId(row.agent_id).length > 0 ||
           this.listActiveDelegationsByCallerAgentId(row.agent_id).length > 0 ||
-          (params.activeRunSinceIso &&
-            (this.hasActiveScheduleRunForThread(candidate.threadId, params.activeRunSinceIso) ||
-              this.hasActiveScheduleRunForAgent(row.agent_id, params.activeRunSinceIso)))
+          this.hasActiveScheduleRunForThread(candidate.threadId, activeRunSinceIso) ||
+          this.hasActiveScheduleRunForAgent(row.agent_id, activeRunSinceIso)
         ) {
           skippedThreadIds.push(candidate.threadId);
           continue;

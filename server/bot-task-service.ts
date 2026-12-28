@@ -201,6 +201,22 @@ function compareBotTaskDbRows(a: BotTaskDbRow, b: BotTaskDbRow): number {
   return b.createdAt.localeCompare(a.createdAt);
 }
 
+function collectCoveredDispatchAgentIds(
+  links: ReadonlyArray<Pick<BotTaskLink, "kind" | "relation" | "targetId">>,
+  dispatchById: ReadonlyMap<string, Pick<BotDispatchRecord, "targetAgentId">>,
+): Set<string> {
+  const covered = new Set<string>();
+  for (const link of links) {
+    if (link.kind !== "dispatch") continue;
+    if (link.relation !== "executes" && link.relation !== "delegates") continue;
+    const targetAgentId = dispatchById.get(link.targetId)?.targetAgentId?.trim();
+    if (targetAgentId) {
+      covered.add(targetAgentId);
+    }
+  }
+  return covered;
+}
+
 export interface CachedTreeProgressEntry {
   rows: BotTaskDbRow[];
   rawById: Map<string, BotTaskDbRow>;
@@ -2352,6 +2368,7 @@ export class BotTaskService {
         }
 
         const rowLinks = linksMap.get(row.taskId) ?? [];
+        const coveredDispatchAgentIds = collectCoveredDispatchAgentIds(rowLinks, dispatchById);
         const rowIsTerminal = isBotTaskTerminalStatus(row.status);
         let activeCount = 0;
         const execCandidates: Array<{
@@ -2364,6 +2381,9 @@ export class BotTaskService {
         for (const link of rowLinks) {
           if (link.relation !== "executes" && link.relation !== "delegates") continue;
           if (link.kind !== "agent" && link.kind !== "dispatch" && link.kind !== "delegation") {
+            continue;
+          }
+          if (link.kind === "agent" && coveredDispatchAgentIds.has(link.targetId.trim())) {
             continue;
           }
           let rt: BotTaskLinkRuntimeStatus = "unknown";
@@ -2909,16 +2929,7 @@ export class BotTaskService {
       let terminalCount = 0;
       let latestTerminalMs = 0;
 
-      const coveredDispatchAgentIds = new Set<string>();
-      for (const link of visibleRawLinks) {
-        if (link.kind !== "dispatch") continue;
-        if (link.relation !== "executes" && link.relation !== "delegates") continue;
-        const dispatch = dispatchById.get(link.targetId);
-        const targetAgentId = dispatch?.targetAgentId?.trim();
-        if (targetAgentId) {
-          coveredDispatchAgentIds.add(targetAgentId);
-        }
-      }
+      const coveredDispatchAgentIds = collectCoveredDispatchAgentIds(visibleRawLinks, dispatchById);
 
       const hydratedLinks: BotTaskLink[] = visibleRawLinks.map((link) => {
         let runtimeStatus: BotTaskLinkRuntimeStatus = "unknown";

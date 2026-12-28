@@ -7108,8 +7108,7 @@ export class BotRuntime {
           continue;
         }
         if (
-          this.activeRunThreadIds.has(thread.threadId) ||
-          this.activeRunAgentIds.has(thread.agentId) ||
+          this.hasActiveRunTarget(thread.threadId, thread.agentId, nowMs) ||
           this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0 ||
           this.memoryStore.listActiveDelegationsByCallerAgentId(thread.agentId).length > 0 ||
           this.memoryStore.hasRunningDispatchForThread(thread.threadId)

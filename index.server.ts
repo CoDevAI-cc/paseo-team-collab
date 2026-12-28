@@ -4534,11 +4534,10 @@ export default function contribute(
     routingFailover.forgetAgent(agent.id);
     clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
-    void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
-    void botRuntime
-      .handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo))
-      .catch(() => {})
-      .finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
+    void Promise.allSettled([
+      botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
+      botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
+    ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
   });
@@ -4561,11 +4560,10 @@ export default function contribute(
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
       botDelegation.handleAgentArchived(agent.id, servicePaseo);
-      void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
-      void botRuntime
-        .handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo)
-        .catch(() => {})
-        .finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
+      void Promise.allSettled([
+        botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
+        botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
+      ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
       rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     },

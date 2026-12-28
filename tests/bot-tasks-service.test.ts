@@ -7292,6 +7292,24 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(failedDetail.detail!.task.executionSummary.failedCount).toBe(1);
     expect(failedDetail.detail!.task.progress!.execution.agentTerminal).toBe(1);
     expect(failedDetail.detail!.task.progress!.execution.agentFailed).toBe(1);
+
+    const treeCache = taskService.createTreeProgressCacheForGraph();
+    (
+      taskService as unknown as {
+        hydrateProgressForTree: (input: {
+          rootIds: readonly string[];
+          liveMap: Map<string, { status: string; pendingPermissions: number; waitingOn: number }>;
+          cache: typeof treeCache;
+        }) => void;
+      }
+    ).hydrateProgressForTree({
+      rootIds: [failedTask.taskId],
+      liveMap: new Map(liveAgents.map((a) => [a.id, a])),
+      cache: treeCache,
+    });
+    const failedTreeNode = treeCache.get(failedTask.taskId)?.nodes[0];
+    expect(failedTreeNode?.executionSummary?.failedCount).toBe(1);
+    expect(treeCache.get(failedTask.taskId)?.failedByTaskId.get(failedTask.taskId)).toBe(true);
   });
 
   it("reconciles waiting PR deliverable tasks fail-closed with TOCTOU guards, dedup, budget cap, and zero LLM wakeups", async () => {

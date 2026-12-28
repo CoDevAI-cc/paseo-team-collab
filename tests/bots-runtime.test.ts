@@ -1649,6 +1649,15 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           activeRunSinceIso: new Date(nowMs - 24 * 60 * 60_000).toISOString(),
         }),
       ).toEqual({ archivedThreadIds: [], skippedThreadIds: ["thr_sched_post_hyd_run"] });
+      // Omitting activeRunSinceIso still enforces the default 24h active-run guard.
+      expect(
+        memoryStore.archiveStaleScheduleThreadsBatch({
+          botId: bot.id,
+          candidates: [{ threadId: "thr_sched_post_hyd_run", expectedLastActivityAt: oldIso }],
+          cutoffMs: nowMs - 7 * msPerDay,
+          nowMs,
+        }),
+      ).toEqual({ archivedThreadIds: [], skippedThreadIds: ["thr_sched_post_hyd_run"] });
 
       await rtRestarted.settleScheduledRun({
         runId: "run_hydrate_completed",
@@ -8917,6 +8926,54 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         rtInternals.activeRunThreadIds.delete("thr_active_run_thr");
         rtInternals.activeRunAgentIds.delete("ag_active_run_ag");
       }
+
+      // 10. DB-persisted active schedule/event run blocks host archive even when in-memory sets are empty
+      addThread("thr_db_active_run", "ag_db_active_run", -30);
+      const dbRunNowMs = baseTime + 55 * 60_000;
+      memoryStore.recordTriggerRun(
+        {
+          runId: "run_host_archive_guard",
+          botId: bot.id,
+          source: "event",
+          triggerId: "trg_host_archive_guard",
+          status: "queued",
+          summary: "Active run blocks host archive",
+          threadId: "thr_db_active_run",
+          createdAt: new Date(dbRunNowMs - 5 * 60_000).toISOString(),
+        },
+        {
+          threadId: "thr_db_active_run",
+          threadTitle: "Auto · thr_db_active_run",
+          agentId: "ag_db_active_run",
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      const dbActiveRunRes = await rt2.syncSoftArchivedThreadsToHost(
+        {
+          agents: {
+            list: async () => ({
+              entries: [{ id: "ag_db_active_run", status: "closed", archivedAt: null }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            }),
+            ref: (agentId: string) => ({
+              archive: async () => {
+                archivedAgents.push(agentId);
+                return { archivedAt: iso(0) };
+              },
+            }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+        {
+          priorityThreadIds: ["thr_db_active_run"],
+          backfillPending: false,
+          nowMs: dbRunNowMs,
+        },
+      );
+      expect(dbActiveRunRes.skippedThreadIds).toContain("thr_db_active_run");
+      expect(archivedAgents).not.toContain("ag_db_active_run");
+      expect(memoryStore.getThreadHostArchivedAt("thr_db_active_run")).toBeNull();
     } finally {
       warnSpy.mockRestore();
     }
