@@ -72,6 +72,7 @@ export interface ReadonlyShellVerdict {
 export interface ExtractedGitTargets {
   repoSlugs: readonly string[];
   writeRepoSlugs: readonly string[];
+  hasImplicitWriteTarget: boolean;
   explicitHosts: readonly string[];
   targetDirs: readonly string[];
 }
@@ -92,7 +93,7 @@ export const SHELL_WRAPPERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh",
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
 const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;
 const SAFE_GIT_BRACE_BODY_RE = /^[a-zA-Z0-9._/:~+-]*$/;
-const SENSITIVE_BIN_IN_RAW_RE = /(?:^|[\s;&|(){}'"`])(git|gt|tea|gh)(?:$|[\s;&|(){}'"`])/gi;
+const SENSITIVE_BIN_IN_RAW_RE = /(?:^|[\s;&|(){}'"`/\\])(git|gt|tea|gh)(?:$|[\s;&|(){}'"`])/gi;
 
 const GIT_REMOTE_URL_SUBCOMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
 
@@ -666,17 +667,16 @@ function readAnsiCQuotedWord(
     }
     if (esc === "c") {
       hasUndecodableEscape = true;
-      if (i + 2 < raw.length) {
-        // In ANSI-C quoting, `\c\\` encodes control-backslash and must NOT swallow the closing quote.
-        if (raw[i + 2] === "\\" && raw[i + 3] === "\\") {
-          value += String.fromCharCode("\\".charCodeAt(0) & 0x1f);
-          i += 4;
-        } else {
-          value += String.fromCharCode(raw.charCodeAt(i + 2) & 0x1f);
-          i += 3;
-        }
-      } else {
+      if (i + 2 >= raw.length || raw[i + 2] === "'") {
+        // Never consume the closing quote on `$'\c'`.
         i += 2;
+      } else if (raw[i + 2] === "\\" && i + 3 < raw.length) {
+        // Pairwise consume `\c\\`, `\c\'`, etc., so escaped chars never desync quotes.
+        value += String.fromCharCode(raw.charCodeAt(i + 3) & 0x1f);
+        i += 4;
+      } else {
+        value += String.fromCharCode(raw.charCodeAt(i + 2) & 0x1f);
+        i += 3;
       }
       continue;
     }
@@ -1093,6 +1093,12 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       continue;
     }
     if (ch === "&") {
+      if (trimmed[i + 1] === ">") {
+        flags.hasRedirection = true;
+        flushWord();
+        i = skipRedirectionOperatorAndTarget(trimmed, i + 1, subshells, flags);
+        continue;
+      }
       const isAnd = trimmed[i + 1] === "&";
       if (!isAnd) {
         flags.hasBackgroundAmpersand = true;
@@ -1161,7 +1167,6 @@ interface UnwrapPrefixResult {
 
 function spliceEnvSplitString(
   seg: readonly string[],
-  envStartIdx: number,
   flagStartIdx: number,
   afterFlagIdx: number,
   payload: string,
@@ -1171,7 +1176,8 @@ function spliceEnvSplitString(
   if (parsedPayload.segments.length === 0) {
     return null;
   }
-  const prefix = seg.slice(envStartIdx, flagStartIdx);
+  // Keep leading env assignments and outer wrappers (e.g. `command -p`) before `env -S`.
+  const prefix = seg.slice(0, flagStartIdx);
   const trailing = seg.slice(afterFlagIdx);
   if (parsedPayload.segments.length === 1) {
     const only = parsedPayload.segments[0]!;
@@ -1216,7 +1222,6 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
     const base = path.posix.basename(word.replaceAll("\\", "/")).toLowerCase();
 
     if (base === "env") {
-      const envStartIdx = idx;
       idx += 1;
       while (idx < seg.length) {
         const tok = seg[idx]!;
@@ -1225,14 +1230,7 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
           break;
         }
         if ((tok === "-S" || tok === "--split-string") && idx + 1 < seg.length) {
-          const expanded = spliceEnvSplitString(
-            seg,
-            envStartIdx,
-            idx,
-            idx + 2,
-            seg[idx + 1]!,
-            sourceSeg,
-          );
+          const expanded = spliceEnvSplitString(seg, idx, idx + 2, seg[idx + 1]!, sourceSeg);
           if (expanded) {
             return {
               nextIdx: idx,
@@ -1246,14 +1244,7 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
           continue;
         }
         if (tok.startsWith("-S") && tok.length > 2) {
-          const expanded = spliceEnvSplitString(
-            seg,
-            envStartIdx,
-            idx,
-            idx + 1,
-            tok.slice(2),
-            sourceSeg,
-          );
+          const expanded = spliceEnvSplitString(seg, idx, idx + 1, tok.slice(2), sourceSeg);
           if (expanded) {
             return {
               nextIdx: idx,
@@ -1269,7 +1260,6 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
         if (tok.startsWith("--split-string=")) {
           const expanded = spliceEnvSplitString(
             seg,
-            envStartIdx,
             idx,
             idx + 1,
             tok.slice("--split-string=".length),
@@ -2675,13 +2665,21 @@ function extractTargetsFromParsed(
 ): ExtractedGitTargets {
   const writeRepoSlugs: string[] = [];
   const readRepoSlugs: string[] = [];
+  let exportedEnvRepoSlug: string | null = null;
   let latestEnvRepoSlug: string | null = null;
+  let hasImplicitWriteTarget = false;
   const explicitHosts: string[] = [];
   const targetDirs: string[] = [];
 
   const normalizedHost = normalizeGiteaHostToken(targetHost);
   if (!normalizedHost || depth > maxDepth) {
-    return { repoSlugs: [], writeRepoSlugs: [], explicitHosts, targetDirs };
+    return {
+      repoSlugs: [],
+      writeRepoSlugs: [],
+      hasImplicitWriteTarget: false,
+      explicitHosts,
+      targetDirs,
+    };
   }
 
   const invocations: LeafShellInvocation[] = [];
@@ -2689,15 +2687,18 @@ function extractTargetsFromParsed(
 
   for (const inv of invocations) {
     // Only inspect leading env assignments (or `export`) so commit messages are never scanned.
+    let invocationEnvRepoSlug: string | null = null;
     for (const tok of inv.leadingEnvAssignments) {
       const envRepo = extractEnvRepoAssignment(tok);
       if (envRepo) {
         const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
         if (slug) {
+          invocationEnvRepoSlug = slug;
           latestEnvRepoSlug = slug;
         }
       }
     }
+    const effectiveEnvRepoSlug = invocationEnvRepoSlug ?? exportedEnvRepoSlug;
 
     if (inv.bin === "export") {
       for (const a of inv.args) {
@@ -2705,6 +2706,7 @@ function extractTargetsFromParsed(
         if (envRepo) {
           const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
           if (slug) {
+            exportedEnvRepoSlug = slug;
             latestEnvRepoSlug = slug;
           }
         }
@@ -2735,14 +2737,24 @@ function extractTargetsFromParsed(
           pushUnique(explicitHosts, normalizeHostnameToken(candidate));
         }
 
-        // Positional remote URL wins over `--repo` when both are provided; repeated `--repo` is last-wins.
-        const resolvedSlug = positionalSlug ?? flagSlug;
-        if (resolvedSlug) {
-          if (gitParsed.subcmd === "push") {
+        const firstPos = remoteArgs.positionalRemoteValues[0];
+        const hasNamedPositionalRemote = Boolean(firstPos && !firstPos.includes(":"));
+        // In git-push(1), a positional remote (e.g. `origin`) overrides `--repo=<url>`.
+        let resolvedSlug: string | null = null;
+        if (positionalSlug) {
+          resolvedSlug = positionalSlug;
+        } else if (!hasNamedPositionalRemote && flagSlug) {
+          resolvedSlug = flagSlug;
+        }
+
+        if (gitParsed.subcmd === "push") {
+          if (resolvedSlug) {
             pushUnique(writeRepoSlugs, resolvedSlug);
           } else {
-            pushUnique(readRepoSlugs, resolvedSlug);
+            hasImplicitWriteTarget = true;
           }
+        } else if (resolvedSlug) {
+          pushUnique(readRepoSlugs, resolvedSlug);
         }
       }
       continue;
@@ -2760,12 +2772,15 @@ function extractTargetsFromParsed(
           invocationRepoSlug = slug;
         }
       }
-      if (invocationRepoSlug) {
-        if (forge.isWrite) {
-          pushUnique(writeRepoSlugs, invocationRepoSlug);
+      if (forge.isWrite) {
+        const resolvedWriteSlug = invocationRepoSlug ?? effectiveEnvRepoSlug;
+        if (resolvedWriteSlug) {
+          pushUnique(writeRepoSlugs, resolvedWriteSlug);
         } else {
-          pushUnique(readRepoSlugs, invocationRepoSlug);
+          hasImplicitWriteTarget = true;
         }
+      } else if (invocationRepoSlug) {
+        pushUnique(readRepoSlugs, invocationRepoSlug);
       }
       pushUnique(targetDirs, inv.currentDir);
     }
@@ -2777,7 +2792,7 @@ function extractTargetsFromParsed(
   for (const s of readRepoSlugs) pushUnique(repoSlugs, s);
   if (latestEnvRepoSlug) pushUnique(repoSlugs, latestEnvRepoSlug);
 
-  return { repoSlugs, writeRepoSlugs, explicitHosts, targetDirs };
+  return { repoSlugs, writeRepoSlugs, hasImplicitWriteTarget, explicitHosts, targetDirs };
 }
 
 /** View 3 (multi-target): returns write-operation repo targets and prioritized repo slugs. */
@@ -2785,13 +2800,17 @@ export function extractGitTargetReposFromCommand(
   rawCommand: string,
   targetHost: string,
   normalizeRepoSlug: (raw: string) => string | null,
-): { writeRepoSlugs: readonly string[]; repoSlugs: readonly string[] } {
+): {
+  writeRepoSlugs: readonly string[];
+  repoSlugs: readonly string[];
+  hasImplicitWriteTarget: boolean;
+} {
   if (typeof rawCommand !== "string" || !rawCommand.trim()) {
-    return { writeRepoSlugs: [], repoSlugs: [] };
+    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
   }
   const normalizedHost = normalizeGiteaHostToken(targetHost);
   if (!normalizedHost) {
-    return { writeRepoSlugs: [], repoSlugs: [] };
+    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
   }
   const extracted = extractTargetsFromParsed(
     parseShellCommand(rawCommand),
@@ -2804,6 +2823,7 @@ export function extractGitTargetReposFromCommand(
   return {
     writeRepoSlugs: extracted.writeRepoSlugs,
     repoSlugs: extracted.repoSlugs,
+    hasImplicitWriteTarget: extracted.hasImplicitWriteTarget,
   };
 }
 

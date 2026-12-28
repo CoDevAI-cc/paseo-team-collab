@@ -2604,4 +2604,86 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     });
     expect(allowedPushRes.ok).toBe(true);
   });
+
+  it("checks cwd for implicit write targets, --repo=<allowed> origin main, and per-invocation GITEA_CLI_REPO", async () => {
+    const nowMs = Date.parse("2026-12-28T11:00:00.000Z");
+    const secretRepoDir = path.join(tmpDataDir, "secret-cwd");
+    fs.mkdirSync(secretRepoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: secretRepoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/secret.git"], {
+      cwd: secretRepoDir,
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          status: "active",
+          lease_id: "ekl_r2_allowed",
+          approval_id: "eka_r2_allowed",
+          redeem_token: "rt_r2_allowed",
+          expires_at: new Date(nowMs + 3_600_000).toISOString(),
+          repo_scopes: ["acme/allowed"],
+          expires_at_scope: "hub_redeem",
+          forge_enforced_expiry: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_r2",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/allowed"],
+      purpose: "test",
+    });
+
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+    const baseCtx = {
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_r2",
+      cwd: secretRepoDir,
+      targetHost: "git.ezcloud.cc",
+      agentId: "ag_r2",
+    };
+
+    const denyCommands = [
+      "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push origin main",
+      "git push https://git.ezcloud.cc/acme/allowed.git main && git push origin main",
+      "git push --repo=https://git.ezcloud.cc/acme/allowed.git origin main",
+      "gt pr create --repo acme/allowed -t hi && GITEA_CLI_REPO=acme/secret gt pr create -t pwn",
+      "GITEA_CLI_REPO=acme/secret gt pr create -t pwn && GITEA_CLI_REPO=acme/allowed gt pr create -t hi",
+    ];
+    for (const cmd of denyCommands) {
+      const res = await verifier({ ...baseCtx, command: cmd });
+      expect(res.ok, `expected deny for: ${cmd}`).toBe(false);
+      if (!res.ok) {
+        expect(res.code, `code for: ${cmd}`).toBe("REPO_SCOPE_DENIED");
+        expect(res.message, `msg for: ${cmd}`).toContain("acme/secret");
+      }
+    }
+
+    // Without resolvable cwd, implicit write target fails closed with REPO_SLUG_REQUIRED
+    const noCwdRes = await verifier({
+      ...baseCtx,
+      cwd: null,
+      command: "git push --repo=https://git.ezcloud.cc/acme/allowed.git origin main",
+    });
+    expect(noCwdRes.ok).toBe(false);
+    if (!noCwdRes.ok) {
+      expect(noCwdRes.code).toBe("REPO_SLUG_REQUIRED");
+    }
+  });
 });

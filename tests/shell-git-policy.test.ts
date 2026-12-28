@@ -687,4 +687,127 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
         .repoSlugs,
     ).toEqual([]);
   });
+
+  it("covers Round 2 security review edge cases", () => {
+    // 1. ANSI-C `\c'` and `\c\'` quote desync regressions
+    for (const cmd of [
+      "echo $'\\c'; git push origin main; # '",
+      "echo $'\\c\\''; git push origin main; # '",
+      "echo $'\\c\\\\'; git push origin main",
+      "echo $'\\c\\n'; git push origin main",
+      "echo $'\\c\\\\\\''; git push origin main",
+    ]) {
+      const w = inspectProtectedGitWriteCommand(cmd);
+      expect(w.isProtected, cmd).toBe(true);
+      expect(w.hasGitPush, cmd).toBe(true);
+      expect(isStrictlyReadonlyShellCommand(cmd), `readonly: ${cmd}`).toBe(false);
+    }
+
+    // 2. Combined redirection `&>` / `&>>` must not split single command
+    for (const cmd of [
+      "git &>/dev/null push origin main",
+      "git &>>/dev/null push origin main",
+      "git push &>/dev/null https://git.ezcloud.cc/acme/secret.git main",
+    ]) {
+      const w = inspectProtectedGitWriteCommand(cmd);
+      expect(w.isProtected, cmd).toBe(true);
+      expect(w.hasGitPush, cmd).toBe(true);
+      expect(isStrictlyReadonlyShellCommand(cmd), `readonly: ${cmd}`).toBe(false);
+    }
+    expect(isStrictlyReadonlyShellCommand("git&>/dev/null")).toBe(false);
+    expect(
+      extractGitTargetRepoFromCommand(
+        "git push &>/dev/null https://git.ezcloud.cc/acme/secret.git main",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+
+    // 3. `spliceEnvSplitString` preserves leading env vars & `command -p` before `env -S`
+    const envInject = inspectProtectedGitWriteCommand(
+      'GIT_CONFIG_GLOBAL=/tmp/evil env -S "git" push origin main',
+    );
+    expect(envInject.isProtected).toBe(true);
+    expect(envInject.hasGitPush).toBe(true);
+    expect(envInject.inlineOverrides.forbiddenConfigEnvVars).toContain("GIT_CONFIG_GLOBAL");
+
+    const cmdPEnvS = inspectProtectedGitWriteCommand('command -p env -S "gt" pr create');
+    expect(cmdPEnvS.isProtected).toBe(true);
+    expect(cmdPEnvS.hasGtWrite).toBe(true);
+    expect(cmdPEnvS.inlineOverrides.forbiddenConfigOverrides).toContain("command -p gt");
+
+    expect(
+      extractGitTargetRepoFromCommand(
+        'GITEA_CLI_REPO=acme/secret env -S "gt" pr create',
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+
+    // 4. Implicit cwd write targets, per-invocation `GITEA_CLI_REPO`, and `--repo=<allowed> origin main`
+    const lsRemoteThenImplicitPush = extractGitTargetReposFromCommand(
+      "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push origin main",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(lsRemoteThenImplicitPush.hasImplicitWriteTarget).toBe(true);
+
+    const pushThenImplicitPush = extractGitTargetReposFromCommand(
+      "git push https://git.ezcloud.cc/acme/allowed.git main && git push origin main",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(pushThenImplicitPush.writeRepoSlugs).toEqual(["acme/allowed"]);
+    expect(pushThenImplicitPush.hasImplicitWriteTarget).toBe(true);
+
+    const repoFlagWithOrigin = extractGitTargetReposFromCommand(
+      "git push --repo=https://git.ezcloud.cc/acme/allowed.git origin main",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(repoFlagWithOrigin.writeRepoSlugs).toEqual([]);
+    expect(repoFlagWithOrigin.hasImplicitWriteTarget).toBe(true);
+
+    const perInvEnv1 = extractGitTargetReposFromCommand(
+      "gt pr create --repo acme/allowed -t hi && GITEA_CLI_REPO=acme/secret gt pr create -t pwn",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(perInvEnv1.writeRepoSlugs).toEqual(["acme/allowed", "acme/secret"]);
+    expect(perInvEnv1.hasImplicitWriteTarget).toBe(false);
+
+    const perInvEnv2 = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/secret gt pr create -t pwn && GITEA_CLI_REPO=acme/allowed gt pr create -t hi",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(perInvEnv2.writeRepoSlugs).toEqual(["acme/secret", "acme/allowed"]);
+    expect(perInvEnv2.hasImplicitWriteTarget).toBe(false);
+
+    const perInvDoesNotLeak = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed gt pr create -t hi && gt pr create -t implicit",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(perInvDoesNotLeak.writeRepoSlugs).toEqual(["acme/allowed"]);
+    expect(perInvDoesNotLeak.hasImplicitWriteTarget).toBe(true);
+
+    const exportedEnvPersists = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/exported && gt pr create -t ok",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(exportedEnvPersists.writeRepoSlugs).toEqual(["acme/exported"]);
+    expect(exportedEnvPersists.hasImplicitWriteTarget).toBe(false);
+
+    // 5. Path-prefixed binary caught under unclosed-quote fallback
+    const unclosedPathPrefixed = inspectProtectedGitWriteCommand(
+      "echo $'\\c\\ ; /usr/bin/git push origin main",
+    );
+    expect(unclosedPathPrefixed.isProtected).toBe(true);
+    expect(unclosedPathPrefixed.hasGitPush).toBe(true);
+    expect(unclosedPathPrefixed.inlineOverrides.forbiddenConfigOverrides).toContain(
+      "unclosed quote",
+    );
+  });
 });

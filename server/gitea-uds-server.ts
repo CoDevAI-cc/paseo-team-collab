@@ -1721,15 +1721,39 @@ export function createGiteaLeaseVerifier(
         normalizedHost,
         normalizeAndValidateRepoSlug,
       );
+      const pushUniqueTarget = (slug: string) => {
+        if (!targetRepoSlugs.includes(slug)) {
+          targetRepoSlugs.push(slug);
+        }
+      };
       if (extracted.writeRepoSlugs.length > 0) {
         // Multi-segment write commands must verify every distinct write target (fail closed).
-        targetRepoSlugs.push(...extracted.writeRepoSlugs);
-      } else if (extracted.repoSlugs.length > 0) {
-        targetRepoSlugs.push(extracted.repoSlugs[extracted.repoSlugs.length - 1]!);
-      } else if (context.cwd) {
-        const cwdSlug = await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost);
-        if (cwdSlug) {
-          targetRepoSlugs.push(cwdSlug);
+        for (const slug of extracted.writeRepoSlugs) {
+          pushUniqueTarget(slug);
+        }
+      }
+      if (extracted.hasImplicitWriteTarget) {
+        const cwdSlug = context.cwd
+          ? await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost)
+          : null;
+        if (!cwdSlug) {
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: "REPO_SLUG_REQUIRED",
+            memberId: actorMemberId,
+            targetHost: normalizedHost,
+            hubUrl: hubUrlFallback,
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+        pushUniqueTarget(cwdSlug);
+      } else if (targetRepoSlugs.length === 0) {
+        if (extracted.repoSlugs.length > 0) {
+          pushUniqueTarget(extracted.repoSlugs[extracted.repoSlugs.length - 1]!);
+        } else if (context.cwd) {
+          const cwdSlug = await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost);
+          if (cwdSlug) {
+            pushUniqueTarget(cwdSlug);
+          }
         }
       }
     }
