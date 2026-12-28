@@ -1355,6 +1355,8 @@ export default function contribute(
     onCleared: (threadId, dispatchId) => {
       botDelegation.clearDispatchWakeupQueued(threadId, dispatchId);
     },
+    onPaused: (dispatch, note, paseo, nowIso) =>
+      botDelegation.handleDispatchPaused(dispatch, note, paseo, nowIso),
     onUnavailable: (dispatch, reason, paseo, nowIso) =>
       botDelegation.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
   });

@@ -2761,6 +2761,84 @@ export class BotDelegationCoordinator {
     }
   }
 
+  async handleDispatchPaused(
+    dispatch: BotDispatchRecord,
+    note: string | null,
+    paseo: PaseoApi | null | undefined,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<void> {
+    const sourceThreadId = dispatch.sourceThreadId?.trim();
+    if (!sourceThreadId) return;
+    const thread = this.memoryStore.getThread(sourceThreadId);
+    if (!thread) return;
+    const turnOwner = this.turnOwnerByAgentId.get(thread.agentId);
+    const ownedDel = turnOwner?.delegationId
+      ? this.memoryStore.getDelegation(turnOwner.delegationId)
+      : null;
+    const del =
+      ownedDel && this.isActiveDelegationStatus(ownedDel.status)
+        ? ownedDel
+        : this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
+    if (!del || del.status !== "running") return;
+
+    const bot = this.botStore.getBot(del.botId);
+    const rawNote = note?.trim()
+      ? `Dispatched agent ${dispatch.targetAgentId} (dispatch ${dispatch.dispatchId}) needs user input or approval.\n${note.trim()}`
+      : `Dispatched agent ${dispatch.targetAgentId} (dispatch ${dispatch.dispatchId}) needs user input or approval.`;
+    const settledNote = this.settleDelegationSummary(rawNote, del.delegationId).text;
+    this.memoryStore.updateDelegationStatus(del.delegationId, {
+      status: "needs_input",
+      resultSummary: settledNote || del.resultSummary,
+      updatedAt: nowIso,
+    });
+    void this.botNotifier
+      ?.sendInAppNotification({
+        hostId: this.getHostId(),
+        botId: del.botId,
+        botName: bot?.name ?? del.botName,
+        title: "Bot needs your input",
+        body: settledNote || `Delegation '${del.taskSummary}' needs user input.`,
+        severity: "warning",
+        ...(del.actorMemberId ? { targetMemberIds: [del.actorMemberId] } : {}),
+        threadId: del.botThreadId,
+      })
+      .catch(() => false);
+    const waiter = this.syncWaiters.get(del.delegationId);
+    let waiterResolved = false;
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(del.delegationId);
+      waiter.resolve({
+        kind: "paused",
+        status: "needs_input",
+        resultSummary: settledNote || null,
+      });
+      waiterResolved = true;
+    }
+    this.propagatePauseToAncestors(del, "needs_input", settledNote || null, nowIso);
+    if (
+      !waiterResolved &&
+      del.callerAgentId &&
+      paseo &&
+      !this.isArchivedCallerBotThread(del.callerBotId, del.callerAgentId)
+    ) {
+      const noticeLines = [
+        `[Bot Needs Input · ${bot?.name ?? del.botName} (${del.botId})${del.taskId ? ` · Task ID: ${del.taskId}` : ""} · delegationId=${del.delegationId} · dispatchId=${dispatch.dispatchId}]`,
+        settledNote || `Delegation '${del.taskSummary}' is waiting for user input or approval.`,
+        "Please respond or approve so the dispatched agent can resume and deliver the final result.",
+      ];
+      await this.callbackChannel
+        .sendDirect({
+          callerAgentId: del.callerAgentId,
+          callerBotId: del.callerBotId ?? null,
+          delegationId: del.delegationId,
+          text: noticeLines.join("\n"),
+          paseo,
+        })
+        .catch(() => {});
+    }
+  }
+
   async handleDispatchWakeupUnavailable(
     dispatch: BotDispatchRecord,
     reason: string,
