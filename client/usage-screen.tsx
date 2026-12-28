@@ -89,7 +89,12 @@ import {
   type SegmentedOption,
   type StatusTone,
 } from "./ui-primitives.js";
-import { getDeviceReaderId, useDefaultMemberId } from "./web.js";
+import {
+  getDeviceReaderId,
+  isWebDocumentHidden,
+  subscribeWebVisibilityChange,
+  useDefaultMemberId,
+} from "./web.js";
 import { useRosterRefreshVersion } from "./workspace-store.js";
 
 const ALL_MEMBERS_FILTER: string = "__all__";
@@ -580,13 +585,17 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
       };
     }
 
-    const timer = setInterval(() => {
+    const pollIfVisible = () => {
+      if (isWebDocumentHidden()) return;
       void loadTriage(true);
-    }, TRIAGE_POLL_INTERVAL_MS);
+    };
+    const timer = setInterval(pollIfVisible, TRIAGE_POLL_INTERVAL_MS);
+    const unsubscribeVisibility = subscribeWebVisibilityChange(pollIfVisible);
 
     return () => {
       triageReqSeqRef.current += 1;
       clearInterval(timer);
+      unsubscribeVisibility();
     };
   }, [
     activeTab,

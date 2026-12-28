@@ -113,6 +113,7 @@ import {
 import {
   getDeviceReaderId,
   isSidebarDevicePreferencesReady,
+  isWebDocumentHidden,
   readLocalHostIds,
   subscribeDevicePrefsReady,
   useSidebarPreferenceSelector,
@@ -2593,6 +2594,9 @@ function reconcileSharedSnapshotPollTimer(): void {
   }
   sharedSnapshotPollIntervalMs = minInterval;
   sharedSnapshotPollTimer = setInterval(() => {
+    if (isWebDocumentHidden()) {
+      return;
+    }
     const ids = new Set<string>();
     for (const c of snapshotPollConsumers.values()) {
       if (c.intervalMs <= 0 || !c.hostIdsKey) continue;
@@ -2784,6 +2788,9 @@ function syncSharedTriageFeedTimer(feed: SharedTriageFeed): void {
   }
   feed.activePollMs = minPollMs;
   feed.timer = setInterval(() => {
+    if (isWebDocumentHidden()) {
+      return;
+    }
     void runSharedTriageFetch(feed, true);
   }, minPollMs);
 }

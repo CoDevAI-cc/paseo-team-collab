@@ -741,6 +741,12 @@ export class BotTaskService {
     fetchedAtMs: number;
     map: Map<string, LiveAgentMeta>;
   } | null = null;
+  private liveAgentInFlight: {
+    paseo: PaseoApi;
+    gen: number;
+    promise: Promise<Map<string, LiveAgentMeta> | null>;
+  } | null = null;
+  private liveAgentCacheGen = 0;
   private prReconcileCursor: { updatedAt: string; taskId: string } | null = null;
   private orphanDelegationReconcileCursor: { completedAt: string; taskId: string } | null = null;
   private readonly terminalAtByTargetId = new Map<string, string>();
@@ -1747,12 +1753,16 @@ export class BotTaskService {
   dispose(): void {
     this.subscribers.clear();
     this.liveAgentCache = null;
+    this.liveAgentInFlight = null;
+    this.liveAgentCacheGen += 1;
     this.terminalAtByTargetId.clear();
     this.pendingPluginDispatchWorkspaces.clear();
   }
 
   invalidateLiveAgentCache(): void {
     this.liveAgentCache = null;
+    this.liveAgentInFlight = null;
+    this.liveAgentCacheGen += 1;
   }
 
   addSubscriber(
@@ -2035,147 +2045,177 @@ export class BotTaskService {
       return this.liveAgentCache.map;
     }
 
-    const map = new Map<string, LiveAgentMeta>();
-    try {
-      let cursor: string | undefined;
-      for (let page = 0; page < 20; page += 1) {
-        const res = await activePaseo.agents.list(
-          cursor
-            ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
-            : ({ includeBackground: true, page: { limit: 200 } } as never),
-        );
-        const entries = (res as { entries?: unknown[] })?.entries ?? [];
-        for (const raw of entries) {
-          if (!raw || typeof raw !== "object") continue;
-          const unwrapped = (raw as { agent?: unknown }).agent;
-          const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
-          const ag = candidate as Record<string, unknown>;
-          if (typeof ag.id !== "string" || !ag.id.trim()) continue;
-          const labels =
-            ag.labels && typeof ag.labels === "object"
-              ? (ag.labels as Record<string, unknown>)
-              : null;
-          const rawPerms = Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : [];
-          const pendingPerms = rawPerms.length;
-          const pendingPermissionSummaries: TriagePermissionSummary[] = [];
-          for (const rawPerm of rawPerms) {
-            if (!rawPerm || typeof rawPerm !== "object") continue;
-            const permRec = rawPerm as Record<string, unknown>;
-            const permLike: PermissionRequestLike = {
-              id: typeof permRec.id === "string" && permRec.id.trim() ? permRec.id.trim() : "perm",
-              kind: typeof permRec.kind === "string" ? permRec.kind : "other",
-              name:
-                typeof permRec.name === "string" && permRec.name.trim()
-                  ? permRec.name.trim()
-                  : "permission",
-              title: typeof permRec.title === "string" ? permRec.title : null,
-              description: typeof permRec.description === "string" ? permRec.description : null,
-              input:
-                permRec.input &&
-                (typeof permRec.input === "object" || typeof permRec.input === "string")
-                  ? (permRec.input as Record<string, unknown> | string)
-                  : null,
-              detail:
-                permRec.detail && typeof permRec.detail === "object"
-                  ? (permRec.detail as Record<string, unknown>)
-                  : null,
-              suggestions: Array.isArray(permRec.suggestions)
-                ? (permRec.suggestions as Array<Record<string, unknown>>)
-                : null,
-              actions: Array.isArray(permRec.actions)
-                ? (permRec.actions as PermissionRequestLike["actions"])
-                : null,
-            };
-            pendingPermissionSummaries.push(buildTriagePermissionSummary(permLike));
-          }
-          const workspaceId =
-            typeof ag.workspaceId === "string" && ag.workspaceId.trim().length > 0
-              ? ag.workspaceId.trim()
-              : null;
-          let lastActivityAt: string | null = null;
-          if (typeof ag.updatedAt === "string" && ag.updatedAt.trim()) {
-            lastActivityAt = ag.updatedAt.trim();
-          } else if (typeof ag.lastActivityAt === "string" && ag.lastActivityAt.trim()) {
-            lastActivityAt = ag.lastActivityAt.trim();
-          }
-          const archivedAt =
-            typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
-              ? ag.archivedAt.trim()
-              : null;
-          const parentFromLabels =
-            typeof labels?.["paseo.parent-agent-id"] === "string"
-              ? labels["paseo.parent-agent-id"].trim()
-              : null;
-          const parentAgentId =
-            typeof ag.parentAgentId === "string" && ag.parentAgentId.trim()
-              ? ag.parentAgentId.trim()
-              : parentFromLabels;
+    if (
+      !options?.forceRefresh &&
+      this.liveAgentInFlight &&
+      this.liveAgentInFlight.paseo === activePaseo
+    ) {
+      return this.liveAgentInFlight.promise;
+    }
 
-          map.set(ag.id, {
-            id: ag.id,
-            title: typeof ag.title === "string" && ag.title.trim() ? ag.title.trim() : null,
-            status: typeof ag.status === "string" ? ag.status : null,
-            archivedAt,
-            workspaceId,
-            cwd: typeof ag.cwd === "string" && ag.cwd.trim() ? ag.cwd.trim() : null,
-            metadata:
-              ag.metadata && typeof ag.metadata === "object" && !Array.isArray(ag.metadata)
-                ? (ag.metadata as Record<string, unknown>)
-                : null,
-            labels,
-            lastActivityAt,
-            error: Boolean(ag.lastError) || ag.status === "error",
-            requiresAttention: ag.requiresAttention === true,
-            attentionReason:
-              typeof ag.attentionReason === "string"
-                ? ag.attentionReason.trim().toLowerCase()
-                : null,
-            pendingPermissions: pendingPerms,
-            pendingPermissionSummaries,
-            waitingOn: Number.isFinite(Number(ag.waitingOn))
-              ? Math.max(0, Number(ag.waitingOn))
-              : 0,
-            localWaitingOn: Number.isFinite(Number(ag.localWaitingOn))
-              ? Math.max(0, Number(ag.localWaitingOn))
-              : 0,
-            backgroundWorkCount:
-              ag.backgroundWork &&
-              typeof ag.backgroundWork === "object" &&
-              Number.isFinite(Number((ag.backgroundWork as { count?: unknown }).count))
-                ? Math.max(0, Number((ag.backgroundWork as { count?: unknown }).count))
-                : 0,
-            parentAgentId,
-            metadataTaskId: pickTaskIdFromMetaAndLabels(ag.metadata, labels),
-          });
-        }
-
-        const pageInfo = (
-          res as {
-            pageInfo?: {
-              hasMore?: boolean;
-              nextCursor?: string | null;
-              hasNextPage?: boolean;
-              endCursor?: string | null;
-            };
-          }
-        )?.pageInfo;
-        const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
-        const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
-        if (!hasMore || !nextCursor || nextCursor === cursor) {
-          break;
-        }
-        cursor = nextCursor;
-      }
-
-      this.liveAgentCache = {
-        paseo: activePaseo,
-        fetchedAtMs: nowMs,
-        map,
-      };
-      return map;
-    } catch {
+    const agentsApi = activePaseo.agents;
+    const listAgentsFn = agentsApi?.list;
+    if (!agentsApi || typeof listAgentsFn !== "function") {
       return null;
     }
+    const genAtStart = this.liveAgentCacheGen;
+    const loadPromise = (async (): Promise<Map<string, LiveAgentMeta> | null> => {
+      const map = new Map<string, LiveAgentMeta>();
+      try {
+        let cursor: string | undefined;
+        for (let page = 0; page < 20; page += 1) {
+          const res = await listAgentsFn.call(
+            agentsApi,
+            cursor
+              ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
+              : ({ includeBackground: true, page: { limit: 200 } } as never),
+          );
+          const entries = (res as { entries?: unknown[] })?.entries ?? [];
+          for (const raw of entries) {
+            if (!raw || typeof raw !== "object") continue;
+            const unwrapped = (raw as { agent?: unknown }).agent;
+            const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
+            const ag = candidate as Record<string, unknown>;
+            if (typeof ag.id !== "string" || !ag.id.trim()) continue;
+            const labels =
+              ag.labels && typeof ag.labels === "object"
+                ? (ag.labels as Record<string, unknown>)
+                : null;
+            const rawPerms = Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : [];
+            const pendingPerms = rawPerms.length;
+            const pendingPermissionSummaries: TriagePermissionSummary[] = [];
+            for (const rawPerm of rawPerms) {
+              if (!rawPerm || typeof rawPerm !== "object") continue;
+              const permRec = rawPerm as Record<string, unknown>;
+              const permLike: PermissionRequestLike = {
+                id:
+                  typeof permRec.id === "string" && permRec.id.trim() ? permRec.id.trim() : "perm",
+                kind: typeof permRec.kind === "string" ? permRec.kind : "other",
+                name:
+                  typeof permRec.name === "string" && permRec.name.trim()
+                    ? permRec.name.trim()
+                    : "permission",
+                title: typeof permRec.title === "string" ? permRec.title : null,
+                description: typeof permRec.description === "string" ? permRec.description : null,
+                input:
+                  permRec.input &&
+                  (typeof permRec.input === "object" || typeof permRec.input === "string")
+                    ? (permRec.input as Record<string, unknown> | string)
+                    : null,
+                detail:
+                  permRec.detail && typeof permRec.detail === "object"
+                    ? (permRec.detail as Record<string, unknown>)
+                    : null,
+                suggestions: Array.isArray(permRec.suggestions)
+                  ? (permRec.suggestions as Array<Record<string, unknown>>)
+                  : null,
+                actions: Array.isArray(permRec.actions)
+                  ? (permRec.actions as PermissionRequestLike["actions"])
+                  : null,
+              };
+              pendingPermissionSummaries.push(buildTriagePermissionSummary(permLike));
+            }
+            const workspaceId =
+              typeof ag.workspaceId === "string" && ag.workspaceId.trim().length > 0
+                ? ag.workspaceId.trim()
+                : null;
+            let lastActivityAt: string | null = null;
+            if (typeof ag.updatedAt === "string" && ag.updatedAt.trim()) {
+              lastActivityAt = ag.updatedAt.trim();
+            } else if (typeof ag.lastActivityAt === "string" && ag.lastActivityAt.trim()) {
+              lastActivityAt = ag.lastActivityAt.trim();
+            }
+            const archivedAt =
+              typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
+                ? ag.archivedAt.trim()
+                : null;
+            const parentFromLabels =
+              typeof labels?.["paseo.parent-agent-id"] === "string"
+                ? labels["paseo.parent-agent-id"].trim()
+                : null;
+            const parentAgentId =
+              typeof ag.parentAgentId === "string" && ag.parentAgentId.trim()
+                ? ag.parentAgentId.trim()
+                : parentFromLabels;
+
+            map.set(ag.id, {
+              id: ag.id,
+              title: typeof ag.title === "string" && ag.title.trim() ? ag.title.trim() : null,
+              status: typeof ag.status === "string" ? ag.status : null,
+              archivedAt,
+              workspaceId,
+              cwd: typeof ag.cwd === "string" && ag.cwd.trim() ? ag.cwd.trim() : null,
+              metadata:
+                ag.metadata && typeof ag.metadata === "object" && !Array.isArray(ag.metadata)
+                  ? (ag.metadata as Record<string, unknown>)
+                  : null,
+              labels,
+              lastActivityAt,
+              error: Boolean(ag.lastError) || ag.status === "error",
+              requiresAttention: ag.requiresAttention === true,
+              attentionReason:
+                typeof ag.attentionReason === "string"
+                  ? ag.attentionReason.trim().toLowerCase()
+                  : null,
+              pendingPermissions: pendingPerms,
+              pendingPermissionSummaries,
+              waitingOn: Number.isFinite(Number(ag.waitingOn))
+                ? Math.max(0, Number(ag.waitingOn))
+                : 0,
+              localWaitingOn: Number.isFinite(Number(ag.localWaitingOn))
+                ? Math.max(0, Number(ag.localWaitingOn))
+                : 0,
+              backgroundWorkCount:
+                ag.backgroundWork &&
+                typeof ag.backgroundWork === "object" &&
+                Number.isFinite(Number((ag.backgroundWork as { count?: unknown }).count))
+                  ? Math.max(0, Number((ag.backgroundWork as { count?: unknown }).count))
+                  : 0,
+              parentAgentId,
+              metadataTaskId: pickTaskIdFromMetaAndLabels(ag.metadata, labels),
+            });
+          }
+
+          const pageInfo = (
+            res as {
+              pageInfo?: {
+                hasMore?: boolean;
+                nextCursor?: string | null;
+                hasNextPage?: boolean;
+                endCursor?: string | null;
+              };
+            }
+          )?.pageInfo;
+          const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
+          const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
+          if (!hasMore || !nextCursor || nextCursor === cursor) {
+            break;
+          }
+          cursor = nextCursor;
+        }
+
+        if (this.liveAgentCacheGen === genAtStart) {
+          this.liveAgentCache = {
+            paseo: activePaseo,
+            fetchedAtMs: nowMs,
+            map,
+          };
+        }
+        return map;
+      } catch {
+        return null;
+      }
+    })();
+
+    const flight = { paseo: activePaseo, gen: genAtStart, promise: loadPromise };
+    if (!options?.forceRefresh) {
+      this.liveAgentInFlight = flight;
+    }
+    return loadPromise.finally(() => {
+      if (this.liveAgentInFlight === flight) {
+        this.liveAgentInFlight = null;
+      }
+    });
   }
 
   private mapLiveAgentToRuntimeStatus(live: LiveAgentMeta): BotTaskLinkRuntimeStatus {
