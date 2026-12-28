@@ -7,6 +7,7 @@ import {
   DEFAULT_HOST_SNAPSHOT_TTL_MS,
   HOST_LIST_MAX_PAGE_LIMIT,
   HostSnapshotService,
+  MAX_HOST_LIST_MAX_PAGES,
   normalizeHostAgentEntry,
   normalizeHostPageInfo,
   paginateHostList,
@@ -437,6 +438,223 @@ describe("HostSnapshotService", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("forceRefresh skips cached and in-flight entries and updates cache when generation is unchanged", async () => {
+    const firstInFlight = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const forcedInFlight = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const afterForcedInFlight = createDeferred<{
+      entries: unknown[];
+      pageInfo: { hasMore: boolean };
+    }>();
+    const listMock = vi
+      .fn()
+      .mockImplementationOnce(() => ({
+        entries: [{ id: "ag_cached", status: "idle" }],
+        pageInfo: { hasMore: false },
+      }))
+      .mockImplementationOnce(() => forcedInFlight.promise)
+      .mockImplementationOnce(() => firstInFlight.promise)
+      .mockImplementationOnce(() => afterForcedInFlight.promise);
+    const paseo = { agents: { list: listMock } } as never;
+    let clock = 50_000;
+    const svc = new HostSnapshotService({ now: () => clock });
+
+    // Populate cache (v1), then verify forceRefresh skips cached snapshot and writes back (v2)
+    const cached1 = await svc.getLiveAgentsSnapshot(paseo);
+    expect(cached1?.version).toBe(1);
+    expect(cached1?.byId.has("ag_cached")).toBe(true);
+
+    const pForcedCachedSkip = svc.getLiveAgentsSnapshot(paseo, { forceRefresh: true });
+    expect(listMock).toHaveBeenCalledTimes(2);
+    forcedInFlight.resolve({
+      entries: [{ id: "ag_forced_1", status: "idle" }],
+      pageInfo: { hasMore: false },
+    });
+    const forced1 = await pForcedCachedSkip;
+    expect(forced1?.version).toBe(2);
+    expect(await svc.getLiveAgentsSnapshot(paseo)).toBe(forced1);
+
+    // Expire cache, start regular A, then forceRefresh B skips A's in-flight and clears it for C
+    clock = 52_500;
+    const pRegular = svc.getLiveAgentsSnapshot(paseo);
+    const pAfterForced = svc.getLiveAgentsSnapshot(paseo, { forceRefresh: true });
+    expect(listMock).toHaveBeenCalledTimes(4);
+
+    afterForcedInFlight.resolve({
+      entries: [{ id: "ag_forced_2", status: "idle" }],
+      pageInfo: { hasMore: false },
+    });
+    const forced2 = await pAfterForced;
+    expect(forced2?.version).toBe(3);
+
+    firstInFlight.resolve({
+      entries: [{ id: "ag_stale", status: "running" }],
+      pageInfo: { hasMore: false },
+    });
+    await pRegular;
+
+    const cachedAfter = await svc.getLiveAgentsSnapshot(paseo);
+    expect(cachedAfter).toBe(forced2);
+    expect(cachedAfter?.byId.has("ag_forced_2")).toBe(true);
+    expect(cachedAfter?.byId.has("ag_stale")).toBe(false);
+    expect(listMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("prevents stale regular or 20-page truncated responses from overwriting newer forceRefresh or 50-page complete snapshots", async () => {
+    // Case 1: regular A starts -> forceRefresh B starts & finishes first (v1) -> A finishes later
+    const reqA = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const reqB = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const listMock1 = vi
+      .fn()
+      .mockImplementationOnce(() => reqA.promise)
+      .mockImplementationOnce(() => reqB.promise);
+    const paseo1 = { agents: { list: listMock1 } } as never;
+    const svc1 = new HostSnapshotService({ now: () => 60_000 });
+
+    const pA = svc1.getLiveAgentsSnapshot(paseo1);
+    const pB = svc1.getLiveAgentsSnapshot(paseo1, { forceRefresh: true });
+    reqB.resolve({
+      entries: [{ id: "ag_b", status: "idle" }],
+      pageInfo: { hasMore: false },
+    });
+    const snapB = await pB;
+    expect(snapB?.version).toBe(1);
+
+    reqA.resolve({
+      entries: [{ id: "ag_a_old", status: "running" }],
+      pageInfo: { hasMore: false },
+    });
+    const snapA = await pA;
+    expect(snapA?.version).toBe(1);
+    expect(await svc1.getLiveAgentsSnapshot(paseo1)).toBe(snapB);
+    expect(listMock1).toHaveBeenCalledTimes(2);
+
+    // Case 2: slow maxPages=20 truncated A starts -> maxPages=50 complete B starts & finishes first -> A finishes later
+    // Also verify A finishing while B is still in-flight does NOT clear B's inFlight pointer
+    const page20First = createDeferred<{
+      entries: unknown[];
+      pageInfo: { hasMore: boolean; nextCursor?: string };
+    }>();
+    const page50First = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    let callCount = 0;
+    const paseo2 = {
+      agents: {
+        list: vi.fn((req: { page?: { cursor?: string } }) => {
+          callCount += 1;
+          if (!req.page?.cursor) {
+            return callCount === 1 ? page20First.promise : page50First.promise;
+          }
+          const idx = Number(req.page.cursor);
+          return Promise.resolve({
+            entries: [{ id: `ag_trunc_${idx}`, status: "idle" }],
+            pageInfo: { hasMore: true, nextCursor: String(idx + 1) },
+          });
+        }),
+      },
+    } as never;
+    const svc2 = new HostSnapshotService({ now: () => 70_000 });
+
+    const p20 = svc2.getLiveAgentsSnapshot(paseo2, { maxPages: 20 });
+    const p50 = svc2.getLiveAgentsSnapshot(paseo2, { maxPages: MAX_HOST_LIST_MAX_PAGES });
+    const p50Joiner = svc2.getLiveAgentsSnapshot(paseo2, { maxPages: MAX_HOST_LIST_MAX_PAGES });
+    expect(callCount).toBe(2); // p50Joiner coalesced onto p50
+
+    page50First.resolve({
+      entries: [{ id: "ag_complete_50", status: "idle" }],
+      pageInfo: { hasMore: false },
+    });
+    const [snap50, snap50Joined] = await Promise.all([p50, p50Joiner]);
+    expect(snap50?.complete).toBe(true);
+    expect(snap50?.version).toBe(1);
+    expect(snap50Joined).toBe(snap50);
+
+    page20First.resolve({
+      entries: [{ id: "ag_trunc_0", status: "running" }],
+      pageInfo: { hasMore: true, nextCursor: "1" },
+    });
+    const snap20 = await p20;
+    expect(snap20?.complete).toBe(false);
+    expect(snap20?.version).toBe(1);
+
+    const cachedFinal = await svc2.getLiveAgentsSnapshot(paseo2, {
+      maxPages: MAX_HOST_LIST_MAX_PAGES,
+    });
+    expect(cachedFinal).toBe(snap50);
+    expect(cachedFinal?.complete).toBe(true);
+    expect(cachedFinal?.version).toBe(1);
+  });
+
+  it("enforces maxPages cache upgrade rules (20 truncated misses 50, 20 complete hits 50)", async () => {
+    let mode: "truncate" | "complete" = "truncate";
+    const listMock = vi.fn(async (req: { page?: { cursor?: string } }) => {
+      if (mode === "truncate") {
+        const next = req.page?.cursor ? String(Number(req.page.cursor) + 1) : "1";
+        return {
+          entries: [{ id: `ag_${next}`, status: "idle" }],
+          pageInfo: { hasMore: true, nextCursor: next },
+        };
+      }
+      return {
+        entries: [{ id: "ag_done", status: "idle" }],
+        pageInfo: { hasMore: false },
+      };
+    });
+    const paseo = { agents: { list: listMock } } as never;
+    const svc = new HostSnapshotService({ now: () => 80_000 });
+
+    // 20-page truncated snapshot
+    const trunc20 = await svc.getLiveAgentsSnapshot(paseo, { maxPages: 20 });
+    expect(trunc20?.complete).toBe(false);
+    expect(trunc20?.truncatedReason).toBe("max_pages");
+    expect(listMock).toHaveBeenCalledTimes(20);
+
+    // 50-page request must NOT reuse 20-page truncated snapshot
+    const trunc50 = await svc.getLiveAgentsSnapshot(paseo, { maxPages: MAX_HOST_LIST_MAX_PAGES });
+    expect(listMock).toHaveBeenCalledTimes(70);
+    expect(trunc50?.version).toBe(2);
+
+    // Now test complete 20-page snapshot reused by 50-page request
+    svc.invalidateAgents();
+    listMock.mockClear();
+    mode = "complete";
+
+    const complete20 = await svc.getLiveAgentsSnapshot(paseo, { maxPages: 20 });
+    expect(complete20?.complete).toBe(true);
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    const reused50 = await svc.getLiveAgentsSnapshot(paseo, { maxPages: MAX_HOST_LIST_MAX_PAGES });
+    expect(reused50).toBe(complete20);
+    expect(listMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces concurrent getWorkspacesSnapshot calls and never negative-caches errors", async () => {
+    const deferred = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const listMock = vi.fn(() => deferred.promise);
+    const paseo = { workspaces: { list: listMock } } as never;
+    const svc = new HostSnapshotService({ now: () => 90_000 });
+
+    const p1 = svc.getWorkspacesSnapshot(paseo);
+    const p2 = svc.getWorkspacesSnapshot(paseo, { throwOnError: true });
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    deferred.reject(new Error("ws down"));
+    expect(await p1).toBeNull();
+    await expect(p2).rejects.toThrow("ws down");
+
+    // Retry immediately succeeds (no negative cache) and coalesces concurrent callers
+    const okDeferred = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    listMock.mockImplementationOnce(() => okDeferred.promise);
+    const ok1 = svc.getWorkspacesSnapshot(paseo);
+    const ok2 = svc.getWorkspacesSnapshot(paseo);
+    expect(listMock).toHaveBeenCalledTimes(2);
+    okDeferred.resolve({
+      entries: [{ id: "ws_1", name: "Acme" }],
+      pageInfo: { hasMore: false },
+    });
+    const [s1, s2] = await Promise.all([ok1, ok2]);
+    expect(s1?.version).toBe(1);
+    expect(s2).toBe(s1);
   });
 });
 

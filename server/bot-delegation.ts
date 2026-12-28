@@ -4659,6 +4659,7 @@ export class BotDelegationCoordinator {
   } | null> {
     const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo, {
       forceRefresh: true,
+      throwOnError: true,
     });
     if (!snapshot) {
       return null;

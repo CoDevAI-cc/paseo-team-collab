@@ -2315,7 +2315,11 @@ export class NamingManager {
         if (
           ag.archivedAt ||
           ag.background ||
-          this.isInternalAgent({ id: ag.id, metadata: ag.metadata ?? undefined })
+          this.isInternalAgent({
+            id: ag.id,
+            labels: ag.labels ?? undefined,
+            metadata: ag.metadata ?? undefined,
+          })
         ) {
           continue;
         }

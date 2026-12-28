@@ -26,7 +26,7 @@ type WorkspacesPaseoApi = HostWorkspacesListPaseoApi | PluginHookContext["paseo"
 export const HOST_LIST_MAX_PAGE_LIMIT = 200;
 export const DEFAULT_HOST_SNAPSHOT_TTL_MS = 2_000;
 export const DEFAULT_HOST_LIST_MAX_PAGES = 20;
-const MAX_HOST_LIST_MAX_PAGES = 50;
+export const MAX_HOST_LIST_MAX_PAGES = 50;
 
 export type HostPaginationTruncatedReason = "none" | "max_pages" | "cursor_cycle" | "early_stop";
 
@@ -650,6 +650,8 @@ export function toActiveAgentSnapshot(agent: NormalizedHostAgent): ActiveAgentSn
 type FetchOutcome<TSnapshot> = { ok: true; snapshot: TSnapshot } | { ok: false; error: unknown };
 
 interface SnapshotCacheSlot<TSnapshot> {
+  nextRequestSeq: number;
+  lastCachedSeq: number;
   cached: {
     paseo: object;
     maxPages: number;
@@ -658,6 +660,7 @@ interface SnapshotCacheSlot<TSnapshot> {
   inFlight: {
     paseo: object;
     gen: number;
+    reqSeq: number;
     maxPages: number;
     promise: Promise<FetchOutcome<TSnapshot>>;
   } | null;
@@ -671,10 +674,14 @@ export class HostSnapshotService {
   private agentsGen = 0;
   private agentsVersion = 0;
   private readonly activeAgentsSlot: SnapshotCacheSlot<HostAgentsSnapshot> = {
+    nextRequestSeq: 0,
+    lastCachedSeq: 0,
     cached: null,
     inFlight: null,
   };
   private readonly archivedAgentsSlot: SnapshotCacheSlot<HostAgentsSnapshot> = {
+    nextRequestSeq: 0,
+    lastCachedSeq: 0,
     cached: null,
     inFlight: null,
   };
@@ -682,6 +689,8 @@ export class HostSnapshotService {
   private workspacesGen = 0;
   private workspacesVersion = 0;
   private readonly workspacesSlot: SnapshotCacheSlot<HostWorkspacesSnapshot> = {
+    nextRequestSeq: 0,
+    lastCachedSeq: 0,
     cached: null,
     inFlight: null,
   };
@@ -740,6 +749,10 @@ export class HostSnapshotService {
     }
 
     const genAtStart = this.agentsGen;
+    const reqSeq = (slot.nextRequestSeq += 1);
+    if (forceRefresh && slot.inFlight && slot.inFlight.reqSeq < reqSeq) {
+      slot.inFlight = null;
+    }
     const loadPromise = (async (): Promise<FetchOutcome<HostAgentsSnapshot>> => {
       try {
         const paginated = await paginateHostList<unknown>({
@@ -778,7 +791,11 @@ export class HostSnapshotService {
           entries.push(normalized);
         }
 
-        this.agentsVersion += 1;
+        const shouldCommit =
+          !this.disposed && this.agentsGen === genAtStart && reqSeq > slot.lastCachedSeq;
+        if (shouldCommit) {
+          this.agentsVersion += 1;
+        }
         const snapshot: HostAgentsSnapshot = {
           byId,
           entries,
@@ -788,12 +805,16 @@ export class HostSnapshotService {
           version: this.agentsVersion,
         };
 
-        if (!this.disposed && this.agentsGen === genAtStart) {
+        if (shouldCommit) {
+          slot.lastCachedSeq = reqSeq;
           slot.cached = {
             paseo,
             maxPages,
             snapshot,
           };
+          if (slot.inFlight && slot.inFlight.reqSeq < reqSeq) {
+            slot.inFlight = null;
+          }
         }
 
         return { ok: true, snapshot };
@@ -805,6 +826,7 @@ export class HostSnapshotService {
     const flight = {
       paseo,
       gen: genAtStart,
+      reqSeq,
       maxPages,
       promise: loadPromise,
     };
@@ -818,7 +840,7 @@ export class HostSnapshotService {
       if (options?.throwOnError) throw outcome.error;
       return null;
     } finally {
-      if (slot.inFlight === flight) {
+      if (slot.inFlight?.promise === loadPromise) {
         slot.inFlight = null;
       }
     }
@@ -869,6 +891,10 @@ export class HostSnapshotService {
     }
 
     const genAtStart = this.workspacesGen;
+    const reqSeq = (slot.nextRequestSeq += 1);
+    if (forceRefresh && slot.inFlight && slot.inFlight.reqSeq < reqSeq) {
+      slot.inFlight = null;
+    }
     const loadPromise = (async (): Promise<FetchOutcome<HostWorkspacesSnapshot>> => {
       try {
         const paginated = await paginateHostList<unknown>({
@@ -900,7 +926,11 @@ export class HostSnapshotService {
           entries.push(normalized);
         }
 
-        this.workspacesVersion += 1;
+        const shouldCommit =
+          !this.disposed && this.workspacesGen === genAtStart && reqSeq > slot.lastCachedSeq;
+        if (shouldCommit) {
+          this.workspacesVersion += 1;
+        }
         const snapshot: HostWorkspacesSnapshot = {
           byId,
           entries,
@@ -910,12 +940,16 @@ export class HostSnapshotService {
           version: this.workspacesVersion,
         };
 
-        if (!this.disposed && this.workspacesGen === genAtStart) {
+        if (shouldCommit) {
+          slot.lastCachedSeq = reqSeq;
           slot.cached = {
             paseo,
             maxPages,
             snapshot,
           };
+          if (slot.inFlight && slot.inFlight.reqSeq < reqSeq) {
+            slot.inFlight = null;
+          }
         }
 
         return { ok: true, snapshot };
@@ -927,6 +961,7 @@ export class HostSnapshotService {
     const flight = {
       paseo,
       gen: genAtStart,
+      reqSeq,
       maxPages,
       promise: loadPromise,
     };
@@ -940,7 +975,7 @@ export class HostSnapshotService {
       if (options?.throwOnError) throw outcome.error;
       return null;
     } finally {
-      if (slot.inFlight === flight) {
+      if (slot.inFlight?.promise === loadPromise) {
         slot.inFlight = null;
       }
     }

@@ -1114,7 +1114,6 @@ export default function contribute(
     getScheduler: () => botScheduler ?? null,
     getPolicies,
     onWorkspaceAssigned: (workspaceId, paseo) => {
-      hostSnapshotService.invalidateWorkspaces();
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
       void namingManager
@@ -1428,7 +1427,6 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     resolveHostIdentity,
     onWorkspaceMutated: () => {
-      hostSnapshotService.invalidateWorkspaces();
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
     },
@@ -1441,7 +1439,6 @@ export default function contribute(
     paseoHome: options?.paseoHome,
     hostSnapshotService,
     onWorkspaceMutated: () => {
-      hostSnapshotService.invalidateWorkspaces();
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
     },
@@ -3370,6 +3367,7 @@ export default function contribute(
     "workspace.create.after",
     async (payload, ctx) => {
       capturePaseo(ctx?.paseo);
+      hostSnapshotService.invalidateWorkspaces();
       const wsObj = payload.workspace as
         | {
             background?: boolean | null;
@@ -3385,7 +3383,6 @@ export default function contribute(
       }
       await attributionGuard.handleWorkspaceCreateAfter(payload, ctx);
       namingManager.handleWorkspaceCreateAfter(payload, ctx);
-      hostSnapshotService.invalidateWorkspaces();
       invalidateSnapshotCache();
     },
   );
@@ -3414,7 +3411,6 @@ export default function contribute(
       } catch {
         // Ignore audit persistence failure
       }
-      hostSnapshotService.invalidateWorkspaces();
       invalidateSnapshotCache();
     },
   );
@@ -3422,7 +3418,6 @@ export default function contribute(
     "worktree.create.after",
     async (payload, ctx) => {
       await attributionGuard.handleWorktreeCreateAfter(payload, ctx);
-      hostSnapshotService.invalidateWorkspaces();
       invalidateSnapshotCache();
     },
   );
@@ -3933,6 +3928,7 @@ export default function contribute(
       capturePaseo(ctx?.paseo);
       if (payload.agent?.id) {
         routingFailover.markProgress(payload.agent.id);
+        hostSnapshotService.invalidateAgents();
       }
       const isManagedBot =
         isManagedBotMetadata(payload.agent?.metadata) || isManagedBotDirectory(payload.agent?.cwd);
@@ -3974,7 +3970,6 @@ export default function contribute(
       }
       if (payload.agent?.id) {
         triageMonitor.markAgentLive(payload.agent.id);
-        hostSnapshotService.invalidateAgents();
         rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
       }
       if (payload.request?.id && payload.agent?.id) {
@@ -4216,6 +4211,7 @@ export default function contribute(
     async (payload, ctx) => {
       capturePaseo(ctx?.paseo);
       if (!payload.agent?.id) return;
+      hostSnapshotService.invalidateAgents();
       if (
         isManagedBotMetadata(payload.agent.metadata) ||
         isManagedBotDirectory(payload.agent.cwd)
@@ -4233,7 +4229,6 @@ export default function contribute(
         return;
       }
       triageMonitor.recordPermissionAfter(payload.agent.id, payload.resolution);
-      hostSnapshotService.invalidateAgents();
       botDelegation.handleCallerPermissionResolved(payload.requestId);
       const handledByPlanGate = botDelegation.consumePlanGateRespondedRequest(payload.requestId);
       try {

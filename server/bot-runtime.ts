@@ -101,7 +101,11 @@ import type { SecretStore } from "./secret-store.js";
 import { isTurnStaleForRecord } from "./turn-routing.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
-import { HostSnapshotService, toLiveAgentState } from "./host-snapshot-service.js";
+import {
+  HostSnapshotService,
+  MAX_HOST_LIST_MAX_PAGES,
+  toLiveAgentState,
+} from "./host-snapshot-service.js";
 // Kept outside the top attribution-guard import block (lines 8-65) to avoid parallel branch conflict.
 import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 
@@ -2605,6 +2609,7 @@ export class BotRuntime {
       throwOnError: options?.throwOnError,
       includeArchived: options?.includeArchived,
       forceRefresh: options?.forceRefresh,
+      maxPages: MAX_HOST_LIST_MAX_PAGES,
     });
     if (!snapshot) {
       return { map, complete: false };
