@@ -1104,7 +1104,11 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
       lease_kind: "git_gitea",
       member_id: "42",
       repo_slugs: ["codevai/team-app"],
+      purpose: "Bot 会话启动申请 Gitea 仓库读写租约",
     });
+    expect(postBodies[0]!.purpose).not.toBe("agent.open.before");
+    expect(typeof postBodies[0]!.bot_name).toBe("string");
+    expect("task_title" in postBodies[0]!).toBe(false);
     const promptText = aliceOpen?.appendSystemPrompt?.join("\n") ?? "";
     expect(promptText).toContain("LEASE_PENDING_APPROVAL");
     expect(promptText).toContain(
@@ -2993,5 +2997,194 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(relayOpen?.env.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
     expect(relayOpen?.env.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
     expect(postBodies).toHaveLength(1);
+  });
+
+  it("sends readable Chinese purpose and workspace_name (omitting bot_name and task_title) from AttributionGuard.handleAgentOpenBefore", async () => {
+    const mainRepo = path.join(tmpRoot, "ag-meta-main");
+    const wtDir = path.join(tmpRoot, "ag-meta-wt");
+    fs.mkdirSync(mainRepo, { recursive: true });
+    git(mainRepo, ["init", "-b", "main"]);
+    git(mainRepo, ["config", "user.name", "Init"]);
+    git(mainRepo, ["config", "user.email", "init@ezcloud.cc"]);
+    git(mainRepo, ["remote", "add", "origin", "https://git.ezcloud.cc/codevai/human-app.git"]);
+    fs.writeFileSync(path.join(mainRepo, "a.txt"), "a\n", "utf8");
+    git(mainRepo, ["add", "a.txt"]);
+    git(mainRepo, ["commit", "-m", "init"]);
+    git(mainRepo, ["worktree", "add", "-b", "feat/human-meta", wtDir]);
+
+    secretStore.upsertMember({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      teams: ["core"],
+      hubUserId: 42,
+      enabled: true,
+    });
+
+    const hubUrl = "https://hub.ezcloud.test";
+    const postBodies: Array<Record<string, unknown>> = [];
+    const broker = new HubLeaseBroker({
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl,
+          envId: 21,
+          envSlug: "human-env",
+          envCredential: "cdah_env_human_test",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        if (String(url).endsWith("/ephemeral-keys") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          postBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              status: "active",
+              lease_id: "ekl_human_meta_1",
+              redeem_token: "rt_human_meta_1",
+              expires_at: new Date(Date.now() + 900_000).toISOString(),
+              repo_scopes: ["codevai/human-app"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    disposables.push(() => broker.dispose());
+
+    const configurator = new GitConfigurator({
+      secretStore,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker: broker,
+      getRoster: () => secretStore.getEffectiveRoster([]),
+      getHubUrl: () => hubUrl,
+      getHostId: () => "host-m4",
+    });
+    await udsServer.start();
+    disposables.push(() => udsServer.dispose());
+
+    const guard = new AttributionGuard({
+      secretStore,
+      gitConfigurator: configurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      hubLeaseBroker: broker,
+      giteaUdsServer: udsServer,
+      getHostId: () => "host-m4",
+      getHubUrl: () => hubUrl,
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        ref: (id: string) => ({
+          current: () =>
+            id === "ws_human_meta"
+              ? {
+                  id: "ws_human_meta",
+                  name: "feat/human-workspace-meta",
+                  workspaceDirectory: wtDir,
+                  projectRootPath: mainRepo,
+                  metadata: {
+                    [TEAM_COLLAB_OWNER_META_KEY]: {
+                      id: "alice",
+                      name: "Alice Chen",
+                      email: "alice@ezcloud.cc",
+                      kind: "member",
+                      assignedAt: "2026-12-28T00:00:00.000Z",
+                    },
+                  },
+                }
+              : null,
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_human_meta",
+          workspaceId: "ws_human_meta",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Session Title Must Not Be Task Title",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      { signal: new AbortController().signal, paseo: fakePaseo },
+    );
+
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      lease_kind: "git_gitea",
+      member_id: "42",
+      repo_slugs: ["codevai/human-app"],
+      purpose: "会话启动申请 Gitea 仓库读写租约",
+      workspace_name: "feat/human-workspace-meta",
+    });
+    expect(postBodies[0]!.purpose).not.toBe("agent.open.before");
+    expect("bot_name" in postBodies[0]!).toBe(false);
+    expect("task_title" in postBodies[0]!).toBe(false);
+    const session = udsServer.getSessionByAgentId("ag_human_meta");
+    expect(session?.workspaceName).toBe("feat/human-workspace-meta");
+    expect(session?.botName).toBeNull();
+    expect(session?.taskTitle).toBeNull();
+
+    // L3: throwing workspaces.ref().current() must not fail agent.open.before and omits workspace_name
+    guard.forgetWorkspace("ws_human_meta");
+    const throwingPaseo = {
+      workspaces: {
+        ref: () => ({
+          current: () => {
+            throw new Error("workspace snapshot unavailable");
+          },
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_human_meta_err",
+          workspaceId: "ws_human_meta_uncached",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Session Title",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "alice",
+              name: "Alice Chen",
+              email: "alice@ezcloud.cc",
+              kind: "member",
+              assignedAt: "2026-12-28T00:00:00.000Z",
+            },
+          } as unknown as Record<string, string>,
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      { signal: new AbortController().signal, paseo: throwingPaseo },
+    );
+    expect(udsServer.getSessionByAgentId("ag_human_meta_err")?.workspaceName).toBeNull();
   });
 });

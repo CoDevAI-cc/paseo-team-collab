@@ -49,6 +49,7 @@ import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git
 import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
 import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
 import {
+  DEFAULT_GIT_LEASE_PURPOSE,
   DEFAULT_GIT_LEASE_TTL_SEC,
   type GitLeaseResult,
   type HubLeaseBroker,
@@ -1935,6 +1936,7 @@ interface CachedWorkspaceEntry {
   owner: WorkspaceOwnerMetadata | null;
   pendingTeam: PendingTeamMetadata | null;
   migratedTo: MigratedToMetadata | null;
+  name?: string | null;
 }
 
 interface LockContextState {
@@ -2314,6 +2316,7 @@ export class AttributionGuard {
     owner: WorkspaceOwnerMetadata | null,
     pendingTeam: PendingTeamMetadata | null = null,
     migratedTo: MigratedToMetadata | null = null,
+    name?: string | null,
   ) {
     const prev = this.workspaceById.get(workspaceId);
     const normalizedCwd = cwd ? normalizeFsPath(cwd) : "";
@@ -2328,6 +2331,8 @@ export class AttributionGuard {
       }
     }
 
+    const resolvedName = name !== undefined ? name?.trim() || null : (prev?.name ?? null);
+
     this.workspaceById.set(workspaceId, {
       workspaceId,
       cwd,
@@ -2335,6 +2340,7 @@ export class AttributionGuard {
       owner,
       pendingTeam,
       migratedTo,
+      ...(resolvedName ? { name: resolvedName } : {}),
     });
     if (normalizedCwd) {
       this.negativeCwdCache.delete(normalizedCwd);
@@ -2459,7 +2465,11 @@ export class AttributionGuard {
           const owner = parseWorkspaceOwnerMetadata(entry.metadata);
           const pendingTeam = parseWorkspacePendingTeamMetadata(entry.metadata);
           const migratedTo = parseWorkspaceMigratedToMetadata(entry.metadata);
-          this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam, migratedTo);
+          const wsName =
+            (entry as { name?: string | null; title?: string | null }).name?.trim() ||
+            (entry as { name?: string | null; title?: string | null }).title?.trim() ||
+            undefined;
+          this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam, migratedTo, wsName);
           if (shouldSyncLabels) {
             labelRepairTasks.push(
               this.syncWorkspaceOwnerLabel(
@@ -2530,7 +2540,11 @@ export class AttributionGuard {
       const owner = parseWorkspaceOwnerMetadata(snap.metadata);
       const pendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
       const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
-      this.cacheWorkspace(workspaceId, cwd, owner, pendingTeam, migratedTo);
+      const wsName =
+        (snap as { name?: string | null; title?: string | null }).name?.trim() ||
+        (snap as { name?: string | null; title?: string | null }).title?.trim() ||
+        undefined;
+      this.cacheWorkspace(workspaceId, cwd, owner, pendingTeam, migratedTo, wsName);
       return this.workspaceById.get(workspaceId) ?? null;
     } catch {
       return null;
@@ -4306,6 +4320,20 @@ export class AttributionGuard {
         nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
 
         const effectiveWsId = workspaceId ?? request.workspaceId ?? null;
+        const workspaceDisplayName = (() => {
+          if (!effectiveWsId) return undefined;
+          const cachedName = this.workspaceById.get(effectiveWsId)?.name?.trim();
+          if (cachedName) return cachedName;
+          try {
+            const snap = context.paseo?.workspaces?.ref?.(effectiveWsId)?.current?.() as
+              | { name?: string | null; title?: string | null }
+              | null
+              | undefined;
+            return snap?.name?.trim() || snap?.title?.trim() || undefined;
+          } catch {
+            return undefined;
+          }
+        })();
         if (this.giteaUdsServer) {
           const sockPath =
             this.giteaUdsServer.socketPath ?? (await this.giteaUdsServer.start().catch(() => null));
@@ -4317,6 +4345,7 @@ export class AttributionGuard {
             botId: null,
             botScope: null,
             ownerMemberId: owner.id,
+            ...(workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {}),
             isScheduledRun: false,
             ...(giteaStrictRepoSlugs.length > 0 ? { repoSlugs: giteaStrictRepoSlugs } : {}),
             cwd: request.cwd || null,
@@ -4355,7 +4384,8 @@ export class AttributionGuard {
                 memberUserId: member.hubUserId,
                 hostId: this.getHostId(),
                 repoSlugs: giteaStrictRepoSlugs,
-                purpose: "agent.open.before",
+                purpose: DEFAULT_GIT_LEASE_PURPOSE,
+                ...(workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {}),
               })
               .catch(
                 (): GitLeaseResult => ({

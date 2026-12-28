@@ -9,7 +9,9 @@ import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import type { HubCredentials, HubCredentialsLoadResult } from "../server/hub-credentials.js";
 import {
+  DEFAULT_GIT_LEASE_PURPOSE,
   DEFAULT_GIT_LEASE_TTL_SEC,
+  DEFAULT_HUB_LEASE_PURPOSE,
   DEFAULT_MAX_POLL_ATTEMPTS,
   DEFAULT_MAX_POLL_DURATION_MS,
   DEFAULT_POLL_GRACE_MS,
@@ -17,9 +19,16 @@ import {
   HubLeaseBroker,
   maskLeaseIdForLog,
   MAX_GIT_LEASE_TTL_SEC,
+  MAX_LEASE_BOT_NAME_LENGTH,
+  MAX_LEASE_PURPOSE_LENGTH,
+  MAX_LEASE_REPLACES_ID_LENGTH,
+  MAX_LEASE_TASK_TITLE_LENGTH,
+  MAX_LEASE_WORKSPACE_NAME_LENGTH,
   normalizeAndValidateRepoSlug,
   normalizeAndValidateRepoSlugs,
   resolvePendingPollDeadlinePlan,
+  sanitizeLeaseIdMetadata,
+  sanitizeLeaseMetadataField,
   type LeaseAuditLogEvent,
 } from "../server/hub-lease-broker.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -3939,6 +3948,338 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       expect(promptText).toMatch(/remaining=(?:30m|29m59s)/);
       expect(promptText).not.toContain("5m");
       expect(promptText).not.toContain("300s");
+    });
+  });
+
+  describe("P2 human-readable metadata, redaction, and replaces_lease_id", () => {
+    it("sanitizes control chars, collapses whitespace, redacts secrets/paths, and truncates safely", () => {
+      expect(sanitizeLeaseMetadataField("", 120)).toBeUndefined();
+      expect(sanitizeLeaseMetadataField("  \u0000\u0007\n\t  ", 120)).toBeUndefined();
+      expect(sanitizeLeaseMetadataField(null, 120)).toBeUndefined();
+
+      const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456";
+      const dirty = [
+        "Release\u0000\u001b\n  check\t",
+        "token=my_secret_value_123",
+        "api_key=abcdef123456",
+        "secret=top_secret_val",
+        "pat=gt_pat_value_999",
+        "ghp_1234567890abcdefghijklmnop",
+        "glpat-1234567890abcdef",
+        "gtp_1234567890abcdef",
+        "cdah_env_super_secret_xyz",
+        "Bearer shorttok123",
+        jwt,
+        "at /Users/jerry/.ssh/id_rsa",
+        "and /home/alice/project/.env",
+        "and ~/.paseo/secrets.json",
+        "and C:\\Users\\alice\\secret.txt",
+      ].join(" ");
+      const cleaned = sanitizeLeaseMetadataField(dirty, MAX_LEASE_PURPOSE_LENGTH)!;
+      expect(cleaned).not.toContain("\n");
+      expect(cleaned).not.toContain("\t");
+      expect(cleaned).not.toContain("\u0000");
+      expect(cleaned).not.toContain("\u001b");
+      expect(cleaned).not.toContain("my_secret_value_123");
+      expect(cleaned).not.toContain("abcdef123456");
+      expect(cleaned).not.toContain("top_secret_val");
+      expect(cleaned).not.toContain("gt_pat_value_999");
+      expect(cleaned).not.toContain("ghp_1234567890abcdefghijklmnop");
+      expect(cleaned).not.toContain("glpat-1234567890abcdef");
+      expect(cleaned).not.toContain("gtp_1234567890abcdef");
+      expect(cleaned).not.toContain("cdah_env_super_secret_xyz");
+      expect(cleaned).not.toContain("shorttok123");
+      expect(cleaned).not.toContain(jwt);
+      expect(cleaned).not.toContain("/Users/jerry");
+      expect(cleaned).not.toContain("/home/alice");
+      expect(cleaned).not.toContain("~/.paseo");
+      expect(cleaned).not.toContain("C:\\Users\\alice");
+      expect(cleaned).toContain("[REDACTED]");
+      expect(cleaned).toContain("[REDACTED_JWT]");
+      expect(cleaned).toContain("[REDACTED_PATH]");
+
+      // Strips C1 (\u0085) and Unicode format/bidi control characters (\u202E, \u200B)
+      const bidiDirty = "Release\u202E\u0085\u200Bcheck";
+      const bidiClean = sanitizeLeaseMetadataField(bidiDirty, MAX_LEASE_PURPOSE_LENGTH)!;
+      expect(bidiClean).toBe("Releasecheck");
+      expect(bidiClean).not.toContain("\u202E");
+      expect(bidiClean).not.toContain("\u0085");
+      expect(bidiClean).not.toContain("\u200B");
+
+      // Redacts credentials split by C0/format control characters
+      const splitToken = "token=ok gh\u0007p_1234567890abcdefghijklmnop done";
+      const splitClean = sanitizeLeaseMetadataField(splitToken, MAX_LEASE_PURPOSE_LENGTH)!;
+      expect(splitClean).not.toContain("1234567890abcdefghijklmnop");
+      expect(splitClean).toContain("[REDACTED_TOKEN]");
+
+      // Keeps normal readable metadata untouched
+      expect(sanitizeLeaseMetadataField("  发布机器人  ", MAX_LEASE_BOT_NAME_LENGTH)).toBe(
+        "发布机器人",
+      );
+      expect(
+        sanitizeLeaseMetadataField("feat/ephemeral-lease", MAX_LEASE_WORKSPACE_NAME_LENGTH),
+      ).toBe("feat/ephemeral-lease");
+
+      // Truncates cleanly without exceeding UTF-16 max length or splitting surrogate pairs
+      const emojiLong = "🚀".repeat(120);
+      const truncWs = sanitizeLeaseMetadataField(emojiLong, MAX_LEASE_WORKSPACE_NAME_LENGTH)!;
+      expect(truncWs.length).toBeLessThanOrEqual(MAX_LEASE_WORKSPACE_NAME_LENGTH);
+      expect(() => encodeURIComponent(truncWs)).not.toThrow();
+
+      const longTask = "任务标题".repeat(100);
+      const truncTask = sanitizeLeaseMetadataField(longTask, MAX_LEASE_TASK_TITLE_LENGTH)!;
+      expect(truncTask.length).toBeLessThanOrEqual(MAX_LEASE_TASK_TITLE_LENGTH);
+
+      // Opaque lease ID sanitizer
+      expect(sanitizeLeaseIdMetadata("  ekl_old_123\u0000  ")).toBe("ekl_old_123");
+      expect(sanitizeLeaseIdMetadata("")).toBeUndefined();
+      expect(sanitizeLeaseIdMetadata("has space")).toBeUndefined();
+      expect(sanitizeLeaseIdMetadata("a".repeat(MAX_LEASE_REPLACES_ID_LENGTH + 1))).toBeUndefined();
+      expect(sanitizeLeaseIdMetadata("cdah_env_should_not_pass")).toBeUndefined();
+      expect(sanitizeLeaseIdMetadata("sk-proj-1234567890abcdef")).toBeUndefined();
+      expect(sanitizeLeaseIdMetadata(jwt)).toBeUndefined();
+    });
+
+    it("omits absent optional metadata keys, uses readable default purpose, omits replaces_lease_id on active TTL refresh, and sends it on expiry/revoke reopen", async () => {
+      let nowMs = Date.parse("2026-12-28T06:00:00.000Z");
+      const postBodies: Array<Record<string, unknown>> = [];
+      let leaseSeq = 0;
+
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (url, init) => {
+            const urlStr = String(url);
+            if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+              const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+              postBodies.push(body);
+              leaseSeq += 1;
+              if (body.lease_kind === "git_gitea") {
+                return jsonResponse({
+                  status: "active",
+                  lease_id: `ekl_git_${leaseSeq}`,
+                  redeem_token: `rt_${leaseSeq}`,
+                  expires_at: new Date(nowMs + 1_000_000).toISOString(),
+                  repo_scopes: body.repo_slugs,
+                });
+              }
+              return jsonResponse({
+                status: "issued",
+                lease_id: `ekl_hub_${leaseSeq}`,
+                ephemeral_token: `eph_${leaseSeq}`,
+                expires_at: new Date(nowMs + 1_000_000).toISOString(),
+                granted_scopes: body.scopes,
+              });
+            }
+            if (urlStr.endsWith("/redeem") && init?.method === "POST") {
+              return jsonResponse({ error: "Lease expired", code: "LEASE_EXPIRED" }, 403);
+            }
+            return jsonResponse({ ok: true, status: "revoked" });
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+          now: () => nowMs,
+        }),
+      );
+
+      // 1. Minimal Hub lease request: optional keys omitted, blank purpose gets readable Chinese default
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "ops-min",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "   ",
+        botName: "  ",
+        workspaceName: "\u0000",
+        taskTitle: "",
+      });
+      const b1 = postBodies[0]!;
+      expect(b1.purpose).toBe(DEFAULT_HUB_LEASE_PURPOSE);
+      expect(b1.purpose).not.toBe("agent.open.before");
+      expect("bot_name" in b1).toBe(false);
+      expect("workspace_name" in b1).toBe(false);
+      expect("task_title" in b1).toBe(false);
+      expect("replaces_lease_id" in b1).toBe(false);
+
+      // 2. Refresh still-valid expiring Hub lease (remainingMs > 0) MUST NOT send replaces_lease_id
+      nowMs += 960_000;
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "ops-min",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "Bot 会话启动申请 Hub 临时凭据",
+        botName: "运维助手",
+        workspaceName: "feat/p2",
+        taskTitle: "补齐租赁元数据 secret=leak_123",
+      });
+      const b2 = postBodies[1]!;
+      expect("replaces_lease_id" in b2).toBe(false);
+      expect(b2.bot_name).toBe("运维助手");
+      expect(b2.workspace_name).toBe("feat/p2");
+      expect(b2.task_title).toBe("补齐租赁元数据 secret=[REDACTED]");
+      expect(String(b2.task_title)).not.toContain("leak_123");
+
+      // 2b. Reopen truly expired Hub lease (remainingMs <= 0) carries real old leaseId as replaces_lease_id
+      nowMs += 1_050_000;
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "ops-min",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "Bot 会话启动申请 Hub 临时凭据",
+      });
+      const b3 = postBodies[2]!;
+      expect(b3.replaces_lease_id).toBe("ekl_hub_2");
+
+      // 3. Git lease: blank purpose uses Chinese default; still-valid TTL refresh omits replaces_lease_id;
+      //    redeem LEASE_EXPIRED -> reopen carries old leaseId
+      await broker.resolveGitLease({
+        botId: "workspace:ws_p2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "",
+      });
+      const g1 = postBodies[3]!;
+      expect(g1.purpose).toBe(DEFAULT_GIT_LEASE_PURPOSE);
+      expect(g1.purpose).not.toBe("git_gitea");
+      expect("replaces_lease_id" in g1).toBe(false);
+
+      nowMs += 960_000;
+      await broker.resolveGitLease({
+        botId: "workspace:ws_p2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "会话启动申请 Gitea 仓库读写租约",
+      });
+      const g1Refresh = postBodies[4]!;
+      expect("replaces_lease_id" in g1Refresh).toBe(false);
+
+      const redeemed = await broker.redeemGitCredential({
+        leaseId: "ekl_git_5",
+        repoSlug: "acme/web",
+        operation: "git_http",
+      });
+      expect(redeemed.ok).toBe(false);
+
+      await broker.resolveGitLease({
+        botId: "workspace:ws_p2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "Gitea 租约过期或失效后重新申请",
+      });
+      const g2 = postBodies[5]!;
+      expect(g2.replaces_lease_id).toBe("ekl_git_5");
+
+      // 4. Revoked Git lease -> next resolve carries revoked leaseId
+      const gitKey = HubLeaseBroker.buildGitCacheKey(HUB_URL, 17, "workspace:ws_p2", 101, [
+        "acme/web",
+      ]);
+      await broker.revokeGitLease(gitKey);
+      await broker.resolveGitLease({
+        botId: "workspace:ws_p2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "Gitea 租约过期或失效后重新申请",
+      });
+      const g3 = postBodies[6]!;
+      expect(g3.replaces_lease_id).toBe("ekl_git_6");
+    });
+
+    it("passes bot_name, workspace_name, active task_title, and readable Chinese purpose from BotRuntime.handleAgentOpenBefore", async () => {
+      const postBodies: Array<Record<string, unknown>> = [];
+      const broker = trackBroker(
+        new HubLeaseBroker({
+          fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+            if (init?.method === "POST") {
+              postBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+              return jsonResponse({
+                status: "issued",
+                lease_id: "ekl_runtime_1",
+                ephemeral_token: "eph_runtime_1",
+                expires_at: new Date(Date.now() + 900_000).toISOString(),
+                granted_scopes: ["knowledge"],
+              });
+            }
+            return jsonResponse({ ok: true });
+          }),
+          loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        }),
+      );
+
+      const { botStore, memoryStore, runtime } = createRuntimeWithBroker(broker);
+      const bot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "meta-bot",
+          name: "研发协作 Bot",
+          ownerMemberId: "alice",
+          hubBinding: makeBinding(),
+          knowledgePolicy: {
+            ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+            mode: "hub",
+            externalMcpIds: [],
+            includeHostShared: true,
+          },
+        }),
+      );
+      memoryStore.upsertThread({
+        threadId: "thr_meta_1",
+        botId: bot.id,
+        agentId: "ag_meta_1",
+        title: "Thread Should Not Be Task Title",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-28T00:00:00.000Z",
+        lastActivityAt: "2026-12-28T00:00:00.000Z",
+      });
+      memoryStore.createTask({
+        title: "补齐临时租约人类可读字段",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        sourceThreadId: "thr_meta_1",
+        status: "in_progress",
+      });
+
+      const ctxWithWorkspace = {
+        paseo: {
+          workspaces: {
+            ref: (id: string) => ({
+              current: () =>
+                id === "ws_meta_1"
+                  ? { id: "ws_meta_1", name: "feat/ephemeral-lease-human-metadata" }
+                  : null,
+            }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+        signal: new AbortController().signal,
+      };
+
+      await runtime.handleAgentOpenBefore(
+        makeOpenRequest({
+          agentId: "ag_meta_1",
+          workspaceId: "ws_meta_1",
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: bot.id,
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_meta_1",
+          },
+        }),
+        ctxWithWorkspace,
+      );
+
+      expect(postBodies).toHaveLength(1);
+      expect(postBodies[0]).toMatchObject({
+        purpose: "Bot 会话启动申请 Hub 临时凭据",
+        bot_name: "研发协作 Bot",
+        workspace_name: "feat/ephemeral-lease-human-metadata",
+        task_title: "补齐临时租约人类可读字段",
+      });
+      expect(postBodies[0]!.purpose).not.toBe("agent.open.before");
     });
   });
 });

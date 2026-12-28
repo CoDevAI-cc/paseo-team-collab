@@ -2426,4 +2426,106 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       }
     }
   });
+
+  it("sends readable Chinese purpose, replaces_lease_id, and optional session metadata when reopening expired leases via UDS", async () => {
+    let nowMs = Date.parse("2026-12-28T07:00:00.000Z");
+    const postBodies: Array<Record<string, unknown>> = [];
+    let postSeq = 0;
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: vi.fn<typeof fetch>(async (url, init) => {
+          const urlStr = String(url);
+          if (urlStr.endsWith("/ephemeral-keys") && init?.method === "POST") {
+            const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+            postBodies.push(body);
+            postSeq += 1;
+            return jsonResponse({
+              status: "active",
+              lease_id: `ekl_uds_meta_${postSeq}`,
+              redeem_token: `rt_uds_meta_${postSeq}`,
+              expires_at: new Date(nowMs + 10_000).toISOString(),
+              repo_scopes: body.repo_slugs,
+            });
+          }
+          if (urlStr.endsWith("/redeem") && init?.method === "POST") {
+            return jsonResponse({ error: "Lease expired", code: "LEASE_EXPIRED" }, 403);
+          }
+          return jsonResponse({ ok: true });
+        }),
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+
+    // Seed an active lease from ws_old (different botId/session)
+    await broker.resolveGitLease({
+      botId: "workspace:ws_old",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/meta"],
+      purpose: "会话启动申请 Gitea 仓库读写租约",
+    });
+
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => DEFAULT_ROSTER,
+        getHubUrl: () => HUB_URL,
+        getHostId: () => "host-m4",
+        now: () => nowMs,
+        pid: 71799,
+      }),
+    );
+    const socketPath = await uds.start();
+
+    // Case 1: Redeem returns 403 LEASE_EXPIRED on a cross-session request with full metadata
+    const botSession = uds.registerSession({
+      agentId: "ag_meta_bot",
+      workspaceId: "ws_new",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "release-bot",
+      botName: "发布助手",
+      workspaceName: "feat/uds-meta",
+      taskTitle: "重开过期租约",
+    });
+    await sendUdsRequest(socketPath, {
+      ipcToken: botSession.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/meta",
+    });
+    expect(postBodies).toHaveLength(2);
+    expect(postBodies[1]).toMatchObject({
+      purpose: "Gitea 租约过期或失效后重新申请",
+      replaces_lease_id: "ekl_uds_meta_1",
+      bot_name: "发布助手",
+      workspace_name: "feat/uds-meta",
+      task_title: "重开过期租约",
+    });
+    expect(postBodies[1]!.purpose).not.toBe("gitea_uds_reopen");
+
+    // Case 2: Local expiry (latestStatus.status === "expired") on a human session without botName/taskTitle
+    nowMs += 20_000;
+    const humanSession = uds.registerSession({
+      agentId: "ag_meta_human",
+      workspaceId: "ws_human",
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+    });
+    await sendUdsRequest(socketPath, {
+      ipcToken: humanSession.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/meta",
+    });
+    expect(postBodies).toHaveLength(3);
+    expect(postBodies[2]!.purpose).toBe("Gitea 租约过期或失效后重新申请");
+    expect(postBodies[2]!.replaces_lease_id).toBe("ekl_uds_meta_2");
+    expect("bot_name" in postBodies[2]!).toBe(false);
+    expect("workspace_name" in postBodies[2]!).toBe(false);
+    expect("task_title" in postBodies[2]!).toBe(false);
+  });
 });
