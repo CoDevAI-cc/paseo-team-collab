@@ -715,6 +715,19 @@ export class RoutingEscalationService {
           message: routeRes.message,
         };
       }
+      const normalizedFromProvider = fromProvider.trim().toLowerCase();
+      const normalizedToProvider = routeRes.decision.actualProvider.trim().toLowerCase();
+      if (
+        normalizedFromProvider &&
+        normalizedFromProvider !== "unknown" &&
+        normalizedFromProvider === normalizedToProvider
+      ) {
+        return {
+          escalated: false,
+          reason: "same_model_noop",
+          message: `Escalation target '${routeRes.decision.actualProvider}' matches current model '${fromProvider}'; skipping in-place escalation.`,
+        };
+      }
 
       const stepNumber = escalatedCount + 1;
       const headline = redactSecrets(

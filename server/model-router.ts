@@ -1804,11 +1804,12 @@ export class ModelRouter {
       };
     }
 
-    const plannedProvider =
-      (input.plannedProviderOverride?.trim() &&
-      !matchesAnyModelPattern(input.plannedProviderOverride.trim(), disallowedPatterns)
-        ? input.plannedProviderOverride.trim()
-        : undefined) ||
+    const hasPlannedOverride = Boolean(
+      input.plannedProviderOverride?.trim() &&
+      !matchesAnyModelPattern(input.plannedProviderOverride.trim(), disallowedPatterns),
+    );
+    let plannedProvider =
+      (hasPlannedOverride ? input.plannedProviderOverride!.trim() : undefined) ||
       firstAllowedProvider ||
       stage1Survivors[0]!.provider;
 
@@ -1853,14 +1854,14 @@ export class ModelRouter {
       }
     }
 
-    const plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
+    let plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
     const plannedConcurrency = this.getCandidateConcurrencySnapshot(
       plannedProvider,
       lookupCatalogEntry(plannedProvider, effectiveCatalog),
       input.excludeAgentId,
       hostSettings,
     );
-    const plannedConcurrencyLimited = plannedConcurrency.hardLimited;
+    let plannedConcurrencyLimited = plannedConcurrency.hardLimited;
 
     const stage2Survivors: EvaluatedCandidate[] = [];
     for (let idx = 0; idx < stage1Survivors.length; idx += 1) {
@@ -1987,6 +1988,38 @@ export class ModelRouter {
         loadBalanceMode,
         trace: buildOrderedTrace(),
       };
+    }
+
+    // Re-anchor plannedProvider when Stage 2 eliminates a non-overridden plan purely as unavailable on this host,
+    // so review high_risk_bump:max does not emit bogus fallback alerts for models the host does not offer.
+    const plannedTrace = traceBySpec.get(plannedProvider);
+    if (
+      !hasPlannedOverride &&
+      plannedTrace &&
+      plannedTrace.status === "eliminated" &&
+      plannedTrace.stage === 2 &&
+      (plannedTrace.reason === "provider_unavailable" ||
+        plannedTrace.reason === "model_unavailable")
+    ) {
+      const nextPlannable = stage1Survivors.find((cand) => {
+        const entry = traceBySpec.get(cand.provider);
+        return (
+          !entry ||
+          entry.status !== "eliminated" ||
+          entry.stage !== 2 ||
+          (entry.reason !== "provider_unavailable" && entry.reason !== "model_unavailable")
+        );
+      });
+      if (nextPlannable) {
+        plannedProvider = nextPlannable.provider;
+        plannedCircuitOpen = this.circuitBreaker.isOpen(plannedProvider);
+        plannedConcurrencyLimited = this.getCandidateConcurrencySnapshot(
+          plannedProvider,
+          lookupCatalogEntry(plannedProvider, effectiveCatalog),
+          input.excludeAgentId,
+          hostSettings,
+        ).hardLimited;
+      }
     }
 
     // Stage 3: Heterogeneous cross-family exclusion

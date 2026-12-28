@@ -2176,4 +2176,78 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       }),
     ).toMatchObject({ outcome: "pass", reason: "allow_interactive_override" });
   });
+
+  it("re-anchors plannedProvider when high_risk_bump:max candidate is unavailable in host snapshot", async () => {
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "antigravity/claude-opus-5-5": {
+        enabled: true,
+        family: "anthropic",
+        tier: "max",
+        capabilities: ["tools"],
+      },
+      "glm-acp-agent/glm-5.4": {
+        enabled: true,
+        family: "zhipu",
+        tier: "review",
+        capabilities: ["tools"],
+      },
+    };
+    settings.tierModels = {
+      ...settings.tierModels,
+      max: ["antigravity/claude-opus-5-5"],
+      review: ["glm-acp-agent/glm-5.4"],
+    };
+    settings.presets.review = {
+      ...settings.presets.review!,
+      primary: undefined,
+      preferredModels: ["glm-acp-agent/glm-5.4"],
+      fallbackChain: [{ provider: "glm-acp-agent/glm-5.4", strategy: "peer_first" }],
+    };
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+    });
+    const preview = await router.resolvePreview({
+      bot: makeBotDefinition(),
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              {
+                provider: "antigravity",
+                enabled: true,
+                status: "ready",
+                modes: [{ id: "full-access", isUnattended: true }],
+                models: [{ id: "gemini-helium" }], // claude-opus-5-5 NOT available on this host
+              },
+              {
+                provider: "glm-acp-agent",
+                enabled: true,
+                status: "ready",
+                modes: [{ id: "bypass_permissions", isUnattended: true }],
+                models: [{ id: "glm-5.4" }],
+              },
+            ],
+          }),
+        },
+      },
+      profile: "review",
+      risk: "high",
+    });
+    expect(preview.ok).toBe(true);
+    if (preview.ok) {
+      expect(preview.decision.actualProvider).toBe("glm-acp-agent/glm-5.4");
+      expect(preview.decision.plannedProvider).toBe("glm-acp-agent/glm-5.4");
+      expect(preview.decision.fallbackUsed).toBe(false);
+      // Unavailable model stays visible in trace for diagnostics
+      expect(
+        preview.trace.some(
+          (entry) =>
+            entry.spec === "antigravity/claude-opus-5-5" &&
+            entry.status === "eliminated" &&
+            entry.reason === "model_unavailable",
+        ),
+      ).toBe(true);
+    }
+  });
 });

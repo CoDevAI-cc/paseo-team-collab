@@ -2165,4 +2165,41 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
       .find((e) => e.detailJson?.includes("budget_advisor_error"));
     expect(blockEvent).toBeDefined();
   });
+
+  it("blocks same-model in-place escalation (e.g. claude-opus-5-5 -> claude-opus-5-5)", async () => {
+    const sameDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-samemodel-"));
+    const h = createHarness(sameDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+      fs.rmSync(sameDir, { recursive: true, force: true });
+    });
+    const task = h.memoryStore.createTask({
+      title: "Already on max model",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_opus_same", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const createSpy = vi.fn(async () => ({ id: "ag_dup_should_not_create" }));
+    const res = await h.routingEscalation.escalateTask({
+      taskId: task.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      sourceAgentId: "ag_opus_same",
+      sourceProvider: "antigravity/claude-opus-5-5",
+      explicitTargetProvider: "antigravity/claude-opus-5-5",
+      workspaceId: "ws_1",
+      currentBlocker: "Still investigating",
+      paseo: {
+        ...makeSnapshot([{ provider: "antigravity", models: [{ id: "claude-opus-5-5" }] }]),
+        workspaces: { ref: () => ({ agents: { create: createSpy } }) },
+      } as never,
+    });
+    expect(res).toMatchObject({ escalated: false, reason: "same_model_noop" });
+    expect(createSpy).not.toHaveBeenCalled();
+  });
 });
