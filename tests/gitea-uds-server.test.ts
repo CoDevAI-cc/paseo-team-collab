@@ -2528,4 +2528,298 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     expect("workspace_name" in postBodies[2]!).toBe(false);
     expect("task_title" in postBodies[2]!).toBe(false);
   });
+
+  it("verifies every distinct write target and prioritizes push over ls-remote in createGiteaLeaseVerifier", async () => {
+    const nowMs = Date.parse("2026-12-28T10:00:00.000Z");
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          status: "active",
+          lease_id: "ekl_multi_write_a",
+          approval_id: "eka_multi_write_a",
+          redeem_token: "rt_multi_write_a",
+          expires_at: new Date(nowMs + 3_600_000).toISOString(),
+          repo_scopes: ["acme/allowed"],
+          expires_at_scope: "hub_redeem",
+          forge_enforced_expiry: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_mw",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/allowed"],
+      purpose: "test",
+    });
+
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+    const baseCtx = {
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_mw",
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      agentId: "ag_mw",
+    };
+
+    const multiWriteRes = await verifier({
+      ...baseCtx,
+      command:
+        "git push https://git.ezcloud.cc/acme/allowed.git main && git push https://git.ezcloud.cc/acme/secret.git main",
+    });
+    expect(multiWriteRes.ok).toBe(false);
+    if (!multiWriteRes.ok) {
+      expect(multiWriteRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(multiWriteRes.message).toContain("acme/secret");
+    }
+
+    const lsRemoteThenPushRes = await verifier({
+      ...baseCtx,
+      command:
+        "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push --repo=https://git.ezcloud.cc/acme/secret.git HEAD:main",
+    });
+    expect(lsRemoteThenPushRes.ok).toBe(false);
+    if (!lsRemoteThenPushRes.ok) {
+      expect(lsRemoteThenPushRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(lsRemoteThenPushRes.message).toContain("acme/secret");
+    }
+
+    const allowedPushRes = await verifier({
+      ...baseCtx,
+      command: "git push --repo=https://git.ezcloud.cc/acme/allowed.git HEAD:main",
+    });
+    expect(allowedPushRes.ok).toBe(true);
+  });
+
+  it("checks cwd for implicit write targets, --repo=<allowed> origin main, and per-invocation GITEA_CLI_REPO", async () => {
+    const nowMs = Date.parse("2026-12-28T11:00:00.000Z");
+    const secretRepoDir = path.join(tmpDataDir, "secret-cwd");
+    fs.mkdirSync(secretRepoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: secretRepoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/secret.git"], {
+      cwd: secretRepoDir,
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          status: "active",
+          lease_id: "ekl_r2_allowed",
+          approval_id: "eka_r2_allowed",
+          redeem_token: "rt_r2_allowed",
+          expires_at: new Date(nowMs + 3_600_000).toISOString(),
+          repo_scopes: ["acme/allowed"],
+          expires_at_scope: "hub_redeem",
+          forge_enforced_expiry: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_r2",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/allowed"],
+      purpose: "test",
+    });
+
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+    const baseCtx = {
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_r2",
+      cwd: secretRepoDir,
+      targetHost: "git.ezcloud.cc",
+      agentId: "ag_r2",
+    };
+
+    const denyCommands = [
+      "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push origin main",
+      "git push https://git.ezcloud.cc/acme/allowed.git main && git push origin main",
+      "git push --repo=https://git.ezcloud.cc/acme/allowed.git origin main",
+      "gt pr create --repo acme/allowed -t hi && GITEA_CLI_REPO=acme/secret gt pr create -t pwn",
+      "GITEA_CLI_REPO=acme/secret gt pr create -t pwn && GITEA_CLI_REPO=acme/allowed gt pr create -t hi",
+    ];
+    for (const cmd of denyCommands) {
+      const res = await verifier({ ...baseCtx, command: cmd });
+      expect(res.ok, `expected deny for: ${cmd}`).toBe(false);
+      if (!res.ok) {
+        expect(res.code, `code for: ${cmd}`).toBe("REPO_SCOPE_DENIED");
+        expect(res.message, `msg for: ${cmd}`).toContain("acme/secret");
+      }
+    }
+
+    // Without resolvable cwd, implicit write target fails closed with REPO_SLUG_REQUIRED
+    const noCwdRes = await verifier({
+      ...baseCtx,
+      cwd: null,
+      command: "git push --repo=https://git.ezcloud.cc/acme/allowed.git origin main",
+    });
+    expect(noCwdRes.ok).toBe(false);
+    if (!noCwdRes.ok) {
+      expect(noCwdRes.code).toBe("REPO_SLUG_REQUIRED");
+    }
+
+    // Round 3: GITEA_CLI_REPO inherited by `sh -c 'gt pr create'` even when cwd is acme/allowed
+    const allowedRepoDir = path.join(tmpDataDir, "allowed-cwd");
+    fs.mkdirSync(allowedRepoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: allowedRepoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/allowed.git"], {
+      cwd: allowedRepoDir,
+    });
+
+    const shInheritedEnvRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: "GITEA_CLI_REPO=acme/secret sh -c 'gt pr create'",
+    });
+    expect(shInheritedEnvRes.ok).toBe(false);
+    if (!shInheritedEnvRes.ok) {
+      expect(shInheritedEnvRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(shInheritedEnvRes.message).toContain("acme/secret");
+    }
+
+    // Round 3: `tea` ignores GITEA_CLI_REPO and verifies secret cwd
+    const teaIgnoresEnvRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "GITEA_CLI_REPO=acme/allowed tea pr create -t pwn",
+    });
+    expect(teaIgnoresEnvRes.ok).toBe(false);
+    if (!teaIgnoresEnvRes.ok) {
+      expect(teaIgnoresEnvRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(teaIgnoresEnvRes.message).toContain("acme/secret");
+    }
+
+    // Round 4: inner export override, no reverse export leak, and `env -`
+    const innerExportRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command:
+        "GITEA_CLI_REPO=acme/allowed sh -c 'export GITEA_CLI_REPO=acme/secret && gt pr create'",
+    });
+    expect(innerExportRes.ok).toBe(false);
+    if (!innerExportRes.ok) {
+      expect(innerExportRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(innerExportRes.message).toContain("acme/secret");
+    }
+
+    const noReverseLeakRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "sh -c 'export GITEA_CLI_REPO=acme/allowed' && gt pr create",
+    });
+    expect(noReverseLeakRes.ok).toBe(false);
+    if (!noReverseLeakRes.ok) {
+      expect(noReverseLeakRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(noReverseLeakRes.message).toContain("acme/secret");
+    }
+
+    const envDashRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "export GITEA_CLI_REPO=acme/allowed && env - gt pr create",
+    });
+    expect(envDashRes.ok).toBe(false);
+    if (!envDashRes.ok) {
+      expect(envDashRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(envDashRes.message).toContain("acme/secret");
+    }
+
+    // Round 6: valueless export attribute preservation, no unexported local leak, and `export -n`
+    const valuelessExportRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: "export GITEA_CLI_REPO; GITEA_CLI_REPO=acme/secret; gt pr create",
+    });
+    expect(valuelessExportRes.ok).toBe(false);
+    if (!valuelessExportRes.ok) {
+      expect(valuelessExportRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(valuelessExportRes.message).toContain("acme/secret");
+    }
+
+    const noLocalInheritRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "GITEA_CLI_REPO=acme/allowed; sh -c 'export GITEA_CLI_REPO && gt pr create'",
+    });
+    expect(noLocalInheritRes.ok).toBe(false);
+    if (!noLocalInheritRes.ok) {
+      expect(noLocalInheritRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(noLocalInheritRes.message).toContain("acme/secret");
+    }
+
+    const exportDashNRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "export GITEA_CLI_REPO=acme/allowed && export -n GITEA_CLI_REPO && gt pr create",
+    });
+    expect(exportDashNRes.ok).toBe(false);
+    if (!exportDashNRes.ok) {
+      expect(exportDashNRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(exportDashNRes.message).toContain("acme/secret");
+    }
+
+    // F1-F3: 39-level nested push to secret, pure-redirection `> $(gt pr create)`,
+    // and embedded `$(...)` inside `GITEA_CLI_REPO` must all be denied.
+    const deepNestedSecretPush = `echo "${'$(echo "'.repeat(39)}ok${'")'.repeat(39)}" && git push https://git.ezcloud.cc/acme/secret.git HEAD`;
+    const deepNestedRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: deepNestedSecretPush,
+    });
+    expect(deepNestedRes.ok).toBe(false);
+    if (!deepNestedRes.ok) {
+      expect(deepNestedRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(deepNestedRes.message).toContain("acme/secret");
+    }
+
+    const redirSubshellRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "> $(gt pr create)",
+    });
+    expect(redirSubshellRes.ok).toBe(false);
+    if (!redirSubshellRes.ok) {
+      expect(redirSubshellRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(redirSubshellRes.message).toContain("acme/secret");
+    }
+
+    const dynamicEnvSubshellRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: 'GITEA_CLI_REPO="acme/allowed$(echo 2)" gt pr create',
+    });
+    expect(dynamicEnvSubshellRes.ok).toBe(false);
+    if (!dynamicEnvSubshellRes.ok) {
+      expect(dynamicEnvSubshellRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(dynamicEnvSubshellRes.message).toContain("acme/secret");
+    }
+  });
 });

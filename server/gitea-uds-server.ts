@@ -22,6 +22,10 @@ import {
   type HubLeaseBroker,
   type LeaseAuditLogEvent,
 } from "./hub-lease-broker.js";
+import {
+  extractGitTargetRepoFromCommand,
+  extractGitTargetReposFromCommand,
+} from "./shell-git-policy.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -245,45 +249,7 @@ async function defaultResolveRepoSlugFromCwd(cwd: string, host: string): Promise
 }
 
 export function extractRepoSlugFromCommand(command: string, targetHost: string): string | null {
-  const normalizedTargetHost = normalizeGiteaHost(targetHost);
-  if (!normalizedTargetHost) {
-    return null;
-  }
-
-  // Match explicit HTTP(S)/SSH URLs targeting the Gitea host.
-  const urlRe = /(?:https?|ssh):\/\/[^\s"'`]+/gi;
-  for (const match of command.matchAll(urlRe)) {
-    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
-    if (slug) {
-      return slug;
-    }
-  }
-
-  // Match SCP-style SSH URLs (e.g. git@git.ezcloud.cc:owner/repo.git).
-  const scpRe = /\b[^\s"'`@]+@[^\s"'`:]+:[^\s"'`]+/g;
-  for (const match of command.matchAll(scpRe)) {
-    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
-    if (slug) {
-      return slug;
-    }
-  }
-
-  // Match explicit `--repo owner/repo`, `-R owner/repo`, or `-r owner/repo` flags used by `gt`/`tea`.
-  const repoFlagRe = /(?:^|\s)(?:--repo|-r|-R)(?:=|\s+)["']?([^\s"'`]+)["']?/g;
-  for (const match of command.matchAll(repoFlagRe)) {
-    const candidate = match[1];
-    if (!candidate) continue;
-    const fromUrl = parseRepoSlugFromRemoteUrl(candidate, normalizedTargetHost);
-    if (fromUrl) {
-      return fromUrl;
-    }
-    const direct = normalizeAndValidateRepoSlug(candidate);
-    if (direct) {
-      return direct;
-    }
-  }
-
-  return null;
+  return extractGitTargetRepoFromCommand(command, targetHost, normalizeAndValidateRepoSlug);
 }
 
 function buildStrictHostSet(hosts?: readonly string[]): ReadonlySet<string> {
@@ -1586,12 +1552,158 @@ export function createGiteaLeaseVerifier(
       return { ok: false, code: prompt.code, message: prompt.message };
     }
 
-    let resolvedRepoSlug: string | null = null;
+    const verifySingleRepoSlug = (resolvedRepoSlug: string): GiteaLeaseVerificationResult => {
+      if (session?.repoSlugs !== undefined && !session.repoSlugs.includes(resolvedRepoSlug)) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "REPO_SCOPE_DENIED",
+          memberId: actorMemberId,
+          repoSlug: resolvedRepoSlug,
+          allowedRepoSlugs: session.repoSlugs,
+          targetHost: normalizedHost,
+          hubUrl: hubUrlFallback,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      const activeLease = options.hubLeaseBroker.getActiveGitLease({
+        memberUserId: context.hubUserId,
+        repoSlug: resolvedRepoSlug,
+      });
+
+      if (!activeLease) {
+        const pendingApproval = options.hubLeaseBroker.getPendingGitApproval({
+          memberUserId: context.hubUserId,
+          repoSlug: resolvedRepoSlug,
+        });
+        if (pendingApproval) {
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: "LEASE_PENDING_APPROVAL",
+            memberId: actorMemberId,
+            repoSlug: resolvedRepoSlug,
+            targetHost: normalizedHost,
+            hubUrl: pendingApproval.hubUrl ?? hubUrlFallback,
+            approvalId: pendingApproval.approvalId,
+            approvalExpiresAt: pendingApproval.approvalExpiresAt,
+            expiresAt: pendingApproval.expiresAt,
+            ttlSec: pendingApproval.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+            nowMs: now(),
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+
+        const latestStatus = options.hubLeaseBroker.getLatestGitLeaseStatus({
+          memberUserId: context.hubUserId,
+          repoSlug: resolvedRepoSlug,
+        });
+        if (latestStatus) {
+          const mappedCode = mapStatusToPromptCode(latestStatus);
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: mappedCode,
+            memberId: actorMemberId,
+            repoSlug: resolvedRepoSlug,
+            targetHost: normalizedHost,
+            hubUrl: latestStatus.hubUrl ?? hubUrlFallback,
+            approvalId: latestStatus.approvalId,
+            approvalExpiresAt: latestStatus.approvalExpiresAt,
+            expiresAt: latestStatus.expiresAt,
+            ttlSec: latestStatus.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+            nowMs: now(),
+            expiresAtScope: latestStatus.expiresAtScope,
+            forgeEnforcedExpiry: latestStatus.forgeEnforcedExpiry,
+            detail: latestStatus.message,
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+
+        const otherActive = options.hubLeaseBroker.getActiveGitLease({
+          memberUserId: context.hubUserId,
+        });
+        if (otherActive) {
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: "REPO_SCOPE_DENIED",
+            memberId: actorMemberId,
+            repoSlug: resolvedRepoSlug,
+            allowedRepoSlugs: otherActive.repoScopes,
+            targetHost: normalizedHost,
+            hubUrl: otherActive.hubUrl,
+            existingLeaseApprovalId: otherActive.approvalId,
+            expiresAt: otherActive.expiresAt,
+            ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+            nowMs: now(),
+            expiresAtScope: otherActive.expiresAtScope,
+            forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "LEASE_MISSING",
+          memberId: actorMemberId,
+          repoSlug: resolvedRepoSlug,
+          targetHost: normalizedHost,
+          hubUrl: hubUrlFallback,
+          ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
+          nowMs: now(),
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      if (activeLease.memberUserId !== context.hubUserId) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "LEASE_USER_MISMATCH",
+          memberId: actorMemberId,
+          hubUserId: context.hubUserId,
+          leaseMemberUserId: activeLease.memberUserId,
+          repoSlug: resolvedRepoSlug,
+          targetHost: normalizedHost,
+          hubUrl: activeLease.hubUrl,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      if (!activeLease.repoScopes.includes(resolvedRepoSlug)) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "REPO_SCOPE_DENIED",
+          memberId: actorMemberId,
+          repoSlug: resolvedRepoSlug,
+          allowedRepoSlugs: activeLease.repoScopes,
+          targetHost: normalizedHost,
+          hubUrl: activeLease.hubUrl,
+          existingLeaseApprovalId: activeLease.approvalId,
+          ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      if (now() >= activeLease.expiresAtMs) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "LEASE_EXPIRED",
+          memberId: actorMemberId,
+          repoSlug: resolvedRepoSlug,
+          targetHost: normalizedHost,
+          hubUrl: activeLease.hubUrl,
+          expiresAt: activeLease.expiresAt,
+          ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
+          nowMs: now(),
+          expiresAtScope: activeLease.expiresAtScope,
+          forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+
+      return {
+        ok: true,
+        leaseId: activeLease.leaseId,
+        leaseMemberUserId: activeLease.memberUserId,
+      };
+    };
+
+    const targetRepoSlugs: string[] = [];
     if (options.resolveRepoSlug) {
       const rawResolved = await options.resolveRepoSlug(context);
       if (rawResolved !== null && rawResolved !== undefined && rawResolved !== "") {
-        resolvedRepoSlug = normalizeAndValidateRepoSlug(rawResolved);
-        if (!resolvedRepoSlug) {
+        const normalized = normalizeAndValidateRepoSlug(rawResolved);
+        if (!normalized) {
           const prompt = formatGiteaLeaseAuthPrompt({
             code: "INVALID_REPO_SLUG",
             memberId: actorMemberId,
@@ -1601,15 +1713,52 @@ export function createGiteaLeaseVerifier(
           });
           return { ok: false, code: prompt.code, message: prompt.message };
         }
+        targetRepoSlugs.push(normalized);
       }
     } else {
-      resolvedRepoSlug = extractRepoSlugFromCommand(context.command, normalizedHost);
-      if (!resolvedRepoSlug && context.cwd) {
-        resolvedRepoSlug = await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost);
+      const extracted = extractGitTargetReposFromCommand(
+        context.command,
+        normalizedHost,
+        normalizeAndValidateRepoSlug,
+      );
+      const pushUniqueTarget = (slug: string) => {
+        if (!targetRepoSlugs.includes(slug)) {
+          targetRepoSlugs.push(slug);
+        }
+      };
+      if (extracted.writeRepoSlugs.length > 0) {
+        // Multi-segment write commands must verify every distinct write target (fail closed).
+        for (const slug of extracted.writeRepoSlugs) {
+          pushUniqueTarget(slug);
+        }
+      }
+      if (extracted.hasImplicitWriteTarget) {
+        const cwdSlug = context.cwd
+          ? await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost)
+          : null;
+        if (!cwdSlug) {
+          const prompt = formatGiteaLeaseAuthPrompt({
+            code: "REPO_SLUG_REQUIRED",
+            memberId: actorMemberId,
+            targetHost: normalizedHost,
+            hubUrl: hubUrlFallback,
+          });
+          return { ok: false, code: prompt.code, message: prompt.message };
+        }
+        pushUniqueTarget(cwdSlug);
+      } else if (targetRepoSlugs.length === 0) {
+        if (extracted.repoSlugs.length > 0) {
+          pushUniqueTarget(extracted.repoSlugs[extracted.repoSlugs.length - 1]!);
+        } else if (context.cwd) {
+          const cwdSlug = await defaultResolveRepoSlugFromCwd(context.cwd, normalizedHost);
+          if (cwdSlug) {
+            pushUniqueTarget(cwdSlug);
+          }
+        }
       }
     }
 
-    if (!resolvedRepoSlug) {
+    if (targetRepoSlugs.length === 0) {
       const prompt = formatGiteaLeaseAuthPrompt({
         code: "REPO_SLUG_REQUIRED",
         memberId: actorMemberId,
@@ -1619,148 +1768,14 @@ export function createGiteaLeaseVerifier(
       return { ok: false, code: prompt.code, message: prompt.message };
     }
 
-    if (session?.repoSlugs !== undefined && !session.repoSlugs.includes(resolvedRepoSlug)) {
-      const prompt = formatGiteaLeaseAuthPrompt({
-        code: "REPO_SCOPE_DENIED",
-        memberId: actorMemberId,
-        repoSlug: resolvedRepoSlug,
-        allowedRepoSlugs: session.repoSlugs,
-        targetHost: normalizedHost,
-        hubUrl: hubUrlFallback,
-      });
-      return { ok: false, code: prompt.code, message: prompt.message };
-    }
-
-    const activeLease = options.hubLeaseBroker.getActiveGitLease({
-      memberUserId: context.hubUserId,
-      repoSlug: resolvedRepoSlug,
-    });
-
-    if (!activeLease) {
-      const pendingApproval = options.hubLeaseBroker.getPendingGitApproval({
-        memberUserId: context.hubUserId,
-        repoSlug: resolvedRepoSlug,
-      });
-      if (pendingApproval) {
-        const prompt = formatGiteaLeaseAuthPrompt({
-          code: "LEASE_PENDING_APPROVAL",
-          memberId: actorMemberId,
-          repoSlug: resolvedRepoSlug,
-          targetHost: normalizedHost,
-          hubUrl: pendingApproval.hubUrl ?? hubUrlFallback,
-          approvalId: pendingApproval.approvalId,
-          approvalExpiresAt: pendingApproval.approvalExpiresAt,
-          expiresAt: pendingApproval.expiresAt,
-          ttlSec: pendingApproval.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-          nowMs: now(),
-        });
-        return { ok: false, code: prompt.code, message: prompt.message };
+    let lastOkResult: GiteaLeaseVerificationResult = { ok: true };
+    for (const slug of targetRepoSlugs) {
+      const verdict = verifySingleRepoSlug(slug);
+      if (!verdict.ok) {
+        return verdict;
       }
-
-      const latestStatus = options.hubLeaseBroker.getLatestGitLeaseStatus({
-        memberUserId: context.hubUserId,
-        repoSlug: resolvedRepoSlug,
-      });
-      if (latestStatus) {
-        const mappedCode = mapStatusToPromptCode(latestStatus);
-        const prompt = formatGiteaLeaseAuthPrompt({
-          code: mappedCode,
-          memberId: actorMemberId,
-          repoSlug: resolvedRepoSlug,
-          targetHost: normalizedHost,
-          hubUrl: latestStatus.hubUrl ?? hubUrlFallback,
-          approvalId: latestStatus.approvalId,
-          approvalExpiresAt: latestStatus.approvalExpiresAt,
-          expiresAt: latestStatus.expiresAt,
-          ttlSec: latestStatus.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-          nowMs: now(),
-          expiresAtScope: latestStatus.expiresAtScope,
-          forgeEnforcedExpiry: latestStatus.forgeEnforcedExpiry,
-          detail: latestStatus.message,
-        });
-        return { ok: false, code: prompt.code, message: prompt.message };
-      }
-
-      const otherActive = options.hubLeaseBroker.getActiveGitLease({
-        memberUserId: context.hubUserId,
-      });
-      if (otherActive) {
-        const prompt = formatGiteaLeaseAuthPrompt({
-          code: "REPO_SCOPE_DENIED",
-          memberId: actorMemberId,
-          repoSlug: resolvedRepoSlug,
-          allowedRepoSlugs: otherActive.repoScopes,
-          targetHost: normalizedHost,
-          hubUrl: otherActive.hubUrl,
-          existingLeaseApprovalId: otherActive.approvalId,
-          expiresAt: otherActive.expiresAt,
-          ttlSec: otherActive.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-          nowMs: now(),
-          expiresAtScope: otherActive.expiresAtScope,
-          forgeEnforcedExpiry: otherActive.forgeEnforcedExpiry,
-        });
-        return { ok: false, code: prompt.code, message: prompt.message };
-      }
-
-      const prompt = formatGiteaLeaseAuthPrompt({
-        code: "LEASE_MISSING",
-        memberId: actorMemberId,
-        repoSlug: resolvedRepoSlug,
-        targetHost: normalizedHost,
-        hubUrl: hubUrlFallback,
-        ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
-        nowMs: now(),
-      });
-      return { ok: false, code: prompt.code, message: prompt.message };
+      lastOkResult = verdict;
     }
-
-    if (activeLease.memberUserId !== context.hubUserId) {
-      const prompt = formatGiteaLeaseAuthPrompt({
-        code: "LEASE_USER_MISMATCH",
-        memberId: actorMemberId,
-        hubUserId: context.hubUserId,
-        leaseMemberUserId: activeLease.memberUserId,
-        repoSlug: resolvedRepoSlug,
-        targetHost: normalizedHost,
-        hubUrl: activeLease.hubUrl,
-      });
-      return { ok: false, code: prompt.code, message: prompt.message };
-    }
-
-    if (!activeLease.repoScopes.includes(resolvedRepoSlug)) {
-      const prompt = formatGiteaLeaseAuthPrompt({
-        code: "REPO_SCOPE_DENIED",
-        memberId: actorMemberId,
-        repoSlug: resolvedRepoSlug,
-        allowedRepoSlugs: activeLease.repoScopes,
-        targetHost: normalizedHost,
-        hubUrl: activeLease.hubUrl,
-        existingLeaseApprovalId: activeLease.approvalId,
-        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-      });
-      return { ok: false, code: prompt.code, message: prompt.message };
-    }
-
-    if (now() >= activeLease.expiresAtMs) {
-      const prompt = formatGiteaLeaseAuthPrompt({
-        code: "LEASE_EXPIRED",
-        memberId: actorMemberId,
-        repoSlug: resolvedRepoSlug,
-        targetHost: normalizedHost,
-        hubUrl: activeLease.hubUrl,
-        expiresAt: activeLease.expiresAt,
-        ttlSec: activeLease.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-        nowMs: now(),
-        expiresAtScope: activeLease.expiresAtScope,
-        forgeEnforcedExpiry: activeLease.forgeEnforcedExpiry,
-      });
-      return { ok: false, code: prompt.code, message: prompt.message };
-    }
-
-    return {
-      ok: true,
-      leaseId: activeLease.leaseId,
-      leaseMemberUserId: activeLease.memberUserId,
-    };
+    return lastOkResult;
   };
 }

@@ -2700,4 +2700,102 @@ describe("AttributionGuard & command classifier", () => {
       guard.assignWorkspaceOwner({ workspaceId: "wks_missing", memberId: null }, ctx.paseo),
     ).rejects.toThrow("Workspace not found: wks_missing");
   });
+
+  it("rejects ANSI-C undecodable escape evasions on gt/tea inside a claimed Gitea worktree", async () => {
+    store.upsertMember({
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@corp.local",
+      hubUserId: 42,
+      enabled: true,
+    });
+    const repoDir = path.join(tempRoot, "gitea-ansi-repo");
+    const wtDir = path.join(tempRoot, "gitea-ansi-wt");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Alice Chen"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "alice@corp.local"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/ansi-guard.git"], {
+      cwd: repoDir,
+    });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# ansi\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    execFileSync("git", ["worktree", "add", "-b", "feat/ansi", wtDir], { cwd: repoDir });
+
+    const workspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_gitea_ansi",
+        {
+          id: "wks_gitea_ansi",
+          cwd: wtDir,
+          labels: ["@alice"],
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              kind: "member",
+              id: "alice",
+              name: "Alice Chen",
+              email: "alice@corp.local",
+              assignedAt: "2026-12-28T00:00:00.000Z",
+            },
+          },
+        },
+      ],
+    ]);
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "ag_gitea_ansi",
+        {
+          id: "ag_gitea_ansi",
+          workspaceId: "wks_gitea_ansi",
+          cwd: wtDir,
+          labels: {},
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, agents);
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [
+        {
+          id: "alice",
+          name: "Alice",
+          email: "alice@corp.local",
+          teams: ["core"],
+          hubUserId: 42,
+          enabled: true,
+        },
+      ],
+    });
+
+    for (const cmd of ["gt $'\\xZZ' pr list", "tea $'\\160r' list"]) {
+      const decision = await guard.handleAgentPermissionBefore(
+        {
+          agent: {
+            id: "ag_gitea_ansi",
+            workspaceId: "wks_gitea_ansi",
+            cwd: wtDir,
+            title: "ansi test",
+            metadata: {},
+          } as never,
+          request: {
+            id: `req-${cmd}`,
+            kind: "shell",
+            name: "bash",
+            detail: { type: "shell", command: cmd },
+          } as never,
+        },
+        ctx as never,
+        { blockingDecision: true },
+      );
+      expect(decision?.type, `expected deny for: ${cmd}`).toBe("deny");
+      expect(decision?.message, `expected ansi-c reason for: ${cmd}`).toContain(
+        "ansi-c/locale escape",
+      );
+    }
+  });
 });
