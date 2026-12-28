@@ -673,6 +673,7 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
             {
               softMaxToolCalls: routeRes.decision.softMaxToolCalls,
               maxTurns: routeRes.decision.maxTurns,
+              readonly: routeRes.decision.readonly,
             },
           );
 
@@ -1962,6 +1963,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             taskId: input.taskId ?? null,
             queuedBehindTurnId: preexistingTurnId,
           });
+          // Reset per-dispatch tool budget when explicitly reusing an agent for a follow-up prompt.
+          clearDispatchToolCallBudget(input.agentId);
           const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
           try {
             try {
@@ -2272,6 +2275,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             {
               softMaxToolCalls: routingDecision?.softMaxToolCalls,
               maxTurns: routingDecision?.maxTurns,
+              readonly: routingDecision?.readonly,
             },
           );
           botTaskService?.beginPluginDispatchCreate(input.workspaceId);

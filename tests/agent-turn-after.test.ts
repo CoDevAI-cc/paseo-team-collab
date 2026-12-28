@@ -1508,4 +1508,112 @@ describe("server/agent-turn-after.ts", () => {
     expect(evictedOld).toMatchObject({ count: 106, turnCount: 106 });
     clearDispatchToolCallBudget(evictAgentId);
   });
+
+  it("decouples non-readonly (impl/scout) budget exceeded from readonly_blocked, NO_APPROVE, and abort", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-budget-non-readonly-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      const implAgentId = "ag_impl_over_budget";
+      clearDispatchToolCallBudget(implAgentId);
+      const stopSpy = vi.fn().mockResolvedValue(undefined);
+      const dispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const implMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "impl",
+          tier: "standard",
+          plannedProvider: "antigravity/gemini-helium",
+          actualProvider: "antigravity/gemini-helium",
+          providerFamily: "google",
+          readonly: false,
+          leaf: true,
+          heterogeneous: false,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:impl",
+          triggerSource: "dispatch",
+          risk: "normal",
+          softMaxToolCalls: 100,
+          maxToolCalls: 120,
+          decidedAt: "2026-12-28T00:00:00.000Z",
+        }),
+      };
+      const servicePaseo = {
+        agents: {
+          ref: vi.fn(() => ({ stop: stopSpy })),
+        },
+      } as unknown as AgentTurnAfterContext["paseo"];
+      const { deps, contextPaseo } = createDepsHarness({
+        resolveServicePaseo: vi.fn(() => servicePaseo),
+        usageLedger: ledger,
+        recordObservedTurnToolCalls,
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_impl", item: { type: "user_message", text: "Fix bug" } },
+            ...Array.from({ length: 125 }, (_, i) => ({
+              turnId: turnId ?? "t_impl",
+              item: { type: "tool_call", name: "edit_file", status: "completed", id: `tc_${i}` },
+            })),
+            {
+              turnId: turnId ?? "t_impl",
+              item: { type: "assistant_message", text: "READY_FOR_REVIEW" },
+            },
+          ],
+          hasOlder: false,
+        })),
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: dispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+      });
+
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: implAgentId, metadata: implMeta },
+          turnId: "t_impl",
+        }),
+        { paseo: contextPaseo, signal: new AbortController().signal },
+        deps,
+      );
+
+      // Must NOT abort or rewrite completed impl work as canceled / NO_APPROVE
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(dispatchAfterSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: implAgentId,
+          outcomeKind: "completed",
+        }),
+      );
+      expect(dispatchAfterSpy.mock.calls[0]?.[0]?.resultSummary ?? "").not.toContain("NO_APPROVE");
+      const events = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter((e) => e.agentId === implAgentId);
+      expect(events.some((e) => e.action === "bot.dispatch.readonly_blocked")).toBe(false);
+      expect(
+        events.some(
+          (e) =>
+            e.action === "bot.dispatch.budget_exceeded" &&
+            !e.summary.includes("NO_APPROVE") &&
+            (e.detail ?? "").includes("turn_after_budget_exceeded"),
+        ),
+      ).toBe(true);
+
+      // Re-checking permission.before on non-readonly over budget uses budget_exceeded without NO_APPROVE
+      const router = new ModelRouter();
+      const overDecision = evaluateReadonlyDispatchPermissionGuard({
+        payload: {
+          agent: { id: implAgentId, workspaceId: "ws_1", metadata: implMeta },
+          request: { id: "req_impl_126", kind: "read", name: "read_file" },
+        } as never,
+        modelRouter: router,
+        usageLedger: ledger,
+        agentMetadata: implMeta,
+      });
+      expect(overDecision?.type).toBe("deny");
+      expect(overDecision?.message).not.toContain("NO_APPROVE");
+      expect(overDecision?.message).not.toContain("Review incomplete");
+      clearDispatchToolCallBudget(implAgentId);
+    } finally {
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
