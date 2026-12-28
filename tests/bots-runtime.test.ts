@@ -1595,11 +1595,98 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         nowMs,
       });
       expect(evtSettleRes.settledRunId).toBe("run_evt_hyd_1");
-      expect(memoryStore.getTriggerRunTracking("run_evt_hyd_1")?.settledAt).not.toBeNull();
+      const settledEvtTracking = memoryStore.getTriggerRunTracking("run_evt_hyd_1");
+      expect(settledEvtTracking?.settledAt).not.toBeNull();
+      expect(settledEvtTracking?.settlementStatus).toBe("completed");
+      expect(settledEvtTracking?.status).toBe("completed");
       expect(await rtRestarted.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
         archivedThreadIds: ["thr_evt_hydrated"],
       });
       expect(memoryStore.getThread("thr_sched_hydrated")?.archivedAt).toBeNull();
+
+      // 5b. Post-hydration DB active run & asks_user threads are protected by sweep,
+      //     and hydrate insert aligns status with settlementStatus.
+      makeSchedThread("thr_sched_post_hyd_run", "ag_sched_post_hyd_run", oldIso);
+      makeSchedThread("thr_sched_asks_user", "ag_sched_asks_user", oldIso);
+      memoryStore.recordThreadTurnCompletion("thr_sched_asks_user", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: oldIso,
+      });
+      memoryStore.recordTriggerRun(
+        {
+          runId: "run_post_hyd_active",
+          botId: bot.id,
+          source: "event",
+          triggerId: noneSub.id,
+          status: "queued",
+          summary: "Inserted after initial hydration",
+          threadId: "thr_sched_post_hyd_run",
+          createdAt: recentRunIso,
+        },
+        {
+          threadId: "thr_sched_post_hyd_run",
+          threadTitle: "Auto · thr_sched_post_hyd_run",
+          agentId: "ag_sched_post_hyd_run",
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      expect(await rtRestarted.sweepStaleScheduleThreads(mockPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      expect(memoryStore.getThread("thr_sched_post_hyd_run")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_sched_asks_user")?.archivedAt).toBeNull();
+
+      // Direct TOCTOU check in archiveStaleScheduleThreadsBatch skips threads with active run.
+      expect(
+        memoryStore.archiveStaleScheduleThreadsBatch({
+          botId: bot.id,
+          candidates: [{ threadId: "thr_sched_post_hyd_run", expectedLastActivityAt: oldIso }],
+          cutoffMs: nowMs - 7 * msPerDay,
+          nowMs,
+          activeRunSinceIso: new Date(nowMs - 24 * 60 * 60_000).toISOString(),
+        }),
+      ).toEqual({ archivedThreadIds: [], skippedThreadIds: ["thr_sched_post_hyd_run"] });
+      // Omitting activeRunSinceIso still enforces the default 24h active-run guard.
+      expect(
+        memoryStore.archiveStaleScheduleThreadsBatch({
+          botId: bot.id,
+          candidates: [{ threadId: "thr_sched_post_hyd_run", expectedLastActivityAt: oldIso }],
+          cutoffMs: nowMs - 7 * msPerDay,
+          nowMs,
+        }),
+      ).toEqual({ archivedThreadIds: [], skippedThreadIds: ["thr_sched_post_hyd_run"] });
+
+      await rtRestarted.settleScheduledRun({
+        runId: "run_hydrate_completed",
+        botId: bot.id,
+        scheduleId: noneSub.id,
+        source: "event",
+        status: "completed",
+        resultSummary: "Hydrated terminal",
+        alreadyPersisted: false,
+        nowMs,
+      });
+      const hydDone = memoryStore.getTriggerRunTracking("run_hydrate_completed");
+      expect(hydDone?.status).toBe("completed");
+      expect(hydDone?.settlementStatus).toBe("completed");
+      expect(hydDone?.settledAt).not.toBeNull();
+
+      await rtRestarted.settleScheduledRun({
+        runId: "run_hydrate_canceled",
+        botId: bot.id,
+        scheduleId: noneSub.id,
+        source: "event",
+        status: "canceled",
+        resultSummary: "Hydrated canceled",
+        alreadyPersisted: false,
+        nowMs,
+      });
+      const hydCanceled = memoryStore.getTriggerRunTracking("run_hydrate_canceled");
+      expect(hydCanceled?.status).toBe("canceled");
+      expect(hydCanceled?.settlementStatus).toBe("canceled");
 
       // 6. Cursor continuation / wrap-around with maxScanThreads & maxDueArchives
       const cursorNowMs = nowMs;
@@ -5327,6 +5414,67 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         .some((r) => r.triggerId === `dispatch:${dspClosed.dispatchId}` && r.status === "failed"),
     ).toBe(true);
 
+    // Successful dispatch callbacks settle trigger run immediately to completed (not stuck at queued)
+    // and attach a readable overflow pointer when summary exceeds dispatchCallbackSummary (1200 chars).
+    const dspDone = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: thr3.threadId,
+      targetAgentId: "ag_worker_done_overflow",
+      workspaceId: "ws_done",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Long summary work",
+    });
+    const longBody = `HEADER\n${"x".repeat(1600)}\nTAIL_TOKEN=ghp_1234567890abcdef`;
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_done_overflow",
+      dispatchId: dspDone.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: longBody,
+      paseo: mockPaseo,
+    });
+    const doneRun = memoryStore
+      .listTriggerRuns(teamBot.id, 20)
+      .find((r) => r.triggerId === `dispatch:${dspDone.dispatchId}`);
+    expect(doneRun?.status).toBe("completed");
+    const doneTracking = memoryStore.getTriggerRunTracking(doneRun!.runId);
+    expect(doneTracking?.settlementStatus).toBe("completed");
+    expect(doneTracking?.settledAt).not.toBeNull();
+    const sentCallback = sentMessages.find((m) => m.text.includes(dspDone.dispatchId));
+    expect(sentCallback).toBeDefined();
+    expect(sentCallback!.text).toContain("result-overflow/");
+    const summaryPart = sentCallback!.text.split("Summary:\n")[1] ?? "";
+    expect(summaryPart.length).toBeLessThanOrEqual(1200);
+    const { readResultOverflow, resolveResultOverflowDir } =
+      await import("../server/result-overflow-store.js");
+    const recovered = readResultOverflow(
+      resolveResultOverflowDir(botStore.botsRootDir),
+      summaryPart,
+    );
+    expect(recovered).not.toBeNull();
+    expect(recovered).toContain("HEADER");
+    expect(recovered).not.toContain("ghp_1234567890abcdef");
+
+    const dspClosedOk = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: thr3.threadId,
+      targetAgentId: "ag_worker_closed_ok",
+      workspaceId: "ws_closed_ok",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Closed after active thread",
+    });
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_worker_closed_ok", mockPaseo);
+    const closedOkRun = memoryStore
+      .listTriggerRuns(teamBot.id, 20)
+      .find((r) => r.triggerId === `dispatch:${dspClosedOk.dispatchId}`);
+    expect(closedOkRun?.status).toBe("completed");
+    const closedOkTracking = memoryStore.getTriggerRunTracking(closedOkRun!.runId);
+    expect(closedOkTracking?.settlementStatus).toBe("completed");
+    expect(closedOkTracking?.settledAt).not.toBeNull();
+
     // Artificially archive thr3 -> batchArchiveThreads leaves 0 primary (no fallback promotion to thr5) and clears primaryAgentId
     const thr6 = (
       await runtime.createThread(
@@ -8778,6 +8926,54 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         rtInternals.activeRunThreadIds.delete("thr_active_run_thr");
         rtInternals.activeRunAgentIds.delete("ag_active_run_ag");
       }
+
+      // 10. DB-persisted active schedule/event run blocks host archive even when in-memory sets are empty
+      addThread("thr_db_active_run", "ag_db_active_run", -30);
+      const dbRunNowMs = baseTime + 55 * 60_000;
+      memoryStore.recordTriggerRun(
+        {
+          runId: "run_host_archive_guard",
+          botId: bot.id,
+          source: "event",
+          triggerId: "trg_host_archive_guard",
+          status: "queued",
+          summary: "Active run blocks host archive",
+          threadId: "thr_db_active_run",
+          createdAt: new Date(dbRunNowMs - 5 * 60_000).toISOString(),
+        },
+        {
+          threadId: "thr_db_active_run",
+          threadTitle: "Auto · thr_db_active_run",
+          agentId: "ag_db_active_run",
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      const dbActiveRunRes = await rt2.syncSoftArchivedThreadsToHost(
+        {
+          agents: {
+            list: async () => ({
+              entries: [{ id: "ag_db_active_run", status: "closed", archivedAt: null }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            }),
+            ref: (agentId: string) => ({
+              archive: async () => {
+                archivedAgents.push(agentId);
+                return { archivedAt: iso(0) };
+              },
+            }),
+          },
+        } as unknown as PluginHookContext["paseo"],
+        {
+          priorityThreadIds: ["thr_db_active_run"],
+          backfillPending: false,
+          nowMs: dbRunNowMs,
+        },
+      );
+      expect(dbActiveRunRes.skippedThreadIds).toContain("thr_db_active_run");
+      expect(archivedAgents).not.toContain("ag_db_active_run");
+      expect(memoryStore.getThreadHostArchivedAt("thr_db_active_run")).toBeNull();
     } finally {
       warnSpy.mockRestore();
     }

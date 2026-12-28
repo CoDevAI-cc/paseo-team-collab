@@ -846,7 +846,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(
         memoryStore
           .listTriggerRuns(botId, 20)
-          .filter((r) => r.triggerId?.startsWith("dispatch:") && r.status === "queued"),
+          .filter((r) => r.triggerId?.startsWith("dispatch:") && r.status === "completed"),
       ).toHaveLength(3);
 
       // B. When regular events have already consumed maxAutoRunsPerHour (= 2) without pausing,

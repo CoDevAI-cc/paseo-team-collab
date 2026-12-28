@@ -1936,18 +1936,25 @@ export default function contribute(
   server.handle(teamCollabTriageSnapshotRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
+    const normalizedWorkspaceIds = normalizeSortedUniqueStrings(input?.workspaceIds);
     const cacheKey = buildCanonicalRpcCacheKey({
       readerKey: input?.readerKey ?? null,
       memberId: input?.memberId ?? null,
       deviceReaderId: input?.deviceReaderId ?? null,
       sinceRevision: input?.sinceRevision ?? null,
       includeIdle: input?.includeIdle ?? false,
-      workspaceIds: normalizeSortedUniqueStrings(input?.workspaceIds),
+      workspaceIds: normalizedWorkspaceIds,
     });
     return rpcReadCache.getOrLoad("triage.snapshot", cacheKey, async () => {
       await initialSettingsReady;
       const effectiveHostId = await resolveHostId(servicePaseo);
-      return triageMonitor.getSnapshot(input, servicePaseo, effectiveHostId);
+      return triageMonitor.getSnapshot(
+        normalizedWorkspaceIds !== null
+          ? { ...input, workspaceIds: normalizedWorkspaceIds }
+          : input,
+        servicePaseo,
+        effectiveHostId,
+      );
     });
   });
 
@@ -2990,7 +2997,7 @@ export default function contribute(
   server.handle(teamCollabBotsProfileSaveRpc, async (input) => {
     await initialSettingsReady;
     const res = await botRuntime.saveProfile(input);
-    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...BOT_PROFILE_CACHE_BUCKETS, "bots.tasks_list"]);
     return res;
   });
   server.handle(teamCollabBotsKnowledgeListRpc, async (input) => {
@@ -4527,10 +4534,10 @@ export default function contribute(
     routingFailover.forgetAgent(agent.id);
     clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
-    void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
-    void botRuntime
-      .handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo))
-      .catch(() => {});
+    void Promise.allSettled([
+      botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
+      botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
+    ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
   });
@@ -4553,8 +4560,10 @@ export default function contribute(
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
       botDelegation.handleAgentArchived(agent.id, servicePaseo);
-      void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
-      void botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo).catch(() => {});
+      void Promise.allSettled([
+        botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
+        botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
+      ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
       rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     },

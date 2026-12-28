@@ -69,7 +69,7 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { PermissionRequestLike } from "../shared/permission-view.js";
-import { settleResultText } from "../shared/result-settlement.js";
+import { settleResultText, type ResultSurface } from "../shared/result-settlement.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
@@ -339,11 +339,13 @@ export class BotDelegationCoordinator {
   private settleDelegationSummary(
     raw: string | null | undefined,
     delegationId: string,
+    surface: ResultSurface = "delegationSummary",
   ): SettleDelegationOverflowResult {
     return settleDelegationResultWithOverflow({
       raw,
       scopeKey: delegationId,
       overflowDir: this.resolveOverflowDir(),
+      surface,
     });
   }
 
@@ -4419,8 +4421,11 @@ export class BotDelegationCoordinator {
           const nextCount = prevCount + 1;
           this.planGateReviseCountByAgent.set(params.agent.id, nextCount);
           const feedback =
-            settleResultText(settled.resultSummary, { surface: "dispatchCallbackSummary" }) ||
-            "Please revise the plan.";
+            this.settleDelegationSummary(
+              settled.resultSummary,
+              `plan_gate_${params.agent.id}_${requestId}`,
+              "dispatchCallbackSummary",
+            ).text || "Please revise the plan.";
           const denyMessage = `[Plan Gate · ${approverBot.name} · REVISE ${nextCount}/${PLAN_GATE_MAX_REVISES}] ${feedback}`;
           this.markPlanGateResponded(requestId);
           try {

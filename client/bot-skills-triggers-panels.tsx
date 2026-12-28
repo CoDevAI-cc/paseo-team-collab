@@ -124,8 +124,8 @@ function getScheduleNotifySeverityColor(
 }
 
 function getRunStatusColor(status: BotTriggerRunStatus, theme: PluginTheme): string {
-  if (status === "queued") return theme.colors.statusSuccess;
-  if (status === "skipped_quiet_hours" || status === "skipped_cooldown") {
+  if (status === "queued" || status === "completed") return theme.colors.statusSuccess;
+  if (status === "skipped_quiet_hours" || status === "skipped_cooldown" || status === "canceled") {
     return theme.colors.foregroundMuted;
   }
   if (status === "blocked_budget" || status === "blocked_rate_limit" || status === "failed") {

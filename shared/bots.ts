@@ -477,6 +477,8 @@ export function isDelegationPermanentCallbackFailure(
 
 export const BotTriggerRunStatusSchema = z.enum([
   "queued",
+  "completed",
+  "canceled",
   "skipped_quiet_hours",
   "skipped_cooldown",
   "blocked_budget",

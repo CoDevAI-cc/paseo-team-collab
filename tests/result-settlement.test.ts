@@ -434,4 +434,29 @@ describe("result-settlement pipeline", () => {
     expect(settled).toBe("a".repeat(139));
     expect(settled!.length).toBe(139);
   });
+
+  it("writes overflow pointer for dispatchCallbackSummary and reads back full redacted content", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-overflow-cb-"));
+    try {
+      const longCb = `START_CB\n${"z".repeat(1600)}\nSECRET=sk-proj-1234567890abcdef1234`;
+      const settled = settleDelegationResultWithOverflow({
+        raw: longCb,
+        scopeKey: "dsp_cb_test",
+        overflowDir: tmpDir,
+        surface: "dispatchCallbackSummary",
+      });
+      expect(settled.overflowDegraded).toBe(false);
+      expect(settled.overflowFileName).not.toBeNull();
+      expect(settled.text.length).toBeLessThanOrEqual(
+        RESULT_SURFACE_LIMITS.dispatchCallbackSummary,
+      );
+      expect(parseOverflowPointer(settled.text)?.fileName).toBe(settled.overflowFileName);
+      const recovered = readResultOverflow(tmpDir, settled.text);
+      expect(recovered).not.toBeNull();
+      expect(recovered).toContain("START_CB");
+      expect(recovered).not.toContain("sk-proj-1234567890abcdef1234");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

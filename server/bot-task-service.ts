@@ -201,6 +201,22 @@ function compareBotTaskDbRows(a: BotTaskDbRow, b: BotTaskDbRow): number {
   return b.createdAt.localeCompare(a.createdAt);
 }
 
+function collectCoveredDispatchAgentIds(
+  links: ReadonlyArray<Pick<BotTaskLink, "kind" | "relation" | "targetId">>,
+  dispatchById: ReadonlyMap<string, Pick<BotDispatchRecord, "targetAgentId">>,
+): Set<string> {
+  const covered = new Set<string>();
+  for (const link of links) {
+    if (link.kind !== "dispatch") continue;
+    if (link.relation !== "executes" && link.relation !== "delegates") continue;
+    const targetAgentId = dispatchById.get(link.targetId)?.targetAgentId?.trim();
+    if (targetAgentId) {
+      covered.add(targetAgentId);
+    }
+  }
+  return covered;
+}
+
 export interface CachedTreeProgressEntry {
   rows: BotTaskDbRow[];
   rawById: Map<string, BotTaskDbRow>;
@@ -2352,6 +2368,7 @@ export class BotTaskService {
         }
 
         const rowLinks = linksMap.get(row.taskId) ?? [];
+        const coveredDispatchAgentIds = collectCoveredDispatchAgentIds(rowLinks, dispatchById);
         const rowIsTerminal = isBotTaskTerminalStatus(row.status);
         let activeCount = 0;
         const execCandidates: Array<{
@@ -2364,6 +2381,9 @@ export class BotTaskService {
         for (const link of rowLinks) {
           if (link.relation !== "executes" && link.relation !== "delegates") continue;
           if (link.kind !== "agent" && link.kind !== "dispatch" && link.kind !== "delegation") {
+            continue;
+          }
+          if (link.kind === "agent" && coveredDispatchAgentIds.has(link.targetId.trim())) {
             continue;
           }
           let rt: BotTaskLinkRuntimeStatus = "unknown";
@@ -2909,6 +2929,8 @@ export class BotTaskService {
       let terminalCount = 0;
       let latestTerminalMs = 0;
 
+      const coveredDispatchAgentIds = collectCoveredDispatchAgentIds(visibleRawLinks, dispatchById);
+
       const hydratedLinks: BotTaskLink[] = visibleRawLinks.map((link) => {
         let runtimeStatus: BotTaskLinkRuntimeStatus = "unknown";
         let pendingPermissions = 0;
@@ -3074,8 +3096,11 @@ export class BotTaskService {
         }
 
         const isExecRelation = link.relation === "executes" || link.relation === "delegates";
+        const isShadowedByDispatch =
+          link.kind === "agent" && coveredDispatchAgentIds.has(link.targetId.trim());
         if (
           isExecRelation &&
+          !isShadowedByDispatch &&
           (link.kind === "agent" || link.kind === "dispatch" || link.kind === "delegation")
         ) {
           if (isBotTaskLinkActiveRuntimeStatus(runtimeStatus)) {
@@ -6744,11 +6769,15 @@ export class BotTaskService {
     const parentLinkedTask = parentLinkedTaskId
       ? this.memoryStore.getTask(parentLinkedTaskId)
       : null;
+    const matchingParentLinkedTask =
+      parentThread?.botId && parentLinkedTask && parentLinkedTask.ownerBotId !== parentThread.botId
+        ? null
+        : parentLinkedTask;
 
     const ownerBotId =
       parentThread?.botId ??
-      parentLinkedTask?.ownerBotId ??
       parentAgentDirectTasks.find((t) => isBotTaskActiveStatus(t.status))?.ownerBotId ??
+      matchingParentLinkedTask?.ownerBotId ??
       parentAgentDirectTasks[0]?.ownerBotId ??
       null;
 
@@ -6914,7 +6943,9 @@ export class BotTaskService {
     }
 
     if (!taskRow && ownerBot) {
-      let autoParentTaskId = parentLinkedTask?.taskId ?? null;
+      const sameBotParentLinkedTask =
+        parentLinkedTask && parentLinkedTask.ownerBotId === ownerBot.id ? parentLinkedTask : null;
+      let autoParentTaskId = sameBotParentLinkedTask?.taskId ?? null;
       if (
         autoParentTaskId &&
         this.memoryStore.getTaskDepth(autoParentTaskId) >= BOT_TASK_MAX_TREE_DEPTH
@@ -6931,7 +6962,7 @@ export class BotTaskService {
         ownerBotId: ownerBot.id,
         requesterKind: "bot",
         requesterId: `bot:${ownerBot.id}`,
-        sourceThreadId: parentThread?.threadId ?? parentLinkedTask?.sourceThreadId ?? null,
+        sourceThreadId: parentThread?.threadId ?? sameBotParentLinkedTask?.sourceThreadId ?? null,
         sourceAgentId: parentAgentId,
         autoCreated: true,
         autoCreateSource: "native_create_agent_hook",
