@@ -2685,5 +2685,36 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     if (!noCwdRes.ok) {
       expect(noCwdRes.code).toBe("REPO_SLUG_REQUIRED");
     }
+
+    // Round 3: GITEA_CLI_REPO inherited by `sh -c 'gt pr create'` even when cwd is acme/allowed
+    const allowedRepoDir = path.join(tmpDataDir, "allowed-cwd");
+    fs.mkdirSync(allowedRepoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: allowedRepoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/allowed.git"], {
+      cwd: allowedRepoDir,
+    });
+
+    const shInheritedEnvRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command: "GITEA_CLI_REPO=acme/secret sh -c 'gt pr create'",
+    });
+    expect(shInheritedEnvRes.ok).toBe(false);
+    if (!shInheritedEnvRes.ok) {
+      expect(shInheritedEnvRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(shInheritedEnvRes.message).toContain("acme/secret");
+    }
+
+    // Round 3: `tea` ignores GITEA_CLI_REPO and verifies secret cwd
+    const teaIgnoresEnvRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "GITEA_CLI_REPO=acme/allowed tea pr create -t pwn",
+    });
+    expect(teaIgnoresEnvRes.ok).toBe(false);
+    if (!teaIgnoresEnvRes.ok) {
+      expect(teaIgnoresEnvRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(teaIgnoresEnvRes.message).toContain("acme/secret");
+    }
   });
 });

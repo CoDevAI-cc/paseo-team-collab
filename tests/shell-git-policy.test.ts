@@ -810,4 +810,62 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
       "unclosed quote",
     );
   });
+
+  it("covers Round 3 shell comments and sub-invocation env propagation", () => {
+    // 1. POSIX `#` comments must not desync single quotes across Views 1/2/3
+    const commentBypassRm = "git status # don't\nrm -rf /tmp/nonexistent\n# can't";
+    expect(isStrictlyReadonlyShellCommand(commentBypassRm)).toBe(false);
+
+    const commentBypassPush = "git status # don't\ngit push origin main\n# can't";
+    expect(isStrictlyReadonlyShellCommand(commentBypassPush)).toBe(false);
+    const commentPushWrite = inspectProtectedGitWriteCommand(commentBypassPush);
+    expect(commentPushWrite.isProtected).toBe(true);
+    expect(commentPushWrite.hasGitPush).toBe(true);
+
+    const commentRedirectPush = "echo hi # don't\ngit>/dev/null push origin main";
+    const commentRedirectWrite = inspectProtectedGitWriteCommand(commentRedirectPush);
+    expect(commentRedirectWrite.isProtected).toBe(true);
+    expect(commentRedirectWrite.hasGitPush).toBe(true);
+
+    const unclosedTrailingGt = inspectProtectedGitWriteCommand(
+      "echo $'\\c\\ ; git>/dev/null push origin main",
+    );
+    expect(unclosedTrailingGt.isProtected).toBe(true);
+    expect(unclosedTrailingGt.hasGitPush).toBe(true);
+    expect(unclosedTrailingGt.inlineOverrides.forbiddenConfigOverrides).toContain("unclosed quote");
+
+    expect(parseShellCommand("echo foo#bar").segments[0]?.tokens).toEqual(["echo", "foo#bar"]);
+
+    // 2. Outer GITEA_CLI_REPO propagates into sh -c / bash -c / eval for `gt`
+    for (const cmd of [
+      "GITEA_CLI_REPO=acme/secret sh -c 'gt pr create'",
+      "GITEA_CLI_REPO=acme/secret bash -c 'gt pr create'",
+      "GITEA_CLI_REPO=acme/secret eval 'gt pr create'",
+    ]) {
+      const res = extractGitTargetReposFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug);
+      expect(res.writeRepoSlugs, cmd).toContain("acme/secret");
+      expect(res.hasImplicitWriteTarget, cmd).toBe(false);
+    }
+
+    // `tea` ignores GITEA_CLI_REPO and must fall back to cwd verification
+    const teaIgnoresEnv = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed tea pr create -t pwn",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(teaIgnoresEnv.writeRepoSlugs).toEqual([]);
+    expect(teaIgnoresEnv.hasImplicitWriteTarget).toBe(true);
+
+    // `unset`, empty `GITEA_CLI_REPO=`, `env -u`, and `env -i` invalidate inherited env
+    for (const cmd of [
+      "export GITEA_CLI_REPO=acme/allowed && unset GITEA_CLI_REPO && gt pr create",
+      "export GITEA_CLI_REPO=acme/allowed && GITEA_CLI_REPO= gt pr create",
+      "export GITEA_CLI_REPO=acme/allowed && env -u GITEA_CLI_REPO gt pr create",
+      "export GITEA_CLI_REPO=acme/allowed && env -i gt pr create",
+    ]) {
+      const res = extractGitTargetReposFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug);
+      expect(res.writeRepoSlugs, cmd).toEqual([]);
+      expect(res.hasImplicitWriteTarget, cmd).toBe(true);
+    }
+  });
 });

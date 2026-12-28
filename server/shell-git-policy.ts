@@ -93,7 +93,7 @@ export const SHELL_WRAPPERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh",
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
 const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;
 const SAFE_GIT_BRACE_BODY_RE = /^[a-zA-Z0-9._/:~+-]*$/;
-const SENSITIVE_BIN_IN_RAW_RE = /(?:^|[\s;&|(){}'"`/\\])(git|gt|tea|gh)(?:$|[\s;&|(){}'"`])/gi;
+const SENSITIVE_BIN_IN_RAW_RE = /(?:^|[\s;&|(){}'"`/\\])(git|gt|tea|gh)(?:$|[\s;&|(){}'"`<>])/gi;
 
 const GIT_REMOTE_URL_SUBCOMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
 
@@ -1081,6 +1081,13 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       i += 1;
       continue;
     }
+    if (!hasWord && ch === "#") {
+      // POSIX comment starts only at word start; preserve `\n` as a segment separator.
+      while (i < trimmed.length && trimmed[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
     if (ch === ";" || ch === "\n") {
       flushSeg(ch);
       i += 1;
@@ -1162,7 +1169,49 @@ interface UnwrapPrefixResult {
   skipSegment: boolean;
   usedCommandP: boolean;
   leadingEnvAssignments: string[];
+  clearedEnv: boolean;
+  unsetEnvKeys: string[];
   expandedSegments: ParsedShellSegment[] | null;
+}
+
+interface InheritedEnvState {
+  clearedEnv: boolean;
+  unsetEnvKeys: readonly string[];
+  assignments: readonly string[];
+}
+
+function mergeEnvState(
+  inherited: InheritedEnvState | undefined,
+  unwrapped: UnwrapPrefixResult,
+): InheritedEnvState {
+  let clearedEnv = inherited?.clearedEnv ?? false;
+  let unsetEnvKeys = inherited ? [...inherited.unsetEnvKeys] : [];
+  let assignments = inherited ? [...inherited.assignments] : [];
+
+  if (unwrapped.clearedEnv) {
+    clearedEnv = true;
+    unsetEnvKeys = [];
+    assignments = [];
+  } else if (unwrapped.unsetEnvKeys.length > 0) {
+    for (const key of unwrapped.unsetEnvKeys) {
+      assignments = assignments.filter((a) => !a.startsWith(`${key}=`));
+      if (!unsetEnvKeys.includes(key)) {
+        unsetEnvKeys.push(key);
+      }
+    }
+  }
+
+  for (const a of unwrapped.leadingEnvAssignments) {
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0) {
+      const key = a.slice(0, eqIdx);
+      unsetEnvKeys = unsetEnvKeys.filter((k) => k !== key);
+      assignments = assignments.filter((prev) => !prev.startsWith(`${key}=`));
+    }
+    assignments.push(a);
+  }
+
+  return { clearedEnv, unsetEnvKeys, assignments };
 }
 
 function spliceEnvSplitString(
@@ -1209,12 +1258,43 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
   const seg = sourceSeg.tokens;
   let idx = 0;
   let usedCommandP = false;
+  let clearedEnv = false;
+  const unsetEnvKeys: string[] = [];
   const leadingEnvAssignments: string[] = [];
+
+  const recordAssignment = (assignment: string) => {
+    const eqIdx = assignment.indexOf("=");
+    if (eqIdx > 0) {
+      const key = assignment.slice(0, eqIdx);
+      const unsetIdx = unsetEnvKeys.indexOf(key);
+      if (unsetIdx >= 0) {
+        unsetEnvKeys.splice(unsetIdx, 1);
+      }
+      for (let prevIdx = leadingEnvAssignments.length - 1; prevIdx >= 0; prevIdx -= 1) {
+        if (leadingEnvAssignments[prevIdx]!.startsWith(`${key}=`)) {
+          leadingEnvAssignments.splice(prevIdx, 1);
+        }
+      }
+    }
+    leadingEnvAssignments.push(assignment);
+  };
+
+  const recordUnsetKey = (key: string) => {
+    if (!key) return;
+    for (let prevIdx = leadingEnvAssignments.length - 1; prevIdx >= 0; prevIdx -= 1) {
+      if (leadingEnvAssignments[prevIdx]!.startsWith(`${key}=`)) {
+        leadingEnvAssignments.splice(prevIdx, 1);
+      }
+    }
+    if (!unsetEnvKeys.includes(key)) {
+      unsetEnvKeys.push(key);
+    }
+  };
 
   while (idx < seg.length) {
     const word = seg[idx]!;
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
-      leadingEnvAssignments.push(word);
+      recordAssignment(word);
       idx += 1;
       continue;
     }
@@ -1229,6 +1309,28 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
           idx += 1;
           break;
         }
+        if (tok === "-i" || tok === "--ignore-environment") {
+          clearedEnv = true;
+          unsetEnvKeys.length = 0;
+          leadingEnvAssignments.length = 0;
+          idx += 1;
+          continue;
+        }
+        if ((tok === "-u" || tok === "--unset") && idx + 1 < seg.length) {
+          recordUnsetKey(seg[idx + 1]!);
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("--unset=")) {
+          recordUnsetKey(tok.slice("--unset=".length));
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith("-u") && tok.length > 2) {
+          recordUnsetKey(tok.slice(2));
+          idx += 1;
+          continue;
+        }
         if ((tok === "-S" || tok === "--split-string") && idx + 1 < seg.length) {
           const expanded = spliceEnvSplitString(seg, idx, idx + 2, seg[idx + 1]!, sourceSeg);
           if (expanded) {
@@ -1237,6 +1339,8 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
               skipSegment: false,
               usedCommandP,
               leadingEnvAssignments,
+              clearedEnv,
+              unsetEnvKeys,
               expandedSegments: expanded,
             };
           }
@@ -1251,6 +1355,8 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
               skipSegment: false,
               usedCommandP,
               leadingEnvAssignments,
+              clearedEnv,
+              unsetEnvKeys,
               expandedSegments: expanded,
             };
           }
@@ -1271,6 +1377,8 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
               skipSegment: false,
               usedCommandP,
               leadingEnvAssignments,
+              clearedEnv,
+              unsetEnvKeys,
               expandedSegments: expanded,
             };
           }
@@ -1282,7 +1390,7 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
           continue;
         }
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-          leadingEnvAssignments.push(tok);
+          recordAssignment(tok);
           idx += 1;
           continue;
         }
@@ -1417,6 +1525,8 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
           skipSegment: true,
           usedCommandP,
           leadingEnvAssignments,
+          clearedEnv,
+          unsetEnvKeys,
           expandedSegments: null,
         };
       }
@@ -1431,6 +1541,8 @@ function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult 
     skipSegment: false,
     usedCommandP,
     leadingEnvAssignments,
+    clearedEnv,
+    unsetEnvKeys,
     expandedSegments: null,
   };
 }
@@ -1442,6 +1554,8 @@ interface LeafShellInvocation {
   args: readonly string[];
   currentDir: string | null;
   leadingEnvAssignments: readonly string[];
+  clearedEnv: boolean;
+  unsetEnvKeys: readonly string[];
   usedCommandP: boolean;
   hasUndecodableEscape: boolean;
 }
@@ -1453,13 +1567,21 @@ function collectExpandedInvocations(
   depth: number,
   maxDepth: number,
   out: LeafShellInvocation[],
+  inheritedEnv?: InheritedEnvState,
 ): void {
   if (depth > maxDepth) {
     return;
   }
 
   for (const sub of parsed.subshells) {
-    collectExpandedInvocations(parseShellCommand(sub), baseCwd, depth + 1, maxDepth, out);
+    collectExpandedInvocations(
+      parseShellCommand(sub),
+      baseCwd,
+      depth + 1,
+      maxDepth,
+      out,
+      inheritedEnv,
+    );
   }
 
   let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
@@ -1474,15 +1596,22 @@ function collectExpandedInvocations(
       }
       return;
     }
+    const effectiveEnv = mergeEnvState(inheritedEnv, unwrapped);
     if (unwrapped.skipSegment || unwrapped.nextIdx >= parsedSeg.tokens.length) {
-      if (unwrapped.leadingEnvAssignments.length > 0) {
+      if (
+        effectiveEnv.assignments.length > 0 ||
+        effectiveEnv.clearedEnv ||
+        effectiveEnv.unsetEnvKeys.length > 0
+      ) {
         out.push({
           rawSegment: parsedSeg.tokens,
           rawCmd: "",
           bin: "",
           args: [],
           currentDir,
-          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          leadingEnvAssignments: effectiveEnv.assignments,
+          clearedEnv: effectiveEnv.clearedEnv,
+          unsetEnvKeys: effectiveEnv.unsetEnvKeys,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1500,14 +1629,20 @@ function collectExpandedInvocations(
       if (target && target !== "-") {
         currentDir = resolveDir(currentDir, target);
       }
-      if (unwrapped.leadingEnvAssignments.length > 0) {
+      if (
+        effectiveEnv.assignments.length > 0 ||
+        effectiveEnv.clearedEnv ||
+        effectiveEnv.unsetEnvKeys.length > 0
+      ) {
         out.push({
           rawSegment: parsedSeg.tokens,
           rawCmd,
           bin,
           args,
           currentDir,
-          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          leadingEnvAssignments: effectiveEnv.assignments,
+          clearedEnv: effectiveEnv.clearedEnv,
+          unsetEnvKeys: effectiveEnv.unsetEnvKeys,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1524,16 +1659,23 @@ function collectExpandedInvocations(
           segDepth + 1,
           maxDepth,
           out,
+          effectiveEnv,
         );
       }
-      if (unwrapped.leadingEnvAssignments.length > 0) {
+      if (
+        effectiveEnv.assignments.length > 0 ||
+        effectiveEnv.clearedEnv ||
+        effectiveEnv.unsetEnvKeys.length > 0
+      ) {
         out.push({
           rawSegment: parsedSeg.tokens,
           rawCmd,
           bin,
           args: [],
           currentDir,
-          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          leadingEnvAssignments: effectiveEnv.assignments,
+          clearedEnv: effectiveEnv.clearedEnv,
+          unsetEnvKeys: effectiveEnv.unsetEnvKeys,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1556,18 +1698,25 @@ function collectExpandedInvocations(
             segDepth + 1,
             maxDepth,
             out,
+            effectiveEnv,
           );
           break;
         }
       }
-      if (unwrapped.leadingEnvAssignments.length > 0) {
+      if (
+        effectiveEnv.assignments.length > 0 ||
+        effectiveEnv.clearedEnv ||
+        effectiveEnv.unsetEnvKeys.length > 0
+      ) {
         out.push({
           rawSegment: parsedSeg.tokens,
           rawCmd,
           bin,
           args: [],
           currentDir,
-          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          leadingEnvAssignments: effectiveEnv.assignments,
+          clearedEnv: effectiveEnv.clearedEnv,
+          unsetEnvKeys: effectiveEnv.unsetEnvKeys,
           usedCommandP: unwrapped.usedCommandP,
           hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
         });
@@ -1581,7 +1730,9 @@ function collectExpandedInvocations(
       bin,
       args,
       currentDir,
-      leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+      leadingEnvAssignments: effectiveEnv.assignments,
+      clearedEnv: effectiveEnv.clearedEnv,
+      unsetEnvKeys: effectiveEnv.unsetEnvKeys,
       usedCommandP: unwrapped.usedCommandP,
       hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
     });
@@ -2687,28 +2838,50 @@ function extractTargetsFromParsed(
 
   for (const inv of invocations) {
     // Only inspect leading env assignments (or `export`) so commit messages are never scanned.
+    let hasExplicitRepoOverride = inv.clearedEnv || inv.unsetEnvKeys.includes("GITEA_CLI_REPO");
     let invocationEnvRepoSlug: string | null = null;
     for (const tok of inv.leadingEnvAssignments) {
+      if (!tok.startsWith("GITEA_CLI_REPO=")) {
+        continue;
+      }
+      hasExplicitRepoOverride = true;
       const envRepo = extractEnvRepoAssignment(tok);
       if (envRepo) {
         const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
-        if (slug) {
-          invocationEnvRepoSlug = slug;
+        invocationEnvRepoSlug = slug;
+        if (slug && inv.bin !== "tea") {
           latestEnvRepoSlug = slug;
         }
+      } else {
+        // Explicit empty `GITEA_CLI_REPO=` clears inherited value.
+        invocationEnvRepoSlug = null;
       }
     }
-    const effectiveEnvRepoSlug = invocationEnvRepoSlug ?? exportedEnvRepoSlug;
+    const effectiveEnvRepoSlug = hasExplicitRepoOverride
+      ? invocationEnvRepoSlug
+      : exportedEnvRepoSlug;
+
+    if (inv.bin === "unset") {
+      if (inv.args.includes("GITEA_CLI_REPO")) {
+        exportedEnvRepoSlug = null;
+        latestEnvRepoSlug = null;
+      }
+      continue;
+    }
 
     if (inv.bin === "export") {
       for (const a of inv.args) {
+        if (!a.startsWith("GITEA_CLI_REPO=")) {
+          continue;
+        }
         const envRepo = extractEnvRepoAssignment(a);
         if (envRepo) {
           const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
-          if (slug) {
-            exportedEnvRepoSlug = slug;
-            latestEnvRepoSlug = slug;
-          }
+          exportedEnvRepoSlug = slug;
+          latestEnvRepoSlug = slug;
+        } else {
+          exportedEnvRepoSlug = null;
+          latestEnvRepoSlug = null;
         }
       }
       continue;
@@ -2773,7 +2946,9 @@ function extractTargetsFromParsed(
         }
       }
       if (forge.isWrite) {
-        const resolvedWriteSlug = invocationRepoSlug ?? effectiveEnvRepoSlug;
+        // Only `gt` reads `GITEA_CLI_REPO`; `tea` ignores it and falls back to cwd.
+        const envFallback = inv.bin === "gt" ? effectiveEnvRepoSlug : null;
+        const resolvedWriteSlug = invocationRepoSlug ?? envFallback;
         if (resolvedWriteSlug) {
           pushUnique(writeRepoSlugs, resolvedWriteSlug);
         } else {
