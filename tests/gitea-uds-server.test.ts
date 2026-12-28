@@ -2716,5 +2716,40 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
       expect(teaIgnoresEnvRes.code).toBe("REPO_SCOPE_DENIED");
       expect(teaIgnoresEnvRes.message).toContain("acme/secret");
     }
+
+    // Round 4: inner export override, no reverse export leak, and `env -`
+    const innerExportRes = await verifier({
+      ...baseCtx,
+      cwd: allowedRepoDir,
+      command:
+        "GITEA_CLI_REPO=acme/allowed sh -c 'export GITEA_CLI_REPO=acme/secret && gt pr create'",
+    });
+    expect(innerExportRes.ok).toBe(false);
+    if (!innerExportRes.ok) {
+      expect(innerExportRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(innerExportRes.message).toContain("acme/secret");
+    }
+
+    const noReverseLeakRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "sh -c 'export GITEA_CLI_REPO=acme/allowed' && gt pr create",
+    });
+    expect(noReverseLeakRes.ok).toBe(false);
+    if (!noReverseLeakRes.ok) {
+      expect(noReverseLeakRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(noReverseLeakRes.message).toContain("acme/secret");
+    }
+
+    const envDashRes = await verifier({
+      ...baseCtx,
+      cwd: secretRepoDir,
+      command: "export GITEA_CLI_REPO=acme/allowed && env - gt pr create",
+    });
+    expect(envDashRes.ok).toBe(false);
+    if (!envDashRes.ok) {
+      expect(envDashRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(envDashRes.message).toContain("acme/secret");
+    }
   });
 });

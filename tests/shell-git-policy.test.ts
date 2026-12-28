@@ -868,4 +868,104 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
       expect(res.hasImplicitWriteTarget, cmd).toBe(true);
     }
   });
+
+  it("covers Round 4 lexical env scoping, quote/comment-aware subshells, and env short-flag bundles", () => {
+    // 1. Lexical env scoping inside sh -c / subshell (no outer override, no reverse export leak)
+    const innerExportOverride = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed sh -c 'export GITEA_CLI_REPO=acme/secret && gt pr create'",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(innerExportOverride.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(innerExportOverride.hasImplicitWriteTarget).toBe(false);
+
+    const innerUnset = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed sh -c 'unset GITEA_CLI_REPO && gt pr create'",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(innerUnset.writeRepoSlugs).toEqual([]);
+    expect(innerUnset.hasImplicitWriteTarget).toBe(true);
+
+    const innerBareReassign = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed sh -c 'GITEA_CLI_REPO=acme/secret; gt pr create'",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(innerBareReassign.writeRepoSlugs).toEqual(["acme/secret"]);
+    expect(innerBareReassign.hasImplicitWriteTarget).toBe(false);
+
+    const innerBareClear = extractGitTargetReposFromCommand(
+      "GITEA_CLI_REPO=acme/allowed sh -c 'GITEA_CLI_REPO=; gt pr create'",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(innerBareClear.writeRepoSlugs).toEqual([]);
+    expect(innerBareClear.hasImplicitWriteTarget).toBe(true);
+
+    const noReverseExportLeak = extractGitTargetReposFromCommand(
+      "sh -c 'export GITEA_CLI_REPO=acme/allowed' && gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(noReverseExportLeak.writeRepoSlugs).toEqual([]);
+    expect(noReverseExportLeak.hasImplicitWriteTarget).toBe(true);
+
+    // View 1 still catches outer forbidden env vars on sh -c wrapper
+    const outerEnvOnSh = inspectProtectedGitWriteCommand(
+      "GIT_CONFIG_GLOBAL=/tmp/evil sh -c 'git commit'",
+    );
+    expect(outerEnvOnSh.isProtected).toBe(true);
+    expect(outerEnvOnSh.hasGitCommit).toBe(true);
+    expect(outerEnvOnSh.inlineOverrides.forbiddenConfigEnvVars).toContain("GIT_CONFIG_GLOBAL");
+
+    // 2. Quote- and comment-aware `readBalancedSubshell`
+    const commentParenPush = "echo $( # )'\ngit push origin main\n# '\n)";
+    const cpw = inspectProtectedGitWriteCommand(commentParenPush);
+    expect(cpw.isProtected).toBe(true);
+    expect(cpw.hasGitPush).toBe(true);
+    expect(
+      extractGitTargetReposFromCommand(commentParenPush, TARGET_HOST, normalizeAndValidateRepoSlug)
+        .hasImplicitWriteTarget,
+    ).toBe(true);
+
+    const quotedParenPush = "echo $( echo ')' && git push origin main )";
+    const qpw = inspectProtectedGitWriteCommand(quotedParenPush);
+    expect(qpw.isProtected).toBe(true);
+    expect(qpw.hasGitPush).toBe(true);
+
+    const commentParenGt = "echo $( # )'\ngt pr create -R acme/secret\n# '\n)";
+    const cpg = inspectProtectedGitWriteCommand(commentParenGt);
+    expect(cpg.isProtected).toBe(true);
+    expect(cpg.hasGtWrite).toBe(true);
+    expect(
+      extractGitTargetReposFromCommand(commentParenGt, TARGET_HOST, normalizeAndValidateRepoSlug)
+        .writeRepoSlugs,
+    ).toEqual(["acme/secret"]);
+
+    // 3. POSIX `env -` and bundled short flags (`env -iu`, `env -iS`)
+    const envDash = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/allowed && env - gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(envDash.writeRepoSlugs).toEqual([]);
+    expect(envDash.hasImplicitWriteTarget).toBe(true);
+
+    const envIuPush = inspectProtectedGitWriteCommand("env -iu FOO git push origin main");
+    expect(envIuPush.isProtected).toBe(true);
+    expect(envIuPush.hasGitPush).toBe(true);
+
+    const envISPush = inspectProtectedGitWriteCommand('env -iS "git push origin main"');
+    expect(envISPush.isProtected).toBe(true);
+    expect(envISPush.hasGitPush).toBe(true);
+
+    const envIuGiteaRepo = extractGitTargetReposFromCommand(
+      "export GITEA_CLI_REPO=acme/allowed && env -iu GITEA_CLI_REPO gt pr create",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(envIuGiteaRepo.writeRepoSlugs).toEqual([]);
+    expect(envIuGiteaRepo.hasImplicitWriteTarget).toBe(true);
+  });
 });
