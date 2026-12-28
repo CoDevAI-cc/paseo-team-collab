@@ -1,0 +1,475 @@
+// @vitest-environment node
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { listLiveAgentsForSweep } from "../server/bot-sweep-helpers.js";
+import {
+  DEFAULT_HOST_SNAPSHOT_TTL_MS,
+  HOST_LIST_MAX_PAGE_LIMIT,
+  HostSnapshotService,
+  normalizeHostAgentEntry,
+  normalizeHostPageInfo,
+  paginateHostList,
+  toActiveAgentSnapshot,
+  toLiveAgentMeta,
+  toLiveAgentState,
+  toSweepLiveAgentInfo,
+} from "../server/host-snapshot-service.js";
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function walkTypeScriptFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkTypeScriptFiles(full));
+    } else if (entry.isFile() && /\.(?:ts|tsx|mts|cts)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+describe("normalizeHostPageInfo", () => {
+  it("normalizes hasMore/nextCursor, hasNextPage/endCursor, and mixed shapes", () => {
+    expect(normalizeHostPageInfo({ hasMore: true, nextCursor: "c1" })).toEqual({
+      hasMore: true,
+      nextCursor: "c1",
+    });
+    expect(normalizeHostPageInfo({ hasNextPage: true, endCursor: "c2" })).toEqual({
+      hasMore: true,
+      nextCursor: "c2",
+    });
+    expect(normalizeHostPageInfo({ hasMore: true, endCursor: "c3" })).toEqual({
+      hasMore: true,
+      nextCursor: "c3",
+    });
+    expect(normalizeHostPageInfo({ hasNextPage: true, nextCursor: "c4" })).toEqual({
+      hasMore: true,
+      nextCursor: "c4",
+    });
+    expect(normalizeHostPageInfo({ hasMore: false, hasNextPage: true, endCursor: "c5" })).toEqual({
+      hasMore: true,
+      nextCursor: "c5",
+    });
+    expect(normalizeHostPageInfo({ hasMore: true, nextCursor: "   " })).toEqual({
+      hasMore: false,
+      nextCursor: null,
+    });
+    expect(normalizeHostPageInfo(null)).toEqual({
+      hasMore: false,
+      nextCursor: null,
+    });
+  });
+});
+
+describe("paginateHostList", () => {
+  it("follows mixed pagination cursors and clamps pageLimit to [1, 200]", async () => {
+    const seenPages: Array<{ limit: number; cursor?: string }> = [];
+    const res = await paginateHostList<{ id: string }>({
+      pageLimit: 999,
+      fetchPage: async (page) => {
+        seenPages.push(page);
+        if (!page.cursor) {
+          return {
+            entries: [{ id: "a" }],
+            pageInfo: { hasMore: true, nextCursor: "c1" },
+          };
+        }
+        if (page.cursor === "c1") {
+          return {
+            entries: [{ id: "b" }],
+            pageInfo: { hasNextPage: true, endCursor: "c2" },
+          };
+        }
+        return {
+          entries: [{ id: "c" }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+    });
+
+    expect(seenPages).toEqual([
+      { limit: HOST_LIST_MAX_PAGE_LIMIT },
+      { limit: HOST_LIST_MAX_PAGE_LIMIT, cursor: "c1" },
+      { limit: HOST_LIST_MAX_PAGE_LIMIT, cursor: "c2" },
+    ]);
+    expect(res).toEqual({
+      entries: [{ id: "a" }, { id: "b" }, { id: "c" }],
+      complete: true,
+      pagesFetched: 3,
+      truncatedReason: "none",
+    });
+
+    const lowLimitPages: number[] = [];
+    await paginateHostList({
+      pageLimit: 0,
+      fetchPage: async (page) => {
+        lowLimitPages.push(page.limit);
+        return { entries: [], pageInfo: { hasMore: false } };
+      },
+    });
+    expect(lowLimitPages).toEqual([1]);
+  });
+
+  it("stops on self-loop (A -> A) and multi-step cursor cycle (A -> B -> A)", async () => {
+    const selfLoop = await paginateHostList<{ id: string }>({
+      fetchPage: async (page) => ({
+        entries: [{ id: page.cursor ?? "root" }],
+        pageInfo: { hasMore: true, nextCursor: "A" },
+      }),
+    });
+    expect(selfLoop.complete).toBe(false);
+    expect(selfLoop.truncatedReason).toBe("cursor_cycle");
+    expect(selfLoop.pagesFetched).toBe(2);
+
+    const multiStep = await paginateHostList<{ id: string }>({
+      fetchPage: async (page) => {
+        if (!page.cursor) {
+          return { entries: [{ id: "0" }], pageInfo: { hasMore: true, nextCursor: "A" } };
+        }
+        if (page.cursor === "A") {
+          return { entries: [{ id: "1" }], pageInfo: { hasNextPage: true, endCursor: "B" } };
+        }
+        return { entries: [{ id: "2" }], pageInfo: { hasMore: true, endCursor: "A" } };
+      },
+    });
+    expect(multiStep.complete).toBe(false);
+    expect(multiStep.truncatedReason).toBe("cursor_cycle");
+    expect(multiStep.pagesFetched).toBe(3);
+  });
+
+  it("marks complete: false with max_pages when hitting maxPages cap", async () => {
+    const res = await paginateHostList<{ id: string }>({
+      maxPages: 3,
+      fetchPage: async (page) => ({
+        entries: [{ id: page.cursor ?? "p0" }],
+        pageInfo: { hasMore: true, nextCursor: `c_${page.cursor ?? "0"}` },
+      }),
+    });
+    expect(res.complete).toBe(false);
+    expect(res.truncatedReason).toBe("max_pages");
+    expect(res.pagesFetched).toBe(3);
+  });
+
+  it("supports earlyStop without fetching subsequent pages", async () => {
+    const fetchPage = vi.fn(async (page: { limit: number; cursor?: string }) => ({
+      entries: [{ id: page.cursor ? "target" : "other" }],
+      pageInfo: { hasMore: true, nextCursor: "c1" },
+    }));
+    const res = await paginateHostList<{ id: string }>({
+      fetchPage,
+      earlyStop: (collected) => collected.some((x) => x.id === "target"),
+    });
+    expect(res.complete).toBe(false);
+    expect(res.truncatedReason).toBe("early_stop");
+    expect(res.pagesFetched).toBe(2);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports last_wins, first_wins, and none dedupe policies", async () => {
+    const pages = [
+      {
+        entries: [
+          { id: "x", v: 1 },
+          { id: "y", v: 1 },
+        ],
+        pageInfo: { hasMore: true, nextCursor: "c1" },
+      },
+      { entries: [{ id: "x", v: 2 }], pageInfo: { hasMore: false } },
+    ];
+    const run = (dedupePolicy: "last_wins" | "first_wins" | "none") => {
+      let idx = 0;
+      return paginateHostList<{ id: string; v: number }>({
+        getKey: (e) => e.id,
+        dedupePolicy,
+        fetchPage: async () => pages[idx++]!,
+      });
+    };
+    expect((await run("last_wins")).entries).toEqual([
+      { id: "x", v: 2 },
+      { id: "y", v: 1 },
+    ]);
+    expect((await run("first_wins")).entries).toEqual([
+      { id: "x", v: 1 },
+      { id: "y", v: 1 },
+    ]);
+    expect((await run("none")).entries).toEqual([
+      { id: "x", v: 1 },
+      { id: "y", v: 1 },
+      { id: "x", v: 2 },
+    ]);
+  });
+});
+
+describe("HostSnapshotService", () => {
+  it("coalesces concurrent calls into 1 agents.list call, enforces 2s TTL, and increments version", async () => {
+    let clock = 1_000;
+    const deferred = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const listMock = vi.fn(() => deferred.promise);
+    const paseo = { agents: { list: listMock } } as never;
+    const svc = new HostSnapshotService({ ttlMs: DEFAULT_HOST_SNAPSHOT_TTL_MS, now: () => clock });
+
+    // Simulate concurrent callers: bots.list / tasks_list / brain_read / graph
+    const p1 = svc.getLiveAgentsSnapshot(paseo);
+    const p2 = svc.getLiveAgentsSnapshot(paseo);
+    const p3 = svc.getLiveAgentsSnapshot(paseo);
+    const p4 = svc.getLiveAgentsSnapshot(paseo);
+
+    expect(listMock).toHaveBeenCalledTimes(1);
+    expect(listMock).toHaveBeenCalledWith({
+      includeBackground: true,
+      page: { limit: HOST_LIST_MAX_PAGE_LIMIT },
+    });
+
+    deferred.resolve({
+      entries: [{ id: "ag_1", status: "running", background: true }],
+      pageInfo: { hasMore: false },
+    });
+    const [s1, s2, s3, s4] = await Promise.all([p1, p2, p3, p4]);
+    expect(s1?.version).toBe(1);
+    expect(s2).toBe(s1);
+    expect(s3).toBe(s1);
+    expect(s4).toBe(s1);
+
+    // Within 2s TTL -> cache hit
+    clock = 2_999;
+    const sHit = await svc.getLiveAgentsSnapshot(paseo);
+    expect(sHit).toBe(s1);
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    // At 2s TTL expiry -> fresh fetch with version incremented
+    clock = 3_000;
+    listMock.mockImplementationOnce(async () => ({
+      entries: [{ id: "ag_1", status: "idle", background: false }],
+      pageInfo: { hasMore: false },
+    }));
+    const sExpired = await svc.getLiveAgentsSnapshot(paseo);
+    expect(listMock).toHaveBeenCalledTimes(2);
+    expect(sExpired?.version).toBe(2);
+    expect(sExpired?.byId.get("ag_1")?.status).toBe("idle");
+  });
+
+  it("isolates includeArchived cache from active snapshot", async () => {
+    const listMock = vi.fn(async (req: { includeArchived?: boolean }) => ({
+      entries: req.includeArchived
+        ? [
+            { id: "ag_live", status: "idle" },
+            { id: "ag_arch", status: "closed", archivedAt: "2026-01-01T00:00:00.000Z" },
+          ]
+        : [{ id: "ag_live", status: "idle" }],
+      pageInfo: { hasMore: false },
+    }));
+    const paseo = { agents: { list: listMock } } as never;
+    const svc = new HostSnapshotService({ now: () => 5_000 });
+
+    const active = await svc.getLiveAgentsSnapshot(paseo);
+    const withArchived = await svc.getLiveAgentsSnapshot(paseo, { includeArchived: true });
+    const activeAgain = await svc.getLiveAgentsSnapshot(paseo);
+
+    expect(listMock).toHaveBeenCalledTimes(2);
+    expect(active?.byId.has("ag_arch")).toBe(false);
+    expect(withArchived?.byId.has("ag_arch")).toBe(true);
+    expect(activeAgain).toBe(active);
+  });
+
+  it("guards against generation races on invalidateAgents/invalidateWorkspaces/dispose", async () => {
+    const deferred = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const listAgents = vi.fn(() => deferred.promise);
+    const listWorkspaces = vi.fn(async () => ({
+      entries: [{ id: "ws_1", name: "Acme" }],
+      pageInfo: { hasMore: false },
+    }));
+    const paseo = { agents: { list: listAgents }, workspaces: { list: listWorkspaces } } as never;
+    const svc = new HostSnapshotService({ now: () => 10_000 });
+
+    // Load workspaces first
+    const wsSnap = await svc.getWorkspacesSnapshot(paseo);
+    expect(wsSnap?.entries).toHaveLength(1);
+
+    // Start in-flight agents fetch, then invalidate agents only
+    const stalePromise = svc.getLiveAgentsSnapshot(paseo);
+    svc.invalidateAgents();
+    // Workspaces cache must remain intact
+    const wsHit = await svc.getWorkspacesSnapshot(paseo);
+    expect(wsHit).toBe(wsSnap);
+    expect(listWorkspaces).toHaveBeenCalledTimes(1);
+
+    deferred.resolve({
+      entries: [{ id: "ag_stale", status: "running" }],
+      pageInfo: { hasMore: false },
+    });
+    await stalePromise;
+
+    // Next call must NOT see stale writeback
+    listAgents.mockImplementationOnce(async () => ({
+      entries: [{ id: "ag_fresh", status: "idle" }],
+      pageInfo: { hasMore: false },
+    }));
+    const freshSnap = await svc.getLiveAgentsSnapshot(paseo);
+    expect(listAgents).toHaveBeenCalledTimes(2);
+    expect(freshSnap?.byId.has("ag_stale")).toBe(false);
+    expect(freshSnap?.byId.has("ag_fresh")).toBe(true);
+
+    // invalidateWorkspaces clears workspaces only
+    svc.invalidateWorkspaces();
+    await svc.getWorkspacesSnapshot(paseo);
+    expect(listWorkspaces).toHaveBeenCalledTimes(2);
+    expect(await svc.getLiveAgentsSnapshot(paseo)).toBe(freshSnap);
+
+    // dispose returns null and prevents further fetches
+    svc.dispose();
+    expect(await svc.getLiveAgentsSnapshot(paseo)).toBeNull();
+    expect(await svc.getWorkspacesSnapshot(paseo)).toBeNull();
+  });
+
+  it("never negative-caches errors and honors throwOnError per caller", async () => {
+    const deferred = createDeferred<{ entries: unknown[]; pageInfo: { hasMore: boolean } }>();
+    const listMock = vi.fn(() => deferred.promise);
+    const paseo = { agents: { list: listMock } } as never;
+    const svc = new HostSnapshotService({ now: () => 20_000 });
+
+    const silentPromise = svc.getLiveAgentsSnapshot(paseo);
+    const strictPromise = svc.getLiveAgentsSnapshot(paseo, { throwOnError: true });
+    deferred.reject(new Error("boom"));
+
+    expect(await silentPromise).toBeNull();
+    await expect(strictPromise).rejects.toThrow("boom");
+
+    // Next call immediately retries (no negative cache, inFlight released)
+    listMock.mockImplementationOnce(async () => ({
+      entries: [{ id: "ag_ok", status: "idle" }],
+      pageInfo: { hasMore: false },
+    }));
+    const recovered = await svc.getLiveAgentsSnapshot(paseo);
+    expect(listMock).toHaveBeenCalledTimes(2);
+    expect(recovered?.byId.has("ag_ok")).toBe(true);
+  });
+
+  it("projects normalized agents cleanly into all 4 domain views", () => {
+    const normalized = normalizeHostAgentEntry({
+      agent: {
+        id: "ag_42",
+        title: "  Worker  ",
+        status: "Running",
+        workspaceId: "ws_1",
+        cwd: "/tmp/repo",
+        background: false,
+        labels: { "paseo.parent-agent-id": "ag_parent", extra: 123 },
+        metadata: { "team-collab.task-id": "tsk_0123456789abcdef" },
+        updatedAt: "2026-12-28T10:00:00.000Z",
+        lastActivityAt: "2026-12-28T09:59:00.000Z",
+        runtimeInfo: { provider: "codex", model: "gpt-5", modeId: "code" },
+        availableModes: [{ id: "code" }, "plan"],
+        pendingPermissions: [{ id: "p1", kind: "other", name: "bash" }],
+        waitingOn: 2,
+        localWaitingOn: 1,
+        backgroundWork: { count: 3 },
+      },
+    })!;
+
+    expect(toLiveAgentMeta(normalized)).toMatchObject({
+      id: "ag_42",
+      title: "Worker",
+      lastActivityAt: "2026-12-28T10:00:00.000Z",
+      parentAgentId: "ag_parent",
+      pendingPermissions: 1,
+      waitingOn: 2,
+      localWaitingOn: 1,
+      backgroundWorkCount: 3,
+      metadataTaskId: "tsk_0123456789abcdef",
+    });
+    expect(toLiveAgentState(normalized)).toMatchObject({
+      title: "Worker",
+      status: "Running",
+      provider: "codex",
+      model: "gpt-5",
+      currentModeId: "code",
+      availableModeIds: ["code", "plan"],
+      parentAgentId: "ag_parent",
+      backgroundWorkCount: 3,
+    });
+    expect(toSweepLiveAgentInfo(normalized)).toEqual({
+      id: "ag_42",
+      parentAgentId: "ag_parent",
+      status: "running",
+      archivedAt: null,
+      lastActivityAt: "2026-12-28T09:59:00.000Z",
+      pendingPermissions: 1,
+      waitingOn: 2,
+      localWaitingOn: 1,
+    });
+    expect(toActiveAgentSnapshot(normalized)).toMatchObject({
+      id: "ag_42",
+      title: "  Worker  ",
+      labels: { "paseo.parent-agent-id": "ag_parent" },
+      lastActivityAt: "2026-12-28T09:59:00.000Z",
+      parentAgentId: "ag_parent",
+    });
+  });
+
+  it("listLiveAgentsForSweep fails closed (returns null) when snapshot is incomplete", async () => {
+    const svc = new HostSnapshotService();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const loopingPaseo = {
+        agents: {
+          list: async () => ({
+            entries: [{ id: "ag_1", status: "running" }],
+            pageInfo: { hasMore: true, nextCursor: "loop" },
+          }),
+        },
+      } as never;
+      expect(await listLiveAgentsForSweep(loopingPaseo, "Test sweep", svc)).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("Static guard: no unmigrated Paseo list pagination loops", () => {
+  it("forbids direct workspaces.list / agents.list calls outside host-snapshot-service.ts (and Lane A allowlist)", () => {
+    const repoRoot = process.cwd();
+    const files = [
+      path.join(repoRoot, "index.server.ts"),
+      ...walkTypeScriptFiles(path.join(repoRoot, "server")),
+    ];
+    // Temporary allowlist: server/attribution-guard.ts is owned by Lane A and will be migrated after merge.
+    const allowlist = new Set(["server/host-snapshot-service.ts", "server/attribution-guard.ts"]);
+    const offenders: string[] = [];
+    const callPattern = /\b(?:workspaces|agents)\.list\s*!?\s*\(/g;
+
+    for (const file of files) {
+      const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
+      if (allowlist.has(rel)) continue;
+      const stripped = stripComments(fs.readFileSync(file, "utf8"));
+      if (callPattern.test(stripped)) {
+        offenders.push(rel);
+      }
+      callPattern.lastIndex = 0;
+    }
+
+    expect(offenders).toEqual([]);
+  });
+
+  it("forbids touching providers.snapshot() in server/host-snapshot-service.ts", () => {
+    const source = fs.readFileSync(
+      path.join(process.cwd(), "server/host-snapshot-service.ts"),
+      "utf8",
+    );
+    expect(stripComments(source)).not.toMatch(/providers\s*\.\s*snapshot\s*\(/);
+  });
+});

@@ -1614,13 +1614,10 @@ describe("server workspace pagination across >200 daemon entries", () => {
     ]);
     expect(usageOut.totals.commitCount).toBe(1);
 
-    // 2. teamCollabSidebarSnapshotRpc fetches all 205 deduplicated workspaces across pages
+    // 2. teamCollabSidebarSnapshotRpc reuses the shared 2s HostSnapshotService cache populated above
     recordedListOptions.length = 0;
     const snapOut = await callRpc(teamCollabSidebarSnapshotRpc, undefined);
-    expect(recordedListOptions).toEqual([
-      { page: { limit: 200 } },
-      { page: { limit: 200, cursor: "cur_page_2" } },
-    ]);
+    expect(recordedListOptions).toEqual([]);
     expect(snapOut.workspaceGuards).toHaveLength(205);
     expect(snapOut.workspaceGuards.some((g) => g.workspaceId === "ws_p2_git")).toBe(true);
 

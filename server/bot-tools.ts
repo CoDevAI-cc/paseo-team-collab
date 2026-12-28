@@ -86,6 +86,7 @@ import {
   type BotStore,
 } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
+import { HostSnapshotService } from "./host-snapshot-service.js";
 import {
   appendToolCallBudgetSystemPrompt,
   clearDispatchToolCallBudget,
@@ -129,6 +130,7 @@ export interface BotBuiltinToolsOptions {
   botStore?: BotStore;
   memoryStore?: BotMemoryStore;
   botTaskService?: BotTaskService;
+  hostSnapshotService?: HostSnapshotService;
   usageLedger?: UsageLedger;
   triageMonitor?: TriageMonitor;
   attributionGuard?: AttributionGuard;
@@ -920,6 +922,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     botStore,
     memoryStore,
     botTaskService,
+    hostSnapshotService,
     usageLedger,
     triageMonitor,
     attributionGuard,
@@ -940,6 +943,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     getHostModelRoutingSettings,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
+  const activeSnapshotService = hostSnapshotService ?? new HostSnapshotService();
   const providerModeCapsReader = createProviderModeCapabilitiesReader();
   const enabledGroups = new Set(bot.enabledBuiltinToolGroups);
   const tools: AgentToolDefinition[] = [];
@@ -1692,55 +1696,45 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           cwd: string | null;
           ownerId: string | null;
         }> = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 20 && collected.length < limit; page += 1) {
-          const res = await context.paseo.workspaces.list(
-            cursor ? { page: { limit: 200, cursor } } : { page: { limit: 200 } },
-          );
-          for (const raw of res.entries ?? []) {
-            const ws = raw as unknown as {
-              id: string;
-              name?: string | null;
-              title?: string | null;
-              projectId?: string | null;
-              projectName?: string | null;
-              branch?: string | null;
-              workspaceDirectory?: string | null;
-              projectRootPath?: string | null;
-              cwd?: string | null;
-              background?: boolean;
-              archivingAt?: string | null;
-              metadata?: unknown;
-            };
-            if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) {
-              continue;
-            }
-            if (
-              !isProjectAllowedByGuardrails(liveBot.guardrails, getWorkspaceProjectCandidates(ws))
-            ) {
-              continue;
-            }
-            const owner = parseWorkspaceOwnerMetadata(ws.metadata);
-            collected.push({
-              id: ws.id,
-              name: ws.name ?? ws.title ?? null,
-              projectId: ws.projectId ?? null,
-              projectName: ws.projectName ?? null,
-              branch: ws.branch ?? null,
-              cwd: ws.workspaceDirectory ?? ws.projectRootPath ?? ws.cwd ?? null,
-              ownerId: owner?.id ?? null,
-            });
-            if (collected.length >= limit) {
-              break;
-            }
+        const snapshot = await activeSnapshotService.getWorkspacesSnapshot(context.paseo, {
+          throwOnError: true,
+        });
+        for (const raw of snapshot?.entries ?? []) {
+          const ws = raw as unknown as {
+            id: string;
+            name?: string | null;
+            title?: string | null;
+            projectId?: string | null;
+            projectName?: string | null;
+            branch?: string | null;
+            workspaceDirectory?: string | null;
+            projectRootPath?: string | null;
+            cwd?: string | null;
+            background?: boolean;
+            archivingAt?: string | null;
+            metadata?: unknown;
+          };
+          if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) {
+            continue;
           }
-          const pageInfo = res.pageInfo as
-            | { hasNextPage?: boolean; endCursor?: string | null }
-            | undefined;
-          if (!pageInfo?.hasNextPage || !pageInfo.endCursor) {
+          if (
+            !isProjectAllowedByGuardrails(liveBot.guardrails, getWorkspaceProjectCandidates(ws))
+          ) {
+            continue;
+          }
+          const owner = parseWorkspaceOwnerMetadata(ws.metadata);
+          collected.push({
+            id: ws.id,
+            name: ws.name ?? ws.title ?? null,
+            projectId: ws.projectId ?? null,
+            projectName: ws.projectName ?? null,
+            branch: ws.branch ?? null,
+            cwd: ws.workspaceDirectory ?? ws.projectRootPath ?? ws.cwd ?? null,
+            ownerId: owner?.id ?? null,
+          });
+          if (collected.length >= limit) {
             break;
           }
-          cursor = pageInfo.endCursor;
         }
 
         return {
@@ -1775,55 +1769,41 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           status: string | null;
           cwd: string | null;
         }> = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 20 && collected.length < limit; page += 1) {
-          const res = await context.paseo.agents.list(
-            cursor ? { page: { limit: 200, cursor } } : { page: { limit: 200 } },
-          );
-          for (const raw of res.entries ?? []) {
-            const unwrapped = (raw as { agent?: unknown }).agent;
-            const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
-            const ag = candidate as {
-              id?: string;
-              title?: string | null;
-              workspaceId?: string | null;
-              provider?: string | null;
-              status?: string | null;
-              cwd?: string | null;
-              background?: boolean;
-              metadata?: unknown;
-            };
-            if (!ag.id || ag.status === "closed" || isInternalBotAgentRecord(ag)) {
-              continue;
-            }
-            if (workspaceId && ag.workspaceId !== workspaceId) {
-              continue;
-            }
-            const dirBase = ag.cwd ? path.basename(ag.cwd) : null;
-            if (
-              !isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])
-            ) {
-              continue;
-            }
-            collected.push({
-              id: ag.id,
-              title: ag.title ?? null,
-              workspaceId: ag.workspaceId ?? null,
-              provider: ag.provider ?? null,
-              status: ag.status ?? null,
-              cwd: ag.cwd ?? null,
-            });
-            if (collected.length >= limit) {
-              break;
-            }
+        const snapshot = await activeSnapshotService.getLiveAgentsSnapshot(context.paseo, {
+          throwOnError: true,
+        });
+        for (const ag of snapshot?.entries ?? []) {
+          if (
+            ag.archivedAt ||
+            ag.status === "closed" ||
+            isInternalBotAgentRecord({
+              background: ag.background,
+              metadata: ag.metadata ?? undefined,
+              labels: ag.labels ?? undefined,
+            })
+          ) {
+            continue;
           }
-          const pageInfo = res.pageInfo as
-            | { hasNextPage?: boolean; endCursor?: string | null }
-            | undefined;
-          if (!pageInfo?.hasNextPage || !pageInfo.endCursor) {
+          if (workspaceId && ag.workspaceId !== workspaceId) {
+            continue;
+          }
+          const dirBase = ag.cwd ? path.basename(ag.cwd) : null;
+          if (
+            !isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])
+          ) {
+            continue;
+          }
+          collected.push({
+            id: ag.id,
+            title: ag.rawTitle,
+            workspaceId: ag.workspaceId,
+            provider: ag.provider,
+            status: ag.status,
+            cwd: ag.cwd,
+          });
+          if (collected.length >= limit) {
             break;
           }
-          cursor = pageInfo.endCursor;
         }
 
         return {
@@ -3783,8 +3763,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     );
   }
 
-  const MAX_WORKSPACE_LIST_PAGES = 20;
-
   const collectWorkspaceCandidatesById = async (
     paseo: PaseoApi | null | undefined,
     liveBot: BotDefinition,
@@ -3799,30 +3777,19 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       return { listed: false, candidatesByWsId, allowedWorkspaceIds };
     }
     try {
-      let cursor: string | undefined;
-      const seenCursors = new Set<string>();
-      for (let page = 0; page < MAX_WORKSPACE_LIST_PAGES; page += 1) {
-        const listRes = await paseo.workspaces.list(
-          cursor ? { page: { limit: 200, cursor } } : { page: { limit: 200 } },
-        );
-        const entries = listRes?.entries ?? [];
-        for (const ws of entries) {
-          if (!ws?.id || isInternalBotWorkspaceRecord(ws)) continue;
-          const candidates = getWorkspaceProjectCandidates(ws);
-          candidatesByWsId.set(ws.id, candidates);
-          if (isProjectAllowedByGuardrails(liveBot.guardrails, candidates)) {
-            allowedWorkspaceIds.add(ws.id);
-          }
+      const snapshot = await activeSnapshotService.getWorkspacesSnapshot(paseo, {
+        throwOnError: true,
+      });
+      if (!snapshot) {
+        return { listed: false, candidatesByWsId, allowedWorkspaceIds };
+      }
+      for (const ws of snapshot.entries) {
+        if (!ws?.id || isInternalBotWorkspaceRecord(ws)) continue;
+        const candidates = getWorkspaceProjectCandidates(ws);
+        candidatesByWsId.set(ws.id, candidates);
+        if (isProjectAllowedByGuardrails(liveBot.guardrails, candidates)) {
+          allowedWorkspaceIds.add(ws.id);
         }
-        const pageInfo = listRes?.pageInfo as
-          | { hasNextPage?: boolean; endCursor?: string | null }
-          | undefined;
-        const nextCursor = pageInfo?.endCursor ?? undefined;
-        if (!pageInfo?.hasNextPage || !nextCursor || seenCursors.has(nextCursor)) {
-          break;
-        }
-        seenCursors.add(nextCursor);
-        cursor = nextCursor;
       }
       return { listed: true, candidatesByWsId, allowedWorkspaceIds };
     } catch {

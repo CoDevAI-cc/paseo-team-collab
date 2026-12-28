@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
+import { HostSnapshotService } from "../server/host-snapshot-service.js";
 import { TriageMonitor } from "../server/triage-monitor.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
@@ -316,6 +317,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -875,6 +877,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -1187,6 +1190,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -1310,6 +1314,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -1412,6 +1417,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -1537,6 +1543,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,
@@ -1675,6 +1682,7 @@ describe("server/triage-monitor & index.server integration", () => {
     const monitor = new TriageMonitor({
       usageLedger: ledger,
       cacheWarmth,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getPolicies: () => ({
         enforceWorktreeOnCreate: true,
         blockUnclaimedGitCommitPush: true,

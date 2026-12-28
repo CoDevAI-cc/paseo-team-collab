@@ -101,6 +101,7 @@ import type { SecretStore } from "./secret-store.js";
 import { isTurnStaleForRecord } from "./turn-routing.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
+import { HostSnapshotService, toLiveAgentState } from "./host-snapshot-service.js";
 // Kept outside the top attribution-guard import block (lines 8-65) to avoid parallel branch conflict.
 import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 
@@ -467,6 +468,7 @@ export interface BotRuntimeOptions {
   usageLedger?: UsageLedger;
   botTaskService?: BotTaskService;
   triageMonitor?: TriageMonitor;
+  hostSnapshotService?: HostSnapshotService;
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
   hostSkillRoots?: readonly string[];
@@ -1045,6 +1047,7 @@ export class BotRuntime {
   private readonly usageLedger?: UsageLedger;
   private botTaskService?: BotTaskService;
   private readonly triageMonitor?: TriageMonitor;
+  private readonly hostSnapshotService: HostSnapshotService;
   private readonly attributionGuard?: AttributionGuard;
   private readonly botNotifier?: BotNotifier;
   private readonly hostSkillRoots?: readonly string[];
@@ -1171,6 +1174,7 @@ export class BotRuntime {
     this.usageLedger = options.usageLedger;
     this.botTaskService = options.botTaskService;
     this.triageMonitor = options.triageMonitor;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
     this.hostSkillRoots = options.hostSkillRoots;
@@ -2594,158 +2598,21 @@ export class BotRuntime {
 
   private async fetchLiveAgentStatusSnapshot(
     paseo: PaseoApi | null | undefined,
-    options?: { throwOnError?: boolean; includeArchived?: boolean },
+    options?: { throwOnError?: boolean; includeArchived?: boolean; forceRefresh?: boolean },
   ): Promise<{ map: Map<string, LiveAgentState>; complete: boolean }> {
     const map = new Map<string, LiveAgentState>();
-    let complete = true;
-    if (!paseo?.agents?.list) {
-      if (options?.throwOnError) {
-        throw new Error("Paseo agents.list is unavailable");
-      }
+    const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo, {
+      throwOnError: options?.throwOnError,
+      includeArchived: options?.includeArchived,
+      forceRefresh: options?.forceRefresh,
+    });
+    if (!snapshot) {
       return { map, complete: false };
     }
-    try {
-      let cursor: string | undefined;
-      const seenCursors = new Set<string>();
-      for (let page = 0; page < 50; page += 1) {
-        if (cursor) {
-          seenCursors.add(cursor);
-        }
-        const listReq: Record<string, unknown> = {
-          includeBackground: true,
-          page: cursor ? { limit: 200, cursor } : { limit: 200 },
-        };
-        if (options?.includeArchived) {
-          listReq.includeArchived = true;
-        }
-        const res = await paseo.agents.list(listReq as never);
-        const entries = (res as { entries?: unknown[] })?.entries ?? [];
-        for (const raw of entries) {
-          if (!raw || typeof raw !== "object") continue;
-          const unwrapped = (raw as { agent?: unknown }).agent;
-          const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
-          const ag = candidate as {
-            id?: unknown;
-            title?: unknown;
-            status?: unknown;
-            pendingPermissions?: unknown;
-            lastError?: unknown;
-            archivedAt?: unknown;
-            workspaceId?: unknown;
-            parentAgentId?: unknown;
-            labels?: unknown;
-            cwd?: unknown;
-            background?: unknown;
-            waitingOn?: unknown;
-            localWaitingOn?: unknown;
-            backgroundWork?: unknown;
-            requiresAttention?: unknown;
-            attentionReason?: unknown;
-            provider?: unknown;
-            model?: unknown;
-            thinkingOptionId?: unknown;
-            effectiveThinkingOptionId?: unknown;
-            currentModeId?: unknown;
-            availableModes?: unknown;
-            runtimeInfo?: unknown;
-          };
-          if (typeof ag.id !== "string") continue;
-          const pendingCount = Array.isArray(ag.pendingPermissions)
-            ? ag.pendingPermissions.length
-            : 0;
-          const archivedAt =
-            typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
-              ? ag.archivedAt.trim()
-              : null;
-          const backgroundWorkCount =
-            ag.backgroundWork && typeof ag.backgroundWork === "object"
-              ? toNonNegCount((ag.backgroundWork as { count?: unknown }).count)
-              : 0;
-          const runtimeInfo =
-            ag.runtimeInfo && typeof ag.runtimeInfo === "object"
-              ? (ag.runtimeInfo as {
-                  provider?: unknown;
-                  model?: unknown;
-                  thinkingOptionId?: unknown;
-                  effectiveThinkingOptionId?: unknown;
-                  modeId?: unknown;
-                })
-              : null;
-          const liveProvider = pickNonEmptyString(ag.provider, runtimeInfo?.provider);
-          const liveModel = pickNonEmptyString(ag.model, runtimeInfo?.model);
-          const liveThinkingOptionId = pickNonEmptyString(
-            ag.thinkingOptionId,
-            ag.effectiveThinkingOptionId,
-            runtimeInfo?.thinkingOptionId,
-            runtimeInfo?.effectiveThinkingOptionId,
-          );
-          const currentModeId = pickNonEmptyString(ag.currentModeId, runtimeInfo?.modeId);
-          const availableModeIds = extractProviderModeIds(ag);
-          const labelsRecord =
-            ag.labels && typeof ag.labels === "object"
-              ? (ag.labels as Record<string, unknown>)
-              : null;
-          const parentAgentId = pickNonEmptyString(
-            ag.parentAgentId,
-            labelsRecord?.["paseo.parent-agent-id"],
-          );
-          map.set(ag.id, {
-            title: pickNonEmptyString(ag.title),
-            status: typeof ag.status === "string" ? ag.status : undefined,
-            pendingPermissions: pendingCount,
-            error: Boolean(ag.lastError) || ag.status === "error",
-            archivedAt,
-            workspaceId: pickNonEmptyString(ag.workspaceId),
-            parentAgentId,
-            cwd: pickNonEmptyString(ag.cwd),
-            background: ag.background === true,
-            waitingOn: toNonNegCount(ag.waitingOn),
-            localWaitingOn: toNonNegCount(ag.localWaitingOn),
-            backgroundWorkCount,
-            requiresAttention: ag.requiresAttention === true,
-            attentionReason:
-              typeof ag.attentionReason === "string"
-                ? ag.attentionReason.trim().toLowerCase()
-                : null,
-            provider: liveProvider,
-            model: liveModel,
-            thinkingOptionId: liveThinkingOptionId,
-            currentModeId,
-            availableModeIds,
-          });
-        }
-        const pageInfo = (
-          res as {
-            pageInfo?: {
-              hasNextPage?: boolean;
-              endCursor?: string | null;
-              hasMore?: boolean;
-              nextCursor?: string | null;
-            };
-          }
-        )?.pageInfo;
-        const hasMore = pageInfo?.hasNextPage ?? pageInfo?.hasMore ?? false;
-        const nextCursor = pageInfo?.endCursor ?? pageInfo?.nextCursor ?? null;
-        if (!hasMore || !nextCursor) {
-          break;
-        }
-        if (seenCursors.has(nextCursor) || nextCursor === cursor) {
-          complete = false;
-          break;
-        }
-        if (page === 49) {
-          complete = false;
-        }
-        cursor = nextCursor;
-      }
-    } catch (err) {
-      if (options?.throwOnError) {
-        throw err;
-      }
-      // Ignore agent list failure when daemon is starting up
-      complete = false;
+    for (const ag of snapshot.entries) {
+      map.set(ag.id, toLiveAgentState(ag));
     }
-    return { map, complete };
+    return { map, complete: snapshot.complete };
   }
 
   async listBots(
@@ -3676,13 +3543,16 @@ export class BotRuntime {
       .filter((thread) => thread.archivedReason !== "paseo_archived");
     if (candidates.length === 0) return new Map();
 
-    const liveMap = await this.fetchLiveAgentStatusMap(paseo);
+    const { map: liveMap, complete } = await this.fetchLiveAgentStatusSnapshot(paseo);
     for (const thread of candidates) {
       const listedState = liveMap.get(thread.agentId);
       if (listedState) {
         if (listedState.archivedAt) {
           this.handleManagedAgentArchived(thread.agentId, listedState.archivedAt);
         }
+        continue;
+      }
+      if (!complete) {
         continue;
       }
       const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
@@ -6233,7 +6103,17 @@ export class BotRuntime {
       if (dueCandidates.length > 0) {
         if (liveStates === null) {
           try {
-            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+            const snapshot = await this.fetchLiveAgentStatusSnapshot(paseo, {
+              throwOnError: true,
+              forceRefresh: true,
+            });
+            if (!snapshot.complete) {
+              console.warn(
+                "[TeamCollab] Skipping stale delegation thread sweep because agents.list snapshot was incomplete",
+              );
+              return { archivedThreadIds: [] };
+            }
+            liveStates = snapshot.map;
           } catch (err) {
             console.warn(
               "[TeamCollab] Skipping stale delegation thread sweep because agents.list failed:",
@@ -6477,7 +6357,17 @@ export class BotRuntime {
       let hitDueArchiveLimit = false;
       if (liveStates === null) {
         try {
-          liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+          const snapshot = await this.fetchLiveAgentStatusSnapshot(paseo, {
+            throwOnError: true,
+            forceRefresh: true,
+          });
+          if (!snapshot.complete) {
+            console.warn(
+              "[TeamCollab] Skipping stale schedule thread sweep because agents.list snapshot was incomplete",
+            );
+            return { archivedThreadIds: [] };
+          }
+          liveStates = snapshot.map;
         } catch (err) {
           console.warn(
             "[TeamCollab] Skipping stale schedule thread sweep because agents.list failed:",
@@ -6676,7 +6566,17 @@ export class BotRuntime {
       if (dueCandidates.length > 0) {
         if (liveStates === null) {
           try {
-            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+            const snapshot = await this.fetchLiveAgentStatusSnapshot(paseo, {
+              throwOnError: true,
+              forceRefresh: true,
+            });
+            if (!snapshot.complete) {
+              console.warn(
+                "[TeamCollab] Skipping task-completed human thread sweep because agents.list snapshot was incomplete",
+              );
+              return { archivedThreadIds: [] };
+            }
+            liveStates = snapshot.map;
           } catch (err) {
             console.warn(
               "[TeamCollab] Skipping task-completed human thread sweep because agents.list failed:",
@@ -7040,6 +6940,7 @@ export class BotRuntime {
       try {
         const snapshot = await this.fetchLiveAgentStatusSnapshot(paseo, {
           throwOnError: true,
+          forceRefresh: true,
         });
         liveStates = snapshot.map;
         complete = snapshot.complete;
@@ -9770,7 +9671,8 @@ export class BotRuntime {
       }
 
       const liveMap =
-        options?.liveMap ?? (await listLiveAgentsForSweep(paseo, "Orphan dispatch sweep"));
+        options?.liveMap ??
+        (await listLiveAgentsForSweep(paseo, "Orphan dispatch sweep", this.hostSnapshotService));
       if (!liveMap) {
         return { scanned: candidates.length, recovered: 0, silent: 0, notified: 0 };
       }
@@ -11584,6 +11486,7 @@ export class BotRuntime {
           botStore: this.botStore,
           memoryStore: this.memoryStore,
           botTaskService: this.botTaskService,
+          hostSnapshotService: this.hostSnapshotService,
           usageLedger: this.usageLedger,
           triageMonitor: this.triageMonitor,
           attributionGuard: this.attributionGuard,

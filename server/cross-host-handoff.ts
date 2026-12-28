@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { HostSnapshotService, toActiveAgentSnapshot } from "./host-snapshot-service.js";
 import {
   CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
   CROSS_HOST_DEFAULT_MAX_ARCHIVE_BYTES,
@@ -156,8 +157,6 @@ const MAX_TIMELINE_TEXT_CHARS = 800;
 const TIMELINE_REFETCH_TIMEOUT_MS = 2_000;
 const PROVIDER_READY_TIMEOUT_MS = 2_000;
 const MAX_TIMELINE_CARD_DATA_BYTES = 56 * 1024;
-const AGENT_LIST_PAGE_LIMIT = 200;
-const MAX_AGENT_LIST_PAGES = 20;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -245,6 +244,7 @@ export interface CrossHostHandoffCoordinatorOptions {
   getPolicies: () => TeamCollabPolicies;
   getRosterMembers: () => readonly TeamMemberProfile[];
   resolveHostIdentity: (paseo?: PaseoApiType | null) => Promise<CrossHostIdentity>;
+  hostSnapshotService?: HostSnapshotService;
   onWorkspaceMutated?: () => void;
   pluginId?: string;
   tmpTtlMs?: number;
@@ -379,6 +379,7 @@ export class CrossHostHandoffCoordinator {
   private readonly getPolicies: () => TeamCollabPolicies;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly resolveHostIdentity: (paseo?: PaseoApiType | null) => Promise<CrossHostIdentity>;
+  private readonly hostSnapshotService: HostSnapshotService;
   private readonly onWorkspaceMutated?: () => void;
   private readonly pluginId: string;
   private readonly tmpTtlMs: number;
@@ -400,6 +401,7 @@ export class CrossHostHandoffCoordinator {
     this.getPolicies = options.getPolicies;
     this.getRosterMembers = options.getRosterMembers;
     this.resolveHostIdentity = options.resolveHostIdentity;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
     this.onWorkspaceMutated = options.onWorkspaceMutated;
     this.pluginId = options.pluginId ?? "team-collab";
     this.tmpTtlMs = options.tmpTtlMs ?? DEFAULT_TMP_TTL_MS;
@@ -532,120 +534,24 @@ export class CrossHostHandoffCoordinator {
   private async listAllWorkspaces(
     paseo: PaseoApiType | null | undefined,
   ): Promise<RawWorkspaceSnapshot[]> {
-    const workspacesApi = paseo?.workspaces;
-    const listFn = workspacesApi?.list;
-    if (!workspacesApi || typeof listFn !== "function") {
+    const snapshot = await this.hostSnapshotService.getWorkspacesSnapshot(paseo);
+    if (!snapshot) {
       return [];
     }
-    const merged: RawWorkspaceSnapshot[] = [];
-    const seenIds = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-
-    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
-      const res = (await listFn
-        .call(workspacesApi, { page: cursor ? { limit: 200, cursor } : { limit: 200 } })
-        .catch(() => null)) as {
-        entries?: RawWorkspaceSnapshot[];
-        pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
-      } | null;
-      for (const ws of res?.entries ?? []) {
-        if (!ws || typeof ws.id !== "string" || seenIds.has(ws.id)) continue;
-        seenIds.add(ws.id);
-        merged.push(ws);
-      }
-      const hasMore = res?.pageInfo?.hasMore === true;
-      const nextCursor =
-        typeof res?.pageInfo?.nextCursor === "string" && res.pageInfo.nextCursor.length > 0
-          ? res.pageInfo.nextCursor
-          : undefined;
-      if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-        break;
-      }
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
-    }
-    return merged;
+    return [...snapshot.entries] as RawWorkspaceSnapshot[];
   }
 
   private async listActiveAgents(
     paseo: PaseoApiType | null | undefined,
   ): Promise<ActiveAgentSnapshot[]> {
-    if (!paseo?.agents?.list) {
+    const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo);
+    if (!snapshot) {
       return [];
     }
-    const listAgents = paseo.agents.list as unknown as (opts?: {
-      limit?: number;
-      cursor?: string;
-    }) => Promise<{
-      entries?: Array<{ agent?: Record<string, unknown> } | Record<string, unknown>>;
-      pageInfo?: { hasMore?: boolean; nextCursor?: string | null } | null;
-    } | null>;
     const out: ActiveAgentSnapshot[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-
-    for (let page = 0; page < MAX_AGENT_LIST_PAGES; page += 1) {
-      const res = await listAgents(
-        cursor ? { limit: AGENT_LIST_PAGE_LIMIT, cursor } : { limit: AGENT_LIST_PAGE_LIMIT },
-      ).catch(() => null);
-      if (!res) break;
-      for (const rawEntry of res.entries ?? []) {
-        if (!rawEntry || typeof rawEntry !== "object") continue;
-        const ag =
-          "agent" in rawEntry && rawEntry.agent
-            ? (rawEntry.agent as Record<string, unknown>)
-            : (rawEntry as Record<string, unknown>);
-        if (!ag || typeof ag.id !== "string" || ag.archivedAt || ag.background) continue;
-        const runtimeInfo =
-          ag.runtimeInfo && typeof ag.runtimeInfo === "object"
-            ? (ag.runtimeInfo as Record<string, unknown>)
-            : null;
-        const rawLabels =
-          ag.labels && typeof ag.labels === "object" && !Array.isArray(ag.labels)
-            ? (ag.labels as Record<string, unknown>)
-            : null;
-        const labels: Record<string, string> = {};
-        if (rawLabels) {
-          for (const [k, v] of Object.entries(rawLabels)) {
-            if (typeof v === "string") labels[k] = v;
-          }
-        }
-        const parentFromField = typeof ag.parentAgentId === "string" ? ag.parentAgentId.trim() : "";
-        const parentFromLabel = labels["paseo.parent-agent-id"]?.trim() ?? "";
-        const pickStr = (primary: unknown, fallback: unknown): string | null => {
-          if (typeof primary === "string") return primary;
-          if (typeof fallback === "string") return fallback;
-          return null;
-        };
-        out.push({
-          id: ag.id,
-          workspaceId: typeof ag.workspaceId === "string" ? ag.workspaceId : null,
-          cwd: typeof ag.cwd === "string" ? ag.cwd : null,
-          title: typeof ag.title === "string" ? ag.title : null,
-          status: typeof ag.status === "string" ? ag.status : null,
-          provider: pickStr(ag.provider, runtimeInfo?.provider),
-          model: pickStr(ag.model, runtimeInfo?.model),
-          thinkingOptionId: pickStr(ag.thinkingOptionId, runtimeInfo?.thinkingOptionId),
-          currentModeId: pickStr(ag.currentModeId, runtimeInfo?.modeId),
-          lastActivityAt: pickStr(ag.lastActivityAt, ag.updatedAt),
-          parentAgentId: parentFromField || parentFromLabel || null,
-          labels,
-          metadata: ag.metadata,
-          activeTurn: ag.activeTurn ?? null,
-          pendingPermissions: Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : null,
-        });
-      }
-      const hasMore = Boolean(res.pageInfo?.hasMore);
-      const nextCursor =
-        typeof res.pageInfo?.nextCursor === "string" && res.pageInfo.nextCursor.length > 0
-          ? res.pageInfo.nextCursor
-          : undefined;
-      if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-        break;
-      }
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
+    for (const ag of snapshot.entries) {
+      if (ag.archivedAt || ag.background) continue;
+      out.push(toActiveAgentSnapshot(ag));
     }
     return out;
   }

@@ -16,6 +16,7 @@ import {
   parseSweepLiveAgentInfo,
   type SweepLiveAgentInfo,
 } from "./bot-sweep-helpers.js";
+import { extractStringLabels, HostSnapshotService } from "./host-snapshot-service.js";
 import { isTurnStaleForRecord, resolveManagedThreadContext } from "./turn-routing.js";
 import {
   BotDelegationIntentSchema,
@@ -119,6 +120,7 @@ export interface BotDelegationCoordinatorOptions {
   callbackTimers?: CallbackTimerAdapter;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
+  hostSnapshotService?: HostSnapshotService;
 }
 
 type SyncWaitEvent =
@@ -245,6 +247,7 @@ export class BotDelegationCoordinator {
   >();
   private readonly daemonStartedAtMs: number;
   private readonly callbackChannel: CallbackDeliveryChannel;
+  private readonly hostSnapshotService: HostSnapshotService;
   private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
@@ -257,6 +260,7 @@ export class BotDelegationCoordinator {
     this.usageLedger = options.usageLedger;
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
     this.modelRouter = options.modelRouter;
     this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
     this.overflowDirOverride = options.overflowDir;
@@ -2540,7 +2544,7 @@ export class BotDelegationCoordinator {
     if (preloadedLiveMap !== undefined) {
       liveMap = preloadedLiveMap;
     } else if (paseo) {
-      liveMap = await listLiveAgentsForSweep(paseo, "Delegation sweep");
+      liveMap = await listLiveAgentsForSweep(paseo, "Delegation sweep", this.hostSnapshotService);
     }
 
     if (liveMap) {
@@ -2992,7 +2996,11 @@ export class BotDelegationCoordinator {
         };
       }
 
-      const liveMap = await listLiveAgentsForSweep(paseo, "Delegation sweep");
+      const liveMap = await listLiveAgentsForSweep(
+        paseo,
+        "Delegation sweep",
+        this.hostSnapshotService,
+      );
       if (!liveMap) {
         return { swept: 0, settled: 0, recoveredDispatches: 0, recoveredOrphanDispatches: 0 };
       }
@@ -4649,60 +4657,26 @@ export class BotDelegationCoordinator {
     waitingOn?: number;
     localWaitingOn?: number;
   } | null> {
-    if (!paseo?.agents?.list) {
+    const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo, {
+      forceRefresh: true,
+    });
+    if (!snapshot) {
       return null;
     }
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page += 1) {
-      const res = await paseo.agents.list(
-        cursor ? ({ page: { limit: 200, cursor } } as never) : ({ page: { limit: 200 } } as never),
-      );
-      const entries = (res as { entries?: unknown[] })?.entries ?? [];
-      for (const raw of entries) {
-        if (!raw || typeof raw !== "object") continue;
-        const unwrapped = (raw as { agent?: unknown }).agent;
-        const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
-          id?: unknown;
-          status?: unknown;
-          cwd?: unknown;
-          workspaceId?: unknown;
-          title?: unknown;
-          metadata?: unknown;
-          labels?: Readonly<Record<string, string>> | null;
-          waitingOn?: unknown;
-          localWaitingOn?: unknown;
+    for (const ag of snapshot.entries) {
+      if (parseAttachedBotsSyncNonce(ag.metadata) === syncNonce) {
+        return {
+          id: ag.id,
+          status: ag.status ?? undefined,
+          cwd: ag.cwd,
+          workspaceId: ag.workspaceId,
+          title: ag.rawTitle,
+          metadata: ag.metadata,
+          labels: ag.labels ? extractStringLabels(ag.labels) : null,
+          waitingOn: ag.waitingOn,
+          localWaitingOn: ag.localWaitingOn,
         };
-        if (typeof ag.id !== "string") continue;
-        if (parseAttachedBotsSyncNonce(ag.metadata) === syncNonce) {
-          return {
-            id: ag.id,
-            status: typeof ag.status === "string" ? ag.status : undefined,
-            cwd: typeof ag.cwd === "string" ? ag.cwd : null,
-            workspaceId: typeof ag.workspaceId === "string" ? ag.workspaceId : null,
-            title: typeof ag.title === "string" ? ag.title : null,
-            metadata: ag.metadata,
-            labels: ag.labels ?? null,
-            waitingOn: typeof ag.waitingOn === "number" ? ag.waitingOn : 0,
-            localWaitingOn: typeof ag.localWaitingOn === "number" ? ag.localWaitingOn : 0,
-          };
-        }
       }
-      const pageInfo = (
-        res as {
-          pageInfo?: {
-            hasMore?: boolean;
-            nextCursor?: string | null;
-            hasNextPage?: boolean;
-            endCursor?: string | null;
-          };
-        }
-      )?.pageInfo;
-      const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
-      const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
-      if (!hasMore || !nextCursor || nextCursor === cursor) {
-        break;
-      }
-      cursor = nextCursor;
     }
     return null;
   }
