@@ -1932,12 +1932,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           });
           const ag = refreshed?.agent ?? ref.current?.() ?? null;
           if (!ag) {
-            const refreshErrMsg =
-              refreshErr instanceof Error
-                ? refreshErr.message
-                : refreshErr
-                  ? String(refreshErr)
-                  : "";
+            let refreshErrMsg = "";
+            if (refreshErr instanceof Error) {
+              refreshErrMsg = refreshErr.message;
+            } else if (refreshErr) {
+              refreshErrMsg = String(refreshErr);
+            }
             const isUnavailable =
               refreshErrMsg.length > 0 &&
               !/not\s*found|unknown\s+agent|no\s+such|404/i.test(refreshErrMsg);
@@ -1976,7 +1976,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             };
           }
           const dirBase = ag.cwd ? path.basename(ag.cwd) : null;
-          if (!isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])) {
+          if (
+            !isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])
+          ) {
             return {
               text: `Refused: agent '${input.agentId}' is outside bot allowedProjectKeys.`,
               isError: true,

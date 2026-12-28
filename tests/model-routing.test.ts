@@ -2184,13 +2184,15 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
         enabled: true,
         family: "anthropic",
         tier: "max",
-        capabilities: ["tools"],
+        caps: { tools: true },
+        excludePresets: [],
       },
       "glm-acp-agent/glm-5.4": {
         enabled: true,
         family: "zhipu",
         tier: "review",
-        capabilities: ["tools"],
+        caps: { tools: true },
+        excludePresets: [],
       },
     };
     settings.tierModels = {
@@ -2235,7 +2237,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
       risk: "high",
     });
     expect(preview.ok).toBe(true);
-    if (preview.ok) {
+    if (preview.ok && preview.decision) {
       expect(preview.decision.actualProvider).toBe("glm-acp-agent/glm-5.4");
       expect(preview.decision.plannedProvider).toBe("glm-acp-agent/glm-5.4");
       expect(preview.decision.fallbackUsed).toBe(false);
@@ -2248,6 +2250,8 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
             entry.reason === "model_unavailable",
         ),
       ).toBe(true);
+    } else {
+      throw new Error("Expected preview.ok with decision");
     }
   });
 });

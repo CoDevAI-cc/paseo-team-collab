@@ -1241,7 +1241,9 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
   const deny = (
     reason: string,
     detailText: string,
-    action: "bot.dispatch.readonly_blocked" | "bot.dispatch.budget_exceeded" = "bot.dispatch.readonly_blocked",
+    action:
+      | "bot.dispatch.readonly_blocked"
+      | "bot.dispatch.budget_exceeded" = "bot.dispatch.readonly_blocked",
   ): PermissionHookBlockingDecision => {
     const safeMessage = redactSecrets(reason).slice(0, MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS);
     recordGuardAudit(usageLedger, {
@@ -1324,7 +1326,12 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
             isReadonly
               ? `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
               : `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final summary now.`,
-            JSON.stringify({ toolName, count: baselineCount, maxToolCalls: cap, readonly: isReadonly }),
+            JSON.stringify({
+              toolName,
+              count: baselineCount,
+              maxToolCalls: cap,
+              readonly: isReadonly,
+            }),
             isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
           );
         }
