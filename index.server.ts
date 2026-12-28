@@ -64,6 +64,12 @@ import {
   RpcReadCache,
   type RpcReadCacheBucket,
 } from "./server/rpc-read-cache.js";
+import {
+  DEFAULT_HOST_LIST_MAX_PAGES,
+  HOST_LIST_MAX_PAGE_LIMIT,
+  HostSnapshotService,
+  paginateHostList,
+} from "./server/host-snapshot-service.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -285,8 +291,6 @@ async function fetchTimelineForTurn(
 const execFileAsync = promisify(execFile);
 
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
-const WORKSPACE_LIST_PAGE_LIMIT = 200;
-const MAX_WORKSPACE_LIST_PAGES = 20;
 
 export interface WorkspaceListPageInput {
   page?: {
@@ -309,32 +313,6 @@ export interface WorkspaceListSource<TEntry> {
   } | null;
 }
 
-function mergeWorkspacePageEntries<TEntry extends { id?: unknown }>(
-  entries: readonly TEntry[] | null | undefined,
-  merged: TEntry[],
-  indexById: Map<string, number>,
-): void {
-  if (!entries) {
-    return;
-  }
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object") {
-      continue;
-    }
-    if (typeof entry.id === "string" && entry.id.length > 0) {
-      const existingIndex = indexById.get(entry.id);
-      if (existingIndex === undefined) {
-        indexById.set(entry.id, merged.length);
-        merged.push(entry);
-      } else {
-        merged[existingIndex] = entry;
-      }
-    } else {
-      merged.push(entry);
-    }
-  }
-}
-
 export async function listAllWorkspaces<TEntry extends { id?: unknown }>(
   paseo: WorkspaceListSource<TEntry> | null | undefined,
 ): Promise<TEntry[]> {
@@ -344,30 +322,18 @@ export async function listAllWorkspaces<TEntry extends { id?: unknown }>(
     return [];
   }
 
-  const merged: TEntry[] = [];
-  const indexById = new Map<string, number>();
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
+  const paginated = await paginateHostList<TEntry>({
+    pageLimit: HOST_LIST_MAX_PAGE_LIMIT,
+    maxPages: DEFAULT_HOST_LIST_MAX_PAGES,
+    dedupePolicy: "last_wins",
+    getKey: (entry) =>
+      entry && typeof entry === "object" && typeof entry.id === "string" && entry.id.length > 0
+        ? entry.id
+        : null,
+    fetchPage: async (page) => await listFn.call(workspacesApi, { page }),
+  });
 
-  for (let pageIndex = 0; pageIndex < MAX_WORKSPACE_LIST_PAGES; pageIndex += 1) {
-    const page = cursor
-      ? { limit: WORKSPACE_LIST_PAGE_LIMIT, cursor }
-      : { limit: WORKSPACE_LIST_PAGE_LIMIT };
-    const result = await listFn.call(workspacesApi, { page });
-    mergeWorkspacePageEntries(result?.entries, merged, indexById);
-
-    const hasMore = result?.pageInfo?.hasMore === true;
-    const rawNextCursor = result?.pageInfo?.nextCursor;
-    const nextCursor =
-      typeof rawNextCursor === "string" && rawNextCursor.length > 0 ? rawNextCursor : undefined;
-    if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-      break;
-    }
-    seenCursors.add(nextCursor);
-    cursor = nextCursor;
-  }
-
-  return merged;
+  return paginated.entries;
 }
 
 export interface ContributeTeamCollabOptions {
@@ -439,11 +405,13 @@ export default function contribute(
     "triage.snapshot",
   ];
   const rpcReadCache = new RpcReadCache();
+  const hostSnapshotService = new HostSnapshotService();
   const botTaskCacheAbort = new AbortController();
 
   const invalidateSnapshotCache = () => {
     snapshotGeneration += 1;
     snapshotCache = null;
+    hostSnapshotService.invalidateWorkspaces();
     rpcReadCache.invalidateBuckets(SNAPSHOT_CACHE_BUCKETS);
   };
 
@@ -506,6 +474,7 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
     excludeDataDir: secretStore.dataDir,
+    hostSnapshotService,
   });
   botTaskService.addSubscriber(() => {
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
@@ -807,6 +776,7 @@ export default function contribute(
     getPolicies,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     notifications: server.notifications,
+    hostSnapshotService,
     queryWorkspaceBots: ({ workspaceIds, workspacesById, actorMemberId, paseo, nowMs }) =>
       botTaskService.buildWorkspaceBotBriefs({
         workspaceIds,
@@ -1091,7 +1061,7 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
-    listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
+    hostSnapshotService,
   });
   const circuitBreaker = new ProviderCircuitBreaker({
     getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
@@ -1137,6 +1107,7 @@ export default function contribute(
     usageLedger,
     botTaskService,
     triageMonitor,
+    hostSnapshotService,
     attributionGuard,
     botNotifier,
     daemonStartedAtMs,
@@ -1374,6 +1345,7 @@ export default function contribute(
     getPaseo: () => resolveServicePaseo(),
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    hostSnapshotService,
   });
   botDelegationRef = botDelegation;
   const initialCallbackPaseo = resolveServicePaseo();
@@ -1450,6 +1422,7 @@ export default function contribute(
     usageLedger,
     attributionGuard,
     triageMonitor,
+    hostSnapshotService,
     getPolicies,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     resolveHostIdentity,
@@ -1464,6 +1437,7 @@ export default function contribute(
     runWorkspaceMutation: (workspaceId, fn) =>
       attributionGuard.runWorkspaceMutation(workspaceId, fn),
     paseoHome: options?.paseoHome,
+    hostSnapshotService,
     onWorkspaceMutated: () => {
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
@@ -1511,7 +1485,10 @@ export default function contribute(
       });
   };
   if (hostServicePaseo) {
-    triggerStartupLegacyWorktreeSweepFromList(() => listAllWorkspaces(hostServicePaseo as never));
+    triggerStartupLegacyWorktreeSweepFromList(
+      async () =>
+        (await hostSnapshotService.getWorkspacesSnapshot(hostServicePaseo))?.entries ?? [],
+    );
   }
 
   // Background auto-seed on startup so host gt / tea / Git accounts are pre-populated before first UI open
@@ -1809,7 +1786,8 @@ export default function contribute(
       }> = [];
 
       try {
-        const entries = await listAllWorkspaces(servicePaseo);
+        const entries =
+          (await hostSnapshotService.getWorkspacesSnapshot(servicePaseo))?.entries ?? [];
         if (!legacyWorktreeSweepStarted) {
           triggerStartupLegacyWorktreeSweepFromList(async () => entries);
         }
@@ -2503,7 +2481,9 @@ export default function contribute(
       let syncTask: Promise<void> | null = null;
       syncTask = (async () => {
         try {
-          const entries = await listAllWorkspaces(resolveServicePaseo(paseo));
+          const entries =
+            (await hostSnapshotService.getWorkspacesSnapshot(resolveServicePaseo(paseo)))
+              ?.entries ?? [];
           for (const ws of entries) {
             if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
             const dir = ws.workspaceDirectory ?? ws.projectRootPath;
@@ -3387,6 +3367,7 @@ export default function contribute(
     "workspace.create.after",
     async (payload, ctx) => {
       capturePaseo(ctx?.paseo);
+      hostSnapshotService.invalidateWorkspaces();
       const wsObj = payload.workspace as
         | {
             background?: boolean | null;
@@ -3876,10 +3857,12 @@ export default function contribute(
       }
     }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
+      hostSnapshotService.invalidateAgents();
       rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
+    hostSnapshotService.invalidateAgents();
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
     namingManager.handleAgentCreateAfter(payload, { ...ctx, paseo: servicePaseo });
@@ -3945,6 +3928,7 @@ export default function contribute(
       capturePaseo(ctx?.paseo);
       if (payload.agent?.id) {
         routingFailover.markProgress(payload.agent.id);
+        hostSnapshotService.invalidateAgents();
       }
       const isManagedBot =
         isManagedBotMetadata(payload.agent?.metadata) || isManagedBotDirectory(payload.agent?.cwd);
@@ -4227,6 +4211,7 @@ export default function contribute(
     async (payload, ctx) => {
       capturePaseo(ctx?.paseo);
       if (!payload.agent?.id) return;
+      hostSnapshotService.invalidateAgents();
       if (
         isManagedBotMetadata(payload.agent.metadata) ||
         isManagedBotDirectory(payload.agent.cwd)
@@ -4510,7 +4495,13 @@ export default function contribute(
     routingEscalation,
   });
 
-  const removeAgentTurnAfter = server.addHook("agent.turn.after", handleAgentTurnAfter);
+  const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
+    try {
+      return await handleAgentTurnAfter(payload, context);
+    } finally {
+      hostSnapshotService.invalidateAgents();
+    }
+  });
 
   const clearAgentTurnTiming = (agentId: string) => {
     const prefix = `${agentId}:`;
@@ -4526,6 +4517,7 @@ export default function contribute(
     if (!agent) return;
     clearAgentTurnTiming(agent.id);
     clearPendingPermissionsForAgent(agent.id);
+    hostSnapshotService.invalidateAgents();
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
     giteaUdsServer.forgetAgent(agent.id);
@@ -4549,6 +4541,7 @@ export default function contribute(
       if (!agent) return;
       clearAgentTurnTiming(agent.id);
       clearPendingPermissionsForAgent(agent.id);
+      hostSnapshotService.invalidateAgents();
       triageMonitor.markAgentGone(agent.id);
       attributionGuard.markAgentGone(agent.id);
       giteaUdsServer.forgetAgent(agent.id);
@@ -4573,6 +4566,7 @@ export default function contribute(
     serverDisposed = true;
     botTaskCacheAbort.abort();
     rpcReadCache.dispose();
+    hostSnapshotService.dispose();
     unsubscribeSettings();
     removeWorkspaceCreateBefore();
     removeWorkspaceCreateAfter();

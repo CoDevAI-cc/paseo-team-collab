@@ -1,4 +1,5 @@
 import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { HostSnapshotService, toSweepLiveAgentInfo } from "./host-snapshot-service.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 
@@ -94,42 +95,26 @@ export function isLiveAgentActive(live: SweepLiveAgentInfo | undefined): boolean
 export async function listLiveAgentsForSweep(
   paseo: PaseoApi | null | undefined,
   logLabel = "Sweep",
+  hostSnapshotService?: HostSnapshotService,
 ): Promise<Map<string, SweepLiveAgentInfo> | null> {
   if (!paseo?.agents?.list) {
     return null;
   }
-  const out = new Map<string, SweepLiveAgentInfo>();
-  let cursor: string | undefined;
+  const activeSnapshotService = hostSnapshotService ?? new HostSnapshotService();
   try {
-    for (let page = 0; page < 20; page += 1) {
-      const res = await paseo.agents.list(
-        cursor
-          ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
-          : ({ includeBackground: true, page: { limit: 200 } } as never),
+    const snapshot = await activeSnapshotService.getLiveAgentsSnapshot(paseo, {
+      throwOnError: true,
+      forceRefresh: true,
+    });
+    if (!snapshot || !snapshot.complete) {
+      console.warn(
+        `[TeamCollab] ${logLabel} skipped because agents.list snapshot was incomplete (${snapshot?.truncatedReason ?? "unavailable"})`,
       );
-      const entries = (res as { entries?: unknown[] })?.entries ?? [];
-      for (const raw of entries) {
-        const info = parseSweepLiveAgentInfo(raw);
-        if (info) {
-          out.set(info.id, info);
-        }
-      }
-      const pageInfo = (
-        res as {
-          pageInfo?: {
-            hasMore?: boolean;
-            nextCursor?: string | null;
-            hasNextPage?: boolean;
-            endCursor?: string | null;
-          };
-        }
-      )?.pageInfo;
-      const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
-      const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
-      if (!hasMore || !nextCursor || nextCursor === cursor) {
-        break;
-      }
-      cursor = nextCursor;
+      return null;
+    }
+    const out = new Map<string, SweepLiveAgentInfo>();
+    for (const ag of snapshot.entries) {
+      out.set(ag.id, toSweepLiveAgentInfo(ag));
     }
     return out;
   } catch (err) {

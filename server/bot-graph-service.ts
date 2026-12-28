@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
 import {
   BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
@@ -106,10 +107,8 @@ export interface BotGraphServiceOptions {
   getPaseo?: () => PaseoApi | null;
   listWorkspaces?: (paseo: PaseoApi | null | undefined) => Promise<GraphWorkspaceSnapshot[]>;
   canViewTask?: (row: BotTaskDbRow, actorMemberId: string | null | undefined) => boolean;
+  hostSnapshotService?: HostSnapshotService;
 }
-
-const WORKSPACE_LIST_PAGE_LIMIT = 200;
-const MAX_WORKSPACE_PAGES = 20;
 
 function extractWorkspaceBotOwnerId(
   ownerKind: WorkspaceOwnerKind | null | undefined,
@@ -214,6 +213,7 @@ export class BotGraphService {
     row: BotTaskDbRow,
     actorMemberId: string | null | undefined,
   ) => boolean;
+  private readonly hostSnapshotService: HostSnapshotService;
 
   constructor(options: BotGraphServiceOptions) {
     this.botStore = options.botStore;
@@ -225,6 +225,22 @@ export class BotGraphService {
     this.getPaseo = options.getPaseo;
     this.listWorkspacesFn = options.listWorkspaces;
     this.canViewTaskFn = options.canViewTask;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
+  }
+
+  private async fetchLiveAgentsMap(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number,
+  ): Promise<Map<string, LiveAgentMeta> | null> {
+    const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo, { nowMs });
+    if (!snapshot) {
+      return null;
+    }
+    const map = new Map<string, LiveAgentMeta>();
+    for (const ag of snapshot.entries) {
+      map.set(ag.id, toLiveAgentMeta(ag));
+    }
+    return map;
   }
 
   private async fetchWorkspacesMap(
@@ -239,51 +255,18 @@ export class BotGraphService {
         rawList = [];
       }
     } else if (paseo?.workspaces?.list) {
-      try {
-        const seenCursors = new Set<string>();
-        let cursor: string | undefined;
-        for (let page = 0; page < MAX_WORKSPACE_PAGES; page += 1) {
-          const res = await paseo.workspaces.list({
-            page: cursor
-              ? { limit: WORKSPACE_LIST_PAGE_LIMIT, cursor }
-              : { limit: WORKSPACE_LIST_PAGE_LIMIT },
-          });
-          const entries = Array.isArray(res?.entries) ? res.entries : [];
-          for (const raw of entries) {
-            if (!raw || typeof raw !== "object") continue;
-            const rec = raw as Record<string, unknown>;
-            if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-            rawList.push({
-              id: rec.id.trim(),
-              name: typeof rec.name === "string" ? rec.name : null,
-              title: typeof rec.title === "string" ? rec.title : null,
-              projectDisplayName:
-                typeof rec.projectDisplayName === "string" ? rec.projectDisplayName : null,
-              projectRootPath: typeof rec.projectRootPath === "string" ? rec.projectRootPath : null,
-              branch: typeof rec.branch === "string" ? rec.branch : null,
-              metadata: rec.metadata,
-            });
-          }
-          const pageInfo = res?.pageInfo as
-            | {
-                hasMore?: boolean;
-                nextCursor?: string | null;
-                hasNextPage?: boolean;
-                endCursor?: string | null;
-              }
-            | undefined;
-          const hasMore = (pageInfo?.hasMore ?? pageInfo?.hasNextPage) === true;
-          const rawCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
-          const nextCursor =
-            typeof rawCursor === "string" && rawCursor.trim() ? rawCursor.trim() : undefined;
-          if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-            break;
-          }
-          seenCursors.add(nextCursor);
-          cursor = nextCursor;
-        }
-      } catch {
-        rawList = [];
+      const snapshot = await this.hostSnapshotService.getWorkspacesSnapshot(paseo);
+      if (snapshot) {
+        rawList = snapshot.entries.map((rec) => ({
+          id: rec.id,
+          name: typeof rec.name === "string" ? rec.name : null,
+          title: typeof rec.title === "string" ? rec.title : null,
+          projectDisplayName:
+            typeof rec.projectDisplayName === "string" ? rec.projectDisplayName : null,
+          projectRootPath: typeof rec.projectRootPath === "string" ? rec.projectRootPath : null,
+          branch: typeof rec.branch === "string" ? rec.branch : null,
+          metadata: rec.metadata,
+        }));
       }
     }
 
@@ -599,7 +582,7 @@ export class BotGraphService {
     }
 
     const [liveMap, workspacesById] = await Promise.all([
-      this.taskService.fetchLiveAgentsSnapshotForGraph(activePaseo, nowMs),
+      this.fetchLiveAgentsMap(activePaseo, nowMs),
       this.fetchWorkspacesMap(activePaseo),
     ]);
 
@@ -2247,7 +2230,7 @@ export class BotGraphService {
     );
 
     const [liveMap, workspacesById] = await Promise.all([
-      this.taskService.fetchLiveAgentsSnapshotForGraph(activePaseo, nowMs),
+      this.fetchLiveAgentsMap(activePaseo, nowMs),
       this.fetchWorkspacesMap(activePaseo),
     ]);
     const recentDelegations = this.memoryStore.listRecentDelegationsForGraph(

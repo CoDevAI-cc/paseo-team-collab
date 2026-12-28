@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
+import { extractStringLabels, HostSnapshotService } from "./host-snapshot-service.js";
 import {
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   formatTeamWorkspaceLabel,
@@ -59,8 +60,6 @@ const LIVE_TIMELINE_TAIL_LIMIT = 80;
 const USER_INTERRUPT_GRACE_MS = 10_000;
 const GIT_DIRTY_CACHE_TTL_MS = 15_000;
 const MAX_GIT_DIRTY_CACHE = 500;
-const WORKSPACE_LIST_PAGE_LIMIT = 200;
-const MAX_WORKSPACE_LIST_PAGES = 20;
 
 type PaseoApiType = PluginHandlerContext["paseo"];
 
@@ -111,6 +110,7 @@ export interface TriageMonitorOptions {
   getPolicies: () => TeamCollabPolicies;
   getRosterMembers?: () => readonly TeamMemberProfile[];
   notifications?: PluginNotifications;
+  hostSnapshotService?: HostSnapshotService;
   now?: () => number;
   pollIntervalMs?: number;
   idleHibernateMs?: number;
@@ -229,6 +229,7 @@ export class TriageMonitor {
   private readonly getPolicies: () => TeamCollabPolicies;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
   private readonly notifications?: PluginNotifications;
+  private readonly hostSnapshotService: HostSnapshotService;
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly idleHibernateMs: number;
@@ -266,6 +267,7 @@ export class TriageMonitor {
     this.getPolicies = options.getPolicies;
     this.getRosterMembers = options.getRosterMembers;
     this.notifications = options.notifications;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
     this.now = options.now ?? (() => Date.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.idleHibernateMs = options.idleHibernateMs ?? DEFAULT_IDLE_HIBERNATE_MS;
@@ -361,59 +363,56 @@ export class TriageMonitor {
   }
 
   private async listActiveWorkspaces(paseo: PaseoApiType): Promise<RawWorkspaceRecord[]> {
-    const listFn = paseo?.workspaces?.list;
-    if (typeof listFn !== "function") {
+    const snapshot = await this.hostSnapshotService.getWorkspacesSnapshot(paseo);
+    if (!snapshot) {
       return [];
     }
     const merged: RawWorkspaceRecord[] = [];
-    const seenIds = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-
-    for (let pageIndex = 0; pageIndex < MAX_WORKSPACE_LIST_PAGES; pageIndex += 1) {
-      const page = cursor
-        ? { limit: WORKSPACE_LIST_PAGE_LIMIT, cursor }
-        : { limit: WORKSPACE_LIST_PAGE_LIMIT };
-      const result = (await listFn.call(paseo.workspaces, { page }).catch(() => null)) as {
-        entries?: RawWorkspaceRecord[];
-        pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
-      } | null;
-      for (const ws of result?.entries ?? []) {
-        if (!ws || typeof ws.id !== "string" || seenIds.has(ws.id)) continue;
-        if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
-        seenIds.add(ws.id);
-        merged.push(ws);
-      }
-      const hasMore = result?.pageInfo?.hasMore === true;
-      const nextCursor =
-        typeof result?.pageInfo?.nextCursor === "string" && result.pageInfo.nextCursor.length > 0
-          ? result.pageInfo.nextCursor
-          : undefined;
-      if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-        break;
-      }
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
+    for (const ws of snapshot.entries) {
+      if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
+      merged.push(ws as RawWorkspaceRecord);
     }
     return merged;
   }
 
   private async listActiveAgents(paseo: PaseoApiType): Promise<RawAgentRecord[]> {
-    const listFn = paseo?.agents?.list;
-    if (typeof listFn !== "function") {
+    const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo);
+    if (!snapshot) {
       return [];
     }
-    const res = (await listFn.call(paseo.agents).catch(() => null)) as {
-      entries?: Array<{ agent?: RawAgentRecord } | RawAgentRecord>;
-    } | null;
     const agents: RawAgentRecord[] = [];
-    for (const rawEntry of res?.entries ?? []) {
-      if (!rawEntry || typeof rawEntry !== "object") continue;
-      const agent =
-        "agent" in rawEntry && rawEntry.agent ? rawEntry.agent : (rawEntry as RawAgentRecord);
-      if (!agent || typeof agent.id !== "string") continue;
-      if (agent.archivedAt || isInternalBotAgentRecord(agent) || isInternalNamingAgent(agent))
+    for (const ag of snapshot.entries) {
+      const agent: RawAgentRecord = {
+        id: ag.id,
+        workspaceId: ag.workspaceId,
+        parentAgentId: ag.parentAgentId,
+        labels: ag.labels ? extractStringLabels(ag.labels) : null,
+        provider: ag.provider ?? undefined,
+        model: ag.model,
+        status: ag.status ?? undefined,
+        title: ag.rawTitle,
+        cwd: ag.cwd,
+        background: ag.background,
+        archivedAt: ag.archivedAt,
+        requiresAttention: ag.requiresAttention,
+        attentionReason: ag.attentionReason,
+        lastActivityAt: ag.lastActivityAt,
+        updatedAt: ag.updatedAt,
+        lastUserMessageAt: ag.lastUserMessageAt,
+        activeTurn: ag.activeTurn,
+        lastUsage: ag.lastUsage,
+        runtimeInfo: ag.runtimeInfo
+          ? {
+              sessionId: ag.runtimeInfo.sessionId ?? null,
+              model: ag.runtimeInfo.model ?? null,
+            }
+          : null,
+        pendingPermissions: ag.rawPendingPermissions,
+        metadata: ag.metadata,
+      };
+      if (agent.archivedAt || isInternalBotAgentRecord(agent) || isInternalNamingAgent(agent)) {
         continue;
+      }
       agents.push(agent);
     }
     return agents;

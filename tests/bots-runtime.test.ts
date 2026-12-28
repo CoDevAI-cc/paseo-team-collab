@@ -12,6 +12,7 @@ import {
   computeTaskDelegationThreadId,
 } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
+import { HostSnapshotService } from "../server/host-snapshot-service.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { ModelRouter } from "../server/model-router.js";
@@ -90,6 +91,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       botStore,
       memoryStore,
       secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
       getHostId: () => "m4",
       getRosterMembers: () => [
         { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },

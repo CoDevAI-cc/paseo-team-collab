@@ -10,6 +10,7 @@ import type {
   PluginHookPayload,
   PluginHookResult,
 } from "@getpaseo/plugin/server";
+import { HostSnapshotService } from "./host-snapshot-service.js";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
 import {
@@ -71,7 +72,6 @@ const MAX_INTERNAL_AGENT_TRACKING = 1_000;
 const PENDING_CREATION_TOKEN_META_KEY = "team-collab.namingPendingToken";
 const PENDING_CREATION_TTL_MS = 5 * 60_000;
 const MAX_WORKSPACE_PROJECT_CACHE = 500;
-const MAX_AGENTS_LIST_PAGES = 5;
 
 function isAlreadyAutoNamed(naming: EntityNamingMetadata | null | undefined): boolean {
   if (!naming) return false;
@@ -91,6 +91,7 @@ export interface NamingManagerOptions {
   getNamingSettings: () => HostNamingSettings;
   getRoster: () => readonly TeamMemberProfile[];
   runWorkspaceMutation: <T>(workspaceId: string, fn: () => Promise<T>) => Promise<T>;
+  hostSnapshotService?: HostSnapshotService;
   paseoHome?: string;
   cliLocator?: () => string | null;
   cliExecFile?: CliExecFileFn;
@@ -382,6 +383,7 @@ export class NamingManager {
     workspaceId: string,
     fn: () => Promise<T>,
   ) => Promise<T>;
+  private readonly hostSnapshotService: HostSnapshotService;
   private readonly paseoHome: string | null;
   private readonly cliLocator: () => string | null;
   private readonly cliExecFile: CliExecFileFn;
@@ -414,6 +416,7 @@ export class NamingManager {
     this.getNamingSettings = options.getNamingSettings;
     this.getRoster = options.getRoster;
     this.runWorkspaceMutation = options.runWorkspaceMutation;
+    this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
     this.paseoHome =
       asNonEmptyString(options.paseoHome) ?? asNonEmptyString(process.env.PASEO_HOME);
     this.cliLocator = options.cliLocator ?? (() => defaultLocatePaseoCli());
@@ -815,8 +818,8 @@ export class NamingManager {
 
     if (options.allowAnyRegisteredProject && paseo?.workspaces?.list) {
       try {
-        const listed = await paseo.workspaces.list({ page: { limit: 20 } });
-        for (const ws of listed?.entries ?? []) {
+        const snapshot = await this.hostSnapshotService.getWorkspacesSnapshot(paseo);
+        for (const ws of snapshot?.entries ?? []) {
           if (!ws || ws.archivingAt || ws.background) continue;
           const root = asNonEmptyString(ws.projectRootPath);
           if (root && !isUnsafeNamingCwd(root, this.paseoHome)) {
@@ -2304,41 +2307,34 @@ export class NamingManager {
     }
     try {
       const normWsCwd = workspaceCwd ? normalizePath(workspaceCwd) : "";
-      let cursor: string | undefined;
-      for (let pageIndex = 0; pageIndex < MAX_AGENTS_LIST_PAGES; pageIndex += 1) {
-        const listed = await paseo.agents.list(
-          cursor ? { page: { limit: 200, cursor } } : { page: { limit: 200 } },
-        );
-        for (const entry of listed.entries ?? []) {
-          const ag =
-            (entry as { agent?: Record<string, unknown> }).agent ??
-            (entry as Record<string, unknown>);
-          if (!ag || typeof ag.id !== "string") continue;
-          if (ag.archivedAt || ag.background || this.isInternalAgent(ag as { id: string }))
-            continue;
-          const agWsId = typeof ag.workspaceId === "string" ? ag.workspaceId : null;
-          const agCwd = typeof ag.cwd === "string" ? ag.cwd : null;
-          if (
-            agWsId !== workspaceId &&
-            (!normWsCwd || !agCwd || normalizePath(agCwd) !== normWsCwd)
-          ) {
-            continue;
-          }
-          const handle = paseo.agents.ref(ag.id);
-          const tl = await handle.timeline
-            ?.refetch?.({ direction: "tail", limit: 3, wholeTurns: true })
-            .catch(() => null);
-          const prompt = extractFirstPromptFromTimeline(tl);
-          if (prompt) return prompt;
+      const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(paseo);
+      if (!snapshot) {
+        return null;
+      }
+      for (const ag of snapshot.entries) {
+        if (
+          ag.archivedAt ||
+          ag.background ||
+          this.isInternalAgent({
+            id: ag.id,
+            labels: ag.labels ?? undefined,
+            metadata: ag.metadata ?? undefined,
+          })
+        ) {
+          continue;
         }
-        const nextCursor =
-          listed.pageInfo?.hasMore && listed.pageInfo?.nextCursor
-            ? listed.pageInfo.nextCursor
-            : null;
-        if (!nextCursor || nextCursor === cursor) {
-          break;
+        if (
+          ag.workspaceId !== workspaceId &&
+          (!normWsCwd || !ag.cwd || normalizePath(ag.cwd) !== normWsCwd)
+        ) {
+          continue;
         }
-        cursor = nextCursor;
+        const handle = paseo.agents.ref(ag.id);
+        const tl = await handle.timeline
+          ?.refetch?.({ direction: "tail", limit: 3, wholeTurns: true })
+          .catch(() => null);
+        const prompt = extractFirstPromptFromTimeline(tl);
+        if (prompt) return prompt;
       }
     } catch {
       // Ignore fallback prompt lookup failure
