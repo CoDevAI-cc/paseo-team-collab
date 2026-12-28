@@ -1996,6 +1996,7 @@ export class ModelRouter {
     if (
       !hasPlannedOverride &&
       plannedTrace &&
+      plannedTrace.source !== "explicit" &&
       plannedTrace.status === "eliminated" &&
       plannedTrace.stage === 2 &&
       (plannedTrace.reason === "provider_unavailable" ||

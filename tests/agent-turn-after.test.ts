@@ -30,6 +30,7 @@ import {
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   TEAM_COLLAB_ROUTING_META_KEY,
 } from "../shared/contracts.js";
+import { TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY } from "../shared/model-routing.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 function makeTimelineForTurn(params: {
@@ -1611,6 +1612,209 @@ describe("server/agent-turn-after.ts", () => {
       expect(overDecision?.message).not.toContain("NO_APPROVE");
       expect(overDecision?.message).not.toContain("Review incomplete");
       clearDispatchToolCallBudget(implAgentId);
+    } finally {
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces maxTurns on non-readonly dispatches in permission.before and keeps 3-source readonly fail-closed in agent-turn-after", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-maxturns-readonly-3src-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      // 1. Non-readonly dispatch hits maxTurns: turn_after preserves work (shouldAbort: false), permission.before denies with budget_exceeded
+      const nonReadonlyAgentId = "ag_non_ro_maxturns";
+      clearDispatchToolCallBudget(nonReadonlyAgentId);
+      const nonReadonlyMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "impl",
+          tier: "standard",
+          plannedProvider: "antigravity/gemini-helium",
+          actualProvider: "antigravity/gemini-helium",
+          providerFamily: "google",
+          readonly: false,
+          leaf: true,
+          heterogeneous: false,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:impl",
+          triggerSource: "dispatch",
+          risk: "normal",
+          maxToolCalls: 120,
+          maxTurns: 2,
+          decidedAt: "2026-12-28T00:00:00.000Z",
+        }),
+      };
+      recordObservedTurnToolCalls({
+        agentId: nonReadonlyAgentId,
+        turnId: "t1",
+        toolCallCount: 1,
+        maxToolCalls: 120,
+        maxTurns: 2,
+        readonly: false,
+        usageLedger: ledger,
+      });
+      const turn2 = recordObservedTurnToolCalls({
+        agentId: nonReadonlyAgentId,
+        turnId: "t2",
+        toolCallCount: 1,
+        maxToolCalls: 120,
+        maxTurns: 2,
+        readonly: false,
+        usageLedger: ledger,
+      });
+      expect(turn2.exceeded).toBe(true);
+      expect(turn2.shouldAbort).toBe(false);
+
+      const router = new ModelRouter();
+      const maxTurnsDeny = evaluateReadonlyDispatchPermissionGuard({
+        payload: {
+          agent: { id: nonReadonlyAgentId, workspaceId: "ws_1", metadata: nonReadonlyMeta },
+          request: { id: "req_turn3", kind: "read", name: "read_file" },
+        } as never,
+        modelRouter: router,
+        usageLedger: ledger,
+        agentMetadata: nonReadonlyMeta,
+      });
+      expect(maxTurnsDeny?.type).toBe("deny");
+      expect(maxTurnsDeny?.message).toContain("Turn budget exceeded (2/2 max turns)");
+      expect(maxTurnsDeny?.message).not.toContain("NO_APPROVE");
+      const maxTurnsEvents = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === nonReadonlyAgentId && e.detail?.includes('"maxTurns":2'),
+        );
+      expect(maxTurnsEvents.some((e) => e.action === "bot.dispatch.budget_exceeded")).toBe(true);
+      expect(maxTurnsEvents.some((e) => e.action === "bot.dispatch.readonly_blocked")).toBe(false);
+      clearDispatchToolCallBudget(nonReadonlyAgentId);
+
+      // 2. Three-source readonly fail-closed: metadata has readonly=false, ONLY label is true
+      const labelAgentId = "ag_ro_label_only";
+      clearDispatchToolCallBudget(labelAgentId);
+      const nonRoMetaWithCap = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "review",
+          tier: "review",
+          plannedProvider: "glm-acp-agent/glm-5.4",
+          actualProvider: "glm-acp-agent/glm-5.4",
+          providerFamily: "zhipu",
+          readonly: false,
+          leaf: true,
+          heterogeneous: false,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:review",
+          triggerSource: "dispatch",
+          risk: "normal",
+          maxToolCalls: 2,
+          decidedAt: "2026-12-28T00:00:00.000Z",
+        }),
+      };
+      const labelStopSpy = vi.fn().mockResolvedValue(undefined);
+      const labelServicePaseo = {
+        agents: { ref: vi.fn(() => ({ stop: labelStopSpy })) },
+      } as unknown as AgentTurnAfterContext["paseo"];
+      const labelHarness = createDepsHarness({
+        resolveServicePaseo: vi.fn(() => labelServicePaseo),
+        usageLedger: ledger,
+        recordObservedTurnToolCalls,
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_lbl", item: { type: "user_message", text: "Review" } },
+            ...Array.from({ length: 4 }, (_, i) => ({
+              turnId: turnId ?? "t_lbl",
+              item: { type: "tool_call", name: "read_file", status: "completed", id: `tc_${i}` },
+            })),
+            { turnId: turnId ?? "t_lbl", item: { type: "assistant_message", text: "Done" } },
+          ],
+          hasOlder: false,
+        })),
+      });
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: {
+            ...makePayload().agent!,
+            id: labelAgentId,
+            metadata: nonRoMetaWithCap,
+            labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+          } as unknown as NonNullable<AgentTurnAfterPayload["agent"]>,
+          turnId: "t_lbl",
+        }),
+        { paseo: labelHarness.contextPaseo, signal: new AbortController().signal },
+        labelHarness.deps,
+      );
+      expect(labelStopSpy).toHaveBeenCalledTimes(1);
+      expect(
+        ledger
+          .queryAuditEvents({ category: "policy_guard", limit: 50 })
+          .events.some(
+            (e) => e.agentId === labelAgentId && e.action === "bot.dispatch.readonly_blocked",
+          ),
+      ).toBe(true);
+      clearDispatchToolCallBudget(labelAgentId);
+
+      // 3. Three-source readonly fail-closed: metadata has readonly=false, ONLY activeRouting has readonly: true
+      const registryAgentId = "ag_ro_registry_only";
+      clearDispatchToolCallBudget(registryAgentId);
+      const regStopSpy = vi.fn().mockResolvedValue(undefined);
+      const regServicePaseo = {
+        agents: { ref: vi.fn(() => ({ stop: regStopSpy })) },
+      } as unknown as AgentTurnAfterContext["paseo"];
+      const regHarness = createDepsHarness({
+        resolveServicePaseo: vi.fn(() => regServicePaseo),
+        usageLedger: ledger,
+        recordObservedTurnToolCalls,
+        modelRouter: {
+          getActiveRouting: vi.fn(() => ({
+            presetId: "review",
+            tier: "review" as const,
+            plannedProvider: "glm-acp-agent/glm-5.4",
+            actualProvider: "glm-acp-agent/glm-5.4",
+            providerFamily: "zhipu",
+            readonly: true,
+            leaf: true,
+            heterogeneous: false,
+            heterogeneousDegraded: false,
+            fallbackUsed: false,
+            reason: "preset:review",
+            triggerSource: "dispatch" as const,
+            risk: "normal" as const,
+            decidedAt: "2026-12-28T00:00:00.000Z",
+          })),
+        },
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_reg", item: { type: "user_message", text: "Review" } },
+            ...Array.from({ length: 4 }, (_, i) => ({
+              turnId: turnId ?? "t_reg",
+              item: { type: "tool_call", name: "read_file", status: "completed", id: `tc_${i}` },
+            })),
+            { turnId: turnId ?? "t_reg", item: { type: "assistant_message", text: "Done" } },
+          ],
+          hasOlder: false,
+        })),
+      });
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: {
+            ...makePayload().agent!,
+            id: registryAgentId,
+            metadata: nonRoMetaWithCap,
+          },
+          turnId: "t_reg",
+        }),
+        { paseo: regHarness.contextPaseo, signal: new AbortController().signal },
+        regHarness.deps,
+      );
+      expect(regStopSpy).toHaveBeenCalledTimes(1);
+      expect(
+        ledger
+          .queryAuditEvents({ category: "policy_guard", limit: 50 })
+          .events.some(
+            (e) => e.agentId === registryAgentId && e.action === "bot.dispatch.readonly_blocked",
+          ),
+      ).toBe(true);
+      clearDispatchToolCallBudget(registryAgentId);
     } finally {
       ledger.close();
       rmSync(tmpDir, { recursive: true, force: true });

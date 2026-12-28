@@ -9383,6 +9383,9 @@ export class BotRuntime {
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
     if (params.asksUser || params.stopKind === "asks_user") {
+      if (!dispatch.notifyOnComplete) {
+        return;
+      }
       const settledPauseNote =
         settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? null;
       await this.dispatchWakeupHooks?.onPaused?.(dispatch, settledPauseNote, params.paseo, nowIso);

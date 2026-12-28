@@ -2857,7 +2857,7 @@ export class BotDelegationCoordinator {
       ownedDel && this.isActiveDelegationStatus(ownedDel.status)
         ? ownedDel
         : this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
-    if (!del || del.status !== "running") return;
+    if (!del || !this.isActiveDelegationStatus(del.status)) return;
     const nativeChildren = await this.inspectActiveNativeChildrenForDelegation(del, paseo);
     if (
       this.memoryStore.listActiveDelegationsByCallerAgentId(del.botAgentId).length > 0 ||

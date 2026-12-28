@@ -667,13 +667,18 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           const headline = redactSecrets(
             formatRoutingRelayHeadline(plannedProvider, nextProvider, reasonTag),
           );
+          const attemptReadonly =
+            routeRes.decision.readonly === true ||
+            labels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true"
+              ? true
+              : routeRes.decision.readonly;
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             systemPrompt,
             routeRes.decision.maxToolCalls,
             {
               softMaxToolCalls: routeRes.decision.softMaxToolCalls,
               maxTurns: routeRes.decision.maxTurns,
-              readonly: routeRes.decision.readonly,
+              readonly: attemptReadonly,
             },
           );
 
@@ -1930,17 +1935,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             refreshErr = err;
             return null;
           });
-          const ag = refreshed?.agent ?? ref.current?.() ?? null;
+          let refreshErrMsg = "";
+          if (refreshErr instanceof Error) {
+            refreshErrMsg = refreshErr.message;
+          } else if (refreshErr) {
+            refreshErrMsg = String(refreshErr);
+          }
+          const isNotFoundErr =
+            refreshErrMsg.length > 0 &&
+            /not\s*found|unknown\s+agent|no\s+such|404/i.test(refreshErrMsg);
+          const ag = refreshed?.agent ?? (isNotFoundErr ? null : (ref.current?.() ?? null));
           if (!ag) {
-            let refreshErrMsg = "";
-            if (refreshErr instanceof Error) {
-              refreshErrMsg = refreshErr.message;
-            } else if (refreshErr) {
-              refreshErrMsg = String(refreshErr);
-            }
-            const isUnavailable =
-              refreshErrMsg.length > 0 &&
-              !/not\s*found|unknown\s+agent|no\s+such|404/i.test(refreshErrMsg);
+            const isUnavailable = refreshErrMsg.length > 0 && !isNotFoundErr;
             const errorCode = isUnavailable ? "agent_unavailable" : "agent_not_found";
             return {
               text: isUnavailable
@@ -2004,8 +2010,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             taskId: input.taskId ?? null,
             queuedBehindTurnId: preexistingTurnId,
           });
-          // Reset per-dispatch tool budget when explicitly reusing an agent for a follow-up prompt.
-          clearDispatchToolCallBudget(input.agentId);
           const attributedPrompt = `[dispatched by bot:${liveBot.id}] ${input.prompt}`;
           try {
             try {
@@ -2030,6 +2034,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             }
             throw err;
           }
+          // Reset per-dispatch tool budget only after ref.send succeeds so failures preserve prior budget/breaker state.
+          clearDispatchToolCallBudget(input.agentId);
           recordBotAudit(usageLedger, liveBot, {
             category: "workspace_lifecycle",
             action: "bot.dispatch_agent.send",
@@ -2310,13 +2316,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
+          const attemptReadonly =
+            routingDecision?.readonly === true ||
+            input.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true"
+              ? true
+              : routingDecision?.readonly;
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             input.systemPrompt,
             routingDecision?.maxToolCalls,
             {
               softMaxToolCalls: routingDecision?.softMaxToolCalls,
               maxTurns: routingDecision?.maxTurns,
-              readonly: routingDecision?.readonly,
+              readonly: attemptReadonly,
             },
           );
           botTaskService?.beginPluginDispatchCreate(input.workspaceId);

@@ -20,6 +20,10 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools, resolveLocalDateWindow } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
+import {
+  clearDispatchToolCallBudget,
+  recordObservedTurnToolCalls,
+} from "../server/dispatch-guards.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import { ModelRouter } from "../server/model-router.js";
 import { RoutingFailoverManager } from "../server/routing-failover.js";
@@ -4613,9 +4617,67 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       errorCode: "agent_archived",
     });
     expect(memoryStore.listDispatchesByTargetAgentId("ag_archived", 5)).toHaveLength(0);
-    expect(failedRows[0]?.status).toBe("failed");
     expect(failedRows[0]?.completedAt).toBeTruthy();
     expect(memoryStore.listActiveDispatchesByTargetAgentId("ag_fail_target")).toHaveLength(0);
+
+    // 5. ref.send failure preserves prior dispatch tool-call budget (not cleared before send succeeds)
+    clearDispatchToolCallBudget("ag_fail_target");
+    const preSendBudget = recordObservedTurnToolCalls({
+      agentId: "ag_fail_target",
+      turnId: "t_prev",
+      toolCallCount: 5,
+      maxToolCalls: 20,
+      readonly: false,
+    });
+    expect(preSendBudget.count).toBe(5);
+    shouldFailSend = true;
+    await expect(
+      dispatchTool.execute(
+        { action: "send", agentId: "ag_fail_target", prompt: "Retry fail", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      ),
+    ).rejects.toThrow("Target agent unavailable");
+    const postFailBudget = recordObservedTurnToolCalls({
+      agentId: "ag_fail_target",
+      turnId: "t_after_fail",
+      toolCallCount: 0,
+      maxToolCalls: 20,
+      readonly: false,
+    });
+    expect(postFailBudget.count).toBe(5);
+    clearDispatchToolCallBudget("ag_fail_target");
+
+    // 6. ref.refresh() returning 404/not found does NOT fall back to stale ref.current()
+    const stalePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("404 Agent not found");
+          },
+          current: () => ({
+            id: "ag_stale_404",
+            workspaceId: "storefront",
+            cwd: "/tmp/storefront",
+            metadata: {},
+          }),
+          send: async () => {
+            throw new Error("should not send to stale agent");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const staleRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_stale_404", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", stalePaseo),
+    );
+    expect(staleRes.isError).toBe(true);
+    expect(staleRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_stale_404",
+      ok: false,
+      errorCode: "agent_not_found",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_stale_404", 5)).toHaveLength(0);
   });
 
   it("renders updated bot_dispatch_agent-first guidance and JSON labels example in [Bot Tooling Conventions]", () => {

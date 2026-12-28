@@ -290,8 +290,10 @@ export function detectLiveIssue(input: DetectLiveIssueInput): LiveIssue | null {
       const aCommands = tail6.filter((c) => c.name === a && c.command);
       const bCommands = tail6.filter((c) => c.name === b && c.command);
       const hasOnlyPollingCommands =
-        (aCommands.length > 0 && aCommands.every((c) => isLongWaitOrPollingCommand(c.command))) ||
-        (bCommands.length > 0 && bCommands.every((c) => isLongWaitOrPollingCommand(c.command)));
+        (aCommands.length === 3 &&
+          aCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command))) ||
+        (bCommands.length === 3 &&
+          bCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command)));
       if (!hasScheduleOrWaitTool && !hasOnlyPollingCommands) {
         const pairKey = a < b ? `${a}+${b}` : `${b}+${a}`;
         return {

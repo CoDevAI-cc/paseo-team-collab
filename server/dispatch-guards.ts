@@ -1306,6 +1306,28 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
       );
     }
     if (
+      typeof effectiveMaxTurns === "number" &&
+      Number.isFinite(effectiveMaxTurns) &&
+      effectiveMaxTurns > 0
+    ) {
+      const turnCap = Math.trunc(effectiveMaxTurns);
+      if (tracker.turnCount >= turnCap) {
+        tracker.overBudgetAudited = true;
+        return deny(
+          isReadonly
+            ? `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
+            : `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Stop invoking tools and deliver your final summary now.`,
+          JSON.stringify({
+            toolName,
+            turnCount: tracker.turnCount,
+            maxTurns: turnCap,
+            readonly: isReadonly,
+          }),
+          isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
+        );
+      }
+    }
+    if (
       typeof effectiveMaxToolCalls === "number" &&
       Number.isFinite(effectiveMaxToolCalls) &&
       effectiveMaxToolCalls > 0

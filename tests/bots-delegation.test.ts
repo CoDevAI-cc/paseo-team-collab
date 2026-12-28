@@ -8983,6 +8983,64 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
           (m) => m.agentId === callerAgent.id && m.text.includes("[Bot Needs Input"),
         ),
       ).toHaveLength(1);
+
+      // notifyOnComplete: false child dispatch with asks_user must NOT invoke onPaused
+      const silentDsp = memoryStore.createBotDispatch({
+        sourceBotId: del.botId,
+        sourceThreadId: del.botThreadId,
+        targetAgentId: "ag_child_silent",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "Silent background check",
+        taskId: del.taskId ?? null,
+      });
+      const onPausedSpy = vi.fn(async () => {});
+      runtime.setDispatchWakeupHooks({
+        onQueued: (threadId, dispatchId, nowIso) => {
+          localCoord.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+        },
+        onCleared: (threadId, dispatchId) => {
+          localCoord.clearDispatchWakeupQueued(threadId, dispatchId);
+        },
+        onPaused: onPausedSpy,
+        onUnavailable: (dispatch, reason, paseo, nowIso) =>
+          localCoord.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_child_silent",
+        dispatchId: silentDsp.dispatchId,
+        workspaceId: "ws_storefront",
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        resultSummary: "Waiting silently",
+        paseo: localHarness.paseo,
+      });
+      expect(onPausedSpy).not.toHaveBeenCalled();
+
+      // Wakeup failure while delegation is in needs_input must settle delegation as failed (no permanent hang)
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "failed",
+        resultSummary: "Child exited",
+        completedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      memoryStore.updateBotDispatchStatus(silentDsp.dispatchId, {
+        status: "failed",
+        resultSummary: "Silent child exited",
+        completedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const settledDispatch = memoryStore.getBotDispatch(dsp.dispatchId)!;
+      await localCoord.handleDispatchWakeupUnavailable(
+        settledDispatch,
+        "Scheduler paused",
+        localHarness.paseo,
+      );
+      const afterUnavailable = memoryStore.getDelegation(del.delegationId)!;
+      expect(afterUnavailable.status).toBe("failed");
+      expect(afterUnavailable.resultSummary).toContain("Scheduler paused");
     } finally {
       runtime.setDispatchWakeupHooks(null);
       localCoord.dispose();

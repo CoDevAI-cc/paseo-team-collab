@@ -14,6 +14,7 @@ import {
   type WorkspaceOwnerMetadata,
   type WorkspaceSoundOverride,
 } from "../shared/contracts.js";
+import { TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY } from "../shared/model-routing.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
   classifyTurnStop,
@@ -1058,6 +1059,20 @@ export async function handleAgentTurnAfter(
       parseAgentRoutingMetadata(snapshot.snapMetadata ?? agent.metadata) ??
       deps.modelRouter.getActiveRouting(agent.id);
     let hardBreakerAbortReason: string | null = null;
+    const registryRouting = deps.modelRouter.getActiveRouting(agent.id);
+    const metaReadonly = effectiveTurnRoutingMeta?.readonly;
+    const registryReadonly = registryRouting?.readonly;
+    const labelReadonly =
+      snapshot.snapLabels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true" ||
+      (agent as { labels?: Readonly<Record<string, string>> }).labels?.[
+        TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY
+      ] === "true";
+    let effectiveReadonly: boolean | undefined;
+    if (metaReadonly === true || registryReadonly === true || labelReadonly) {
+      effectiveReadonly = true;
+    } else if (metaReadonly === false || registryReadonly === false) {
+      effectiveReadonly = false;
+    }
     if (
       effectiveTurnRoutingMeta?.maxToolCalls !== undefined ||
       effectiveTurnRoutingMeta?.maxTurns !== undefined
@@ -1069,7 +1084,7 @@ export async function handleAgentTurnAfter(
         maxToolCalls: effectiveTurnRoutingMeta.maxToolCalls,
         softMaxToolCalls: effectiveTurnRoutingMeta.softMaxToolCalls,
         maxTurns: effectiveTurnRoutingMeta.maxTurns,
-        readonly: effectiveTurnRoutingMeta.readonly === true,
+        readonly: effectiveReadonly,
         workspaceId: ownership.effectiveWorkspaceId ?? null,
         usageLedger: deps.usageLedger,
       });
