@@ -22,6 +22,7 @@ import {
   type HubLeaseBroker,
   type LeaseAuditLogEvent,
 } from "./hub-lease-broker.js";
+import { extractGitTargetRepoFromCommand } from "./shell-git-policy.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -245,45 +246,7 @@ async function defaultResolveRepoSlugFromCwd(cwd: string, host: string): Promise
 }
 
 export function extractRepoSlugFromCommand(command: string, targetHost: string): string | null {
-  const normalizedTargetHost = normalizeGiteaHost(targetHost);
-  if (!normalizedTargetHost) {
-    return null;
-  }
-
-  // Match explicit HTTP(S)/SSH URLs targeting the Gitea host.
-  const urlRe = /(?:https?|ssh):\/\/[^\s"'`]+/gi;
-  for (const match of command.matchAll(urlRe)) {
-    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
-    if (slug) {
-      return slug;
-    }
-  }
-
-  // Match SCP-style SSH URLs (e.g. git@git.ezcloud.cc:owner/repo.git).
-  const scpRe = /\b[^\s"'`@]+@[^\s"'`:]+:[^\s"'`]+/g;
-  for (const match of command.matchAll(scpRe)) {
-    const slug = parseRepoSlugFromRemoteUrl(match[0], normalizedTargetHost);
-    if (slug) {
-      return slug;
-    }
-  }
-
-  // Match explicit `--repo owner/repo`, `-R owner/repo`, or `-r owner/repo` flags used by `gt`/`tea`.
-  const repoFlagRe = /(?:^|\s)(?:--repo|-r|-R)(?:=|\s+)["']?([^\s"'`]+)["']?/g;
-  for (const match of command.matchAll(repoFlagRe)) {
-    const candidate = match[1];
-    if (!candidate) continue;
-    const fromUrl = parseRepoSlugFromRemoteUrl(candidate, normalizedTargetHost);
-    if (fromUrl) {
-      return fromUrl;
-    }
-    const direct = normalizeAndValidateRepoSlug(candidate);
-    if (direct) {
-      return direct;
-    }
-  }
-
-  return null;
+  return extractGitTargetRepoFromCommand(command, targetHost, normalizeAndValidateRepoSlug);
 }
 
 function buildStrictHostSet(hosts?: readonly string[]): ReadonlySet<string> {
