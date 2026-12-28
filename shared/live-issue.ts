@@ -29,6 +29,24 @@ const ASYNC_SUBAGENT_TOOL_NAMES = new Set([
   "mcp_paseo_create_agent",
 ]);
 
+const SCHEDULE_OR_WAIT_TOOL_NAMES = new Set([
+  "schedule",
+  "create_schedule",
+  "sleep",
+  "wait",
+  "browser_wait",
+  "timer",
+]);
+
+function isScheduleOrWaitToolName(name: string | null | undefined): boolean {
+  if (!name) return false;
+  const lower = name.trim().toLowerCase();
+  if (SCHEDULE_OR_WAIT_TOOL_NAMES.has(lower)) return true;
+  const segments = lower.split(/[.:/]|__/);
+  const last = segments[segments.length - 1] ?? lower;
+  return SCHEDULE_OR_WAIT_TOOL_NAMES.has(last);
+}
+
 function isAsyncSubagentTool(call: ParsedToolCall | null | undefined): boolean {
   if (!call) {
     return false;
@@ -268,16 +286,26 @@ export function detectLiveIssue(input: DetectLiveIssueInput): LiveIssue | null {
       tail6[4].name === a &&
       tail6[5].name === b;
     if (isPingPong && isWithinLoopWindow(tail6)) {
-      const pairKey = a < b ? `${a}+${b}` : `${b}+${a}`;
-      return {
-        kind: "looping",
-        key: `loop:pingpong:${pairKey}`,
-        toolName: `${a}/${b}`,
-        repeatCount: 6,
-        silentMs: null,
-        summary: `Ping-pong between ${a} and ${b} (6 calls)`,
-        detectedAt,
-      };
+      const hasScheduleOrWaitTool = isScheduleOrWaitToolName(a) || isScheduleOrWaitToolName(b);
+      const aCommands = tail6.filter((c) => c.name === a && c.command);
+      const bCommands = tail6.filter((c) => c.name === b && c.command);
+      const hasOnlyPollingCommands =
+        (aCommands.length === 3 &&
+          aCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command))) ||
+        (bCommands.length === 3 &&
+          bCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command)));
+      if (!hasScheduleOrWaitTool && !hasOnlyPollingCommands) {
+        const pairKey = a < b ? `${a}+${b}` : `${b}+${a}`;
+        return {
+          kind: "looping",
+          key: `loop:pingpong:${pairKey}`,
+          toolName: `${a}/${b}`,
+          repeatCount: 6,
+          silentMs: null,
+          summary: `Ping-pong between ${a} and ${b} (6 calls)`,
+          detectedAt,
+        };
+      }
     }
   }
 

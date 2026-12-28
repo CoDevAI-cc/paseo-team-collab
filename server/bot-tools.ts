@@ -667,12 +667,18 @@ function armDispatchFirstByteWatch(params: DispatchFirstByteWatchParams): void {
           const headline = redactSecrets(
             formatRoutingRelayHeadline(plannedProvider, nextProvider, reasonTag),
           );
+          const attemptReadonly =
+            routeRes.decision.readonly === true ||
+            labels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true"
+              ? true
+              : routeRes.decision.readonly;
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             systemPrompt,
             routeRes.decision.maxToolCalls,
             {
               softMaxToolCalls: routeRes.decision.softMaxToolCalls,
               maxTurns: routeRes.decision.maxTurns,
+              readonly: attemptReadonly,
             },
           );
 
@@ -1924,17 +1930,59 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             return { text: "Agents API is unavailable on this host.", isError: true };
           }
           const ref = context.paseo.agents.ref(input.agentId);
-          const refreshed = await ref.refresh().catch(() => null);
-          const ag = refreshed?.agent ?? ref.current?.() ?? null;
-          if (ag && isInternalBotAgentRecord(ag)) {
+          let refreshErr: unknown = null;
+          const refreshed = await ref.refresh().catch((err) => {
+            refreshErr = err;
+            return null;
+          });
+          let refreshErrMsg = "";
+          if (refreshErr instanceof Error) {
+            refreshErrMsg = refreshErr.message;
+          } else if (refreshErr) {
+            refreshErrMsg = String(refreshErr);
+          }
+          const isNotFoundErr =
+            refreshErrMsg.length > 0 &&
+            /not\s*found|unknown\s+agent|no\s+such|404/i.test(refreshErrMsg);
+          const ag = refreshed?.agent ?? (isNotFoundErr ? null : (ref.current?.() ?? null));
+          if (!ag) {
+            const isUnavailable = refreshErrMsg.length > 0 && !isNotFoundErr;
+            const errorCode = isUnavailable ? "agent_unavailable" : "agent_not_found";
+            return {
+              text: isUnavailable
+                ? `Refused: unable to verify agent '${input.agentId}' (${redactSecrets(refreshErrMsg)}).`
+                : `Refused: agent '${input.agentId}' was not found or has been removed. Start a new agent with action='create'.`,
+              isError: true,
+              structuredContent: {
+                action: "send",
+                agentId: input.agentId,
+                ok: false,
+                errorCode,
+              },
+            };
+          }
+          if ((ag as { archivedAt?: string | null }).archivedAt) {
+            const archivedAt = String((ag as { archivedAt?: string | null }).archivedAt);
+            return {
+              text: `Refused: agent '${input.agentId}' is archived (${archivedAt}). Start a new agent with action='create'.`,
+              isError: true,
+              structuredContent: {
+                action: "send",
+                agentId: input.agentId,
+                ok: false,
+                errorCode: "agent_archived",
+                archivedAt,
+              },
+            };
+          }
+          if (isInternalBotAgentRecord(ag)) {
             return {
               text: "Refused: cannot dispatch directly into another managed Team Bot.",
               isError: true,
             };
           }
-          const dirBase = ag?.cwd ? path.basename(ag.cwd) : null;
+          const dirBase = ag.cwd ? path.basename(ag.cwd) : null;
           if (
-            ag &&
             !isProjectAllowedByGuardrails(liveBot.guardrails, [ag.workspaceId, ag.cwd, dirBase])
           ) {
             return {
@@ -1986,6 +2034,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             }
             throw err;
           }
+          // Reset per-dispatch tool budget only after ref.send succeeds so failures preserve prior budget/breaker state.
+          clearDispatchToolCallBudget(input.agentId);
           recordBotAudit(usageLedger, liveBot, {
             category: "workspace_lifecycle",
             action: "bot.dispatch_agent.send",
@@ -2266,12 +2316,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
+          const attemptReadonly =
+            routingDecision?.readonly === true ||
+            input.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true"
+              ? true
+              : routingDecision?.readonly;
           const attemptSystemPrompt = appendToolCallBudgetSystemPrompt(
             input.systemPrompt,
             routingDecision?.maxToolCalls,
             {
               softMaxToolCalls: routingDecision?.softMaxToolCalls,
               maxTurns: routingDecision?.maxTurns,
+              readonly: attemptReadonly,
             },
           );
           botTaskService?.beginPluginDispatchCreate(input.workspaceId);
@@ -2280,10 +2336,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             for (let i = 0; i < modeCandidates.length; i += 1) {
               const candidateMode = modeCandidates[i];
               let attemptModeGuardMeta: string | null = null;
+              const isImplicitDefaultSelection =
+                guardEval.requestedModeId === null &&
+                (guardEval.reason === "default_mode_interactive" ||
+                  guardEval.reason === "implicit_default_mode_interactive");
               if (guardEval.outcome === "coerce") {
                 if (candidateMode) {
                   attemptModeGuardMeta = JSON.stringify({
-                    action: "coerced",
+                    action: isImplicitDefaultSelection ? "default_selected" : "coerced",
                     from: guardEval.requestedModeId ?? "default",
                     to: candidateMode,
                     botId: liveBot.id,
@@ -2507,16 +2567,22 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
         if (guardEval.outcome === "coerce") {
-          recordBotAudit(usageLedger, liveBot, {
-            category: "policy_guard",
-            action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
-            riskLevel: "medium",
-            workspaceId: input.workspaceId,
-            agentId: handle.id,
-            summary: appliedMode
-              ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
-              : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
-          });
+          const isImplicitDefaultSelection =
+            guardEval.requestedModeId === null &&
+            (guardEval.reason === "default_mode_interactive" ||
+              guardEval.reason === "implicit_default_mode_interactive");
+          if (!appliedMode || !isImplicitDefaultSelection) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              agentId: handle.id,
+              summary: appliedMode
+                ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
+                : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
+            });
+          }
         } else if (guardEval.outcome === "warn") {
           recordBotAudit(usageLedger, liveBot, {
             category: "policy_guard",

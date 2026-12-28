@@ -8855,4 +8855,195 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("propagates dispatched asks_user (e.g. LEASE_PENDING_APPROVAL) to parent delegation as needs_input and wakes caller", async () => {
+    const localHarness = createMockPaseoHarness();
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    runtime.setDispatchWakeupHooks({
+      onQueued: (threadId, dispatchId, nowIso) => {
+        localCoord.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+      },
+      onCleared: (threadId, dispatchId) => {
+        localCoord.clearDispatchWakeupQueued(threadId, dispatchId);
+      },
+      onPaused: (dispatch, note, paseo, nowIso) =>
+        localCoord.handleDispatchPaused(dispatch, note, paseo, nowIso),
+      onUnavailable: (dispatch, reason, paseo, nowIso) =>
+        localCoord.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+    });
+    try {
+      const callerBotRes = await runtime.createBot(
+        {
+          name: "Caller COO",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: ["worker-cto"],
+        },
+        localHarness.paseo,
+      );
+      await runtime.createBot(
+        {
+          id: "worker-cto",
+          name: "Worker CTO",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        localHarness.paseo,
+      );
+      const callerAgent = localHarness.agents.get(callerBotRes.summary.threads[0]!.agentId)!;
+      const openRes = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: callerAgent.id,
+            workspaceId: null,
+            cwd: callerAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: callerAgent.title,
+            background: false,
+            labels: callerAgent.labels,
+            metadata: callerAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: localHarness.paseo } as never,
+      );
+      const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const delRes = (await delegateTool.execute(
+        {
+          botId: "worker-cto",
+          task: "Push release tag",
+          mode: "async",
+        },
+        makeToolContext(callerAgent, localHarness.paseo) as never,
+      )) as { structuredContent: { delegationId: string; threadId: string } };
+      const del = memoryStore.getDelegation(delRes.structuredContent.delegationId)!;
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: del.botId,
+        sourceThreadId: del.botThreadId,
+        targetAgentId: "ag_child_lease",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "git push origin v1.2.3",
+        taskId: del.taskId ?? null,
+      });
+
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_child_lease",
+        dispatchId: dsp.dispatchId,
+        workspaceId: "ws_storefront",
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        resultSummary: "LEASE_PENDING_APPROVAL: approve push at https://example.test/lease/123",
+        paseo: localHarness.paseo,
+      });
+
+      const updatedDel = memoryStore.getDelegation(del.delegationId)!;
+      expect(updatedDel.status).toBe("needs_input");
+      expect(updatedDel.resultSummary).toContain("LEASE_PENDING_APPROVAL");
+      expect(updatedDel.resultSummary).toContain(dsp.dispatchId);
+      expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
+      expect(updatedDel.callbackDelivered).toBe(false);
+      const wakeupMessages = localHarness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id && m.text.includes("[Bot Needs Input"),
+      );
+      expect(wakeupMessages).toHaveLength(1);
+      expect(wakeupMessages[0]?.text).toContain("LEASE_PENDING_APPROVAL");
+
+      // Repeated asks_user while already needs_input does not spam duplicate wakeups
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_child_lease",
+        dispatchId: dsp.dispatchId,
+        workspaceId: "ws_storefront",
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        resultSummary: "LEASE_PENDING_APPROVAL: still waiting",
+        paseo: localHarness.paseo,
+      });
+      expect(
+        localHarness.sentMessages.filter(
+          (m) => m.agentId === callerAgent.id && m.text.includes("[Bot Needs Input"),
+        ),
+      ).toHaveLength(1);
+
+      // notifyOnComplete: false child dispatch with asks_user must NOT invoke onPaused
+      const silentDsp = memoryStore.createBotDispatch({
+        sourceBotId: del.botId,
+        sourceThreadId: del.botThreadId,
+        targetAgentId: "ag_child_silent",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "Silent background check",
+        taskId: del.taskId ?? null,
+      });
+      const onPausedSpy = vi.fn(async () => {});
+      runtime.setDispatchWakeupHooks({
+        onQueued: (threadId, dispatchId, nowIso) => {
+          localCoord.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+        },
+        onCleared: (threadId, dispatchId) => {
+          localCoord.clearDispatchWakeupQueued(threadId, dispatchId);
+        },
+        onPaused: onPausedSpy,
+        onUnavailable: (dispatch, reason, paseo, nowIso) =>
+          localCoord.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_child_silent",
+        dispatchId: silentDsp.dispatchId,
+        workspaceId: "ws_storefront",
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        resultSummary: "Waiting silently",
+        paseo: localHarness.paseo,
+      });
+      expect(onPausedSpy).not.toHaveBeenCalled();
+
+      // Wakeup failure while delegation is in needs_input must settle delegation as failed (no permanent hang)
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "failed",
+        resultSummary: "Child exited",
+        completedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      memoryStore.updateBotDispatchStatus(silentDsp.dispatchId, {
+        status: "failed",
+        resultSummary: "Silent child exited",
+        completedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const settledDispatch = memoryStore.getBotDispatch(dsp.dispatchId)!;
+      await localCoord.handleDispatchWakeupUnavailable(
+        settledDispatch,
+        "Scheduler paused",
+        localHarness.paseo,
+      );
+      const afterUnavailable = memoryStore.getDelegation(del.delegationId)!;
+      expect(afterUnavailable.status).toBe("failed");
+      expect(afterUnavailable.resultSummary).toContain("Scheduler paused");
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+      localCoord.dispose();
+    }
+  });
 });

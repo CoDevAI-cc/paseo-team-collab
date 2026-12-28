@@ -295,6 +295,108 @@ describe("shared/live-issue", () => {
       activeText: "Running step 2",
     });
   });
+
+  it("exempts schedule and CI polling commands from loop:pingpong detection", () => {
+    const baseNow = Date.parse("2026-12-27T10:21:00.000Z");
+    const mkEntry = (offsetSec: number, name: string, command?: string) => ({
+      timestamp: new Date(baseNow - offsetSec * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `${name}_${offsetSec}`,
+        name,
+        status: "completed",
+        error: null,
+        detail: command ? { type: "shell", command } : { type: "unknown", input: { s: 30 } },
+      },
+    });
+
+    // Legitimate CI polling: run_command + schedule alternating 6 calls
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkEntry(180, "run_command", "gh pr checks 123"),
+          mkEntry(150, "schedule"),
+          mkEntry(120, "run_command", "gh pr checks 123"),
+          mkEntry(90, "schedule"),
+          mkEntry(60, "run_command", "gh pr checks 123"),
+          mkEntry(30, "schedule"),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // Legitimate polling command + another tool is also exempt
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkEntry(180, "run_command", "sleep 30"),
+          mkEntry(150, "read_file"),
+          mkEntry(120, "run_command", "sleep 30"),
+          mkEntry(90, "read_file"),
+          mkEntry(60, "run_command", "sleep 30"),
+          mkEntry(30, "read_file"),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // Non-polling alternation (edit_file + run_command test failure) still triggers loop:pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkEntry(180, "edit_file"),
+          mkEntry(150, "run_command", "npm test"),
+          mkEntry(120, "edit_file"),
+          mkEntry(90, "run_command", "npm test"),
+          mkEntry(60, "edit_file"),
+          mkEntry(30, "run_command", "npm test"),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", key: "loop:pingpong:edit_file+run_command" });
+
+    // Polling exemption requires all 3 calls of that tool to be non-failed polling commands
+    const mkFailedEntry = (offsetSec: number, name: string, command: string) => ({
+      timestamp: new Date(baseNow - offsetSec * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `${name}_${offsetSec}_fail`,
+        name,
+        status: "failed",
+        error: "exit 1",
+        detail: { type: "shell", command },
+      },
+    });
+    // One failed polling command -> still triggers loop:pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkEntry(180, "run_command", "gh pr checks 123"),
+          mkEntry(150, "read_file"),
+          mkFailedEntry(120, "run_command", "gh pr checks 123"),
+          mkEntry(90, "read_file"),
+          mkEntry(60, "run_command", "gh pr checks 123"),
+          mkEntry(30, "read_file"),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", key: "loop:pingpong:read_file+run_command" });
+
+    // Fewer than 3 polling commands (one missing command) -> still triggers loop:pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkEntry(180, "run_command", "gh pr checks 123"),
+          mkEntry(150, "read_file"),
+          mkEntry(120, "run_command"),
+          mkEntry(90, "read_file"),
+          mkEntry(60, "run_command", "gh pr checks 123"),
+          mkEntry(30, "read_file"),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", key: "loop:pingpong:read_file+run_command" });
+  });
 });
 
 describe("shared/permission-view", () => {

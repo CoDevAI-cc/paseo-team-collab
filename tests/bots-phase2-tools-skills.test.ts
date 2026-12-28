@@ -20,6 +20,10 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools, resolveLocalDateWindow } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
+import {
+  clearDispatchToolCallBudget,
+  recordObservedTurnToolCalls,
+} from "../server/dispatch-guards.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import { ModelRouter } from "../server/model-router.js";
 import { RoutingFailoverManager } from "../server/routing-failover.js";
@@ -3726,6 +3730,36 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(String(createCalls[0]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
       '"to":"full-access"',
     );
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.some(
+          (e) => e.agentId === "ag_disp_1" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(true);
+
+    // 1b. Omitting modeId resolves unattended default without emitting false child_mode_guard.coerced audit
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Run checks with omitted modeId",
+        provider: "antigravity",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect(createCalls[1]?.config?.modeId).toBe("full-access");
+    expect(String(createCalls[1]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
+      '"action":"default_selected"',
+    );
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.some(
+          (e) => e.agentId === "ag_disp_2" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(false);
 
     // 2. pi omits modeId completely
     await dispatchTool.execute(
@@ -3738,7 +3772,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       },
       opsToolCtx("ag_disp_caller", paseoStub),
     );
-    expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
+    expect("modeId" in (createCalls[2]?.config ?? {})).toBe(false);
 
     // 3. block mode returns tool error without calling create
     botStore.upsertBot({
@@ -3758,7 +3792,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     )) as { isError?: boolean; text: string };
     expect(blockedRes.isError).toBe(true);
     expect(blockedRes.text).toContain("Blocked interactive mode 'plan'");
-    expect(createCalls).toHaveLength(2);
+    expect(createCalls).toHaveLength(3);
   });
 
   it("times out hanging providers.snapshot() and writes accurate per-attempt metadata and post-create audit on fallback retries", async () => {
@@ -4524,8 +4558,126 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     const failedRows = memoryStore.listDispatchesByTargetAgentId("ag_fail_target", 5);
     expect(failedRows).toHaveLength(1);
     expect(failedRows[0]?.status).toBe("failed");
+
+    // 4. Missing or archived target agent fails with structured error without creating dangling dispatch row
+    const missingPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("Agent not found");
+          },
+          current: () => null,
+          send: async () => {
+            throw new Error("should not send");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const missingRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_gone", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", missingPaseo),
+    );
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_gone",
+      ok: false,
+      errorCode: "agent_not_found",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_gone", 5)).toHaveLength(0);
+
+    const archivedPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: {
+              id: "ag_archived",
+              workspaceId: "storefront",
+              cwd: "/tmp/storefront",
+              archivedAt: "2026-12-26T00:00:00.000Z",
+              metadata: {},
+            },
+          }),
+          current: () => null,
+          send: async () => {
+            throw new Error("should not send");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const archivedRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_archived", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", archivedPaseo),
+    );
+    expect(archivedRes.isError).toBe(true);
+    expect(archivedRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_archived",
+      ok: false,
+      errorCode: "agent_archived",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_archived", 5)).toHaveLength(0);
     expect(failedRows[0]?.completedAt).toBeTruthy();
     expect(memoryStore.listActiveDispatchesByTargetAgentId("ag_fail_target")).toHaveLength(0);
+
+    // 5. ref.send failure preserves prior dispatch tool-call budget (not cleared before send succeeds)
+    clearDispatchToolCallBudget("ag_fail_target");
+    const preSendBudget = recordObservedTurnToolCalls({
+      agentId: "ag_fail_target",
+      turnId: "t_prev",
+      toolCallCount: 5,
+      maxToolCalls: 20,
+      readonly: false,
+    });
+    expect(preSendBudget.count).toBe(5);
+    shouldFailSend = true;
+    await expect(
+      dispatchTool.execute(
+        { action: "send", agentId: "ag_fail_target", prompt: "Retry fail", confirmed: true },
+        opsToolCtx("ag_queue_bot_thr", paseoStub),
+      ),
+    ).rejects.toThrow("Target agent unavailable");
+    const postFailBudget = recordObservedTurnToolCalls({
+      agentId: "ag_fail_target",
+      turnId: "t_after_fail",
+      toolCallCount: 0,
+      maxToolCalls: 20,
+      readonly: false,
+    });
+    expect(postFailBudget.count).toBe(5);
+    clearDispatchToolCallBudget("ag_fail_target");
+
+    // 6. ref.refresh() returning 404/not found does NOT fall back to stale ref.current()
+    const stalePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("404 Agent not found");
+          },
+          current: () => ({
+            id: "ag_stale_404",
+            workspaceId: "storefront",
+            cwd: "/tmp/storefront",
+            metadata: {},
+          }),
+          send: async () => {
+            throw new Error("should not send to stale agent");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const staleRes = await dispatchTool.execute(
+      { action: "send", agentId: "ag_stale_404", prompt: "Ping", confirmed: true },
+      opsToolCtx("ag_queue_bot_thr", stalePaseo),
+    );
+    expect(staleRes.isError).toBe(true);
+    expect(staleRes.structuredContent).toMatchObject({
+      action: "send",
+      agentId: "ag_stale_404",
+      ok: false,
+      errorCode: "agent_not_found",
+    });
+    expect(memoryStore.listDispatchesByTargetAgentId("ag_stale_404", 5)).toHaveLength(0);
   });
 
   it("renders updated bot_dispatch_agent-first guidance and JSON labels example in [Bot Tooling Conventions]", () => {

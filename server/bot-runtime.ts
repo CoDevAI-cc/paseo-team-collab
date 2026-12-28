@@ -1093,6 +1093,12 @@ export class BotRuntime {
   private dispatchWakeupHooks: {
     onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
     onCleared?: (threadId: string, dispatchId: string) => void;
+    onPaused?: (
+      dispatch: BotDispatchRecord,
+      note: string | null,
+      paseo: PaseoApi | null | undefined,
+      nowIso: string,
+    ) => Promise<void> | void;
     onUnavailable?: (
       dispatch: BotDispatchRecord,
       reason: string,
@@ -1111,6 +1117,12 @@ export class BotRuntime {
     hooks: {
       onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
       onCleared?: (threadId: string, dispatchId: string) => void;
+      onPaused?: (
+        dispatch: BotDispatchRecord,
+        note: string | null,
+        paseo: PaseoApi | null | undefined,
+        nowIso: string,
+      ) => Promise<void> | void;
       onUnavailable?: (
         dispatch: BotDispatchRecord,
         reason: string,
@@ -9329,9 +9341,6 @@ export class BotRuntime {
     if (active.length === 0) {
       return;
     }
-    if (params.asksUser || params.stopKind === "asks_user") {
-      return;
-    }
 
     const normalizedDispatchId = params.dispatchId?.trim() || null;
     const normalizedTurnId = params.turnId?.trim() || null;
@@ -9371,13 +9380,24 @@ export class BotRuntime {
 
     const nowMs = params.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
+
+    if (params.asksUser || params.stopKind === "asks_user") {
+      if (!dispatch.notifyOnComplete) {
+        return;
+      }
+      const settledPauseNote =
+        settleResultText(rawSummary, { surface: "dispatchCallbackSummary" }) ?? null;
+      await this.dispatchWakeupHooks?.onPaused?.(dispatch, settledPauseNote, params.paseo, nowIso);
+      return;
+    }
+
     let nextStatus: "completed" | "aborted" | "failed" = "failed";
     if (params.outcomeKind === "completed") {
       nextStatus = "completed";
     } else if (params.outcomeKind === "canceled") {
       nextStatus = "aborted";
     }
-    const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
     const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
       status: nextStatus,
