@@ -3998,6 +3998,20 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       expect(cleaned).toContain("[REDACTED_JWT]");
       expect(cleaned).toContain("[REDACTED_PATH]");
 
+      // Strips C1 (\u0085) and Unicode format/bidi control characters (\u202E, \u200B)
+      const bidiDirty = "Release\u202E\u0085\u200Bcheck";
+      const bidiClean = sanitizeLeaseMetadataField(bidiDirty, MAX_LEASE_PURPOSE_LENGTH)!;
+      expect(bidiClean).toBe("Releasecheck");
+      expect(bidiClean).not.toContain("\u202E");
+      expect(bidiClean).not.toContain("\u0085");
+      expect(bidiClean).not.toContain("\u200B");
+
+      // Redacts credentials split by C0/format control characters
+      const splitToken = "token=ok gh\u0007p_1234567890abcdefghijklmnop done";
+      const splitClean = sanitizeLeaseMetadataField(splitToken, MAX_LEASE_PURPOSE_LENGTH)!;
+      expect(splitClean).not.toContain("1234567890abcdefghijklmnop");
+      expect(splitClean).toContain("[REDACTED_TOKEN]");
+
       // Keeps normal readable metadata untouched
       expect(sanitizeLeaseMetadataField("  发布机器人  ", MAX_LEASE_BOT_NAME_LENGTH)).toBe(
         "发布机器人",
@@ -4026,7 +4040,7 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       expect(sanitizeLeaseIdMetadata(jwt)).toBeUndefined();
     });
 
-    it("omits absent optional metadata keys, uses readable default purpose, and sends replaces_lease_id on refresh/expiry/revoke", async () => {
+    it("omits absent optional metadata keys, uses readable default purpose, omits replaces_lease_id on active TTL refresh, and sends it on expiry/revoke reopen", async () => {
       let nowMs = Date.parse("2026-12-28T06:00:00.000Z");
       const postBodies: Array<Record<string, unknown>> = [];
       let leaseSeq = 0;
@@ -4086,7 +4100,7 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
       expect("task_title" in b1).toBe(false);
       expect("replaces_lease_id" in b1).toBe(false);
 
-      // 2. Refresh expiring Hub lease carries real old leaseId as replaces_lease_id
+      // 2. Refresh still-valid expiring Hub lease (remainingMs > 0) MUST NOT send replaces_lease_id
       nowMs += 960_000;
       await broker.resolveLease({
         hubBinding: makeBinding(),
@@ -4100,13 +4114,27 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         taskTitle: "补齐租赁元数据 secret=leak_123",
       });
       const b2 = postBodies[1]!;
-      expect(b2.replaces_lease_id).toBe("ekl_hub_1");
+      expect("replaces_lease_id" in b2).toBe(false);
       expect(b2.bot_name).toBe("运维助手");
       expect(b2.workspace_name).toBe("feat/p2");
       expect(b2.task_title).toBe("补齐租赁元数据 secret=[REDACTED]");
       expect(String(b2.task_title)).not.toContain("leak_123");
 
-      // 3. Git lease: blank purpose uses Chinese default; redeem LEASE_EXPIRED -> reopen carries old leaseId
+      // 2b. Reopen truly expired Hub lease (remainingMs <= 0) carries real old leaseId as replaces_lease_id
+      nowMs += 1_050_000;
+      await broker.resolveLease({
+        hubBinding: makeBinding(),
+        botId: "ops-min",
+        memberId: "alice",
+        hostId: "host-m4",
+        scopes: ["knowledge"],
+        purpose: "Bot 会话启动申请 Hub 临时凭据",
+      });
+      const b3 = postBodies[2]!;
+      expect(b3.replaces_lease_id).toBe("ekl_hub_2");
+
+      // 3. Git lease: blank purpose uses Chinese default; still-valid TTL refresh omits replaces_lease_id;
+      //    redeem LEASE_EXPIRED -> reopen carries old leaseId
       await broker.resolveGitLease({
         botId: "workspace:ws_p2",
         memberUserId: 101,
@@ -4114,13 +4142,24 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         repoSlugs: ["acme/web"],
         purpose: "",
       });
-      const g1 = postBodies[2]!;
+      const g1 = postBodies[3]!;
       expect(g1.purpose).toBe(DEFAULT_GIT_LEASE_PURPOSE);
       expect(g1.purpose).not.toBe("git_gitea");
       expect("replaces_lease_id" in g1).toBe(false);
 
+      nowMs += 960_000;
+      await broker.resolveGitLease({
+        botId: "workspace:ws_p2",
+        memberUserId: 101,
+        hostId: "host-m4",
+        repoSlugs: ["acme/web"],
+        purpose: "会话启动申请 Gitea 仓库读写租约",
+      });
+      const g1Refresh = postBodies[4]!;
+      expect("replaces_lease_id" in g1Refresh).toBe(false);
+
       const redeemed = await broker.redeemGitCredential({
-        leaseId: "ekl_git_3",
+        leaseId: "ekl_git_5",
         repoSlug: "acme/web",
         operation: "git_http",
       });
@@ -4133,8 +4172,8 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         repoSlugs: ["acme/web"],
         purpose: "Gitea 租约过期或失效后重新申请",
       });
-      const g2 = postBodies[3]!;
-      expect(g2.replaces_lease_id).toBe("ekl_git_3");
+      const g2 = postBodies[5]!;
+      expect(g2.replaces_lease_id).toBe("ekl_git_5");
 
       // 4. Revoked Git lease -> next resolve carries revoked leaseId
       const gitKey = HubLeaseBroker.buildGitCacheKey(HUB_URL, 17, "workspace:ws_p2", 101, [
@@ -4148,8 +4187,8 @@ describe("HubLeaseBroker & BotRuntime agent.open.before integration", () => {
         repoSlugs: ["acme/web"],
         purpose: "Gitea 租约过期或失效后重新申请",
       });
-      const g3 = postBodies[4]!;
-      expect(g3.replaces_lease_id).toBe("ekl_git_4");
+      const g3 = postBodies[6]!;
+      expect(g3.replaces_lease_id).toBe("ekl_git_6");
     });
 
     it("passes bot_name, workspace_name, active task_title, and readable Chinese purpose from BotRuntime.handleAgentOpenBefore", async () => {

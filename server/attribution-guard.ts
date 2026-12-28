@@ -49,6 +49,7 @@ import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git
 import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
 import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
 import {
+  DEFAULT_GIT_LEASE_PURPOSE,
   DEFAULT_GIT_LEASE_TTL_SEC,
   type GitLeaseResult,
   type HubLeaseBroker,
@@ -4323,11 +4324,15 @@ export class AttributionGuard {
           if (!effectiveWsId) return undefined;
           const cachedName = this.workspaceById.get(effectiveWsId)?.name?.trim();
           if (cachedName) return cachedName;
-          const snap = context.paseo?.workspaces?.ref?.(effectiveWsId)?.current?.() as
-            | { name?: string | null; title?: string | null }
-            | null
-            | undefined;
-          return snap?.name?.trim() || snap?.title?.trim() || undefined;
+          try {
+            const snap = context.paseo?.workspaces?.ref?.(effectiveWsId)?.current?.() as
+              | { name?: string | null; title?: string | null }
+              | null
+              | undefined;
+            return snap?.name?.trim() || snap?.title?.trim() || undefined;
+          } catch {
+            return undefined;
+          }
         })();
         if (this.giteaUdsServer) {
           const sockPath =
@@ -4379,7 +4384,7 @@ export class AttributionGuard {
                 memberUserId: member.hubUserId,
                 hostId: this.getHostId(),
                 repoSlugs: giteaStrictRepoSlugs,
-                purpose: "会话启动申请 Gitea 仓库读写租约",
+                purpose: DEFAULT_GIT_LEASE_PURPOSE,
                 ...(workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {}),
               })
               .catch(

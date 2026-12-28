@@ -3144,5 +3144,47 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(session?.workspaceName).toBe("feat/human-workspace-meta");
     expect(session?.botName).toBeNull();
     expect(session?.taskTitle).toBeNull();
+
+    // L3: throwing workspaces.ref().current() must not fail agent.open.before and omits workspace_name
+    guard.forgetWorkspace("ws_human_meta");
+    const throwingPaseo = {
+      workspaces: {
+        ref: () => ({
+          current: () => {
+            throw new Error("workspace snapshot unavailable");
+          },
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_human_meta_err",
+          workspaceId: "ws_human_meta_uncached",
+          provider: "codex",
+          cwd: wtDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "Session Title",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "alice",
+              name: "Alice Chen",
+              email: "alice@ezcloud.cc",
+              kind: "member",
+              assignedAt: "2026-12-28T00:00:00.000Z",
+            },
+          } as unknown as Record<string, string>,
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      { signal: new AbortController().signal, paseo: throwingPaseo },
+    );
+    expect(udsServer.getSessionByAgentId("ag_human_meta_err")?.workspaceName).toBeNull();
   });
 });

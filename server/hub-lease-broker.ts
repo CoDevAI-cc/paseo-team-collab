@@ -806,18 +806,12 @@ function truncateUtf16Safe(text: string, maxLength: number): string {
 }
 
 function stripControlChars(raw: string, preserveWhitespace: boolean): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code === 0x7f || code < 0x20) {
-      if (preserveWhitespace && (code === 0x09 || code === 0x0a || code === 0x0d)) {
-        out += raw[i];
-      }
-      continue;
-    }
-    out += raw[i];
+  if (preserveWhitespace) {
+    return raw.replace(/\p{Cc}|\p{Cf}/gu, (ch) =>
+      ch === "\t" || ch === "\n" || ch === "\r" ? ch : "",
+    );
   }
-  return out;
+  return raw.replace(/\p{Cc}|\p{Cf}/gu, "");
 }
 
 /**
@@ -833,7 +827,9 @@ export function sanitizeLeaseMetadataField(
   if (typeof raw !== "string" || maxLength <= 0) {
     return undefined;
   }
-  let out = stripControlChars(redactSecrets(raw), true)
+  // Redact before and after stripping control/format chars so multi-line PEM blocks
+  // are caught on pass 1 and control-char-split tokens (e.g. `gh\u0007p_...`) on pass 2.
+  let out = redactSecrets(stripControlChars(redactSecrets(raw), true))
     .replace(/cdah_env_\S*/gi, "[REDACTED]")
     .replace(/X-Lease-Redeem-Token:\s*\S+/gi, "X-Lease-Redeem-Token: [REDACTED]")
     .replace(/\b(Bearer\s+)(\S+)/gi, (full, prefix: string, value: string) =>
@@ -1321,7 +1317,10 @@ export class HubLeaseBroker {
         (lastStatus.code !== undefined && HUB_REPLACED_STATUS_CODES.has(lastStatus.code)))
         ? lastStatus.leaseId
         : undefined;
-    const replacesLeaseId = request.replacesLeaseId ?? supersededLeaseId ?? lastInvalidatedLeaseId;
+    const replacesLeaseId =
+      request.replacesLeaseId ??
+      lastInvalidatedLeaseId ??
+      (stillValidActive ? undefined : supersededLeaseId);
 
     const promise = this.acquireLeaseInternal({
       meta,
@@ -1963,7 +1962,10 @@ export class HubLeaseBroker {
         (lastGitStatus.code !== undefined && GIT_REPLACED_STATUS_CODES.has(lastGitStatus.code)))
         ? lastGitStatus.leaseId
         : undefined;
-    const replacesLeaseId = request.replacesLeaseId ?? supersededLeaseId ?? lastInvalidatedLeaseId;
+    const replacesLeaseId =
+      request.replacesLeaseId ??
+      lastInvalidatedLeaseId ??
+      (stillValidActive ? undefined : supersededLeaseId);
 
     const promise = this.acquireGitLeaseInternal({
       meta,
