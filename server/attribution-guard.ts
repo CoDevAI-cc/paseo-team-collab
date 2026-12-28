@@ -3421,7 +3421,8 @@ export class AttributionGuard {
       inspection.hasGitCommit ||
       inspection.hasGitPush ||
       inspection.hasGtWrite ||
-      inspection.hasTeaWrite;
+      inspection.hasTeaWrite ||
+      Boolean(inspection.inlineOverrides.forbiddenConfigOverrides?.length);
     const remoteUrls = effectiveRepoCwd
       ? await this.gitConfigurator.listRemoteUrls(effectiveRepoCwd)
       : [];

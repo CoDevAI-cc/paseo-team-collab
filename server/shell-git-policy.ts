@@ -71,6 +71,7 @@ export interface ReadonlyShellVerdict {
 
 export interface ExtractedGitTargets {
   repoSlugs: readonly string[];
+  writeRepoSlugs: readonly string[];
   explicitHosts: readonly string[];
   targetDirs: readonly string[];
 }
@@ -89,13 +90,16 @@ export const SHELL_WRAPPERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh",
 
 // oxlint-disable-next-line no-control-regex -- intentional CR/LF/NUL sanitization guard
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;
+const SAFE_GIT_BRACE_BODY_RE = /^[a-zA-Z0-9._/:~+-]*$/;
+const SENSITIVE_BIN_IN_RAW_RE = /(?:^|[\s;&|(){}'"`])(git|gt|tea|gh)(?:$|[\s;&|(){}'"`])/gi;
 
 const GIT_REMOTE_URL_SUBCOMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
 
+// Note: `--repo` is intentionally excluded here so it is parsed explicitly as a remote target.
 const GIT_REMOTE_VALUE_FLAGS = new Set([
   "-o",
   "--push-option",
-  "--repo",
   "--receive-pack",
   "--upload-pack",
   "--exec",
@@ -118,7 +122,7 @@ const GIT_FLAGS_WITH_VALUE = new Set([
   "--config-env",
 ]);
 
-// Verified against `gt help environment` (v2.3.0): strictly exclude boolean flags (-y, --yes, --no-input, --debug, --interactive, -h, --help, --version)
+// Verified against `gt help environment` (v2.3.0): exclude boolean flags.
 const GT_FLAGS_WITH_VALUE = new Set([
   "-R",
   "--repo",
@@ -135,7 +139,7 @@ const GT_FLAGS_WITH_VALUE = new Set([
   "--csv",
 ]);
 
-// Verified against `tea --help` / `tea pr --help` (v0.16.0): strictly exclude boolean flags (--debug, --vvv, --comments, -h, --help, -v, --version)
+// Verified against `tea --help` / `tea pr --help` (v0.16.0): `-R` is `--remote`, NOT `--repo`.
 const TEA_FLAGS_WITH_VALUE = new Set([
   "-r",
   "--repo",
@@ -155,7 +159,6 @@ const TEA_FLAGS_WITH_VALUE = new Set([
   "--lm",
 ]);
 
-// Verified against `gh --help` / `gh pr create --help` / `gh api --help`: strictly exclude boolean flags (--help, --version)
 const GH_FLAGS_WITH_VALUE = new Set([
   "-R",
   "--repo",
@@ -419,31 +422,23 @@ const ANSI_C_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
   "?": "?",
 };
 
-const SAFE_GIT_BRACE_BODY_RE = /^[a-zA-Z0-9._/:~+-]*$/;
-
-function parseHttpHostname(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl || !rawUrl.trim() || CONTROL_CHAR_REGEX.test(rawUrl)) {
-    return null;
-  }
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-      return null;
-    }
-    return parsed.hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-function hasDisallowedHostChar(raw: string): boolean {
+function hasWhitespaceOrControlChar(raw: string): boolean {
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
     if (code <= 0x20 || code === 0x7f) {
       return true;
     }
   }
-  return /[\s/\\@]/.test(raw);
+  return /\s/.test(raw);
+}
+
+function hasDisallowedHostChar(raw: string): boolean {
+  return hasWhitespaceOrControlChar(raw) || /[/\\@]/.test(raw);
+}
+
+function normalizeBareHostname(raw: string): string | null {
+  const bare = raw.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.+$/, "");
+  return bare.length > 0 ? bare : null;
 }
 
 function normalizeGiteaHostToken(rawHost: string | null | undefined): string | null {
@@ -454,34 +449,54 @@ function normalizeGiteaHostToken(rawHost: string | null | undefined): string | n
   if (!trimmed || hasDisallowedHostChar(trimmed)) {
     return null;
   }
-  const bare = trimmed.replace(/:\d+$/, "").replace(/\.+$/, "");
-  return bare.length > 0 ? bare : null;
+  return normalizeBareHostname(trimmed);
 }
 
+function parseHttpHostname(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || !rawUrl.trim() || CONTROL_CHAR_REGEX.test(rawUrl)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return null;
+    }
+    return normalizeBareHostname(parsed.hostname);
+  } catch {
+    return null;
+  }
+}
+
+/** Matches `normalizeAndValidateRepoSlug` in `server/hub-lease-broker.ts` exactly. */
 function defaultNormalizeRepoSlug(raw: string): string | null {
-  const cleaned = raw
-    .trim()
-    .replace(/^\/+/, "")
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "");
-  const parts = cleaned.split("/");
+  if (typeof raw !== "string" || raw.length === 0) {
+    return null;
+  }
+  if (hasWhitespaceOrControlChar(raw)) {
+    return null;
+  }
+  if (raw.includes("*") || raw.includes("?") || raw.includes("..") || raw.includes("\\")) {
+    return null;
+  }
+  let normalized = raw.toLowerCase();
+  if (normalized.endsWith(".git")) {
+    normalized = normalized.slice(0, -4);
+  }
+  const parts = normalized.split("/");
   if (parts.length !== 2) {
     return null;
   }
   const [owner, repo] = parts;
-  if (
-    !owner ||
-    !repo ||
-    owner === "." ||
-    owner === ".." ||
-    repo === "." ||
-    repo === ".." ||
-    !/^[a-zA-Z0-9._-]+$/.test(owner) ||
-    !/^[a-zA-Z0-9._-]+$/.test(repo)
-  ) {
+  if (!owner || !repo) {
     return null;
   }
-  return `${owner.toLowerCase()}/${repo.toLowerCase()}`;
+  if (!REPO_SLUG_SEGMENT_RE.test(owner) || !REPO_SLUG_SEGMENT_RE.test(repo)) {
+    return null;
+  }
+  if (owner === "." || repo === "." || owner.endsWith(".") || repo.endsWith(".")) {
+    return null;
+  }
+  return `${owner}/${repo}`;
 }
 
 function parseRemoteRepoSlug(
@@ -510,7 +525,7 @@ function parseRemoteRepoSlug(
     if (!host || host !== normalizedExpectedHost) {
       return null;
     }
-    return normalizeRepoSlug(scpMatch[2].replace(/^\/+/, ""));
+    return normalizeRepoSlug(scpMatch[2]!.replace(/^\/+/, ""));
   }
 
   let parsed: URL;
@@ -538,29 +553,32 @@ function normalizeHostnameToken(raw: string | null | undefined): string | null {
   if (parsedHttpHost) {
     return parsedHttpHost;
   }
-  const scpMatch = /^(?:[^@\s/:]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::(\d+))?:[^\s]+$/.exec(
+  const scpMatch = /^(?:[^@\s/:]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}\.?)(?::\d+)?:[^\s]+$/.exec(
     trimmed,
   );
   if (scpMatch?.[1]) {
-    return scpMatch[1].toLowerCase();
+    return normalizeBareHostname(scpMatch[1]);
   }
-  const sshUrlMatch = /^ssh:\/\/(?:[^@\s/]+@)?([A-Za-z0-9.-]+)(?::\d+)?\//i.exec(trimmed);
+  const sshUrlMatch = /^ssh:\/\/(?:[^@\s/]+@)?([A-Za-z0-9.-]+\.?)(?::\d+)?\//i.exec(trimmed);
   if (sshUrlMatch?.[1]) {
-    return sshUrlMatch[1].toLowerCase();
+    return normalizeBareHostname(sshUrlMatch[1]);
   }
-  const hostPathMatch = /^([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?\/[^/\s]+\/[^/\s]+$/.exec(trimmed);
+  const hostPathMatch = /^([A-Za-z0-9.-]+\.[A-Za-z]{2,}\.?)(?::\d+)?\/[^/\s]+\/[^/\s]+$/.exec(
+    trimmed,
+  );
   if (hostPathMatch?.[1]) {
-    return hostPathMatch[1].toLowerCase();
+    return normalizeBareHostname(hostPathMatch[1]);
   }
-  if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?$/.test(trimmed)) {
-    return trimmed.replace(/:\d+$/, "").toLowerCase();
+  if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}\.?(?::\d+)?$/.test(trimmed)) {
+    return normalizeBareHostname(trimmed);
   }
   return null;
 }
 
 export function isGitHubHostName(hostname: string | null | undefined): boolean {
   if (!hostname) return false;
-  const bare = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+  const bare = normalizeBareHostname(hostname);
+  if (!bare) return false;
   return bare === "github.com" || bare.endsWith(".github.com");
 }
 
@@ -649,8 +667,14 @@ function readAnsiCQuotedWord(
     if (esc === "c") {
       hasUndecodableEscape = true;
       if (i + 2 < raw.length) {
-        value += String.fromCharCode(raw.charCodeAt(i + 2) & 0x1f);
-        i += 3;
+        // In ANSI-C quoting, `\c\\` encodes control-backslash and must NOT swallow the closing quote.
+        if (raw[i + 2] === "\\" && raw[i + 3] === "\\") {
+          value += String.fromCharCode("\\".charCodeAt(0) & 0x1f);
+          i += 4;
+        } else {
+          value += String.fromCharCode(raw.charCodeAt(i + 2) & 0x1f);
+          i += 3;
+        }
       } else {
         i += 2;
       }
@@ -662,6 +686,149 @@ function readAnsiCQuotedWord(
 
   const closed = i < raw.length && raw[i] === "'";
   return { value, nextIndex: closed ? i + 1 : i, closed, hasUndecodableEscape };
+}
+
+function skipRedirectionOperatorAndTarget(
+  src: string,
+  startIdx: number,
+  subshells: string[],
+  flags: ShellParseFlags,
+): number {
+  let i = startIdx;
+  const ch = src[i]!;
+  if (ch === ">") {
+    if (src[i + 1] === ">" || src[i + 1] === "|" || src[i + 1] === "&") {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  } else if (ch === "<") {
+    if (src[i + 1] === "<" && src[i + 2] === "<") {
+      i += 3;
+    } else if (src[i + 1] === "<" && src[i + 2] === "-") {
+      i += 3;
+    } else if (src[i + 1] === "<" || src[i + 1] === ">" || src[i + 1] === "&") {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+
+  while (i < src.length && (src[i] === " " || src[i] === "\t")) {
+    i += 1;
+  }
+
+  let inSingle = false;
+  let inDouble = false;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (c === "\\") {
+        if (i + 1 >= src.length) {
+          flags.hasTrailingBackslash = true;
+          i += 1;
+          break;
+        }
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        flags.hasSubshell = true;
+        const endTick = src.indexOf("`", i + 1);
+        if (endTick > i) {
+          subshells.push(src.slice(i + 1, endTick));
+          i = endTick + 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (c === "$" && src[i + 1] === "(") {
+        flags.hasSubshell = true;
+        const { inner, nextIndex } = readBalancedSubshell(src, i + 2);
+        subshells.push(inner);
+        i = nextIndex;
+        continue;
+      }
+      if (c === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+
+    if (
+      /\s/.test(c) ||
+      c === ";" ||
+      c === "|" ||
+      c === "&" ||
+      c === ">" ||
+      c === "<" ||
+      c === "(" ||
+      c === ")"
+    ) {
+      break;
+    }
+    if (c === "\\") {
+      if (i + 1 >= src.length) {
+        flags.hasTrailingBackslash = true;
+        i += 1;
+        break;
+      }
+      i += 2;
+      continue;
+    }
+    if (c === "$" && src[i + 1] === "'") {
+      flags.hasAnsiCOrLocaleQuote = true;
+      const decoded = readAnsiCQuotedWord(src, i + 2);
+      if (!decoded.closed) flags.hasUnclosedQuote = true;
+      i = decoded.nextIndex;
+      continue;
+    }
+    if (c === "$" && src[i + 1] === '"') {
+      flags.hasAnsiCOrLocaleQuote = true;
+      inDouble = true;
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (c === "`") {
+      flags.hasSubshell = true;
+      const endTick = src.indexOf("`", i + 1);
+      if (endTick > i) {
+        subshells.push(src.slice(i + 1, endTick));
+        i = endTick + 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (c === "$" && src[i + 1] === "(") {
+      flags.hasSubshell = true;
+      const { inner, nextIndex } = readBalancedSubshell(src, i + 2);
+      subshells.push(inner);
+      i = nextIndex;
+      continue;
+    }
+    i += 1;
+  }
+
+  if (inSingle || inDouble) {
+    flags.hasUnclosedQuote = true;
+  }
+  return i;
 }
 
 /** Single POSIX-style shell lexer shared across all policy views. */
@@ -703,10 +870,12 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
     }
   };
 
-  const flushSeg = (nextConnector: ShellConnector) => {
+  const flushSeg = (nextConnector: ShellConnector, allowEmpty = false) => {
     flushWord();
     if (currentSeg.length === 0) {
-      flags.hasEmptySegment = true;
+      if (!allowEmpty) {
+        flags.hasEmptySegment = true;
+      }
       segHasSuspiciousQuoting = false;
       segHasUndecodableEscape = false;
       return;
@@ -829,9 +998,13 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
     }
     if (ch === ">" || ch === "<") {
       flags.hasRedirection = true;
-      hasWord = true;
-      currentWord += ch;
-      i += 1;
+      if (hasWord && /^\d+$/.test(currentWord)) {
+        currentWord = "";
+        hasWord = false;
+      } else {
+        flushWord();
+      }
+      i = skipRedirectionOperatorAndTarget(trimmed, i, subshells, flags);
       continue;
     }
     if (ch === "`") {
@@ -862,6 +1035,12 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
       i += 1;
       continue;
     }
+    if (ch === "(" || ch === ")") {
+      flags.hasSubshell = true;
+      flushSeg(null, true);
+      i += 1;
+      continue;
+    }
     if (ch === "{") {
       const prev = i > 0 ? trimmed[i - 1] : "";
       const closeIdx = trimmed.indexOf("}", i + 1);
@@ -878,6 +1057,25 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
         continue;
       }
       flags.hasUnsafeBraceExpansion = true;
+      const next = trimmed[i + 1];
+      if (!hasWord && (next === undefined || /[\s;\n]/.test(next))) {
+        flushSeg(null, true);
+        i += 1;
+        continue;
+      }
+      hasWord = true;
+      currentWord += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      flags.hasUnsafeBraceExpansion = true;
+      const next = trimmed[i + 1];
+      if (!hasWord && (next === undefined || /[\s;\n|&)]/.test(next))) {
+        flushSeg(null, true);
+        i += 1;
+        continue;
+      }
       hasWord = true;
       currentWord += ch;
       i += 1;
@@ -917,9 +1115,22 @@ export function parseShellCommand(rawCommand: string): ParsedShellCommand {
   if (inSingle || inDouble) {
     flags.hasUnclosedQuote = true;
   }
-  flushSeg(null);
+  flushSeg(
+    null,
+    segments.length > 0 &&
+      currentSeg.length === 0 &&
+      !hasWord &&
+      !flags.hasEmptySegment &&
+      (flags.hasSubshell || flags.hasUnsafeBraceExpansion),
+  );
 
   return { raw, segments, subshells, flags };
+}
+
+function pushUnique(list: string[], value: string | null | undefined): void {
+  if (value && !list.includes(value)) {
+    list.push(value);
+  }
 }
 
 function pushUniqueOverride(list: string[] | undefined, value: string): string[] {
@@ -930,24 +1141,74 @@ function pushUniqueOverride(list: string[] | undefined, value: string): string[]
   return next;
 }
 
-function unwrapCommandPrefix(
-  seg: readonly string[],
-  depth: number,
-  maxDepth: number,
-): {
+function resolveDir(currentDir: string | null, dirArg: string): string {
+  if (path.isAbsolute(dirArg)) {
+    return path.resolve(dirArg);
+  }
+  if (currentDir) {
+    return path.resolve(currentDir, dirArg);
+  }
+  return dirArg;
+}
+
+interface UnwrapPrefixResult {
   nextIdx: number;
-  matchedRecursive: boolean;
   skipSegment: boolean;
   usedCommandP: boolean;
-  splitStringPayloads: string[];
-} {
+  leadingEnvAssignments: string[];
+  expandedSegments: ParsedShellSegment[] | null;
+}
+
+function spliceEnvSplitString(
+  seg: readonly string[],
+  envStartIdx: number,
+  flagStartIdx: number,
+  afterFlagIdx: number,
+  payload: string,
+  sourceSeg: ParsedShellSegment,
+): ParsedShellSegment[] | null {
+  const parsedPayload = parseShellCommand(payload);
+  if (parsedPayload.segments.length === 0) {
+    return null;
+  }
+  const prefix = seg.slice(envStartIdx, flagStartIdx);
+  const trailing = seg.slice(afterFlagIdx);
+  if (parsedPayload.segments.length === 1) {
+    const only = parsedPayload.segments[0]!;
+    return [
+      {
+        tokens: [...prefix, ...only.tokens, ...trailing],
+        nextConnector: sourceSeg.nextConnector,
+        hasSuspiciousQuoting: sourceSeg.hasSuspiciousQuoting || only.hasSuspiciousQuoting,
+        hasUndecodableEscape: sourceSeg.hasUndecodableEscape || only.hasUndecodableEscape,
+      },
+    ];
+  }
+  const out: ParsedShellSegment[] = [];
+  for (let s = 0; s < parsedPayload.segments.length; s += 1) {
+    const ps = parsedPayload.segments[s]!;
+    const isFirst = s === 0;
+    const isLast = s === parsedPayload.segments.length - 1;
+    out.push({
+      tokens: [...(isFirst ? prefix : []), ...ps.tokens, ...(isLast ? trailing : [])],
+      nextConnector: isLast ? sourceSeg.nextConnector : ps.nextConnector,
+      hasSuspiciousQuoting: sourceSeg.hasSuspiciousQuoting || ps.hasSuspiciousQuoting,
+      hasUndecodableEscape: sourceSeg.hasUndecodableEscape || ps.hasUndecodableEscape,
+    });
+  }
+  return out;
+}
+
+function unwrapCommandPrefix(sourceSeg: ParsedShellSegment): UnwrapPrefixResult {
+  const seg = sourceSeg.tokens;
   let idx = 0;
   let usedCommandP = false;
-  const splitStringPayloads: string[] = [];
+  const leadingEnvAssignments: string[] = [];
 
   while (idx < seg.length) {
     const word = seg[idx]!;
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      leadingEnvAssignments.push(word);
       idx += 1;
       continue;
     }
@@ -955,6 +1216,7 @@ function unwrapCommandPrefix(
     const base = path.posix.basename(word.replaceAll("\\", "/")).toLowerCase();
 
     if (base === "env") {
+      const envStartIdx = idx;
       idx += 1;
       while (idx < seg.length) {
         const tok = seg[idx]!;
@@ -962,47 +1224,64 @@ function unwrapCommandPrefix(
           idx += 1;
           break;
         }
-        if (tok === "-S" || tok === "--split-string") {
-          if (idx + 1 < seg.length) {
-            splitStringPayloads.push(seg[idx + 1]!);
-            if (isProtectedGitWriteCommandInternal(seg[idx + 1]!, undefined, depth + 1, maxDepth)) {
-              return {
-                nextIdx: idx,
-                matchedRecursive: true,
-                skipSegment: true,
-                usedCommandP,
-                splitStringPayloads,
-              };
-            }
+        if ((tok === "-S" || tok === "--split-string") && idx + 1 < seg.length) {
+          const expanded = spliceEnvSplitString(
+            seg,
+            envStartIdx,
+            idx,
+            idx + 2,
+            seg[idx + 1]!,
+            sourceSeg,
+          );
+          if (expanded) {
+            return {
+              nextIdx: idx,
+              skipSegment: false,
+              usedCommandP,
+              leadingEnvAssignments,
+              expandedSegments: expanded,
+            };
           }
           idx += 2;
           continue;
         }
         if (tok.startsWith("-S") && tok.length > 2) {
-          const payload = tok.slice(2);
-          splitStringPayloads.push(payload);
-          if (isProtectedGitWriteCommandInternal(payload, undefined, depth + 1, maxDepth)) {
+          const expanded = spliceEnvSplitString(
+            seg,
+            envStartIdx,
+            idx,
+            idx + 1,
+            tok.slice(2),
+            sourceSeg,
+          );
+          if (expanded) {
             return {
               nextIdx: idx,
-              matchedRecursive: true,
-              skipSegment: true,
+              skipSegment: false,
               usedCommandP,
-              splitStringPayloads,
+              leadingEnvAssignments,
+              expandedSegments: expanded,
             };
           }
           idx += 1;
           continue;
         }
         if (tok.startsWith("--split-string=")) {
-          const payload = tok.slice("--split-string=".length);
-          splitStringPayloads.push(payload);
-          if (isProtectedGitWriteCommandInternal(payload, undefined, depth + 1, maxDepth)) {
+          const expanded = spliceEnvSplitString(
+            seg,
+            envStartIdx,
+            idx,
+            idx + 1,
+            tok.slice("--split-string=".length),
+            sourceSeg,
+          );
+          if (expanded) {
             return {
               nextIdx: idx,
-              matchedRecursive: true,
-              skipSegment: true,
+              skipSegment: false,
               usedCommandP,
-              splitStringPayloads,
+              leadingEnvAssignments,
+              expandedSegments: expanded,
             };
           }
           idx += 1;
@@ -1012,7 +1291,12 @@ function unwrapCommandPrefix(
           idx += 2;
           continue;
         }
-        if (tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+          leadingEnvAssignments.push(tok);
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith("-")) {
           idx += 1;
           continue;
         }
@@ -1140,10 +1424,10 @@ function unwrapCommandPrefix(
       if (isLookupOnly) {
         return {
           nextIdx: idx,
-          matchedRecursive: false,
           skipSegment: true,
           usedCommandP,
-          splitStringPayloads,
+          leadingEnvAssignments,
+          expandedSegments: null,
         };
       }
       continue;
@@ -1154,11 +1438,168 @@ function unwrapCommandPrefix(
 
   return {
     nextIdx: idx,
-    matchedRecursive: false,
     skipSegment: false,
     usedCommandP,
-    splitStringPayloads,
+    leadingEnvAssignments,
+    expandedSegments: null,
   };
+}
+
+interface LeafShellInvocation {
+  rawSegment: readonly string[];
+  rawCmd: string;
+  bin: string;
+  args: readonly string[];
+  currentDir: string | null;
+  leadingEnvAssignments: readonly string[];
+  usedCommandP: boolean;
+  hasUndecodableEscape: boolean;
+}
+
+/** Shared recursive expander for subshells, `env -S`, `eval`, `sh/bash/zsh -c`, and `cd`. */
+function collectExpandedInvocations(
+  parsed: ParsedShellCommand,
+  baseCwd: string | null | undefined,
+  depth: number,
+  maxDepth: number,
+  out: LeafShellInvocation[],
+): void {
+  if (depth > maxDepth) {
+    return;
+  }
+
+  for (const sub of parsed.subshells) {
+    collectExpandedInvocations(parseShellCommand(sub), baseCwd, depth + 1, maxDepth, out);
+  }
+
+  let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
+  const expandOneSegment = (parsedSeg: ParsedShellSegment, segDepth: number): void => {
+    if (segDepth > maxDepth) {
+      return;
+    }
+    const unwrapped = unwrapCommandPrefix(parsedSeg);
+    if (unwrapped.expandedSegments) {
+      for (const expanded of unwrapped.expandedSegments) {
+        expandOneSegment(expanded, segDepth + 1);
+      }
+      return;
+    }
+    if (unwrapped.skipSegment || unwrapped.nextIdx >= parsedSeg.tokens.length) {
+      if (unwrapped.leadingEnvAssignments.length > 0) {
+        out.push({
+          rawSegment: parsedSeg.tokens,
+          rawCmd: "",
+          bin: "",
+          args: [],
+          currentDir,
+          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          usedCommandP: unwrapped.usedCommandP,
+          hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
+        });
+      }
+      return;
+    }
+
+    const idx = unwrapped.nextIdx;
+    const rawCmd = parsedSeg.tokens[idx]!;
+    const bin = path.posix.basename(rawCmd.replaceAll("\\", "/")).toLowerCase();
+    const args = parsedSeg.tokens.slice(idx + 1);
+
+    if (bin === "cd") {
+      const target = args.find((a) => !a.startsWith("-")) ?? null;
+      if (target && target !== "-") {
+        currentDir = resolveDir(currentDir, target);
+      }
+      if (unwrapped.leadingEnvAssignments.length > 0) {
+        out.push({
+          rawSegment: parsedSeg.tokens,
+          rawCmd,
+          bin,
+          args,
+          currentDir,
+          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          usedCommandP: unwrapped.usedCommandP,
+          hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
+        });
+      }
+      return;
+    }
+
+    if (bin === "eval") {
+      const innerEval = args.filter((a) => a !== "--").join(" ");
+      if (innerEval) {
+        collectExpandedInvocations(
+          parseShellCommand(innerEval),
+          currentDir,
+          segDepth + 1,
+          maxDepth,
+          out,
+        );
+      }
+      if (unwrapped.leadingEnvAssignments.length > 0) {
+        out.push({
+          rawSegment: parsedSeg.tokens,
+          rawCmd,
+          bin,
+          args: [],
+          currentDir,
+          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          usedCommandP: unwrapped.usedCommandP,
+          hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
+        });
+      }
+      return;
+    }
+
+    if (SHELL_WRAPPERS.has(bin)) {
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i]!;
+        if (a === "--") break;
+        if ((a === "-o" || a === "+o" || a === "-O" || a === "+O") && i + 1 < args.length) {
+          i += 1;
+          continue;
+        }
+        if ((a === "--command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) && i + 1 < args.length) {
+          collectExpandedInvocations(
+            parseShellCommand(args[i + 1]!),
+            currentDir,
+            segDepth + 1,
+            maxDepth,
+            out,
+          );
+          break;
+        }
+      }
+      if (unwrapped.leadingEnvAssignments.length > 0) {
+        out.push({
+          rawSegment: parsedSeg.tokens,
+          rawCmd,
+          bin,
+          args: [],
+          currentDir,
+          leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+          usedCommandP: unwrapped.usedCommandP,
+          hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
+        });
+      }
+      return;
+    }
+
+    out.push({
+      rawSegment: parsedSeg.tokens,
+      rawCmd,
+      bin,
+      args,
+      currentDir,
+      leadingEnvAssignments: unwrapped.leadingEnvAssignments,
+      usedCommandP: unwrapped.usedCommandP,
+      hasUndecodableEscape: parsedSeg.hasUndecodableEscape,
+    });
+  };
+
+  for (const parsedSeg of parsed.segments) {
+    expandOneSegment(parsedSeg, depth);
+  }
 }
 
 function isSensitiveGitIdentityConfigKey(rawKey: string): boolean {
@@ -1237,7 +1678,6 @@ function inspectGitConfigMutation(
     );
     return;
   }
-
   if (positional.length === 0) {
     return;
   }
@@ -1302,10 +1742,7 @@ function recordEnvAssignment(
     );
   }
   if (key === "GITEA_INSTANCE_URL" || key === "GITEA_CLI_HOST" || key === "GITEA_SERVER_URL") {
-    const host = normalizeHostnameToken(val);
-    if (host && !explicitHosts.includes(host)) {
-      explicitHosts.push(host);
-    }
+    pushUnique(explicitHosts, normalizeHostnameToken(val));
   }
 }
 
@@ -1349,78 +1786,6 @@ function parseGitConfigOverrideArg(raw: string, inlineOverrides: InlineGitAuthor
   );
 }
 
-function mergeProtectedGitWriteInspection(
-  target: ProtectedGitWriteInspection,
-  source: ProtectedGitWriteInspection,
-): void {
-  if (source.isProtected) target.isProtected = true;
-  if (source.hasGitCommit) target.hasGitCommit = true;
-  if (source.hasGitPush) target.hasGitPush = true;
-  if (source.hasGtWrite) target.hasGtWrite = true;
-  if (source.hasTeaWrite) target.hasTeaWrite = true;
-  if (source.hasGhWrite) target.hasGhWrite = true;
-  for (const dir of source.targetDirs) {
-    if (!target.targetDirs.includes(dir)) target.targetDirs.push(dir);
-  }
-  for (const host of source.explicitHosts) {
-    if (!target.explicitHosts.includes(host)) target.explicitHosts.push(host);
-  }
-  const {
-    forbiddenConfigEnvVars: srcEnvVars,
-    forbiddenConfigOverrides: srcOverrides,
-    mutatedConfigKeys: srcMutatedKeys,
-    directGiteaCliPaths: srcDirectGiteaCliPaths,
-    configUserNames: srcConfigUserNames,
-    configUserEmails: srcConfigUserEmails,
-    ...scalarOverrides
-  } = source.inlineOverrides;
-  Object.assign(target.inlineOverrides, scalarOverrides);
-  if (srcConfigUserNames) {
-    target.inlineOverrides.configUserNames = [
-      ...(target.inlineOverrides.configUserNames ?? []),
-      ...srcConfigUserNames,
-    ];
-  }
-  if (srcConfigUserEmails) {
-    target.inlineOverrides.configUserEmails = [
-      ...(target.inlineOverrides.configUserEmails ?? []),
-      ...srcConfigUserEmails,
-    ];
-  }
-  if (srcEnvVars) {
-    for (const v of srcEnvVars) {
-      target.inlineOverrides.forbiddenConfigEnvVars = pushUniqueOverride(
-        target.inlineOverrides.forbiddenConfigEnvVars,
-        v,
-      );
-    }
-  }
-  if (srcOverrides) {
-    for (const v of srcOverrides) {
-      target.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-        target.inlineOverrides.forbiddenConfigOverrides,
-        v,
-      );
-    }
-  }
-  if (srcMutatedKeys) {
-    for (const v of srcMutatedKeys) {
-      target.inlineOverrides.mutatedConfigKeys = pushUniqueOverride(
-        target.inlineOverrides.mutatedConfigKeys,
-        v,
-      );
-    }
-  }
-  if (srcDirectGiteaCliPaths) {
-    for (const v of srcDirectGiteaCliPaths) {
-      target.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
-        target.inlineOverrides.directGiteaCliPaths,
-        v,
-      );
-    }
-  }
-}
-
 function isMutatingGtApiCommand(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
@@ -1456,6 +1821,364 @@ function isMutatingGtApiCommand(args: readonly string[]): boolean {
   return false;
 }
 
+interface ParsedGitInvocation {
+  subcmd: string | null;
+  subArgs: readonly string[];
+  gitDirForCmd: string | null;
+  inlineOverrides: InlineGitAuthorOverrides;
+}
+
+/** Shared `git` global flag parser for both View 1 and View 3. */
+function parseGitInvocation(
+  args: readonly string[],
+  currentDir: string | null,
+): ParsedGitInvocation {
+  const inlineOverrides: InlineGitAuthorOverrides = {};
+  let subcmd: string | null = null;
+  let subcmdIdx = -1;
+  let gitDirForCmd: string | null = currentDir;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === "-C" && i + 1 < args.length) {
+      gitDirForCmd = resolveDir(gitDirForCmd, args[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("-C") && a.length > 2) {
+      gitDirForCmd = resolveDir(gitDirForCmd, a.slice(2));
+      continue;
+    }
+    if (a === "-c" && i + 1 < args.length) {
+      parseGitConfigOverrideArg(args[i + 1]!, inlineOverrides);
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("-c") && a.length > 2) {
+      parseGitConfigOverrideArg(a.slice(2), inlineOverrides);
+      continue;
+    }
+    if (a === "--config-env" && i + 1 < args.length) {
+      inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        inlineOverrides.forbiddenConfigOverrides,
+        `--config-env=${args[i + 1]}`,
+      );
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--config-env=")) {
+      inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        inlineOverrides.forbiddenConfigOverrides,
+        a,
+      );
+      continue;
+    }
+    if (a === "--git-dir" || a === "--work-tree" || a === "--namespace") {
+      const overrideVal = i + 1 < args.length ? `${a}=${args[i + 1]}` : a;
+      inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        inlineOverrides.forbiddenConfigOverrides,
+        overrideVal,
+      );
+      if (i + 1 < args.length) {
+        i += 1;
+      }
+      continue;
+    }
+    if (a === "--exec-path") {
+      const nextTok = i + 1 < args.length ? args[i + 1]! : null;
+      const isNextSubcmdOrFlag =
+        nextTok !== null &&
+        (nextTok === "commit" ||
+          nextTok === "push" ||
+          nextTok === "config" ||
+          nextTok.startsWith("-"));
+      const overrideVal = nextTok && !isNextSubcmdOrFlag ? `${a}=${nextTok}` : a;
+      inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        inlineOverrides.forbiddenConfigOverrides,
+        overrideVal,
+      );
+      if (nextTok && !isNextSubcmdOrFlag) {
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      a.startsWith("--git-dir=") ||
+      a.startsWith("--work-tree=") ||
+      a.startsWith("--exec-path=") ||
+      a.startsWith("--namespace=")
+    ) {
+      inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        inlineOverrides.forbiddenConfigOverrides,
+        a,
+      );
+      continue;
+    }
+    if (GIT_FLAGS_WITH_VALUE.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      continue;
+    }
+    subcmd = a.toLowerCase();
+    subcmdIdx = i;
+    break;
+  }
+
+  return {
+    subcmd,
+    subArgs: subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [],
+    gitDirForCmd,
+    inlineOverrides,
+  };
+}
+
+/** Shared parser for `git push` / `fetch` / `pull` / `clone` / `ls-remote` remote targets. */
+function parseGitRemoteSubcommandArgs(subArgs: readonly string[]): {
+  flagRepoValues: string[];
+  positionalRemoteValues: string[];
+} {
+  const flagRepoValues: string[] = [];
+  const positionalRemoteValues: string[] = [];
+  let endOfFlags = false;
+
+  for (let j = 0; j < subArgs.length; j += 1) {
+    const sa = subArgs[j]!;
+    if (!endOfFlags && sa === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && sa.startsWith("-")) {
+      if (sa === "--repo" && j + 1 < subArgs.length) {
+        flagRepoValues.push(subArgs[j + 1]!);
+        j += 1;
+        continue;
+      }
+      if (sa.startsWith("--repo=")) {
+        flagRepoValues.push(sa.slice("--repo=".length));
+        continue;
+      }
+      if (GIT_REMOTE_VALUE_FLAGS.has(sa)) {
+        j += 1;
+      }
+      continue;
+    }
+    positionalRemoteValues.push(sa);
+  }
+
+  return { flagRepoValues, positionalRemoteValues };
+}
+
+interface ParsedForgeInvocation {
+  positional: string[];
+  repoFlagValues: string[];
+  explicitHostValues: string[];
+  hasForbiddenConfigFlag: boolean;
+  isWrite: boolean;
+}
+
+function isForgeRepoShortFlag(bin: "gt" | "tea" | "gh", flagChar: string): boolean {
+  if (bin === "tea") {
+    // On `tea`, `-R` is `--remote` (NOT `--repo`); only `-r` is `--repo`.
+    return flagChar === "-r";
+  }
+  return flagChar === "-R";
+}
+
+/** Shared parser for `gt`, `tea`, and `gh` arguments across View 1 and View 3. */
+function parseForgeInvocation(
+  bin: "gt" | "tea" | "gh",
+  args: readonly string[],
+): ParsedForgeInvocation {
+  let valueFlags: ReadonlySet<string>;
+  if (bin === "gt") {
+    valueFlags = GT_FLAGS_WITH_VALUE;
+  } else if (bin === "tea") {
+    valueFlags = TEA_FLAGS_WITH_VALUE;
+  } else {
+    valueFlags = GH_FLAGS_WITH_VALUE;
+  }
+  const positional: string[] = [];
+  const repoFlagValues: string[] = [];
+  const explicitHostValues: string[] = [];
+  let endOfFlags = false;
+  let hasForbiddenConfigFlag = false;
+
+  const recordRepoValue = (rawVal: string) => {
+    repoFlagValues.push(rawVal);
+    explicitHostValues.push(rawVal);
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (!endOfFlags && a === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags) {
+      if ((bin === "gt" || bin === "tea") && a === "--config") {
+        hasForbiddenConfigFlag = true;
+        if (i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
+      }
+      if ((bin === "gt" || bin === "tea") && a.startsWith("--config=")) {
+        hasForbiddenConfigFlag = true;
+        continue;
+      }
+      if ((a === "--host" || a === "--hostname") && i + 1 < args.length) {
+        explicitHostValues.push(args[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("--host=")) {
+        explicitHostValues.push(a.slice("--host=".length));
+        continue;
+      }
+      if (a.startsWith("--hostname=")) {
+        explicitHostValues.push(a.slice("--hostname=".length));
+        continue;
+      }
+      if (a === "--repo" && i + 1 < args.length) {
+        recordRepoValue(args[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("--repo=")) {
+        recordRepoValue(a.slice("--repo=".length));
+        continue;
+      }
+      if (a === "-R" && i + 1 < args.length) {
+        if (isForgeRepoShortFlag(bin, "-R")) {
+          recordRepoValue(args[i + 1]!);
+        }
+        i += 1;
+        continue;
+      }
+      if (bin === "tea" && a === "-r" && i + 1 < args.length) {
+        recordRepoValue(args[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (FORGE_SUBCMD_TEXT_VALUE_FLAGS.has(a)) {
+        if (i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
+      }
+      if (valueFlags.has(a)) {
+        if (i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
+      }
+      // Combined single-dash short flags with optional inline value (e.g. `-yRacme/secret`, `-yR=acme/secret`, `-yr=acme/secret`).
+      if (a.startsWith("-") && !a.startsWith("--") && a.length > 2) {
+        for (let k = 1; k < a.length; k += 1) {
+          const ch = a[k]!;
+          if (!/[a-zA-Z]/.test(ch)) {
+            break;
+          }
+          const flagChar = `-${ch}`;
+          if (valueFlags.has(flagChar)) {
+            const tail = a.slice(k + 1).replace(/^=/, "");
+            if (isForgeRepoShortFlag(bin, flagChar)) {
+              const repoVal = tail || (i + 1 < args.length ? args[i + 1]! : "");
+              if (!tail && i + 1 < args.length) {
+                i += 1;
+              }
+              if (repoVal) {
+                recordRepoValue(repoVal);
+              }
+            } else if (!tail && i + 1 < args.length) {
+              i += 1;
+            }
+            break;
+          }
+        }
+        continue;
+      }
+      if (a.startsWith("-")) {
+        continue;
+      }
+    }
+    positional.push(a.toLowerCase());
+  }
+
+  const sub0 = positional[0] ?? "";
+  const sub1 = positional[1] ?? "";
+  let isWrite = false;
+  if (bin === "gt") {
+    isWrite =
+      Boolean(GT_WRITE_SUBCOMMANDS[sub0]?.has(sub1)) ||
+      (sub0 === "api" && isMutatingGtApiCommand(args));
+  } else if (bin === "tea") {
+    isWrite = sub0 === "comment" || Boolean(TEA_WRITE_SUBCOMMANDS[sub0]?.has(sub1));
+  } else {
+    isWrite = positional.length >= 2 && sub0 === "pr" && sub1 === "create";
+  }
+
+  return {
+    positional,
+    repoFlagValues,
+    explicitHostValues,
+    hasForbiddenConfigFlag,
+    isWrite,
+  };
+}
+
+function mergeInlineOverrides(
+  target: InlineGitAuthorOverrides,
+  source: InlineGitAuthorOverrides,
+): void {
+  const {
+    forbiddenConfigEnvVars,
+    forbiddenConfigOverrides,
+    mutatedConfigKeys,
+    directGiteaCliPaths,
+    configUserNames,
+    configUserEmails,
+    ...scalarOverrides
+  } = source;
+  Object.assign(target, scalarOverrides);
+  if (configUserNames) {
+    target.configUserNames = [...(target.configUserNames ?? []), ...configUserNames];
+  }
+  if (configUserEmails) {
+    target.configUserEmails = [...(target.configUserEmails ?? []), ...configUserEmails];
+  }
+  if (forbiddenConfigEnvVars) {
+    for (const v of forbiddenConfigEnvVars) {
+      target.forbiddenConfigEnvVars = pushUniqueOverride(target.forbiddenConfigEnvVars, v);
+    }
+  }
+  if (forbiddenConfigOverrides) {
+    for (const v of forbiddenConfigOverrides) {
+      target.forbiddenConfigOverrides = pushUniqueOverride(target.forbiddenConfigOverrides, v);
+    }
+  }
+  if (mutatedConfigKeys) {
+    for (const v of mutatedConfigKeys) {
+      target.mutatedConfigKeys = pushUniqueOverride(target.mutatedConfigKeys, v);
+    }
+  }
+  if (directGiteaCliPaths) {
+    for (const v of directGiteaCliPaths) {
+      target.directGiteaCliPaths = pushUniqueOverride(target.directGiteaCliPaths, v);
+    }
+  }
+}
+
+function markCandidateWriteFlagForBin(result: ProtectedGitWriteInspection, bin: string): void {
+  result.isProtected = true;
+  if (bin === "git") result.hasGitPush = true;
+  else if (bin === "gt") result.hasGtWrite = true;
+  else if (bin === "tea") result.hasTeaWrite = true;
+  else if (bin === "gh") result.hasGhWrite = true;
+}
+
 function inspectParsedProtectedGitWrite(
   parsed: ParsedShellCommand,
   baseCwd: string | null | undefined,
@@ -1477,57 +2200,18 @@ function inspectParsedProtectedGitWrite(
     return result;
   }
 
-  for (const sub of parsed.subshells) {
-    mergeProtectedGitWriteInspection(
-      result,
-      inspectProtectedGitWriteCommandInternal(sub, baseCwd, depth + 1, maxDepth),
-    );
-  }
+  const invocations: LeafShellInvocation[] = [];
+  collectExpandedInvocations(parsed, baseCwd, depth, maxDepth, invocations);
 
-  let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
-  const pushTargetDir = (candidate: string | null) => {
-    if (!candidate) return;
-    if (!result.targetDirs.includes(candidate)) {
-      result.targetDirs.push(candidate);
-    }
-  };
-  const pushExplicitHost = (rawHost: string | null | undefined) => {
-    const normalized = normalizeHostnameToken(rawHost);
-    if (normalized && !result.explicitHosts.includes(normalized)) {
-      result.explicitHosts.push(normalized);
-    }
-  };
-
-  for (const parsedSeg of parsed.segments) {
-    const seg = parsedSeg.tokens;
-    for (const tok of seg) {
+  for (const inv of invocations) {
+    for (const tok of inv.rawSegment) {
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
         recordEnvAssignment(tok, result.inlineOverrides, result.explicitHosts);
       }
     }
 
-    const unwrapped = unwrapCommandPrefix(seg, depth, maxDepth);
-    if (unwrapped.matchedRecursive) {
-      result.isProtected = true;
-      for (const payload of unwrapped.splitStringPayloads) {
-        mergeProtectedGitWriteInspection(
-          result,
-          inspectProtectedGitWriteCommandInternal(payload, currentDir, depth + 1, maxDepth),
-        );
-      }
-      continue;
-    }
-    if (unwrapped.skipSegment || unwrapped.nextIdx >= seg.length) {
-      continue;
-    }
-
-    const idx = unwrapped.nextIdx;
-    const rawCmd = seg[idx]!;
-    const bin = path.posix.basename(rawCmd.replaceAll("\\", "/")).toLowerCase();
-    const args = seg.slice(idx + 1);
-
-    if (bin === "export") {
-      for (const a of args) {
+    if (inv.bin === "export") {
+      for (const a of inv.args) {
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
           recordEnvAssignment(a, result.inlineOverrides, result.explicitHosts);
         }
@@ -1535,192 +2219,52 @@ function inspectParsedProtectedGitWrite(
       continue;
     }
 
-    if (bin === "cd") {
-      const target = args.find((a) => !a.startsWith("-")) ?? null;
-      if (target && target !== "-") {
-        if (path.isAbsolute(target)) {
-          currentDir = path.resolve(target);
-        } else if (currentDir) {
-          currentDir = path.resolve(currentDir, target);
-        } else {
-          currentDir = target;
-        }
-      }
-      continue;
-    }
-
-    if (bin === "eval") {
-      const innerEval = args.filter((a) => a !== "--").join(" ");
-      if (innerEval) {
-        mergeProtectedGitWriteInspection(
-          result,
-          inspectProtectedGitWriteCommandInternal(innerEval, currentDir, depth + 1, maxDepth),
-        );
-      }
-      continue;
-    }
-
-    if (SHELL_WRAPPERS.has(bin)) {
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (a === "--") break;
-        if ((a === "-o" || a === "+o" || a === "-O" || a === "+O") && i + 1 < args.length) {
-          i += 1;
-          continue;
-        }
-        if ((a === "--command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) && i + 1 < args.length) {
-          mergeProtectedGitWriteInspection(
-            result,
-            inspectProtectedGitWriteCommandInternal(args[i + 1]!, currentDir, depth + 1, maxDepth),
-          );
-          break;
-        }
-      }
-      continue;
-    }
-
-    // Fail-closed: non-statically-determinable ANSI-C escapes in any git/gt/tea/gh segment
+    // Fail-closed: ANSI-C hex/unicode/octal/control escapes in any git/gt/tea/gh segment.
     if (
-      parsedSeg.hasUndecodableEscape &&
-      (bin === "git" || bin === "gt" || bin === "tea" || bin === "gh")
+      inv.hasUndecodableEscape &&
+      (inv.bin === "git" || inv.bin === "gt" || inv.bin === "tea" || inv.bin === "gh")
     ) {
-      result.isProtected = true;
+      markCandidateWriteFlagForBin(result, inv.bin);
       result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
         result.inlineOverrides.forbiddenConfigOverrides,
         "ansi-c/locale escape",
       );
-      pushTargetDir(currentDir);
+      pushUnique(result.targetDirs, inv.currentDir);
     }
 
-    if (bin === "git") {
-      let subcmd: string | null = null;
-      let subcmdIdx = -1;
-      let gitDirForCmd: string | null = currentDir;
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (a === "-C" && i + 1 < args.length) {
-          const dirArg = args[i + 1]!;
-          if (path.isAbsolute(dirArg)) {
-            gitDirForCmd = path.resolve(dirArg);
-          } else if (gitDirForCmd) {
-            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
-          } else {
-            gitDirForCmd = dirArg;
-          }
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("-C") && a.length > 2) {
-          const dirArg = a.slice(2);
-          if (path.isAbsolute(dirArg)) {
-            gitDirForCmd = path.resolve(dirArg);
-          } else if (gitDirForCmd) {
-            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
-          } else {
-            gitDirForCmd = dirArg;
-          }
-          continue;
-        }
-        if (a === "-c" && i + 1 < args.length) {
-          parseGitConfigOverrideArg(args[i + 1]!, result.inlineOverrides);
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("-c") && a.length > 2) {
-          parseGitConfigOverrideArg(a.slice(2), result.inlineOverrides);
-          continue;
-        }
-        if (a === "--config-env" && i + 1 < args.length) {
-          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-            result.inlineOverrides.forbiddenConfigOverrides,
-            `--config-env=${args[i + 1]}`,
-          );
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("--config-env=")) {
-          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-            result.inlineOverrides.forbiddenConfigOverrides,
-            a,
-          );
-          continue;
-        }
-        if (a === "--git-dir" || a === "--work-tree" || a === "--namespace") {
-          const overrideVal = i + 1 < args.length ? `${a}=${args[i + 1]}` : a;
-          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-            result.inlineOverrides.forbiddenConfigOverrides,
-            overrideVal,
-          );
-          if (i + 1 < args.length) {
-            i += 1;
-          }
-          continue;
-        }
-        if (a === "--exec-path") {
-          const nextTok = i + 1 < args.length ? args[i + 1]! : null;
-          const isNextSubcmdOrFlag =
-            nextTok !== null &&
-            (nextTok === "commit" ||
-              nextTok === "push" ||
-              nextTok === "config" ||
-              nextTok.startsWith("-"));
-          const overrideVal = nextTok && !isNextSubcmdOrFlag ? `${a}=${nextTok}` : a;
-          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-            result.inlineOverrides.forbiddenConfigOverrides,
-            overrideVal,
-          );
-          if (nextTok && !isNextSubcmdOrFlag) {
-            i += 1;
-          }
-          continue;
-        }
-        if (
-          a.startsWith("--git-dir=") ||
-          a.startsWith("--work-tree=") ||
-          a.startsWith("--exec-path=") ||
-          a.startsWith("--namespace=")
-        ) {
-          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-            result.inlineOverrides.forbiddenConfigOverrides,
-            a,
-          );
-          continue;
-        }
-        if (GIT_FLAGS_WITH_VALUE.has(a)) {
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("-")) {
-          continue;
-        }
-        subcmd = a.toLowerCase();
-        subcmdIdx = i;
-        break;
-      }
-      if (subcmd === "config") {
-        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
-        inspectGitConfigMutation(subArgs, result.inlineOverrides);
-      } else if (subcmd === "commit" || subcmd === "push") {
+    if (inv.bin === "git") {
+      const gitParsed = parseGitInvocation(inv.args, inv.currentDir);
+      mergeInlineOverrides(result.inlineOverrides, gitParsed.inlineOverrides);
+
+      if (gitParsed.subcmd === "config") {
+        inspectGitConfigMutation(gitParsed.subArgs, result.inlineOverrides);
+      } else if (gitParsed.subcmd === "commit" || gitParsed.subcmd === "push") {
         result.isProtected = true;
-        if (subcmd === "commit") result.hasGitCommit = true;
-        if (subcmd === "push") result.hasGitPush = true;
-        pushTargetDir(gitDirForCmd);
-        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
-        if (subcmd === "commit") {
-          for (let j = 0; j < subArgs.length; j += 1) {
-            const sa = subArgs[j]!;
-            if (sa === "--author" && j + 1 < subArgs.length) {
-              parseGitAuthorFlagValue(subArgs[j + 1]!, result.inlineOverrides);
+        if (gitParsed.subcmd === "commit") result.hasGitCommit = true;
+        if (gitParsed.subcmd === "push") result.hasGitPush = true;
+        pushUnique(result.targetDirs, gitParsed.gitDirForCmd);
+
+        if (gitParsed.subcmd === "commit") {
+          for (let j = 0; j < gitParsed.subArgs.length; j += 1) {
+            const sa = gitParsed.subArgs[j]!;
+            if (sa === "--author" && j + 1 < gitParsed.subArgs.length) {
+              parseGitAuthorFlagValue(gitParsed.subArgs[j + 1]!, result.inlineOverrides);
               j += 1;
             } else if (sa.startsWith("--author=")) {
               parseGitAuthorFlagValue(sa.slice("--author=".length), result.inlineOverrides);
             }
           }
-        } else if (subcmd === "push") {
-          for (const sa of subArgs) {
-            if (sa.startsWith("-")) continue;
-            if (sa.includes("://") || /^[^@\s/:]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}:/.test(sa)) {
-              pushExplicitHost(sa);
+        } else {
+          const remoteArgs = parseGitRemoteSubcommandArgs(gitParsed.subArgs);
+          for (const candidate of [
+            ...remoteArgs.flagRepoValues,
+            ...remoteArgs.positionalRemoteValues,
+          ]) {
+            if (
+              candidate.includes("://") ||
+              /^[^@\s/:]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\.?(?::\d+)?:/.test(candidate)
+            ) {
+              pushUnique(result.explicitHosts, normalizeHostnameToken(candidate));
             }
           }
         }
@@ -1728,155 +2272,76 @@ function inspectParsedProtectedGitWrite(
       continue;
     }
 
-    if (bin === "gh" || bin === "gt" || bin === "tea") {
-      let valueFlags: ReadonlySet<string>;
-      if (bin === "gt") {
-        valueFlags = GT_FLAGS_WITH_VALUE;
-      } else if (bin === "tea") {
-        valueFlags = TEA_FLAGS_WITH_VALUE;
+    if (inv.bin === "gt" || inv.bin === "tea" || inv.bin === "gh") {
+      const forge = parseForgeInvocation(inv.bin, inv.args);
+      for (const h of forge.explicitHostValues) {
+        pushUnique(result.explicitHosts, normalizeHostnameToken(h));
+      }
+      if (!forge.isWrite) {
+        continue;
+      }
+
+      result.isProtected = true;
+      pushUnique(result.targetDirs, inv.currentDir);
+      if (inv.bin === "gt") {
+        result.hasGtWrite = true;
+      } else if (inv.bin === "tea") {
+        result.hasTeaWrite = true;
       } else {
-        valueFlags = GH_FLAGS_WITH_VALUE;
-      }
-      const positional: string[] = [];
-      let endOfFlags = false;
-      let hasForbiddenGiteaConfigFlag = false;
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (!endOfFlags && a === "--") {
-          endOfFlags = true;
-          continue;
-        }
-        if (!endOfFlags) {
-          if ((bin === "gt" || bin === "tea") && a === "--config") {
-            hasForbiddenGiteaConfigFlag = true;
-            if (i + 1 < args.length) {
-              i += 1;
-            }
-            continue;
-          }
-          if ((bin === "gt" || bin === "tea") && a.startsWith("--config=")) {
-            hasForbiddenGiteaConfigFlag = true;
-            continue;
-          }
-          if (
-            (a === "--host" || a === "--hostname" || a === "-R" || a === "--repo") &&
-            i + 1 < args.length
-          ) {
-            pushExplicitHost(args[i + 1]);
-            i += 1;
-            continue;
-          }
-          if (a.startsWith("--host=")) {
-            pushExplicitHost(a.slice("--host=".length));
-            continue;
-          }
-          if (a.startsWith("--hostname=")) {
-            pushExplicitHost(a.slice("--hostname=".length));
-            continue;
-          }
-          if (a.startsWith("--repo=")) {
-            pushExplicitHost(a.slice("--repo=".length));
-            continue;
-          }
-          if (a.startsWith("-R") && a.length > 2) {
-            pushExplicitHost(a.slice(2).replace(/^=/, ""));
-            continue;
-          }
-          if (valueFlags.has(a)) {
-            i += 1;
-            continue;
-          }
-          if (/^-[a-zA-Z]{2,}$/.test(a)) {
-            for (let k = 1; k < a.length; k += 1) {
-              if (valueFlags.has(`-${a[k]}`)) {
-                if (k === a.length - 1) {
-                  i += 1;
-                }
-                break;
-              }
-            }
-            continue;
-          }
-          if (a.startsWith("-")) {
-            continue;
-          }
-        }
-        positional.push(a.toLowerCase());
-      }
-      if (bin === "gt") {
-        const sub0 = positional[0] ?? "";
-        const sub1 = positional[1] ?? "";
-        const isWrite =
-          Boolean(GT_WRITE_SUBCOMMANDS[sub0]?.has(sub1)) ||
-          (sub0 === "api" && isMutatingGtApiCommand(args));
-        if (isWrite) {
-          result.isProtected = true;
-          result.hasGtWrite = true;
-          pushTargetDir(currentDir);
-          if (hasForbiddenGiteaConfigFlag) {
-            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-              result.inlineOverrides.forbiddenConfigOverrides,
-              "gt --config",
-            );
-          }
-          if (rawCmd.includes("/") || rawCmd.includes("\\")) {
-            result.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
-              result.inlineOverrides.directGiteaCliPaths,
-              rawCmd,
-            );
-          }
-          if (unwrapped.usedCommandP) {
-            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-              result.inlineOverrides.forbiddenConfigOverrides,
-              "command -p gt",
-            );
-          }
-        }
-      } else if (bin === "tea") {
-        const sub0 = positional[0] ?? "";
-        const sub1 = positional[1] ?? "";
-        const isWrite = sub0 === "comment" || Boolean(TEA_WRITE_SUBCOMMANDS[sub0]?.has(sub1));
-        if (isWrite) {
-          result.isProtected = true;
-          result.hasTeaWrite = true;
-          pushTargetDir(currentDir);
-          if (hasForbiddenGiteaConfigFlag) {
-            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-              result.inlineOverrides.forbiddenConfigOverrides,
-              "tea --config",
-            );
-          }
-          if (rawCmd.includes("/") || rawCmd.includes("\\")) {
-            result.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
-              result.inlineOverrides.directGiteaCliPaths,
-              rawCmd,
-            );
-          }
-          if (unwrapped.usedCommandP) {
-            result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
-              result.inlineOverrides.forbiddenConfigOverrides,
-              "command -p tea",
-            );
-          }
-        }
-      } else if (positional.length >= 2 && positional[0] === "pr" && positional[1] === "create") {
-        result.isProtected = true;
         result.hasGhWrite = true;
-        pushTargetDir(currentDir);
       }
+
+      if (inv.bin === "gt" || inv.bin === "tea") {
+        if (forge.hasForbiddenConfigFlag) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            `${inv.bin} --config`,
+          );
+        }
+        if (inv.rawCmd.includes("/") || inv.rawCmd.includes("\\")) {
+          result.inlineOverrides.directGiteaCliPaths = pushUniqueOverride(
+            result.inlineOverrides.directGiteaCliPaths,
+            inv.rawCmd,
+          );
+        }
+        if (inv.usedCommandP) {
+          result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+            result.inlineOverrides.forbiddenConfigOverrides,
+            `command -p ${inv.bin}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Defense-in-depth: if an unclosed quote occurred in a command referencing sensitive bins, fail closed.
+  if (parsed.flags.hasUnclosedQuote) {
+    SENSITIVE_BIN_IN_RAW_RE.lastIndex = 0;
+    let match: RegExpExecArray | null = null;
+    let matchedAny = false;
+    while ((match = SENSITIVE_BIN_IN_RAW_RE.exec(parsed.raw)) !== null) {
+      matchedAny = true;
+      markCandidateWriteFlagForBin(result, match[1]!.toLowerCase());
+    }
+    if (matchedAny) {
+      result.inlineOverrides.forbiddenConfigOverrides = pushUniqueOverride(
+        result.inlineOverrides.forbiddenConfigOverrides,
+        "unclosed quote",
+      );
+      pushUnique(result.targetDirs, baseCwd?.trim() ? baseCwd.trim() : null);
     }
   }
 
   return result;
 }
 
-function inspectProtectedGitWriteCommandInternal(
+/** View 1: Protected Git/Forge write command inspection (AttributionGuard contract). */
+export function inspectProtectedGitWriteCommand(
   rawCommand: string,
-  baseCwd: string | null | undefined,
-  depth: number,
-  maxDepth: number,
+  baseCwd?: string | null,
+  depth = 0,
 ): ProtectedGitWriteInspection {
-  if (!rawCommand || depth > maxDepth || !rawCommand.trim()) {
+  if (!rawCommand || depth > 5 || !rawCommand.trim()) {
     return {
       isProtected: false,
       hasGitCommit: false,
@@ -1889,25 +2354,7 @@ function inspectProtectedGitWriteCommandInternal(
       inlineOverrides: {},
     };
   }
-  return inspectParsedProtectedGitWrite(parseShellCommand(rawCommand), baseCwd, depth, maxDepth);
-}
-
-function isProtectedGitWriteCommandInternal(
-  rawCommand: string,
-  baseCwd: string | null | undefined,
-  depth: number,
-  maxDepth: number,
-): boolean {
-  return inspectProtectedGitWriteCommandInternal(rawCommand, baseCwd, depth, maxDepth).isProtected;
-}
-
-/** View 1: Protected Git/Forge write command inspection (AttributionGuard contract). */
-export function inspectProtectedGitWriteCommand(
-  rawCommand: string,
-  baseCwd?: string | null,
-  depth = 0,
-): ProtectedGitWriteInspection {
-  return inspectProtectedGitWriteCommandInternal(rawCommand, baseCwd, depth, 5);
+  return inspectParsedProtectedGitWrite(parseShellCommand(rawCommand), baseCwd, depth, 5);
 }
 
 export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boolean {
@@ -2201,15 +2648,14 @@ function extractRepoCandidate(
   normalizedHost: string,
   normalizeRepoSlug: (raw: string) => string | null,
 ): string | null {
-  const trimmed = rawCandidate.trim();
-  if (!trimmed) {
+  if (!rawCandidate) {
     return null;
   }
-  const fromUrl = parseRemoteRepoSlug(trimmed, normalizedHost, normalizeRepoSlug);
+  const fromUrl = parseRemoteRepoSlug(rawCandidate, normalizedHost, normalizeRepoSlug);
   if (fromUrl) {
     return fromUrl;
   }
-  return normalizeRepoSlug(trimmed);
+  return normalizeRepoSlug(rawCandidate);
 }
 
 function extractEnvRepoAssignment(token: string): string | null {
@@ -2226,312 +2672,139 @@ function extractTargetsFromParsed(
   baseCwd: string | null | undefined,
   depth: number,
   maxDepth: number,
-): ExtractedGitTargets & { envRepoSlugs: string[] } {
-  const repoSlugs: string[] = [];
-  const envRepoSlugs: string[] = [];
+): ExtractedGitTargets {
+  const writeRepoSlugs: string[] = [];
+  const readRepoSlugs: string[] = [];
+  let latestEnvRepoSlug: string | null = null;
   const explicitHosts: string[] = [];
   const targetDirs: string[] = [];
 
   const normalizedHost = normalizeGiteaHostToken(targetHost);
   if (!normalizedHost || depth > maxDepth) {
-    return { repoSlugs, envRepoSlugs, explicitHosts, targetDirs };
+    return { repoSlugs: [], writeRepoSlugs: [], explicitHosts, targetDirs };
   }
 
-  const pushUnique = (list: string[], value: string | null) => {
-    if (value && !list.includes(value)) {
-      list.push(value);
-    }
-  };
+  const invocations: LeafShellInvocation[] = [];
+  collectExpandedInvocations(parsed, baseCwd, depth, maxDepth, invocations);
 
-  for (const sub of parsed.subshells) {
-    const subTargets = extractTargetsFromParsed(
-      parseShellCommand(sub),
-      normalizedHost,
-      normalizeRepoSlug,
-      baseCwd,
-      depth + 1,
-      maxDepth,
-    );
-    for (const slug of subTargets.repoSlugs) pushUnique(repoSlugs, slug);
-    for (const slug of subTargets.envRepoSlugs) pushUnique(envRepoSlugs, slug);
-    for (const host of subTargets.explicitHosts) pushUnique(explicitHosts, host);
-    for (const dir of subTargets.targetDirs) pushUnique(targetDirs, dir);
-  }
-
-  let currentDir: string | null = baseCwd?.trim() ? baseCwd.trim() : null;
-
-  for (const parsedSeg of parsed.segments) {
-    const seg = parsedSeg.tokens;
-    const unwrapped = unwrapCommandPrefix(seg, depth, maxDepth);
-
-    // Only inspect leading env assignments (before the unwrapped binary) to avoid scanning commit messages.
-    const prefixEnd = Math.min(unwrapped.nextIdx, seg.length);
-    for (let i = 0; i < prefixEnd; i += 1) {
-      const envRepo = extractEnvRepoAssignment(seg[i]!);
+  for (const inv of invocations) {
+    // Only inspect leading env assignments (or `export`) so commit messages are never scanned.
+    for (const tok of inv.leadingEnvAssignments) {
+      const envRepo = extractEnvRepoAssignment(tok);
       if (envRepo) {
-        pushUnique(envRepoSlugs, extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug));
+        const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
+        if (slug) {
+          latestEnvRepoSlug = slug;
+        }
       }
     }
 
-    for (const payload of unwrapped.splitStringPayloads) {
-      const nested = extractTargetsFromParsed(
-        parseShellCommand(payload),
-        normalizedHost,
-        normalizeRepoSlug,
-        currentDir,
-        depth + 1,
-        maxDepth,
-      );
-      for (const slug of nested.repoSlugs) pushUnique(repoSlugs, slug);
-      for (const slug of nested.envRepoSlugs) pushUnique(envRepoSlugs, slug);
-      for (const host of nested.explicitHosts) pushUnique(explicitHosts, host);
-      for (const dir of nested.targetDirs) pushUnique(targetDirs, dir);
-    }
-
-    if (unwrapped.skipSegment || unwrapped.nextIdx >= seg.length) {
-      continue;
-    }
-
-    const idx = unwrapped.nextIdx;
-    const bin = path.posix.basename(seg[idx]!.replaceAll("\\", "/")).toLowerCase();
-    const args = seg.slice(idx + 1);
-
-    if (bin === "export") {
-      for (const a of args) {
+    if (inv.bin === "export") {
+      for (const a of inv.args) {
         const envRepo = extractEnvRepoAssignment(a);
         if (envRepo) {
-          pushUnique(
-            envRepoSlugs,
-            extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug),
-          );
-        }
-      }
-      continue;
-    }
-
-    if (bin === "cd") {
-      const target = args.find((a) => !a.startsWith("-")) ?? null;
-      if (target && target !== "-") {
-        if (path.isAbsolute(target)) {
-          currentDir = path.resolve(target);
-        } else if (currentDir) {
-          currentDir = path.resolve(currentDir, target);
-        } else {
-          currentDir = target;
-        }
-      }
-      continue;
-    }
-
-    if (bin === "eval") {
-      const innerEval = args.filter((a) => a !== "--").join(" ");
-      if (innerEval) {
-        const nested = extractTargetsFromParsed(
-          parseShellCommand(innerEval),
-          normalizedHost,
-          normalizeRepoSlug,
-          currentDir,
-          depth + 1,
-          maxDepth,
-        );
-        for (const slug of nested.repoSlugs) pushUnique(repoSlugs, slug);
-        for (const slug of nested.envRepoSlugs) pushUnique(envRepoSlugs, slug);
-        for (const host of nested.explicitHosts) pushUnique(explicitHosts, host);
-        for (const dir of nested.targetDirs) pushUnique(targetDirs, dir);
-      }
-      continue;
-    }
-
-    if (SHELL_WRAPPERS.has(bin)) {
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (a === "--") break;
-        if ((a === "-o" || a === "+o" || a === "-O" || a === "+O") && i + 1 < args.length) {
-          i += 1;
-          continue;
-        }
-        if ((a === "--command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) && i + 1 < args.length) {
-          const nested = extractTargetsFromParsed(
-            parseShellCommand(args[i + 1]!),
-            normalizedHost,
-            normalizeRepoSlug,
-            currentDir,
-            depth + 1,
-            maxDepth,
-          );
-          for (const slug of nested.repoSlugs) pushUnique(repoSlugs, slug);
-          for (const slug of nested.envRepoSlugs) pushUnique(envRepoSlugs, slug);
-          for (const host of nested.explicitHosts) pushUnique(explicitHosts, host);
-          for (const dir of nested.targetDirs) pushUnique(targetDirs, dir);
-          break;
-        }
-      }
-      continue;
-    }
-
-    if (bin === "git") {
-      let subcmd: string | null = null;
-      let subcmdIdx = -1;
-      let gitDirForCmd: string | null = currentDir;
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (a === "-C" && i + 1 < args.length) {
-          const dirArg = args[i + 1]!;
-          if (path.isAbsolute(dirArg)) {
-            gitDirForCmd = path.resolve(dirArg);
-          } else if (gitDirForCmd) {
-            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
-          } else {
-            gitDirForCmd = dirArg;
-          }
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("-C") && a.length > 2) {
-          const dirArg = a.slice(2);
-          if (path.isAbsolute(dirArg)) {
-            gitDirForCmd = path.resolve(dirArg);
-          } else if (gitDirForCmd) {
-            gitDirForCmd = path.resolve(gitDirForCmd, dirArg);
-          } else {
-            gitDirForCmd = dirArg;
-          }
-          continue;
-        }
-        if (GIT_FLAGS_WITH_VALUE.has(a)) {
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("-")) {
-          continue;
-        }
-        subcmd = a.toLowerCase();
-        subcmdIdx = i;
-        break;
-      }
-      if (subcmd && GIT_REMOTE_URL_SUBCOMMANDS.has(subcmd)) {
-        pushUnique(targetDirs, gitDirForCmd);
-        const subArgs = subcmdIdx >= 0 ? args.slice(subcmdIdx + 1) : [];
-        let endOfFlags = false;
-        for (let j = 0; j < subArgs.length; j += 1) {
-          const sa = subArgs[j]!;
-          if (!endOfFlags && sa === "--") {
-            endOfFlags = true;
-            continue;
-          }
-          if (!endOfFlags && sa.startsWith("-")) {
-            if (GIT_REMOTE_VALUE_FLAGS.has(sa)) {
-              j += 1;
-            }
-            continue;
-          }
-          const slug = parseRemoteRepoSlug(sa, normalizedHost, normalizeRepoSlug);
+          const slug = extractRepoCandidate(envRepo, normalizedHost, normalizeRepoSlug);
           if (slug) {
-            pushUnique(repoSlugs, slug);
-            pushUnique(explicitHosts, normalizeHostnameToken(sa));
+            latestEnvRepoSlug = slug;
           }
         }
       }
       continue;
     }
 
-    if (bin === "gt" || bin === "tea") {
-      const valueFlags = bin === "gt" ? GT_FLAGS_WITH_VALUE : TEA_FLAGS_WITH_VALUE;
-      let endOfFlags = false;
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i]!;
-        if (!endOfFlags && a === "--") {
-          endOfFlags = true;
-          continue;
-        }
-        if (endOfFlags) {
-          continue;
-        }
-        if (a === "--repo" || a === "-R" || (bin === "tea" && a === "-r")) {
-          if (i + 1 < args.length) {
-            pushUnique(
-              repoSlugs,
-              extractRepoCandidate(args[i + 1]!, normalizedHost, normalizeRepoSlug),
-            );
-            pushUnique(explicitHosts, normalizeHostnameToken(args[i + 1]));
-            i += 1;
+    if (inv.bin === "git") {
+      const gitParsed = parseGitInvocation(inv.args, inv.currentDir);
+      if (gitParsed.subcmd && GIT_REMOTE_URL_SUBCOMMANDS.has(gitParsed.subcmd)) {
+        pushUnique(targetDirs, gitParsed.gitDirForCmd);
+        const remoteArgs = parseGitRemoteSubcommandArgs(gitParsed.subArgs);
+        let flagSlug: string | null = null;
+        let positionalSlug: string | null = null;
+
+        for (const candidate of remoteArgs.flagRepoValues) {
+          const slug = parseRemoteRepoSlug(candidate, normalizedHost, normalizeRepoSlug);
+          if (slug) {
+            flagSlug = slug;
           }
-          continue;
+          pushUnique(explicitHosts, normalizeHostnameToken(candidate));
         }
-        if (a.startsWith("--repo=")) {
-          const val = a.slice("--repo=".length);
-          pushUnique(repoSlugs, extractRepoCandidate(val, normalizedHost, normalizeRepoSlug));
-          pushUnique(explicitHosts, normalizeHostnameToken(val));
-          continue;
-        }
-        if (a.startsWith("-R") && a.length > 2) {
-          const val = a.slice(2).replace(/^=/, "");
-          pushUnique(repoSlugs, extractRepoCandidate(val, normalizedHost, normalizeRepoSlug));
-          pushUnique(explicitHosts, normalizeHostnameToken(val));
-          continue;
-        }
-        if (bin === "tea" && a.startsWith("-r") && a.length > 2) {
-          const val = a.slice(2).replace(/^=/, "");
-          pushUnique(repoSlugs, extractRepoCandidate(val, normalizedHost, normalizeRepoSlug));
-          pushUnique(explicitHosts, normalizeHostnameToken(val));
-          continue;
-        }
-        if (a === "--host" && i + 1 < args.length) {
-          pushUnique(explicitHosts, normalizeHostnameToken(args[i + 1]));
-          i += 1;
-          continue;
-        }
-        if (a.startsWith("--host=")) {
-          pushUnique(explicitHosts, normalizeHostnameToken(a.slice("--host=".length)));
-          continue;
-        }
-        if (FORGE_SUBCMD_TEXT_VALUE_FLAGS.has(a)) {
-          if (i + 1 < args.length) {
-            i += 1;
+        for (const candidate of remoteArgs.positionalRemoteValues) {
+          const slug = parseRemoteRepoSlug(candidate, normalizedHost, normalizeRepoSlug);
+          if (slug && !positionalSlug) {
+            positionalSlug = slug;
           }
-          continue;
+          pushUnique(explicitHosts, normalizeHostnameToken(candidate));
         }
-        if (valueFlags.has(a)) {
-          if (i + 1 < args.length) {
-            i += 1;
-          }
-          continue;
-        }
-        if (/^-[a-zA-Z]{2,}$/.test(a)) {
-          for (let k = 1; k < a.length; k += 1) {
-            const flagChar = `-${a[k]}`;
-            if (flagChar === "-R" || (bin === "tea" && flagChar === "-r")) {
-              const tail = a.slice(k + 1).replace(/^=/, "");
-              if (tail) {
-                pushUnique(
-                  repoSlugs,
-                  extractRepoCandidate(tail, normalizedHost, normalizeRepoSlug),
-                );
-                pushUnique(explicitHosts, normalizeHostnameToken(tail));
-              } else if (i + 1 < args.length) {
-                pushUnique(
-                  repoSlugs,
-                  extractRepoCandidate(args[i + 1]!, normalizedHost, normalizeRepoSlug),
-                );
-                pushUnique(explicitHosts, normalizeHostnameToken(args[i + 1]));
-                i += 1;
-              }
-              break;
-            }
-            if (valueFlags.has(flagChar)) {
-              if (k === a.length - 1) {
-                i += 1;
-              }
-              break;
-            }
+
+        // Positional remote URL wins over `--repo` when both are provided; repeated `--repo` is last-wins.
+        const resolvedSlug = positionalSlug ?? flagSlug;
+        if (resolvedSlug) {
+          if (gitParsed.subcmd === "push") {
+            pushUnique(writeRepoSlugs, resolvedSlug);
+          } else {
+            pushUnique(readRepoSlugs, resolvedSlug);
           }
         }
       }
-      pushUnique(targetDirs, currentDir);
+      continue;
+    }
+
+    if (inv.bin === "gt" || inv.bin === "tea") {
+      const forge = parseForgeInvocation(inv.bin, inv.args);
+      for (const h of forge.explicitHostValues) {
+        pushUnique(explicitHosts, normalizeHostnameToken(h));
+      }
+      let invocationRepoSlug: string | null = null;
+      for (const candidate of forge.repoFlagValues) {
+        const slug = extractRepoCandidate(candidate, normalizedHost, normalizeRepoSlug);
+        if (slug) {
+          invocationRepoSlug = slug;
+        }
+      }
+      if (invocationRepoSlug) {
+        if (forge.isWrite) {
+          pushUnique(writeRepoSlugs, invocationRepoSlug);
+        } else {
+          pushUnique(readRepoSlugs, invocationRepoSlug);
+        }
+      }
+      pushUnique(targetDirs, inv.currentDir);
     }
   }
 
-  return { repoSlugs, envRepoSlugs, explicitHosts, targetDirs };
+  // Priority: write-operation targets > read-only remote targets > latest GITEA_CLI_REPO assignment.
+  const repoSlugs: string[] = [];
+  for (const s of writeRepoSlugs) pushUnique(repoSlugs, s);
+  for (const s of readRepoSlugs) pushUnique(repoSlugs, s);
+  if (latestEnvRepoSlug) pushUnique(repoSlugs, latestEnvRepoSlug);
+
+  return { repoSlugs, writeRepoSlugs, explicitHosts, targetDirs };
+}
+
+/** View 3 (multi-target): returns write-operation repo targets and prioritized repo slugs. */
+export function extractGitTargetReposFromCommand(
+  rawCommand: string,
+  targetHost: string,
+  normalizeRepoSlug: (raw: string) => string | null,
+): { writeRepoSlugs: readonly string[]; repoSlugs: readonly string[] } {
+  if (typeof rawCommand !== "string" || !rawCommand.trim()) {
+    return { writeRepoSlugs: [], repoSlugs: [] };
+  }
+  const normalizedHost = normalizeGiteaHostToken(targetHost);
+  if (!normalizedHost) {
+    return { writeRepoSlugs: [], repoSlugs: [] };
+  }
+  const extracted = extractTargetsFromParsed(
+    parseShellCommand(rawCommand),
+    normalizedHost,
+    normalizeRepoSlug,
+    undefined,
+    0,
+    5,
+  );
+  return {
+    writeRepoSlugs: extracted.writeRepoSlugs,
+    repoSlugs: extracted.repoSlugs,
+  };
 }
 
 /** View 3: Lexical target repository extraction (ignores commit message bodies and arbitrary quoted literals). */
@@ -2540,23 +2813,15 @@ export function extractGitTargetRepoFromCommand(
   targetHost: string,
   normalizeRepoSlug: (raw: string) => string | null,
 ): string | null {
-  if (typeof rawCommand !== "string" || !rawCommand.trim()) {
-    return null;
-  }
-  const normalizedHost = normalizeGiteaHostToken(targetHost);
-  if (!normalizedHost) {
-    return null;
-  }
-  const parsed = parseShellCommand(rawCommand);
-  const extracted = extractTargetsFromParsed(
-    parsed,
-    normalizedHost,
+  const { writeRepoSlugs, repoSlugs } = extractGitTargetReposFromCommand(
+    rawCommand,
+    targetHost,
     normalizeRepoSlug,
-    undefined,
-    0,
-    5,
   );
-  return extracted.repoSlugs[0] ?? extracted.envRepoSlugs[0] ?? null;
+  if (writeRepoSlugs.length > 0) {
+    return writeRepoSlugs[writeRepoSlugs.length - 1]!;
+  }
+  return repoSlugs[repoSlugs.length - 1] ?? null;
 }
 
 /** Single-pass parse returning all 3 policy views. */
@@ -2573,7 +2838,7 @@ export function analyzeShellCommand(
     protectedWrite,
     readonlyVerdict,
     extractTargetsForHost(targetHost, normalizeRepoSlug = defaultNormalizeRepoSlug) {
-      const extracted = extractTargetsFromParsed(
+      return extractTargetsFromParsed(
         parsed,
         targetHost,
         normalizeRepoSlug,
@@ -2581,17 +2846,6 @@ export function analyzeShellCommand(
         0,
         maxDepth,
       );
-      const combinedSlugs = [...extracted.repoSlugs];
-      for (const slug of extracted.envRepoSlugs) {
-        if (!combinedSlugs.includes(slug)) {
-          combinedSlugs.push(slug);
-        }
-      }
-      return {
-        repoSlugs: combinedSlugs,
-        explicitHosts: extracted.explicitHosts,
-        targetDirs: extracted.targetDirs,
-      };
     },
   };
 }

@@ -15,7 +15,9 @@ import {
   analyzeShellCommand,
   evaluateReadonlyShellCommand,
   extractGitTargetRepoFromCommand,
+  extractGitTargetReposFromCommand,
   inspectProtectedGitWriteCommand,
+  isGitHubHostName,
   isProtectedGitWriteCommand,
   isStrictlyReadonlyShellCommand,
   parseShellCommand,
@@ -527,5 +529,162 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
         normalizeAndValidateRepoSlug,
       ),
     ).toBeNull();
+  });
+
+  it("covers Round 1 security review evasion & regression vectors", () => {
+    // 1. ANSI-C `\c\\` quote desync regression
+    const ctrlBackslash = "echo $'\\c\\\\' && git push https://git.ezcloud.cc/acme/secret.git main";
+    const ctrlWrite = inspectProtectedGitWriteCommand(ctrlBackslash);
+    expect(ctrlWrite.isProtected).toBe(true);
+    expect(ctrlWrite.hasGitPush).toBe(true);
+    expect(ctrlWrite.explicitHosts).toContain("git.ezcloud.cc");
+    expect(
+      extractGitTargetRepoFromCommand(ctrlBackslash, TARGET_HOST, normalizeAndValidateRepoSlug),
+    ).toBe("acme/secret");
+    expect(isStrictlyReadonlyShellCommand(ctrlBackslash)).toBe(false);
+
+    // Adjacent ANSI-C / escaped single-quote / locale-empty / unclosed ANSI-C
+    expect(parseShellCommand("git $'p'\\''ush'").segments[0]?.tokens).toEqual(["git", "p'ush"]);
+    expect(parseShellCommand("foo$'bar'baz").segments[0]?.tokens).toEqual(["foobarbaz"]);
+    expect(parseShellCommand('$""').segments[0]?.tokens).toEqual([""]);
+    expect(parseShellCommand('$""').flags.hasAnsiCOrLocaleQuote).toBe(true);
+    const unclosedAnsiC = parseShellCommand("$'push");
+    expect(unclosedAnsiC.flags.hasUnclosedQuote).toBe(true);
+    expect(unclosedAnsiC.flags.hasAnsiCOrLocaleQuote).toBe(true);
+    expect(evaluateReadonlyShellCommand("$'push").allowed).toBe(false);
+    const unclosedWithGit = inspectProtectedGitWriteCommand("git $'push");
+    expect(unclosedWithGit.isProtected).toBe(true);
+    expect(unclosedWithGit.hasGitPush).toBe(true);
+    expect(unclosedWithGit.inlineOverrides.forbiddenConfigOverrides).toContain("unclosed quote");
+
+    // 2. `git push --repo=<url>` and `--repo <url>` extracted in View 1 & View 3
+    for (const cmd of [
+      "git push --repo=https://git.ezcloud.cc/acme/secret.git HEAD:main",
+      "git push --repo https://git.ezcloud.cc/acme/secret.git HEAD:main",
+    ]) {
+      const w = inspectProtectedGitWriteCommand(cmd);
+      expect(w.isProtected, cmd).toBe(true);
+      expect(w.hasGitPush, cmd).toBe(true);
+      expect(w.explicitHosts, cmd).toContain("git.ezcloud.cc");
+      expect(extractGitTargetRepoFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug)).toBe(
+        "acme/secret",
+      );
+    }
+
+    // 3. `hasUndecodableEscape` sets candidate write flag alongside forbiddenConfigOverrides
+    const gtEscape = inspectProtectedGitWriteCommand("gt $'\\xZZ' pr list");
+    expect(gtEscape.isProtected).toBe(true);
+    expect(gtEscape.hasGtWrite).toBe(true);
+    expect(gtEscape.inlineOverrides.forbiddenConfigOverrides).toContain("ansi-c/locale escape");
+    const teaEscape = inspectProtectedGitWriteCommand("tea $'\\160r' list");
+    expect(teaEscape.isProtected).toBe(true);
+    expect(teaEscape.hasTeaWrite).toBe(true);
+    expect(teaEscape.inlineOverrides.forbiddenConfigOverrides).toContain("ansi-c/locale escape");
+
+    // 4. Combined short flags with inline repo values (and View 1 explicitHosts)
+    const combinedCases = [
+      "gt -yRacme/secret pr create",
+      "gt -yR=acme/secret pr create",
+      "tea -yr=acme/secret pr create",
+    ];
+    for (const cmd of combinedCases) {
+      expect(extractGitTargetRepoFromCommand(cmd, TARGET_HOST, normalizeAndValidateRepoSlug)).toBe(
+        "acme/secret",
+      );
+      expect(inspectProtectedGitWriteCommand(cmd).isProtected, cmd).toBe(true);
+    }
+    expect(
+      inspectProtectedGitWriteCommand("gt -yRhttps://git.ezcloud.cc/acme/secret pr create")
+        .explicitHosts,
+    ).toContain("git.ezcloud.cc");
+
+    // 5. Last-wins, `tea -R` is remote (not repo), write-over-read priority, multi-write list
+    expect(
+      extractGitTargetRepoFromCommand(
+        "gt pr create --repo acme/allowed --repo acme/secret",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+    expect(
+      extractGitTargetRepoFromCommand(
+        "tea pr create -R acme/allowed -r acme/secret",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+    expect(
+      extractGitTargetRepoFromCommand(
+        "tea pr create -R acme/remote-only",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBeNull();
+    expect(
+      extractGitTargetRepoFromCommand(
+        "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push https://git.ezcloud.cc/acme/secret.git main",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+    const multiWrite = extractGitTargetReposFromCommand(
+      "git push https://git.ezcloud.cc/acme/a.git main && git push https://git.ezcloud.cc/acme/b.git main",
+      TARGET_HOST,
+      normalizeAndValidateRepoSlug,
+    );
+    expect(multiWrite.writeRepoSlugs).toEqual(["acme/a", "acme/b"]);
+
+    // 6. Unspaced redirections, grouping delimiters, and `env -S` trailing arg splicing
+    for (const cmd of [
+      "git push>/dev/null",
+      "git>/dev/null push",
+      "(git push origin main)",
+      "{ git push origin main; }",
+      'env -S "git" push origin main',
+      'env -S "git push" https://git.ezcloud.cc/acme/secret.git main',
+    ]) {
+      const w = inspectProtectedGitWriteCommand(cmd);
+      expect(w.isProtected, cmd).toBe(true);
+      expect(w.hasGitPush, cmd).toBe(true);
+      expect(isStrictlyReadonlyShellCommand(cmd), `readonly block: ${cmd}`).toBe(false);
+    }
+    expect(
+      extractGitTargetRepoFromCommand(
+        'env -S "git push" https://git.ezcloud.cc/acme/secret.git main',
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/secret");
+
+    // 7. Trailing FQDN dot, case, port normalization
+    expect(
+      extractGitTargetRepoFromCommand(
+        "git push ssh://git@GIT.EZCLOUD.CC.:2222/acme/app.git main",
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ),
+    ).toBe("acme/app");
+    expect(
+      inspectProtectedGitWriteCommand("git push ssh://git@GIT.EZCLOUD.CC.:2222/acme/app.git main")
+        .explicitHosts,
+    ).toContain("git.ezcloud.cc");
+    expect(isGitHubHostName("github.com.")).toBe(true);
+    expect(isGitHubHostName("SUB.GITHUB.COM.")).toBe(true);
+
+    // 8. `defaultNormalizeRepoSlug` strict parity with `normalizeAndValidateRepoSlug`
+    const analysis = analyzeShellCommand("gt pr create --repo /acme/app");
+    expect(analysis.extractTargetsForHost(TARGET_HOST).repoSlugs).toEqual([]);
+    expect(
+      analyzeShellCommand("gt pr create --repo acme/app.").extractTargetsForHost(TARGET_HOST)
+        .repoSlugs,
+    ).toEqual([]);
+    expect(
+      analyzeShellCommand("gt pr create --repo acme/a..b").extractTargetsForHost(TARGET_HOST)
+        .repoSlugs,
+    ).toEqual([]);
+    expect(
+      analyzeShellCommand("gt pr create --repo 'acme/app '").extractTargetsForHost(TARGET_HOST)
+        .repoSlugs,
+    ).toEqual([]);
   });
 });

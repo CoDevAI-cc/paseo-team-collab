@@ -2528,4 +2528,80 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     expect("workspace_name" in postBodies[2]!).toBe(false);
     expect("task_title" in postBodies[2]!).toBe(false);
   });
+
+  it("verifies every distinct write target and prioritizes push over ls-remote in createGiteaLeaseVerifier", async () => {
+    const nowMs = Date.parse("2026-12-28T10:00:00.000Z");
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          status: "active",
+          lease_id: "ekl_multi_write_a",
+          approval_id: "eka_multi_write_a",
+          redeem_token: "rt_multi_write_a",
+          expires_at: new Date(nowMs + 3_600_000).toISOString(),
+          repo_scopes: ["acme/allowed"],
+          expires_at_scope: "hub_redeem",
+          forge_enforced_expiry: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        fetchImpl: fetchMock,
+        loadCredentials: () => ({ ok: true, hub: DEFAULT_CREDS }),
+        now: () => nowMs,
+      }),
+    );
+    await broker.resolveGitLease({
+      botId: "workspace:ws_mw",
+      memberUserId: 101,
+      hostId: "host-m4",
+      repoSlugs: ["acme/allowed"],
+      purpose: "test",
+    });
+
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getHubUrl: () => HUB_URL,
+      now: () => nowMs,
+    });
+    const baseCtx = {
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 101,
+      workspaceId: "ws_mw",
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      agentId: "ag_mw",
+    };
+
+    const multiWriteRes = await verifier({
+      ...baseCtx,
+      command:
+        "git push https://git.ezcloud.cc/acme/allowed.git main && git push https://git.ezcloud.cc/acme/secret.git main",
+    });
+    expect(multiWriteRes.ok).toBe(false);
+    if (!multiWriteRes.ok) {
+      expect(multiWriteRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(multiWriteRes.message).toContain("acme/secret");
+    }
+
+    const lsRemoteThenPushRes = await verifier({
+      ...baseCtx,
+      command:
+        "git ls-remote https://git.ezcloud.cc/acme/allowed.git && git push --repo=https://git.ezcloud.cc/acme/secret.git HEAD:main",
+    });
+    expect(lsRemoteThenPushRes.ok).toBe(false);
+    if (!lsRemoteThenPushRes.ok) {
+      expect(lsRemoteThenPushRes.code).toBe("REPO_SCOPE_DENIED");
+      expect(lsRemoteThenPushRes.message).toContain("acme/secret");
+    }
+
+    const allowedPushRes = await verifier({
+      ...baseCtx,
+      command: "git push --repo=https://git.ezcloud.cc/acme/allowed.git HEAD:main",
+    });
+    expect(allowedPushRes.ok).toBe(true);
+  });
 });
